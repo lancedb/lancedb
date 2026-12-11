@@ -1193,6 +1193,34 @@ def _validate_positive_scan_memory_bound(
     return value
 
 
+def _validate_page_size(page_size: int) -> int:
+    if isinstance(page_size, bool) or not isinstance(page_size, int) or page_size <= 0:
+        raise ValueError("page_size must be a positive integer")
+    if page_size > _USIZE_MAX:
+        raise OverflowError(f"page_size exceeds maximum supported value ({_USIZE_MAX})")
+    return page_size
+
+
+def _validate_page_token(token: Optional[str]) -> Optional[str]:
+    if token is not None and not isinstance(token, str):
+        raise TypeError("page_token must be a str or None")
+    return token
+
+
+def _validate_max_results(max_results: int) -> int:
+    if (
+        isinstance(max_results, bool)
+        or not isinstance(max_results, int)
+        or max_results < 0
+    ):
+        raise ValueError("max_results must be a non-negative integer")
+    if max_results > _USIZE_MAX:
+        raise OverflowError(
+            f"max_results exceeds maximum supported value ({_USIZE_MAX})"
+        )
+    return max_results
+
+
 def _has_scan_memory_bounds(
     io_buffer_size: Optional[int],
     batch_readahead: Optional[int],
@@ -2238,7 +2266,7 @@ class Query(pydantic.BaseModel):
         query.batch_size_bytes = req.batch_size_bytes
         if req.full_text_search is not None:
             query.full_text_query = FullTextSearchQuery(
-                columns=None,
+                columns=getattr(req, "full_text_search_columns", None),
                 query=req.full_text_search,
                 wand_factor=getattr(req, "wand_factor", None),
             )
@@ -2972,34 +3000,27 @@ class LanceQueryBuilder(ABC):
         Cannot be combined with explicit :meth:`limit` or :meth:`offset`;
         use ``max_results`` or :meth:`max_results` for a total cap across pages.
         """
-        if (
-            isinstance(page_size, bool)
-            or not isinstance(page_size, int)
-            or page_size <= 0
-        ):
-            raise ValueError("page_size must be a positive integer")
+        _validate_page_size(page_size)
+        if page_token is not None:
+            _validate_page_token(page_token)
+        if max_results is not None:
+            _validate_max_results(max_results)
         self._page_size = page_size
         if page_token is not None:
-            self.page_token(page_token)
+            self._page_token = page_token
         if max_results is not None:
-            self.max_results(max_results)
+            self._max_results = max_results
         return self
 
     def page_token(self, token: Optional[str]) -> Self:
         """Resume a cursor-paginated query from the previous page's token."""
-        if token is not None and not isinstance(token, str):
-            raise TypeError("page_token must be a str or None")
+        _validate_page_token(token)
         self._page_token = token
         return self
 
     def max_results(self, max_results: int) -> Self:
         """Cap the total number of rows emitted across all pages."""
-        if (
-            isinstance(max_results, bool)
-            or not isinstance(max_results, int)
-            or max_results < 0
-        ):
-            raise ValueError("max_results must be a non-negative integer")
+        _validate_max_results(max_results)
         self._max_results = max_results
         return self
 
@@ -4508,9 +4529,9 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
     def count_rows(self) -> int:
         """Count all full-text matches satisfying the query's filter.
 
-        Ignores limit, offset, selection, ordering, and reranking. ``fast_search``
-        still restricts the count to indexed data. This streams matching scores
-        without loading document columns and may scan every match.
+        Ignores limit, offset, pagination, selection, ordering, and reranking.
+        ``fast_search`` still restricts the count to indexed data. This streams
+        matching scores without loading document columns and may scan every match.
 
         For example, ``table.search("gripper closed", query_type="fts",``
         ``operator="AND").where("active = true").count_rows()``.
@@ -4875,6 +4896,7 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
                 columns=self._columns,
                 filter=self._where,
                 limit=self._limit,
+                postfilter=True if self._postfilter else None,
                 with_row_id=self._with_row_id,
                 with_row_address=self._with_row_address,
                 fragments=self._fragments,
@@ -7185,37 +7207,32 @@ class AsyncStandardQuery(AsyncQueryBase):
         Cannot be combined with explicit :meth:`limit` or :meth:`offset`;
         use ``max_results`` or :meth:`max_results` for a total cap across pages.
         """
-        if (
-            isinstance(page_size, bool)
-            or not isinstance(page_size, int)
-            or page_size <= 0
-        ):
-            raise ValueError("page_size must be a positive integer")
+        _validate_page_size(page_size)
+        if page_token is not None:
+            _validate_page_token(page_token)
+        if max_results is not None:
+            _validate_max_results(max_results)
         self._clear_blob_auto_row_id()
         self._page_size = page_size
         self._inner.paginate(page_size)
         if page_token is not None:
-            self.page_token(page_token)
+            self._page_token = page_token
+            self._inner.page_token(page_token)
         if max_results is not None:
-            self.max_results(max_results)
+            self._max_results = max_results
+            self._inner.max_results(max_results)
         return self
 
     def page_token(self, token: Optional[str]) -> Self:
         """Resume a cursor-paginated query from the previous page's token."""
-        if token is not None and not isinstance(token, str):
-            raise TypeError("page_token must be a str or None")
+        _validate_page_token(token)
         self._page_token = token
         self._inner.page_token(token)
         return self
 
     def max_results(self, max_results: int) -> Self:
         """Cap the total number of rows emitted across all pages."""
-        if (
-            isinstance(max_results, bool)
-            or not isinstance(max_results, int)
-            or max_results < 0
-        ):
-            raise ValueError("max_results must be a non-negative integer")
+        _validate_max_results(max_results)
         self._max_results = max_results
         self._inner.max_results(max_results)
         return self
@@ -7487,16 +7504,26 @@ class AsyncQuery(AsyncStandardQuery):
         The columns to search must be with native FTS index
         (Tantivy-based can't work with this method).
 
-        By default, all indexed columns are searched,
-        now only one column can be searched at a time.
+        By default, all indexed columns are searched. Both plain string queries
+        and structured :class:`FullTextQuery` objects (such as
+        :class:`MatchQuery`, :class:`PhraseQuery`, :class:`BooleanQuery`,
+        :class:`BoostQuery`, :class:`MultiMatchQuery`, and
+        :class:`CombinedFieldsQuery`) are supported.
 
         Parameters
         ----------
-        query: str
-            The text query to search for.
+        query: str or FullTextQuery
+            The text query or structured full-text query to search for.
         columns: str or list of str, default None
-            The columns to search in. If None, all indexed columns are searched.
-            For now only one column can be searched at a time.
+            The column or columns to search in. If None, all indexed columns
+            are searched. When ``query`` is a structured :class:`FullTextQuery`,
+            ``columns`` binds any unbound leaf queries (multi-column
+            :class:`MatchQuery` leaves preserve all match options and
+            ``MultiMatch`` max-field scoring; :class:`PhraseQuery` only accepts
+            a single column). Passing ``columns`` that conflicts with explicit
+            column(s) already set on the structured query raises
+            ``ValueError``; omit ``columns`` (or omit the query's explicit
+            column) to resolve the conflict.
         operator: "AND" or "OR", optional
             Combine terms in a string query. Defaults to OR. Quoted strings use
             phrase semantics and require an index built with positions.
@@ -7522,7 +7549,10 @@ class AsyncQuery(AsyncStandardQuery):
             )
         # FullTextQuery object
         return self._inherit_query_options(
-            AsyncFTSQuery(self._inner.nearest_to_text({"query": query}), self._table)
+            AsyncFTSQuery(
+                self._inner.nearest_to_text({"query": query, "columns": columns}),
+                self._table,
+            )
         )
 
 
@@ -7552,9 +7582,10 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
     async def count_rows(self) -> int:
         """Count all full-text matches satisfying the query's filter.
 
-        Ignores limit, offset, selection, ordering, and reranking. ``fast_search``
-        still restricts the count to indexed data. Matching scores are streamed
-        without loading document columns, so counting may scan every match.
+        Ignores limit, offset, pagination, selection, ordering, and reranking.
+        ``fast_search`` still restricts the count to indexed data. Matching scores
+        are streamed without loading document columns, so counting may scan every
+        match.
 
         For example, ``await table.query().nearest_to_text("gripper closed",``
         ``operator="AND").where("active = true").count_rows()``.
@@ -8092,16 +8123,26 @@ class AsyncVectorQuery(
         The columns to search must be with native FTS index
         (Tantivy-based can't work with this method).
 
-        By default, all indexed columns are searched,
-        now only one column can be searched at a time.
+        By default, all indexed columns are searched. Both plain string queries
+        and structured :class:`FullTextQuery` objects (such as
+        :class:`MatchQuery`, :class:`PhraseQuery`, :class:`BooleanQuery`,
+        :class:`BoostQuery`, :class:`MultiMatchQuery`, and
+        :class:`CombinedFieldsQuery`) are supported.
 
         Parameters
         ----------
-        query: str
-            The text query to search for.
+        query: str or FullTextQuery
+            The text query or structured full-text query to search for.
         columns: str or list of str, default None
-            The columns to search in. If None, all indexed columns are searched.
-            For now only one column can be searched at a time.
+            The column or columns to search in. If None, all indexed columns
+            are searched. When ``query`` is a structured :class:`FullTextQuery`,
+            ``columns`` binds any unbound leaf queries (multi-column
+            :class:`MatchQuery` leaves preserve all match options and
+            ``MultiMatch`` max-field scoring; :class:`PhraseQuery` only accepts
+            a single column). Passing ``columns`` that conflicts with explicit
+            column(s) already set on the structured query raises
+            ``ValueError``; omit ``columns`` (or omit the query's explicit
+            column) to resolve the conflict.
         operator: "AND" or "OR", optional
             Combine terms in a string query. Defaults to OR.
         """
@@ -8126,7 +8167,10 @@ class AsyncVectorQuery(
             )
         # FullTextQuery object
         return self._inherit_query_options(
-            AsyncHybridQuery(self._inner.nearest_to_text({"query": query}), self._table)
+            AsyncHybridQuery(
+                self._inner.nearest_to_text({"query": query, "columns": columns}),
+                self._table,
+            )
         )
 
     def _rrf_multivector_input(self) -> Optional[tuple[Optional[str], int]]:
@@ -8590,14 +8634,15 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         >>> asyncio.run(doctest_example()) # doctest: +ELLIPSIS, +NORMALIZE_WHITESPACE
         RRFReranker(K=60)
             ProjectionExec: expr=[vector@0 as vector, text@3 as text, _distance@2 as _distance, _rowid@1 as _rowid]
-              LanceRead: uri=..., projection=[text], source=stream(_rowid)
-                GlobalLimitExec: skip=0, fetch=50
-                  FilterExec: _distance@2 IS NOT NULL
-                    SortExec: TopK(fetch=1), expr=[_distance@2 ASC NULLS LAST, _rowid@1 ASC NULLS LAST], preserve_partitioning=[false]
-                      KNNVectorDistance: metric=l2
-                        LanceRead: uri=..., projection=[vector], num_fragments=..., ...
-            ProjectionExec: expr=[vector@2 as vector, text@3 as text, _score@1 as _score, _rowid@0 as _rowid]
-              LanceRead: uri=..., projection=[vector, text], source=stream(_rowid)
+            LanceRead: uri=..., projection=[text], source=stream(_rowid)
+              GlobalLimitExec: skip=0, fetch=50
+                FilterExec: _distance@2 IS NOT NULL
+                  SortExec: TopK(fetch=1), expr=[_distance@2 ASC NULLS LAST, _rowid@1 ASC NULLS LAST], preserve_partitioning=[false]
+                    KNNVectorDistance: metric=l2
+                      LanceRead: uri=..., projection=[vector], num_fragments=..., ...
+            ProjectionExec: expr=[vector@3 as vector, text@4 as text, _score@2 as _score, _rowid@0 as _rowid]
+            AddRowIdExec
+              LanceRead: uri=..., projection=[vector, text], source=stream(_rowaddr)
                 GlobalLimitExec: skip=0, fetch=50
                   MatchQuery: column=text, query=[hello]
 

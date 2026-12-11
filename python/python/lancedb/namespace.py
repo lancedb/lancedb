@@ -701,11 +701,14 @@ class LanceNamespaceDBConnection(DBConnection):
         namespace_path: Optional[List[str]] = None,
         storage_options: Optional[Dict[str, str]] = None,
         index_cache_size: Optional[int] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        allow_external_blob_outside_bases: bool = False,
         branch: Optional[str] = None,
         version: Optional[int] = None,
     ) -> Table:
         if namespace_path is None:
             namespace_path = []
+        target_branch = branch if (branch is not None and branch != "main") else None
         try:
             async_table = LOOP.run(
                 self._inner.open_table(
@@ -713,6 +716,10 @@ class LanceNamespaceDBConnection(DBConnection):
                     namespace_path=namespace_path,
                     storage_options=storage_options,
                     index_cache_size=index_cache_size,
+                    base_store_params=base_store_params,
+                    allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+                    branch=target_branch,
+                    version=version,
                 )
             )
         except (RuntimeError, ValueError) as e:
@@ -729,12 +736,12 @@ class LanceNamespaceDBConnection(DBConnection):
             namespace_client=self._namespace_client,
             pushdown_operations=self._namespace_client_pushdown_operations,
             route_pushdown_to_rust=self._route_pushdown_to_rust,
+            base_store_params=base_store_params,
+            allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             _async=async_table,
         )
-        if branch is not None:
-            tbl = tbl.branches.checkout(branch, version)
-        elif version is not None:
-            tbl.checkout(version)
+        if version is not None:
+            tbl._checkout_version = version
         return tbl
 
     @override
@@ -1385,11 +1392,17 @@ class AsyncLanceNamespaceDBConnection:
             initial_bases=initial_bases,
             allow_external_blob_outside_bases=allow_external_blob_outside_bases,
         )
+        caller_storage_options = {
+            **(self.storage_options or {}),
+            **(storage_options or {}),
+        } or None
         return table._set_namespace_context(
             namespace_path=namespace_path,
             namespace_client=self._namespace_client,
+            namespace_conn=self,
             pushdown_operations=self._namespace_client_pushdown_operations,
             route_pushdown_to_rust=self._route_pushdown_to_rust,
+            storage_options=caller_storage_options,
         )
 
     async def open_table(
@@ -1399,35 +1412,42 @@ class AsyncLanceNamespaceDBConnection:
         namespace_path: Optional[List[str]] = None,
         storage_options: Optional[Dict[str, str]] = None,
         index_cache_size: Optional[int] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        allow_external_blob_outside_bases: bool = False,
         branch: Optional[str] = None,
         version: Optional[int] = None,
     ) -> AsyncTable:
         """Open an existing table from the namespace."""
         if namespace_path is None:
             namespace_path = []
+        target_branch = branch if (branch is not None and branch != "main") else None
         try:
             table = await self._inner.open_table(
                 name,
                 namespace_path=namespace_path,
                 storage_options=storage_options,
                 index_cache_size=index_cache_size,
+                base_store_params=base_store_params,
+                allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+                branch=target_branch,
+                version=version,
             )
         except (RuntimeError, ValueError) as e:
             if "Table not found" in str(e) or "was not found" in str(e):
                 table_id = namespace_path + [name]
                 raise TableNotFoundError(f"Table not found: {'$'.join(table_id)}")
             raise
-        # "main" is the default branch, so treat it as no branch (mirrors the
-        # sync remote path); the version still applies.
-        if branch is not None and branch != "main":
-            table = await table.branches.checkout(branch, version)
-        elif version is not None:
-            await table.checkout(version)
+        caller_storage_options = {
+            **(self.storage_options or {}),
+            **(storage_options or {}),
+        } or None
         return table._set_namespace_context(
             namespace_path=namespace_path,
             namespace_client=self._namespace_client,
+            namespace_conn=self,
             pushdown_operations=self._namespace_client_pushdown_operations,
             route_pushdown_to_rust=self._route_pushdown_to_rust,
+            storage_options=caller_storage_options,
         )
 
     async def create_materialized_view(

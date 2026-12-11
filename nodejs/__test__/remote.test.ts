@@ -348,7 +348,12 @@ describe("remote connection", () => {
     expect(requests).toEqual([]);
   });
 
-  it.each([{ indexCacheSize: 5 }, { storageOptions: { x: "y" } }])(
+  it.each([
+    { indexCacheSize: 5 },
+    { storageOptions: { x: "y" } },
+    { baseStoreParams: { "s3://bucket/prefix": {} } },
+    { allowExternalBlobOutsideBases: true },
+  ])(
     "rejects local open options %j before sending a request",
     async (options) => {
       const requests: string[] = [];

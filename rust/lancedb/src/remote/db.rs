@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use http::StatusCode;
-use lance_io::object_store::StorageOptions;
+use lance_io::object_store::{ObjectStoreParams, StorageOptions};
 use lance_namespace_impls::{DynamicContextProvider, OperationInfo};
 use reqwest::Response;
 use reqwest::header::CONTENT_TYPE;
@@ -1758,6 +1758,21 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
             table.seed_schema(&body);
         }
         Ok(table)
+    }
+
+    async fn open_table_with_base_store_params(
+        &self,
+        request: OpenTableRequest,
+        base_store_params: HashMap<String, ObjectStoreParams>,
+    ) -> Result<Arc<dyn BaseTable>> {
+        if !base_store_params.is_empty() {
+            return Err(Error::NotSupported {
+                message:
+                    "base_store_params is not supported for table access in LanceDB Enterprise"
+                        .to_string(),
+            });
+        }
+        self.open_table(request).await
     }
 
     async fn rename_table(

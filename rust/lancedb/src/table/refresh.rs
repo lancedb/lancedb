@@ -2895,6 +2895,19 @@ mod tests {
             .await
             .unwrap();
 
+        let err = table.refresh_column("payload_copy").await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("allow_external_blob_outside_bases"),
+            "default read handle must reject unregistered external blob input during refresh, got: {err}"
+        );
+
+        let table = conn
+            .open_table("external")
+            .allow_external_blob_outside_bases(true)
+            .execute()
+            .await
+            .unwrap();
         assert_eq!(
             table
                 .refresh_column("payload_copy")

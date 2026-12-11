@@ -299,6 +299,51 @@ describe.each(arrowVersions)(
       expect(await pinned.countRows()).toBe(4); // writable again
     });
 
+    it("should open historical versions and independent branches after main adds an external base", async () => {
+      const dbDir = tmp.dirSync({ unsafeCleanup: true });
+      const mediaDir = tmp.dirSync({ unsafeCleanup: true });
+      try {
+        const db = await connect(dbDir.name);
+        const main = await db.createTable("ext_base_snapshot", [{ id: 1 }]);
+        const mainV1 = await main.version();
+        const exp = await (await main.branches()).create("exp");
+        await exp.add([{ id: 2 }]);
+
+        const mediaUri = pathToFileURL(mediaDir.name).href;
+        await main.addBases(mediaUri);
+
+        // Latest main now references the external base and rejects without a grant.
+        await expect(db.openTable("ext_base_snapshot")).rejects.toThrow(
+          /authorize its prefix with base_store_params/,
+        );
+
+        // Both the independent branch and the earlier main version do not reference
+        // the external base and must open directly without granting main's base.
+        const openedExp = await db.openTable("ext_base_snapshot", undefined, {
+          branch: "exp",
+        });
+        expect(openedExp.currentBranch()).toBe("exp");
+        expect(await openedExp.countRows()).toBe(2);
+
+        const openedV1 = await db.openTable("ext_base_snapshot", undefined, {
+          version: mainV1,
+        });
+        expect(openedV1.currentBranch()).toBeNull();
+        expect(await openedV1.countRows()).toBe(1);
+
+        const openedMainV1 = await db.openTable(
+          "ext_base_snapshot",
+          undefined,
+          { branch: "main", version: mainV1 },
+        );
+        expect(openedMainV1.currentBranch()).toBeNull();
+        expect(await openedMainV1.countRows()).toBe(1);
+      } finally {
+        dbDir.removeCallback();
+        mediaDir.removeCallback();
+      }
+    });
+
     it("rejects invalid branch inputs", async () => {
       const branches = await table.branches();
       await expect(branches.create("")).rejects.toThrow("non-empty");
@@ -620,6 +665,33 @@ describe.each(arrowVersions)(
           { schema: schemaOf(multivector) },
         ),
       ).rejects.toThrow(message(4, 1));
+    });
+
+    it("finds dates in second and nanosecond columns by their value", async () => {
+      const db = await connect(tmpDir.name);
+      const schema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), true),
+        new arrow.Field("s", new arrow.TimestampSecond(), true),
+        new arrow.Field("ns", new arrow.TimestampNanosecond(), true),
+      ]);
+      const date = new Date("2026-12-11T10:00:00.123Z");
+      const row = { id: 1, s: date, ns: date };
+      const table = await db.createTable("date_units", [row], { schema });
+      const found = () =>
+        table.countRows(
+          "s = timestamp '2026-12-11 10:00:00' AND ns = timestamp '2026-12-11 10:00:00.123'",
+        );
+
+      expect(await found()).toBe(1);
+      await table
+        .mergeInsert("id")
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute([row, { ...row, id: 2 }]);
+      expect(await found()).toBe(2);
+      // `update` stores the same values
+      await table.update({ values: { s: date, ns: date } });
+      expect(await found()).toBe(2);
     });
 
     it("updates arrays containing SQL expressions through values", async () => {
@@ -3490,7 +3562,18 @@ describe("when dealing with blob columns", () => {
       await expect(table.countRows()).resolves.toBe(1);
 
       table.close();
-      const reopened = await db.openTable("external_blobs");
+      const defaultReopened = await db.openTable("external_blobs");
+      const defaultRows = await defaultReopened.query().withRowId().toArray();
+      await expect(
+        defaultReopened.fetchBlobs("payload", [
+          defaultRows[0]._rowid as bigint,
+        ]),
+      ).rejects.toThrow("allow_external_blob_outside_bases");
+      defaultReopened.close();
+
+      const reopened = await db.openTable("external_blobs", undefined, {
+        allowExternalBlobOutsideBases: true,
+      });
       const rows = await reopened.query().withRowId().toArray();
       expect(rows).toHaveLength(1);
       expect(rows[0].payload.blob_uri).toBe(uri);
@@ -3502,7 +3585,7 @@ describe("when dealing with blob columns", () => {
   );
 
   it("applies the external blob opt-in to Arrow table input", async () => {
-    const { table, schema, uri, payload } = await openExternalBlobTable();
+    const { db, table, schema, uri, payload } = await openExternalBlobTable();
     const input = makeArrowTable([{ id: 1n, payload: uri }], { schema });
 
     const result = await table.add(input, {
@@ -3512,7 +3595,16 @@ describe("when dealing with blob columns", () => {
     expect(result.version).toBeGreaterThan(0);
     const rows = await table.query().withRowId().toArray();
     expect(rows[0].payload.blob_uri).toBe(uri);
-    const bytes = await table.fetchBlobs("payload", [rows[0]._rowid as bigint]);
+    await expect(
+      table.fetchBlobs("payload", [rows[0]._rowid as bigint]),
+    ).rejects.toThrow("allow_external_blob_outside_bases");
+
+    const readable = await db.openTable("external_blobs", undefined, {
+      allowExternalBlobOutsideBases: true,
+    });
+    const bytes = await readable.fetchBlobs("payload", [
+      rows[0]._rowid as bigint,
+    ]);
     expect(bytes[0]).toEqual(payload);
   });
 
@@ -3535,7 +3627,9 @@ describe("when dealing with blob columns", () => {
       });
       await table.add(rows.slice(1), { allowExternalBlobOutsideBases: true });
       table.close();
-      const reopened = await db.openTable("ranges");
+      const reopened = await db.openTable("ranges", undefined, {
+        allowExternalBlobOutsideBases: true,
+      });
       const results = await reopened.query().withRowId().toArray();
       results.sort((a, b) => Number(a.id - b.id));
       expect(results[1].payload.position).toBe(BigInt(position));
@@ -3563,7 +3657,9 @@ describe("when dealing with blob columns", () => {
         new Schema([new Field("id", new Int64(), true), legacyBlob("payload")]),
       );
       table.close();
-      const reopened = await db.openTable("legacy_blobs");
+      const reopened = await db.openTable("legacy_blobs", undefined, {
+        allowExternalBlobOutsideBases: true,
+      });
       await expect(
         reopened.add(
           [
@@ -3625,7 +3721,7 @@ describe("when dealing with blob columns", () => {
   });
 
   it("supports progress and overwrite with the external blob opt-in", async () => {
-    const { table, uri, payload } = await openExternalBlobTable();
+    const { db, table, uri, payload } = await openExternalBlobTable();
     await table.add([{ id: 1n, payload: Buffer.from("old") }]);
 
     let resolveFinal!: (progress: import("../lancedb").WriteProgress) => void;
@@ -3658,10 +3754,15 @@ describe("when dealing with blob columns", () => {
       clearTimeout(timeout);
     }
 
-    const rows = await table.query().withRowId().toArray();
+    const readable = await db.openTable("external_blobs", undefined, {
+      allowExternalBlobOutsideBases: true,
+    });
+    const rows = await readable.query().withRowId().toArray();
     expect(rows).toHaveLength(1);
     expect(rows[0].id).toBe(2n);
-    const bytes = await table.fetchBlobs("payload", [rows[0]._rowid as bigint]);
+    const bytes = await readable.fetchBlobs("payload", [
+      rows[0]._rowid as bigint,
+    ]);
     expect(bytes[0]).toEqual(payload);
   });
 

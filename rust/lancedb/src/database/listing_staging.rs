@@ -2246,7 +2246,7 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        if manifest.version == 1 && object_store.has_direct_local_paths() {
+        if manifest.version == 1 && object_store.native_initial_manifest_fsync().is_some() {
             let target_dir = PathBuf::from(lance_io::local::to_local_path(base_path));
             #[cfg(test)]
             test_hooks::pause_before_atomic_v1_commit(&target_dir).await;
@@ -2295,7 +2295,7 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
         transaction_uuid: &str,
         read_version: u64,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        if manifest.version == 1 && object_store.has_direct_local_paths() {
+        if manifest.version == 1 && object_store.native_initial_manifest_fsync().is_some() {
             let target_dir = PathBuf::from(lance_io::local::to_local_path(base_path));
             #[cfg(test)]
             test_hooks::pause_before_atomic_v1_commit(&target_dir).await;
