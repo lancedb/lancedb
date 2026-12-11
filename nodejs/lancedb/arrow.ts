@@ -563,9 +563,18 @@ function listValueLength(value: object): number | undefined {
   return typeof length === "number" ? length : undefined;
 }
 
+/** Arrow 15–20 do not expose the LargeList predicate. */
+function isLargeList(type: DataType): boolean {
+  return (
+    "isLargeList" in DataType &&
+    typeof DataType.isLargeList === "function" &&
+    DataType.isLargeList(type)
+  );
+}
+
 /** True for a list, at any depth, of FixedSizeList. */
 function holdsFixedSizeList(type: DataType): type is List | FixedSizeList {
-  if (!isList(type) && !isFixedSizeList(type)) {
+  if (!isList(type) && !isLargeList(type) && !isFixedSizeList(type)) {
     return false;
   }
   const child = type.children[0].type;

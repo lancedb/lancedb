@@ -1066,6 +1066,57 @@ const hostArrowSupportsViewTypes =
   },
 );
 
+(hostArrowSupportsViewTypes ? it : it.skip)(
+  "rejects vectors in LargeList columns whose length differs from the column",
+  async () => {
+    const tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(tmpDir.name);
+    const vector = new latestArrow.FixedSizeList(
+      3,
+      new latestArrow.Field("item", new latestArrow.Float32(), true),
+    );
+    const list = new latestArrow.LargeList(
+      new latestArrow.Field("item", vector, true),
+    );
+    const nested = new latestArrow.LargeList(
+      new latestArrow.Field("item", list, true),
+    );
+    const valid = [
+      [1, 2, 3],
+      [4, 5, 6],
+    ];
+
+    for (const [name, type, wrap] of [
+      ["large_list", list, (v: number[][]) => v],
+      ["nested_large_list", nested, (v: number[][]) => [v]],
+    ] as const) {
+      const schema = new latestArrow.Schema([
+        new latestArrow.Field("vector", type, true),
+      ]);
+      const table = await db.createTable(name, [{ vector: wrap(valid) }], {
+        schema,
+      });
+      for (const wrong of [
+        [4, 5],
+        [4, 5, 6, 7],
+      ]) {
+        await expect(
+          table.add([
+            { vector: wrap(valid) },
+            { vector: wrap([[1, 2, 3], wrong]) },
+          ]),
+        ).rejects.toThrow(
+          `Expected a vector of length 3 for column 'vector' but found length ${wrong.length} at row 1`,
+        );
+      }
+      expect(await table.countRows()).toBe(1);
+    }
+
+    db.close();
+    tmpDir.removeCallback();
+  },
+);
+
 it("should query documents with LangChain PDF metadata", async () => {
   const tmpDir = tmp.dirSync({ unsafeCleanup: true });
   try {
