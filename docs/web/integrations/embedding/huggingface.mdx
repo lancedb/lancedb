@@ -58,6 +58,11 @@ table.add([{"text": "ColBERT uses token embeddings for late interaction."}])
 results = table.search("How does ColBERT work?").metric("cosine").limit(5).to_list()
 ```
 
+PyLate takes the query and document lengths from the checkpoint. For
+`colbert-ir/colbertv2.0`, queries are 32 tokens and documents are truncated to
+180 tokens. To keep more of longer documents, set `document_length`, such as
+`create(document_length=300)`. `query_length` sets the query length.
+
 For larger datasets, create a multivector index with `metric="cosine"`. See
 [Multivector search](/search/vector-search#simple-example-colbert-embeddings) for
 an example that uses PyLate directly.
