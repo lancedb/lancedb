@@ -136,6 +136,7 @@
 - [DropColumnsResult](interfaces/DropColumnsResult.md)
 - [DropNamespaceOptions](interfaces/DropNamespaceOptions.md)
 - [DropNamespaceResponse](interfaces/DropNamespaceResponse.md)
+- [DropTableOptions](interfaces/DropTableOptions.md)
 - [ExecutableQuery](interfaces/ExecutableQuery.md)
 - [FieldMetadataUpdate](interfaces/FieldMetadataUpdate.md)
 - [FragmentStatistics](interfaces/FragmentStatistics.md)

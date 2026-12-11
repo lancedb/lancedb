@@ -205,6 +205,22 @@ describe("given a connection", () => {
     await db.createTable("test4", [{ id: 1 }, { id: 2 }]);
   });
 
+  it("should throw when dropping a missing table unless ignoreMissing", async () => {
+    await expect(db.dropTable("missing")).rejects.toThrow(
+      "Table 'missing' was not found",
+    );
+    await expect(
+      db.dropTable("missing", [], { ignoreMissing: false }),
+    ).rejects.toThrow("Table 'missing' was not found");
+    await expect(
+      db.dropTable("missing", undefined, { ignoreMissing: true }),
+    ).resolves.toBeUndefined();
+
+    await db.createTable("present", [{ id: 1 }]);
+    await db.dropTable("present", [], { ignoreMissing: true });
+    await expect(db.tableNames()).resolves.toEqual([]);
+  });
+
   it("should return a completed job when dropping a local table", async () => {
     await db.createTable("async-drop", [{ id: 1 }]);
 

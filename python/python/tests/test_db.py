@@ -11,6 +11,7 @@ from datetime import timedelta
 from importlib import resources
 import os
 from types import SimpleNamespace
+import uuid
 
 import lancedb
 import numpy as np
@@ -1062,6 +1063,37 @@ async def test_drop_table_async_connection(tmp_db_async: lancedb.AsyncConnection
     assert await job.status() == "finished"
     assert await job.wait() is None
     assert await tmp_db_async.table_names() == []
+
+
+@pytest.mark.parametrize("storage", ["local", "object_store"])
+def test_drop_missing_table_raises_unless_ignore_missing(tmp_path, storage):
+    # Deleting a prefix that holds nothing succeeds on an object store, so the
+    # in-memory store stands in for S3/GCS/Azure here.
+    uri = str(tmp_path) if storage == "local" else f"memory://{uuid.uuid4().hex}"
+    db = lancedb.connect(uri)
+
+    with pytest.raises(ValueError, match="Table 'missing' was not found"):
+        db.drop_table("missing")
+    with pytest.raises(ValueError, match="Table 'missing' was not found"):
+        db.drop_table("missing", ignore_missing=False)
+    db.drop_table("missing", ignore_missing=True)
+
+    db.create_table("present", data=pa.table({"id": [1]}))
+    db.drop_table("present")
+    with pytest.raises(ValueError, match="Table 'present' was not found"):
+        db.drop_table("present")
+    db.drop_table("present", ignore_missing=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("storage", ["local", "object_store"])
+async def test_drop_missing_table_raises_unless_ignore_missing_async(tmp_path, storage):
+    uri = str(tmp_path) if storage == "local" else f"memory://{uuid.uuid4().hex}"
+    db = await lancedb.connect_async(uri)
+
+    with pytest.raises(ValueError, match="Table 'missing' was not found"):
+        await db.drop_table("missing")
+    await db.drop_table("missing", ignore_missing=True)
 
 
 def test_drop_database(tmp_db: lancedb.DBConnection):

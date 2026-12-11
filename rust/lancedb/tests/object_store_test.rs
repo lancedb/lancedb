@@ -435,3 +435,67 @@ async fn test_concurrent_dynamodb_commit() {
     let row_count = table.count_rows(None).await.unwrap();
     assert_eq!(row_count, 18);
 }
+
+async fn version_count(ddb: &aws_sdk_dynamodb::Client, commit_table: &str) -> i32 {
+    ddb.scan()
+        .table_name(commit_table)
+        .send()
+        .await
+        .unwrap()
+        .count()
+}
+
+/// Removing the S3 objects directly leaves the DynamoDB version records. A later drop
+/// reports the missing table and clears those records so the path can be reused.
+#[tokio::test]
+async fn test_drop_dynamodb_table_with_removed_objects() {
+    let bucket = S3Bucket::new("test-dynamodb-removed").await;
+    let commit_table = DynamoDBCommitTable::new("test_removed_objects").await;
+    let config = aws_config().await;
+    let ddb = aws_sdk_dynamodb::Client::new(&config);
+    let uri = format!("s3+ddb://{}?ddbTableName={}", bucket.0, commit_table.0);
+    let db = lancedb::connect(&uri)
+        .storage_options(CONFIG.iter().cloned())
+        .execute()
+        .await
+        .unwrap();
+    db.create_table("test_table", test_data())
+        .execute()
+        .await
+        .unwrap();
+    assert!(version_count(&ddb, &commit_table.0).await > 0);
+
+    let s3 = S3Client::new(&config);
+    let objects = s3
+        .list_objects_v2()
+        .bucket(&bucket.0)
+        .prefix("test_table.lance/")
+        .send()
+        .await
+        .unwrap()
+        .contents
+        .unwrap_or_default();
+    assert!(!objects.is_empty());
+    for object in objects {
+        s3.delete_object()
+            .bucket(&bucket.0)
+            .key(object.key.unwrap())
+            .send()
+            .await
+            .unwrap();
+    }
+
+    let error = db.drop_table("test_table", &[]).await.unwrap_err();
+    assert!(
+        matches!(error, lancedb::Error::TableNotFound { .. }),
+        "{error:?}"
+    );
+    assert_eq!(version_count(&ddb, &commit_table.0).await, 0);
+
+    let table = db
+        .create_table("test_table", test_data())
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(table.count_rows(None).await.unwrap(), 3);
+}

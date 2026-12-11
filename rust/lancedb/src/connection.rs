@@ -57,10 +57,12 @@ use lance_io::object_store::{
 mod create_secret;
 mod create_table;
 mod create_view;
+mod drop_table;
 
 pub use create_view::CreateViewBuilder;
 
 pub use create_secret::CreateSecretBuilder;
+pub use drop_table::DropTableBuilder;
 
 pub(crate) fn merge_storage_options(
     store_params: &mut ObjectStoreParams,
@@ -1766,13 +1768,25 @@ impl Connection {
 
     /// Drop a table in the database.
     ///
+    /// Returns [`Error::TableNotFound`] if the table does not exist, unless
+    /// [`DropTableBuilder::ignore_missing`] is set.
+    ///
     /// # Arguments
     /// * `name` - The name of the table to drop
     /// * `namespace_path` - The namespace path to drop the table from
-    pub async fn drop_table(&self, name: impl AsRef<str>, namespace_path: &[String]) -> Result<()> {
-        self.internal
-            .drop_table(name.as_ref(), namespace_path)
-            .await
+    ///
+    /// ```
+    /// # async fn example(connection: &lancedb::Connection) -> lancedb::Result<()> {
+    /// connection.drop_table("my_table", &[]).ignore_missing(true).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn drop_table(&self, name: impl AsRef<str>, namespace_path: &[String]) -> DropTableBuilder {
+        DropTableBuilder::new(
+            self.internal.clone(),
+            name.as_ref().to_owned(),
+            namespace_path.to_vec(),
+        )
     }
 
     /// Start dropping a table and return a handle to the cleanup job.
@@ -3391,18 +3405,23 @@ mod tests {
         let tc = new_test_connection().await.unwrap();
         let db = tc.connection;
 
+        let result = db.drop_table("invalid_table", &[]).await;
         if tc.is_remote {
-            // All the typical endpoints such as s3:///, file-object-store:///, etc. treat drop_table
-            // as idempotent.
-            assert!(db.drop_table("invalid_table", &[]).await.is_ok());
+            // A server that predates reporting a missing table answers the drop with success.
+            assert!(
+                matches!(result, Ok(()) | Err(crate::Error::TableNotFound { .. })),
+                "{result:?}"
+            );
         } else {
-            // The behavior of drop_table when using a file:/// endpoint differs from all other
-            // object providers, in that it returns an error when deleting a non-existent table.
-            assert!(matches!(
-                db.drop_table("invalid_table", &[]).await,
-                Err(crate::Error::TableNotFound { .. }),
-            ));
+            assert!(
+                matches!(result, Err(crate::Error::TableNotFound { .. })),
+                "{result:?}"
+            );
         }
+        db.drop_table("invalid_table", &[])
+            .ignore_missing(true)
+            .await
+            .unwrap();
 
         let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
         db.create_empty_table("table1", schema.clone())

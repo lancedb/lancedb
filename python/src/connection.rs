@@ -879,16 +879,21 @@ impl Connection {
         })
     }
 
-    #[pyo3(signature = (name, namespace_path=None))]
+    #[pyo3(signature = (name, namespace_path=None, ignore_missing=false))]
     pub fn drop_table(
         self_: PyRef<'_, Self>,
         name: String,
         namespace_path: Option<Vec<String>>,
+        ignore_missing: bool,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.get_inner()?.clone();
         let ns_path = namespace_path.unwrap_or_default();
         future_into_py(self_.py(), async move {
-            inner.drop_table(name, &ns_path).await.infer_error()
+            inner
+                .drop_table(name, &ns_path)
+                .ignore_missing(ignore_missing)
+                .await
+                .infer_error()
         })
     }
 

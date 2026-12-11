@@ -987,7 +987,12 @@ class DBConnection(EnforceOverrides):
             )
         )
 
-    def drop_table(self, name: str, namespace_path: Optional[List[str]] = None):
+    def drop_table(
+        self,
+        name: str,
+        namespace_path: Optional[List[str]] = None,
+        ignore_missing: bool = False,
+    ):
         """Drop a table from the database.
 
         Parameters
@@ -997,6 +1002,15 @@ class DBConnection(EnforceOverrides):
         namespace_path: List[str], default []
             The namespace to drop the table from.
             Empty list represents root namespace.
+        ignore_missing: bool, default False
+            If True, ignore if the table does not exist. Otherwise a missing
+            table raises ``ValueError``. Older LanceDB Enterprise servers
+            answer a drop of a missing table with success, so against them
+            a missing table is never reported. On an Enterprise cluster that
+            drops tables in the background, dropping a table again while the
+            earlier drop is still cleaning up may succeed. Near the end of the
+            cleanup it reports the table missing instead, even while the
+            cleanup job still reports running.
         """
         if namespace_path is None:
             namespace_path = []
@@ -2651,7 +2665,8 @@ class LanceDBConnection(DBConnection):
         namespace_path: List[str], optional
             The namespace to drop the table from.
         ignore_missing: bool, default False
-            If True, ignore if the table does not exist.
+            If True, ignore if the table does not exist. Otherwise a missing
+            table raises ``ValueError``.
         """
         if namespace_path is None:
             namespace_path = []
@@ -4162,17 +4177,20 @@ class AsyncConnection(object):
             The namespace to drop the table from.
             Empty list represents root namespace.
         ignore_missing: bool, default False
-            If True, ignore if the table does not exist.
+            If True, ignore if the table does not exist. Otherwise a missing
+            table raises ``ValueError``. Older LanceDB Enterprise servers
+            answer a drop of a missing table with success, so against them
+            a missing table is never reported. On an Enterprise cluster that
+            drops tables in the background, dropping a table again while the
+            earlier drop is still cleaning up may succeed. Near the end of the
+            cleanup it reports the table missing instead, even while the
+            cleanup job still reports running.
         """
         if namespace_path is None:
             namespace_path = []
-        try:
-            await self._inner.drop_table(name, namespace_path=namespace_path)
-        except ValueError as e:
-            if not ignore_missing:
-                raise e
-            if f"Table '{name}' was not found" not in str(e):
-                raise e
+        await self._inner.drop_table(
+            name, namespace_path=namespace_path, ignore_missing=ignore_missing
+        )
 
     async def drop_table_async(
         self,

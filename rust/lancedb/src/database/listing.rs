@@ -756,7 +756,11 @@ impl ListingDatabase {
         self.namespace_database.clone()
     }
 
-    async fn drop_tables(&self, names: Vec<String>) -> Result<()> {
+    /// Drop each of `names`. With `ignore_missing`, a name with no table counts as
+    /// dropped, which is what a bulk drop needs when another caller removed a table
+    /// after it was listed, and what a single drop asks for with
+    /// [`Database::drop_table_if_exists`].
+    async fn drop_tables(&self, names: Vec<String>, ignore_missing: bool) -> Result<()> {
         let object_store_params = ObjectStoreParams {
             storage_options_accessor: if self.storage_options.is_empty() {
                 None
@@ -783,6 +787,30 @@ impl ListingDatabase {
             let full_path = self.base_path.clone().join(dir_name.clone());
 
             let dropped: Result<()> = async {
+                // Deleting a prefix that holds nothing succeeds on an object store, so
+                // without this a missing table would only be reported on local disk,
+                // where `remove_dir_all` already fails with `NotFound`. It runs before
+                // anything is deleted, so a listing that fails leaves the table as it was.
+                // A caller that ignores missing tables has no use for the answer, so skips
+                // the listing.
+                if !ignore_missing
+                    && !self.object_store.has_direct_local_paths()
+                    && futures::TryStreamExt::try_next(
+                        &mut self.object_store.list(Some(full_path.clone())),
+                    )
+                    .await?
+                    .is_none()
+                {
+                    // An external manifest store such as DynamoDB can still hold the
+                    // table's versions after its objects were removed, and those would
+                    // shadow a table recreated at the same path.
+                    commit_handler.delete(&full_path).await?;
+                    return Err(Error::TableNotFound {
+                        name: name.clone(),
+                        source: format!("no objects found under {full_path}").into(),
+                    });
+                }
+
                 commit_handler.delete(&full_path).await?;
 
                 self.object_store
@@ -800,8 +828,12 @@ impl ListingDatabase {
             }
             .await;
 
-            if let Err(err) = dropped {
-                first_error.get_or_insert(err);
+            match dropped {
+                Ok(()) => {}
+                Err(Error::TableNotFound { .. }) if ignore_missing => {}
+                Err(err) => {
+                    first_error.get_or_insert(err);
+                }
             }
         }
         first_error.map_or(Ok(()), Err)
@@ -1698,7 +1730,17 @@ impl Database for ListingDatabase {
                 .drop_table(name, namespace_path)
                 .await;
         }
-        self.drop_tables(vec![name.to_string()]).await
+        self.drop_tables(vec![name.to_string()], false).await
+    }
+
+    async fn drop_table_if_exists(&self, name: &str, namespace_path: &[String]) -> Result<()> {
+        if !namespace_path.is_empty() {
+            return self
+                .namespace_database()
+                .drop_table_if_exists(name, namespace_path)
+                .await;
+        }
+        self.drop_tables(vec![name.to_string()], true).await
     }
 
     #[allow(deprecated)]
@@ -1711,7 +1753,7 @@ impl Database for ListingDatabase {
                 .await;
         }
         let tables = self.table_names(TableNamesRequest::default()).await?;
-        self.drop_tables(tables).await
+        self.drop_tables(tables, true).await
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -2175,11 +2217,10 @@ mod tests {
         create_tables(&db, &["a", "b"]).await;
 
         let result = db
-            .drop_tables(vec![
-                "a".to_string(),
-                "missing".to_string(),
-                "b".to_string(),
-            ])
+            .drop_tables(
+                vec!["a".to_string(), "missing".to_string(), "b".to_string()],
+                false,
+            )
             .await;
 
         assert!(
@@ -2190,6 +2231,69 @@ mod tests {
         assert!(
             !tempdir.path().join("b.lance").exists(),
             "the table after the failing name was left behind"
+        );
+    }
+
+    /// A bulk drop treats a table that is already gone as dropped -- another caller may have
+    /// removed it after the listing was read -- on local disk and on an object store alike,
+    /// while still dropping the rest.
+    #[rstest::rstest]
+    #[case::local_disk(None)]
+    #[case::object_store(Some(format!("memory:///drop-vanished-{}", uuid::Uuid::new_v4())))]
+    #[tokio::test]
+    async fn test_bulk_drop_skips_a_table_that_is_already_gone(#[case] uri: Option<String>) {
+        let tempdir = tempdir().unwrap();
+        let uri = uri.unwrap_or_else(|| tempdir.path().to_str().unwrap().to_string());
+        let db = setup_database_at(&uri).await;
+        create_tables(&db, &["a", "b"]).await;
+
+        db.drop_tables(
+            vec!["a".to_string(), "vanished".to_string(), "b".to_string()],
+            true,
+        )
+        .await
+        .unwrap();
+
+        #[allow(deprecated)]
+        let remaining = db.table_names(TableNamesRequest::default()).await.unwrap();
+        assert!(remaining.is_empty(), "{remaining:?}");
+        db.drop_all_tables(&[]).await.unwrap();
+    }
+
+    /// A missing table is reported the same way on local disk and on an object store, where
+    /// deleting a prefix that holds nothing would otherwise succeed.
+    #[rstest::rstest]
+    #[case::local_disk(None)]
+    #[case::object_store(Some(format!("memory:///drop-missing-{}", uuid::Uuid::new_v4())))]
+    #[tokio::test]
+    async fn test_drop_missing_table_reports_table_not_found(#[case] uri: Option<String>) {
+        let tempdir = tempdir().unwrap();
+        let uri = uri.unwrap_or_else(|| tempdir.path().to_str().unwrap().to_string());
+        let db = setup_database_at(&uri).await;
+
+        let result = db.drop_table("missing", &[]).await;
+        assert!(
+            matches!(&result, Err(Error::TableNotFound { name, .. }) if name == "missing"),
+            "{result:?}"
+        );
+
+        create_tables(&db, &["present"]).await;
+        db.drop_table("present", &[]).await.unwrap();
+        let result = db.drop_table("present", &[]).await;
+        assert!(
+            matches!(&result, Err(Error::TableNotFound { name, .. }) if name == "present"),
+            "a second drop of the same table must report it missing: {result:?}"
+        );
+
+        let conn = crate::connect(&uri).execute().await.unwrap();
+        conn.drop_table("missing", &[])
+            .ignore_missing(true)
+            .await
+            .unwrap();
+        let result = conn.drop_table("missing", &[]).ignore_missing(false).await;
+        assert!(
+            matches!(result, Err(Error::TableNotFound { .. })),
+            "{result:?}"
         );
     }
 

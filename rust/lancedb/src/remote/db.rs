@@ -523,8 +523,16 @@ impl<S: HttpSend> RemoteDatabase<S> {
         let identifier = build_table_identifier(name, namespace_path)?;
         let req = self.client.post(&format!("/v1/table/{}/drop/", identifier));
         let (request_id, resp) = self.client.send(req).await?;
-        let resp = self.client.check_response(&request_id, resp).await?;
-        Ok((request_id, resp))
+        match self.client.check_response(&request_id, resp).await {
+            Ok(resp) => Ok((request_id, resp)),
+            Err(err) if is_table_not_found(&err) => Err(Error::TableNotFound {
+                name: name.to_string(),
+                source: Box::new(err),
+            }),
+            // Other failures, a missing namespace's 404 among them, say nothing about the
+            // table, so `ignore_missing` cannot hide them.
+            Err(err) => Err(err),
+        }
     }
 
     /// Collect the tables of a namespace in name order, for `table_names`.
@@ -686,6 +694,18 @@ fn build_namespace_identifier(namespace: &[String]) -> Result<String> {
 fn build_property_graph_identifier(name: &str, namespace: &[String]) -> Result<String> {
     validate_property_graph_name(name)?;
     build_compound_identifier(name, namespace)
+}
+
+/// The `x-lancedb-error-code` the server sends when the table named by a request does not exist.
+const TABLE_NOT_FOUND_ERROR_CODE: &str = "table_not_found";
+
+/// Whether the server reported that the requested table does not exist.
+fn is_table_not_found(error: &Error) -> bool {
+    error.status_code() == Some(StatusCode::NOT_FOUND)
+        && error
+            .remote_error_metadata()
+            .and_then(|metadata| metadata.error_code.as_deref())
+            == Some(TABLE_NOT_FOUND_ERROR_CODE)
 }
 
 #[derive(serde::Deserialize)]
@@ -1838,7 +1858,8 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
             .await?;
 
         for table in tables {
-            self.drop_table(&table, namespace_path).await?;
+            // Another caller may have dropped a listed table since the listing was read.
+            self.drop_table_if_exists(&table, namespace_path).await?;
         }
 
         Ok(())
@@ -3354,7 +3375,209 @@ mod tests {
             http::Response::builder().status(200).body("").unwrap()
         });
         conn.drop_table("table1", &[]).await.unwrap();
-        // NOTE: the API will return 200 even if the table does not exist. So we shouldn't expect 404.
+    }
+
+    /// The response the server sends when the table to drop does not exist.
+    fn table_not_found_response() -> http::Response<&'static str> {
+        http::Response::builder()
+            .status(404)
+            .header("content-type", "application/json")
+            .header("x-lancedb-error-code", "table_not_found")
+            .body(r#"{"code":4,"error":"Table 'missing' was not found"}"#)
+            .unwrap()
+    }
+
+    fn drop_missing_table_connection(drop_calls: Arc<AtomicUsize>) -> Connection {
+        Connection::new_with_handler(move |request| {
+            assert_eq!(request.method(), &reqwest::Method::POST);
+            assert!(request.url().path().ends_with("/drop/"));
+            drop_calls.fetch_add(1, Ordering::SeqCst);
+            table_not_found_response()
+        })
+    }
+
+    #[tokio::test]
+    async fn test_drop_missing_table_reports_table_not_found() {
+        let drop_calls = Arc::new(AtomicUsize::new(0));
+        let conn = drop_missing_table_connection(drop_calls.clone());
+
+        let error = conn.drop_table("missing", &[]).await.unwrap_err();
+        assert!(
+            matches!(&error, Error::TableNotFound { name, .. } if name == "missing"),
+            "{error:?}"
+        );
+        assert_eq!(error.status_code(), Some(http::StatusCode::NOT_FOUND));
+
+        let error = conn
+            .drop_table("missing", &["ns1".to_string()])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::TableNotFound { name, .. } if name == "missing"),
+            "{error:?}"
+        );
+
+        let error = conn.drop_table_async("missing", &[]).await.err().unwrap();
+        assert!(matches!(error, Error::TableNotFound { .. }), "{error:?}");
+        assert_eq!(drop_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn test_drop_missing_table_ignore_missing() {
+        let drop_calls = Arc::new(AtomicUsize::new(0));
+        let conn = drop_missing_table_connection(drop_calls.clone());
+
+        conn.drop_table("missing", &[])
+            .ignore_missing(true)
+            .await
+            .unwrap();
+        conn.drop_table("missing", &["ns1".to_string()])
+            .ignore_missing(true)
+            .execute()
+            .await
+            .unwrap();
+        // The request is still sent: the server decides whether the table exists.
+        assert_eq!(drop_calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// A server that predates reporting missing tables answers 200; that stays a success
+    /// whatever `ignore_missing` says.
+    #[tokio::test]
+    async fn test_drop_table_old_server_answers_200_for_missing_table() {
+        let conn = Connection::new_with_handler(|_| {
+            http::Response::builder().status(200).body("{}").unwrap()
+        });
+        conn.drop_table("missing", &[]).await.unwrap();
+        conn.drop_table("missing", &[])
+            .ignore_missing(true)
+            .await
+            .unwrap();
+    }
+
+    /// `ignore_missing` only swallows a missing table, never another failure.
+    #[tokio::test]
+    async fn test_drop_table_ignore_missing_keeps_other_errors() {
+        for status in [400, 403, 500] {
+            let conn = Connection::new_with_handler(move |_| {
+                http::Response::builder()
+                    .status(status)
+                    .body("nope")
+                    .unwrap()
+            });
+            let error = conn
+                .drop_table("t", &[])
+                .ignore_missing(true)
+                .await
+                .unwrap_err();
+            assert!(!matches!(error, Error::TableNotFound { .. }), "{error:?}");
+        }
+    }
+
+    /// A 404 without the table-not-found error code, such as a missing namespace or a route
+    /// the server does not have, is not a missing table, so `ignore_missing` keeps it.
+    #[tokio::test]
+    async fn test_drop_table_unrelated_404_is_not_table_not_found() {
+        // A missing namespace carries body code 4 on older servers and 1 (`NamespaceNotFound`)
+        // on newer ones. Only the `x-lancedb-error-code` header marks a missing table.
+        let responses: [fn() -> http::Response<&'static str>; 4] = [
+            || {
+                http::Response::builder()
+                    .status(404)
+                    .header("content-type", "application/json")
+                    .body(
+                        r#"{"code":4,"error":"Namespace \"ns1\" not found","error_code":"not_found","resource":{"kind":"namespace","name":"ns1","namespace_path":[]}}"#,
+                    )
+                    .unwrap()
+            },
+            || {
+                http::Response::builder()
+                    .status(404)
+                    .header("content-type", "application/json")
+                    .body(
+                        r#"{"code":1,"error":"Namespace \"ns1\" not found","error_code":"not_found","resource":{"kind":"namespace","name":"ns1","namespace_path":[]}}"#,
+                    )
+                    .unwrap()
+            },
+            || {
+                http::Response::builder()
+                    .status(404)
+                    .header("x-lancedb-error-code", "reference_not_found")
+                    .body(r#"{"code":4,"error":"Reference was not found"}"#)
+                    .unwrap()
+            },
+            || http::Response::builder().status(404).body("").unwrap(),
+        ];
+        for response in responses {
+            let conn = Connection::new_with_handler(move |_| response());
+            for ignore_missing in [false, true] {
+                let error = conn
+                    .drop_table("t", &["ns1".to_string()])
+                    .ignore_missing(ignore_missing)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(
+                        error,
+                        Error::Http {
+                            status_code: Some(http::StatusCode::NOT_FOUND),
+                            ..
+                        }
+                    ),
+                    "{error:?}"
+                );
+            }
+        }
+    }
+
+    /// A table dropped by another caller after the listing was read does not stop the
+    /// remaining tables from being dropped.
+    #[tokio::test]
+    async fn test_drop_all_tables_skips_a_table_dropped_since_listing() {
+        let dropped_paths = Arc::new(Mutex::new(Vec::new()));
+        let dropped_paths_in_handler = Arc::clone(&dropped_paths);
+        let conn = Connection::new_with_handler(move |request| match request.url().path() {
+            "/v1/table/" => http::Response::builder()
+                .status(200)
+                .body(r#"{"tables":["table1","table2"]}"#)
+                .unwrap(),
+            path @ ("/v1/table/table1/drop/" | "/v1/table/table2/drop/") => {
+                dropped_paths_in_handler
+                    .lock()
+                    .unwrap()
+                    .push(path.to_string());
+                if path == "/v1/table/table1/drop/" {
+                    table_not_found_response()
+                } else {
+                    http::Response::builder().status(200).body("").unwrap()
+                }
+            }
+            path => panic!("unexpected request path: {path}"),
+        });
+
+        conn.drop_all_tables(&[]).await.unwrap();
+
+        assert_eq!(
+            *dropped_paths.lock().unwrap(),
+            vec!["/v1/table/table1/drop/", "/v1/table/table2/drop/"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_drop_all_tables_still_reports_other_drop_errors() {
+        let conn = Connection::new_with_handler(move |request| match request.url().path() {
+            "/v1/table/" => http::Response::builder()
+                .status(200)
+                .body(r#"{"tables":["table1","table2"]}"#)
+                .unwrap(),
+            "/v1/table/table1/drop/" => http::Response::builder()
+                .status(403)
+                .body("forbidden")
+                .unwrap(),
+            path => panic!("unexpected request path: {path}"),
+        });
+
+        let error = conn.drop_all_tables(&[]).await.unwrap_err();
+        assert_eq!(error.status_code(), Some(http::StatusCode::FORBIDDEN));
     }
 
     #[tokio::test]

@@ -2015,6 +2015,74 @@ async def test_remote_drop_all_tables(method, kwargs, list_path, table_prefix):
     assert requests == expected_requests * 2
 
 
+@pytest.mark.parametrize("namespace_path", [None, ["team"]])
+@pytest.mark.asyncio
+async def test_remote_drop_missing_table(namespace_path):
+    requests = []
+    table_identifier = "$".join((namespace_path or []) + ["missing"])
+
+    def handler(request):
+        requests.append((request.command, request.path))
+        send_table_not_found(request)
+
+    with mock_lancedb_connection(handler) as db:
+        with pytest.raises(TableNotFoundError, match="Table 'missing' was not found"):
+            db.drop_table("missing", namespace_path=namespace_path)
+        with pytest.raises(TableNotFoundError):
+            db.drop_table("missing", namespace_path, False)
+        db.drop_table("missing", namespace_path=namespace_path, ignore_missing=True)
+
+    async with mock_lancedb_connection_async(handler) as db:
+        with pytest.raises(TableNotFoundError, match="Table 'missing' was not found"):
+            await db.drop_table("missing", namespace_path=namespace_path)
+        await db.drop_table(
+            "missing", namespace_path=namespace_path, ignore_missing=True
+        )
+
+    assert requests == [("POST", f"/v1/table/{table_identifier}/drop/")] * 5
+
+
+@pytest.mark.asyncio
+async def test_remote_drop_missing_table_on_older_server():
+    """A server that predates reporting missing tables answers 200."""
+
+    def handler(request):
+        assert request.command == "POST"
+        send_json(request, {})
+
+    with mock_lancedb_connection(handler) as db:
+        db.drop_table("missing")
+        db.drop_table("missing", ignore_missing=True)
+
+    async with mock_lancedb_connection_async(handler) as db:
+        await db.drop_table("missing")
+        await db.drop_table("missing", ignore_missing=True)
+
+
+def test_remote_drop_table_ignore_missing_keeps_other_errors():
+    def handler(request):
+        send_json(request, {"error": "denied"}, status=403)
+
+    with mock_lancedb_connection(handler) as db:
+        with pytest.raises(Exception) as excinfo:
+            db.drop_table("t", ignore_missing=True)
+    assert not isinstance(excinfo.value, TableNotFoundError)
+
+
+def test_remote_drop_table_unrelated_404_is_not_a_missing_table():
+    """A 404 without the table-not-found code, such as a missing namespace."""
+
+    def handler(request):
+        send_json(request, {"code": 1, "error": "Namespace 'team' not found"}, 404)
+
+    with mock_lancedb_connection(handler) as db:
+        for ignore_missing in (False, True):
+            with pytest.raises(HttpError) as excinfo:
+                db.drop_table("t", ["team"], ignore_missing=ignore_missing)
+            assert excinfo.value.status_code == 404
+            assert not isinstance(excinfo.value, TableNotFoundError)
+
+
 def test_table_to_pandas_not_supported():
     def handler(request):
         if request.path == "/v1/table/test/create/?mode=create":
@@ -4270,6 +4338,17 @@ def lsm_test_table(lsm_handler):
 def read_json_body(request):
     content_len = int(request.headers.get("Content-Length"))
     return json.loads(request.rfile.read(content_len))
+
+
+def send_table_not_found(request):
+    """Answer the way the server does when the requested table does not exist."""
+    request.send_response(404)
+    request.send_header("Content-Type", "application/json")
+    request.send_header("x-lancedb-error-code", "table_not_found")
+    request.end_headers()
+    request.wfile.write(
+        json.dumps({"code": 4, "error": "Table 'missing' was not found"}).encode()
+    )
 
 
 def send_json(request, payload, status=200):

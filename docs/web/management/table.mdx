@@ -397,20 +397,39 @@ deployment stores its catalog. See
 <CodeGroup>
 ```python Python icon="python"
 db.drop_table("documents")
+db.drop_table("documents", ignore_missing=True)
 job = db.drop_table_async("documents")
 db.drop_all_tables()
 ```
 
 ```typescript TypeScript icon="square-js"
 await db.dropTable("documents");
+await db.dropTable("documents", [], { ignoreMissing: true });
 const job = await db.dropTableAsync("documents");
 await db.dropAllTables();
 ```
 
+```rust Rust icon="rust"
+db.drop_table("documents", &[]).await?;
+db.drop_table("documents", &[]).ignore_missing(true).await?;
+let job = db.drop_table_async("documents", &[]).await?;
+db.drop_all_tables(&[]).await?;
+```
+
 ```sql SQL
-DROP TABLE documents
+DROP TABLE documents;
+DROP TABLE IF EXISTS documents;
 ```
 </CodeGroup>
+
+Dropping a table that does not exist raises an error. Pass `ignore_missing=True`
+(`{ ignoreMissing: true }` in TypeScript, `.ignore_missing(true)` in Rust), or use
+`DROP TABLE IF EXISTS` in SQL, to skip a missing table instead. Older Enterprise
+servers report success for a missing table, so against them the error never comes
+and the option has no effect. On an Enterprise cluster that drops tables in the
+background, dropping a table again while the earlier drop is still cleaning up
+may succeed. Near the end of the cleanup it reports the table missing instead,
+even while the cleanup job still reports running.
 
 <Warning>
 Dropping removes the table and **every version of it**.

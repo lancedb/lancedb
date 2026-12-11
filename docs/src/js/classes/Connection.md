@@ -520,10 +520,21 @@ Any properties returned by
 ### dropTable()
 
 ```ts
-abstract dropTable(name, namespacePath?): Promise<void>
+abstract dropTable(
+   name,
+   namespacePath?,
+   options?): Promise<void>
 ```
 
 Drop an existing table.
+
+Throws if the table does not exist, unless `options.ignoreMissing` is set.
+Older LanceDB Enterprise servers answer a drop of a missing table with
+success, so against them a missing table is never reported. On an
+Enterprise cluster that drops tables in the background, dropping a table
+again while the earlier drop is still cleaning up may succeed. Near the end of
+the cleanup it reports the table missing instead, even while the cleanup job
+still reports running.
 
 #### Parameters
 
@@ -532,6 +543,9 @@ Drop an existing table.
 
 * **namespacePath?**: `string`[]
     The namespace path of the table (defaults to root namespace).
+
+* **options?**: `Partial`&lt;[`DropTableOptions`](../interfaces/DropTableOptions.md)&gt;
+    Additional options.
 
 #### Returns
 

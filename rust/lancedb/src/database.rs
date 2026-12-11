@@ -987,6 +987,13 @@ pub trait Database:
     ) -> Result<()>;
     /// Drop a table in the database
     async fn drop_table(&self, name: &str, namespace_path: &[String]) -> Result<()>;
+    /// Drop a table, succeeding when it does not exist.
+    async fn drop_table_if_exists(&self, name: &str, namespace_path: &[String]) -> Result<()> {
+        match self.drop_table(name, namespace_path).await {
+            Err(crate::Error::TableNotFound { .. }) => Ok(()),
+            result => result,
+        }
+    }
     /// Start dropping a table and return a handle to the cleanup job.
     ///
     /// Backends without asynchronous cleanup complete the drop before

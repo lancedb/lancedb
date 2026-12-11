@@ -566,7 +566,10 @@ class Connection(object):
         self, name: str, namespace_path: Optional[List[str]] = None
     ) -> Job: ...
     async def drop_table(
-        self, name: str, namespace_path: Optional[List[str]] = None
+        self,
+        name: str,
+        namespace_path: Optional[List[str]] = None,
+        ignore_missing: bool = False,
     ) -> None: ...
     async def drop_table_async(
         self, name: str, namespace_path: Optional[List[str]] = None

@@ -1229,6 +1229,15 @@ class TestNamespaceConnection:
         assert table.namespace == [destination_namespace]
         assert table.to_arrow().equals(data)
 
+    def test_drop_missing_table_through_namespace(self):
+        db = lancedb.connect_namespace("dir", {"root": self.temp_dir})
+        db.create_namespace(["test_ns"])
+
+        with pytest.raises(ValueError, match="Table 'missing' was not found"):
+            db.drop_table("missing", namespace_path=["test_ns"])
+        db.drop_table("missing", namespace_path=["test_ns"], ignore_missing=True)
+        db.drop_table("missing", ignore_missing=True)
+
     def test_drop_all_tables(self):
         """Test dropping all tables through namespace."""
         db = lancedb.connect_namespace("dir", {"root": self.temp_dir})
@@ -1751,6 +1760,14 @@ class TestAsyncNamespaceConnection:
         # Verify namespace no longer exists
         namespaces = (await db.list_namespaces()).namespaces
         assert len(namespaces) == 0
+
+    async def test_drop_missing_table_async(self):
+        db = lancedb.connect_namespace_async("dir", {"root": self.temp_dir})
+        await db.create_namespace(["test_ns"])
+
+        with pytest.raises(ValueError, match="Table 'missing' was not found"):
+            await db.drop_table("missing", namespace_path=["test_ns"])
+        await db.drop_table("missing", ["test_ns"], ignore_missing=True)
 
     async def test_drop_all_tables_async(self):
         """Test dropping all tables asynchronously through namespace."""

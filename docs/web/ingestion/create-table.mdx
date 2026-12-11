@@ -352,11 +352,11 @@ Use the `drop_table()` method on the database to remove a table.
 Dropping a table removes the table object. Deleting rows keeps the table and
 changes its contents; retained versions and cleanup are described in
 [Garbage Collection](/maintenance/cleanup).
-On a local database, dropping a table that does not exist raises an error; in
-Python, pass `ignore_missing=True` to suppress it. A deployment may report
-success instead, depending on how it stores its catalog, so do not rely on the
-error to tell you a table was missing. Python's deployment connection does not
-take `ignore_missing`.
+Dropping a table that does not exist raises an error. Pass
+`ignore_missing=True` in Python, `{ ignoreMissing: true }` in TypeScript, or
+`.ignore_missing(true)` in Rust to suppress it. Older Enterprise servers report
+success for a missing table, so against them the error never comes and the
+option has no effect. See [Drop a table](/management/table#drop).
 
 <span id="verify"></span>
 
