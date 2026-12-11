@@ -865,6 +865,28 @@ impl ListingDatabase {
         if matches!(&request.mode, CreateTableMode::Overwrite) {
             write_params.mode = WriteMode::Overwrite;
         }
+        let derived_location = request.location.is_none();
+        let table_under_db_root = derived_location
+            || request.location.as_deref().is_some_and(|location| {
+                lance_io::object_store::storage_prefix_match(
+                    &self.uri,
+                    location,
+                    write_params
+                        .store_params
+                        .as_ref()
+                        .and_then(|o| o.storage_options()),
+                )
+                .ok()
+                .flatten()
+                .is_some()
+            });
+        if table_under_db_root {
+            write_params
+                .base_store_params
+                .get_or_insert_with(HashMap::new)
+                .entry(self.uri.clone())
+                .or_insert_with(|| write_params.store_params.clone().unwrap_or_default());
+        }
 
         write_params.session = Some(self.session.clone());
 
@@ -895,6 +917,7 @@ impl ListingDatabase {
                     location,
                     namespace_client: None,
                     managed_versioning: None,
+                    base_store_params: HashMap::new(),
                 };
                 let req = (callback)(req);
                 let table = self.open_table(req).await?;
@@ -915,6 +938,120 @@ impl ListingDatabase {
                 Ok(table)
             }
         }
+    }
+
+    async fn open_table_with_extra_base_store_params(
+        &self,
+        mut request: OpenTableRequest,
+        extra_base_store_params: HashMap<String, ObjectStoreParams>,
+    ) -> Result<Arc<dyn BaseTable>> {
+        if !request.namespace_path.is_empty() {
+            return self.namespace_database().open_table(request).await;
+        }
+        let derived_location = request.location.is_none();
+        // Use provided location if available, otherwise derive from table name
+        let table_uri = match request.location.clone() {
+            Some(location) => location,
+            None => self.table_uri(&request.name)?,
+        };
+
+        // Only modify the storage options if we actually have something to
+        // inherit. There is a difference between storage_options=None and
+        // storage_options=Some({}). Using storage_options=None will cause the
+        // connection's session store registry to be used. Supplying Some({})
+        // will cause a new connection to be created, and that connection will
+        // be dropped from the cache when python GCs the table object, which
+        // confounds reuse across tables.
+        if !self.storage_options.is_empty() || self.storage_options_provider.is_some() {
+            let store_params = request
+                .lance_read_params
+                .get_or_insert_with(Default::default)
+                .store_options
+                .get_or_insert_with(Default::default);
+            let mut storage_options = store_params.storage_options().cloned().unwrap_or_default();
+            if !self.storage_options.is_empty() {
+                self.inherit_storage_options(&mut storage_options);
+            }
+            // Preserve request-level provider if no connection-level provider exists
+            let request_provider = store_params
+                .storage_options_accessor
+                .as_ref()
+                .and_then(|a| a.provider().cloned());
+            let provider = self.storage_options_provider.clone().or(request_provider);
+            let accessor = if let Some(provider) = provider {
+                StorageOptionsAccessor::with_initial_and_provider(storage_options, provider)
+            } else {
+                StorageOptionsAccessor::with_static_options(storage_options)
+            };
+            store_params.storage_options_accessor = Some(Arc::new(accessor));
+        }
+
+        // Some ReadParams are exposed in the OpenTableBuilder, but we also
+        // let the user provide their own ReadParams.
+        //
+        // If we have a user provided ReadParams use that
+        // If we don't then start with the default ReadParams and customize it with
+        // the options from the OpenTableBuilder
+        let mut read_params = request.lance_read_params.unwrap_or_else(|| {
+            let mut default_params = ReadParams::default();
+            if let Some(index_cache_size) = request.index_cache_size {
+                #[allow(deprecated)]
+                default_params.index_cache_size(index_cache_size as usize);
+            }
+            default_params
+        });
+        read_params.session(self.session.clone());
+
+        let table_under_db_root = derived_location
+            || lance_io::object_store::storage_prefix_match(
+                &self.uri,
+                &table_uri,
+                read_params
+                    .store_options
+                    .as_ref()
+                    .and_then(|o| o.storage_options()),
+            )
+            .ok()
+            .flatten()
+            .is_some();
+        let mut base_store_params = if table_under_db_root {
+            HashMap::from([(
+                self.uri.clone(),
+                read_params.store_options.clone().unwrap_or_default(),
+            )])
+        } else {
+            HashMap::new()
+        };
+        base_store_params.extend(request.base_store_params);
+        for (prefix, params) in extra_base_store_params {
+            base_store_params.entry(prefix).or_insert(params);
+        }
+
+        let native_table = match NativeTable::open_with_base_store_params(
+            &table_uri,
+            &request.name,
+            request.namespace_path,
+            self.store_wrapper.clone(),
+            Some(read_params),
+            self.read_consistency_interval,
+            request.namespace_client,
+            HashSet::new(), // listing database doesn't support server-side queries
+            request.managed_versioning, // Pass through managed_versioning from request
+            base_store_params,
+        )
+        .await
+        {
+            Ok(table) => Arc::new(table),
+            Err(Error::TableNotFound { name, source }) if derived_location => {
+                let source: BoxError = match self.lance_dataset_path_hint() {
+                    Some(hint) => Box::new(TableNotFoundHint::new(hint, source)),
+                    None => source,
+                };
+                return Err(Error::TableNotFound { name, source });
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(native_table)
     }
 }
 
@@ -1157,12 +1294,20 @@ impl Database for ListingDatabase {
         validate_table_name(&request.target_table_name)?;
 
         let storage_params = ObjectStoreParams {
-            storage_options_accessor: if self.storage_options.is_empty() {
-                None
+            storage_options_accessor: if !self.storage_options.is_empty()
+                || self.storage_options_provider.is_some()
+            {
+                Some(Arc::new(match self.storage_options_provider.clone() {
+                    Some(provider) => StorageOptionsAccessor::with_initial_and_provider(
+                        self.storage_options.clone(),
+                        provider,
+                    ),
+                    None => {
+                        StorageOptionsAccessor::with_static_options(self.storage_options.clone())
+                    }
+                }))
             } else {
-                Some(Arc::new(StorageOptionsAccessor::with_static_options(
-                    self.storage_options.clone(),
-                )))
+                None
             },
             ..Default::default()
         };
@@ -1172,12 +1317,24 @@ impl Database for ListingDatabase {
             ..Default::default()
         };
 
+        let db_store_params = read_params.store_options.clone().unwrap_or_default();
+        let request_source_under_db = lance_io::object_store::storage_prefix_match(
+            &self.uri,
+            &request.source_uri,
+            db_store_params.storage_options(),
+        )
+        .ok()
+        .flatten()
+        .is_some();
         let target_uri = self.table_uri(&request.target_table_name)?;
-        let exists = match DatasetBuilder::from_uri(&target_uri)
+        let mut target_check = DatasetBuilder::from_uri(&target_uri)
             .with_read_params(read_params.clone())
-            .load()
-            .await
-        {
+            .with_base_store_params(&self.uri, db_store_params.clone());
+        if !request_source_under_db {
+            target_check = target_check
+                .with_base_store_params(&request.source_uri, ObjectStoreParams::default());
+        }
+        let exists = match target_check.load().await {
             Ok(_) if !request.exist_ok => {
                 return Err(Error::TableAlreadyExists {
                     name: request.target_table_name,
@@ -1188,9 +1345,23 @@ impl Database for ListingDatabase {
             Err(err) => return Err(err.into()),
         };
 
+        let mut granted_source_uri = request.source_uri.clone();
+
         if !exists {
-            let mut source_dataset = DatasetBuilder::from_uri(&request.source_uri)
-                .with_read_params(read_params.clone())
+            // Never forward the destination database's storage options/credentials
+            // when opening an external clone source outside this database root.
+            let source_builder = if request_source_under_db {
+                DatasetBuilder::from_uri(&request.source_uri)
+                    .with_read_params(read_params.clone())
+                    .with_base_store_params(&self.uri, db_store_params.clone())
+            } else {
+                DatasetBuilder::from_uri(&request.source_uri).with_read_params(ReadParams {
+                    store_options: Some(ObjectStoreParams::default()),
+                    session: Some(self.session.clone()),
+                    ..Default::default()
+                })
+            };
+            let mut source_dataset = source_builder
                 .load()
                 .await
                 .map_err(|e| -> Error { e.into() })?;
@@ -1203,6 +1374,7 @@ impl Database for ListingDatabase {
                     message: "Cannot specify both source_version and source_tag".to_string(),
                 }),
             }?;
+            granted_source_uri = source_dataset.uri().to_owned();
 
             match source_dataset
                 .shallow_clone(&target_uri, version_ref, Some(storage_params))
@@ -1214,100 +1386,38 @@ impl Database for ListingDatabase {
             }
         }
 
-        self.open_table(OpenTableRequest {
-            name: request.target_table_name,
-            namespace_path: request.target_namespace_path,
-            index_cache_size: None,
-            lance_read_params: None,
-            location: Some(target_uri),
-            namespace_client: request.namespace_client,
-            managed_versioning: None,
-        })
+        let source_under_db = lance_io::object_store::storage_prefix_match(
+            &self.uri,
+            &granted_source_uri,
+            db_store_params.storage_options(),
+        )
+        .ok()
+        .flatten()
+        .is_some();
+        let mut extra_base_store_params = HashMap::new();
+        if !source_under_db {
+            extra_base_store_params.insert(granted_source_uri, ObjectStoreParams::default());
+        }
+
+        self.open_table_with_extra_base_store_params(
+            OpenTableRequest {
+                name: request.target_table_name,
+                namespace_path: request.target_namespace_path,
+                index_cache_size: None,
+                lance_read_params: None,
+                location: None,
+                namespace_client: request.namespace_client,
+                managed_versioning: None,
+                base_store_params: HashMap::new(),
+            },
+            extra_base_store_params,
+        )
         .await
     }
 
-    async fn open_table(&self, mut request: OpenTableRequest) -> Result<Arc<dyn BaseTable>> {
-        if !request.namespace_path.is_empty() {
-            return self.namespace_database().open_table(request).await;
-        }
-        let derived_location = request.location.is_none();
-        // Use provided location if available, otherwise derive from table name
-        let table_uri = match request.location.clone() {
-            Some(location) => location,
-            None => self.table_uri(&request.name)?,
-        };
-
-        // Only modify the storage options if we actually have something to
-        // inherit. There is a difference between storage_options=None and
-        // storage_options=Some({}). Using storage_options=None will cause the
-        // connection's session store registry to be used. Supplying Some({})
-        // will cause a new connection to be created, and that connection will
-        // be dropped from the cache when python GCs the table object, which
-        // confounds reuse across tables.
-        if !self.storage_options.is_empty() || self.storage_options_provider.is_some() {
-            let store_params = request
-                .lance_read_params
-                .get_or_insert_with(Default::default)
-                .store_options
-                .get_or_insert_with(Default::default);
-            let mut storage_options = store_params.storage_options().cloned().unwrap_or_default();
-            if !self.storage_options.is_empty() {
-                self.inherit_storage_options(&mut storage_options);
-            }
-            // Preserve request-level provider if no connection-level provider exists
-            let request_provider = store_params
-                .storage_options_accessor
-                .as_ref()
-                .and_then(|a| a.provider().cloned());
-            let provider = self.storage_options_provider.clone().or(request_provider);
-            let accessor = if let Some(provider) = provider {
-                StorageOptionsAccessor::with_initial_and_provider(storage_options, provider)
-            } else {
-                StorageOptionsAccessor::with_static_options(storage_options)
-            };
-            store_params.storage_options_accessor = Some(Arc::new(accessor));
-        }
-
-        // Some ReadParams are exposed in the OpenTableBuilder, but we also
-        // let the user provide their own ReadParams.
-        //
-        // If we have a user provided ReadParams use that
-        // If we don't then start with the default ReadParams and customize it with
-        // the options from the OpenTableBuilder
-        let mut read_params = request.lance_read_params.unwrap_or_else(|| {
-            let mut default_params = ReadParams::default();
-            if let Some(index_cache_size) = request.index_cache_size {
-                #[allow(deprecated)]
-                default_params.index_cache_size(index_cache_size as usize);
-            }
-            default_params
-        });
-        read_params.session(self.session.clone());
-
-        let native_table = match NativeTable::open_with_params(
-            &table_uri,
-            &request.name,
-            request.namespace_path,
-            self.store_wrapper.clone(),
-            Some(read_params),
-            self.read_consistency_interval,
-            request.namespace_client,
-            HashSet::new(), // listing database doesn't support server-side queries
-            request.managed_versioning, // Pass through managed_versioning from request
-        )
-        .await
-        {
-            Ok(table) => Arc::new(table),
-            Err(Error::TableNotFound { name, source }) if derived_location => {
-                let source: BoxError = match self.lance_dataset_path_hint() {
-                    Some(hint) => Box::new(TableNotFoundHint::new(hint, source)),
-                    None => source,
-                };
-                return Err(Error::TableNotFound { name, source });
-            }
-            Err(error) => return Err(error),
-        };
-        Ok(native_table)
+    async fn open_table(&self, request: OpenTableRequest) -> Result<Arc<dyn BaseTable>> {
+        self.open_table_with_extra_base_store_params(request, HashMap::new())
+            .await
     }
 
     async fn rename_table(
@@ -1893,6 +2003,7 @@ mod tests {
                     location: None,
                     namespace_client: None,
                     managed_versioning: None,
+                    base_store_params: HashMap::new(),
                 })
                 .await;
 
@@ -1923,6 +2034,7 @@ mod tests {
                 location: None,
                 namespace_client: None,
                 managed_versioning: None,
+                base_store_params: HashMap::new(),
             })
             .await
             .unwrap_err();
@@ -1966,6 +2078,7 @@ mod tests {
                 location: Some(dataset_path.to_str().unwrap().to_string()),
                 namespace_client: None,
                 managed_versioning: None,
+                base_store_params: HashMap::new(),
             })
             .await
             .unwrap();
@@ -1981,6 +2094,7 @@ mod tests {
                 location: Some(missing_path.to_str().unwrap().to_string()),
                 namespace_client: None,
                 managed_versioning: None,
+                base_store_params: HashMap::new(),
             })
             .await
             .unwrap_err();
@@ -2167,6 +2281,7 @@ mod tests {
                 location: None,
                 namespace_client: None,
                 managed_versioning: None,
+                base_store_params: HashMap::new(),
             })
         }))
         .await
@@ -2222,6 +2337,7 @@ mod tests {
             location: None,
             namespace_client: None,
             managed_versioning: None,
+            base_store_params: HashMap::new(),
         })
         .await
         .unwrap();
@@ -2284,6 +2400,7 @@ mod tests {
                     location: None,
                     namespace_client: None,
                     managed_versioning: None,
+                    base_store_params: HashMap::new(),
                 })
                 .await
                 .unwrap();
@@ -2367,6 +2484,7 @@ mod tests {
                 location: None,
                 namespace_client: None,
                 managed_versioning: None,
+                base_store_params: HashMap::new(),
             })
             .await
             .unwrap();
@@ -3708,6 +3826,7 @@ mod tests {
                 location: None,
                 namespace_client: None,
                 managed_versioning: None,
+                base_store_params: HashMap::new(),
             })
             .await
             .unwrap();
@@ -3745,5 +3864,416 @@ mod tests {
             .await
             .unwrap();
         assert!(post_drop.tables.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_clone_table_cross_store_isolates_destination_storage_options() {
+        #[derive(Debug)]
+        struct SpySourceStoreProvider {
+            inner: Arc<dyn lance_io::object_store::ObjectStoreProvider>,
+            observed_options: Arc<std::sync::Mutex<Vec<HashMap<String, String>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl lance_io::object_store::ObjectStoreProvider for SpySourceStoreProvider {
+            async fn new_store(
+                &self,
+                base_path: url::Url,
+                params: &ObjectStoreParams,
+            ) -> lance::Result<lance_io::object_store::ObjectStore> {
+                self.observed_options
+                    .lock()
+                    .unwrap()
+                    .push(params.storage_options().cloned().unwrap_or_default());
+                self.inner.new_store(base_path, params).await
+            }
+
+            fn extract_path(&self, url: &url::Url) -> lance::Result<object_store::path::Path> {
+                self.inner.extract_path(url)
+            }
+
+            fn calculate_object_store_prefix(
+                &self,
+                url: &url::Url,
+                storage_options: Option<&HashMap<String, String>>,
+            ) -> lance::Result<String> {
+                self.inner
+                    .calculate_object_store_prefix(url, storage_options)
+            }
+        }
+
+        let observed_options = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let make_session = || {
+            let registry = lance_io::object_store::ObjectStoreRegistry::default();
+            let base_provider = registry
+                .get_provider("shared-memory")
+                .expect("shared-memory provider should be registered");
+            registry.insert(
+                "spy-source",
+                Arc::new(SpySourceStoreProvider {
+                    inner: base_provider,
+                    observed_options: observed_options.clone(),
+                }),
+            );
+            Arc::new(lance::session::Session::new(0, 0, Arc::new(registry)))
+        };
+
+        let source_root = format!("spy-source://clone-src-{}", uuid::Uuid::new_v4());
+        let source_db = ListingDatabase::connect_with_options(&ConnectRequest {
+            uri: source_root,
+            #[cfg(feature = "remote")]
+            client_config: Default::default(),
+            options: HashMap::new(),
+            namespace_client_properties: Default::default(),
+            manifest_enabled: false,
+            read_consistency_interval: None,
+            session: Some(make_session()),
+        })
+        .await
+        .unwrap();
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![10, 20, 30]))])
+                .unwrap();
+        source_db
+            .create_table(CreateTableRequest {
+                name: "source".to_string(),
+                namespace_path: vec![],
+                data: Box::new(batch),
+                mode: CreateTableMode::Create,
+                write_options: Default::default(),
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        let source_uri = source_db.table_uri("source").unwrap();
+
+        // Clear setup reads and give dest_db a fresh session so clone_table must
+        // instantiate the spy-source store rather than reusing source_db's cache.
+        observed_options.lock().unwrap().clear();
+
+        let dest_dir = tempdir().unwrap();
+        let dest_uri = format!("file://{}", dest_dir.path().to_str().unwrap());
+        let dest_options = HashMap::from([(
+            "aws_secret_access_key".to_string(),
+            "dest-secret-must-not-leak".to_string(),
+        )]);
+        let dest_db = ListingDatabase::connect_with_options(&ConnectRequest {
+            uri: dest_uri,
+            #[cfg(feature = "remote")]
+            client_config: Default::default(),
+            options: dest_options,
+            namespace_client_properties: Default::default(),
+            manifest_enabled: false,
+            read_consistency_interval: None,
+            session: Some(make_session()),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            dest_db
+                .storage_options
+                .get("aws_secret_access_key")
+                .map(String::as_str),
+            Some("dest-secret-must-not-leak"),
+            "destination database must retain test storage options so leak assertions are effective"
+        );
+
+        let cloned = dest_db
+            .clone_table(CloneTableRequest {
+                exist_ok: false,
+                target_table_name: "cloned".to_string(),
+                target_namespace_path: vec![],
+                source_uri: source_uri.clone(),
+                source_version: None,
+                source_tag: None,
+                is_shallow: true,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(cloned.count_rows(None).await.unwrap(), 3);
+
+        // exist_ok reopen of the cross-store clone must also succeed without
+        // forwarding destination storage options to the external source.
+        let cloned_again = dest_db
+            .clone_table(CloneTableRequest {
+                exist_ok: true,
+                target_table_name: "cloned".to_string(),
+                target_namespace_path: vec![],
+                source_uri,
+                source_version: None,
+                source_tag: None,
+                is_shallow: true,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(cloned_again.count_rows(None).await.unwrap(), 3);
+
+        let recorded = observed_options.lock().unwrap().clone();
+        assert!(
+            !recorded.is_empty(),
+            "expected spy-source provider to be invoked during clone"
+        );
+        for opts in recorded.iter() {
+            assert!(
+                !opts.contains_key("aws_secret_access_key"),
+                "destination storage options must not leak to external clone source: {opts:?}"
+            );
+        }
+
+        // ListingDatabase::open_table only authorizes the database root, so an
+        // external clone source must fail closed without explicit base grants.
+        let reopen_err = dest_db
+            .open_table(OpenTableRequest {
+                name: "cloned".to_string(),
+                namespace_path: vec![],
+                index_cache_size: None,
+                lance_read_params: None,
+                location: None,
+                namespace_client: None,
+                managed_versioning: None,
+                base_store_params: HashMap::new(),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(reopen_err, Error::InvalidInput { ref message } if message.contains("base_store_params")),
+            "open_table must not implicitly grant external bases: {reopen_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_listing_same_db_clone_reopen_overwrite_and_outside_location_isolation() {
+        let (_dir, db) = setup_database().await;
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch1 =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1, 2]))])
+                .unwrap();
+        db.create_table(CreateTableRequest {
+            name: "source".to_string(),
+            namespace_path: vec![],
+            data: Box::new(batch1),
+            mode: CreateTableMode::Create,
+            write_options: Default::default(),
+            location: None,
+            namespace_client: None,
+        })
+        .await
+        .unwrap();
+        let source_uri = db.table_uri("source").unwrap();
+
+        db.clone_table(CloneTableRequest {
+            exist_ok: false,
+            target_table_name: "cloned".to_string(),
+            target_namespace_path: vec![],
+            source_uri: source_uri.clone(),
+            source_version: None,
+            source_tag: None,
+            is_shallow: true,
+            namespace_client: None,
+        })
+        .await
+        .unwrap();
+
+        // Same-DB shallow clone reopens cleanly via ListingDatabase::open_table.
+        let reopened = db
+            .open_table(OpenTableRequest {
+                name: "cloned".to_string(),
+                namespace_path: vec![],
+                index_cache_size: None,
+                lance_read_params: None,
+                location: None,
+                namespace_client: None,
+                managed_versioning: None,
+                base_store_params: HashMap::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(reopened.count_rows(None).await.unwrap(), 2);
+
+        // Chained same-DB shallow clone (source -> cloned -> chained_clone) must
+        // authorize self.uri when loading `cloned` as the clone source.
+        let cloned_uri = db.table_uri("cloned").unwrap();
+        let chained = db
+            .clone_table(CloneTableRequest {
+                exist_ok: false,
+                target_table_name: "chained_clone".to_string(),
+                target_namespace_path: vec![],
+                source_uri: cloned_uri,
+                source_version: None,
+                source_tag: None,
+                is_shallow: true,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(chained.count_rows(None).await.unwrap(), 2);
+        let chained_reopened = db
+            .open_table(OpenTableRequest {
+                name: "chained_clone".to_string(),
+                namespace_path: vec![],
+                index_cache_size: None,
+                lance_read_params: None,
+                location: None,
+                namespace_client: None,
+                managed_versioning: None,
+                base_store_params: HashMap::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(chained_reopened.count_rows(None).await.unwrap(), 2);
+
+        // Duplicate Create must report TableAlreadyExists (not missing
+        // base_store_params), and ExistOk must open the existing same-DB clone
+        // while still enforcing schema equality.
+        let dup_batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![99]))])
+                .unwrap();
+        let dup_err = db
+            .create_table(CreateTableRequest {
+                name: "cloned".to_string(),
+                namespace_path: vec![],
+                data: Box::new(dup_batch.clone()),
+                mode: CreateTableMode::Create,
+                write_options: Default::default(),
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(dup_err, Error::TableAlreadyExists { .. }),
+            "expected TableAlreadyExists on existing same-DB clone, got {dup_err:?}"
+        );
+
+        let exist_ok_table = db
+            .create_table(CreateTableRequest {
+                name: "cloned".to_string(),
+                namespace_path: vec![],
+                data: Box::new(dup_batch),
+                mode: CreateTableMode::exist_ok(|req| req),
+                write_options: Default::default(),
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(exist_ok_table.count_rows(None).await.unwrap(), 2);
+
+        let wrong_schema = Arc::new(Schema::new(vec![Field::new(
+            "label",
+            DataType::Utf8,
+            false,
+        )]));
+        let wrong_batch = RecordBatch::try_new(
+            wrong_schema,
+            vec![Arc::new(StringArray::from(vec!["mismatch"]))],
+        )
+        .unwrap();
+        let exist_ok_mismatch = db
+            .create_table(CreateTableRequest {
+                name: "cloned".to_string(),
+                namespace_path: vec![],
+                data: Box::new(wrong_batch),
+                mode: CreateTableMode::exist_ok(|req| req),
+                write_options: Default::default(),
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(exist_ok_mismatch, Error::Schema { .. }),
+            "ExistOk must still reject mismatched schema on existing same-DB clone: {exist_ok_mismatch:?}"
+        );
+
+        // Overwrite on the same-DB shallow clone must authorize self.uri and
+        // remain reopenable afterwards.
+        let batch2 =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![10, 20, 30]))])
+                .unwrap();
+        db.create_table(CreateTableRequest {
+            name: "cloned".to_string(),
+            namespace_path: vec![],
+            data: Box::new(batch2),
+            mode: CreateTableMode::Overwrite,
+            write_options: Default::default(),
+            location: None,
+            namespace_client: None,
+        })
+        .await
+        .unwrap();
+        let reopened_after_overwrite = db
+            .open_table(OpenTableRequest {
+                name: "cloned".to_string(),
+                namespace_path: vec![],
+                index_cache_size: None,
+                lance_read_params: None,
+                location: None,
+                namespace_client: None,
+                managed_versioning: None,
+                base_store_params: HashMap::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(reopened_after_overwrite.count_rows(None).await.unwrap(), 3);
+
+        // A table located OUTSIDE db.uri that shallow-clones `source` (inside
+        // db.uri) must NOT receive an implicit `self.uri` grant when opened via
+        // an explicit outside `location`.
+        let outside_dir = tempdir().unwrap();
+        let outside_uri = outside_dir
+            .path()
+            .join("outside.lance")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let mut source_ds = DatasetBuilder::from_uri(&source_uri).load().await.unwrap();
+        let source_version = source_ds.version().version;
+        source_ds
+            .shallow_clone(
+                &outside_uri,
+                lance::dataset::refs::Ref::Version(None, Some(source_version)),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let outside_err = db
+            .open_table(OpenTableRequest {
+                name: "outside".to_string(),
+                namespace_path: vec![],
+                index_cache_size: None,
+                lance_read_params: None,
+                location: Some(outside_uri.clone()),
+                namespace_client: None,
+                managed_versioning: None,
+                base_store_params: HashMap::new(),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(outside_err, Error::InvalidInput { ref message } if message.contains("base_store_params")),
+            "explicit location outside database root must not inherit db root grant: {outside_err:?}"
+        );
+
+        let granted_outside = db
+            .open_table(OpenTableRequest {
+                name: "outside".to_string(),
+                namespace_path: vec![],
+                index_cache_size: None,
+                lance_read_params: None,
+                location: Some(outside_uri),
+                namespace_client: None,
+                managed_versioning: None,
+                base_store_params: HashMap::from([(source_uri, ObjectStoreParams::default())]),
+            })
+            .await
+            .unwrap();
+        assert_eq!(granted_outside.count_rows(None).await.unwrap(), 2);
     }
 }

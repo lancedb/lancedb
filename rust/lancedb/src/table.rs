@@ -69,7 +69,8 @@ use crate::job::Job;
 use crate::query::{IntoQueryVector, Query, QueryExecutionOptions, TakeQuery, VectorQuery};
 use crate::table::datafusion::insert::InsertExec;
 use crate::utils::{
-    PatchReadParam, PatchWriteParam, public_fts_field_path_by_id, resolve_arrow_field_path,
+    PatchReadParam, PatchStoreParam, PatchWriteParam, public_fts_field_path_by_id,
+    resolve_arrow_field_path,
 };
 
 use self::dataset::DatasetConsistencyWrapper;
@@ -3992,6 +3993,41 @@ impl NativeTable {
         version: u64,
         params: ReadParams,
     ) -> Result<Self> {
+        Self::open_at_version_with_base_store_params(uri, name, version, params, HashMap::new())
+            .await
+    }
+
+    /// Open a native table at a retained version with explicit external base grants.
+    ///
+    /// ```
+    /// use std::collections::HashMap;
+    /// use lance_io::object_store::ObjectStoreParams;
+    /// use lancedb::table::{BaseTable, NativeTable};
+    ///
+    /// # async fn count_snapshot(
+    /// #     uri: &str,
+    /// #     version: u64,
+    /// #     base_uri: String,
+    /// # ) -> lancedb::Result<usize> {
+    /// let base_store_params = HashMap::from([(base_uri, ObjectStoreParams::default())]);
+    /// let table = NativeTable::open_at_version_with_base_store_params(
+    ///     uri,
+    ///     "events",
+    ///     version,
+    ///     Default::default(),
+    ///     base_store_params,
+    /// )
+    /// .await?;
+    /// table.count_rows(None).await
+    /// # }
+    /// ```
+    pub async fn open_at_version_with_base_store_params(
+        uri: &str,
+        name: &str,
+        version: u64,
+        params: ReadParams,
+        base_store_params: HashMap<String, ObjectStoreParams>,
+    ) -> Result<Self> {
         Self::open_native(
             uri,
             name,
@@ -4003,6 +4039,7 @@ impl NativeTable {
             HashSet::new(),
             None,
             Some(version),
+            base_store_params,
         )
         .await
     }
@@ -4035,6 +4072,59 @@ impl NativeTable {
         pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
         managed_versioning: Option<bool>,
     ) -> Result<Self> {
+        Self::open_with_base_store_params(
+            uri,
+            name,
+            namespace,
+            write_store_wrapper,
+            params,
+            read_consistency_interval,
+            namespace_client,
+            pushdown_operations,
+            managed_versioning,
+            HashMap::new(),
+        )
+        .await
+    }
+
+    /// Opens an existing Table with explicit external base grants.
+    ///
+    /// ```
+    /// use std::collections::{HashMap, HashSet};
+    /// use lance_io::object_store::ObjectStoreParams;
+    /// use lancedb::table::{BaseTable, NativeTable};
+    ///
+    /// # async fn open_clone(uri: &str, source_uri: String) -> lancedb::Result<usize> {
+    /// let base_store_params = HashMap::from([(source_uri, ObjectStoreParams::default())]);
+    /// let table = NativeTable::open_with_base_store_params(
+    ///     uri,
+    ///     "cloned",
+    ///     Vec::new(),
+    ///     None,
+    ///     None,
+    ///     None,
+    ///     None,
+    ///     HashSet::new(),
+    ///     None,
+    ///     base_store_params,
+    /// )
+    /// .await?;
+    /// table.count_rows(None).await
+    /// # }
+    /// ```
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_with_base_store_params(
+        uri: &str,
+        name: &str,
+        namespace: Vec<String>,
+        write_store_wrapper: Option<Arc<dyn WrappingObjectStore>>,
+        params: Option<ReadParams>,
+        read_consistency_interval: Option<std::time::Duration>,
+        namespace_client: Option<Arc<dyn LanceNamespace>>,
+        pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
+        managed_versioning: Option<bool>,
+        base_store_params: HashMap<String, ObjectStoreParams>,
+    ) -> Result<Self> {
         Self::open_native(
             uri,
             name,
@@ -4046,6 +4136,7 @@ impl NativeTable {
             pushdown_operations,
             managed_versioning,
             None,
+            base_store_params,
         )
         .await
     }
@@ -4062,9 +4153,10 @@ impl NativeTable {
         pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
         managed_versioning: Option<bool>,
         version: Option<u64>,
+        base_store_params: HashMap<String, ObjectStoreParams>,
     ) -> Result<Self> {
         let params = params.unwrap_or_default();
-        let mut params = match write_store_wrapper {
+        let mut params = match write_store_wrapper.clone() {
             Some(wrapper) => params.patch_with_store_wrapper(wrapper)?,
             None => params,
         };
@@ -4126,6 +4218,15 @@ impl NativeTable {
         }
 
         let mut builder = DatasetBuilder::from_uri(uri).with_read_params(params);
+        for (base_path, store_params) in base_store_params {
+            let store_params = match write_store_wrapper.clone() {
+                Some(wrapper) => Some(store_params)
+                    .patch_with_store_wrapper(wrapper)?
+                    .expect("patching Some(ObjectStoreParams) returns Some"),
+                None => store_params,
+            };
+            builder = builder.with_base_store_params(base_path, store_params);
+        }
         if let Some(version) = version {
             builder = builder.with_version(version);
         }
@@ -4326,6 +4427,33 @@ impl NativeTable {
         pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
         session: Option<Arc<lance::session::Session>>,
     ) -> Result<Self> {
+        Self::open_from_namespace_with_base_store_params(
+            namespace_client,
+            name,
+            namespace,
+            write_store_wrapper,
+            params,
+            read_consistency_interval,
+            pushdown_operations,
+            session,
+            HashMap::new(),
+        )
+        .await
+    }
+
+    /// Opens a table from a Lance namespace with explicit external base grants.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_from_namespace_with_base_store_params(
+        namespace_client: Arc<dyn LanceNamespace>,
+        name: &str,
+        namespace: Vec<String>,
+        write_store_wrapper: Option<Arc<dyn WrappingObjectStore>>,
+        params: Option<ReadParams>,
+        read_consistency_interval: Option<std::time::Duration>,
+        pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
+        session: Option<Arc<lance::session::Session>>,
+        base_store_params: HashMap<String, ObjectStoreParams>,
+    ) -> Result<Self> {
         let mut params = params.unwrap_or_default();
 
         // Set the session in read params
@@ -4455,6 +4583,15 @@ impl NativeTable {
         };
         if let Some(store_options) = store_options {
             builder = builder.with_store_params(store_options);
+        }
+        for (base_path, store_params) in base_store_params {
+            let store_params = match write_store_wrapper.clone() {
+                Some(wrapper) => Some(store_params)
+                    .patch_with_store_wrapper(wrapper)?
+                    .expect("patching Some(ObjectStoreParams) returns Some"),
+                None => store_params,
+            };
+            builder = builder.with_base_store_params(base_path, store_params);
         }
 
         let dataset = builder
@@ -6249,6 +6386,154 @@ mod tests {
                 ("token".into(), "namespace".into()),
             ])),
         );
+    }
+
+    #[tokio::test]
+    async fn native_table_open_with_base_store_params_authorizes_external_base() {
+        #[derive(Debug)]
+        struct RecordingStoreWrapper {
+            wrapped_prefixes: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl WrappingObjectStore for RecordingStoreWrapper {
+            fn wrap(
+                &self,
+                store_prefix: &str,
+                original: Arc<dyn object_store::ObjectStore>,
+            ) -> Arc<dyn object_store::ObjectStore> {
+                self.wrapped_prefixes
+                    .lock()
+                    .unwrap()
+                    .push(store_prefix.to_string());
+                original
+            }
+
+            fn wrap_paginated(
+                &self,
+                _store_prefix: &str,
+                original: Arc<dyn object_store::list::PaginatedListStore>,
+            ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+                Some(original)
+            }
+        }
+
+        let source_root = format!("shared-memory://native-base-src-{}", uuid::Uuid::new_v4());
+        let target_dir = tempdir().unwrap();
+        let source_db = connect(&source_root).execute().await.unwrap();
+        let batch = make_test_batches();
+        let expected_rows = batch.num_rows();
+        let source_table = source_db
+            .create_table("source", batch)
+            .execute()
+            .await
+            .unwrap();
+        let source_uri = source_table.uri().await.unwrap();
+        let target_uri = target_dir
+            .path()
+            .join("cloned.lance")
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let mut source_ds = DatasetBuilder::from_uri(&source_uri).load().await.unwrap();
+        let source_version = source_ds.version().version;
+        source_ds
+            .shallow_clone(
+                &target_uri,
+                lance::dataset::refs::Ref::Version(None, Some(source_version)),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let open_err = NativeTable::open_with_params(
+            &target_uri,
+            "cloned",
+            vec![],
+            None,
+            None,
+            None,
+            None,
+            HashSet::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(open_err, Error::InvalidInput { ref message } if message.contains("base_store_params")),
+            "expected missing base_store_params error, got {open_err:?}"
+        );
+
+        let open_ver_err =
+            NativeTable::open_at_version(&target_uri, "cloned", 1, ReadParams::default())
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(open_ver_err, Error::InvalidInput { ref message } if message.contains("base_store_params")),
+            "expected missing base_store_params error, got {open_ver_err:?}"
+        );
+
+        let wrapped_prefixes = Arc::new(Mutex::new(Vec::new()));
+        let wrapper: Arc<dyn WrappingObjectStore> = Arc::new(RecordingStoreWrapper {
+            wrapped_prefixes: wrapped_prefixes.clone(),
+        });
+        let grants = HashMap::from([(source_uri.clone(), ObjectStoreParams::default())]);
+        let table = NativeTable::open_with_base_store_params(
+            &target_uri,
+            "cloned",
+            vec![],
+            Some(wrapper),
+            None,
+            None,
+            None,
+            HashSet::new(),
+            None,
+            grants.clone(),
+        )
+        .await
+        .unwrap();
+        let scanned_batches: Vec<_> = table
+            .query(
+                &AnyQuery::Query(Default::default()),
+                QueryExecutionOptions::default(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let scanned_rows: usize = scanned_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(scanned_rows, expected_rows);
+        let prefixes = wrapped_prefixes.lock().unwrap().clone();
+        assert!(
+            prefixes.iter().any(|prefix| prefix.starts_with("file"))
+                && prefixes
+                    .iter()
+                    .any(|prefix| prefix.starts_with("shared-memory")),
+            "write_store_wrapper must wrap both the table store and authorized external base store: {prefixes:?}"
+        );
+
+        let snapshot = NativeTable::open_at_version_with_base_store_params(
+            &target_uri,
+            "cloned",
+            1,
+            ReadParams::default(),
+            grants,
+        )
+        .await
+        .unwrap();
+        let snapshot_batches: Vec<_> = snapshot
+            .query(
+                &AnyQuery::Query(Default::default()),
+                QueryExecutionOptions::default(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let snapshot_rows: usize = snapshot_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(snapshot_rows, expected_rows);
     }
 
     #[rstest::rstest]

@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use lance::dataset::ReadParams;
+use lance_io::object_store::ObjectStoreParams;
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
     CreateNamespaceRequest, CreateNamespaceResponse, DescribeNamespaceRequest,
@@ -81,6 +82,9 @@ pub struct OpenTableRequest {
     /// When Some(true), the table will use namespace-managed commits instead of local commits.
     /// When None and namespace_client is provided, the value will be fetched from the namespace.
     pub managed_versioning: Option<bool>,
+    /// Explicit external storage prefix grants and independent store parameters
+    /// for shallow clones or multi-base tables.
+    pub base_store_params: HashMap<String, ObjectStoreParams>,
 }
 
 impl std::fmt::Debug for OpenTableRequest {
@@ -93,6 +97,10 @@ impl std::fmt::Debug for OpenTableRequest {
             .field("location", &self.location)
             .field("namespace_client", &self.namespace_client)
             .field("managed_versioning", &self.managed_versioning)
+            .field(
+                "base_store_params",
+                &self.base_store_params.keys().collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -643,6 +651,7 @@ pub trait Database:
                     location: None,
                     namespace_client: None,
                     managed_versioning: None,
+                    base_store_params: HashMap::new(),
                 })
                 .await
             else {

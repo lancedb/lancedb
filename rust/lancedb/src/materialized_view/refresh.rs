@@ -318,6 +318,7 @@ async fn open_source(view: &Table, definition: &MaterializedViewDefinition) -> R
             location: None,
             namespace_client: None,
             managed_versioning: None,
+            base_store_params: Default::default(),
         })
         .await?;
     let native = source.as_native().ok_or_else(|| Error::NotSupported {

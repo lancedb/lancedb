@@ -1617,6 +1617,7 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
                             location: None,
                             namespace_client: None,
                             managed_versioning: None,
+                            base_store_params: HashMap::new(),
                         };
                         let req = (callback)(req);
                         let table = self.open_table(req).await?;
@@ -1720,6 +1721,7 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
             ("location", request.location.is_some()),
             ("namespace_client", request.namespace_client.is_some()),
             ("managed_versioning", request.managed_versioning.is_some()),
+            ("base_store_params", !request.base_store_params.is_empty()),
         ] {
             if provided {
                 return Err(Error::NotSupported {

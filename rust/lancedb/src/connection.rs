@@ -11,6 +11,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use lance::dataset::ReadParams;
 use lance::dataset::refs::MAIN_BRANCH;
+use lance_io::object_store::ObjectStoreParams;
 use lance_namespace::models::{
     CreateNamespaceRequest, CreateNamespaceResponse, DescribeNamespaceRequest,
     DescribeNamespaceResponse, DropNamespaceRequest, DropNamespaceResponse, ListNamespacesRequest,
@@ -254,6 +255,7 @@ impl OpenTableBuilder {
                 location: None,
                 namespace_client: None,
                 managed_versioning: None,
+                base_store_params: HashMap::new(),
             },
             embedding_registry,
             source_collect_threshold_bytes:
@@ -291,6 +293,50 @@ impl OpenTableBuilder {
     /// If set, these will take precedence over any overlapping `OpenTableOptions` options
     pub fn lance_read_params(mut self, params: ReadParams) -> Self {
         self.request.lance_read_params = Some(params);
+        self
+    }
+
+    /// Authorize an external storage prefix and its independent store parameters
+    /// when opening a shallow clone or multi-base table.
+    ///
+    /// LanceDB Enterprise connections reject this parameter with [`Error::NotSupported`].
+    pub fn with_base_store_params(
+        mut self,
+        base_path: impl Into<String>,
+        store_params: ObjectStoreParams,
+    ) -> Self {
+        self.request
+            .base_store_params
+            .insert(base_path.into(), store_params);
+        self
+    }
+
+    /// Authorize multiple external storage prefixes and their independent store
+    /// parameters when opening a shallow clone or multi-base table.
+    ///
+    /// LanceDB Enterprise connections reject this parameter with [`Error::NotSupported`].
+    pub fn base_store_params(
+        mut self,
+        base_store_params: impl IntoIterator<Item = (impl Into<String>, ObjectStoreParams)>,
+    ) -> Self {
+        self.request.base_store_params.extend(
+            base_store_params
+                .into_iter()
+                .map(|(prefix, params)| (prefix.into(), params)),
+        );
+        self
+    }
+
+    /// Allow reading unregistered External Blob references (`base_id = 0`) and
+    /// ungranted storage bases from trusted legacy tables.
+    ///
+    /// Prefer [`Self::with_base_store_params`] for tables with registered storage bases.
+    /// LanceDB Enterprise connections reject this parameter with [`Error::NotSupported`].
+    pub fn allow_external_blob_outside_bases(mut self, allow: bool) -> Self {
+        self.request
+            .lance_read_params
+            .get_or_insert_with(Default::default)
+            .allow_external_blob_outside_bases = allow;
         self
     }
 
