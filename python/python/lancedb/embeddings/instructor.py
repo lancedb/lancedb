@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
-from typing import List
+from typing import List, Optional
 
 import numpy as np
 
@@ -15,7 +15,9 @@ from .utils import TEXT, weak_lru
 @register("instructor")
 class InstructorEmbeddingFunction(TextEmbeddingFunction):
     """
-    An embedding function that uses the InstructorEmbedding library. Instructor models
+    An embedding function for Instructor models, run with sentence-transformers (2.4
+    or later). Each text is embedded with an instruction, which is prepended to the
+    text and left out of the pooling. Instructor models
     support multi-task learning, and can be used for a variety of tasks, including
     text classification, sentence similarity, and document retrieval. If you want to
     calculate customized embeddings for specific sentences, you may follow the unified
@@ -101,35 +103,43 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
 
     @weak_lru(maxsize=1)
     def ndims(self):
-        return len(self.generate_embeddings([[self.source_instruction, "foo"]])[0])
+        return len(self.generate_embeddings(["foo"])[0])
 
     def compute_query_embeddings(self, query: str, *args, **kwargs) -> List[np.array]:
-        return self.generate_embeddings([[self.query_instruction, query]])
+        return self.generate_embeddings([query], instruction=self.query_instruction)
 
     def compute_source_embeddings(self, texts: TEXT, *args, **kwargs) -> List[np.array]:
         texts = self.sanitize_input(texts)
-        texts_formatted = [[self.source_instruction, text] for text in texts]
-        return self.generate_embeddings(texts_formatted)
+        return self.generate_embeddings(texts, instruction=self.source_instruction)
 
-    def generate_embeddings(self, texts: List) -> List:
+    def generate_embeddings(
+        self, texts: List[str], instruction: Optional[str] = None
+    ) -> List:
+        if instruction is None:
+            instruction = self.source_instruction
         model = self.get_model()
+        # As in InstructorEmbedding, the instruction is joined to the stripped text
+        # with no separator.
         res = model.encode(
-            texts,
+            [text.strip() for text in texts],
+            prompt=instruction,
             batch_size=self.batch_size,
             show_progress_bar=self.show_progress_bar,
             normalize_embeddings=self.normalize_embeddings,
-            device=self.device,
         ).tolist()
         return res
 
     @weak_lru(maxsize=1)
     def get_model(self):
-        instructor_embedding = attempt_import_or_raise(
-            "InstructorEmbedding", "InstructorEmbedding"
+        sentence_transformers = attempt_import_or_raise(
+            "sentence_transformers", "sentence-transformers"
         )
         torch = attempt_import_or_raise("torch", "torch")
 
-        model = instructor_embedding.INSTRUCTOR(self.name)
+        model = sentence_transformers.SentenceTransformer(self.name, device=self.device)
+        # Instructor models pool only the text's tokens. sentence-transformers sets
+        # this itself only for the hkunlp/instructor-{base,large,xl} names.
+        model.set_pooling_include_prompt(False)
         if self.quantize:
             if (
                 "qnnpack" in torch.backends.quantized.supported_engines
