@@ -249,6 +249,7 @@ impl Connection {
     /// - buf: The buffer containing the IPC file.
     ///
     #[napi(catch_unwind)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_table(
         &self,
         name: String,
@@ -256,6 +257,7 @@ impl Connection {
         mode: String,
         namespace_path: Option<Vec<String>>,
         storage_options: Option<HashMap<String, String>>,
+        allow_external_blob_outside_bases: Option<bool>,
     ) -> napi::Result<Table> {
         let batches = ipc_file_to_batches(buf.to_vec())
             .map_err(|e| napi::Error::from_reason(format!("Failed to read IPC file: {}", e)))?;
@@ -268,6 +270,9 @@ impl Connection {
             for (key, value) in storage_options {
                 builder = builder.storage_option(key, value);
             }
+        }
+        if allow_external_blob_outside_bases == Some(true) {
+            builder = builder.allow_external_blob_outside_bases(true);
         }
         let tbl = builder.execute().await.default_error()?;
         Ok(Table::new(tbl))

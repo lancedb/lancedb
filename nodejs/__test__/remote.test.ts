@@ -818,6 +818,12 @@ describe("remote connection", () => {
         const table = await db.openTable("items");
 
         await expect(
+          db.createTable("new_items", [{ id: 1n }], {
+            allowExternalBlobOutsideBases: true,
+          }),
+        ).rejects.toThrow("only supported in LanceDB Embedded");
+
+        await expect(
           table.add([{ id: 1n }], {
             allowExternalBlobOutsideBases: true,
           }),

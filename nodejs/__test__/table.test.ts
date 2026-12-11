@@ -3939,6 +3939,69 @@ describe("when dealing with blob columns", () => {
     await expect(table.countRows()).resolves.toBe(0);
   });
 
+  it("supports allowExternalBlobOutsideBases in createTable and rejects it in createEmptyTable", async () => {
+    const tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field("id", new Int64(), true),
+      blob("payload"),
+    ]);
+    const externalDir = tmp.dirSync({ unsafeCleanup: true });
+    const payload = new Uint8Array([9, 8, 7, 6]);
+    const filePath = path.join(externalDir.name, "created.bin");
+    fs.writeFileSync(filePath, payload);
+    const uri = pathToFileURL(filePath).toString();
+
+    await expect(
+      db.createEmptyTable("empty_external", schema, {
+        allowExternalBlobOutsideBases: true,
+      }),
+    ).rejects.toThrow("allowExternalBlobOutsideBases");
+
+    await expect(
+      db.createTable("rejected_default", [{ id: 1n, payload: uri }], {
+        schema,
+      }),
+    ).rejects.toThrow("allow_external_blob_outside_bases");
+
+    await expect(
+      db.createTable("rejected_false", [{ id: 1n, payload: uri }], {
+        schema,
+        allowExternalBlobOutsideBases: false,
+      }),
+    ).rejects.toThrow("allow_external_blob_outside_bases");
+
+    const created = await db.createTable(
+      "allowed_created",
+      [{ id: 1n, payload: uri }],
+      {
+        schema,
+        allowExternalBlobOutsideBases: true,
+      },
+    );
+    await expect(created.countRows()).resolves.toBe(1);
+    created.close();
+
+    const defaultReopened = await db.openTable("allowed_created");
+    const defaultRows = await defaultReopened.query().withRowId().toArray();
+    await expect(
+      defaultReopened.fetchBlobs("payload", [defaultRows[0]._rowid as bigint]),
+    ).rejects.toThrow("allow_external_blob_outside_bases");
+    defaultReopened.close();
+
+    const reopened = await db.openTable("allowed_created", undefined, {
+      allowExternalBlobOutsideBases: true,
+    });
+    const rows = await reopened.query().withRowId().toArray();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].payload.blob_uri).toBe(uri);
+    const bytes = await reopened.fetchBlobs("payload", [
+      rows[0]._rowid as bigint,
+    ]);
+    expect(bytes[0]).toEqual(payload);
+    reopened.close();
+  });
+
   it("requires an explicit opt-in for blob URIs outside registered bases", async () => {
     const { table, uri } = await openExternalBlobTable();
 

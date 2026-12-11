@@ -101,6 +101,11 @@ export interface CreateTableOptions {
    */
   schema?: SchemaLike;
   embeddingFunction?: EmbeddingFunctionConfig;
+  /**
+   * Allow writing external blob URIs whose path falls outside the connection's
+   * registered `base_paths`. Defaults to `false`.
+   */
+  allowExternalBlobOutsideBases?: boolean;
 }
 
 export interface OpenTableOptions {
@@ -960,6 +965,7 @@ export class LocalConnection extends Connection {
       mode,
       namespacePath ?? [],
       storageOptions,
+      options?.allowExternalBlobOutsideBases,
     );
 
     return new LocalTable(innerTable);
@@ -983,6 +989,12 @@ export class LocalConnection extends Connection {
       // Third argument is options object (backwards compatibility)
       namespacePath = undefined;
       createOptions = namespacePathOrOptions ?? options;
+    }
+
+    if (createOptions?.allowExternalBlobOutsideBases) {
+      throw new Error(
+        "allowExternalBlobOutsideBases is only supported when creating a table with data",
+      );
     }
 
     let mode: string = createOptions?.mode ?? "create";
