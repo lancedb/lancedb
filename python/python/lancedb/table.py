@@ -277,6 +277,8 @@ def _create_accelerated_index(
             return
         options["replace"] = False
         options["name"] = name
+    elif name is not None:
+        options["name"] = name
     _validate_index_accelerator(options.get("accelerator"))
     try:
         dataset.create_index(**options)
