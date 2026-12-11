@@ -1459,20 +1459,23 @@ function integerConverter(
     };
   }
   if (DataType.isStruct(type)) {
-    const converters = type.children.flatMap((child) => {
-      const convert = integerConverter(child.type);
-      return convert === undefined ? [] : [{ name: child.name, convert }];
-    });
-    if (converters.length === 0) {
+    const children = type.children.map((child) => ({
+      name: child.name,
+      convert: integerConverter(child.type),
+    }));
+    if (children.every(({ convert }) => convert === undefined)) {
       return undefined;
     }
     return (value) => {
       if (!isObject(value)) {
         return value;
       }
-      const converted = { ...value };
-      for (const { name, convert } of converters) {
-        converted[name] = convert(value[name]);
+      // Read every field by name, like Arrow's builder.  Copying the object
+      // would lose inherited and non-enumerable properties.
+      const converted: Record<string, unknown> = {};
+      for (const { name, convert } of children) {
+        converted[name] =
+          convert === undefined ? value[name] : convert(value[name]);
       }
       return converted;
     };

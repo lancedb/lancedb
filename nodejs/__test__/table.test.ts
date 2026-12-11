@@ -1087,6 +1087,32 @@ describe.each(arrowVersions)(
       },
     );
 
+    it("keeps all properties of structs whose integers are converted", async () => {
+      const struct = new arrow.Struct([
+        new arrow.Field("n", new arrow.Int64(), true),
+        new arrow.Field("label", new arrow.Utf8(), true),
+      ]);
+      const schema = new arrow.Schema([
+        new arrow.Field(
+          "structs",
+          new arrow.List(new arrow.Field("item", struct, true)),
+          true,
+        ),
+      ]);
+      const hidden = Object.defineProperty({ n: 1 }, "label", {
+        value: "kept",
+      });
+
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable("hidden", [{ structs: [hidden] }], {
+        schema,
+      });
+      const [row] = await table.query().toArray();
+      const [stored] = [...row.structs];
+      expect(stored.n).toBe(1n);
+      expect(stored.label).toBe("kept");
+    });
+
     it("should support takeRowIds with bigint array", async () => {
       await table.add([{ id: 1 }, { id: 2 }, { id: 3 }]);
       // Get actual row IDs using withRowId()
