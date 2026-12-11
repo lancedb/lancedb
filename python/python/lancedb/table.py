@@ -5523,12 +5523,12 @@ def _open_lance_dataset_from_namespace(
     root_uri = resp.location
     if root_uri is None:
         raise ValueError("Namespace did not return a 'location' for the table")
-    ns_primary_opts = {
-        k: v
-        for k, v in (resp.storage_options or {}).items()
-        if not _is_base_scoped_option_key(k)
-    }
-    if ns_primary_opts:
+    if resp.storage_options is not None:
+        ns_primary_opts = {
+            k: v
+            for k, v in resp.storage_options.items()
+            if not _is_base_scoped_option_key(k)
+        }
         storage_options = {**(storage_options or {}), **ns_primary_opts}
     managed_versioning = bool(resp.managed_versioning)
 
