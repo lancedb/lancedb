@@ -586,6 +586,69 @@ def _legacy_create_index_params(**params: Any) -> List[str]:
     return names
 
 
+_BLOB_DESCRIPTOR_FIELD_NAMES = frozenset(
+    {"kind", "position", "size", "blob_id", "blob_uri"}
+)
+_BLOB_DESCRIPTOR_WITH_ROW_ID_FIELD_NAMES = _BLOB_DESCRIPTOR_FIELD_NAMES | {
+    "_lance_row_id"
+}
+_BLOB_DESCRIPTOR_ERROR = (
+    "Cannot write blob query descriptors back into a blob column. "
+    "Read blob payloads with blob_mode='bytes' or open_blob_files() before writing."
+)
+
+
+def _is_blob_descriptor_int(value: Any) -> bool:
+    return value is None or (
+        isinstance(value, (int, np.integer)) and not isinstance(value, bool)
+    )
+
+
+def _is_blob_descriptor_dict(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    keys = value.keys()
+    if keys not in (
+        _BLOB_DESCRIPTOR_FIELD_NAMES,
+        _BLOB_DESCRIPTOR_WITH_ROW_ID_FIELD_NAMES,
+    ):
+        return False
+    return (
+        all(
+            _is_blob_descriptor_int(value[name])
+            for name in ("kind", "position", "size", "blob_id")
+        )
+        and (value["blob_uri"] is None or isinstance(value["blob_uri"], str))
+        and (
+            "_lance_row_id" not in value
+            or _is_blob_descriptor_int(value["_lance_row_id"])
+        )
+    )
+
+
+def _is_blob_descriptor_struct(data_type: pa.DataType) -> bool:
+    if not pa.types.is_struct(data_type):
+        return False
+    names = set(data_type.names)
+    if names not in (
+        _BLOB_DESCRIPTOR_FIELD_NAMES,
+        _BLOB_DESCRIPTOR_WITH_ROW_ID_FIELD_NAMES,
+    ):
+        return False
+    validators = {
+        "kind": pa.types.is_integer,
+        "position": pa.types.is_integer,
+        "size": pa.types.is_integer,
+        "blob_id": pa.types.is_integer,
+        "blob_uri": _is_string_like,
+        "_lance_row_id": pa.types.is_integer,
+    }
+    return all(
+        pa.types.is_null(field.type) or validators[field.name](field.type)
+        for field in data_type
+    )
+
+
 def _blob_value_to_storage(
     value: Any, *, allow_replacement: bool = False
 ) -> Optional[dict]:
@@ -599,6 +662,8 @@ def _blob_value_to_storage(
             raise ValueError("Blob uri cannot be empty")
         return {"uri": value}
     if isinstance(value, dict):
+        if _is_blob_descriptor_dict(value):
+            raise ValueError(_BLOB_DESCRIPTOR_ERROR)
         unknown = value.keys() - {"data", "uri", "position", "size"}
         if unknown:
             error_type = TypeError if allow_replacement else ValueError
@@ -622,11 +687,17 @@ def _blob_value_to_storage(
 
 
 def _blob_input_to_arrow(
-    data: Any, schema: Optional[pa.Schema], *, allow_replacement: bool = False
+    data: Any,
+    schema: Optional[pa.Schema],
+    *,
+    allow_replacement: bool = False,
+    use_target_for_nulls: Optional[bool] = None,
 ) -> Optional[pa.Table]:
     """Convert Python rows with blob fields before Arrow loses their value types."""
     if schema is None:
         return None
+    if use_target_for_nulls is None:
+        use_target_for_nulls = True
 
     if isinstance(data, list) and data and isinstance(data[0], dict):
         names = {
@@ -673,6 +744,12 @@ def _blob_input_to_arrow(
         )
         column_values = values[field.name]
         index = table.schema.get_field_index(field.name)
+        if (
+            allow_replacement
+            and not use_target_for_nulls
+            and all(value is None for value in column_values)
+        ):
+            continue
         try:
             storage_values = [
                 _blob_value_to_storage(value, allow_replacement=allow_replacement)
@@ -809,16 +886,30 @@ def _map_input_type(
 
 
 def _set_map_columns(
-    table: pa.Table, values: dict, schema: pa.Schema, *, allow_replacement: bool
+    table: pa.Table,
+    values: dict,
+    schema: pa.Schema,
+    *,
+    allow_replacement: bool,
+    use_target_for_nulls: Optional[bool] = None,
 ) -> pa.Table:
+    if use_target_for_nulls is None:
+        use_target_for_nulls = allow_replacement
     for name, column_values in values.items():
+        if (
+            allow_replacement
+            and not use_target_for_nulls
+            and all(value is None for value in column_values)
+        ):
+            # Defer locking all-null iterator batches until a later batch gives a type.
+            continue
         target_type = schema.field(name).type
         # The same conversion as for model rows, which rejects keys and values that
         # Arrow cannot store losslessly, such as timezone-aware times.
         map_values = [_model_value_to_arrow_compatible(v) for v in column_values]
         try:
             input_type = _map_input_type(
-                target_type, map_values, use_target_for_nulls=allow_replacement
+                target_type, map_values, use_target_for_nulls=use_target_for_nulls
             )
             column = pa.array(map_values, type=input_type)
         except (TypeError, ValueError, pa.ArrowTypeError, pa.ArrowNotImplementedError):
@@ -830,7 +921,11 @@ def _set_map_columns(
 
 
 def _rows_to_arrow(
-    data: Any, schema: Optional[pa.Schema], *, allow_replacement: bool = False
+    data: Any,
+    schema: Optional[pa.Schema],
+    *,
+    allow_replacement: bool = False,
+    use_target_for_nulls: Optional[bool] = None,
 ) -> Optional[pa.Table]:
     """Convert Python rows or a pandas DataFrame whose blob or map fields need the
     target schema.
@@ -842,7 +937,12 @@ def _rows_to_arrow(
     if not (is_rows or is_frame):
         return _blob_input_to_arrow(data, schema)
     data, map_values = _split_map_values(data, schema)
-    table = _blob_input_to_arrow(data, schema, allow_replacement=allow_replacement)
+    table = _blob_input_to_arrow(
+        data,
+        schema,
+        allow_replacement=allow_replacement,
+        use_target_for_nulls=use_target_for_nulls,
+    )
     if not map_values:
         return table
     if table is None:
@@ -854,17 +954,30 @@ def _rows_to_arrow(
             ).replace_schema_metadata(None)
         )
     return _set_map_columns(
-        table, map_values, schema, allow_replacement=allow_replacement
+        table,
+        map_values,
+        schema,
+        allow_replacement=allow_replacement,
+        use_target_for_nulls=use_target_for_nulls,
     )
 
 
 def _rows_to_reader(
-    data: Any, schema: Optional[pa.Schema], overwrite_schema: Optional[pa.Schema]
+    data: Any,
+    schema: Optional[pa.Schema],
+    overwrite_schema: Optional[pa.Schema],
+    *,
+    resolve_null_hints: bool = True,
 ) -> pa.RecordBatchReader:
     input_hints = schema if overwrite_schema is None else overwrite_schema
     data = _serialize_json_values(data, input_hints)
     table = _rows_to_arrow(
-        data, input_hints, allow_replacement=overwrite_schema is not None
+        data,
+        input_hints,
+        allow_replacement=overwrite_schema is not None,
+        use_target_for_nulls=resolve_null_hints
+        if overwrite_schema is not None
+        else False,
     )
     if table is None:
         if isinstance(data, list):
@@ -880,7 +993,10 @@ def _rows_to_reader(
     if overwrite_schema is not None:
         # Finish typing Python batches before the iterator locks in a schema.
         target = _preserve_overwrite_fields(
-            reader.schema, overwrite_schema, infer_json=True
+            reader.schema,
+            overwrite_schema,
+            infer_json=True,
+            resolve_nulls=resolve_null_hints,
         )
         reader = _cast_to_target_schema(reader, target)
     return reader
@@ -891,6 +1007,7 @@ def _into_pyarrow_reader(
     schema: Optional[pa.Schema] = None,
     *,
     overwrite_schema: Optional[pa.Schema] = None,
+    resolve_null_hints: bool = True,
 ) -> pa.RecordBatchReader:
     from lancedb.dependencies import datasets
 
@@ -930,9 +1047,13 @@ def _into_pyarrow_reader(
         elif isinstance(data[0], pa.RecordBatch):
             return pa.Table.from_batches(data).to_reader()
         else:
-            return _rows_to_reader(data, schema, overwrite_schema)
+            return _rows_to_reader(
+                data, schema, overwrite_schema, resolve_null_hints=resolve_null_hints
+            )
     elif _check_for_pandas(data) and isinstance(data, pd.DataFrame):
-        return _rows_to_reader(data, schema, overwrite_schema)
+        return _rows_to_reader(
+            data, schema, overwrite_schema, resolve_null_hints=resolve_null_hints
+        )
     elif isinstance(data, pa.Table):
         return data.to_reader()
     elif isinstance(data, pa.RecordBatch):
@@ -966,6 +1087,161 @@ def _into_pyarrow_reader(
         )
 
 
+def _field_has_provisional_overwrite_null(
+    inferred: pa.Field, existing: pa.Field, *, in_map: bool = False
+) -> bool:
+    inferred_type, existing_type = inferred.type, existing.type
+    if pa.types.is_null(inferred_type):
+        return (
+            in_map
+            or type_contains_map(existing_type)
+            or _json_serialization_plan(existing) is not None
+            or bool(blob_v2_column_paths(pa.schema([existing])))
+        )
+    if pa.types.is_map(inferred_type) and pa.types.is_map(existing_type):
+        return _field_has_provisional_overwrite_null(
+            inferred_type.item_field, existing_type.item_field, in_map=True
+        )
+    if pa.types.is_struct(inferred_type) and pa.types.is_struct(existing_type):
+        existing_children = {field.name: field for field in existing_type}
+        return any(
+            _field_has_provisional_overwrite_null(
+                field, existing_children[field.name], in_map=in_map
+            )
+            for field in inferred_type
+            if field.name in existing_children
+        )
+    if _is_list_like(inferred_type) and _is_list_like(existing_type):
+        return _field_has_provisional_overwrite_null(
+            inferred_type.value_field, existing_type.value_field, in_map=in_map
+        )
+    return False
+
+
+def _has_provisional_overwrite_null(
+    schema: pa.Schema, overwrite_schema: pa.Schema
+) -> bool:
+    existing_fields = {field.name: field for field in overwrite_schema}
+    return any(
+        _field_has_provisional_overwrite_null(field, existing_fields[field.name])
+        for field in schema
+        if field.name in existing_fields
+    )
+
+
+def _unify_provisional_field(left: pa.Field, right: pa.Field) -> pa.Field:
+    left_type, right_type = left.type, right.type
+    if pa.types.is_null(left_type) and not pa.types.is_null(right_type):
+        return right.with_nullable(True)
+    if pa.types.is_null(right_type):
+        return left.with_nullable(True)
+    if (
+        pa.types.is_map(left_type)
+        and pa.types.is_map(right_type)
+        and left_type.key_type == right_type.key_type
+    ):
+        item_field = _unify_provisional_field(
+            left_type.item_field, right_type.item_field
+        )
+        return left.with_type(pa.map_(left_type.key_type, item_field)).with_nullable(
+            left.nullable or right.nullable
+        )
+    if (
+        pa.types.is_struct(left_type)
+        and pa.types.is_struct(right_type)
+        and left_type.names == right_type.names
+    ):
+        children = [
+            _unify_provisional_field(lc, rc) for lc, rc in zip(left_type, right_type)
+        ]
+        return left.with_type(pa.struct(children)).with_nullable(
+            left.nullable or right.nullable
+        )
+    if _is_list_like(left_type) and _is_list_like(right_type):
+        same_container = (
+            (pa.types.is_list(left_type) and pa.types.is_list(right_type))
+            or (
+                pa.types.is_large_list(left_type) and pa.types.is_large_list(right_type)
+            )
+            or (
+                pa.types.is_fixed_size_list(left_type)
+                and pa.types.is_fixed_size_list(right_type)
+                and left_type.list_size == right_type.list_size
+            )
+        )
+        if same_container:
+            value_field = _unify_provisional_field(
+                left_type.value_field, right_type.value_field
+            )
+            return _with_list_value_field(left, value_field).with_nullable(
+                left.nullable or right.nullable
+            )
+    return left
+
+
+def _unify_provisional_schema(left: pa.Schema, right: pa.Schema) -> pa.Schema:
+    right_fields = {field.name: field for field in right}
+    fields = [
+        _unify_provisional_field(field, right_fields[field.name])
+        if field.name in right_fields
+        else field
+        for field in left
+    ]
+    return pa.schema(fields, metadata=left.metadata)
+
+
+def _finalize_overwrite_null_field(
+    inferred: pa.Field, existing: pa.Field, *, in_map: bool = False
+) -> pa.Field:
+    inferred_type, existing_type = inferred.type, existing.type
+    if pa.types.is_null(inferred_type):
+        if in_map or type_contains_map(existing_type):
+            return existing.with_nullable(True)
+        return inferred
+    if pa.types.is_map(inferred_type) and pa.types.is_map(existing_type):
+        item_field = _finalize_overwrite_null_field(
+            inferred_type.item_field, existing_type.item_field, in_map=True
+        )
+        return inferred.with_type(pa.map_(inferred_type.key_type, item_field))
+    if pa.types.is_struct(inferred_type) and pa.types.is_struct(existing_type):
+        existing_children = {field.name: field for field in existing_type}
+        children = [
+            _finalize_overwrite_null_field(
+                field, existing_children[field.name], in_map=in_map
+            )
+            if field.name in existing_children
+            else field
+            for field in inferred_type
+        ]
+        return inferred.with_type(pa.struct(children))
+    if _is_list_like(inferred_type) and _is_list_like(existing_type):
+        value_field = _finalize_overwrite_null_field(
+            inferred_type.value_field, existing_type.value_field, in_map=in_map
+        )
+        if value_field.equals(inferred_type.value_field, check_metadata=True):
+            return inferred
+        return _with_list_value_field(
+            inferred, value_field.with_name(existing_type.value_field.name)
+        )
+    return inferred
+
+
+def _finalize_overwrite_nulls(
+    schema: pa.Schema, overwrite_schema: pa.Schema
+) -> pa.Schema:
+    existing_fields = {field.name: field for field in overwrite_schema}
+    fields = [
+        _finalize_overwrite_null_field(field, existing_fields[field.name])
+        if field.name in existing_fields
+        else field
+        for field in schema
+    ]
+    resolved = pa.schema(fields, metadata=schema.metadata)
+    return _preserve_overwrite_fields(
+        resolved, overwrite_schema, infer_json=True, resolve_nulls=True
+    )
+
+
 def _iterator_to_reader(
     data: Iterable,
     schema: Optional[pa.Schema] = None,
@@ -984,30 +1260,62 @@ def _iterator_to_reader(
     # Each batch gets the target schema, so JSON, map and blob values in a batch
     # of rows are converted the same way as in a single list of rows.
     target_schema = schema
+    defer_nulls = overwrite_schema is not None
     first = _into_pyarrow_reader(
-        first_batch, target_schema, overwrite_schema=overwrite_schema
+        first_batch,
+        target_schema,
+        overwrite_schema=overwrite_schema,
+        resolve_null_hints=not defer_nulls,
     )
     schema = first.schema
+    buffered_tables: Optional[list[pa.Table]] = None
+    if defer_nulls and _has_provisional_overwrite_null(schema, overwrite_schema):
+        buffered_tables = [first.read_all()]
+        while _has_provisional_overwrite_null(schema, overwrite_schema):
+            try:
+                next_batch = next(data)
+            except StopIteration:
+                break
+            next_table = _into_pyarrow_reader(
+                next_batch,
+                target_schema,
+                overwrite_schema=overwrite_schema,
+                resolve_null_hints=False,
+            ).read_all()
+            schema = _unify_provisional_schema(schema, next_table.schema)
+            buffered_tables.append(next_table)
+        if _has_provisional_overwrite_null(schema, overwrite_schema):
+            schema = _finalize_overwrite_nulls(schema, overwrite_schema)
+
+    def _cast_batch_table(table: pa.Table) -> pa.Table:
+        if table.schema.equals(schema, check_metadata=True):
+            return table
+        try:
+            if overwrite_schema is not None:
+                # Arrow's struct cast can discard fields added in later batches.
+                _align_field_types(list(table.schema), list(schema))
+            return _cast_to_target_schema(table.to_reader(), schema).read_all()
+        except (ValueError, pa.ArrowNotImplementedError, pa.ArrowTypeError):
+            raise ValueError(
+                f"Input iterator yielded a batch with schema that "
+                f"does not match the schema of other batches.\n"
+                f"Expected:\n{schema}\nGot:\n{table.schema}"
+            )
 
     def gen():
-        yield from first
+        if buffered_tables is not None:
+            for table in buffered_tables:
+                yield from _cast_batch_table(table).to_batches()
+        else:
+            yield from first
         for batch in data:
             table: pa.Table = _into_pyarrow_reader(
-                batch, target_schema, overwrite_schema=overwrite_schema
+                batch,
+                target_schema,
+                overwrite_schema=overwrite_schema,
+                resolve_null_hints=not defer_nulls,
             ).read_all()
-            if table.schema != schema:
-                try:
-                    if overwrite_schema is not None:
-                        # Arrow's struct cast can discard fields added in later batches.
-                        _align_field_types(list(table.schema), list(schema))
-                    table = table.cast(schema)
-                except (ValueError, pa.ArrowNotImplementedError, pa.ArrowTypeError):
-                    raise ValueError(
-                        f"Input iterator yielded a batch with schema that "
-                        f"does not match the schema of other batches.\n"
-                        f"Expected:\n{schema}\nGot:\n{table.schema}"
-                    )
-            yield from table.to_batches()
+            yield from _cast_batch_table(table).to_batches()
 
     return pa.RecordBatchReader.from_batches(schema, gen())
 
@@ -1335,13 +1643,20 @@ def _drop_primary_key(field: pa.Field, nullable_ancestor: bool) -> pa.Field:
 
 
 def _preserve_overwrite_fields(
-    inferred_schema: pa.Schema, existing_schema: pa.Schema, *, infer_json: bool = False
+    inferred_schema: pa.Schema,
+    existing_schema: pa.Schema,
+    *,
+    infer_json: bool = False,
+    resolve_nulls: bool = True,
 ) -> pa.Schema:
     """Keep compatible blob fields and label inferred JSON text for the write."""
     existing_fields = {field.name: field for field in existing_schema}
     fields = [
         _preserve_overwrite_field(
-            field, existing_fields[field.name], infer_json=infer_json
+            field,
+            existing_fields[field.name],
+            infer_json=infer_json,
+            resolve_nulls=resolve_nulls,
         )
         if field.name in existing_fields
         else field
@@ -1351,7 +1666,11 @@ def _preserve_overwrite_fields(
 
 
 def _preserve_overwrite_field(
-    inferred: pa.Field, existing: pa.Field, *, infer_json: bool
+    inferred: pa.Field,
+    existing: pa.Field,
+    *,
+    infer_json: bool,
+    resolve_nulls: bool = True,
 ) -> pa.Field:
     if _field_extension_name(inferred) is not None:
         # An explicitly declared extension is part of the replacement schema.
@@ -1360,13 +1679,19 @@ def _preserve_overwrite_field(
     inferred_type, existing_type = inferred.type, existing.type
     if infer_json and _is_json_field(existing):
         storage_type = _arrow_json_storage_type(inferred_type)
-        if storage_type is not None or pa.types.is_null(inferred_type):
+        if storage_type is not None or (
+            resolve_nulls and pa.types.is_null(inferred_type)
+        ):
             # These values are JSON text. Lance encodes them as JSONB on write.
             return _json_text_field(
                 existing, storage_type or pa.string()
             ).with_nullable(inferred.nullable)
         return inferred
     if is_blob_v2_field(existing):
+        if _is_blob_descriptor_struct(inferred_type):
+            raise ValueError(_BLOB_DESCRIPTOR_ERROR)
+        if pa.types.is_null(inferred_type) and not resolve_nulls:
+            return inferred
         if _can_coerce_to_blob(inferred_type) or _is_blob_input_struct(inferred_type):
             return existing
         return inferred
@@ -1375,7 +1700,10 @@ def _preserve_overwrite_field(
         existing_children = {field.name: field for field in existing_type}
         children = [
             _preserve_overwrite_field(
-                field, existing_children[field.name], infer_json=infer_json
+                field,
+                existing_children[field.name],
+                infer_json=infer_json,
+                resolve_nulls=resolve_nulls,
             )
             if field.name in existing_children
             else field
@@ -1385,7 +1713,10 @@ def _preserve_overwrite_field(
 
     if _is_list_like(inferred_type) and _is_list_like(existing_type):
         value_field = _preserve_overwrite_field(
-            inferred_type.value_field, existing_type.value_field, infer_json=infer_json
+            inferred_type.value_field,
+            existing_type.value_field,
+            infer_json=infer_json,
+            resolve_nulls=resolve_nulls,
         )
         if value_field.equals(inferred_type.value_field, check_metadata=True):
             return inferred
@@ -1393,7 +1724,18 @@ def _preserve_overwrite_field(
             inferred, value_field.with_name(existing_type.value_field.name)
         )
 
-    if pa.types.is_null(inferred_type):
+    if pa.types.is_map(inferred_type) and pa.types.is_map(existing_type):
+        item_field = _preserve_overwrite_field(
+            inferred_type.item_field,
+            existing_type.item_field,
+            infer_json=infer_json,
+            resolve_nulls=resolve_nulls,
+        )
+        if item_field.equals(inferred_type.item_field, check_metadata=True):
+            return inferred
+        return inferred.with_type(pa.map_(inferred_type.key_type, item_field))
+
+    if resolve_nulls and pa.types.is_null(inferred_type):
         if infer_json and (plan := _json_serialization_plan(existing)) is not None:
             return _json_text_field_from_plan(plan).with_nullable(inferred.nullable)
         if blob_v2_column_paths(pa.schema([existing])):
