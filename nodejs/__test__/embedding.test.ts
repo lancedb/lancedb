@@ -25,6 +25,7 @@ import {
 } from "../lancedb/arrow";
 import { EmbeddingFunction, LanceSchema } from "../lancedb/embedding";
 import { getRegistry, register } from "../lancedb/embedding/registry";
+import type { VectorQuery } from "../lancedb/query";
 
 const testOpenAIInteg = process.env.OPENAI_API_KEY == null ? test.skip : test;
 
@@ -79,6 +80,73 @@ describe("embedding functions", () => {
     const vector0 = JSON.parse(JSON.stringify(arr[0].vector));
     expect(vector0).toEqual([1, 2, 3]);
   });
+
+  it.each(["embedding", "`alternate`"])(
+    "searches the column %s bound to the query embedding function",
+    async (vectorColumn) => {
+      @register()
+      class TwoDimensionalEmbedding extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+
+        embeddingDataType() {
+          return new Float32();
+        }
+
+        async computeSourceEmbeddings(values: string[]) {
+          return values.map((text) => (text === "target" ? [0, 0] : [10, 10]));
+        }
+
+        async computeQueryEmbeddings(text: string) {
+          return text === "wrong dimension" ? [0, 0, 0] : [0, 0];
+        }
+      }
+
+      const model = new TwoDimensionalEmbedding();
+      const schema = LanceSchema({
+        id: new Int32(),
+        text: model.sourceField(new Utf8()),
+        [vectorColumn]: model.vectorField(),
+        other: new FixedSizeList(3, new Field("item", new Float32(), true)),
+        alternate: new FixedSizeList(2, new Field("item", new Float32(), true)),
+      });
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable(
+        "bound_embedding",
+        [
+          { id: 1, text: "target", other: [10, 10, 10], alternate: [10, 10] },
+          { id: 2, text: "other", other: [0, 0, 0], alternate: [0, 0] },
+        ],
+        { schema },
+      );
+
+      for (const mode of ["auto", "vector"]) {
+        const rows = await table
+          .search("target", mode)
+          .select(["id"])
+          .limit(1)
+          .toArray();
+        expect(rows.map((row) => row.id)).toEqual([1]);
+
+        await expect(
+          table
+            .search("wrong dimension", mode)
+            .select(["id"])
+            .limit(1)
+            .toArray(),
+        ).rejects.toThrow(/query dim\(3\).*vector dim\(2\)/);
+      }
+
+      const explicit = table.search("wrong dimension", "vector") as VectorQuery;
+      const override = await explicit
+        .column("other")
+        .select(["id"])
+        .limit(1)
+        .toArray();
+      expect(override.map((row) => row.id)).toEqual([2]);
+    },
+  );
 
   it("should be able to append and upsert using embedding function", async () => {
     @register()
@@ -301,7 +369,7 @@ describe("embedding functions", () => {
     expect(vector0).toEqual([1, 2, 3]);
   });
   it("should append multiple Python embeddings with the same alias", async () => {
-    @register("python-mock")
+    @register("python-mock", { safeToRestore: true })
     // biome-ignore lint/correctness/noUnusedVariables: the decorator registers this class
     class MockEmbeddingFunction extends EmbeddingFunction<string> {
       ndims() {
@@ -533,6 +601,45 @@ describe("embedding functions", () => {
       expect(row.vector).toBeDefined();
       expect(JSON.parse(JSON.stringify(row.vector))).toEqual([1, 2, 3]);
     }
+  });
+
+  it("should store a null vector when the function returns null", async () => {
+    class MockEmbeddingFunction extends EmbeddingFunction<string> {
+      ndims() {
+        return 2;
+      }
+      embeddingDataType(): Float {
+        return new Float32();
+      }
+      async computeSourceEmbeddings(data: string[]) {
+        return data.map((text) =>
+          text === null ? null : [text.length, 1],
+        ) as number[][];
+      }
+    }
+    const embeddingFunction = {
+      function: new MockEmbeddingFunction(),
+      sourceColumn: "text",
+    };
+    const schema = new Schema([
+      new Field("text", new Utf8(), true),
+      new Field(
+        "vector",
+        new FixedSizeList(2, new Field("item", new Float32(), true)),
+        true,
+      ),
+    ]);
+    const vectorsOf = async (data: { text: string | null }[]) => {
+      const table = await convertToTable(data, embeddingFunction, { schema });
+      return table.toArray().map((row) => row.vector && [...row.vector]);
+    };
+
+    // The dimension must not depend on the first row having an embedding.
+    expect(await vectorsOf([{ text: null }, { text: "abc" }])).toEqual([
+      null,
+      [3, 1],
+    ]);
+    expect(await vectorsOf([{ text: null }])).toEqual([null]);
   });
 
   test.each([new Float16(), new Float32(), new Float64()])(

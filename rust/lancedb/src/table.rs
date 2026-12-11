@@ -41,8 +41,7 @@ use lance_index::scalar::inverted::query::collect_query_tokens;
 use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::DescribeTableRequest;
-use lance_table::format::Manifest;
-use lance_table::io::commit::CommitHandler;
+use lance_table::format::{BasePath, Manifest};
 use lance_table::io::commit::ManifestNamingScheme;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 use serde::{Deserialize, Serialize};
@@ -89,6 +88,7 @@ pub mod delta;
 pub mod freshness;
 pub mod function_column_status;
 pub mod merge;
+mod namespace_pushdown;
 pub mod optimize;
 mod staged_write;
 pub use optimize::CompactionResult;
@@ -683,9 +683,61 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
         query: &AnyQuery,
         options: QueryExecutionOptions,
     ) -> Result<DatasetRecordBatchStream>;
+    /// Execute a query and publish final metadata (including cursor pagination
+    /// tokens and optional `total_hits`) at clean stream EOF.
+    #[doc(hidden)]
+    async fn query_with_metadata(
+        &self,
+        query: &AnyQuery,
+        options: QueryExecutionOptions,
+        fields: crate::query::MetadataRequest,
+    ) -> Result<crate::query::QueryResult> {
+        if query.base().pagination.is_some() {
+            return Err(Error::pagination_unsupported(
+                "this table does not support cursor pagination",
+            ));
+        }
+        if fields.total_hits != crate::query::TrackTotalHits::Off {
+            return Err(Error::metadata_unsupported(
+                "this table does not support total_hits",
+            ));
+        }
+        Ok(crate::query::QueryResult::from_batches(
+            self.query(query, options).await?.into(),
+        ))
+    }
+    /// Resolve the output schema of a cursor-paginated query against the snapshot
+    /// pinned by its page token (or current snapshot on page 1) without executing
+    /// an unpaginated scan.
+    #[doc(hidden)]
+    async fn paginated_output_schema(
+        &self,
+        query: &AnyQuery,
+        options: QueryExecutionOptions,
+    ) -> Result<SchemaRef> {
+        options.validate_scan_memory_bounds()?;
+        options.reject_scan_memory_bounds_for(
+            "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
+        )?;
+        let _ = crate::query::validate_pagination_request(query)?;
+        Err(Error::pagination_unsupported(
+            "output_schema() is not supported for cursor-paginated queries on this table; \
+            inspect page.schema from execute_page() or result.schema() from execute_with_metadata()",
+        ))
+    }
     /// Explain the plan for a query.
     async fn explain_plan(&self, query: &AnyQuery, verbose: bool) -> Result<String> {
-        let plan = self.create_plan(query, Default::default()).await?;
+        self.explain_plan_with_options(query, verbose, Default::default())
+            .await
+    }
+    /// Explain the plan for a query using the given execution options.
+    async fn explain_plan_with_options(
+        &self,
+        query: &AnyQuery,
+        verbose: bool,
+        options: QueryExecutionOptions,
+    ) -> Result<String> {
+        let plan = self.create_plan(query, options).await?;
         let display = DisplayableExecutionPlan::new(plan.as_ref());
 
         Ok(format!("{}", display.indent(verbose)))
@@ -919,6 +971,20 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
             message: "blob_columns is not supported on this table type".into(),
         })
     }
+    /// Register additional storage bases for this table.
+    async fn add_bases(&self, _bases: Vec<BasePath>) -> Result<()> {
+        Err(Error::NotSupported {
+            message: "Registering table bases is only supported in LanceDB Embedded".into(),
+        })
+    }
+
+    /// List registered storage bases for the current checkout.
+    async fn list_bases(&self) -> Result<Vec<BasePath>> {
+        Err(Error::NotSupported {
+            message: "Listing table bases is only supported in LanceDB Embedded".into(),
+        })
+    }
+
     /// Bind a remote payload reader to an identity from its producing query.
     async fn query_snapshot_with_identity(
         &self,
@@ -1023,6 +1089,17 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     ) -> Result<AddColumnsResult> {
         Err(Error::NotSupported {
             message: "computed columns are not supported on this table type".into(),
+        })
+    }
+    /// Declare SQL computed columns sharing one
+    /// [`OUTPUT_GROUP_META_KEY`](computed_columns::OUTPUT_GROUP_META_KEY).
+    async fn add_computed_output_group(
+        &self,
+        _columns: &[(String, String)],
+        _options: computed_columns::ComputedColumnOptions,
+    ) -> Result<AddColumnsResult> {
+        Err(Error::NotSupported {
+            message: "computed output groups are not supported on this table type".into(),
         })
     }
     /// Declare one immutable registered-Function binding.
@@ -1616,6 +1693,42 @@ impl Table {
     /// Returns [`Error::NotSupported`] on table types without blob support.
     pub async fn blob_columns(&self) -> Result<Vec<String>> {
         self.inner.blob_columns().await
+    }
+
+    /// Register additional storage bases on the latest version of an Embedded table.
+    ///
+    /// Use a non-root base to register a prefix for external blob URIs. Each
+    /// base must have a nonempty path. Lance assigns an ID when the input
+    /// base's ID is zero. Passing no bases is a no-op on an Embedded table.
+    ///
+    /// ```
+    /// # use lancedb::{BasePath, Result, Table};
+    /// # async fn register(table: &Table) -> Result<()> {
+    /// let base = BasePath::new(0, "s3://bucket/media/".into(), None, false);
+    /// table.add_bases(vec![base]).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn add_bases(&self, bases: Vec<BasePath>) -> Result<()> {
+        self.inner.add_bases(bases).await
+    }
+
+    /// List the storage bases registered in the current checkout of an Embedded table.
+    ///
+    /// The result includes the IDs stored in the current version's manifest.
+    /// Ordering is unspecified.
+    ///
+    /// ```
+    /// # use lancedb::{Result, Table};
+    /// # async fn list(table: &Table) -> Result<()> {
+    /// for base in table.list_bases().await? {
+    ///     println!("{}: {}", base.id, base.path);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn list_bases(&self) -> Result<Vec<BasePath>> {
+        self.inner.list_bases().await
     }
 
     /// Materialize blob bytes for the given row ids.
@@ -3898,10 +4011,11 @@ impl NativeTable {
     ///
     /// # Arguments
     ///
-    /// * `base_path` - The base path where the table is located
+    /// * `uri` - The physical URI of the table
     /// * `name` The Table name
     /// * `params` The [ReadParams] to use when opening the table
-    /// * `namespace_client` - Optional namespace client for namespace operations
+    /// * `namespace_client` - Optional namespace client for storage options and managed commits.
+    ///   An explicit storage options provider in `params` takes precedence.
     /// * `pushdown_operations` - Operations to push down to the namespace server
     /// * `managed_versioning` - Whether managed versioning is enabled. If None and namespace_client
     ///   is provided, the value will be fetched via describe_table.
@@ -3950,57 +4064,70 @@ impl NativeTable {
         version: Option<u64>,
     ) -> Result<Self> {
         let params = params.unwrap_or_default();
-        // patch the params if we have a write store wrapper
-        let params = match write_store_wrapper.clone() {
+        let mut params = match write_store_wrapper {
             Some(wrapper) => params.patch_with_store_wrapper(wrapper)?,
             None => params,
         };
 
-        // Build table_id from namespace + name
-        let mut table_id = namespace.clone();
-        table_id.push(name.to_string());
+        if let Some(namespace_client) = &namespace_client {
+            let mut table_id = namespace.clone();
+            table_id.push(name.to_string());
+            let explicit_provider = params
+                .store_options
+                .as_ref()
+                .and_then(|options| options.storage_options_accessor.as_deref())
+                .is_some_and(StorageOptionsAccessor::has_provider);
 
-        // Determine if managed_versioning is enabled
-        // Use the provided value if available, otherwise query the namespace
-        let managed_versioning = match managed_versioning {
-            Some(value) => value,
-            None if namespace_client.is_some() => {
-                let ns_client = namespace_client.as_ref().unwrap();
-                let describe_request = DescribeTableRequest {
-                    id: Some(table_id.clone()),
-                    ..Default::default()
-                };
-                let response = ns_client
-                    .describe_table(describe_request)
-                    .await
-                    .map_err(|e| Error::Runtime {
-                        message: format!(
-                            "Failed to describe table via namespace client: {}. \
-                             If you don't need managed versioning, don't pass namespace_client.",
-                            e
-                        ),
-                    })?;
-                response.managed_versioning == Some(true)
+            // Vending needs a seed even when managed versioning is known.
+            // Share the describe response when both are needed.
+            let (managed_versioning, initial_namespace_options) = match managed_versioning {
+                Some(value) if explicit_provider => (value, None),
+                _ => {
+                    let response = namespace_client
+                        .describe_table(DescribeTableRequest {
+                            id: Some(table_id.clone()),
+                            vend_credentials: (!explicit_provider).then_some(true),
+                            ..Default::default()
+                        })
+                        .await
+                        .map_err(|e| Error::Runtime {
+                            message: format!("Failed to describe table via namespace client: {e}"),
+                        })?;
+                    (
+                        managed_versioning
+                            .or(response.managed_versioning)
+                            .unwrap_or(false),
+                        response.storage_options,
+                    )
+                }
+            };
+
+            if managed_versioning {
+                let external_store = LanceNamespaceExternalManifestStore::for_table_uri(
+                    namespace_client.clone(),
+                    table_id.clone(),
+                    uri,
+                )?;
+                params.commit_handler = Some(Arc::new(ExternalManifestCommitHandler {
+                    external_manifest_store: Arc::new(external_store),
+                }));
             }
-            None => false,
-        };
+            if !explicit_provider {
+                let store_options = params.store_options.get_or_insert_with(Default::default);
+                let caller_options = store_options.storage_options().cloned().unwrap_or_default();
+                store_options.storage_options_accessor =
+                    Some(LayeredStorageOptionsProvider::namespace_accessor(
+                        namespace_client.clone(),
+                        table_id,
+                        caller_options,
+                        initial_namespace_options,
+                    ));
+            }
+        }
 
         let mut builder = DatasetBuilder::from_uri(uri).with_read_params(params);
         if let Some(version) = version {
             builder = builder.with_version(version);
-        }
-
-        // Set up commit handler when managed_versioning is enabled
-        if managed_versioning && let Some(ref ns_client) = namespace_client {
-            let external_store = LanceNamespaceExternalManifestStore::for_table_uri(
-                ns_client.clone(),
-                table_id.clone(),
-                uri,
-            )?;
-            let commit_handler: Arc<dyn CommitHandler> = Arc::new(ExternalManifestCommitHandler {
-                external_manifest_store: Arc::new(external_store),
-            });
-            builder = builder.with_commit_handler(commit_handler);
         }
 
         let dataset = match builder.load().await {
@@ -4126,6 +4253,47 @@ impl NativeTable {
         Ok(())
     }
 
+    /// Canonicalize local namespace table locations to a normalized local path
+    /// without a trailing separator so `create_from_namespace` (`declare_table`)
+    /// and `open_from_namespace` (`describe_table`) agree on `Dataset::uri()` and
+    /// `SnapshotIdentity`, while preserving branch suffixes (e.g. `.../tree/<branch>`).
+    pub(crate) fn canonicalize_namespace_table_uri(uri: &str) -> String {
+        fn normalize_local_path(path: &std::path::Path) -> Option<String> {
+            let normalized: std::path::PathBuf = path.components().collect();
+            normalized.to_str().map(str::to_owned)
+        }
+
+        match url::Url::parse(uri) {
+            Ok(url)
+                if url.scheme() == "file" && url.query().is_none() && url.fragment().is_none() =>
+            {
+                url.to_file_path()
+                    .ok()
+                    .and_then(|path| {
+                        path.to_str()
+                            .and_then(|s| lance_io::object_store::uri_to_url(s).ok())
+                            .and_then(|u| u.to_file_path().ok())
+                            .or(Some(path))
+                    })
+                    .and_then(|path| normalize_local_path(&path))
+                    .unwrap_or_else(|| uri.to_string())
+            }
+            Ok(url) if url.scheme().len() == 1 && cfg!(windows) => {
+                lance_io::object_store::uri_to_url(uri)
+                    .ok()
+                    .and_then(|u| u.to_file_path().ok())
+                    .and_then(|path| normalize_local_path(&path))
+                    .unwrap_or_else(|| uri.to_string())
+            }
+            Ok(_) => uri.to_string(),
+            Err(_) => lance_io::object_store::uri_to_url(uri)
+                .ok()
+                .and_then(|u| u.to_file_path().ok())
+                .and_then(|path| normalize_local_path(&path))
+                .unwrap_or_else(|| uri.to_string()),
+        }
+    }
+
     /// Opens an existing Table using a namespace client.
     ///
     /// This method uses `DatasetBuilder::from_namespace` to open the table, which
@@ -4175,50 +4343,118 @@ impl NativeTable {
         let mut table_id = namespace.clone();
         table_id.push(name.to_string());
 
-        // Use DatasetBuilder::from_namespace which automatically fetches location
-        // and storage options from the namespace
-        let mut builder =
-            DatasetBuilder::from_namespace(namespace_client.clone(), table_id.clone())
-                .await
-                .map_err(|e| map_namespace_lance_error(e, name))?;
+        // Fetch table location, storage options, and managed versioning from
+        // the namespace, then canonicalize local file locations so
+        // `open_from_namespace` and `create_from_namespace` agree on
+        // `dataset.uri()` and `SnapshotIdentity`.
+        let response = namespace_client
+            .describe_table(DescribeTableRequest {
+                id: Some(table_id.clone()),
+                vend_credentials: Some(true),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| {
+                map_namespace_lance_error(lance::Error::namespace_source(Box::new(e)), name)
+            })?;
 
-        // A caller-supplied read-params accessor replaces the namespace-backed
-        // accessor in with_read_params. Preserve an explicit provider/accessor;
-        // only layer static caller options onto the live namespace provider so
-        // refresh keeps working and namespace values retain their precedence.
-        if let Some(mut store_options) = params.store_options.take() {
-            if let Some(accessor) = store_options.get_accessor() {
-                if accessor.provider().is_some() {
-                    builder = builder.with_store_params(store_options);
-                } else {
-                    let caller_options = accessor
-                        .initial_storage_options()
-                        .cloned()
+        let raw_location = response.location.ok_or_else(|| {
+            map_namespace_lance_error(
+                lance::Error::namespace_source(Box::new(std::io::Error::other(
+                    "Table location not found in namespace response",
+                ))),
+                name,
+            )
+        })?;
+        let table_uri = Self::canonicalize_namespace_table_uri(&raw_location);
+
+        let mut builder = DatasetBuilder::from_uri(&table_uri);
+        let managed_store_active =
+            response.managed_versioning == Some(true) && params.commit_handler.is_none();
+        if managed_store_active {
+            #[allow(deprecated)]
+            let table_root = match params
+                .store_options
+                .as_ref()
+                .and_then(|opts| opts.object_store.as_ref())
+            {
+                Some((_, url)) => object_store::path::Path::from(url.path()),
+                None => {
+                    let registry = params
+                        .session
+                        .as_ref()
+                        .map(|s| s.store_registry())
                         .unwrap_or_default();
-                    let namespace_provider: Arc<dyn StorageOptionsProvider> =
-                        Arc::new(LanceNamespaceStorageOptionsProvider::new(
+                    lance_io::object_store::ObjectStore::extract_path_from_uri(
+                        registry, &table_uri,
+                    )?
+                }
+            };
+            let external_store = LanceNamespaceExternalManifestStore::new(
+                namespace_client.clone(),
+                table_id.clone(),
+                table_root,
+            );
+            builder = builder.with_commit_handler(Arc::new(ExternalManifestCommitHandler {
+                external_manifest_store: Arc::new(external_store),
+            }));
+        }
+
+        let namespace_storage_options = response.storage_options;
+
+        // Preserve an explicit caller provider/accessor; otherwise layer static
+        // caller options onto the live namespace provider so refresh keeps
+        // working and namespace values retain precedence over caller options.
+        let store_options = match params.store_options.take() {
+            Some(mut store_options) => {
+                if let Some(accessor) = store_options.get_accessor() {
+                    if let Some(provider) = accessor.provider().cloned() {
+                        if let Some(ns_opts) = namespace_storage_options.filter(|o| !o.is_empty()) {
+                            let mut merged = accessor
+                                .initial_storage_options()
+                                .cloned()
+                                .unwrap_or_default();
+                            merged.extend(ns_opts);
+                            store_options.storage_options_accessor = Some(Arc::new(
+                                StorageOptionsAccessor::with_initial_and_provider(merged, provider),
+                            ));
+                        }
+                    } else {
+                        let caller_options = accessor
+                            .initial_storage_options()
+                            .cloned()
+                            .unwrap_or_default();
+                        store_options.storage_options_accessor =
+                            Some(LayeredStorageOptionsProvider::namespace_accessor(
+                                namespace_client.clone(),
+                                table_id,
+                                caller_options,
+                                namespace_storage_options,
+                            ));
+                    }
+                } else if let Some(ns_opts) = namespace_storage_options {
+                    store_options.storage_options_accessor =
+                        Some(LayeredStorageOptionsProvider::namespace_accessor(
                             namespace_client.clone(),
                             table_id,
+                            HashMap::new(),
+                            Some(ns_opts),
                         ));
-                    let provider: Arc<dyn StorageOptionsProvider> =
-                        Arc::new(LayeredStorageOptionsProvider::new(
-                            caller_options.clone(),
-                            namespace_provider,
-                        ));
-                    let accessor = if caller_options.is_empty() {
-                        Arc::new(StorageOptionsAccessor::with_provider(provider))
-                    } else {
-                        Arc::new(StorageOptionsAccessor::with_initial_and_provider(
-                            caller_options,
-                            provider,
-                        ))
-                    };
-                    store_options.storage_options_accessor = Some(accessor);
-                    builder = builder.with_store_params(store_options);
                 }
-            } else {
-                builder = builder.with_store_params(store_options);
+                Some(store_options)
             }
+            None => namespace_storage_options.map(|ns_opts| ObjectStoreParams {
+                storage_options_accessor: Some(LayeredStorageOptionsProvider::namespace_accessor(
+                    namespace_client.clone(),
+                    table_id,
+                    HashMap::new(),
+                    Some(ns_opts),
+                )),
+                ..Default::default()
+            }),
+        };
+        if let Some(store_options) = store_options {
+            builder = builder.with_store_params(store_options);
         }
 
         let dataset = builder
@@ -4233,16 +4469,19 @@ impl NativeTable {
                 e => e.into(),
             })?;
 
+        if managed_store_active && let Some(resolved_branch) = dataset.manifest().branch.as_deref()
+        {
+            return Err(lance::Error::internal(format!(
+                "open of branch 'main' resolved a manifest belonging to branch '{resolved_branch}'"
+            ))
+            .into());
+        }
+
         let uri = dataset.uri().to_string();
         let dataset = DatasetConsistencyWrapper::new_latest(dataset, read_consistency_interval);
         let id = Self::build_id(&namespace, name);
 
-        let stored_namespace_client =
-            if pushdown_operations.contains(&NamespaceClientPushdownOperation::QueryTable) {
-                Some(namespace_client)
-            } else {
-                None
-            };
+        let stored_namespace_client = (!pushdown_operations.is_empty()).then_some(namespace_client);
 
         Ok(Self {
             name: name.to_string(),
@@ -4282,6 +4521,23 @@ impl NativeTable {
             parts.push(name.to_string());
             parts.join("$")
         }
+    }
+
+    /// Returns whether this native table has an installed RTE / MemWAL write spec.
+    ///
+    /// When `version` is `Some(v)`, checks that exact dataset version so callers
+    /// validating an already-opened snapshot cannot race with concurrent `enable_rte`.
+    #[doc(hidden)]
+    pub async fn has_rte_spec(&self, version: Option<u64>) -> Result<bool> {
+        use lance::dataset::mem_wal::DatasetMemWalExt;
+        let dataset = self.dataset.get().await?;
+        let checked = match version {
+            Some(v) if dataset.version().version != v => {
+                Arc::new(dataset.checkout_version(v).await?)
+            }
+            _ => dataset,
+        };
+        Ok(checked.mem_wal_index_details().await?.is_some())
     }
 
     fn map_create_insert_error(name: &str, err: lance::Error) -> Error {
@@ -4512,15 +4768,19 @@ impl NativeTable {
             Some(wrapper) => params.patch_with_store_wrapper(wrapper)?,
             None => params,
         };
+        let uri = Self::canonicalize_namespace_table_uri(uri);
         if write_store_wrapper.is_none() {
+            let staging_uri = url::Url::from_file_path(&uri)
+                .map(|u| u.to_string())
+                .unwrap_or_else(|_| uri.clone());
             crate::database::listing_staging::maybe_attach_atomic_initial_version_commit_handler(
-                uri,
+                &staging_uri,
                 &mut params,
             )
             .await?;
         }
 
-        let insert_builder = InsertBuilder::new(uri).with_params(&params);
+        let insert_builder = InsertBuilder::new(&uri).with_params(&params);
         let dataset = insert_builder
             .execute_stream(batches)
             .await
@@ -4528,18 +4788,13 @@ impl NativeTable {
 
         let id = Self::build_id(&namespace, name);
 
-        let stored_namespace_client =
-            if pushdown_operations.contains(&NamespaceClientPushdownOperation::QueryTable) {
-                Some(namespace_client)
-            } else {
-                None
-            };
+        let stored_namespace_client = (!pushdown_operations.is_empty()).then_some(namespace_client);
 
         Ok(Self {
             name: name.to_string(),
             namespace,
             id,
-            uri: uri.to_string(),
+            uri,
             dataset: DatasetConsistencyWrapper::new_latest(dataset, read_consistency_interval),
             read_consistency_interval,
             namespace_client: stored_namespace_client,
@@ -4943,6 +5198,11 @@ impl BaseTable for NativeTable {
     }
 
     async fn add(&self, mut add: AddDataBuilder) -> Result<AddResult> {
+        if let Some(client) =
+            self.namespace_for_pushdown(NamespaceClientPushdownOperation::InsertIntoTable)
+        {
+            return self.namespace_insert(client.as_ref(), add).await;
+        }
         let table_def = self.table_definition().await?;
 
         self.dataset.ensure_mutable()?;
@@ -5050,6 +5310,14 @@ impl BaseTable for NativeTable {
     }
 
     async fn create_index(&self, opts: IndexBuilder) -> Result<()> {
+        if let Some(client) =
+            self.namespace_for_pushdown(NamespaceClientPushdownOperation::CreateTableIndex)
+        {
+            let (dataset, request) = self.prepare_namespace_index(&opts).await?;
+            return self
+                .namespace_create_index(client.as_ref(), &dataset, request)
+                .await;
+        }
         let Some(prepared) = self.prepare_index(&opts).await? else {
             return Ok(());
         };
@@ -5057,6 +5325,17 @@ impl BaseTable for NativeTable {
     }
 
     async fn create_index_async(&self, opts: IndexBuilder) -> Result<Job> {
+        if let Some(client) =
+            self.namespace_for_pushdown(NamespaceClientPushdownOperation::CreateTableIndex)
+        {
+            let (dataset, request) = self.prepare_namespace_index(&opts).await?;
+            let table = self.clone();
+            return Ok(Job::spawned(tokio::spawn(async move {
+                table
+                    .namespace_create_index(client.as_ref(), &dataset, request)
+                    .await
+            })));
+        }
         // Prepare before spawning so bad input is reported by this call rather
         // than only by the job.
         let Some(prepared) = self.prepare_index(&opts).await? else {
@@ -5089,6 +5368,11 @@ impl BaseTable for NativeTable {
     }
 
     async fn update(&self, update: UpdateBuilder) -> Result<UpdateResult> {
+        if let Some(client) =
+            self.namespace_for_pushdown(NamespaceClientPushdownOperation::UpdateTable)
+        {
+            return self.namespace_update(client.as_ref(), update).await;
+        }
         // Delegate to the submodule implementation
         let result = update::execute_update(self, update).await?;
         self.bump_freshness();
@@ -5111,6 +5395,43 @@ impl BaseTable for NativeTable {
         query::execute_query(self, query, options).await
     }
 
+    async fn query_with_metadata(
+        &self,
+        query: &AnyQuery,
+        options: QueryExecutionOptions,
+        fields: crate::query::MetadataRequest,
+    ) -> Result<crate::query::QueryResult> {
+        match query {
+            AnyQuery::Query(request) => {
+                query::execute_with_metadata(self, request, options, fields).await
+            }
+            AnyQuery::VectorQuery(_) => {
+                if query.base().pagination.is_some() {
+                    let _ = crate::query::validate_pagination_request(query)?;
+                    return Err(Error::pagination_unsupported(
+                        "vector and hybrid search cursor pagination is not supported",
+                    ));
+                }
+                if fields.total_hits != crate::query::TrackTotalHits::Off {
+                    return Err(Error::metadata_unsupported(
+                        "this query does not support total_hits",
+                    ));
+                }
+                Ok(crate::query::QueryResult::from_batches(
+                    query::execute_query(self, query, options).await?.into(),
+                ))
+            }
+        }
+    }
+
+    async fn paginated_output_schema(
+        &self,
+        query: &AnyQuery,
+        options: QueryExecutionOptions,
+    ) -> Result<SchemaRef> {
+        query::paginated_output_schema(self, query, options).await
+    }
+
     async fn analyze_plan(
         &self,
         query: &AnyQuery,
@@ -5124,6 +5445,13 @@ impl BaseTable for NativeTable {
         params: MergeInsertBuilder,
         new_data: Box<dyn Scannable>,
     ) -> Result<MergeResult> {
+        if let Some(client) =
+            self.namespace_for_pushdown(NamespaceClientPushdownOperation::MergeInsertIntoTable)
+        {
+            return self
+                .namespace_merge_insert(client.as_ref(), params, new_data)
+                .await;
+        }
         self.dataset.ensure_mutable()?;
         let source_schema = new_data.schema();
         self.ensure_not_a_view("merge insert into").await?;
@@ -5159,6 +5487,26 @@ impl BaseTable for NativeTable {
     async fn blob_columns(&self) -> Result<Vec<String>> {
         let schema = self.schema().await?;
         Ok(crate::blob::blob_column_names(schema.as_ref()))
+    }
+
+    async fn add_bases(&self, bases: Vec<BasePath>) -> Result<()> {
+        if bases.is_empty() {
+            return self.dataset.ensure_mutable();
+        }
+        if bases.iter().any(|base| base.path.is_empty()) {
+            return Err(Error::InvalidInput {
+                message: "Storage base path must not be empty".into(),
+            });
+        }
+        let dataset = self.dataset.writable_dataset().await?;
+        let updated = dataset.add_bases(bases, None).await?;
+        self.dataset.update(updated);
+        Ok(())
+    }
+
+    async fn list_bases(&self) -> Result<Vec<BasePath>> {
+        let dataset = self.dataset.get().await?;
+        Ok(dataset.manifest().base_paths.values().cloned().collect())
     }
 
     async fn fetch_blobs(&self, column: &str, row_ids: &[u64]) -> Result<LargeBinaryArray> {
@@ -5203,6 +5551,11 @@ impl BaseTable for NativeTable {
 
     /// Delete rows from the table
     async fn delete(&self, predicate: Predicate<'_>) -> Result<DeleteResult> {
+        if let Some(client) =
+            self.namespace_for_pushdown(NamespaceClientPushdownOperation::DeleteFromTable)
+        {
+            return self.namespace_delete(client.as_ref(), predicate).await;
+        }
         let result = delete::execute_delete(self, predicate).await?;
         self.bump_freshness();
         Ok(result)
@@ -5234,7 +5587,19 @@ impl BaseTable for NativeTable {
         columns: &[(String, String)],
         options: computed_columns::ComputedColumnOptions,
     ) -> Result<AddColumnsResult> {
-        let result = schema_evolution::execute_declare(self, columns, options).await?;
+        let result = schema_evolution::execute_declare(self, columns, options, None).await?;
+        self.bump_freshness();
+        Ok(result)
+    }
+
+    async fn add_computed_output_group(
+        &self,
+        columns: &[(String, String)],
+        options: computed_columns::ComputedColumnOptions,
+    ) -> Result<AddColumnsResult> {
+        let group = uuid::Uuid::new_v4().to_string();
+        let result =
+            schema_evolution::execute_declare(self, columns, options, Some(&group)).await?;
         self.bump_freshness();
         Ok(result)
     }
@@ -5653,8 +6018,9 @@ pub struct FragmentSummaryStats {
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests {
-    use std::sync::Arc;
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use arrow_array::{
@@ -5665,6 +6031,9 @@ mod tests {
     use lance::Dataset;
     use lance::io::{ObjectStoreParams, WrappingObjectStore};
     use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY_POSITION;
+    use lance_namespace::models::{
+        DescribeTableResponse, ListTableVersionsRequest, ListTableVersionsResponse, TableVersion,
+    };
     use tempfile::tempdir;
 
     use super::*;
@@ -5715,6 +6084,229 @@ mod tests {
         assert_eq!(table.name, "test")
     }
 
+    #[derive(Debug)]
+    struct OpenTableNamespace {
+        table_name: &'static str,
+        describes: Mutex<VecDeque<(bool, HashMap<String, String>)>>,
+        latest_version: Option<TableVersion>,
+    }
+
+    #[async_trait::async_trait]
+    impl LanceNamespace for OpenTableNamespace {
+        fn namespace_id(&self) -> String {
+            format!("test-{}", self.table_name)
+        }
+
+        async fn describe_table(
+            &self,
+            request: DescribeTableRequest,
+        ) -> lance_core::Result<DescribeTableResponse> {
+            assert_eq!(request.id, Some(vec![self.table_name.into()]));
+            let (vend_credentials, storage_options) = self
+                .describes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected describe_table request");
+            assert_eq!(request.vend_credentials.unwrap_or(false), vend_credentials);
+            Ok(DescribeTableResponse {
+                storage_options: Some(storage_options),
+                managed_versioning: Some(self.latest_version.is_some()),
+                ..Default::default()
+            })
+        }
+
+        async fn list_table_versions(
+            &self,
+            request: ListTableVersionsRequest,
+        ) -> lance_core::Result<ListTableVersionsResponse> {
+            assert_eq!(request.id, Some(vec![self.table_name.into()]));
+            Ok(ListTableVersionsResponse {
+                versions: vec![self.latest_version.clone().unwrap()],
+                ..Default::default()
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct ExplicitStorageOptionsProvider;
+
+    #[async_trait::async_trait]
+    impl StorageOptionsProvider for ExplicitStorageOptionsProvider {
+        async fn fetch_storage_options(
+            &self,
+        ) -> lance_core::Result<Option<HashMap<String, String>>> {
+            Ok(Some(HashMap::from([("token".into(), "explicit".into())])))
+        }
+
+        fn provider_id(&self) -> String {
+            "test-explicit-provider".into()
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::discover(false)]
+    #[case::known(true)]
+    #[tokio::test]
+    async fn listing_versioned_open_refreshes_namespace_storage_options(
+        #[case] managed_versioning_known: bool,
+    ) {
+        let uri = format!("shared-memory://{}", uuid::Uuid::new_v4());
+        let db = connect(&uri)
+            .storage_option("connection_only", "keep")
+            .execute()
+            .await
+            .unwrap();
+        let batch = make_test_batches();
+        let source_table = db
+            .create_table("events", batch.clone())
+            .execute()
+            .await
+            .unwrap();
+        let retained = source_table.version().await.unwrap();
+        source_table.add(batch.clone()).execute().await.unwrap();
+
+        let current = HashMap::from([
+            ("token".into(), "current".into()),
+            ("expires_at_millis".into(), "4102444800000".into()),
+        ]);
+        let mut open = db
+            .open_table("events")
+            .storage_option("token", "caller")
+            .storage_option("table_only", "keep")
+            .version(retained);
+        if managed_versioning_known {
+            open = open.managed_versioning(false);
+        }
+        let namespace = Arc::new(OpenTableNamespace {
+            table_name: "events",
+            describes: Mutex::new(VecDeque::from([
+                (
+                    true,
+                    HashMap::from([
+                        ("token".into(), "expired".into()),
+                        ("expires_at_millis".into(), "1".into()),
+                        ("expired_only".into(), "remove".into()),
+                    ]),
+                ),
+                (true, current.clone()),
+            ])),
+            latest_version: None,
+        });
+        let table = open.namespace_client(namespace).execute().await.unwrap();
+
+        assert_eq!(table.version().await.unwrap(), retained);
+        assert_eq!(table.count_rows(None).await.unwrap(), batch.num_rows());
+        assert_eq!(table.storage_options().await.unwrap()["token"], "expired");
+        let expected = HashMap::from([
+            ("connection_only".into(), "keep".into()),
+            ("table_only".into(), "keep".into()),
+        ])
+        .into_iter()
+        .chain(current)
+        .collect();
+        assert_eq!(
+            table.latest_storage_options().await.unwrap(),
+            Some(expected)
+        );
+    }
+
+    #[tokio::test]
+    async fn listing_clone_keeps_namespace_and_connection_storage_options() {
+        let uri = format!("shared-memory://{}", uuid::Uuid::new_v4());
+        let db = connect(&uri)
+            .storage_option("connection_only", "keep")
+            .storage_option("token", "connection")
+            .execute()
+            .await
+            .unwrap();
+        let batch = make_test_batches();
+        db.create_table("source", batch.clone())
+            .execute()
+            .await
+            .unwrap();
+        let source_uri = format!("{uri}/source.lance");
+        let namespace = Arc::new(OpenTableNamespace {
+            table_name: "cloned",
+            describes: Mutex::new(VecDeque::from([(
+                true,
+                HashMap::from([("token".into(), "namespace".into())]),
+            )])),
+            latest_version: None,
+        });
+        let cloned = db
+            .clone_table("cloned", &source_uri)
+            .namespace_client(namespace)
+            .execute()
+            .await
+            .unwrap();
+
+        assert_eq!(cloned.count_rows(None).await.unwrap(), batch.num_rows());
+        assert_eq!(
+            cloned.latest_storage_options().await.unwrap(),
+            Some(HashMap::from([
+                ("connection_only".into(), "keep".into()),
+                ("token".into(), "namespace".into()),
+            ])),
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::discover(false)]
+    #[case::known(true)]
+    #[tokio::test]
+    async fn listing_managed_open_preserves_the_explicit_storage_options_provider(
+        #[case] managed_versioning_known: bool,
+    ) {
+        let dir = tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let batch = make_test_batches();
+        let source_table = db
+            .create_table("events", batch.clone())
+            .execute()
+            .await
+            .unwrap();
+        let dataset = source_table
+            .as_native()
+            .unwrap()
+            .dataset
+            .get()
+            .await
+            .unwrap();
+        let retained = dataset.version().version;
+        let manifest_path = dataset.manifest_location().path.to_string();
+        source_table.add(batch.clone()).execute().await.unwrap();
+
+        let describes = if managed_versioning_known {
+            VecDeque::new()
+        } else {
+            VecDeque::from([(false, HashMap::from([("token".into(), "namespace".into())]))])
+        };
+        let namespace = Arc::new(OpenTableNamespace {
+            table_name: "events",
+            describes: Mutex::new(describes),
+            latest_version: Some(TableVersion::new(retained as i64, manifest_path)),
+        });
+        let mut open = db
+            .open_table("events")
+            .namespace_client(namespace)
+            .storage_options_provider(Arc::new(ExplicitStorageOptionsProvider));
+        if managed_versioning_known {
+            open = open.managed_versioning(true);
+        }
+        let table = open.execute().await.unwrap();
+
+        assert_eq!(table.version().await.unwrap(), retained);
+        assert_eq!(table.count_rows(None).await.unwrap(), batch.num_rows());
+        assert_eq!(
+            table.latest_storage_options().await.unwrap(),
+            Some(HashMap::from([("token".into(), "explicit".into())])),
+        );
+    }
+
     #[tokio::test]
     async fn opens_a_retained_native_version_with_an_unreadable_latest_manifest() {
         let dir = tempdir().unwrap();
@@ -5742,11 +6334,24 @@ mod tests {
         std::fs::write(path.join("_versions").join(latest), b"unreadable manifest").unwrap();
         assert!(NativeTable::open(uri).await.is_err());
 
-        let pinned = NativeTable::open_at_version(uri, "events", retained, ReadParams::default())
+        let params = ReadParams {
+            store_options: Some(ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_provider(
+                    Arc::new(ExplicitStorageOptionsProvider),
+                ))),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let pinned = NativeTable::open_at_version(uri, "events", retained, params)
             .await
             .unwrap();
         assert_eq!(pinned.version().await.unwrap(), retained);
         assert_eq!(pinned.count_rows(None).await.unwrap(), rows);
+        assert_eq!(
+            pinned.latest_storage_options().await.unwrap(),
+            Some(HashMap::from([("token".into(), "explicit".into())])),
+        );
         assert!(pinned.dataset.ensure_mutable().is_err());
     }
 

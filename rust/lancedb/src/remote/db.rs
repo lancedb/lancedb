@@ -1248,7 +1248,14 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
     async fn open_job(&self, job_id: &str) -> Result<Job> {
         let handle = super::job::RemoteJob::new(self.client.clone(), job_id.to_string());
         match crate::job::JobHandle::describe(&handle).await {
-            Ok(description) => Ok(Job::opened(Box::new(handle), description)),
+            Ok(description) => {
+                let handle = if description.job_type == "function_refresh" {
+                    handle.with_function_refresh_wait()
+                } else {
+                    handle
+                };
+                Ok(Job::opened(Box::new(handle), description))
+            }
             Err(
                 error @ Error::Http {
                     status_code: Some(StatusCode::NOT_FOUND),
@@ -2032,6 +2039,7 @@ mod tests {
 
     use arrow_array::{Int32Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
+    use lance_namespace::error::ErrorCode;
     use lance_namespace_impls::{DynamicContextProvider, OperationInfo};
     use rstest::rstest;
 
@@ -5176,18 +5184,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn function_refresh_status_tracks_capacity_without_ending_wait() {
+    async fn function_refresh_status_tracks_capacity_and_wait_uses_long_poll() {
         let polls = Arc::new(AtomicUsize::new(0));
         let count = polls.clone();
         let conn = Connection::new_with_handler(move |request| {
-            assert_eq!(request.url().path(), "/v1/jobs/describe");
-            // Open, status while waiting, status after admission, another wait
-            // observed inside wait(), and finally a successful completion.
-            let (state, phase) = match count.fetch_add(1, Ordering::SeqCst) {
-                0 | 1 | 3 => ("IN_PROGRESS", "waiting_for_capacity"),
-                2 => ("IN_PROGRESS", "running"),
-                _ => ("SUCCEEDED", "waiting_for_capacity"),
+            let (path, state, phase) = match count.fetch_add(1, Ordering::SeqCst) {
+                0 | 1 => ("/v1/jobs/describe", "IN_PROGRESS", "waiting_for_capacity"),
+                2 => ("/v1/jobs/describe", "IN_PROGRESS", "running"),
+                3 => ("/v1/jobs/wait", "SUCCEEDED", "waiting_for_capacity"),
+                4 => ("/v1/jobs/describe", "SUCCEEDED", "waiting_for_capacity"),
+                _ => panic!("unexpected job request"),
             };
+            assert_eq!(request.url().path(), path);
             http::Response::builder()
                 .status(200)
                 .body(
@@ -5205,7 +5213,74 @@ mod tests {
         assert_eq!(job.status().await.unwrap(), "running");
         job.wait().await.unwrap();
         assert_eq!(job.status().await.unwrap(), "finished");
-        assert!(polls.load(Ordering::SeqCst) >= 6);
+        assert_eq!(polls.load(Ordering::SeqCst), 5);
+    }
+
+    #[rstest]
+    #[case::older_enterprise(404, Some(ErrorCode::Unsupported), true)]
+    #[case::older_proxy(404, None, true)]
+    #[case::method_not_allowed(405, None, true)]
+    #[case::not_implemented(501, None, true)]
+    #[case::missing_or_hidden(404, Some(ErrorCode::TableNotFound), false)]
+    #[case::unauthorized(401, None, false)]
+    #[case::forbidden(403, None, false)]
+    #[case::server_error(500, None, false)]
+    #[tokio::test]
+    async fn function_refresh_wait_preserves_errors_and_falls_back_for_missing_routes(
+        #[case] status: u16,
+        #[case] code: Option<ErrorCode>,
+        #[case] falls_back: bool,
+    ) {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let conn = Connection::new_with_handler(move |request| {
+            let (path, status, response) = match count.fetch_add(1, Ordering::SeqCst) {
+                0 => (
+                    "/v1/jobs/describe",
+                    200,
+                    r#"{"job_id":"job-1","job_type":"function_refresh","job_state":"IN_PROGRESS"}"#.to_string(),
+                ),
+                1 => (
+                    "/v1/jobs/wait",
+                    status,
+                    code.as_ref().map_or_else(String::new, |code| {
+                        serde_json::json!({"code": code.as_u32(), "error": "Unable to wait for job"})
+                            .to_string()
+                    }),
+                ),
+                2 if falls_back => (
+                    "/v1/jobs/describe",
+                    200,
+                    r#"{"job_id":"job-1","job_type":"function_refresh","job_state":"DONE","result":8}"#.to_string(),
+                ),
+                _ => panic!("unexpected job request"),
+            };
+            assert_eq!(request.url().path(), path);
+            let payload: serde_json::Value =
+                serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+            assert_eq!(payload["job_id"], "job-1");
+            http::Response::builder()
+                .status(status)
+                .body(response)
+                .unwrap()
+        });
+        let job = conn
+            .open_job("job-1")
+            .await
+            .unwrap()
+            .into_typed::<u64>()
+            .unwrap();
+        let result = job.wait().await;
+        if falls_back {
+            assert_eq!(result.unwrap(), 8);
+            assert_eq!(requests.load(Ordering::SeqCst), 3);
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::Http { status_code: Some(actual), .. }) if actual.as_u16() == status
+            ));
+            assert_eq!(requests.load(Ordering::SeqCst), 2);
+        }
     }
 
     #[tokio::test]

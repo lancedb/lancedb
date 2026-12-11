@@ -16,7 +16,7 @@
     "ann"
   ],
   "private": false,
-  "version": "0.43.0-beta.5",
+  "version": "0.43.0-beta.9",
   "main": "dist/index.js",
   "exports": {
     ".": "./dist/index.js",
@@ -97,7 +97,7 @@
     "lint": "biome check . && biome format .",
     "lint-fix": "biome check --write . && biome format --write .",
     "check:native-symbols": "node scripts/check-native-symbols.js",
-    "prepublishOnly": "pnpm check:native-symbols && napi prepublish -t npm",
+    "prepublishOnly": "node scripts/check-native-artifacts.js && pnpm check:native-symbols && napi prepublish -t npm",
     "test": "jest --verbose",
     "typecheck:tests": "tsc --noEmit -p __test__",
     "integration": "S3_TEST=1 pnpm test",

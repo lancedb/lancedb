@@ -544,6 +544,42 @@ describe.each(arrowVersions)(
       expect(price(4)).toBe(4.5);
     });
 
+    it("updates arrays containing SQL expressions through values", async () => {
+      const db = await connect(tmpDir.name);
+      const element = new arrow.Field("item", new arrow.Float64(), true);
+      const floats = new arrow.List(element);
+      const nested = new arrow.List(new arrow.Field("item", floats, true));
+      const table = await db.createTable(
+        "list_updates",
+        new arrow.Table({
+          id: arrow.vectorFromArray([1, 2], new arrow.Int32()),
+          floats: arrow.vectorFromArray([[0], [9]], floats),
+          nested: arrow.vectorFromArray([[[0]], [[9]]], nested),
+        }),
+      );
+
+      await table.update({
+        where: "id = 1",
+        values: {
+          floats: [NaN, Infinity, -Infinity, null, 1.5],
+          nested: [[1], [2, 3]],
+        },
+      });
+
+      const rows = (await table.query().toArray()).sort((a, b) => a.id - b.id);
+      expect(rows.map((row) => Array.from(row.floats))).toEqual([
+        [NaN, Infinity, -Infinity, null, 1.5],
+        [9],
+      ]);
+      expect(
+        rows.map((row) =>
+          Array.from(row.nested, (list) =>
+            Array.from(list as Iterable<number>),
+          ),
+        ),
+      ).toEqual([[[1], [2, 3]], [[9]]]);
+    });
+
     // https://github.com/lancedb/lancedb/issues/1293
     test.each([new arrow.Float16(), new arrow.Float32(), new arrow.Float64()])(
       "can create empty table with non default float type: %s",
@@ -7545,4 +7581,32 @@ describe("vector write-path checks", () => {
     merged.close();
     db.close();
   });
+});
+
+it("addBases registers a storage prefix supplied as a URI", async () => {
+  const directory = tmp.dirSync({ unsafeCleanup: true });
+  try {
+    const db = await connect(directory.name);
+    const table = await db.createTable("photos", [{ id: 1 }]);
+    const media = path.join(directory.name, "media");
+    fs.mkdirSync(media);
+    const uri = pathToFileURL(media).href;
+    await table.addBases(uri);
+    await expect(table.addBases({ path: uri, name: "media" })).rejects.toThrow(
+      /already exists/,
+    );
+    const bases = await table.listBases();
+    expect(bases).toHaveLength(1);
+    expect(bases[0]).toMatchObject({
+      path: uri,
+      id: expect.any(Number),
+      isDatasetRoot: false,
+    });
+    expect(bases[0].id).toBeGreaterThan(0);
+    expect(bases[0].name).toBeUndefined();
+    table.close();
+    db.close();
+  } finally {
+    directory.removeCallback();
+  }
 });

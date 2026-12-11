@@ -814,11 +814,16 @@ pub(crate) async fn execute_lsm_merge_insert(
 ) -> Result<MergeResult> {
     let dataset = table.dataset.get().await?;
     let target_schema: SchemaRef = Arc::new(ArrowSchema::from(dataset.schema()));
-    let encode_json = new_data
-        .schema()
+    let stream_schema = new_data.schema();
+    let encode_json = stream_schema
         .fields()
         .iter()
         .any(|field| has_arrow_json_fields(field));
+    if !encode_json {
+        // Validate the source schema upfront so empty inputs with missing,
+        // unknown, duplicate, or mistyped columns are rejected too.
+        align_batch_schema(RecordBatch::new_empty(stream_schema), &target_schema)?;
+    }
 
     // Collect, align and shard-validate the whole input before writing
     // anything. `ShardWriter::put` is atomic over the batch vector, so any
@@ -1113,10 +1118,17 @@ fn shard_writer_config_from_defaults(defaults: &HashMap<String, String>) -> Shar
 /// without the primary-key metadata must be rewrapped before being put.
 ///
 /// Columns are matched by name; column order in the input is irrelevant.
+/// Unknown and duplicate source fields are rejected rather than silently
+/// dropped.
 fn align_batch_schema(batch: RecordBatch, target: &SchemaRef) -> Result<RecordBatch> {
     if batch.schema() == *target {
         return Ok(batch);
     }
+    crate::table::merge::validate_merge_source_fields(
+        batch.schema().fields(),
+        target.fields(),
+        "",
+    )?;
     let mut columns = Vec::with_capacity(target.fields().len());
     for field in target.fields() {
         let column = batch
@@ -1351,6 +1363,60 @@ mod tests {
             align_batch_schema(source, &target),
             Err(Error::InvalidInput { .. })
         ));
+    }
+
+    #[test]
+    fn align_batch_schema_rejects_unknown_column() {
+        let target: SchemaRef = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let source = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("v", DataType::Int64, false),
+                Field::new("extra", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![10, 20])),
+                Arc::new(Int64Array::from(vec![99, 100])),
+            ],
+        )
+        .unwrap();
+        let error = align_batch_schema(source, &target)
+            .expect_err("align_batch_schema must reject unknown source columns");
+        assert!(
+            matches!(error, Error::InvalidInput { ref message } if message.contains("not present")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn align_batch_schema_rejects_duplicate_column() {
+        let target: SchemaRef = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let source = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("v", DataType::Int64, false),
+                Field::new("v", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![10, 20])),
+                Arc::new(Int64Array::from(vec![30, 40])),
+            ],
+        )
+        .unwrap();
+        let error = align_batch_schema(source, &target)
+            .expect_err("align_batch_schema must reject duplicate source columns");
+        assert!(
+            matches!(error, Error::InvalidInput { ref message } if message.contains("more than once")),
+            "{error}"
+        );
     }
 
     fn utf8_batch(col: &str, values: Vec<&str>) -> RecordBatch {

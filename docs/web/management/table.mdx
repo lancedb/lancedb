@@ -269,6 +269,13 @@ default), so membership checks against it can miss existing tables. TypeScript
 has no `tableExists`.
 */}
 
+## Read a table into pandas or Arrow {#read-pandas-arrow}
+
+The synchronous Python methods `table.to_pandas()` and `table.to_arrow()` work
+on LanceDB Embedded tables. On LanceDB Enterprise tables, use
+`table.search().limit(100).to_pandas()` instead of `table.to_pandas()`, and
+`table.search().limit(100).to_arrow()` instead of `table.to_arrow()`.
+
 ## Rename and clone tables {#rename-clone}
 
 <CodeGroup>
@@ -720,8 +727,9 @@ payloads at once.
 For sync queries, call `query.to_batches(batch_size=64, blob_mode="bytes")`
 and iterate with `for`. For async queries, call
 `await query.to_batches(max_batch_length=64, blob_mode="bytes")` and iterate
-with `async for`. Sync full-text and hybrid queries do not support
-`to_batches()`.
+with `async for`. Synchronous full-text searches without a reranker stream
+result batches. Reranked full-text and hybrid searches collect candidates and
+finish ranking before returning the reader.
 
 The default `"lazy"` mode returns blob v2 descriptors and keeps their automatic
 `_rowid` columns visible for manual fetches. `"descriptions"` returns the
@@ -730,12 +738,13 @@ IDs; explicitly requested row IDs remain visible.
 
 Bytes mode has the same restrictions as `to_arrow(blob_mode="bytes")`,
 including no blobs inside lists, in-memory tables, namespace `QueryTable`
-pushdown, or query shapes that cannot preserve their row results. Each Enterprise
-batch reads blob bytes from the snapshot that produced the rows. Legacy v1
-bytes are limited to eligible local plain scans. For
-local queries, if concurrent writers can overwrite the table, use a separate
-reader checked out to a fixed version before querying. Otherwise, an overwrite
-can invalidate the row IDs used to fetch bytes and raise `ValueError`.
+pushdown, or query shapes that cannot preserve their row results. Enterprise
+batches and Embedded synchronous full-text and hybrid batches read blob bytes
+from the snapshot that produced the rows. Legacy v1 bytes are limited to
+eligible Embedded plain scans. For other Embedded queries, if concurrent
+writers can overwrite the table, use a separate reader checked out to a fixed
+version before querying. Otherwise, an overwrite can invalidate the row IDs
+used to fetch bytes and raise `ValueError`.
 
 ###### Optional pandas examples {#multimodal-blob-pandas}
 

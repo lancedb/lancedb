@@ -827,7 +827,7 @@ export function makeArrowTableInternal(
     finalColumns[field.name] = transposeData(data, field, [], trusted);
   }
 
-  return new ArrowTable(inferredSchema, finalColumns);
+  return tableFromNamedColumns(inferredSchema, finalColumns);
 }
 
 function validateBlobSchema(schema: Schema): void {
@@ -1560,7 +1560,17 @@ async function applyEmbeddings<T>(
         "Embedding function did not return an embedding for each input element",
       );
     }
-    const destType = newVectorType(vectors[0].length, innerDestType);
+    // A function may return null for a row it has no embedding for.
+    const dimensions =
+      (vectors as (ArrayLike<number> | null | undefined)[]).find(
+        (vector) => vector != null,
+      )?.length ?? embeddings.function.ndims();
+    if (dimensions === undefined) {
+      throw new Error(
+        "Cannot infer the vector dimension because the embedding function returned no embeddings and does not implement `ndims`",
+      );
+    }
+    const destType = newVectorType(dimensions, innerDestType);
     newColumns[destColumn] = makeVector(vectors, destType);
   }
 
@@ -1875,6 +1885,26 @@ export async function fromTableToStreamBuffer(
   );
   const writer = RecordBatchStreamWriter.writeAll(tableWithEmbeddings);
   return bufferView(await writer.toUint8Array());
+}
+
+/**
+ * Build an Arrow table from named vectors without reordering their values.
+ */
+function tableFromNamedColumns(
+  schema: Schema,
+  columns: Record<string, Vector>,
+): ArrowTable {
+  // Arrow pairs an explicit schema with vectors in JavaScript property order,
+  // which moves integer-like names before other names. Only take that fast
+  // path if it already agrees with the schema.
+  const names = Object.keys(columns);
+  if (
+    names.length === schema.fields.length &&
+    names.every((name, index) => name === schema.fields[index].name)
+  ) {
+    return new ArrowTable(schema, columns);
+  }
+  return alignTable(new ArrowTable(columns), schema);
 }
 
 /**
@@ -2247,8 +2277,7 @@ function alignTableToSchema(
     }
   }
 
-  // Create new table with aligned schema and columns
-  return new ArrowTable(targetSchema, alignedColumns);
+  return tableFromNamedColumns(targetSchema, alignedColumns);
 }
 
 function createNullVector(field: Field, numRows: number): Vector {

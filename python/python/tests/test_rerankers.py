@@ -412,6 +412,60 @@ def test_base_reranker_multivector_empty_input(deduplicate):
         VectorReranker().rerank_multivector([], None, deduplicate=deduplicate)
 
 
+@pytest.mark.parametrize(
+    "results, message",
+    [
+        ([pa.table({"text": ["a"]})], "'_rowid' is required"),
+        (
+            [pa.table({"_rowid": [1], "text": ["a"]}), pa.table({"text": ["b", "c"]})],
+            "'_rowid' is required",
+        ),
+        (
+            [pa.table({"_rowid": [1, None], "text": ["a", "b"]})],
+            "must not contain nulls",
+        ),
+    ],
+)
+def test_base_reranker_multivector_invalid_row_ids(results, message):
+    class VectorReranker(Reranker):
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            raise AssertionError("should not rerank")
+
+        def rerank_vector(self, query, vector_results):
+            raise AssertionError("should not rerank")
+
+    with pytest.raises(ValueError, match=message):
+        VectorReranker().rerank_multivector(results, None, deduplicate=True)
+
+
+@pytest.mark.parametrize("deduplicate", [False, True])
+def test_base_reranker_multivector_row_ids(deduplicate):
+    class VectorReranker(Reranker):
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            raise NotImplementedError
+
+        def rerank_vector(self, query, vector_results):
+            return vector_results
+
+    results = [pa.table({"_rowid": [1, 2]}), pa.table({"_rowid": [2, 3]})]
+    reranked = VectorReranker().rerank_multivector(results, None, deduplicate)
+    assert reranked["_rowid"].to_pylist() == (
+        [1, 2, 3] if deduplicate else [1, 2, 2, 3]
+    )
+
+
+def test_base_reranker_multivector_without_row_ids():
+    class VectorReranker(Reranker):
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            raise NotImplementedError
+
+        def rerank_vector(self, query, vector_results):
+            return vector_results
+
+    results = [pa.table({"text": ["a", "b"]})]
+    assert VectorReranker().rerank_multivector(results, None).equals(results[0])
+
+
 def test_mrr_reranker_empty_input():
     reranker = MRRReranker()
     with pytest.raises(ValueError, match="must not be empty"):
@@ -1555,30 +1609,34 @@ def test_linear_combination_empty_side_keeps_weighted_scores(empty_side):
 
 
 @pytest.mark.parametrize("return_score", ["relevance", "all"])
-def test_linear_combination_fts_only_preserves_null_scores(return_score):
+@pytest.mark.parametrize("empty_side, expected", [("vector", 0.15), ("fts", 0.7)])
+def test_linear_combination_single_side_preserves_null_scores(
+    return_score, empty_side, expected
+):
     reranker = LinearCombinationReranker(
         weight=0.25, fill=0.4, return_score=return_score
     )
-    vector_results = pa.table(
-        {"_rowid": pa.array([], pa.uint64()), "_distance": pa.array([], pa.float32())}
-    )
-    fts_results = pa.table(
-        {
-            "_rowid": pa.array([22, 23], pa.uint64()),
-            "_score": pa.array([0.0, None], pa.float32()),
-        }
-    )
+    row_ids = pa.array([22, 23], pa.uint64())
+    scores = pa.array([0.0, None], pa.float32())
+    vector_results = pa.table({"_rowid": row_ids, "_distance": scores})
+    fts_results = pa.table({"_rowid": row_ids, "_score": scores})
+    if empty_side == "vector":
+        vector_results = vector_results.slice(0, 0)
+        present, missing = "_score", "_distance"
+    else:
+        fts_results = fts_results.slice(0, 0)
+        present, missing = "_distance", "_score"
 
     result = reranker.rerank_hybrid("query", vector_results, fts_results)
 
     assert result["_rowid"].to_pylist() == [22, 23]
     relevance = result["_relevance_score"]
     assert relevance.type == pa.float32()
-    assert relevance[0].as_py() == pytest.approx(0.15)
+    assert relevance[0].as_py() == pytest.approx(expected)
     assert relevance[1].as_py() is None
     if return_score == "all":
-        assert result["_score"].equals(fts_results["_score"])
-        assert result["_distance"].equals(pa.chunked_array([pa.nulls(2, pa.float32())]))
+        assert result[present].combine_chunks().equals(scores)
+        assert result[missing].combine_chunks().equals(pa.nulls(2, pa.float32()))
     else:
         assert result.column_names == ["_rowid", "_relevance_score"]
 
@@ -2117,3 +2175,115 @@ def test_chained_rerankers_with_duplicate_relevance_score(mocker):
     lc_out = lc.rerank_hybrid("q", stage1, empty_fts)
     assert lc_out.num_rows == 3
     assert lc_out.column_names.count("_relevance_score") == 2
+
+
+class _RecordingVectorReranker(Reranker):
+    def __init__(self):
+        super().__init__()
+        self.seen_queries: list[str | None] = []
+
+    def rerank_hybrid(
+        self, query: str, vector_results: pa.Table, fts_results: pa.Table
+    ) -> pa.Table:
+        raise NotImplementedError
+
+    def rerank_vector(self, query: str, vector_results: pa.Table) -> pa.Table:
+        self.seen_queries.append(query)
+        return vector_results.append_column(
+            "_relevance_score",
+            pa.array([1.0] * len(vector_results), type=pa.float32()),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query_type", ["auto", "vector"])
+async def test_async_table_search_string_preserves_query_for_rerank(
+    tmp_path, query_type
+):
+    emb = EmbeddingFunctionRegistry.get_instance().get("test").create()
+
+    class Doc(LanceModel):
+        text: str = emb.SourceField()
+        vector: Vector(emb.ndims()) = emb.VectorField()  # type: ignore[valid-type]
+
+    async_db = await lancedb.connect_async(tmp_path)
+    async_table = await async_db.create_table("docs", schema=Doc)
+    await async_table.add([{"text": "hello world"}, {"text": "goodbye"}])
+
+    reranker = _RecordingVectorReranker()
+    query = (await async_table.search("hello", query_type=query_type)).rerank(reranker)
+    result = await query.to_arrow()
+    assert reranker.seen_queries == ["hello"]
+    assert "_relevance_score" in result.column_names
+
+    # Streaming batches path also receives the preserved query string.
+    batch_reranker = _RecordingVectorReranker()
+    batches = await (
+        (await async_table.search("hello", query_type=query_type))
+        .rerank(batch_reranker)
+        .to_batches()
+    )
+    collected = [batch async for batch in batches]
+    assert batch_reranker.seen_queries == ["hello"]
+    assert sum(b.num_rows for b in collected) == 2
+
+    # Explicit query_string overrides the preserved search string.
+    override_reranker = _RecordingVectorReranker()
+    await (
+        (await async_table.search("hello", query_type=query_type))
+        .rerank(override_reranker, query_string="override")
+        .to_arrow()
+    )
+    assert override_reranker.seen_queries == ["override"]
+
+
+@pytest.mark.asyncio
+async def test_async_vector_query_rerank_preserves_query_and_validation_is_atomic(
+    tmp_path,
+):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table(
+        "docs",
+        [{"id": 1, "vector": [0.0, 1.0]}, {"id": 2, "vector": [1.0, 0.0]}],
+    )
+
+    # Chaining a second reranker with query_string=None preserves the existing string.
+    r1 = _RecordingVectorReranker()
+    r2 = _RecordingVectorReranker()
+    q = table.vector_search([0.0, 1.0]).rerank(r1, query_string="dog").rerank(r2)
+    await q.to_arrow()
+    assert r1.seen_queries == []
+    assert r2.seen_queries == ["dog"]
+
+    # Non-string query_string raises and does not mutate the query builder.
+    r3 = _RecordingVectorReranker()
+    q_bad_type = table.vector_search([0.0, 1.0])
+    with pytest.raises(ValueError, match="string queries"):
+        q_bad_type.rerank(r3, query_string=123)  # type: ignore[arg-type]
+    plain = await q_bad_type.to_arrow()
+    assert r3.seen_queries == []
+    assert "_relevance_score" not in plain.column_names
+
+    # Missing query_string raises and does not attach the reranker to the builder.
+    r4 = _RecordingVectorReranker()
+    q_missing = table.vector_search([0.0, 1.0])
+    with pytest.raises(ValueError, match="query_string must be provided"):
+        q_missing.rerank(r4)
+    plain_missing = await q_missing.to_arrow()
+    assert r4.seen_queries == []
+    assert "_relevance_score" not in plain_missing.column_names
+
+
+def test_sync_vector_query_rerank_validation_is_atomic(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "docs",
+        [{"id": 1, "vector": [0.0, 1.0]}, {"id": 2, "vector": [1.0, 0.0]}],
+    )
+    r = _RecordingVectorReranker()
+    q = table.search([0.0, 1.0])
+    with pytest.raises(ValueError, match="not a string"):
+        q.rerank(r)
+    plain = q.to_arrow()
+    assert r.seen_queries == []
+    assert "_relevance_score" not in plain.column_names

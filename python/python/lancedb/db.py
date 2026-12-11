@@ -48,14 +48,6 @@ from lancedb.embeddings.registry import EmbeddingFunctionRegistry
 
 from lancedb.common import data_to_reader, sanitize_uri, validate_schema
 from lancedb.background_loop import LOOP
-from lance_namespace import (
-    LanceNamespace,
-    CreateNamespaceResponse,
-    DropNamespaceResponse,
-    DescribeNamespaceResponse,
-    connect as namespace_connect,
-)
-from lance_namespace.errors import NamespaceNotEmptyError, TableNotFoundError
 
 from . import __version__
 from .server_info import ServerInfo
@@ -103,6 +95,13 @@ import deprecation
 
 if TYPE_CHECKING:
     import pyarrow as pa
+    from lance_namespace import (
+        LanceNamespace,
+        CreateNamespaceResponse,
+        DropNamespaceResponse,
+        DescribeNamespaceResponse,
+    )
+
     from .arrow import AsyncRecordBatchReader
     from .pydantic import LanceModel
 
@@ -2146,6 +2145,8 @@ class LanceDBConnection(DBConnection):
         mode: Optional[str] = None,
         behavior: Optional[str] = None,
     ) -> DropNamespaceResponse:
+        from lance_namespace.errors import NamespaceNotEmptyError
+
         try:
             return LOOP.run(
                 self._conn.drop_namespace(
@@ -2164,6 +2165,10 @@ class LanceDBConnection(DBConnection):
         self, namespace_path: List[str]
     ) -> DescribeNamespaceResponse:
         return LOOP.run(self._conn.describe_namespace(namespace_path=namespace_path))
+
+    @override
+    def namespace_exists(self, namespace_id: List[str]) -> bool:
+        return LOOP.run(self._conn.namespace_exists(namespace_id))
 
     @override
     def table_exists(self, table_id: List[str]) -> bool:
@@ -2370,6 +2375,8 @@ class LanceDBConnection(DBConnection):
             if namespace_path and (
                 "Table not found" in str(e) or "was not found" in str(e)
             ):
+                from lance_namespace.errors import TableNotFoundError
+
                 table_id = namespace_path + [name]
                 raise TableNotFoundError(
                     f"Table not found: {'$'.join(table_id)}"
@@ -3257,6 +3264,8 @@ class AsyncConnection(object):
         CreateNamespaceResponse
             Response containing namespace properties
         """
+        from lance_namespace import CreateNamespaceResponse
+
         result = await self._inner.create_namespace(
             namespace_path,
             mode=_normalize_create_namespace_mode(mode),
@@ -3287,6 +3296,8 @@ class AsyncConnection(object):
         DropNamespaceResponse
             Response containing properties and transaction_id if applicable.
         """
+        from lance_namespace import DropNamespaceResponse
+
         result = await self._inner.drop_namespace(
             namespace_path,
             mode=_normalize_drop_namespace_mode(mode),
@@ -3309,6 +3320,8 @@ class AsyncConnection(object):
         DescribeNamespaceResponse
             Response containing the namespace properties.
         """
+        from lance_namespace import DescribeNamespaceResponse
+
         result = await self._inner.describe_namespace(namespace_path)
         return DescribeNamespaceResponse(**result)
 
@@ -4916,6 +4929,8 @@ class AsyncConnection(object):
         LanceNamespace
             The namespace client for this connection.
         """
+        from lance_namespace import connect as namespace_connect
+
         config = await self._inner.namespace_client_config()
         return namespace_connect(config["impl"], config["properties"])
 

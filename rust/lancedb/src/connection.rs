@@ -50,7 +50,9 @@ use lance::io::ObjectStoreParams;
 pub use lance_file::version::LanceFileVersion;
 #[cfg(feature = "remote")]
 use lance_io::object_store::StorageOptions;
-use lance_io::object_store::{StorageOptionsAccessor, StorageOptionsProvider};
+use lance_io::object_store::{
+    LanceNamespaceStorageOptionsProvider, StorageOptionsAccessor, StorageOptionsProvider,
+};
 
 mod create_secret;
 mod create_table;
@@ -112,6 +114,27 @@ impl LayeredStorageOptionsProvider {
             caller_options,
             inner,
         }
+    }
+
+    pub(crate) fn namespace_accessor(
+        namespace_client: Arc<dyn lance_namespace::LanceNamespace>,
+        table_id: Vec<String>,
+        caller_options: HashMap<String, String>,
+        initial_namespace_options: Option<HashMap<String, String>>,
+    ) -> Arc<StorageOptionsAccessor> {
+        let provider = Self::new(
+            caller_options,
+            Arc::new(LanceNamespaceStorageOptionsProvider::new(
+                namespace_client,
+                table_id,
+            )),
+        );
+        let initial_options = provider.layer(initial_namespace_options);
+        let provider = Arc::new(provider);
+        Arc::new(match initial_options {
+            Some(options) => StorageOptionsAccessor::with_initial_and_provider(options, provider),
+            None => StorageOptionsAccessor::with_provider(provider),
+        })
     }
 
     fn layer(
@@ -341,7 +364,11 @@ impl OpenTableBuilder {
         self
     }
 
-    /// Set a namespace client for managed versioning support.
+    /// Set a namespace client for storage options and managed versioning.
+    ///
+    /// The namespace can vend and refresh storage options when there is no
+    /// explicit storage options provider. Vended values override caller options
+    /// for matching keys.
     ///
     /// When a namespace client is provided and the table has `managed_versioning` enabled,
     /// the table will use the namespace's commit handler to notify the namespace of
@@ -357,8 +384,8 @@ impl OpenTableBuilder {
     /// When set to `Some(false)`, the table will use local commits even if namespace_client is set.
     /// When set to `None` (default), the value will be fetched from the namespace if namespace_client is set.
     ///
-    /// This is typically set when the caller has already queried the namespace and knows the
-    /// managed_versioning status, avoiding a redundant describe_table call.
+    /// A known value skips managed-versioning discovery. Opening can still fetch
+    /// storage options from the namespace when no explicit provider is set.
     pub fn managed_versioning(mut self, enabled: bool) -> Self {
         self.request.managed_versioning = Some(enabled);
         self
@@ -592,7 +619,8 @@ impl CloneTableBuilder {
         self
     }
 
-    /// Set a namespace client for managed versioning support.
+    /// Set a namespace client for storage options and managed versioning when
+    /// opening the cloned table.
     pub fn namespace_client(mut self, client: Arc<dyn lance_namespace::LanceNamespace>) -> Self {
         self.request.namespace_client = Some(client);
         self
@@ -680,8 +708,14 @@ impl Connection {
         ExecuteQueryAsyncBuilder::new(self.internal.clone(), query.into())
     }
 
-    /// Establish the remote SQL transport without executing a statement.
-    /// This checks connectivity and TLS; authentication is checked by subsequent requests.
+    /// Establish the remote SQL transport and wait for one reply from the
+    /// server, without executing a statement.
+    ///
+    /// This checks connectivity, TLS, and that the server answers within the
+    /// connect timeout (`ClientConfig::timeout_config.connect_timeout`), so a
+    /// server that accepts connections but never responds is reported here
+    /// rather than stalling the first query. Authentication is checked by
+    /// subsequent requests.
     pub async fn check_sql_connection(&self) -> Result<()> {
         self.internal.check_sql_connection().await
     }
@@ -2241,6 +2275,24 @@ pub enum NamespaceClientPushdownOperation {
     /// Execute table creation on the namespace server via `create_table()`
     /// instead of using `declare_table` + local write.
     CreateTable,
+    /// Execute appends and overwrites via `namespace.insert_into_table()`.
+    ///
+    /// The complete input is buffered in client memory as one Arrow IPC payload.
+    /// See [`ConnectNamespaceBuilder::pushdown_operation`] for input sizing
+    /// and commit behavior.
+    InsertIntoTable,
+    /// Execute deletes with a SQL predicate via `namespace.delete_from_table()`.
+    DeleteFromTable,
+    /// Execute updates via `namespace.update_table()`.
+    UpdateTable,
+    /// Execute merge inserts via `namespace.merge_insert_into_table()`.
+    ///
+    /// The complete input is buffered in client memory as one Arrow IPC payload.
+    /// See [`ConnectNamespaceBuilder::pushdown_operation`] for input sizing
+    /// and merge semantics.
+    MergeInsertIntoTable,
+    /// Create indexes via `namespace.create_table_index()`.
+    CreateTableIndex,
 }
 
 pub struct ConnectNamespaceBuilder {
@@ -2360,6 +2412,27 @@ impl ConnectNamespaceBuilder {
     /// Available operations:
     /// - [`NamespaceClientPushdownOperation::QueryTable`]: Execute queries via `namespace.query_table()`
     /// - [`NamespaceClientPushdownOperation::CreateTable`]: Execute table creation via `namespace.create_table()`
+    /// - [`NamespaceClientPushdownOperation::InsertIntoTable`]: Execute appends and overwrites
+    /// - [`NamespaceClientPushdownOperation::DeleteFromTable`]: Execute SQL deletes
+    /// - [`NamespaceClientPushdownOperation::UpdateTable`]: Execute updates
+    /// - [`NamespaceClientPushdownOperation::MergeInsertIntoTable`]: Execute merge inserts
+    /// - [`NamespaceClientPushdownOperation::CreateTableIndex`]: Execute index creation
+    ///
+    /// Mutations with unsupported namespace options return an error before the write.
+    /// Mutations target the handle's branch, and version-pinned handles are read-only.
+    ///
+    /// Insert and merge pushdown buffer the complete Arrow IPC payload in client
+    /// memory before sending a single request, even with a `RecordBatchReader`.
+    /// Use a bounded input whose encoded size fits comfortably in client memory
+    /// and within any server request size limit. For larger sources, omit the
+    /// corresponding pushdown option and use direct LanceDB Embedded ingestion
+    /// on a connection with write access to the table storage.
+    ///
+    /// Splitting an append across calls creates separate commits. Readers can see
+    /// partial results, and earlier appends remain committed if a later call fails.
+    /// Each merge treats its input as the entire source. Splitting it can change
+    /// the result. For example, `when_not_matched_by_source_delete` can delete
+    /// a row whose match appears in another call.
     ///
     /// Some query options cannot be represented in the namespace request. A query
     /// with a nonempty `order_by` executes locally and requires client access to
@@ -2413,11 +2486,13 @@ impl ConnectNamespaceBuilder {
 
 /// Connect to a LanceDB database through a namespace.
 ///
+/// See [`ConnectNamespaceBuilder::pushdown_operation`] for execution options
+/// and input size guidance for pushed-down writes.
+///
 /// # Arguments
 ///
 /// * `ns_impl` - The namespace implementation to use (e.g., "dir" for directory-based, "rest" for REST API)
 /// * `properties` - Configuration properties for the namespace implementation
-/// ```
 pub fn connect_namespace(
     ns_impl: &str,
     properties: HashMap<String, String>,

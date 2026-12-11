@@ -153,6 +153,14 @@ SQL commands and scripts require only the Flight SQL endpoint. The HTTP endpoint
 supports shell commands that inspect table and index metadata. Replace both example URLs with the
 endpoints for your deployment; they may use different hosts or ports.
 
+If you set only the Flight SQL endpoint, the CLI sends HTTP requests to the same
+host on port `10024`. A `grpcs://` or `https://` SQL URL selects `https://`, a
+`grpc://` SQL URL selects `http://`, and a bare `host:port` stays plaintext.
+A profile's saved HTTP endpoint is kept unless `--sql-server-url` points to a
+host that is neither the profile's SQL host nor its HTTP host. In that case the
+CLI uses the SQL host instead and prints a notice on stderr. Pass
+`--http-server-url` to use a separate HTTP endpoint.
+
 If the deployment requires an Azure storage account, set
 `--azure-storage-account-name ACCOUNT` on the profile or the `sql` command.
 The CLI forwards the account name on the Flight SQL connection.
@@ -169,6 +177,11 @@ lancedb --profile production
 Use `grpcs://` or `https://` for a TLS-protected SQL connection. A bare
 `host:port` or a `grpc://` address selects a plaintext connection.
 
+The CLI waits up to 10 seconds for each endpoint to answer a connection check.
+Pass `--connect-timeout SECONDS`, or set `connect_timeout` on the profile, to
+wait longer. The HTTP endpoint is checked before each metadata command. The
+timeout does not limit how long a query or metadata command runs.
+
 ### Set the default profile
 
 <CodeGroup>
@@ -179,9 +192,10 @@ lancedb
 </CodeGroup>
 
 <Note>
-Running `lancedb` opens the SQL shell when the default profile has a Flight SQL
-endpoint. If no endpoint is configured, it prints usage and connection setup
-guidance. Command and file execution also require a configured endpoint.
+Running `lancedb` in a terminal opens the SQL shell when the default profile has
+a Flight SQL endpoint. If no endpoint is configured, it prints usage and
+connection setup guidance. Command, file, and piped execution also require a
+configured endpoint.
 </Note>
 
 To connect to an existing server on localhost, explicitly select the built-in
@@ -224,7 +238,28 @@ lancedb --profile production --file queries.sql
 </CodeGroup>
 
 Quoted strings and comments in SQL files are preserved when statements are
-split. `--command` and `--file` are mutually exclusive.
+split. The last statement doesn't need a trailing semicolon. A backslash command,
+such as `\dt`, ends at the end of its line. `--command` and `--file` are
+mutually exclusive.
+
+When standard input isn't a terminal, the CLI runs it the same way as a file,
+without opening the shell. Use `--file -` to read standard input explicitly:
+
+<CodeGroup>
+```bash Bash icon="terminal"
+lancedb --profile production < queries.sql
+cat queries.sql | lancedb --profile production --file -
+```
+</CodeGroup>
+
+Execution stops at the first failing statement and exits with a nonzero status.
+When listing all indexes, `\di` and `\di+` fail on HTTP 403 from a table's
+metadata request in noninteractive mode. The CLI exits without printing a partial
+index list or running later statements. In the interactive shell, these commands
+warn and display the metadata they could read.
+
+To open the shell inside a container, allocate a terminal, for example with
+`kubectl exec -it` or `docker exec -it`.
 
 ### Choose an output format
 

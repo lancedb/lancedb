@@ -88,6 +88,50 @@ async def test_async_hybrid_query_with_row_ids(table: AsyncTable):
     assert result["_rowid"].to_pylist() == [3, 0]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "build_query",
+    [
+        pytest.param(
+            lambda table, vector, text: (
+                table.query().with_row_id().nearest_to(vector).nearest_to_text(text)
+            ),
+            id="row-id-before-vector",
+        ),
+        pytest.param(
+            lambda table, vector, text: (
+                table.vector_search(vector).with_row_id().nearest_to_text(text)
+            ),
+            id="row-id-after-vector-search",
+        ),
+        pytest.param(
+            lambda table, vector, text: (
+                table.query().nearest_to_text(text).with_row_id().nearest_to(vector)
+            ),
+            id="row-id-after-text-search",
+        ),
+    ],
+)
+async def test_async_hybrid_query_preserves_row_id_request(
+    table: AsyncTable, build_query
+):
+    vector = [0.0, 0.4]
+    text = "dog"
+    expected = await (
+        table.query()
+        .nearest_to(vector)
+        .nearest_to_text(text)
+        .limit(2)
+        .with_row_id()
+        .to_arrow()
+    )
+    result = await build_query(table, vector, text).limit(2).to_arrow()
+
+    assert "_rowid" in result.column_names
+    assert result["_rowid"].equals(expected["_rowid"])
+    assert result["text"].equals(expected["text"])
+
+
 def test_hybrid_rerank_return_score_all_omits_unrequested_rowid(sync_table: Table):
     reranker = RRFReranker(return_score="all")
 
@@ -396,6 +440,47 @@ def test_hybrid_query_offset(sync_table: Table):
         .to_arrow()
     )
     assert offset_result["_rowid"].to_pylist() == full["_rowid"].to_pylist()[2:]
+
+
+@pytest.mark.parametrize("kind", ["fts", "reranked_fts", "hybrid"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_sync_ranked_to_batches(tmp_path, kind, empty):
+    table = lancedb.connect(tmp_path).create_table(
+        "docs",
+        pa.table(
+            {
+                "id": [0, 1, 2, 3],
+                "text": [
+                    "dog dog dog",
+                    "dog dog walker",
+                    "dog walker",
+                    "dog walker park town",
+                ],
+                "vector": pa.array(
+                    [[0.0, 0.0], [0.1, 0.0], [0.2, 0.0], [0.3, 0.0]],
+                    type=pa.list_(pa.float32(), 2),
+                ),
+            }
+        ),
+    )
+    table.create_index("text", config=FTS())
+    if kind == "hybrid":
+        query = table.search(query_type="hybrid").vector([0.0, 0.0]).text("dog")
+    else:
+        query = table.search("dog", query_type="fts", fts_columns="text")
+        if kind == "reranked_fts":
+            query = query.rerank(RRFReranker())
+    query = query.where("id >= 4" if empty else "id > 0").select(["id"])
+    query = query.offset(1).limit(2)
+    expected = query.to_arrow()
+
+    reader = query.to_batches(1)
+
+    assert isinstance(reader, pa.RecordBatchReader)
+    batches = list(reader)
+    assert sum(batch.num_rows for batch in batches) == (0 if empty else 2)
+    assert all(batch.num_rows <= 1 for batch in batches)
+    assert pa.Table.from_batches(batches, schema=reader.schema).equals(expected)
 
 
 def test_hybrid_query_top_result_stable_across_limits(tmpdir_factory):

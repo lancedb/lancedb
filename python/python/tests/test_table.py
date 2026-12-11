@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, localcontext
 from time import sleep
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, List
 from unittest.mock import MagicMock, patch
 
@@ -668,6 +668,35 @@ def test_add(mem_db: DBConnection):
     _add(table, schema)
 
 
+def test_add_recordbatch_list(mem_db: DBConnection):
+    table = mem_db.create_table("test", [{"id": 0}])
+    batch1 = pa.record_batch({"id": [1]})
+    batch2 = pa.record_batch({"id": [2, 3]})
+
+    table.add([batch1, batch2])
+
+    assert table.to_arrow() == pa.table({"id": [0, 1, 2, 3]})
+
+
+def test_add_arrow_table_batches(mem_db: DBConnection):
+    data = pa.table({"id": [1, 2]})
+    table = mem_db.create_table("test", schema=data.schema)
+
+    table.add(data.to_batches())
+
+    assert table.to_arrow() == data
+
+
+def test_add_zero_row_recordbatch_list(mem_db: DBConnection):
+    data = pa.table({"id": [1]})
+    table = mem_db.create_table("test", data)
+    batch = data.to_batches()[0].slice(0, 0)
+
+    table.add([batch])
+
+    assert table.to_arrow() == data
+
+
 @pytest.mark.parametrize("list_type", [pa.list_, pa.large_list])
 def test_add_preserves_sliced_vector_alignment(mem_db: DBConnection, list_type):
     vector_type = pa.list_(pa.float32(), 2)
@@ -1074,6 +1103,17 @@ async def test_add_async(mem_db_async: AsyncConnection):
     )
     assert add_res.version == 2
     assert await table.count_rows() == 3
+
+
+@pytest.mark.asyncio
+async def test_add_recordbatch_list_async(mem_db_async: AsyncConnection):
+    table = await mem_db_async.create_table("test", [{"id": 0}])
+    batch1 = pa.record_batch({"id": [1]})
+    batch2 = pa.record_batch({"id": [2, 3]})
+
+    await table.add([batch1, batch2])
+
+    assert await table.to_arrow() == pa.table({"id": [0, 1, 2, 3]})
 
 
 def test_add_overwrite_infers_vector_schema(mem_db: DBConnection):
@@ -2710,6 +2750,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     # Test with target_partition_size
@@ -2736,6 +2777,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     # target_partition_size has a default value,
@@ -2761,6 +2803,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     table.create_index(
@@ -2778,6 +2821,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     table.create_index(
@@ -2799,6 +2843,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     table.create_index(
@@ -2820,6 +2865,7 @@ def test_create_index_method(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
 
@@ -2928,6 +2974,28 @@ def test_create_index_cuda_failure_suggests_cpu(
     to_lance.return_value.create_index.assert_not_called()
 
 
+def test_accelerated_index_progress_callback(mem_db: DBConnection, monkeypatch):
+    table = mem_db.create_table("test", [{"vector": [1.0, 2.0]}])
+    dataset = MagicMock()
+    monkeypatch.setattr(table, "to_lance", lambda: dataset)
+    monkeypatch.setattr(table_module, "_validate_index_accelerator", lambda _: None)
+    events = []
+
+    table.create_index(
+        "vector", config=IvfPq(accelerator="cuda"), progress=events.append
+    )
+    payload = {
+        "event": "progress",
+        "stage": "shuffle",
+        "completed": 8,
+        "total": 10,
+        "unit": "rows",
+    }
+    callback = dataset.create_index.call_args.kwargs["progress_callback"]
+    callback(SimpleNamespace(**payload))
+    assert events == [payload]
+
+
 @patch("lancedb.table.AsyncTable.create_index")
 def test_create_index_name_and_train_parameters(
     mock_create_index, mem_db: DBConnection
@@ -2952,6 +3020,7 @@ def test_create_index_name_and_train_parameters(
         name="my_custom_index",
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     # Test with train=False
@@ -2964,6 +3033,7 @@ def test_create_index_name_and_train_parameters(
         name=None,
         train=False,
         exist_ok=False,
+        progress=None,
     )
 
     # Test with both name and train
@@ -2976,6 +3046,7 @@ def test_create_index_name_and_train_parameters(
         name="my_index_name",
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
 
@@ -3030,6 +3101,7 @@ def test_create_index_column_first_with_legacy_params(
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
 
@@ -3079,6 +3151,7 @@ def test_create_index_new_api(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     # Scalar index via new API
@@ -3091,6 +3164,7 @@ def test_create_index_new_api(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
     # FTS index via new API
@@ -3103,6 +3177,7 @@ def test_create_index_new_api(mock_create_index, mem_db: DBConnection):
         name=None,
         train=True,
         exist_ok=False,
+        progress=None,
     )
 
 
@@ -5167,6 +5242,43 @@ def test_merge_insert_subschema(mem_db: DBConnection, data_format):
     assert table.to_arrow().sort_by("id") == expected
 
 
+@pytest.mark.parametrize(
+    "source, expected",
+    [
+        (None, None),
+        ({"nested": None}, {"nested": None}),
+        ({"nested": {"a": 2}}, {"nested": {"a": 2, "b": "keep"}}),
+    ],
+    ids=["outer-null", "nested-null", "partial-struct"],
+)
+def test_merge_insert_struct_subschema(mem_db: DBConnection, source, expected):
+    nested = pa.field(
+        "nested",
+        pa.struct([("a", pa.int64()), ("b", pa.string())]),
+        metadata={b"custom": b"nested"},
+    )
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            pa.field("info", pa.struct([nested]), metadata={b"custom": b"value"}),
+            ("label", pa.string()),
+        ]
+    )
+    initial = pa.Table.from_pylist(
+        [{"id": 1, "info": {"nested": {"a": 1, "b": "keep"}}, "label": "kept"}],
+        schema=schema,
+    )
+    table = mem_db.create_table("struct_subschema", data=initial)
+    updates = pa.table({"id": [1], "info": [source]})
+
+    result = table.merge_insert("id").when_matched_update_all().execute(updates)
+
+    assert result.num_updated_rows == 1
+    output = table.to_arrow()
+    assert output.schema.equals(schema, check_metadata=True)
+    assert output.to_pylist() == [{"id": 1, "info": expected, "label": "kept"}]
+
+
 def test_repeated_partial_merge_insert_with_scalar_index(mem_db: DBConnection):
     def make_batch(start: int) -> pa.Table:
         return pa.table(
@@ -6720,6 +6832,13 @@ async def test_add_columns_sql_mapping_async(mem_db_async, mapping_type):
     assert (await table.to_arrow()).to_pydict() == {"id": [0, 1], "score": [10, 11]}
 
 
+def test_output_group_requires_computed_columns(mem_db):
+    table = mem_db.create_table("output_group", pa.table({"id": [0, 1]}))
+    with pytest.raises(ValueError, match="requires computed columns"):
+        table.add_columns({"score": "id + 10"}, output_group=True)
+    assert table.version == 1
+
+
 def test_add_columns_tuple_batches(mem_db):
     table = mem_db.create_table("tuple_columns", pa.table({"id": [0, 1]}))
     result = table.add_columns(
@@ -7289,6 +7408,55 @@ def test_optimize_warns_on_zero_cleanup_sync(mem_db: DBConnection):
         table.optimize(cleanup_older_than=timedelta(0))
     assert [w.filename for w in seen] == [__file__, __file__]
     assert all("concurrent" in str(w.message) for w in seen)
+
+
+@pytest.mark.asyncio
+async def test_optimize_rejects_negative_cleanup_older_than(
+    mem_db: DBConnection, mem_db_async: AsyncConnection
+):
+    sync_table = mem_db.create_table("test_neg_sync", data=[{"x": [1]}])
+    async_table = await mem_db_async.create_table("test_neg_async", data=[{"x": [1]}])
+
+    for bad in (timedelta(microseconds=-1), timedelta(days=-1)):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with pytest.raises(ValueError, match="non-negative"):
+                sync_table.optimize(cleanup_older_than=bad)
+            with pytest.raises(ValueError, match="non-negative"):
+                await async_table.optimize(cleanup_older_than=bad)
+
+
+@pytest.mark.asyncio
+async def test_optimize_submillisecond_cleanup_older_than_rounds_up(
+    mem_db: DBConnection, mem_db_async: AsyncConnection
+):
+    from lancedb.table import _optimize_cleanup_since_ms
+
+    assert _optimize_cleanup_since_ms(timedelta(microseconds=1), False) == 1
+    assert _optimize_cleanup_since_ms(timedelta(microseconds=400), False) == 1
+    assert _optimize_cleanup_since_ms(timedelta(microseconds=500), False) == 1
+    assert _optimize_cleanup_since_ms(timedelta(milliseconds=1), False) == 1
+    assert _optimize_cleanup_since_ms(timedelta(microseconds=1001), False) == 2
+
+    sync_table = mem_db.create_table("test_subms_sync", data=[{"x": [1]}])
+    async_table = await mem_db_async.create_table("test_subms_async", data=[{"x": [1]}])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        sync_table.optimize(cleanup_older_than=timedelta(microseconds=400))
+        await async_table.optimize(cleanup_older_than=timedelta(microseconds=500))
+
+
+@pytest.mark.asyncio
+async def test_optimize_rejects_out_of_range_cleanup_since_ms(
+    mem_db_async: AsyncConnection,
+):
+    table = await mem_db_async.create_table("test_oor_ms", data=[{"x": [1]}])
+    with pytest.raises(
+        ValueError,
+        match=r"cleanup_since_ms must be between 0 and 9223372036854775807",
+    ):
+        await table._inner.optimize(cleanup_since_ms=2**63)
 
 
 def test_optimize_selected_indices(tmp_db: DBConnection):
@@ -8116,3 +8284,199 @@ async def test_data_prewarm_job_is_unsupported_locally(tmp_path, asynchronous, m
             NotImplementedError, match="only supported on remote tables"
         ):
             getattr(table, method)(filter="id > 0", concurrency=2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_embedding_table_partial_merge_insert_and_add(tmp_path, asynchronous):
+    registry = EmbeddingFunctionRegistry.get_instance()
+    func = MockTextEmbeddingFunction.create()
+    ndims = func.ndims()
+    metadata = registry.get_table_metadata(
+        [
+            EmbeddingFunctionConfig(
+                source_column="text_a", vector_column="vec_a", function=func
+            ),
+            EmbeddingFunctionConfig(
+                source_column="text_b", vector_column="vec_b", function=func
+            ),
+        ]
+    )
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("label", pa.string()),
+            pa.field("text_a", pa.string(), nullable=True),
+            pa.field("text_b", pa.string(), nullable=True),
+            pa.field("vec_a", pa.list_(pa.float32(), ndims), nullable=True),
+            pa.field("vec_b", pa.list_(pa.float32(), ndims), nullable=True),
+        ],
+        metadata=metadata,
+    )
+    initial_rows = [{"id": 1, "label": "v1", "text_a": "alpha", "text_b": "beta"}]
+    expected_alpha = list(func.compute_source_embeddings(["alpha"])[0])
+    expected_beta = list(func.compute_source_embeddings(["beta"])[0])
+    expected_gamma = list(func.compute_source_embeddings(["gamma"])[0])
+
+    if asynchronous:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.create_table("multi_embed", schema=schema)
+        await table.add(initial_rows)
+
+        # Metadata-only merge_insert omits both embedding source columns.
+        await (
+            table.merge_insert("id")
+            .when_matched_update_all()
+            .execute([{"id": 1, "label": "v2"}])
+        )
+        rows = {r["id"]: r for r in (await table.to_arrow()).to_pylist()}
+        assert rows[1]["label"] == "v2"
+        assert rows[1]["vec_a"] == expected_alpha
+        assert rows[1]["vec_b"] == expected_beta
+
+        # Single-source merge_insert updates only one embedding source column.
+        await (
+            table.merge_insert("id")
+            .when_matched_update_all()
+            .execute([{"id": 1, "text_a": "gamma"}])
+        )
+        rows = {r["id"]: r for r in (await table.to_arrow()).to_pylist()}
+        assert rows[1]["vec_a"] == expected_gamma
+        assert rows[1]["vec_b"] == expected_beta
+
+        # Partial add omitting nullable source columns succeeds.
+        await table.add([{"id": 2, "label": "meta_only"}])
+        rows = {r["id"]: r for r in (await table.to_arrow()).to_pylist()}
+        assert rows[2]["vec_a"] is None
+        assert rows[2]["vec_b"] is None
+    else:
+        db = lancedb.connect(tmp_path)
+        table = db.create_table("multi_embed", schema=schema)
+        table.add(initial_rows)
+
+        table.merge_insert("id").when_matched_update_all().execute(
+            [{"id": 1, "label": "v2"}]
+        )
+        rows = {r["id"]: r for r in table.to_arrow().to_pylist()}
+        assert rows[1]["label"] == "v2"
+        assert rows[1]["vec_a"] == expected_alpha
+        assert rows[1]["vec_b"] == expected_beta
+
+        table.merge_insert("id").when_matched_update_all().execute(
+            [{"id": 1, "text_a": "gamma"}]
+        )
+        rows = {r["id"]: r for r in table.to_arrow().to_pylist()}
+        assert rows[1]["vec_a"] == expected_gamma
+        assert rows[1]["vec_b"] == expected_beta
+
+        table.add([{"id": 2, "label": "meta_only"}])
+        rows = {r["id"]: r for r in table.to_arrow().to_pylist()}
+        assert rows[2]["vec_a"] is None
+        assert rows[2]["vec_b"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_embedding_table_null_vector_column_computes_embeddings(
+    tmp_path, asynchronous
+):
+    registry = EmbeddingFunctionRegistry.get_instance()
+    func = MockTextEmbeddingFunction.create()
+    ndims = func.ndims()
+    metadata = registry.get_table_metadata(
+        [
+            EmbeddingFunctionConfig(
+                source_column="text", vector_column="vector", function=func
+            )
+        ]
+    )
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("text", pa.string()),
+            pa.field("vector", pa.list_(pa.float32(), ndims), nullable=True),
+        ],
+        metadata=metadata,
+    )
+    expected_hello = list(func.compute_source_embeddings(["hello"])[0])
+    expected_world = list(func.compute_source_embeddings(["world"])[0])
+    expected_empty_batch = list(func.compute_source_embeddings(["after_empty"])[0])
+    explicit_vec = [9.0] * ndims
+
+    null_schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("text", pa.string()),
+            pa.field("vector", pa.null()),
+        ]
+    )
+    empty_then_full = pa.RecordBatchReader.from_batches(
+        null_schema,
+        [
+            pa.record_batch(
+                {
+                    "id": pa.array([], type=pa.int64()),
+                    "text": pa.array([], type=pa.string()),
+                    "vector": pa.array([], type=pa.null()),
+                }
+            ),
+            pa.record_batch(
+                {
+                    "id": pa.array([3], type=pa.int64()),
+                    "text": pa.array(["after_empty"], type=pa.string()),
+                    "vector": pa.array([None], type=pa.null()),
+                }
+            ),
+        ],
+    )
+
+    if asynchronous:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.create_table("null_vec", schema=schema)
+        await table.add([{"id": 1, "text": "hello", "vector": None}])
+        await (
+            table.merge_insert("id")
+            .when_matched_update_all()
+            .when_not_matched_insert_all()
+            .execute([{"id": 1, "text": "world", "vector": None}])
+        )
+        await table.add([{"id": 2, "text": "manual", "vector": explicit_vec}])
+        await table.add(empty_then_full)
+        rows = {r["id"]: r for r in (await table.to_arrow()).to_pylist()}
+    else:
+        db = lancedb.connect(tmp_path)
+        table = db.create_table("null_vec", schema=schema)
+        table.add([{"id": 1, "text": "hello", "vector": None}])
+        assert table.to_arrow().to_pylist()[0]["vector"] == expected_hello
+        table.merge_insert(
+            "id"
+        ).when_matched_update_all().when_not_matched_insert_all().execute(
+            [{"id": 1, "text": "world", "vector": None}]
+        )
+        table.add([{"id": 2, "text": "manual", "vector": explicit_vec}])
+        table.add(empty_then_full)
+        rows = {r["id"]: r for r in table.to_arrow().to_pylist()}
+
+    assert rows[1]["vector"] == pytest.approx(expected_world)
+    assert rows[2]["vector"] == explicit_vec
+    assert rows[3]["vector"] == pytest.approx(expected_empty_batch)
+
+
+def test_create_table_from_lancemodel_instances_computes_embeddings(tmp_path):
+    func = MockTextEmbeddingFunction.create()
+    ndims = func.ndims()
+
+    class Doc(LanceModel):
+        id: int
+        text: str = func.SourceField()
+        vector: Vector(ndims) = func.VectorField(default=None)  # type: ignore[valid-type]
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "model_instances",
+        [Doc(id=1, text="hello"), Doc(id=2, text="world")],
+    )
+    assert b"embedding_functions" in (table.schema.metadata or {})
+    rows = {r["id"]: r for r in table.to_arrow().to_pylist()}
+    assert rows[1]["vector"] == list(func.compute_source_embeddings(["hello"])[0])
+    assert rows[2]["vector"] == list(func.compute_source_embeddings(["world"])[0])
