@@ -8,10 +8,13 @@ import {
 } from "apache-arrow";
 import * as tmp from "tmp";
 
-import { connect } from "../lancedb";
+import { blob, connect } from "../lancedb";
 import {
+  Binary,
   Bool,
   type Data,
+  DataType,
+  Dictionary,
   Field,
   FixedSizeList,
   Float,
@@ -19,9 +22,11 @@ import {
   Float32,
   Float64,
   Int32,
+  List,
   Schema,
   Struct,
   Table,
+  TimestampMicrosecond,
   Utf8,
   convertToTable,
   fromDataToBuffer,
@@ -383,6 +388,94 @@ describe("embedding functions", () => {
       "should have type int32 but type was double",
     );
     expect(await rows(merged)).toEqual(expected);
+  });
+
+  it("fills the columns an Arrow table leaves out with nulls", async () => {
+    @register()
+    class LengthEmbedding extends EmbeddingFunction<string> {
+      ndims() {
+        return 1;
+      }
+      embeddingDataType() {
+        return new Float32();
+      }
+      async computeSourceEmbeddings(texts: string[]) {
+        return Array.from(texts, (text) => [text.length]);
+      }
+    }
+    const func = new LengthEmbedding();
+    const db = await connect(tmpDir.name);
+    const base = LanceSchema({
+      id: new Int32(),
+      text: func.sourceField(new Utf8()),
+      vector: func.vectorField(),
+    });
+    const item = (type: DataType) => new Field("item", type, true);
+    const types: Record<string, DataType> = {
+      utf8: new Utf8(),
+      int32: new Int32(),
+      binary: new Binary(),
+      timestamp: new TimestampMicrosecond(),
+      dictionary: new Dictionary(new Utf8(), new Int32()),
+      list: new List(item(new Int32())),
+      fixedSizeList: new FixedSizeList(2, item(new Float32())),
+      struct: new Struct([
+        new Field("name", new Utf8(), true),
+        new Field("vec", new FixedSizeList(2, item(new Float32())), true),
+      ]),
+    };
+    const extra = (nullable: boolean) =>
+      new Schema(
+        [
+          ...base.fields,
+          ...Object.entries(types).map(
+            ([name, type]) => new Field(name, type, nullable),
+          ),
+          blob("blob"),
+        ],
+        base.metadata,
+      );
+    const records = [
+      { id: 1, text: "hello" },
+      { id: 2, text: "hi" },
+    ];
+    const source = new Table({
+      id: pinnedVectorFromArray([1, 2], new Int32()),
+      text: pinnedVectorFromArray(["hello", "hi"], new Utf8()),
+    });
+    const rows = async (table: LanceTable) =>
+      (await table.query().toArray()).map((row) => JSON.stringify(row));
+
+    const fromRecords = await db.createEmptyTable("records", extra(true));
+    await fromRecords.add(records);
+    const fromArrow = await db.createEmptyTable("arrow", extra(true));
+    await fromArrow.add(source);
+    expect(await rows(fromArrow)).toEqual(await rows(fromRecords));
+    const [first] = await fromArrow.query().toArray();
+    expect([...first.vector]).toEqual([5]);
+    expect(first.utf8).toBeNull();
+    expect(first.fixedSizeList).toBeNull();
+    expect(first.struct.vec).toBeNull();
+
+    const required = await db.createEmptyTable("required", extra(false));
+    await expect(required.add(source)).rejects.toThrow(
+      "declared as non-nullable but contains null values",
+    );
+
+    // Vectors that are already there do not need their source column.
+    const vectors = await db.createEmptyTable("vectors", base);
+    await vectors.add(
+      new Table({
+        id: pinnedVectorFromArray([1], new Int32()),
+        vector: pinnedVectorFromArray(
+          [[7]],
+          new FixedSizeList(1, item(new Float32())),
+        ),
+      }),
+    );
+    const [row] = await vectors.query().toArray();
+    expect(row.text).toBeNull();
+    expect([...row.vector]).toEqual([7]);
   });
 
   it("uses the incoming Arrow schema when overwriting an embedding table", async () => {
