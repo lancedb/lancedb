@@ -1320,7 +1320,6 @@ async fn ensure_no_source_cycle(
                 location: None,
                 namespace_client: None,
                 managed_versioning: None,
-                base_store_params: Default::default(),
             })
             .await
         {
@@ -1505,7 +1504,6 @@ async fn prepare_with(
             location: None,
             namespace_client: None,
             managed_versioning: None,
-            base_store_params: Default::default(),
         })
         .await?;
     let resolved = Table::new(resolved, database.clone());

@@ -229,14 +229,35 @@ impl TableNamesBuilder {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OpenTableBuilder {
     parent: Arc<dyn Database>,
     request: OpenTableRequest,
+    base_store_params: HashMap<String, ObjectStoreParams>,
     embedding_registry: Arc<dyn EmbeddingRegistry>,
     source_collect_threshold_bytes: usize,
     branch: Option<String>,
     version: Option<u64>,
+}
+
+impl std::fmt::Debug for OpenTableBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenTableBuilder")
+            .field("parent", &self.parent)
+            .field("request", &self.request)
+            .field(
+                "base_store_params",
+                &self.base_store_params.keys().collect::<Vec<_>>(),
+            )
+            .field("embedding_registry", &self.embedding_registry)
+            .field(
+                "source_collect_threshold_bytes",
+                &self.source_collect_threshold_bytes,
+            )
+            .field("branch", &self.branch)
+            .field("version", &self.version)
+            .finish()
+    }
 }
 
 impl OpenTableBuilder {
@@ -255,8 +276,8 @@ impl OpenTableBuilder {
                 location: None,
                 namespace_client: None,
                 managed_versioning: None,
-                base_store_params: HashMap::new(),
             },
+            base_store_params: HashMap::new(),
             embedding_registry,
             source_collect_threshold_bytes:
                 crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
@@ -305,8 +326,7 @@ impl OpenTableBuilder {
         base_path: impl Into<String>,
         store_params: ObjectStoreParams,
     ) -> Self {
-        self.request
-            .base_store_params
+        self.base_store_params
             .insert(base_path.into(), store_params);
         self
     }
@@ -343,7 +363,7 @@ impl OpenTableBuilder {
         mut self,
         base_store_params: impl IntoIterator<Item = (impl Into<String>, ObjectStoreParams)>,
     ) -> Self {
-        self.request.base_store_params.extend(
+        self.base_store_params.extend(
             base_store_params
                 .into_iter()
                 .map(|(prefix, params)| (prefix.into(), params)),
@@ -490,7 +510,13 @@ impl OpenTableBuilder {
 
     /// Open the table
     pub async fn execute(self) -> Result<Table> {
-        let table = self.parent.open_table(self.request).await?;
+        let table = if self.base_store_params.is_empty() {
+            self.parent.open_table(self.request).await?
+        } else {
+            self.parent
+                .open_table_with_base_store_params(self.request, self.base_store_params)
+                .await?
+        };
         let table = Table::new_with_embedding_registry(table, self.parent, self.embedding_registry)
             .with_source_collect_threshold_bytes(self.source_collect_threshold_bytes);
         // "main" is the default branch, so treat it as no branch.

@@ -917,7 +917,6 @@ impl ListingDatabase {
                     location,
                     namespace_client: None,
                     managed_versioning: None,
-                    base_store_params: HashMap::new(),
                 };
                 let req = (callback)(req);
                 let table = self.open_table(req).await?;
@@ -940,13 +939,20 @@ impl ListingDatabase {
         }
     }
 
-    async fn open_table_with_extra_base_store_params(
+    async fn open_table_with_base_grants(
         &self,
         mut request: OpenTableRequest,
-        extra_base_store_params: HashMap<String, ObjectStoreParams>,
+        explicit_base_store_params: HashMap<String, ObjectStoreParams>,
+        fallback_base_store_params: HashMap<String, ObjectStoreParams>,
     ) -> Result<Arc<dyn BaseTable>> {
         if !request.namespace_path.is_empty() {
-            return self.namespace_database().open_table(request).await;
+            return if explicit_base_store_params.is_empty() {
+                self.namespace_database().open_table(request).await
+            } else {
+                self.namespace_database()
+                    .open_table_with_base_store_params(request, explicit_base_store_params)
+                    .await
+            };
         }
         let derived_location = request.location.is_none();
         // Use provided location if available, otherwise derive from table name
@@ -1022,8 +1028,8 @@ impl ListingDatabase {
         } else {
             HashMap::new()
         };
-        base_store_params.extend(request.base_store_params);
-        for (prefix, params) in extra_base_store_params {
+        base_store_params.extend(explicit_base_store_params);
+        for (prefix, params) in fallback_base_store_params {
             base_store_params.entry(prefix).or_insert(params);
         }
 
@@ -1399,7 +1405,7 @@ impl Database for ListingDatabase {
             extra_base_store_params.insert(granted_source_uri, ObjectStoreParams::default());
         }
 
-        self.open_table_with_extra_base_store_params(
+        self.open_table_with_base_grants(
             OpenTableRequest {
                 name: request.target_table_name,
                 namespace_path: request.target_namespace_path,
@@ -1408,15 +1414,24 @@ impl Database for ListingDatabase {
                 location: None,
                 namespace_client: request.namespace_client,
                 managed_versioning: None,
-                base_store_params: HashMap::new(),
             },
+            HashMap::new(),
             extra_base_store_params,
         )
         .await
     }
 
     async fn open_table(&self, request: OpenTableRequest) -> Result<Arc<dyn BaseTable>> {
-        self.open_table_with_extra_base_store_params(request, HashMap::new())
+        self.open_table_with_base_grants(request, HashMap::new(), HashMap::new())
+            .await
+    }
+
+    async fn open_table_with_base_store_params(
+        &self,
+        request: OpenTableRequest,
+        base_store_params: HashMap<String, ObjectStoreParams>,
+    ) -> Result<Arc<dyn BaseTable>> {
+        self.open_table_with_base_grants(request, base_store_params, HashMap::new())
             .await
     }
 
@@ -2003,7 +2018,6 @@ mod tests {
                     location: None,
                     namespace_client: None,
                     managed_versioning: None,
-                    base_store_params: HashMap::new(),
                 })
                 .await;
 
@@ -2034,7 +2048,6 @@ mod tests {
                 location: None,
                 namespace_client: None,
                 managed_versioning: None,
-                base_store_params: HashMap::new(),
             })
             .await
             .unwrap_err();
@@ -2078,7 +2091,6 @@ mod tests {
                 location: Some(dataset_path.to_str().unwrap().to_string()),
                 namespace_client: None,
                 managed_versioning: None,
-                base_store_params: HashMap::new(),
             })
             .await
             .unwrap();
@@ -2094,7 +2106,6 @@ mod tests {
                 location: Some(missing_path.to_str().unwrap().to_string()),
                 namespace_client: None,
                 managed_versioning: None,
-                base_store_params: HashMap::new(),
             })
             .await
             .unwrap_err();
@@ -2281,7 +2292,6 @@ mod tests {
                 location: None,
                 namespace_client: None,
                 managed_versioning: None,
-                base_store_params: HashMap::new(),
             })
         }))
         .await
@@ -2337,7 +2347,6 @@ mod tests {
             location: None,
             namespace_client: None,
             managed_versioning: None,
-            base_store_params: HashMap::new(),
         })
         .await
         .unwrap();
@@ -2400,7 +2409,6 @@ mod tests {
                     location: None,
                     namespace_client: None,
                     managed_versioning: None,
-                    base_store_params: HashMap::new(),
                 })
                 .await
                 .unwrap();
@@ -2484,7 +2492,6 @@ mod tests {
                 location: None,
                 namespace_client: None,
                 managed_versioning: None,
-                base_store_params: HashMap::new(),
             })
             .await
             .unwrap();
@@ -3826,7 +3833,6 @@ mod tests {
                 location: None,
                 namespace_client: None,
                 managed_versioning: None,
-                base_store_params: HashMap::new(),
             })
             .await
             .unwrap();
@@ -4036,7 +4042,6 @@ mod tests {
                 location: None,
                 namespace_client: None,
                 managed_versioning: None,
-                base_store_params: HashMap::new(),
             })
             .await
             .unwrap_err();
@@ -4089,7 +4094,6 @@ mod tests {
                 location: None,
                 namespace_client: None,
                 managed_versioning: None,
-                base_store_params: HashMap::new(),
             })
             .await
             .unwrap();
@@ -4121,7 +4125,6 @@ mod tests {
                 location: None,
                 namespace_client: None,
                 managed_versioning: None,
-                base_store_params: HashMap::new(),
             })
             .await
             .unwrap();
@@ -4216,7 +4219,6 @@ mod tests {
                 location: None,
                 namespace_client: None,
                 managed_versioning: None,
-                base_store_params: HashMap::new(),
             })
             .await
             .unwrap();
@@ -4252,7 +4254,6 @@ mod tests {
                 location: Some(outside_uri.clone()),
                 namespace_client: None,
                 managed_versioning: None,
-                base_store_params: HashMap::new(),
             })
             .await
             .unwrap_err();
@@ -4262,16 +4263,18 @@ mod tests {
         );
 
         let granted_outside = db
-            .open_table(OpenTableRequest {
-                name: "outside".to_string(),
-                namespace_path: vec![],
-                index_cache_size: None,
-                lance_read_params: None,
-                location: Some(outside_uri),
-                namespace_client: None,
-                managed_versioning: None,
-                base_store_params: HashMap::from([(source_uri, ObjectStoreParams::default())]),
-            })
+            .open_table_with_base_store_params(
+                OpenTableRequest {
+                    name: "outside".to_string(),
+                    namespace_path: vec![],
+                    index_cache_size: None,
+                    lance_read_params: None,
+                    location: Some(outside_uri),
+                    namespace_client: None,
+                    managed_versioning: None,
+                },
+                HashMap::from([(source_uri, ObjectStoreParams::default())]),
+            )
             .await
             .unwrap();
         assert_eq!(granted_outside.count_rows(None).await.unwrap(), 2);

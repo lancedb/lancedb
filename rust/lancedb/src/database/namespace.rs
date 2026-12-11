@@ -385,7 +385,6 @@ impl Database for LanceNamespaceDatabase {
                         location: None,
                         namespace_client: None,
                         managed_versioning: None,
-                        base_store_params: HashMap::new(),
                     };
                     let req = (callback)(req);
                     let table = self.open_table(req).await?;
@@ -577,6 +576,15 @@ impl Database for LanceNamespaceDatabase {
     }
 
     async fn open_table(&self, request: OpenTableRequest) -> Result<Arc<dyn BaseTable>> {
+        self.open_table_with_base_store_params(request, HashMap::new())
+            .await
+    }
+
+    async fn open_table_with_base_store_params(
+        &self,
+        request: OpenTableRequest,
+        base_store_params: HashMap<String, ObjectStoreParams>,
+    ) -> Result<Arc<dyn BaseTable>> {
         let native_table = NativeTable::open_from_namespace_with_base_store_params(
             self.namespace.clone(),
             &request.name,
@@ -586,7 +594,7 @@ impl Database for LanceNamespaceDatabase {
             self.read_consistency_interval,
             self.pushdown_operations.clone(),
             self.session.clone(),
-            request.base_store_params,
+            base_store_params,
         )
         .await?
         .with_freshness(self.table_freshness(&request.namespace_path, &request.name));
@@ -2333,7 +2341,6 @@ mod tests {
                     location: None,
                     namespace_client: None,
                     managed_versioning: None,
-                    base_store_params: HashMap::new(),
                 })
                 .await
                 .expect("registered local branch should open without trailing-slash mismatch");
@@ -2420,7 +2427,6 @@ mod tests {
                 location: None,
                 namespace_client: None,
                 managed_versioning: None,
-                base_store_params: HashMap::new(),
             })
             .await
             .expect("managed table with custom session scheme must open via session registry");
@@ -2482,7 +2488,6 @@ mod tests {
                 location: None,
                 namespace_client: None,
                 managed_versioning: None,
-                base_store_params: HashMap::new(),
             })
             .await
         else {

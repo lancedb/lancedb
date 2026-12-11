@@ -82,9 +82,6 @@ pub struct OpenTableRequest {
     /// When Some(true), the table will use namespace-managed commits instead of local commits.
     /// When None and namespace_client is provided, the value will be fetched from the namespace.
     pub managed_versioning: Option<bool>,
-    /// Explicit external storage prefix grants and independent store parameters
-    /// for shallow clones or multi-base tables.
-    pub base_store_params: HashMap<String, ObjectStoreParams>,
 }
 
 impl std::fmt::Debug for OpenTableRequest {
@@ -97,10 +94,6 @@ impl std::fmt::Debug for OpenTableRequest {
             .field("location", &self.location)
             .field("namespace_client", &self.namespace_client)
             .field("managed_versioning", &self.managed_versioning)
-            .field(
-                "base_store_params",
-                &self.base_store_params.keys().collect::<Vec<_>>(),
-            )
             .finish()
     }
 }
@@ -651,7 +644,6 @@ pub trait Database:
                     location: None,
                     namespace_client: None,
                     managed_versioning: None,
-                    base_store_params: HashMap::new(),
                 })
                 .await
             else {
@@ -937,6 +929,24 @@ pub trait Database:
     }
     /// Open a table in the database
     async fn open_table(&self, request: OpenTableRequest) -> Result<Arc<dyn BaseTable>>;
+    /// Open a table with explicit external base storage grants.
+    ///
+    /// Implementations that do not support explicit base grants reject
+    /// non-empty `base_store_params` with [`Error::NotSupported`] and delegate
+    /// empty grants to [`Self::open_table`].
+    async fn open_table_with_base_store_params(
+        &self,
+        request: OpenTableRequest,
+        base_store_params: HashMap<String, ObjectStoreParams>,
+    ) -> Result<Arc<dyn BaseTable>> {
+        if !base_store_params.is_empty() {
+            return Err(Error::NotSupported {
+                message: "base_store_params is not supported by this database implementation"
+                    .to_string(),
+            });
+        }
+        self.open_table(request).await
+    }
     /// Rename a table in the database
     async fn rename_table(
         &self,

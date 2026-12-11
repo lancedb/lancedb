@@ -544,7 +544,6 @@ impl PreparedSubquery {
                     location: None,
                     namespace_client: None,
                     managed_versioning: None,
-                    base_store_params: Default::default(),
                 })
                 .await?;
             let provider = BaseTableAdapter::try_new(source)
