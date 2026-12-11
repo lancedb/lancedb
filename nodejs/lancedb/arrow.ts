@@ -738,6 +738,9 @@ export class MakeArrowTableOptions {
  * A `Date` is rounded down to the unit of its timestamp column, including dates
  * before 1970.  For example, a column in seconds drops the milliseconds.
  *
+ * Integer columns of any width accept both `number` and `bigint` values, also inside
+ * lists, maps and structs.
+ *
  * If a schema is not provided then the types will be inferred and the field order
  * will be controlled by the order of properties in the first record.  If a type
  * is inferred it will always be nullable.
@@ -1418,6 +1421,85 @@ function makeTimestampListVector(
   );
 }
 
+/**
+ * Returns a function that converts the integers in a value of type `type` to
+ * the JS type Arrow's builder needs: bigint for 64-bit columns and number for
+ * the others.  Integers inside lists, maps and structs are included.
+ *
+ * Returns undefined when the type holds no integers.
+ */
+function integerConverter(
+  type: DataType,
+): ((value: unknown) => unknown) | undefined {
+  if (DataType.isInt(type)) {
+    return type.bitWidth === 64
+      ? // wrap in BigInt to avoid bug: https://github.com/apache/arrow/issues/40051
+        (value) => (typeof value === "number" ? BigInt(value) : value)
+      : // Similarly, bigint isn't supported for 16 or 32-bit ints.
+        (value) => (typeof value === "bigint" ? Number(value) : value);
+  }
+  if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
+    const convert = integerConverter((type as List).children[0].type);
+    if (convert === undefined) {
+      return undefined;
+    }
+    return (value) => {
+      if (Array.isArray(value)) {
+        return value.map((item) => convert(item));
+      }
+      if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
+        // All items of a typed array have the same JS type, so the first one
+        // shows whether they need converting.
+        const items = value as unknown as ArrayLike<unknown>;
+        return items.length === 0 || convert(items[0]) === items[0]
+          ? value
+          : Array.from(items, (item) => convert(item));
+      }
+      return value;
+    };
+  }
+  if (DataType.isStruct(type)) {
+    const converters = type.children.flatMap((child) => {
+      const convert = integerConverter(child.type);
+      return convert === undefined ? [] : [{ name: child.name, convert }];
+    });
+    if (converters.length === 0) {
+      return undefined;
+    }
+    return (value) => {
+      if (!isObject(value)) {
+        return value;
+      }
+      const converted = { ...value };
+      for (const { name, convert } of converters) {
+        converted[name] = convert(value[name]);
+      }
+      return converted;
+    };
+  }
+  if (DataType.isMap(type)) {
+    const [key, item] = type.children[0].type.children;
+    const convertKey = integerConverter(key.type);
+    const convertItem = integerConverter(item.type);
+    if (convertKey === undefined && convertItem === undefined) {
+      return undefined;
+    }
+    return (value) => {
+      if (!(value instanceof Map) && !isObject(value)) {
+        return value;
+      }
+      const entries = value instanceof Map ? value : Object.entries(value);
+      return new Map(
+        Array.from(entries, ([k, v]) => [
+          convertKey === undefined ? k : convertKey(k),
+          convertItem === undefined ? v : convertItem(v),
+        ]),
+      );
+    };
+  }
+  return undefined;
+}
+
 /** Helper function to convert an Array of JS values to an Arrow Vector */
 function makeVector(
   values: unknown[],
@@ -1459,30 +1541,9 @@ function makeVector(
     }
 
     // No need for inference, let Arrow create it
-    if (type instanceof Int) {
-      if (DataType.isInt(type) && type.bitWidth === 64) {
-        // wrap in BigInt to avoid bug: https://github.com/apache/arrow/issues/40051
-        values = values.map((v) => {
-          if (v === null) {
-            return v;
-          } else if (typeof v === "bigint") {
-            return v;
-          } else if (typeof v === "number") {
-            return BigInt(v);
-          } else {
-            return v;
-          }
-        });
-      } else {
-        // Similarly, bigint isn't supported for 16 or 32-bit ints.
-        values = values.map((v) => {
-          if (typeof v == "bigint") {
-            return Number(v);
-          } else {
-            return v;
-          }
-        });
-      }
+    const convert = integerConverter(type);
+    if (convert !== undefined) {
+      values = values.map(convert);
     }
     return vectorFromArray(
       values,
