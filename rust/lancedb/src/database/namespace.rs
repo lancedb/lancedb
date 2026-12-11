@@ -3989,5 +3989,199 @@ mod tests {
             }),
             "parent prefix grant must stay authoritative without primary or namespace keys: {parent_seen:?}"
         );
+
+        // (D) Two equivalent spellings with distinct caller options/provider:
+        // the exact string key matching manifest `base.path` (`base1_with_slash`)
+        // must always win deterministically over `base1_without_slash`.
+        for _ in 0..8 {
+            observed.lock().unwrap().clear();
+            let exact_provider_calls = Arc::new(AtomicUsize::new(0));
+            let opened_both = make_db()
+                .open_table_with_base_store_params(
+                    OpenTableRequest {
+                        name: "items".into(),
+                        namespace_path: vec![],
+                        index_cache_size: None,
+                        lance_read_params: None,
+                        location: None,
+                        namespace_client: None,
+                        managed_versioning: None,
+                    },
+                    HashMap::from([
+                        (
+                            base1_with_slash.clone(),
+                            ObjectStoreParams {
+                                storage_options_accessor: Some(Arc::new(
+                                    StorageOptionsAccessor::with_provider(Arc::new(
+                                        ExplicitSpyProvider {
+                                            calls: exact_provider_calls.clone(),
+                                        },
+                                    )),
+                                )),
+                                ..Default::default()
+                            },
+                        ),
+                        (
+                            base1_without_slash.clone(),
+                            ObjectStoreParams {
+                                storage_options_accessor: Some(Arc::new(
+                                    StorageOptionsAccessor::with_static_options(HashMap::from([(
+                                        "slashless_key".to_string(),
+                                        "wrong-spelling".to_string(),
+                                    )])),
+                                )),
+                                ..Default::default()
+                            },
+                        ),
+                    ]),
+                )
+                .await
+                .unwrap();
+            assert_eq!(read_ids(opened_both).await, vec![7, 8]);
+            assert!(exact_provider_calls.load(Ordering::SeqCst) > 0);
+            let both_seen = observed.lock().unwrap().clone();
+            assert!(!both_seen.is_empty());
+            assert!(
+                both_seen.iter().all(|(_, opts)| {
+                    opts.get("provider_key").map(String::as_str) == Some("from-explicit-spy")
+                        && !opts.contains_key("slashless_key")
+                        && !opts.contains_key("session_marker")
+                        && !opts.contains_key("primary_marker")
+                }),
+                "exact manifest spelling must beat slashless equivalent deterministically: {both_seen:?}"
+            );
+        }
+
+        // (E) Normalized-key reload on a latest open (`version = None`) must pin
+        // the exact snapshot version resolved by the first load even when a
+        // concurrent same-branch write advances head from v1 to v2 before reload.
+        #[derive(Debug)]
+        struct AdvanceOnFirstLatestResolve {
+            inner: Arc<dyn lance_table::io::commit::CommitHandler>,
+            latest_calls: Arc<AtomicUsize>,
+            writer_table: Arc<dyn BaseTable>,
+            advance_batch: RecordBatch,
+            advance_session: Arc<lance::session::Session>,
+        }
+
+        #[async_trait::async_trait]
+        impl lance_table::io::commit::CommitHandler for AdvanceOnFirstLatestResolve {
+            async fn resolve_latest_location(
+                &self,
+                base_path: &object_store::path::Path,
+                object_store: &lance_io::object_store::ObjectStore,
+            ) -> lance_core::Result<lance_table::io::commit::ManifestLocation> {
+                let location = self
+                    .inner
+                    .resolve_latest_location(base_path, object_store)
+                    .await?;
+                if self.latest_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    crate::table::AddDataBuilder::new(
+                        self.writer_table.clone(),
+                        Box::new(self.advance_batch.clone()),
+                        None,
+                    )
+                    .write_options(crate::table::WriteOptions {
+                        lance_write_params: Some(lance::dataset::WriteParams {
+                            mode: lance::dataset::WriteMode::Append,
+                            target_bases: Some(vec![1]),
+                            session: Some(self.advance_session.clone()),
+                            ..Default::default()
+                        }),
+                    })
+                    .execute()
+                    .await
+                    .expect("concurrent v2 append must succeed");
+                }
+                Ok(location)
+            }
+
+            async fn resolve_version_location(
+                &self,
+                base_path: &object_store::path::Path,
+                version: u64,
+                object_store: &dyn object_store::ObjectStore,
+            ) -> lance_core::Result<lance_table::io::commit::ManifestLocation> {
+                self.inner
+                    .resolve_version_location(base_path, version, object_store)
+                    .await
+            }
+
+            async fn commit(
+                &self,
+                manifest: &mut lance_table::format::Manifest,
+                indices: Option<Vec<lance_table::format::IndexMetadata>>,
+                base_path: &object_store::path::Path,
+                object_store: &lance_io::object_store::ObjectStore,
+                manifest_writer: lance_table::io::commit::ManifestWriter,
+                naming_scheme: lance_table::io::commit::ManifestNamingScheme,
+                transaction: Option<lance_table::format::Transaction>,
+            ) -> std::result::Result<
+                lance_table::io::commit::ManifestLocation,
+                lance_table::io::commit::CommitError,
+            > {
+                self.inner
+                    .commit(
+                        manifest,
+                        indices,
+                        base_path,
+                        object_store,
+                        manifest_writer,
+                        naming_scheme,
+                        transaction,
+                    )
+                    .await
+            }
+        }
+
+        let latest_calls = Arc::new(AtomicUsize::new(0));
+        let advance_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let advance_batch =
+            RecordBatch::try_new(advance_schema, vec![Arc::new(Int32Array::from(vec![99]))])
+                .unwrap();
+        let commit_handler: Arc<dyn lance_table::io::commit::CommitHandler> =
+            Arc::new(AdvanceOnFirstLatestResolve {
+                inner: Arc::new(lance_table::io::commit::RenameCommitHandler),
+                latest_calls: latest_calls.clone(),
+                writer_table: opened_bare.clone(),
+                advance_batch,
+                advance_session: make_session(),
+            });
+        let opened_pinned_reload = make_db()
+            .open_table_with_base_store_params(
+                OpenTableRequest {
+                    name: "items".into(),
+                    namespace_path: vec![],
+                    index_cache_size: None,
+                    lance_read_params: Some(lance::dataset::ReadParams {
+                        commit_handler: Some(commit_handler),
+                        ..Default::default()
+                    }),
+                    location: None,
+                    namespace_client: None,
+                    managed_versioning: None,
+                },
+                HashMap::from([(base1_without_slash.clone(), ObjectStoreParams::default())]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            latest_calls.load(Ordering::SeqCst),
+            1,
+            "normalized-key reload must load the exact first-resolved version without re-resolving latest"
+        );
+        assert_eq!(opened_pinned_reload.version().await.unwrap(), 1);
+        assert_eq!(read_ids(opened_pinned_reload.clone()).await, vec![7, 8]);
+        let pinned_reload_opts = opened_pinned_reload.base_storage_options().await.unwrap();
+        assert!(
+            pinned_reload_opts.contains_key(&base1_with_slash)
+                && !pinned_reload_opts.contains_key(&base1_without_slash),
+            "reloaded snapshot must carry canonicalized base key: {pinned_reload_opts:?}"
+        );
+        // Handle was opened in latest mode (version = None), so checkout_latest
+        // advances cleanly to v2 committed concurrently.
+        opened_pinned_reload.checkout_latest().await.unwrap();
+        assert_eq!(opened_pinned_reload.version().await.unwrap(), 2);
+        assert_eq!(read_ids(opened_pinned_reload).await, vec![7, 8, 99]);
     }
 }

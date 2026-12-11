@@ -4300,7 +4300,9 @@ impl NativeTable {
         if let Some(branch) = branch {
             Self::validate_branch_name(branch, "branch name")?;
         }
-        let build_dataset = |grants: HashMap<String, ObjectStoreParams>| -> Result<DatasetBuilder> {
+        let build_dataset = |grants: HashMap<String, ObjectStoreParams>,
+                             snapshot_version: Option<u64>|
+         -> Result<DatasetBuilder> {
             let mut builder = DatasetBuilder::from_uri(uri).with_read_params(params.clone());
             for (base_path, store_params) in grants {
                 let store_params = match write_store_wrapper.clone() {
@@ -4312,14 +4314,14 @@ impl NativeTable {
                 builder = builder.with_base_store_params(base_path, store_params);
             }
             if let Some(branch) = branch {
-                builder = builder.with_branch(branch, version);
-            } else if let Some(version) = version {
-                builder = builder.with_version(version);
+                builder = builder.with_branch(branch, snapshot_version);
+            } else if let Some(snapshot_version) = snapshot_version {
+                builder = builder.with_version(snapshot_version);
             }
             Ok(builder)
         };
 
-        let mut dataset = match build_dataset(base_store_params)?.load().await {
+        let mut dataset = match build_dataset(base_store_params, version)?.load().await {
             Ok(dataset) => dataset,
             Err(e @ lance::Error::DatasetNotFound { .. }) => {
                 // The manifest load is the existence check. A physical prefix may be
@@ -4753,7 +4755,9 @@ impl NativeTable {
         if let Some(branch) = branch {
             Self::validate_branch_name(branch, "branch name")?;
         }
-        let build_dataset = |grants: HashMap<String, ObjectStoreParams>| -> Result<DatasetBuilder> {
+        let build_dataset = |grants: HashMap<String, ObjectStoreParams>,
+                             snapshot_version: Option<u64>|
+         -> Result<DatasetBuilder> {
             let mut builder = DatasetBuilder::from_uri(&table_uri);
             if let Some(commit_handler) = managed_commit_handler.clone() {
                 builder = builder.with_commit_handler(commit_handler);
@@ -4771,14 +4775,14 @@ impl NativeTable {
                 builder = builder.with_base_store_params(base_path, store_params);
             }
             if let Some(branch) = branch {
-                builder = builder.with_branch(branch, version);
-            } else if let Some(version) = version {
-                builder = builder.with_version(version);
+                builder = builder.with_branch(branch, snapshot_version);
+            } else if let Some(snapshot_version) = snapshot_version {
+                builder = builder.with_version(snapshot_version);
             }
             Ok(builder.with_read_params(params.clone()))
         };
 
-        let mut dataset = build_dataset(base_store_params)?
+        let mut dataset = build_dataset(base_store_params, version)?
             .load()
             .await
             .map_err(|e| match e {
@@ -4868,7 +4872,7 @@ impl NativeTable {
         build_dataset: F,
     ) -> Result<lance::Dataset>
     where
-        F: FnOnce(HashMap<String, ObjectStoreParams>) -> Result<DatasetBuilder>,
+        F: FnOnce(HashMap<String, ObjectStoreParams>, Option<u64>) -> Result<DatasetBuilder>,
     {
         let caller_scoped_all = caller_base_scoped_options
             .map(BaseScopedOnlyStorageOptionsProvider::filter_base_scoped)
@@ -4900,35 +4904,61 @@ impl NativeTable {
 
         let mut updates: Vec<(String, String, ObjectStoreParams)> = Vec::new();
         for base in dataset.manifest().base_paths.values() {
-            let matched_grant = caller_grants
-                .iter()
-                .filter_map(|(prefix, grant_params)| {
-                    let components = lance_io::object_store::storage_prefix_match(
-                        prefix,
+            // Rank candidates with Lance's exact `matching_base_params` specificity
+            // tuple `(components, prefix == &base.path)` so an exact string key
+            // always beats an equivalent trailing-slash spelling deterministically,
+            // and equal-specificity ambiguity errors are preserved.
+            let mut best: Option<((usize, bool), &String, &ObjectStoreParams)> = None;
+            let mut ambiguous = false;
+            for (prefix, grant_params) in caller_grants {
+                let Some(components) = lance_io::object_store::storage_prefix_match(
+                    prefix,
+                    &base.path,
+                    grant_params.storage_options(),
+                )
+                .ok()
+                .flatten() else {
+                    continue;
+                };
+                let specificity = (components, prefix == &base.path);
+                match best {
+                    Some((best_specificity, _, _)) if best_specificity > specificity => {}
+                    Some((best_specificity, _, _)) if best_specificity == specificity => {
+                        ambiguous = true;
+                    }
+                    _ => {
+                        best = Some((specificity, prefix, grant_params));
+                        ambiguous = false;
+                    }
+                }
+            }
+            if ambiguous {
+                return Err(Error::InvalidInput {
+                    message: format!(
+                        "Multiple equally specific base_store_params bindings match {}",
+                        base.path
+                    ),
+                });
+            }
+            let Some((_, matched_prefix, grant_params)) = best else {
+                continue;
+            };
+            // Determine whether the selected grant refers to the exact same normalized
+            // location as `base.path` only after Lance's specificity selection.
+            let is_exact = matched_prefix == &base.path
+                || lance_io::object_store::normalized_storage_location(
+                    matched_prefix,
+                    grant_params.storage_options(),
+                )
+                .ok()
+                .zip(
+                    lance_io::object_store::normalized_storage_location(
                         &base.path,
                         grant_params.storage_options(),
                     )
-                    .ok()??;
-                    let is_exact = prefix == &base.path
-                        || lance_io::object_store::normalized_storage_location(
-                            prefix,
-                            grant_params.storage_options(),
-                        )
-                        .ok()
-                        .zip(
-                            lance_io::object_store::normalized_storage_location(
-                                &base.path,
-                                grant_params.storage_options(),
-                            )
-                            .ok(),
-                        )
-                        .is_some_and(|(a, b)| a == b);
-                    Some(((components, is_exact), prefix, grant_params))
-                })
-                .max_by_key(|(specificity, _, _)| *specificity);
-            let Some(((_, is_exact), matched_prefix, grant_params)) = matched_grant else {
-                continue;
-            };
+                    .ok(),
+                )
+                .is_some_and(|(a, b)| a == b);
             if !is_exact {
                 continue;
             }
@@ -5001,7 +5031,11 @@ impl NativeTable {
         // Spelling-canonicalization path: `Dataset::reconfigure` only extends
         // `base_store_params`, so inserting `base.path` alongside a trailing-slash
         // variant would trigger duplicate-specificity ambiguity in
-        // `matching_base_params`. Reload cleanly with the replaced canonical key.
+        // `matching_base_params`. Reload the exact snapshot already resolved by
+        // the first open (`dataset.version().version`) on the original table root
+        // so concurrent head advances cannot swap the manifest underneath these
+        // bindings.
+        let resolved_version = dataset.version().version;
         let mut canonical_grants = caller_grants.clone();
         for (matched_prefix, _, _) in &updates {
             canonical_grants.remove(matched_prefix);
@@ -5009,7 +5043,9 @@ impl NativeTable {
         for (_, base_path, updated) in updates {
             canonical_grants.insert(base_path, updated);
         }
-        Ok(build_dataset(canonical_grants)?.load().await?)
+        Ok(build_dataset(canonical_grants, Some(resolved_version))?
+            .load()
+            .await?)
     }
 
     fn get_table_name(uri: &str) -> Result<String> {
