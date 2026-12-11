@@ -614,6 +614,20 @@ function checkNestedFixedSizeLists(
   }
 }
 
+/** A valid value of the type, for a row that is only added to be dropped again. */
+function fillerValue(type: DataType): unknown {
+  if (isFixedSizeList(type)) {
+    return new Array(type.listSize).fill(fillerValue(type.children[0].type));
+  }
+  if (isInt(type)) {
+    return type.bitWidth === 64 ? BigInt(0) : 0;
+  }
+  if (isFloat(type)) {
+    return 0;
+  }
+  return isBool(type) ? false : null;
+}
+
 function vectorFromArray(
   // biome-ignore lint/suspicious/noExplicitAny: skip
   data: any,
@@ -650,6 +664,14 @@ function vectorFromArray(
         builder.append(value);
       }
       return builder.finish().toVector();
+    }
+    if (isFixedSizeList(type) && data.length > 0 && data.at(-1) == null) {
+      // The same issue as for the floats above: before version 20, Arrow leaves
+      // out the child values of null rows at the end.
+      return badVectorFromArray([...data, fillerValue(type)], type).slice(
+        0,
+        data.length,
+      );
     }
     return badVectorFromArray(data, type);
   }

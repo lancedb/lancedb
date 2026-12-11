@@ -1314,6 +1314,64 @@ describe.each(arrowVersions)(
       expect(await table.countRows()).toEqual(2);
     });
 
+    it("should handle null rows at the end of vectors that are not floats", async () => {
+      const db = await connect("memory://");
+      const cases: [string, unknown, unknown[]][] = [
+        ["uint8", new arrow.Uint8(), [1, 2]],
+        ["int32", new arrow.Int32(), [-1, 2]],
+        ["int64", new arrow.Int64(), [1n, 2n]],
+        ["bool", new arrow.Bool(), [true, false]],
+      ];
+      for (const [name, itemType, vector] of cases) {
+        const vectorType = new arrow.FixedSizeList(
+          2,
+          // biome-ignore lint/suspicious/noExplicitAny: skip
+          new arrow.Field("item", itemType as any, true),
+        );
+        const schema = new arrow.Schema([
+          new arrow.Field("id", new arrow.Int32(), true),
+          new arrow.Field("vector", vectorType, true),
+          new arrow.Field(
+            "nested",
+            new arrow.Struct([new arrow.Field("vector", vectorType, true)]),
+            true,
+          ),
+        ]);
+        const table = await db.createEmptyTable(name, schema);
+        await table.add([
+          { id: 0, vector, nested: { vector } },
+          { id: 1, vector: null, nested: { vector: null } },
+          { id: 2, nested: { vector: undefined } },
+        ]);
+
+        const rows = await table.query().toArray();
+        rows.sort((a, b) => a.id - b.id);
+        const expected = [vector, null, null];
+        const toValues = (v: Iterable<unknown> | null) => v && Array.from(v);
+        expect(rows.map((r) => toValues(r.vector))).toEqual(expected);
+        expect(rows.map((r) => toValues(r.nested.vector))).toEqual(expected);
+      }
+    });
+
+    it("should add a batch with only null integer vectors", async () => {
+      const db = await connect("memory://");
+      const schema = new arrow.Schema([
+        new arrow.Field(
+          "vector",
+          new arrow.FixedSizeList(
+            8,
+            new arrow.Field("item", new arrow.Uint8(), true),
+          ),
+          true,
+        ),
+      ]);
+      const table = await db.createEmptyTable("only_nulls", schema);
+      await table.add([{ vector: null }, { vector: null }]);
+
+      const rows = await table.query().toArray();
+      expect(rows.map((r) => r.vector)).toEqual([null, null]);
+    });
+
     it("should allow undefined and omitted nullable vector fields", async () => {
       // Test for the bug: can't pass undefined or omit vector column
       const db = await connect("memory://");
