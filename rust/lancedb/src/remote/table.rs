@@ -5580,6 +5580,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     }
 
     async fn drop_index(&self, index_name: &str) -> Result<()> {
+        self.check_mutable().await?;
         let encoded_name = encode_index_name(index_name)?;
         let request = self.apply_branch_query(self.client.post(&format!(
             "/v1/table/{}/index/{encoded_name}/drop/",
@@ -16002,6 +16003,42 @@ mod tests {
         // Assert that the error is IndexNotFound
         let e = table.drop_index("my_index").await.unwrap_err();
         assert!(matches!(e, Error::IndexNotFound { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_drop_index_rejected_when_checked_out() {
+        let drop_calls = Arc::new(AtomicUsize::new(0));
+        let drop_calls_clone = drop_calls.clone();
+        let table =
+            Table::new_with_handler("my_table", move |request| match request.url().path() {
+                "/v1/table/my_table/describe/" => http::Response::builder()
+                    .status(200)
+                    .body(r#"{"version":42,"schema":{"fields":[]}}"#)
+                    .unwrap(),
+                "/v1/table/my_table/index/my_index/drop/" => {
+                    drop_calls_clone.fetch_add(1, Ordering::SeqCst);
+                    http::Response::builder().status(200).body("{}").unwrap()
+                }
+                path => panic!("unexpected request path: {path}"),
+            });
+
+        table.checkout(42).await.unwrap();
+
+        let err = table.drop_index("my_index").await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Error::NotSupported { message }
+                    if message.contains("Cannot mutate table reference fixed at version 42")
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(drop_calls.load(Ordering::SeqCst), 0);
+
+        // Once checked out back to latest, drop_index succeeds as expected.
+        table.checkout_latest().await.unwrap();
+        table.drop_index("my_index").await.unwrap();
+        assert_eq!(drop_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
