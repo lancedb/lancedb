@@ -564,10 +564,41 @@ async def test_rrf_single_mode_query(
     )
     source_score = "_distance" if query_type == "vector" else "_score"
     assert (source_score in result.column_names) == (return_score == "all")
-    # The synchronous builder also requests row IDs for return_score="all".
-    assert ("_rowid" in result.column_names) == (
-        with_row_id or (not asynchronous and return_score == "all")
+    assert ("_rowid" in result.column_names) == with_row_id
+
+
+@pytest.mark.parametrize("query_type", ["vector", "fts"])
+@pytest.mark.parametrize("with_row_id", [None, False, True])
+def test_single_mode_return_score_all_keeps_rowid_only_when_requested(
+    mem_db, query_type, with_row_id
+):
+    table = mem_db.create_table(
+        "docs",
+        [
+            {"id": 1, "text": "dog dog", "vector": [0.0, 0.0]},
+            {"id": 2, "text": "cat", "vector": [1.0, 1.0]},
+            {"id": 3, "text": "dog in a garden", "vector": [2.0, 2.0]},
+        ],
     )
+    table.create_index("text", config=FTS())
+    if query_type == "vector":
+        query = table.search([0.0, 0.0])
+    else:
+        query = table.search("dog", query_type="fts")
+    if with_row_id is not None:
+        query = query.with_row_id(with_row_id)
+    reranker = RRFReranker(return_score="all")
+    if query_type == "vector":
+        query = query.rerank(reranker, query_string="dog")
+    else:
+        query = query.rerank(reranker)
+
+    score = "_distance" if query_type == "vector" else "_score"
+    expected = ["id", "text", "vector", score, "_relevance_score"]
+    if with_row_id:
+        expected.insert(4, "_rowid")
+    assert query.to_arrow().column_names == expected
+    assert list(query.to_pandas().columns) == expected
 
 
 @pytest.mark.asyncio
