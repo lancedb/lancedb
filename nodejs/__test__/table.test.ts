@@ -1082,6 +1082,131 @@ describe.each(arrowVersions)(
       expect(res.getChild("id")?.toJSON()).toEqual([2, 3]);
     });
 
+    it.each([
+      ["Int64", new arrow.Int64(), 64],
+      ["Uint64", new arrow.Uint64(), 64],
+      ["Int32", new arrow.Int32(), 32],
+    ])(
+      "accepts number and bigint for %s values inside lists, maps and structs",
+      async (_name, type, bitWidth) => {
+        const db = await connect(tmpDir.name);
+        const listOf = (item: arrow.DataType) =>
+          new arrow.List(new arrow.Field("item", item, true));
+        const struct = new arrow.Struct([
+          new arrow.Field("n", type, true),
+          new arrow.Field("label", new arrow.Utf8(), true),
+        ]);
+        const entry = new arrow.Struct([
+          new arrow.Field("key", type, false),
+          new arrow.Field("value", type, true),
+        ]);
+        const schema = new arrow.Schema([
+          new arrow.Field("id", new arrow.Int32(), true),
+          new arrow.Field("list", listOf(type), true),
+          new arrow.Field("typed", listOf(type), true),
+          new arrow.Field(
+            "fixed",
+            new arrow.FixedSizeList(2, new arrow.Field("item", type, true)),
+            true,
+          ),
+          new arrow.Field("nested", listOf(listOf(type)), true),
+          new arrow.Field("structs", listOf(struct), true),
+          new arrow.Field(
+            "map",
+            new arrow.Map_(new arrow.Field("entries", entry, false)),
+            true,
+          ),
+        ]);
+        const rows = [
+          {
+            id: 1,
+            list: [1, 2n, null],
+            typed: new Int32Array([1, 2]),
+            fixed: [1, 2n],
+            nested: [[1], null, [2n]],
+            structs: [{ n: 1, label: "a" }, { n: 2n }, null],
+            map: new Map<unknown, unknown>([
+              [1, 2n],
+              [2n, 1],
+            ]),
+          },
+          { id: 2, list: null, typed: new BigInt64Array([3n]), fixed: [3, 4] },
+        ];
+
+        const table = await db.createTable("integers", rows, { schema });
+        await table.add(rows);
+        await table
+          .mergeInsert("id")
+          .whenMatchedUpdateAll()
+          .execute([{ ...rows[0], list: [3] }]);
+
+        const int = (value: number) =>
+          bitWidth === 64 ? BigInt(value) : value;
+        const stored = await table.query().where("id = 1").toArray();
+        expect(stored).toHaveLength(2);
+        for (const row of stored) {
+          expect([...row.list]).toEqual([int(3)]);
+          expect([...row.typed]).toEqual([int(1), int(2)]);
+          expect([...row.fixed]).toEqual([int(1), int(2)]);
+          const [first, missing, last] = [...row.nested];
+          expect([...first]).toEqual([int(1)]);
+          expect(missing).toBeNull();
+          expect([...last]).toEqual([int(2)]);
+          const structs = [...row.structs];
+          expect(structs.map((item) => item?.n ?? null)).toEqual([
+            int(1),
+            int(2),
+            null,
+          ]);
+          expect(structs[0].label).toBe("a");
+          expect([...row.map].map(([, value]) => value)).toEqual([
+            int(2),
+            int(1),
+          ]);
+        }
+        const [second] = await table.query().where("id = 2").toArray();
+        expect(second.list).toBeNull();
+        expect([...second.typed]).toEqual([int(3)]);
+
+        if (bitWidth === 64) {
+          await expect(table.add([{ id: 3, list: [1.5] }])).rejects.toThrow(
+            "not an integer",
+          );
+        }
+      },
+    );
+
+    it("keeps all properties of structs whose integers are converted", async () => {
+      const struct = new arrow.Struct([
+        new arrow.Field("n", new arrow.Int64(), true),
+        new arrow.Field("label", new arrow.Utf8(), true),
+        new arrow.Field("__proto__", new arrow.Utf8(), true),
+      ]);
+      const schema = new arrow.Schema([
+        new arrow.Field(
+          "structs",
+          new arrow.List(new arrow.Field("item", struct, true)),
+          true,
+        ),
+      ]);
+      const hidden = Object.defineProperty(
+        { n: 1, ["__proto__"]: "also kept" },
+        "label",
+        { value: "kept" },
+      );
+
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable("hidden", [{ structs: [hidden] }], {
+        schema,
+      });
+      const stored = (await table.query().toArrow())
+        .getChild("structs")
+        ?.get(0);
+      expect(stored?.getChild("n")?.get(0)).toBe(1n);
+      expect(stored?.getChild("label")?.get(0)).toBe("kept");
+      expect(stored?.getChild("__proto__")?.get(0)).toBe("also kept");
+    });
+
     it("should support takeRowIds with bigint array", async () => {
       await table.add([{ id: 1 }, { id: 2 }, { id: 3 }]);
       // Get actual row IDs using withRowId()
