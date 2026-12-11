@@ -2437,62 +2437,39 @@ function fieldToJson(field: Field): JsonField {
   };
 }
 
+/**
+ * Give `table` the columns of `targetSchema`, filling the missing ones with
+ * nulls.  Vector columns that an embedding function will fill are left out.
+ */
 function alignTableToSchema(
   table: ArrowTable,
   targetSchema: Schema,
 ): ArrowTable {
-  const existingColumns = new Map<string, Vector>();
-
-  // Map existing columns
-  for (const field of table.schema.fields) {
-    existingColumns.set(field.name, table.getChild(field.name)!);
-  }
-
-  // Create vectors for all fields in target schema
-  const alignedColumns: Record<string, Vector> = {};
+  const embedded = new Set(
+    parseEmbeddingMetadata(
+      targetSchema.metadata.get("embedding_functions")!,
+    ).map(({ vectorColumn }) => vectorColumn),
+  );
+  const fields: Field[] = [];
+  const columns: Record<string, Vector> = {};
 
   for (const field of targetSchema.fields) {
-    if (existingColumns.has(field.name)) {
-      // Column exists, use it
-      alignedColumns[field.name] = existingColumns.get(field.name)!;
-    } else {
-      // Column missing, create null vector
-      alignedColumns[field.name] = createNullVector(field, table.numRows);
+    const existing = table.getChild(field.name);
+    if (existing === null && embedded.has(field.name)) {
+      continue;
     }
+    fields.push(field);
+    columns[field.name] = existing ?? createNullVector(field, table.numRows);
   }
 
-  return tableFromNamedColumns(targetSchema, alignedColumns);
+  return tableFromNamedColumns(
+    new Schema(fields, targetSchema.metadata),
+    columns,
+  );
 }
 
+/** The column that `numRows` records without a value for `field` produce. */
 function createNullVector(field: Field, numRows: number): Vector {
-  if (field.type.constructor.name === "Struct") {
-    // For struct types, create a struct with null fields
-    const structType = field.type as Struct;
-    const childVectors = structType.children.map((childField) =>
-      createNullVector(childField, numRows),
-    );
-
-    // Create struct data
-    const structData = makeData({
-      type: structType,
-      length: numRows,
-      nullCount: 0,
-      children: childVectors.map((v) => v.data[0]),
-    });
-
-    return arrowMakeVector(structData);
-  } else {
-    // For other types, create a vector of nulls
-    const nullBitmap = new Uint8Array(Math.ceil(numRows / 8));
-    // All bits are 0, meaning all values are null
-
-    const data = makeData({
-      type: field.type,
-      length: numRows,
-      nullCount: numRows,
-      nullBitmap,
-    });
-
-    return arrowMakeVector(data);
-  }
+  const [row] = ensureNestedFieldsExist([{}], new Schema([field]));
+  return transposeData(new Array(numRows).fill(row), field);
 }
