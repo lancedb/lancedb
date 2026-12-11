@@ -44,11 +44,12 @@ Enterprise SQL offers [`INSERT`](/sql/dml/insert), including `INSERT ... SELECT`
 ## Prepare the input {#prepare}
 
 Match the table's schema, including required fields and vector dimensions.
-When supplying Arrow schemas from Python, TypeScript, or Java, any explicitly
-declared `ARROW:extension:name` or `ARROW:extension:metadata` (including inside
-nested lists, maps, or structs) must match the table schema; conflicting
-extension declarations are rejected rather than overwritten, so convert or
-reproject the data to match the table's extension metadata before inserting.
+When supplying Arrow schemas from Python, TypeScript, or Java, explicitly
+declared `ARROW:extension:name` and `ARROW:extension:metadata` must be compatible
+with the table schema, including for nested fields. Convert or reproject the
+data before retrying an insert rejected for conflicting extension metadata.
+For JSON columns, LanceDB accepts `arrow.json` text and encodes it as
+`lance.json` on write.
 Supported input formats differ by SDK; see
 [Create a table](/ingestion/create-table). Inspect conversion errors before
 retrying, and verify the final row count and representative values.
