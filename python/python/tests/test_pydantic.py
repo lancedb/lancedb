@@ -2520,6 +2520,21 @@ def _strict_nested_model():
     return TestModel
 
 
+def _strict_model_lax_container_model():
+    class TestModel(LanceModel):
+        model_config = pydantic.ConfigDict(strict=True)
+        refs: Optional[List[uuid.UUID]] = Field(None, strict=False)
+
+    return TestModel
+
+
+def _strict_item_marker_model():
+    class TestModel(LanceModel):
+        refs: List[Annotated[uuid.UUID, pydantic.Strict()]]
+
+    return TestModel
+
+
 @pytest.mark.parametrize(
     "make_model",
     [
@@ -2528,6 +2543,8 @@ def _strict_nested_model():
         _strict_field_model,
         _strict_annotated_model,
         _strict_nested_model,
+        _strict_model_lax_container_model,
+        _strict_item_marker_model,
     ],
 )
 def test_strict_uuid_raises_type_error(make_model):

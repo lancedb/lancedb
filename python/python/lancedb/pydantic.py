@@ -408,6 +408,29 @@ def _contains_uuid(tp: Any) -> bool:
     return tp is uuid.UUID or any(_contains_uuid(arg) for arg in get_args(tp))
 
 
+def _has_strict_marker(tp: Any) -> bool:
+    """Whether a ``Strict`` marker appears anywhere in a type annotation."""
+    return any(
+        isinstance(arg, pydantic.Strict) or _has_strict_marker(arg)
+        for arg in get_args(tp)
+    )
+
+
+def _uuid_items_are_strict(model: pydantic.BaseModel, field: FieldInfo) -> bool:
+    """Whether the UUIDs inside a container of ``field`` are validated strictly.
+
+    ``Field(strict=False)`` on a container does not relax its items: they keep the
+    strict setting of the model and any ``Strict`` marker on them. A UUID that is
+    the whole field (or an ``Optional`` of it) is covered by ``_is_strict``.
+    """
+    unwrapped = _unwrap_optional_annotation(field.annotation)
+    if (field.annotation if unwrapped is None else unwrapped) is uuid.UUID:
+        return False
+    return bool(model.model_config.get("strict")) or _has_strict_marker(
+        field.annotation
+    )
+
+
 def _is_strict(model: pydantic.BaseModel, field: FieldInfo) -> bool:
     """Whether Pydantic validates ``field`` in strict mode.
 
@@ -425,7 +448,9 @@ def _pydantic_model_to_fields(model: pydantic.BaseModel) -> List[pa.Field]:
     for name, field in model.model_fields.items():
         if field.exclude is True:
             continue
-        if _contains_uuid(field.annotation) and _is_strict(model, field):
+        if _contains_uuid(field.annotation) and (
+            _is_strict(model, field) or _uuid_items_are_strict(model, field)
+        ):
             # A UUID is stored as a string, which strict validation does not turn
             # back into a UUID.
             raise TypeError(
