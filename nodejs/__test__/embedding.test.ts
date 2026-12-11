@@ -12,6 +12,7 @@ import { blob, connect } from "../lancedb";
 import {
   Binary,
   Bool,
+  type Data,
   DataType,
   Dictionary,
   Field,
@@ -739,6 +740,73 @@ describe("embedding functions", () => {
     for (const row of rows) {
       expect([...row.vector]).toEqual([1, 2, 3]);
     }
+  });
+
+  it("rejects columns that are not in the table's schema", async () => {
+    @register()
+    class LengthEmbedding extends EmbeddingFunction<string> {
+      ndims() {
+        return 1;
+      }
+      embeddingDataType() {
+        return new Float32();
+      }
+      async computeSourceEmbeddings(texts: string[]) {
+        return Array.from(texts, (text) => [text.length]);
+      }
+    }
+    const func = new LengthEmbedding();
+    const db = await connect(tmpDir.name);
+    const base = LanceSchema({
+      id: new Int32(),
+      text: func.sourceField(new Utf8()),
+      vector: func.vectorField(),
+    });
+    const info = new Struct([new Field("page", new Int32(), true)]);
+    const table = await db.createEmptyTable(
+      "test",
+      new Schema(
+        [...base.fields, new Field("info", info, true)],
+        base.metadata,
+      ),
+    );
+
+    const records = [
+      { id: 1, text: "hello" },
+      { id: 2, text: "hi", subtitle: "x" },
+    ];
+    const nested = [{ id: 1, text: "hello", info: { page: 1, pages: 2 } }];
+    const arrow = new Table({
+      id: pinnedVectorFromArray([1], new Int32()),
+      text: pinnedVectorFromArray(["hello"], new Utf8()),
+      vector: pinnedVectorFromArray(
+        [[5]],
+        new FixedSizeList(1, new Field("item", new Float32(), true)),
+      ),
+      info: pinnedVectorFromArray([{ page: 1 }], info),
+      subtitle: pinnedVectorFromArray(["x"], new Utf8()),
+    });
+    const writes = [
+      (data: Data) => table.add(data),
+      (data: Data) =>
+        table.mergeInsert("id").whenNotMatchedInsertAll().execute(data),
+    ];
+    for (const write of writes) {
+      await expect(write(records)).rejects.toThrow(
+        "Found field not in schema: subtitle at row 1",
+      );
+      await expect(write(nested)).rejects.toThrow(
+        "Found field not in schema: info.pages at row 0",
+      );
+      await expect(write(arrow)).rejects.toThrow(
+        "Found field not in schema: subtitle",
+      );
+    }
+    expect(await table.countRows()).toBe(0);
+
+    // An undefined value is the same as a column that is left out.
+    await table.add([{ id: 1, text: "hello", subtitle: undefined }]);
+    expect(await table.countRows()).toBe(1);
   });
 
   it("should error when appending to a table with an unregistered embedding function", async () => {

@@ -119,6 +119,9 @@ In TypeScript, the built-in `openai` and `huggingface` functions skip rows whose
 a null vector for them, so the vector column must be nullable if the source column can contain nulls. Custom
 embedding functions receive the null values and must handle them, for example by returning null for that row.
 
+In TypeScript, `add` and `mergeInsert` reject columns that are not in the table's schema, with or without an
+embedding definition. Remove extra columns such as `_distance` before you write search results back.
+
 For reusable runtime configuration, the registry also supports `$var:` placeholders in embedding-function config.
 This is useful for provider secrets and environment-specific settings in Python and TypeScript.
 
