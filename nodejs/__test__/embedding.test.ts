@@ -81,6 +81,33 @@ describe("embedding functions", () => {
     expect(vector0).toEqual([1, 2, 3]);
   });
 
+  it("rejects embeddings whose length differs from the column", async () => {
+    let dimensions = 3;
+    @register("changing-dimensions")
+    class ChangingDimensions extends EmbeddingFunction<string> {
+      embeddingDataType() {
+        return new Float32();
+      }
+
+      async computeSourceEmbeddings(values: string[]) {
+        return values.map(() => new Array(dimensions).fill(1));
+      }
+    }
+    const db = await connect(tmpDir.name);
+    const table = await db.createTable("test", [{ text: "a" }], {
+      embeddingFunction: {
+        sourceColumn: "text",
+        function: new ChangingDimensions(),
+      },
+    });
+
+    dimensions = 5;
+    await expect(table.add([{ text: "b" }])).rejects.toThrow(
+      "Expected a vector of length 3 for column 'vector' but found length 5 at row 0",
+    );
+    expect(await table.countRows()).toBe(1);
+  });
+
   it.each(["embedding", "`alternate`"])(
     "searches the column %s bound to the query embedding function",
     async (vectorColumn) => {

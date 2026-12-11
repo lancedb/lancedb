@@ -589,6 +589,84 @@ describe.each(arrowVersions)(
       expect(price(4)).toBe(4.5);
     });
 
+    it("rejects vectors whose length differs from the column", async () => {
+      const db = await connect(tmpDir.name);
+      const vector = (item: arrow.Float) =>
+        new arrow.FixedSizeList(3, new arrow.Field("item", item, true));
+      const schemaOf = (type: arrow.DataType) =>
+        new arrow.Schema([
+          new arrow.Field("id", new arrow.Int32(), true),
+          new arrow.Field("v", type, true),
+        ]);
+      const message = (length: number, row: number, column = "v") =>
+        `Expected a vector of length 3 for column '${column}' but found length ${length} at row ${row}`;
+
+      for (const item of [
+        new arrow.Float16(),
+        new arrow.Float32(),
+        new arrow.Float64(),
+      ]) {
+        const schema = schemaOf(vector(item));
+        const table = await db.createTable(
+          "vector_lengths",
+          [{ id: 1, v: [1, 2, 3] }],
+          { schema, mode: "overwrite" },
+        );
+        for (const v of [[4, 5, 6, 7], [4, 5], new Float32Array([4, 5])]) {
+          const rows = [
+            { id: 1, v: null },
+            { id: 2, v },
+          ];
+          const error = message(v.length, 1);
+          await expect(table.add(rows)).rejects.toThrow(error);
+          await expect(table.add(rows, { mode: "overwrite" })).rejects.toThrow(
+            error,
+          );
+          await expect(
+            table
+              .mergeInsert("id")
+              .whenMatchedUpdateAll()
+              .whenNotMatchedInsertAll()
+              .execute(rows),
+          ).rejects.toThrow(error);
+          await expect(
+            db.createTable("vector_lengths_new", rows, { schema }),
+          ).rejects.toThrow(error);
+        }
+        const stored = await table.query().toArray();
+        expect(stored.map((row) => Array.from(row.v))).toEqual([[1, 2, 3]]);
+      }
+
+      // Vectors inside structs and lists
+      const inStruct = new arrow.Struct([
+        new arrow.Field("e", vector(new arrow.Float32()), true),
+      ]);
+      await expect(
+        db.createTable("vector_lengths_struct", [{ id: 1, v: { e: [1] } }], {
+          schema: schemaOf(inStruct),
+        }),
+      ).rejects.toThrow(message(1, 0, "v.e"));
+      const multivector = new arrow.List(
+        new arrow.Field("item", vector(new arrow.Float32()), true),
+      );
+      await expect(
+        db.createTable(
+          "vector_lengths_list",
+          [
+            { id: 1, v: [[1, 2, 3]] },
+            {
+              id: 2,
+              v: [
+                [1, 2, 3],
+                [1, 2, 3, 4],
+              ],
+            },
+          ],
+          { schema: schemaOf(multivector) },
+        ),
+      ).rejects.toThrow(message(4, 1));
+    });
+
     it("finds dates in second and nanosecond columns by their value", async () => {
       const db = await connect(tmpDir.name);
       const schema = new arrow.Schema([
@@ -1054,6 +1132,57 @@ const hostArrowSupportsViewTypes =
 
     const [parsedRow] = await table.query().toArray({ parseJson: true });
     expect(parsedRow.items).toEqual([{ value: 1 }, null]);
+
+    db.close();
+    tmpDir.removeCallback();
+  },
+);
+
+(hostArrowSupportsViewTypes ? it : it.skip)(
+  "rejects vectors in LargeList columns whose length differs from the column",
+  async () => {
+    const tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(tmpDir.name);
+    const vector = new latestArrow.FixedSizeList(
+      3,
+      new latestArrow.Field("item", new latestArrow.Float32(), true),
+    );
+    const list = new latestArrow.LargeList(
+      new latestArrow.Field("item", vector, true),
+    );
+    const nested = new latestArrow.LargeList(
+      new latestArrow.Field("item", list, true),
+    );
+    const valid = [
+      [1, 2, 3],
+      [4, 5, 6],
+    ];
+
+    for (const [name, type, wrap] of [
+      ["large_list", list, (v: number[][]) => v],
+      ["nested_large_list", nested, (v: number[][]) => [v]],
+    ] as const) {
+      const schema = new latestArrow.Schema([
+        new latestArrow.Field("vector", type, true),
+      ]);
+      const table = await db.createTable(name, [{ vector: wrap(valid) }], {
+        schema,
+      });
+      for (const wrong of [
+        [4, 5],
+        [4, 5, 6, 7],
+      ]) {
+        await expect(
+          table.add([
+            { vector: wrap(valid) },
+            { vector: wrap([[1, 2, 3], wrong]) },
+          ]),
+        ).rejects.toThrow(
+          `Expected a vector of length 3 for column 'vector' but found length ${wrong.length} at row 1`,
+        );
+      }
+      expect(await table.countRows()).toBe(1);
+    }
 
     db.close();
     tmpDir.removeCallback();
@@ -7608,7 +7737,7 @@ describe("vector write-path checks", () => {
     db.close();
   });
 
-  it("rejects a Float32Array with intrinsic length 1 and own length 2 via Rust NaN validation", async () => {
+  it("rejects a Float32Array with intrinsic length 1 and own length 2", async () => {
     const db = await connect(tmpDir.name);
     const schema = new Schema([
       new Field("id", new Int32(), false),
@@ -7623,7 +7752,7 @@ describe("vector write-path checks", () => {
     Object.defineProperty(shortRow, "length", { value: 2 });
 
     await expect(table.add([{ id: 1, vector: shortRow }])).rejects.toThrow(
-      /NaN or null/i,
+      "Expected a vector of length 2 for column 'vector' but found length 1 at row 0",
     );
 
     table.close();
