@@ -4018,6 +4018,50 @@ describe("when dealing with blob columns", () => {
     expect(bytes[0]).toEqual(payload);
   });
 
+  it("applies the external blob opt-in to one mergeInsert execution", async () => {
+    const { db, table, uri, payload } = await openExternalBlobTable();
+    await table.add([{ id: 1n, payload: Buffer.from("before") }]);
+    const merge = table
+      .mergeInsert("id")
+      .whenMatchedUpdateAll()
+      .whenNotMatchedInsertAll();
+    const rows = [
+      { id: 1n, payload: uri },
+      { id: 2n, payload: uri },
+    ];
+
+    const version = await table.version();
+    await expect(merge.execute(rows)).rejects.toThrow(
+      "outside registered external bases",
+    );
+    await expect(
+      merge.execute(rows, { allowExternalBlobOutsideBases: false }),
+    ).rejects.toThrow("outside registered external bases");
+    expect(await table.version()).toBe(version);
+
+    const result = await merge.execute(rows, {
+      allowExternalBlobOutsideBases: true,
+    });
+    expect(result.numUpdatedRows).toBe(1);
+    expect(result.numInsertedRows).toBe(1);
+
+    const readable = await db.openTable("external_blobs", undefined, {
+      allowExternalBlobOutsideBases: true,
+    });
+    const results = await readable.query().withRowId().toArray();
+    expect(
+      await readable.fetchBlobs(
+        "payload",
+        results.map((r) => r._rowid as bigint),
+      ),
+    ).toEqual([payload, payload]);
+
+    // Reusing the builder does not carry the opt-in over.
+    await expect(merge.execute(rows)).rejects.toThrow(
+      "outside registered external bases",
+    );
+  });
+
   it.each([0, 4])(
     "fetches the exact external range at position %s after reopening",
     async (position) => {

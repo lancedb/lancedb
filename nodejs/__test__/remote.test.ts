@@ -737,6 +737,45 @@ describe("remote connection", () => {
     },
   );
 
+  it("rejects the external blob opt-in in mergeInsert before writing", async () => {
+    const otherRequests: string[] = [];
+    await withMockDatabase(
+      (req, res) => {
+        if (req.url?.endsWith("/describe/")) {
+          res.writeHead(200, { "Content-Type": "application/json" }).end(
+            JSON.stringify({
+              name: "items",
+              version: 1,
+              schema: {
+                fields: [
+                  { name: "id", type: { type: "int64" }, nullable: true },
+                ],
+              },
+            }),
+          );
+          return;
+        }
+        otherRequests.push(req.url ?? "");
+        req.resume();
+        req.on("end", () => res.writeHead(200).end('{"version":2}'));
+      },
+      async (db) => {
+        const table = await db.openTable("items");
+        const merge = table.mergeInsert("id").whenNotMatchedInsertAll();
+
+        await expect(
+          merge.execute([{ id: 1n }], { allowExternalBlobOutsideBases: true }),
+        ).rejects.toThrow("only supported in LanceDB Embedded");
+        expect(otherRequests).toEqual([]);
+
+        await expect(
+          merge.execute([{ id: 1n }], { allowExternalBlobOutsideBases: false }),
+        ).resolves.toMatchObject({ version: 2 });
+      },
+    );
+    expect(otherRequests).toHaveLength(1);
+  });
+
   it("rejects the external blob opt-in without blocking regular adds", async () => {
     let insertRequests = 0;
     const describeRequests: string[] = [];
