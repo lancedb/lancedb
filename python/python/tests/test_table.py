@@ -779,6 +779,19 @@ def test_add_from_iterator_that_queries_table(mem_db: DBConnection):
     assert target.count_rows() == 50
 
 
+def test_merge_insert_from_iterator_that_queries_table(mem_db: DBConnection):
+    source = mem_db.create_table("source", data=pa.table({"id": range(16)}))
+    target = mem_db.create_table("target", data=pa.table({"id": range(10)}))
+
+    def batches():
+        for offset in (8, 12):
+            yield source.to_arrow().slice(offset, 4)
+
+    target.merge_insert("id").when_not_matched_insert_all().execute(batches())
+
+    assert target.count_rows() == 16
+
+
 def test_create_table_from_iterator_that_queries_table(mem_db: DBConnection):
     source = mem_db.create_table("source", data=pa.table({"id": range(16)}))
 
