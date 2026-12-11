@@ -1932,7 +1932,7 @@ requires-dist = [
     { name = "pyarrow-stubs", marker = "extra == 'tests'", specifier = ">=16.0" },
     { name = "pydantic", specifier = ">=2.7.4,<3" },
     { name = "pylance", marker = "extra == 'pylance'", specifier = ">=16.0.0b13" },
-    { name = "pylance", marker = "extra == 'tests'", specifier = "==16.0.0b13" },
+    { name = "pylance", marker = "extra == 'tests'", specifier = "==16.0.0b14" },
     { name = "pyright", marker = "extra == 'dev'", specifier = ">=1.1.350" },
     { name = "pytest", marker = "extra == 'tests'", specifier = ">=7.0" },
     { name = "pytest-asyncio", marker = "extra == 'tests'", specifier = ">=0.21" },
@@ -3709,24 +3709,24 @@ crypto = [
 
 [[package]]
 name = "pylance"
-version = "16.0.0b13"
+version = "16.0.0b14"
 source = { registry = "https://pypi.fury.io/lance-format/" }
 dependencies = [
     { name = "lance-namespace" },
     { name = "pyarrow" },
 ]
 wheels = [
-    { url = "https://pypi.fury.io/lance-format/-/ver_fCKS1/pylance-16.0.0b13-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:0acb28d20c782c3557779cc0401efe2784240adbe3975f9b084f862cdf6d29dd" },
-    { url = "https://pypi.fury.io/lance-format/-/ver_NSzZl/pylance-16.0.0b13-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:18e30dc176d84504de04952d9ade4728263aa82d37f4db3392ae07d992846340" },
-    { url = "https://pypi.fury.io/lance-format/-/ver_MpuoR/pylance-16.0.0b13-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:c8eddf1ec6d7853853950416602ffe8e47fcee89e8d3ad0ef07ba5debeee7dc6" },
-    { url = "https://pypi.fury.io/lance-format/-/ver_1QsHaB/pylance-16.0.0b13-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:fdcf83bde73344ce90468a7a94134d0538e01937ca2b3e41729d516c95c675d7" },
-    { url = "https://pypi.fury.io/lance-format/-/ver_1jOYPm/pylance-16.0.0b13-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:4e77252739bc9a747c517e6920462739258d70fce7b5553c140c79484c43f962" },
-    { url = "https://pypi.fury.io/lance-format/-/ver_26aQka/pylance-16.0.0b13-cp310-abi3-win_amd64.whl", hash = "sha256:e3f537c07651372b163d23245dbfdb762d644fdec80d040cd28d3328ca544216" },
-    { url = "https://pypi.fury.io/lance-format/-/ver_6zG1u/pylance-16.0.0b13-cp310-abi3-win_arm64.whl", hash = "sha256:156884e3ddd0fcd7dc66202789fc88302be55443a1d943dff87dd6b56d443bd1" },
-    { url = "https://pypi.fury.io/lance-format/-/ver_1Hlyla/pylance-16.0.0b13-cp315-cp315t-macosx_11_0_arm64.whl", hash = "sha256:91c32d941ad31abbb992efd7498ae25e854b2fde8a66bdb64b4807a43425bdba" },
-    { url = "https://pypi.fury.io/lance-format/-/ver_1liTzY/pylance-16.0.0b13-cp315-cp315t-manylinux_2_28_aarch64.whl", hash = "sha256:a9a2fc8cd340299da9b063b6c071de84375ea3b35b68cd3b328637f21c626c86" },
-    { url = "https://pypi.fury.io/lance-format/-/ver_27CzJW/pylance-16.0.0b13-cp315-cp315t-manylinux_2_28_x86_64.whl", hash = "sha256:fc3c3baf74e30be26fd793a7d54f8e7c9599f6d0551ebd4105de288d0ecfc628" },
-    { url = "https://pypi.fury.io/lance-format/-/ver_1AZWhp/pylance-16.0.0b13-cp315-cp315t-win_amd64.whl", hash = "sha256:4ca07905657e67c5187363a0309a4e13cfb35910c3ba33b14a9cf2bba90a9e62" },
+    { url = "https://pypi.fury.io/lance-format/-/ver_23VR4L/pylance-16.0.0b14-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:35f496acca20efda082cd81d7cd6121ef048f4ed1f0d8aaa4c642b7bdf9b3cf1" },
+    { url = "https://pypi.fury.io/lance-format/-/ver_1ipTGT/pylance-16.0.0b14-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:85911a3c57bee95160c19d82f102cdff2f9d152aa191d8cd7041c0239852550c" },
+    { url = "https://pypi.fury.io/lance-format/-/ver_1kWJKS/pylance-16.0.0b14-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:45a90ad78f4c98c500e6552c4ad8d1a392eb5e31a9785b6d529aa98ded501d0f" },
+    { url = "https://pypi.fury.io/lance-format/-/ver_Ng5P6/pylance-16.0.0b14-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:297875ff3a729cad9a9b0d1dfb24ce39cbc851b8ad4ddf5fe5557c1e9fb611ed" },
+    { url = "https://pypi.fury.io/lance-format/-/ver_dNWik/pylance-16.0.0b14-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:f3965d763ab94a045a61bde014ab2b3a2721e3adb9cbfb42a84095fecfddafe6" },
+    { url = "https://pypi.fury.io/lance-format/-/ver_1QFJRD/pylance-16.0.0b14-cp310-abi3-win_amd64.whl", hash = "sha256:ca94b8872567b7896f1847405957de5e55605d56141dd6ddd6c0e85c07a10ea6" },
+    { url = "https://pypi.fury.io/lance-format/-/ver_2uhD7/pylance-16.0.0b14-cp310-abi3-win_arm64.whl", hash = "sha256:1fcdf8cd81c4882d22bddffeb516edf219a2edad645641896aef3fd0cf4f0859" },
+    { url = "https://pypi.fury.io/lance-format/-/ver_211wh8/pylance-16.0.0b14-cp315-cp315t-macosx_11_0_arm64.whl", hash = "sha256:241cb7d8bd1a5d90771efe58387f55e932f2e48d4e7d9d90105d7d292521b748" },
+    { url = "https://pypi.fury.io/lance-format/-/ver_fPMfv/pylance-16.0.0b14-cp315-cp315t-manylinux_2_28_aarch64.whl", hash = "sha256:3968eb9cb4efa308e64ea24d038e17821aee7db3e542f24d06a2d974ae966194" },
+    { url = "https://pypi.fury.io/lance-format/-/ver_CcMzu/pylance-16.0.0b14-cp315-cp315t-manylinux_2_28_x86_64.whl", hash = "sha256:c9889e8b6d80d3e7a9e1c914806162ab49bea809af4d1e00c21a2918810a60b8" },
+    { url = "https://pypi.fury.io/lance-format/-/ver_2KCMc/pylance-16.0.0b14-cp315-cp315t-win_amd64.whl", hash = "sha256:684d19cfd08863cbcf2b3e7f8a7cd175694c4a54d080f7a2d7019dd741d6748b" },
 ]
 
 [[package]]
