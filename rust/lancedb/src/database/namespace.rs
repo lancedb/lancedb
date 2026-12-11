@@ -2403,6 +2403,7 @@ mod tests {
                 .trim_end_matches('/')
         );
 
+        let parent_table_uri = tmp_dir.path().join("t.lance").to_str().unwrap().to_string();
         for location in [plain_branch_path, file_url_with_slash] {
             let ns = Arc::new(StaticLocationNamespace {
                 location,
@@ -2417,16 +2418,21 @@ mod tests {
                 None,
                 HashSet::new(),
             );
+            // Direct `<table>/tree/<branch>` opens in Lance v16 require granting
+            // the parent table prefix to read inherited base data.
             let opened = db
-                .open_table(OpenTableRequest {
-                    name: "exp".into(),
-                    namespace_path: vec![],
-                    index_cache_size: None,
-                    lance_read_params: None,
-                    location: None,
-                    namespace_client: None,
-                    managed_versioning: None,
-                })
+                .open_table_with_base_store_params(
+                    OpenTableRequest {
+                        name: "exp".into(),
+                        namespace_path: vec![],
+                        index_cache_size: None,
+                        lance_read_params: None,
+                        location: None,
+                        namespace_client: None,
+                        managed_versioning: None,
+                    },
+                    HashMap::from([(parent_table_uri.clone(), ObjectStoreParams::default())]),
+                )
                 .await
                 .expect("registered local branch should open without trailing-slash mismatch");
             let req = crate::table::AnyQuery::Query(crate::query::QueryRequest::default());
@@ -2564,16 +2570,25 @@ mod tests {
             None,
             HashSet::new(),
         );
+        let parent_table_uri = tmp_dir
+            .path()
+            .join("items.lance")
+            .to_str()
+            .unwrap()
+            .to_string();
         let Err(err) = ns_db
-            .open_table(OpenTableRequest {
-                name: "items".into(),
-                namespace_path: vec![],
-                index_cache_size: None,
-                lance_read_params: None,
-                location: None,
-                namespace_client: None,
-                managed_versioning: None,
-            })
+            .open_table_with_base_store_params(
+                OpenTableRequest {
+                    name: "items".into(),
+                    namespace_path: vec![],
+                    index_cache_size: None,
+                    lance_read_params: None,
+                    location: None,
+                    namespace_client: None,
+                    managed_versioning: None,
+                },
+                HashMap::from([(parent_table_uri, ObjectStoreParams::default())]),
+            )
             .await
         else {
             panic!("managed table default open must reject manifest belonging to another branch")

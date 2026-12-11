@@ -2434,7 +2434,7 @@ mod tests {
         let db = crate::connect(&uri).execute().await.unwrap();
         let store: Arc<dyn object_store::ObjectStore> =
             Arc::new(object_store::memory::InMemory::new());
-        let table_url = url::Url::parse("memory:///database/test.lance").unwrap();
+        let table_url = url::Url::parse(&format!("{uri}/test.lance")).unwrap();
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
         let batch =
             RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1]))]).unwrap();
@@ -2530,9 +2530,12 @@ mod tests {
         let after = session.store_registry().stats();
 
         assert_eq!(opened_tables.len(), 32);
-        assert_eq!(after.misses, before.misses);
-        assert_eq!(after.active_stores, before.active_stores);
-        assert!(after.hits >= before.hits + 32);
+        // Lance v16 scopes each local table store to its table root (distinct from
+        // the unscoped connection store), so concurrent opens incur one table-scoped
+        // miss and reuse that single live store across all 32 handles.
+        assert_eq!(after.misses, before.misses + 1);
+        assert_eq!(after.active_stores, before.active_stores + 1);
+        assert!(after.hits >= before.hits + 31);
     }
 
     #[tokio::test]
@@ -2630,6 +2633,7 @@ mod tests {
         .unwrap();
 
         let before_open = registry.stats();
+        let mut opened_tables = Vec::with_capacity(3);
         for _ in 0..3 {
             let table = db
                 .open_table(OpenTableRequest {
@@ -2644,17 +2648,24 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(table.count_rows(None).await.unwrap(), 0);
+            opened_tables.push(table);
         }
 
         let after_open = registry.stats();
-        assert_eq!(after_open.misses, before_open.misses);
-        assert!(after_open.hits >= before_open.hits + 3);
+        // Lance v16 confines each local table store to its table root; holding live
+        // handles reuses the single table-scoped store after the initial table miss.
+        assert_eq!(after_open.misses, before_open.misses + 1);
+        assert_eq!(after_open.active_stores, before_open.active_stores + 1);
+        assert!(after_open.hits >= before_open.hits + 2);
+        drop(opened_tables);
     }
 
-    /// Regression test for https://github.com/lancedb/lancedb/issues/3197.
+    /// Lance v16 confines local table reads to the bound table directory and
+    /// rejects symlinks escaping outside the table root (such as local Hugging
+    /// Face blob-cache symlink layouts); remote `hf://` handling is unaffected.
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_open_table_follows_hugging_face_symlinks() {
+    async fn test_open_table_rejects_escaping_hugging_face_symlinks() {
         let (tempdir, db) = setup_database().await;
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
         db.create_table(CreateTableRequest {
@@ -2672,6 +2683,39 @@ mod tests {
         .await
         .unwrap();
 
+        // Control read: ordinary local dataset opens and reads all rows before
+        // replacing its files with symlinks escaping the table directory.
+        let control = db
+            .open_table(OpenTableRequest {
+                name: "test".to_string(),
+                namespace_path: vec![],
+                index_cache_size: None,
+                lance_read_params: None,
+                location: None,
+                namespace_client: None,
+                managed_versioning: None,
+            })
+            .await
+            .unwrap();
+        let control_batches = control
+            .query(
+                &AnyQuery::Query(QueryRequest::default()),
+                Default::default(),
+            )
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            control_batches
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>(),
+            3
+        );
+        drop(control);
+
         let table_dir = tempdir.path().join("test.lance");
         let versions_dir = table_dir.join("_versions");
         let manifest_path = std::fs::read_dir(&versions_dir)
@@ -2685,8 +2729,8 @@ mod tests {
             .find(|path| path.extension().is_some_and(|ext| ext == "lance"))
             .unwrap();
 
-        // Hugging Face snapshots keep dataset objects in a separate blob directory and
-        // expose them through relative symlinks.
+        // Hugging Face local snapshots store dataset objects in a sibling blob
+        // directory outside the table root and link to them via relative symlinks.
         let blobs_dir = tempdir.path().join("blobs");
         std::fs::create_dir(&blobs_dir).unwrap();
         let manifest_blob = "9b603c63d0e692e05d58be25605f2f2064cc781e5ff94fe983a405059547b816";
@@ -2714,7 +2758,7 @@ mod tests {
         .await
         .unwrap();
 
-        let table = db
+        let err = db
             .open_table(OpenTableRequest {
                 name: "test".to_string(),
                 namespace_path: vec![],
@@ -2725,18 +2769,19 @@ mod tests {
                 managed_versioning: None,
             })
             .await
-            .unwrap();
-        let batches = table
-            .query(
-                &AnyQuery::Query(QueryRequest::default()),
-                Default::default(),
-            )
-            .await
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+            .expect_err("escaping symlinks outside table root must be rejected in Lance v16");
+        assert!(
+            matches!(err, Error::TableNotFound { ref name, .. } if name == "test")
+                || matches!(err, Error::Lance { .. } | Error::InvalidInput { .. }),
+            "expected confinement rejection when opening escaping symlink fixture, got: {err:?}"
+        );
+        let detail = format!("{err:?}");
+        assert!(
+            detail.contains("test.lance")
+                || detail.contains("_versions")
+                || detail.contains("symlink"),
+            "unexpected diagnostic for escaping symlink fixture: {detail}"
+        );
     }
 
     #[tokio::test]

@@ -317,7 +317,10 @@ source table lives under the same database root, reopening it works
 automatically via the database root grant. If the source lives outside the
 database root (for example, another bucket or directory), grant that external
 prefix explicitly with independent storage options when reopening — primary
-table credentials are never inherited into external bases:
+table credentials are never inherited into external bases. Local table reads
+also stay confined beneath the table directory and reject symlinks pointing
+outside the table root (such as local Hugging Face blob-cache symlink
+snapshots; use `hf://` URIs or materialized local files instead):
 
 <CodeGroup>
 ```python Python icon="python"
