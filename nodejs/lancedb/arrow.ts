@@ -554,12 +554,82 @@ const isTrustedFloatVectorType = (type: DataType): boolean =>
 
 const hasDefaultVectorColumns = new WeakMap<MakeArrowTableOptions, boolean>();
 
-// biome-ignore lint/suspicious/noExplicitAny: skip
-function vectorFromArray(data: any, type?: DataType, recordColumn = false) {
+/** The number of values in a list value, or undefined if it has no length. */
+function listValueLength(value: object): number | undefined {
+  if (numericTypedTag(value) !== undefined) {
+    return TYPED_ARRAY_LENGTH.call(value);
+  }
+  const length = (value as { length?: unknown }).length;
+  return typeof length === "number" ? length : undefined;
+}
+
+/** True for a list, at any depth, of FixedSizeList. */
+function holdsFixedSizeList(type: DataType): type is List | FixedSizeList {
+  if (!isList(type) && !isFixedSizeList(type)) {
+    return false;
+  }
+  const child = type.children[0].type;
+  return isFixedSizeList(child) || holdsFixedSizeList(child);
+}
+
+/**
+ * Throws if a value does not have the length its FixedSizeList type declares.
+ * Arrow's builder cuts a longer value and pads a shorter one, which would
+ * silently store a different vector.
+ */
+function checkFixedSizeListLengths(
+  values: unknown[],
+  listSize: number,
+  column?: string,
+  row?: number,
+): void {
+  for (const [index, value] of values.entries()) {
+    if (typeof value !== "object" || value === null) continue;
+    const length = listValueLength(value);
+    if (length !== undefined && length !== listSize) {
+      const name = column === undefined ? "" : ` for column '${column}'`;
+      throw new Error(
+        `Expected a vector of length ${listSize}${name} but found length ${length} at row ${row ?? index}`,
+      );
+    }
+  }
+}
+
+/** `checkFixedSizeListLengths` for the FixedSizeLists inside list values. */
+function checkNestedFixedSizeLists(
+  values: unknown[],
+  type: List | FixedSizeList,
+  column?: string,
+  row?: number,
+): void {
+  const child = type.children[0].type;
+  for (const [index, value] of values.entries()) {
+    if (!Array.isArray(value)) continue;
+    if (isFixedSizeList(child)) {
+      checkFixedSizeListLengths(value, child.listSize, column, row ?? index);
+    }
+    if (holdsFixedSizeList(child)) {
+      checkNestedFixedSizeLists(value, child, column, row ?? index);
+    }
+  }
+}
+
+function vectorFromArray(
+  // biome-ignore lint/suspicious/noExplicitAny: skip
+  data: any,
+  type?: DataType,
+  recordColumn = false,
+  column?: string,
+) {
+  if (type !== undefined && holdsFixedSizeList(type)) {
+    checkNestedFixedSizeLists(data, type, column);
+  }
   // Workaround for: https://github.com/apache/arrow/issues/45862
   // If FSL type with float
   if (DataType.isFixedSizeList(type) && DataType.isFloat(type.valueType)) {
-    const extendedData = [...data, new Array(type.listSize).fill(0.0)];
+    const listSize = type.listSize;
+    const extendedData = [...data, new Array(listSize).fill(0.0)];
+    checkFixedSizeListLengths(extendedData, listSize, column);
     const array =
       (recordColumn
         ? buildFloatFixedSizeList(extendedData, type)
@@ -568,6 +638,9 @@ function vectorFromArray(data: any, type?: DataType, recordColumn = false) {
   } else if (type === undefined) {
     return badVectorFromArray(data);
   } else {
+    if (isFixedSizeList(type)) {
+      checkFixedSizeListLengths(data, type.listSize, column);
+    }
     return badVectorFromArray(data, type);
   }
 }
@@ -1078,6 +1151,7 @@ function transposeData(
       undefined,
       field.nullable,
       path.length === 0 && trusted?.has(field.type) === true,
+      valuesPath.join("."),
     );
   }
 }
@@ -1278,6 +1352,7 @@ function makeVector(
   stringAsDictionary?: boolean,
   nullable?: boolean,
   recordColumn = false,
+  column?: string,
   // biome-ignore lint/suspicious/noExplicitAny: skip
 ): Vector<any> {
   if (type !== undefined) {
@@ -1340,6 +1415,7 @@ function makeVector(
       values,
       type,
       recordColumn && DataType.isFixedSizeList(type),
+      column,
     );
   }
   if (values.length === 0) {
@@ -1436,7 +1512,14 @@ async function applyEmbeddingsFromMetadata(
           dtype,
       );
     }
-    columns[vectorColumn] = makeVector(vectors, destType);
+    columns[vectorColumn] = makeVector(
+      vectors,
+      destType,
+      undefined,
+      undefined,
+      false,
+      vectorColumn,
+    );
   }
 
   // Add any missing columns from the schema as null vectors
@@ -1571,7 +1654,14 @@ async function applyEmbeddings<T>(
       );
     }
     const destType = newVectorType(dimensions, innerDestType);
-    newColumns[destColumn] = makeVector(vectors, destType);
+    newColumns[destColumn] = makeVector(
+      vectors,
+      destType,
+      undefined,
+      undefined,
+      false,
+      destColumn,
+    );
   }
 
   let newTable = new ArrowTable(newColumns);
