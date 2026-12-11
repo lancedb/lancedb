@@ -2966,4 +2966,67 @@ mod tests {
         view.refresh().execute().await.unwrap();
         assert_eq!(view.table().count_rows(None).await.unwrap(), 2);
     }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn view_with_chained_sql_computed_columns_still_refreshes() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let source = conn
+            .create_table("src", record_batch!(("x", Int32, [1, 2])).unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let view = conn
+            .create_materialized_view("m", "src")
+            .execute()
+            .await
+            .unwrap();
+        view.table()
+            .add_columns()
+            .computed("a", "x + 1")
+            .computed("b", "a * 10")
+            .execute()
+            .await
+            .unwrap();
+
+        view.table().refresh_column("a").await.unwrap();
+        view.table().refresh_column("b").await.unwrap();
+        assert_eq!(
+            view.table()
+                .count_rows(Some("b = (x + 1) * 10".into()))
+                .await
+                .unwrap(),
+            2
+        );
+
+        // Source updates and view rebuilds with NULL placeholders for both
+        // computed columns; subsequent ordered column refreshes refill them.
+        source
+            .add(record_batch!(("x", Int32, [3])).unwrap())
+            .execute()
+            .await
+            .unwrap();
+        view.refresh().execute().await.unwrap();
+        assert_eq!(view.table().count_rows(None).await.unwrap(), 3);
+        assert_eq!(
+            view.table()
+                .count_rows(Some("a IS NULL AND b IS NULL".into()))
+                .await
+                .unwrap(),
+            3
+        );
+
+        view.table().refresh_column("a").await.unwrap();
+        view.table().refresh_column("b").await.unwrap();
+        assert_eq!(
+            view.table()
+                .count_rows(Some("b = (x + 1) * 10".into()))
+                .await
+                .unwrap(),
+            3
+        );
+    }
 }

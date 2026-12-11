@@ -35,6 +35,9 @@ is inferred it will always be nullable.
 If not all fields are found in the data, then a subset of the schema will be
 returned.
 
+A value that only some records leave out is null.  Writing it to a column that
+is not nullable fails, like an explicit null.
+
 If the input is empty then a schema must be provided to create an empty table.
 
 When a schema is not specified then data types will be inferred.  The inference
