@@ -544,6 +544,33 @@ describe.each(arrowVersions)(
       expect(price(4)).toBe(4.5);
     });
 
+    it("finds dates in second and nanosecond columns by their value", async () => {
+      const db = await connect(tmpDir.name);
+      const schema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), true),
+        new arrow.Field("s", new arrow.TimestampSecond(), true),
+        new arrow.Field("ns", new arrow.TimestampNanosecond(), true),
+      ]);
+      const date = new Date("2026-12-11T10:00:00.123Z");
+      const row = { id: 1, s: date, ns: date };
+      const table = await db.createTable("date_units", [row], { schema });
+      const found = () =>
+        table.countRows(
+          "s = timestamp '2026-12-11 10:00:00' AND ns = timestamp '2026-12-11 10:00:00.123'",
+        );
+
+      expect(await found()).toBe(1);
+      await table
+        .mergeInsert("id")
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute([row, { ...row, id: 2 }]);
+      expect(await found()).toBe(2);
+      // `update` stores the same values
+      await table.update({ values: { s: date, ns: date } });
+      expect(await found()).toBe(2);
+    });
+
     it("updates arrays containing SQL expressions through values", async () => {
       const db = await connect(tmpDir.name);
       const element = new arrow.Field("item", new arrow.Float64(), true);

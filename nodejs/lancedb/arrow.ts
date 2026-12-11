@@ -1162,29 +1162,49 @@ function makeListVector(lists: unknown[][]): Vector<unknown> {
   return listBuilder.finish().toVector();
 }
 
-/** True for Timestamp(ms) and for a list, at any depth, of Timestamp(ms). */
-function holdsMillisecondTimestamps(type: DataType): boolean {
-  if (DataType.isTimestamp(type)) {
-    return type.unit === TimeUnit.MILLISECOND;
+/** True for a timestamp and for a list, at any depth, of timestamps. */
+function holdsTimestamps(type: DataType): type is Timestamp | List {
+  return (
+    DataType.isTimestamp(type) ||
+    (isList(type) && holdsTimestamps(type.children[0].type))
+  );
+}
+
+/** Convert integer epoch milliseconds to the unit of a timestamp column. */
+function millisToTimestampUnit(millis: number, unit: TimeUnit): bigint {
+  switch (unit) {
+    case TimeUnit.SECOND:
+      return BigInt(Math.floor(millis / 1000));
+    case TimeUnit.MILLISECOND:
+      return BigInt(millis);
+    case TimeUnit.MICROSECOND:
+      return BigInt(millis) * 1_000n;
+    case TimeUnit.NANOSECOND:
+      return BigInt(millis) * 1_000_000n;
   }
-  return isList(type) && holdsMillisecondTimestamps(type.children[0].type);
 }
 
 /**
- * Build a Timestamp(ms) vector by writing the 64-bit values directly.
+ * Build a timestamp vector by writing the 64-bit values directly.
  *
- * Arrow 15 rounds the high 32 bits of a negative timestamp toward zero, so a
- * date before 1970 comes back 2^32 ms (about 49.7 days) late.  The bytes
- * written here are the same in every supported Arrow version.
+ * Arrow's own builder has three problems with Dates and epoch milliseconds:
+ *  - Arrow 15 rounds the high 32 bits of a negative timestamp toward zero, so
+ *    a date before 1970 comes back 2^32 units (about 49.7 days for ms) late.
+ *  - Nanoseconds are computed as a double, which is too imprecise for current
+ *    dates: the stored value is off by up to 128 ns.
+ *  - Arrow 17 and later throw for a second column unless the value is a whole
+ *    second.  Here it is rounded down, like in `Table.update`.
+ * The bytes written here are the same in every supported Arrow version.
  *
- * Returns undefined when a value is not a Date, an integer or a bigint, so
- * the caller can leave those inputs to Arrow as before.
+ * Returns undefined when a value is not a Date, an integer or (for
+ * milliseconds) a bigint, so the caller can leave those inputs to Arrow as
+ * before.
  */
 function makeSignedTimestampVector(
   values: unknown[],
-  type: DataType,
+  type: Timestamp,
 ): Vector | undefined {
-  const millis = new BigInt64Array(values.length);
+  const data = new BigInt64Array(values.length);
   const validity: boolean[] = [];
   for (const [i, value] of values.entries()) {
     if (value === null || value === undefined) {
@@ -1198,11 +1218,14 @@ function makeSignedTimestampVector(
         // conversion error that does not name the cause.
         throw new Error("Cannot store an Invalid Date in a timestamp column");
       }
-      millis[i] = BigInt(time);
-    } else if (typeof value === "bigint") {
-      millis[i] = value;
+      data[i] = millisToTimestampUnit(time, type.unit);
+    } else if (
+      typeof value === "bigint" &&
+      type.unit === TimeUnit.MILLISECOND
+    ) {
+      data[i] = value;
     } else if (typeof value === "number" && Number.isInteger(value)) {
-      millis[i] = BigInt(value);
+      data[i] = millisToTimestampUnit(value, type.unit);
     } else {
       return undefined;
     }
@@ -1211,18 +1234,18 @@ function makeSignedTimestampVector(
   const nullCount = validity.filter((valid) => !valid).length;
   return arrowMakeVector(
     makeData({
-      type: type as Timestamp,
+      type,
       length: values.length,
       nullCount,
       nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
       // Arrow 15 and 16 type this buffer as Int32Array; same bytes.
-      data: millis as unknown as Timestamp["TArray"],
+      data: data as unknown as Timestamp["TArray"],
     }),
   );
 }
 
 /**
- * Build a list of Timestamp(ms) so its items go through
+ * Build a list of timestamps so its items go through
  * `makeSignedTimestampVector`; Arrow's own list builder would skip it.
  *
  * Returns undefined when a list is neither an array nor a typed array, so
@@ -1301,7 +1324,7 @@ function makeVector(
       }
     }
 
-    if (holdsMillisecondTimestamps(type)) {
+    if (holdsTimestamps(type)) {
       const vector = isList(type)
         ? makeTimestampListVector(values, type)
         : makeSignedTimestampVector(values, type);
