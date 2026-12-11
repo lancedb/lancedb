@@ -680,7 +680,7 @@ describe("embedding functions", () => {
 
     const records = [
       { id: 1, text: "hello" },
-      { id: 2, text: "hi", titel: "x" },
+      { id: 2, text: "hi", subtitle: "x" },
     ];
     const nested = [{ id: 1, text: "hello", info: { page: 1, pages: 2 } }];
     const arrow = new Table({
@@ -691,7 +691,7 @@ describe("embedding functions", () => {
         new FixedSizeList(1, new Field("item", new Float32(), true)),
       ),
       info: pinnedVectorFromArray([{ page: 1 }], info),
-      titel: pinnedVectorFromArray(["x"], new Utf8()),
+      subtitle: pinnedVectorFromArray(["x"], new Utf8()),
     });
     const writes = [
       (data: Data) => table.add(data),
@@ -700,19 +700,19 @@ describe("embedding functions", () => {
     ];
     for (const write of writes) {
       await expect(write(records)).rejects.toThrow(
-        "Found field not in schema: titel at row 1",
+        "Found field not in schema: subtitle at row 1",
       );
       await expect(write(nested)).rejects.toThrow(
         "Found field not in schema: info.pages at row 0",
       );
       await expect(write(arrow)).rejects.toThrow(
-        "Found field not in schema: titel",
+        "Found field not in schema: subtitle",
       );
     }
     expect(await table.countRows()).toBe(0);
 
     // An undefined value is the same as a column that is left out.
-    await table.add([{ id: 1, text: "hello", titel: undefined }]);
+    await table.add([{ id: 1, text: "hello", subtitle: undefined }]);
     expect(await table.countRows()).toBe(1);
   });
 
