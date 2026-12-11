@@ -377,19 +377,30 @@ impl ListingDatabase {
         url.to_string()
     }
 
+    fn build_object_store_params(storage_options: &HashMap<String, String>) -> ObjectStoreParams {
+        ObjectStoreParams {
+            storage_options_accessor: if storage_options.is_empty() {
+                None
+            } else {
+                Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                    storage_options.clone(),
+                )))
+            },
+            ..Default::default()
+        }
+    }
+
     async fn prepare_namespace_root(
         uri: &str,
         storage_options: &HashMap<String, String>,
         session: Arc<lance::session::Session>,
     ) -> Result<String> {
+        let os_params = Self::build_object_store_params(storage_options);
         match url::Url::parse(uri) {
             Ok(url) if url.scheme().len() == 1 && cfg!(windows) => {
-                let (object_store, _) = ObjectStore::from_uri_and_params(
-                    session.store_registry(),
-                    uri,
-                    &ObjectStoreParams::default(),
-                )
-                .await?;
+                let (object_store, _) =
+                    ObjectStore::from_uri_and_params(session.store_registry(), uri, &os_params)
+                        .await?;
                 if object_store.is_local() {
                     Self::try_create_dir(uri).context(CreateDirSnafu { path: uri })?;
                 }
@@ -421,16 +432,6 @@ impl ListingDatabase {
                 url.set_query(None);
                 let plain_uri = url.to_string();
 
-                let os_params = ObjectStoreParams {
-                    storage_options_accessor: if storage_options.is_empty() {
-                        None
-                    } else {
-                        Some(Arc::new(StorageOptionsAccessor::with_static_options(
-                            storage_options.clone(),
-                        )))
-                    },
-                    ..Default::default()
-                };
                 let (object_store, _) = ObjectStore::from_uri_and_params(
                     session.store_registry(),
                     &plain_uri,
@@ -446,12 +447,9 @@ impl ListingDatabase {
                 Ok(plain_uri)
             }
             Err(_) => {
-                let (object_store, _) = ObjectStore::from_uri_and_params(
-                    session.store_registry(),
-                    uri,
-                    &ObjectStoreParams::default(),
-                )
-                .await?;
+                let (object_store, _) =
+                    ObjectStore::from_uri_and_params(session.store_registry(), uri, &os_params)
+                        .await?;
                 if object_store.is_local() {
                     Self::try_create_dir(uri).context(CreateDirSnafu { path: uri })?;
                 }
@@ -509,6 +507,7 @@ impl ListingDatabase {
                     uri,
                     request.read_consistency_interval,
                     options.new_table_config,
+                    options.storage_options,
                     request.namespace_client_properties.clone(),
                     request.session.clone(),
                 )
@@ -573,16 +572,7 @@ impl ListingDatabase {
                     .session
                     .clone()
                     .unwrap_or_else(|| Arc::new(lance::session::Session::default()));
-                let os_params = ObjectStoreParams {
-                    storage_options_accessor: if options.storage_options.is_empty() {
-                        None
-                    } else {
-                        Some(Arc::new(StorageOptionsAccessor::with_static_options(
-                            options.storage_options.clone(),
-                        )))
-                    },
-                    ..Default::default()
-                };
+                let os_params = Self::build_object_store_params(&options.storage_options);
                 let (object_store, base_path) = ObjectStore::from_uri_and_params(
                     session.store_registry(),
                     &storage_base_uri,
@@ -632,6 +622,7 @@ impl ListingDatabase {
                     uri,
                     request.read_consistency_interval,
                     options.new_table_config,
+                    options.storage_options,
                     request.namespace_client_properties.clone(),
                     request.session.clone(),
                 )
@@ -644,23 +635,21 @@ impl ListingDatabase {
         path: &str,
         read_consistency_interval: Option<std::time::Duration>,
         new_table_config: NewTableConfig,
+        storage_options: HashMap<String, String>,
         namespace_client_properties: HashMap<String, String>,
         session: Option<Arc<lance::session::Session>>,
     ) -> Result<Self> {
         let session = session.unwrap_or_else(|| Arc::new(lance::session::Session::default()));
-        let (object_store, base_path) = ObjectStore::from_uri_and_params(
-            session.store_registry(),
-            path,
-            &ObjectStoreParams::default(),
-        )
-        .await?;
+        let os_params = Self::build_object_store_params(&storage_options);
+        let (object_store, base_path) =
+            ObjectStore::from_uri_and_params(session.store_registry(), path, &os_params).await?;
         if object_store.is_local() {
             Self::try_create_dir(path).context(CreateDirSnafu { path })?;
         }
 
         let namespace_database = Self::connect_namespace_database(
             path,
-            HashMap::new(),
+            storage_options.clone(),
             namespace_client_properties,
             read_consistency_interval,
             session.clone(),
@@ -674,7 +663,7 @@ impl ListingDatabase {
             object_store,
             store_wrapper: None,
             read_consistency_interval,
-            storage_options: HashMap::new(),
+            storage_options,
             storage_options_provider: None,
             new_table_config,
             session,
@@ -757,16 +746,7 @@ impl ListingDatabase {
     }
 
     async fn drop_tables(&self, names: Vec<String>) -> Result<()> {
-        let object_store_params = ObjectStoreParams {
-            storage_options_accessor: if self.storage_options.is_empty() {
-                None
-            } else {
-                Some(Arc::new(StorageOptionsAccessor::with_static_options(
-                    self.storage_options.clone(),
-                )))
-            },
-            ..Default::default()
-        };
+        let object_store_params = Self::build_object_store_params(&self.storage_options);
         let mut uri = self.uri.clone();
         if let Some(query_string) = &self.query_string {
             uri.push_str(&format!("?{}", query_string));
@@ -5390,6 +5370,49 @@ mod tests {
         assert_eq!(
             fresh_manifest,
             HashMap::from([(1, base_b_uri), (2, base_a_uri)])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_open_path_preserves_storage_options() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let path_str = tmp_dir.path().to_str().unwrap();
+
+        let db = crate::connect(path_str)
+            .storage_options([("custom_key", "custom_val")])
+            .execute()
+            .await
+            .unwrap();
+
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            arrow_schema::DataType::Int32,
+            false,
+        )]));
+        let table = db
+            .create_empty_table("path_opts_table", schema)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(
+            table
+                .initial_storage_options()
+                .await
+                .as_ref()
+                .and_then(|opts| opts.get("custom_key"))
+                .map(String::as_str),
+            Some("custom_val")
+        );
+
+        let reopened = db.open_table("path_opts_table").execute().await.unwrap();
+        assert_eq!(
+            reopened
+                .initial_storage_options()
+                .await
+                .as_ref()
+                .and_then(|opts| opts.get("custom_key"))
+                .map(String::as_str),
+            Some("custom_val")
         );
     }
 }
