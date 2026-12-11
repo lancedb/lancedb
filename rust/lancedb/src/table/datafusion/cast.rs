@@ -224,8 +224,11 @@ pub(super) fn build_field_exprs(
                 // Arrow checks against the actual values.
                 let relaxed = relax_nested_nullability(tbl);
                 let input_expr = align_list_cast_input(input_expr, input_field, &relaxed, &config);
-                let cast: Arc<dyn PhysicalExpr> =
-                    Arc::new(CastExpr::new(input_expr, relaxed.clone(), None));
+                let cast: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new_with_target_field(
+                    input_expr,
+                    Arc::new(table_field.as_ref().clone().with_data_type(relaxed.clone())),
+                    None,
+                ));
                 if &relaxed == tbl {
                     cast
                 } else {
@@ -233,11 +236,7 @@ pub(super) fn build_field_exprs(
                         &format!("restore_nullability({})", table_field.name()),
                         RESTORE_NULLABILITY_UDF.clone(),
                         vec![cast],
-                        Arc::new(Field::new(
-                            table_field.name(),
-                            tbl.clone(),
-                            table_field.is_nullable(),
-                        )),
+                        Arc::new(table_field.as_ref().clone().with_data_type(tbl.clone())),
                         config.clone(),
                     ))
                 }
@@ -254,12 +253,7 @@ pub(super) fn build_field_exprs(
             }
         };
 
-        let output_field = Arc::new(Field::new(
-            table_field.name(),
-            table_field.data_type().clone(),
-            table_field.is_nullable(),
-        ));
-        result.push((expr, output_field));
+        result.push((expr, table_field.clone()));
     }
 
     Ok(result)
@@ -1879,5 +1873,164 @@ mod tests {
             ])
         );
         assert_eq!(collect(projected).await.num_rows(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_struct_reconstruction_preserves_child_field_metadata() {
+        let meta = HashMap::from([("custom:ext".to_string(), "v1".to_string())]);
+        let input_child_a = Field::new("a", DataType::Utf8, false).with_metadata(meta.clone());
+        let input_child_b = Field::new("b", DataType::Int32, false);
+        let input_struct_fields = vec![input_child_a.clone(), input_child_b.clone()];
+        let struct_array = StructArray::from(vec![
+            (
+                Arc::new(input_child_a),
+                Arc::new(StringArray::from(vec!["hello"])) as _,
+            ),
+            (
+                Arc::new(input_child_b),
+                Arc::new(Int32Array::from(vec![42])) as _,
+            ),
+        ]);
+        let input_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "s",
+                DataType::Struct(input_struct_fields.into()),
+                false,
+            )])),
+            vec![Arc::new(struct_array)],
+        )
+        .unwrap();
+
+        let table_child_a = Field::new("a", DataType::Utf8, false).with_metadata(meta.clone());
+        let table_child_b = Field::new("b", DataType::Int64, false);
+        let table_schema = Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(vec![table_child_a, table_child_b].into()),
+            false,
+        )]);
+
+        let plan = plan_from_batch(input_batch).await;
+        let projected = cast_to_table_schema(plan, &table_schema).unwrap();
+
+        let out_field = projected.schema().field_with_name("s").unwrap().clone();
+        let DataType::Struct(out_children) = out_field.data_type() else {
+            panic!("expected struct, got {}", out_field.data_type());
+        };
+        assert_eq!(out_children.find("a").unwrap().1.metadata(), &meta);
+
+        let batch = collect(projected).await;
+        let out_struct = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        let DataType::Struct(batch_children) = out_struct.data_type() else {
+            panic!("expected struct");
+        };
+        assert_eq!(batch_children.find("a").unwrap().1.metadata(), &meta);
+    }
+
+    #[tokio::test]
+    async fn test_table_add_struct_with_extension_child_and_cast_sibling() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let ext_meta = HashMap::from([("ARROW:extension:name".to_string(), "my.ext".to_string())]);
+        let int_ext_meta =
+            HashMap::from([("ARROW:extension:name".to_string(), "my.int_ext".to_string())]);
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "s",
+                DataType::Struct(
+                    vec![
+                        Field::new("a", DataType::Utf8, false).with_metadata(ext_meta.clone()),
+                        Field::new("b", DataType::Int64, false),
+                    ]
+                    .into(),
+                ),
+                false,
+            ),
+            Field::new("c", DataType::Int64, false).with_metadata(int_ext_meta.clone()),
+        ]));
+
+        let table = db
+            .create_empty_table("ext_struct_table", table_schema)
+            .execute()
+            .await
+            .unwrap();
+
+        let input_a = Field::new("a", DataType::Utf8, false).with_metadata(ext_meta);
+        let input_b = Field::new("b", DataType::Int32, false);
+        let input_c = Field::new("c", DataType::Int32, false).with_metadata(int_ext_meta);
+        let struct_array = StructArray::from(vec![
+            (
+                Arc::new(input_a.clone()),
+                Arc::new(StringArray::from(vec!["hello"])) as _,
+            ),
+            (
+                Arc::new(input_b.clone()),
+                Arc::new(Int32Array::from(vec![42])) as _,
+            ),
+        ]);
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("s", DataType::Struct(vec![input_a, input_b].into()), false),
+                input_c,
+            ])),
+            vec![Arc::new(struct_array), Arc::new(Int32Array::from(vec![7]))],
+        )
+        .unwrap();
+
+        table.add(batch).execute().await.unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), 1);
+
+        // Also verify nested-nullability restoration (`&relaxed != tbl`) preserves field metadata.
+        let list_meta = HashMap::from([("custom:list_ext".to_string(), "v1".to_string())]);
+        let list_item = Arc::new(Field::new(
+            "item",
+            DataType::Struct(vec![Field::new("x", DataType::Int64, false)].into()),
+            true,
+        ));
+        let input_list_item = Arc::new(Field::new(
+            "item",
+            DataType::Struct(vec![Field::new("x", DataType::Int32, true)].into()),
+            true,
+        ));
+        let list_array = ListArray::new(
+            input_list_item.clone(),
+            OffsetBuffer::new(vec![0, 1].into()),
+            Arc::new(StructArray::from(vec![(
+                Arc::new(Field::new("x", DataType::Int32, true)),
+                Arc::new(Int32Array::from(vec![Some(9)])) as _,
+            )])),
+            None,
+        );
+        let list_input_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "l",
+                DataType::List(input_list_item),
+                true,
+            )])),
+            vec![Arc::new(list_array)],
+        )
+        .unwrap();
+        let list_table_schema = Schema::new(vec![
+            Field::new("l", DataType::List(list_item), true).with_metadata(list_meta.clone()),
+        ]);
+        let list_projected =
+            cast_to_table_schema(plan_from_batch(list_input_batch).await, &list_table_schema)
+                .unwrap();
+        assert_eq!(
+            list_projected
+                .schema()
+                .field_with_name("l")
+                .unwrap()
+                .metadata(),
+            &list_meta
+        );
+        assert_eq!(collect(list_projected).await.num_rows(), 1);
     }
 }
