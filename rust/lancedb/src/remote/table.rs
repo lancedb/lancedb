@@ -1005,7 +1005,7 @@ impl<S: HttpSend> RemoteTable<S> {
                     })??;
             } else {
                 // Older servers do not return a job ID.
-                let index_name = index.name.unwrap_or_else(|| format!("{}_idx", column));
+                let index_name = crate::table::NativeTable::index_name(&index, &canonical_column)?;
                 self.wait_for_index(&[&index_name], wait_timeout).await?;
             }
         }
@@ -11138,6 +11138,113 @@ mod tests {
             .unwrap();
         assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(indices.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_create_index_wait_timeout_legacy_fallback_resolves_default_name() {
+        // 1. Case-insensitive column input ("A" for schema column "a")
+        let (table, jobs, indices) = index_wait_fixture(None, "DONE");
+        table
+            .create_index(&["A"], Index::BTree(Default::default()))
+            .replace(true)
+            .wait_timeout(Duration::from_millis(200))
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(indices.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 2. Quoted column with special character and FTS ListElement default suffix
+        let stats_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let stats_paths_clone = stats_paths.clone();
+        let table = Table::new_with_handler_version(
+            "my_table",
+            semver::Version::new(0, 6, 0),
+            move |request| {
+                let body = match request.url().path() {
+                    "/v1/table/my_table/describe/" => {
+                        let schema = Schema::new(vec![
+                            Field::new("user-id", DataType::Int32, false),
+                            Field::new(
+                                "chunks",
+                                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                                true,
+                            ),
+                        ]);
+                        return http::Response::builder()
+                            .status(200)
+                            .body(describe_response(&schema))
+                            .unwrap();
+                    }
+                    "/v1/table/my_table/create_index/" => json!({}),
+                    "/v1/table/my_table/index/list/" => json!({
+                        "indexes": [
+                            {
+                                "index_name": "user-id_idx",
+                                "index_type": "BTREE",
+                                "columns": ["user-id"],
+                                "index_uuid": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+                                "index_status": "done"
+                            },
+                            {
+                                "index_name": "chunks_list_element_idx",
+                                "index_type": "FTS",
+                                "columns": ["chunks"],
+                                "index_uuid": "4fa85f64-5717-4562-b3fc-2c963f66afa7",
+                                "index_status": "done"
+                            }
+                        ]
+                    }),
+                    path if path.ends_with("/stats/") => {
+                        stats_paths_clone.lock().unwrap().push(path.to_string());
+                        let index_type = if path.contains("chunks_list_element_idx") {
+                            "FTS"
+                        } else {
+                            "BTREE"
+                        };
+                        json!({
+                            "num_indexed_rows": 100,
+                            "num_unindexed_rows": 0,
+                            "index_type": index_type
+                        })
+                    }
+                    path => panic!("Unexpected path: {path}"),
+                };
+                http::Response::builder()
+                    .status(200)
+                    .body(body.to_string())
+                    .unwrap()
+            },
+        );
+
+        table
+            .create_index(&["`user-id`"], Index::BTree(Default::default()))
+            .wait_timeout(Duration::from_millis(200))
+            .execute()
+            .await
+            .unwrap();
+
+        table
+            .create_index(
+                &["chunks"],
+                Index::FTS(
+                    crate::index::scalar::FtsIndexBuilder::default().document_granularity(
+                        crate::index::scalar::DocumentGranularity::ListElement,
+                    ),
+                ),
+            )
+            .wait_timeout(Duration::from_millis(200))
+            .execute()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *stats_paths.lock().unwrap(),
+            vec![
+                "/v1/table/my_table/index/user-id_idx/stats/",
+                "/v1/table/my_table/index/chunks_list_element_idx/stats/",
+            ]
+        );
     }
 
     #[tokio::test]

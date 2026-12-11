@@ -179,7 +179,7 @@ impl NativeTable {
             .transpose()
     }
 
-    pub(super) fn index_name(opts: &crate::index::IndexBuilder, column: &str) -> Result<String> {
+    pub(crate) fn index_name(opts: &crate::index::IndexBuilder, column: &str) -> Result<String> {
         if let Some(name) = &opts.name {
             return Ok(name.clone());
         }
