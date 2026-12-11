@@ -25,7 +25,7 @@ from lancedb.embeddings import (
 from lancedb.embeddings.base import TextEmbeddingFunction
 from lancedb.embeddings.registry import get_registry, register
 from lancedb.embeddings.utils import retry
-from lancedb.pydantic import LanceModel, Vector
+from lancedb.pydantic import LanceModel, MultiVector, Vector
 from lancedb.remote.table import RemoteTable
 
 
@@ -2408,3 +2408,35 @@ def test_cohere_embed_v4_is_supported():
     cohere = get_registry().get("cohere").create(name="embed-v4.0")
 
     assert cohere.ndims() == 1536
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64, None])
+@pytest.mark.parametrize("multivector", [False, True])
+def test_embeddings_in_half_float_column(tmp_db, dtype, multivector):
+    # Arrow builds half-float arrays from np.float16, but not from np.float32, and
+    # not from Python floats in older releases.
+    expected = [[1.5, -2.0], [0.5, 4.0]] if multivector else [1.5, -2.0]
+    generated = expected if dtype is None else np.array(expected, dtype=dtype)
+
+    @register("half-float-testing")
+    class HalfFloatEmbedding(TextEmbeddingFunction):
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            return [None if text == "bad" else generated for text in texts]
+
+    func = get_registry().get("half-float-testing").create()
+    vector_type = MultiVector if multivector else Vector
+
+    class Schema(LanceModel):
+        text: str = func.SourceField()
+        vector: vector_type(2, pa.float16()) = func.VectorField()
+
+    table = tmp_db.create_table("half_float", schema=Schema)
+    table.add([{"text": "good"}, {"text": "bad"}], on_bad_vectors="null")
+
+    vectors = table.to_arrow().column("vector")
+    value_type = vectors.type.value_type
+    assert (value_type.value_type if multivector else value_type) == pa.float16()
+    assert vectors.to_pylist() == [expected, None]
