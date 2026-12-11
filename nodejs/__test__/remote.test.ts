@@ -821,7 +821,9 @@ describe("remote connection", () => {
           db.createTable("new_items", [{ id: 1n }], {
             allowExternalBlobOutsideBases: true,
           }),
-        ).rejects.toThrow("only supported in LanceDB Embedded");
+        ).rejects.toThrow(
+          "allow_external_blob_outside_bases is not supported for table creation in LanceDB Enterprise",
+        );
 
         await expect(
           table.add([{ id: 1n }], {

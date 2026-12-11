@@ -104,6 +104,20 @@ export interface CreateTableOptions {
   /**
    * Allow writing external blob URIs whose path falls outside the connection's
    * registered `base_paths`. Defaults to `false`.
+   *
+   * Note: This stores a URI reference rather than copying blob bytes; the
+   * referenced object must remain accessible at that URI when reading later.
+   *
+   * @example
+   * ```ts
+   * const db = await lancedb.connect("/path/to/db");
+   * await db.createTable("docs", data, {
+   *   allowExternalBlobOutsideBases: true,
+   * });
+   * const tbl = await db.openTable("docs", {
+   *   allowExternalBlobOutsideBases: true,
+   * });
+   * ```
    */
   allowExternalBlobOutsideBases?: boolean;
 }
