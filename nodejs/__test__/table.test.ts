@@ -3998,7 +3998,7 @@ describe("when dealing with blob columns", () => {
     const bytes = await reopened.fetchBlobs("payload", [
       rows[0]._rowid as bigint,
     ]);
-    expect(Buffer.from(bytes[0])).toEqual(Buffer.from(payload));
+    expect(bytes[0]).toEqual(Buffer.from(payload));
     reopened.close();
   });
 
