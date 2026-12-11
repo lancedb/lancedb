@@ -4508,9 +4508,9 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
     def count_rows(self) -> int:
         """Count all full-text matches satisfying the query's filter.
 
-        Ignores limit, offset, selection, ordering, and reranking. ``fast_search``
-        still restricts the count to indexed data. This streams matching scores
-        without loading document columns and may scan every match.
+        Ignores limit, offset, pagination, selection, ordering, and reranking.
+        ``fast_search`` still restricts the count to indexed data. This streams
+        matching scores without loading document columns and may scan every match.
 
         For example, ``table.search("gripper closed", query_type="fts",``
         ``operator="AND").where("active = true").count_rows()``.
@@ -7552,9 +7552,10 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
     async def count_rows(self) -> int:
         """Count all full-text matches satisfying the query's filter.
 
-        Ignores limit, offset, selection, ordering, and reranking. ``fast_search``
-        still restricts the count to indexed data. Matching scores are streamed
-        without loading document columns, so counting may scan every match.
+        Ignores limit, offset, pagination, selection, ordering, and reranking.
+        ``fast_search`` still restricts the count to indexed data. Matching scores
+        are streamed without loading document columns, so counting may scan every
+        match.
 
         For example, ``await table.query().nearest_to_text("gripper closed",``
         ``operator="AND").where("active = true").count_rows()``.
