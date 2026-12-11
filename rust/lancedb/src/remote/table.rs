@@ -1255,15 +1255,15 @@ impl<S: HttpSend> RemoteTable<S> {
             .inspect_err(|error| self.handle_error_invalidation(error))?;
         let body = response.text().await.err_to_http(request_id.clone())?;
 
-        if body.trim().is_empty() {
-            return Ok(AddColumnsResult { version: 0 });
-        }
-
-        let result: AddColumnsResult = serde_json::from_str(&body).map_err(|e| Error::Http {
-            source: format!("Failed to parse add Function columns response: {e}").into(),
-            request_id,
-            status_code: None,
-        })?;
+        let result: AddColumnsResult = if body.trim().is_empty() {
+            AddColumnsResult { version: 0 }
+        } else {
+            serde_json::from_str(&body).map_err(|e| Error::Http {
+                source: format!("Failed to parse add Function columns response: {e}").into(),
+                request_id,
+                status_code: None,
+            })?
+        };
 
         self.invalidate_schema_cache();
         self.track_write_version(freshness_request, result.version);
@@ -5127,16 +5127,16 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let response = self.check_table_response(&request_id, response).await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
 
-        if body.trim().is_empty() {
+        let result: AddColumnsResult = if body.trim().is_empty() {
             // Backward compatible with old servers
-            return Ok(AddColumnsResult { version: 0 });
-        }
-
-        let result: AddColumnsResult = serde_json::from_str(&body).map_err(|e| Error::Http {
-            source: format!("Failed to parse add_columns response: {}", e).into(),
-            request_id,
-            status_code: None,
-        })?;
+            AddColumnsResult { version: 0 }
+        } else {
+            serde_json::from_str(&body).map_err(|e| Error::Http {
+                source: format!("Failed to parse add_columns response: {}", e).into(),
+                request_id,
+                status_code: None,
+            })?
+        };
 
         self.invalidate_schema_cache();
         self.track_write_version(freshness_request, result.version);
@@ -5195,16 +5195,16 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let response = self.check_table_response(&request_id, response).await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
 
-        if body.trim().is_empty() {
+        let result: AddColumnsResult = if body.trim().is_empty() {
             // Backward compatible with old servers
-            return Ok(AddColumnsResult { version: 0 });
-        }
-
-        let result: AddColumnsResult = serde_json::from_str(&body).map_err(|e| Error::Http {
-            source: format!("Failed to parse add_columns response: {}", e).into(),
-            request_id,
-            status_code: None,
-        })?;
+            AddColumnsResult { version: 0 }
+        } else {
+            serde_json::from_str(&body).map_err(|e| Error::Http {
+                source: format!("Failed to parse add_columns response: {}", e).into(),
+                request_id,
+                status_code: None,
+            })?
+        };
 
         self.invalidate_schema_cache();
         self.track_write_version(freshness_request, result.version);
@@ -5489,16 +5489,16 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let response = self.check_table_response(&request_id, response).await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
 
-        if body.trim().is_empty() {
+        let result: AlterColumnsResult = if body.trim().is_empty() {
             // Backward compatible with old servers
-            return Ok(AlterColumnsResult { version: 0 });
-        }
-
-        let result: AlterColumnsResult = serde_json::from_str(&body).map_err(|e| Error::Http {
-            source: format!("Failed to parse alter_columns response: {}", e).into(),
-            request_id,
-            status_code: None,
-        })?;
+            AlterColumnsResult { version: 0 }
+        } else {
+            serde_json::from_str(&body).map_err(|e| Error::Http {
+                source: format!("Failed to parse alter_columns response: {}", e).into(),
+                request_id,
+                status_code: None,
+            })?
+        };
 
         self.invalidate_schema_cache();
         self.track_write_version(freshness_request, result.version);
@@ -5554,16 +5554,16 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let response = self.check_table_response(&request_id, response).await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
 
-        if body.trim().is_empty() {
+        let result: DropColumnsResult = if body.trim().is_empty() {
             // Backward compatible with old servers
-            return Ok(DropColumnsResult { version: 0 });
-        }
-
-        let result: DropColumnsResult = serde_json::from_str(&body).map_err(|e| Error::Http {
-            source: format!("Failed to parse drop_columns response: {}", e).into(),
-            request_id,
-            status_code: None,
-        })?;
+            DropColumnsResult { version: 0 }
+        } else {
+            serde_json::from_str(&body).map_err(|e| Error::Http {
+                source: format!("Failed to parse drop_columns response: {}", e).into(),
+                request_id,
+                status_code: None,
+            })?
+        };
 
         self.invalidate_schema_cache();
         self.track_write_version(freshness_request, result.version);
@@ -17855,6 +17855,103 @@ mod tests {
         // Schema call after operation should re-fetch from server (cache invalidated)
         let schema3 = table.schema().await.unwrap();
         assert_ne!(Arc::as_ptr(&schema3), Arc::as_ptr(&schema1));
+        assert_eq!(call_count.load(Ordering::SeqCst), 2);
+    }
+
+    /// Test that schema cache is still invalidated when a legacy server returns
+    /// an empty 200 response body for a schema-changing operation.
+    #[rstest]
+    #[case("add_columns")]
+    #[case("add_computed_columns")]
+    #[case("add_function_columns")]
+    #[case("drop_columns")]
+    #[case("alter_columns")]
+    #[tokio::test]
+    async fn test_schema_cache_invalidation_after_empty_body_operation(#[case] operation: &str) {
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let call_count_clone = call_count.clone();
+
+        let table = Table::new_with_handler("my_table", move |request| {
+            let path = request.url().path();
+
+            if path == "/v1/table/my_table/describe/" {
+                call_count_clone.fetch_add(1, Ordering::SeqCst);
+                http::Response::builder()
+                    .status(200)
+                    .body(
+                        r#"{"version": 1, "schema": {"fields": [
+                            {"name": "a", "type": { "type": "int32" }, "nullable": false},
+                            {"name": "b", "type": { "type": "int32" }, "nullable": false},
+                            {"name": "description", "type": { "type": "string" }, "nullable": true}
+                        ]}}"#,
+                    )
+                    .unwrap()
+            } else if path == "/v1/table/my_table/add_columns/"
+                || path == "/v1/table/my_table/drop_columns/"
+                || path == "/v1/table/my_table/alter_columns/"
+            {
+                http::Response::builder().status(200).body("").unwrap()
+            } else {
+                panic!("unexpected path: {path}");
+            }
+        });
+
+        let schema1 = table.schema().await.unwrap();
+        assert_eq!(call_count.load(Ordering::SeqCst), 1);
+
+        match operation {
+            "add_columns" => {
+                let res = table
+                    .add_columns()
+                    .transform(NewColumnTransform::SqlExpressions(vec![(
+                        "c".into(),
+                        "a + 1".into(),
+                    )]))
+                    .execute()
+                    .await
+                    .unwrap();
+                assert_eq!(res.version, 0);
+            }
+            "add_computed_columns" => {
+                let res = table
+                    .add_columns()
+                    .computed("c", "a + 1")
+                    .execute()
+                    .await
+                    .unwrap();
+                assert_eq!(res.version, 0);
+            }
+            "add_function_columns" => {
+                let application = crate::function::FunctionApplication::from_json(
+                    r#"{
+                        "function":{"name":"embed","version":"1","object_id":"fixture","location":"memory:///fixture","manifest_digest":"sha256:7e22f815b6648e14f093a3979a8e5a2082fa773ebe1ec84b135cae7e84d6f8e6"},
+                        "inputs":[{"parameter":"text","kind":"column","value":{"path":"description"}}],
+                        "output":{"kind":"scalar","arrow_type":"list<float32>","nullable":false}
+                    }"#,
+                )
+                .unwrap();
+                let res = table
+                    .add_columns()
+                    .function_as("embedding", application)
+                    .execute()
+                    .await
+                    .unwrap();
+                assert_eq!(res.version, 0);
+            }
+            "drop_columns" => {
+                let res = table.drop_columns(&["b"]).await.unwrap();
+                assert_eq!(res.version, 0);
+            }
+            "alter_columns" => {
+                let alterations = vec![ColumnAlteration::new("a".into()).rename("new_a".into())];
+                let res = table.alter_columns(&alterations).await.unwrap();
+                assert_eq!(res.version, 0);
+            }
+            _ => panic!("Unknown operation: {operation}"),
+        }
+
+        let schema2 = table.schema().await.unwrap();
+        assert_ne!(Arc::as_ptr(&schema2), Arc::as_ptr(&schema1));
         assert_eq!(call_count.load(Ordering::SeqCst), 2);
     }
 
