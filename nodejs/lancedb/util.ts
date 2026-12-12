@@ -64,8 +64,15 @@ function toSqlLiteral(value: IntoSql): string {
   } else if (value instanceof Date) {
     return `'${value.toISOString()}'`;
   } else if (Array.isArray(value)) {
-    // Ordinary arrays still accept the existing SQL literal element types.
-    return `[${value.map(toSqlLiteral).join(", ")}]`;
+    const elements = value.map(toSqlLiteral).join(", ");
+    // Lance only accepts literals inside brackets. Nested arrays and casts
+    // for non-finite numbers are expressions.
+    const hasExpression = value.some(
+      (item) =>
+        Array.isArray(item) ||
+        (typeof item === "number" && !Number.isFinite(item)),
+    );
+    return hasExpression ? `make_array(${elements})` : `[${elements}]`;
   } else if (Buffer.isBuffer(value)) {
     return `X'${value.toString("hex")}'`;
   } else if (isAnyArrayBuffer(value)) {

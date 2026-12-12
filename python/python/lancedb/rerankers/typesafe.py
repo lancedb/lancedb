@@ -200,7 +200,7 @@ class TypeSafeReranker(Reranker):
         result_set = result_set.append_column(
             "_relevance_score", pa.array(scores, type=pa.float32())
         )
-        return result_set.sort_by([("_relevance_score", "descending")])
+        return self._sort_by_relevance_score(result_set)
 
     def rerank_hybrid(
         self,

@@ -15,9 +15,9 @@ import numpy as np
 import pyarrow as pa
 
 from ..util import attempt_import_or_raise
-from .base import EmbeddingFunction
+from .base import ImageEmbeddingFunction
 from .registry import register
-from .utils import api_key_not_found_help, TEXT, IMAGES, url_retrieve
+from .utils import api_key_not_found_help, TEXT, IMAGES
 
 if TYPE_CHECKING:
     import PIL
@@ -34,7 +34,7 @@ def is_valid_url(text):
 
 
 @register("jina")
-class JinaEmbeddings(EmbeddingFunction):
+class JinaEmbeddings(ImageEmbeddingFunction):
     """
     An embedding function that uses the Jina API
 
@@ -115,8 +115,9 @@ class JinaEmbeddings(EmbeddingFunction):
                     inputs = [inputs]
         return inputs
 
-    @staticmethod
-    def _generate_image_input_dict(image: Union[str, bytes, "PIL.Image.Image"]) -> Dict:
+    def _generate_image_input_dict(
+        self, image: Union[str, bytes, "PIL.Image.Image"]
+    ) -> Dict:
         if isinstance(image, bytes):
             image_dict = {"image": base64.b64encode(image).decode("utf-8")}
         elif isinstance(image, (str, Path)):
@@ -132,8 +133,10 @@ class JinaEmbeddings(EmbeddingFunction):
                 pil_image = PIL_Image.open(image)
             elif parsed.scheme == "file":
                 pil_image = PIL_Image.open(url2pathname(parsed.path))
-            elif parsed.scheme.startswith("http"):
-                pil_image = PIL_Image.open(io.BytesIO(url_retrieve(image)))
+            elif parsed.scheme in ("http", "https"):
+                pil_image = PIL_Image.open(
+                    io.BytesIO(self._fetch_image_url(str(image)))
+                )
             else:
                 raise NotImplementedError("Only local and http(s) urls are supported")
             buffered = io.BytesIO()
@@ -186,8 +189,24 @@ class JinaEmbeddings(EmbeddingFunction):
 
     def compute_source_embeddings(
         self, inputs: Union[TEXT, IMAGES], *args, **kwargs
-    ) -> List[np.array]:
+    ) -> List[Union[np.array, None]]:
         inputs = self.sanitize_input(inputs)
+        # A null row has no embedding. Send only the other rows to Jina, then put
+        # None back in place of each null row.
+        present = [i for i, value in enumerate(inputs) if value is not None]
+        embeddings: List[Union[np.array, None]] = [None] * len(inputs)
+        if present:
+            computed = self._compute_source_embeddings([inputs[i] for i in present])
+            if len(computed) != len(present):
+                raise ValueError(
+                    f"{type(self).__name__} returned {len(computed)} embeddings "
+                    f"for {len(present)} inputs"
+                )
+            for i, embedding in zip(present, computed):
+                embeddings[i] = embedding
+        return embeddings
+
+    def _compute_source_embeddings(self, inputs: List[Any]) -> List[np.array]:
         model_inputs = []
         image_inputs = 0
 

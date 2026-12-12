@@ -182,7 +182,9 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
     Float32,
     FixedSizeList,
     Precision,
+    Timestamp,
     TimestampMillisecond,
+    TimeUnit,
     tableFromIPC,
     DataType,
     Dictionary,
@@ -743,6 +745,62 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
         });
       expect(numbers("at")).toEqual([-1, -3, -4, null]);
       expect(numbers("stamps")).toEqual([[0, -1, -2, null], [5, -6], null, []]);
+    });
+
+    it("stores dates exactly in every timestamp unit", async function () {
+      const iso = [
+        "2026-12-11T10:00:00.123Z",
+        "2024-01-02T03:04:05.000Z",
+        "1969-12-31T23:59:59.999Z",
+        "1890-06-15T12:00:00.500Z",
+      ];
+      const dates = iso.map((text) => new Date(text));
+      const millis = dates.map((date) => BigInt(date.getTime()));
+      const expected = {
+        // Rounded down, also before 1970
+        [TimeUnit.SECOND]: [1796983200n, 1704164645n, -1n, -2510222400n],
+        [TimeUnit.MILLISECOND]: millis,
+        [TimeUnit.MICROSECOND]: millis.map((value) => value * 1_000n),
+        [TimeUnit.NANOSECOND]: millis.map((value) => value * 1_000_000n),
+      };
+      // The 64-bit values as written, since reading a row converts them back
+      // to (imprecise) milliseconds. Arrow 15 and 16 expose them as Int32Array.
+      // biome-ignore lint/suspicious/noExplicitAny: Arrow Data
+      const stored = (data: any) => {
+        const { buffer, byteOffset, byteLength } = data.values;
+        const bytes = new Uint8Array(buffer, byteOffset, byteLength).slice();
+        return [...new BigInt64Array(bytes.buffer)].slice(0, data.length);
+      };
+
+      for (const [unit, values] of Object.entries(expected)) {
+        for (const timezone of [null, "UTC"]) {
+          const type = new Timestamp(Number(unit), timezone);
+          const schema = new Schema([
+            new Field("at", type, true),
+            new Field("list", new List(new Field("item", type, true)), true),
+            new Field(
+              "info",
+              new Struct([new Field("number", type, true)]),
+              true,
+            ),
+          ]);
+          const rows = dates.map((at) => ({
+            at,
+            list: [at],
+            info: { number: at.getTime() },
+          }));
+          const result = currentTableFromIPC(
+            await fromDataToBuffer(rows, undefined, schema),
+          );
+          const [at, list, info] = result.batches[0].data.children;
+          expect(stored(at)).toEqual(values);
+          expect(stored(list.children[0])).toEqual(values);
+          expect(stored(info.children[0])).toEqual(values);
+          expect(() =>
+            makeArrowTable([{ at: new Date("not a date") }], { schema }),
+          ).toThrow("Cannot store an Invalid Date in a timestamp column");
+        }
+      }
     });
 
     it("will infer FixedSizeList<Uint8> from Uint8Array values", async function () {

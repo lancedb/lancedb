@@ -514,12 +514,17 @@ impl Connection {
     }
 
     #[napi(catch_unwind)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn open_table(
         &self,
         name: String,
         namespace_path: Option<Vec<String>>,
         storage_options: Option<HashMap<String, String>>,
         index_cache_size: Option<u32>,
+        base_store_params: Option<HashMap<String, HashMap<String, String>>>,
+        allow_external_blob_outside_bases: Option<bool>,
+        branch: Option<String>,
+        version: Option<i64>,
     ) -> napi::Result<Table> {
         let mut builder = self.get_inner()?.open_table(&name);
 
@@ -532,6 +537,22 @@ impl Connection {
         }
         if let Some(index_cache_size) = index_cache_size {
             builder = builder.index_cache_size(index_cache_size);
+        }
+        if let Some(base_store_params) = base_store_params {
+            for (base_path, options) in base_store_params {
+                builder = builder.with_base_storage_options(base_path, options);
+            }
+        }
+        if allow_external_blob_outside_bases == Some(true) {
+            builder = builder.allow_external_blob_outside_bases(true);
+        }
+        if let Some(branch) = branch {
+            builder = builder.branch(branch);
+        }
+        if let Some(version) = version {
+            let version = u64::try_from(version)
+                .map_err(|_| napi::Error::from_reason("version must be a non-negative integer"))?;
+            builder = builder.version(version);
         }
         let tbl = builder.execute().await.default_error()?;
         Ok(Table::new(tbl))

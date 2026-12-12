@@ -57,6 +57,27 @@ from .table import LanceTable, Table
 
 logger = logging.getLogger(__name__)
 
+
+def _uses_session_store_provider(table) -> bool:
+    """Whether ``table``'s URI scheme resolves through a provider registered
+    on its connection's ``Session``.
+
+    pylance's own ``lance.dataset()`` (what ``to_lance()`` uses) only knows
+    its built-in schemes, so such a table is readable only through its own
+    LanceDB connection.
+    """
+    conn = getattr(table, "_conn", None)
+    session = getattr(conn, "session", None)
+    if session is None:
+        return False
+    uri = getattr(table, "uri", None) or getattr(conn, "uri", "") or ""
+    scheme = urlsplit(uri).scheme
+    if len(scheme) <= 1:
+        # No scheme is a local path, and one letter is a Windows drive.
+        scheme = "file"
+    return scheme in session.store_registry.registered_schemes
+
+
 # Multiplier used to combine shuffle_seed and epoch into a single permutation
 # seed.  Chosen to be a large prime so different (seed, epoch) pairs produce
 # distinct seeds for any practically encountered epoch count.
@@ -217,7 +238,7 @@ def _generation_for_version(table, version: int) -> Optional[str]:
 
 
 def _compute_table_identity(
-    table, pinned_version: int
+    table, pinned_version: int, *, generation_table=None
 ) -> tuple[Optional[str], Optional[str]]:
     """Compute a credential-free backend URI fingerprint and snapshot generation.
 
@@ -293,7 +314,10 @@ def _compute_table_identity(
             json.dumps([backend_coord, table_id], separators=(",", ":")).encode("utf-8")
         ).hexdigest()
 
-    generation = _generation_for_version(table, pinned_version)
+    generation = _generation_for_version(
+        generation_table if generation_table is not None else table,
+        pinned_version,
+    )
     return uri_fp, generation
 
 
@@ -331,18 +355,35 @@ def _checkout_private_snapshot(table, version: Optional[int], branch: Optional[s
     conn_uri = getattr(getattr(table, "_conn", None), "uri", "")
     if str(conn_uri).startswith("memory://"):
         return table
+    if isinstance(table, LanceTable):
+        if branch != table.current_branch():
+            # Do not fall back to the caller's handle across branches: reading
+            # generation or schema from the wrong branch would poison saved
+            # checkpoints.
+            return type(table)._open_from_pickle_state(
+                table._conn,
+                {
+                    **table._reopen_state(),
+                    "branch": branch,
+                    "tracking_branch": branch,
+                    "tracking_branch_identifier": None,
+                    "checkout_version": version,
+                    "namespace_client": table._table_namespace_client(),
+                },
+            )
+        try:
+            handle = table._private_copy()
+            handle.checkout(version)
+            return handle
+        except Exception:
+            return table
+
+    current_branch_fn = getattr(table, "current_branch", None)
+    current_branch = current_branch_fn() if callable(current_branch_fn) else None
+    if branch != current_branch:
+        return table.branches.checkout(branch or "main", version)
     try:
-        if isinstance(table, LanceTable):
-            if branch != table.current_branch():
-                handle = table._conn.open_table(
-                    table.name,
-                    namespace=getattr(table, "namespace", None) or None,
-                    branch=branch,
-                )
-            else:
-                handle = table._private_copy()
-        else:
-            handle = deepcopy(table)
+        handle = deepcopy(table)
         handle.checkout(version)
         return handle
     except Exception:
@@ -2145,10 +2186,15 @@ class StreamingDataset(IterableDataset):
 
         # Derive backend/source identity from the caller's original table (so
         # private memory:// snapshot copies don't mint fresh connection IDs or
-        # timestamps), while reading version, branch, and output schema from
-        # the pinned snapshot handle.
+        # timestamps), while reading version, branch, generation, and output
+        # schema from the pinned snapshot handle on non-memory backends.
+        is_memory_table = str(
+            getattr(getattr(table, "_conn", None), "uri", "")
+        ).startswith("memory://")
         self._table_uri_fingerprint, self._table_generation = _compute_table_identity(
-            table, self._table_version
+            table,
+            self._table_version,
+            generation_table=table if is_memory_table else provenance_table,
         )
         try:
             self._output_schema_fingerprint: Optional[str] = _schema_fingerprint(
@@ -2246,7 +2292,9 @@ class StreamingDataset(IterableDataset):
         table: ``_open_pinned_table`` rebuilds it as an isolated store (see
         its docstring), which pylance's raw ``lance.dataset()`` open (what
         ``to_lance()`` uses) cannot resolve; only the table's own connection
-        handle can see its data. Both cases are excluded here up front
+        handle can see its data. The same holds for a table whose URI scheme
+        is served by a provider registered on its connection's ``Session``.
+        These cases are excluded here up front
         rather than only via the ``except``, since the memory failure is a
         ``ValueError`` indistinguishable from a real error. Cached per
         dataset instance (keyed by nothing -- there's only ever one pin per
@@ -2256,7 +2304,9 @@ class StreamingDataset(IterableDataset):
         """
         if not hasattr(self, "_pinned_lance_ds_cache"):
             conn_uri = getattr(getattr(pinned_table, "_conn", None), "uri", "")
-            if conn_uri.startswith("memory://"):
+            if conn_uri.startswith("memory://") or _uses_session_store_provider(
+                pinned_table
+            ):
                 self._pinned_lance_ds_cache = None
             else:
                 try:
@@ -3675,8 +3725,11 @@ class StreamingDataset(IterableDataset):
 
     def _ensure_output_schema_fingerprint(self) -> str:
         if self._output_schema_fingerprint is None:
+            provenance_table = _checkout_private_snapshot(
+                self._table, self._table_version, self._table_branch
+            )
             self._output_schema_fingerprint = _schema_fingerprint(
-                _resolve_output_schema(self._table, self._columns)
+                _resolve_output_schema(provenance_table, self._columns)
             )
         return self._output_schema_fingerprint
 

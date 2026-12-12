@@ -342,11 +342,20 @@ pub(crate) fn definition_to_metadata(definition: &MaterializedViewDefinition) ->
     ))
 }
 
+/// The format a raw SQL definition needs when serialized: if it parses as a
+/// [`MaterializedViewDefinition`], use [`format_of`]; broader queries outside
+/// the local grammar stay at format 1.
+fn format_of_sql(sql: &str) -> u64 {
+    MaterializedViewDefinition::from_sql(sql)
+        .map(|definition| format_of(&definition))
+        .unwrap_or(1)
+}
+
 /// Serialize an arbitrary SQL definition into the materialized-view metadata
 /// envelope. Sophon uses this for SQL queries that are broader than the local
 /// refresh engine's supported shape.
 pub fn definition_metadata_from_sql(sql: &str) -> String {
-    definition_metadata_from_sql_with_format(sql, 1)
+    definition_metadata_from_sql_with_format(sql, format_of_sql(sql))
 }
 
 /// Serialize an arbitrary SQL definition together with the resolution
@@ -358,7 +367,7 @@ pub fn definition_metadata_from_sql_with_defaults(
 ) -> String {
     serde_json::json!({
         "kind": "query",
-        "format": 1,
+        "format": format_of_sql(sql),
         "query": sql,
         "default_database": default_database,
         "default_namespace_path": default_namespace_path,
@@ -1096,7 +1105,13 @@ impl PreparedDeclaration {
             .iter()
             .map(|f| f.as_ref().clone())
             .collect();
-        fields.push(without_declarations(&field.with_name(name.clone())));
+        let mut field = without_declarations(&field.with_name(name.clone()));
+        // Match plan(): only top-level column projections preserve source
+        // nullability; nested field access is always nullable.
+        if source_column.contains('.') {
+            field = field.with_nullable(true);
+        }
+        fields.push(field);
         self.definition.projections.push(ViewProjection {
             output: name.clone(),
             expression: source_column
@@ -1263,6 +1278,11 @@ impl PreparedDeclaration {
         name: &str,
     ) -> Result<MaterializedView> {
         crate::require_experimental_functions()?;
+        if self.definition.projections.is_empty() {
+            return Err(Error::InvalidInput {
+                message: "a materialized view must project at least one column".into(),
+            });
+        }
         ensure_no_source_cycle(&self.database, namespace_path, name, &self.definition).await?;
         let empty: Vec<std::result::Result<arrow_array::RecordBatch, arrow_schema::ArrowError>> =
             vec![];
@@ -2505,6 +2525,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sql_definition_metadata_uses_format_for_grouped_queries() {
+        let grouped_sql = "SELECT k, count(x) AS n FROM source GROUP BY k";
+        let expected = MaterializedViewDefinition::from_sql(grouped_sql).unwrap();
+
+        let plain_raw = definition_metadata_from_sql(grouped_sql);
+        let plain_meta = HashMap::from([(DEFINITION_META_KEY.to_string(), plain_raw.clone())]);
+        assert_eq!(
+            read_definition(&plain_meta).unwrap(),
+            Some(StoredDefinition::Query(expected.clone()))
+        );
+        let plain_json: serde_json::Value = serde_json::from_str(&plain_raw).unwrap();
+        assert_eq!(plain_json["format"], 2);
+
+        let defaults_raw = definition_metadata_from_sql_with_defaults(
+            grouped_sql,
+            "db",
+            &["analytics".to_string()],
+        );
+        let defaults_meta =
+            HashMap::from([(DEFINITION_META_KEY.to_string(), defaults_raw.clone())]);
+        assert_eq!(
+            read_definition(&defaults_meta).unwrap(),
+            Some(StoredDefinition::Query(expected))
+        );
+        let defaults_json: serde_json::Value = serde_json::from_str(&defaults_raw).unwrap();
+        assert_eq!(defaults_json["format"], 2);
+
+        // Ordinary queries and SQL outside the local grammar stay at format 1.
+        let simple_json: serde_json::Value =
+            serde_json::from_str(&definition_metadata_from_sql("SELECT x FROM source")).unwrap();
+        assert_eq!(simple_json["format"], 1);
+        let remote_sql = "SELECT a.x, b.y FROM a JOIN b ON a.id = b.id";
+        let remote_json: serde_json::Value =
+            serde_json::from_str(&definition_metadata_from_sql(remote_sql)).unwrap();
+        assert_eq!(remote_json["format"], 1);
+        let remote_defaults_json: serde_json::Value = serde_json::from_str(
+            &definition_metadata_from_sql_with_defaults(remote_sql, "db", &[]),
+        )
+        .unwrap();
+        assert_eq!(remote_defaults_json["format"], 1);
+    }
+
     #[tokio::test]
     #[cfg_attr(
         not(feature = "experimental-functions"),
@@ -2965,5 +3028,205 @@ mod tests {
         view.table().drop_columns(&["doubled"]).await.unwrap();
         view.refresh().execute().await.unwrap();
         assert_eq!(view.table().count_rows(None).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn view_with_chained_sql_computed_columns_still_refreshes() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let source = conn
+            .create_table("src", record_batch!(("x", Int32, [1, 2])).unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let view = conn
+            .create_materialized_view("m", "src")
+            .execute()
+            .await
+            .unwrap();
+        view.table()
+            .add_columns()
+            .computed("a", "x + 1")
+            .computed("b", "a * 10")
+            .execute()
+            .await
+            .unwrap();
+
+        view.table().refresh_column("a").await.unwrap();
+        view.table().refresh_column("b").await.unwrap();
+        assert_eq!(
+            view.table()
+                .count_rows(Some("b = (x + 1) * 10".into()))
+                .await
+                .unwrap(),
+            2
+        );
+
+        // Source updates and view rebuilds with NULL placeholders for both
+        // computed columns; subsequent ordered column refreshes refill them.
+        source
+            .add(record_batch!(("x", Int32, [3])).unwrap())
+            .execute()
+            .await
+            .unwrap();
+        view.refresh().execute().await.unwrap();
+        assert_eq!(view.table().count_rows(None).await.unwrap(), 3);
+        assert_eq!(
+            view.table()
+                .count_rows(Some("a IS NULL AND b IS NULL".into()))
+                .await
+                .unwrap(),
+            3
+        );
+
+        view.table().refresh_column("a").await.unwrap();
+        view.table().refresh_column("b").await.unwrap();
+        assert_eq!(
+            view.table()
+                .count_rows(Some("b = (x + 1) * 10".into()))
+                .await
+                .unwrap(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn create_rejects_zero_projection_declaration() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let source = conn
+            .create_table("src", record_batch!(("x", Int32, [1, 2])).unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let prepared = prepare_declaration(&source, Some(&[]), None, None)
+            .await
+            .unwrap();
+        let err = prepared.create("empty_mv").await.unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("at least one")),
+            "{err:?}"
+        );
+        // No poisoned table was committed, so listing views stays healthy.
+        let views: Vec<String> = conn
+            .list_materialized_views(Default::default())
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(views.is_empty());
+
+        // Starting from `Some(&[])` and adding a projection via `input_column` still works.
+        let mut prepared = prepare_declaration(&source, Some(&[]), None, None)
+            .await
+            .unwrap();
+        prepared.input_column("x").unwrap();
+        let view = prepared.create("from_input_column").await.unwrap();
+        view.refresh().execute().await.unwrap();
+        let views: Vec<String> = conn
+            .list_materialized_views(Default::default())
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(views, vec!["from_input_column".to_string()]);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn input_column_nested_non_nullable_leaf_refreshes() {
+        use arrow_array::{Int32Array, RecordBatch, StructArray};
+        use arrow_buffer::NullBuffer;
+        use arrow_schema::Fields;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let meta_fields = Fields::from(vec![ArrowField::new("age", DataType::Int32, false)]);
+        let opt_meta_fields = Fields::from(vec![ArrowField::new("score", DataType::Int32, false)]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("code", DataType::Int32, false),
+            ArrowField::new("meta", DataType::Struct(meta_fields.clone()), false),
+            ArrowField::new("opt_meta", DataType::Struct(opt_meta_fields.clone()), true),
+        ]));
+        let meta = StructArray::try_new(
+            meta_fields,
+            vec![Arc::new(Int32Array::from(vec![10, 20]))],
+            None,
+        )
+        .unwrap();
+        let opt_meta = StructArray::try_new(
+            opt_meta_fields,
+            vec![Arc::new(Int32Array::from(vec![100, 200]))],
+            Some(NullBuffer::from(vec![true, false])),
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![7, 8])),
+                Arc::new(meta),
+                Arc::new(opt_meta),
+            ],
+        )
+        .unwrap();
+        let source = conn.create_table("src", batch).execute().await.unwrap();
+
+        let mut prepared =
+            prepare_declaration(&source, Some(&[("id".into(), "id".into())]), None, None)
+                .await
+                .unwrap();
+        let code_col = prepared.input_column("code").unwrap();
+        let age_col = prepared.input_column("meta.age").unwrap();
+        let score_col = prepared.input_column("opt_meta.score").unwrap();
+        assert!(
+            !prepared
+                .schema()
+                .field_with_name(&code_col)
+                .unwrap()
+                .is_nullable(),
+            "top-level non-nullable input_column should preserve non-nullability"
+        );
+        assert!(
+            prepared
+                .schema()
+                .field_with_name(&age_col)
+                .unwrap()
+                .is_nullable(),
+            "nested input_column projection must match plan()'s nullable schema"
+        );
+        assert!(
+            prepared
+                .schema()
+                .field_with_name(&score_col)
+                .unwrap()
+                .is_nullable(),
+            "nested input_column under nullable struct must be nullable"
+        );
+        let view = prepared.create("v").await.unwrap();
+        view.refresh().execute().await.unwrap();
+        assert_eq!(view.table().count_rows(None).await.unwrap(), 2);
+        assert_eq!(
+            view.table()
+                .count_rows(Some(format!("{age_col} = 20")))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            view.table()
+                .count_rows(Some(format!("{score_col} IS NULL")))
+                .await
+                .unwrap(),
+            1
+        );
     }
 }

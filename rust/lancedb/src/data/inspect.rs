@@ -72,9 +72,17 @@ pub fn infer_vector_columns(
             })?;
             if let Some(dim) = match *col.data_type() {
                 DataType::List(_) => {
+                    if col.null_count() == col.len() {
+                        continue;
+                    }
                     infer_dimension::<Int32Type>(col.as_list::<i32>())?.map(|d| d as i64)
                 }
-                DataType::LargeList(_) => infer_dimension::<Int64Type>(col.as_list::<i64>())?,
+                DataType::LargeList(_) => {
+                    if col.null_count() == col.len() {
+                        continue;
+                    }
+                    infer_dimension::<Int64Type>(col.as_list::<i64>())?
+                }
                 _ => {
                     return Err(Error::Schema {
                         message: format!("Column {} is not a list", col_name),
@@ -102,7 +110,8 @@ mod tests {
     use super::*;
 
     use arrow_array::{
-        FixedSizeListArray, Float32Array, ListArray, RecordBatch, RecordBatchIterator, StringArray,
+        FixedSizeListArray, Float32Array, LargeListArray, ListArray, RecordBatch,
+        RecordBatchIterator, StringArray,
         types::{Float32Type, Float64Type},
     };
     use arrow_schema::{DataType, Field, Schema};
@@ -166,5 +175,93 @@ mod tests {
         let reader = RecordBatchIterator::new(vec![batch].into_iter().map(Ok), schema);
         let cols = infer_vector_columns(reader, true).unwrap();
         assert_eq!(cols, vec!["fl"]);
+    }
+
+    fn list_batch(dim: usize) -> RecordBatch {
+        RecordBatch::try_from_iter([(
+            "vector",
+            Arc::new(ListArray::from_iter_primitive::<Float32Type, _, _>(
+                (0..1).map(|_| Some(vec![Some(1.0); dim])),
+            )) as Arc<dyn Array>,
+        )])
+        .unwrap()
+    }
+
+    #[test]
+    fn test_infer_vector_columns_ignores_empty_batches() {
+        let dim4 = list_batch(4);
+        let dim3 = list_batch(3);
+        let empty = RecordBatch::new_empty(dim4.schema());
+
+        for batches in [
+            vec![empty.clone(), dim4.clone()],
+            vec![dim4.clone(), empty.clone()],
+        ] {
+            let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), dim4.schema());
+            let mut cols = infer_vector_columns(reader, false).unwrap();
+            cols.sort();
+            assert_eq!(cols, vec!["vector"]);
+        }
+
+        let reader = RecordBatchIterator::new(
+            vec![empty, dim4.clone(), dim3].into_iter().map(Ok),
+            dim4.schema(),
+        );
+        let mut cols = infer_vector_columns(reader, false).unwrap();
+        cols.sort();
+        assert!(cols.is_empty());
+    }
+
+    #[test]
+    fn test_infer_large_vector_columns_ignores_empty_batch() {
+        let full = RecordBatch::try_from_iter([(
+            "vector",
+            Arc::new(LargeListArray::from_iter_primitive::<Float32Type, _, _>(
+                (0..1).map(|_| Some(vec![Some(1.0); 4])),
+            )) as Arc<dyn Array>,
+        )])
+        .unwrap();
+        let empty = RecordBatch::new_empty(full.schema());
+        let reader =
+            RecordBatchIterator::new(vec![empty, full.clone()].into_iter().map(Ok), full.schema());
+
+        let mut cols = infer_vector_columns(reader, false).unwrap();
+        cols.sort();
+        assert_eq!(cols, vec!["vector"]);
+    }
+
+    #[test]
+    fn test_infer_vector_columns_ignores_all_null_batch() {
+        let all_null = RecordBatch::try_from_iter([(
+            "vector",
+            Arc::new(ListArray::from_iter_primitive::<Float32Type, _, _>(vec![
+                None::<Vec<Option<f32>>>,
+                None,
+            ])) as Arc<dyn Array>,
+        )])
+        .unwrap();
+        let full = list_batch(4);
+        let reader = RecordBatchIterator::new(
+            vec![all_null, full.clone()].into_iter().map(Ok),
+            full.schema(),
+        );
+
+        let mut cols = infer_vector_columns(reader, false).unwrap();
+        cols.sort();
+        assert_eq!(cols, vec!["vector"]);
+    }
+
+    #[test]
+    fn test_infer_vector_columns_empty_batch_missing_column_errors() {
+        let vector = list_batch(4);
+        let empty_other = RecordBatch::new_empty(Arc::new(Schema::new(vec![Field::new(
+            "other",
+            DataType::Float32,
+            true,
+        )])));
+        let reader = RecordBatchIterator::new(vec![Ok(empty_other)].into_iter(), vector.schema());
+
+        let err = infer_vector_columns(reader, false).unwrap_err();
+        assert!(err.to_string().contains("Column vector not found"));
     }
 }

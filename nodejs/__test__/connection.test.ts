@@ -702,6 +702,32 @@ describe("clone table functionality", () => {
     expect(await clonedTable.countRows()).toBe(2);
   });
 
+  it("should require baseStoreParams when reopening a cross-store shallow clone", async () => {
+    const sourceTmpDir = tmp.dirSync({ unsafeCleanup: true });
+    try {
+      const sourceDb = await connect(sourceTmpDir.name);
+      await sourceDb.createTable("source", [
+        { id: 1, text: "hello", vector: [1.0, 2.0] },
+        { id: 2, text: "world", vector: [3.0, 4.0] },
+      ]);
+
+      const sourceUri = `${sourceTmpDir.name}/source.lance`;
+      const clonedTable = await db.cloneTable("ext_cloned", sourceUri);
+      expect(await clonedTable.countRows()).toBe(2);
+
+      await expect(db.openTable("ext_cloned")).rejects.toThrow(
+        "base_store_params",
+      );
+
+      const reopened = await db.openTable("ext_cloned", undefined, {
+        baseStoreParams: { [sourceUri]: {} },
+      });
+      expect(await reopened.countRows()).toBe(2);
+    } finally {
+      sourceTmpDir.removeCallback();
+    }
+  });
+
   it("should fail when attempting deep clone", async () => {
     // Create source table with some data
     const data = [

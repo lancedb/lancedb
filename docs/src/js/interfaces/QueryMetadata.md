@@ -8,6 +8,14 @@
 
 ## Properties
 
+### nextPageToken?
+
+```ts
+readonly optional nextPageToken: string;
+```
+
+***
+
 ### totalHits?
 
 ```ts

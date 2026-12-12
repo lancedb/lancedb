@@ -4,8 +4,10 @@
 import base64
 import io
 import json
+from datetime import datetime, timedelta, timezone
 
 import boto3
+from botocore.awsrequest import AWSResponse
 from botocore.response import StreamingBody
 from botocore.stub import ANY, Stubber
 from PIL import Image, UnidentifiedImageError
@@ -272,7 +274,7 @@ def test_bedrock_image_rejects_credential_settings(tmp_path, mocker, field, valu
     session.assert_not_called()
 
 
-def test_bedrock_text_restores_credential_settings(tmp_path, mocker):
+def test_bedrock_text_restores_credential_settings(tmp_path, mocker, monkeypatch):
     registry = get_registry()
     model = registry.get("bedrock-text").create(
         profile_name="text-profile",
@@ -289,28 +291,48 @@ def test_bedrock_text_restores_credential_settings(tmp_path, mocker):
     restored = registry.parse_functions(db.open_table("texts").schema.metadata)[
         "vector"
     ].function
-    session = mocker.patch.object(boto3, "Session")
-    client = session.return_value.client
-    sts = mocker.Mock()
-    runtime = mocker.Mock()
-    client.side_effect = [sts, runtime]
-    sts.assume_role.return_value = {
-        "Credentials": {
-            "AccessKeyId": "stub-key",
-            "SecretAccessKey": "stub-secret",
-            "SessionToken": "stub-token",
-        }
-    }
+    config = tmp_path / "aws_config"
+    config.write_text("[profile text-profile]\n")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
 
-    assert restored.client is runtime
-    session.assert_called_once_with(
-        region_name=model.region, profile_name="text-profile"
-    )
-    sts.assume_role.assert_called_once_with(
+    # Credentials this close to expiring are renewed before the next request.
+    expiration = datetime.now(timezone.utc) + timedelta(minutes=1)
+    sts = mocker.Mock()
+    sts.assume_role.side_effect = [
+        {
+            "Credentials": {
+                "AccessKeyId": "stub-key",
+                "SecretAccessKey": "stub-secret",
+                "SessionToken": token,
+                "Expiration": expiration,
+            }
+        }
+        for token in ("token-1", "token-2")
+    ]
+    tokens = []
+
+    def respond(request, **kwargs):
+        tokens.append(request.headers["X-Amz-Security-Token"])
+        return AWSResponse(request.url, 200, {}, io.BytesIO(b'{"embedding": [1.0]}'))
+
+    create_client = boto3.Session.client
+
+    def client(session, service_name, **kwargs):
+        assert session.profile_name == "text-profile"
+        if service_name == "sts":
+            return sts
+        runtime = create_client(session, service_name, **kwargs)
+        runtime.meta.events.register("before-send.bedrock-runtime", respond)
+        return runtime
+
+    monkeypatch.setattr(boto3.Session, "client", client)
+
+    assert restored.compute_source_embeddings(["a", "b"]) == [[1.0], [1.0]]
+    assert tokens == [b"token-1", b"token-2"]
+    sts.assume_role.assert_called_with(
         RoleArn="arn:aws:iam::123456789012:role/TextRole",
         RoleSessionName="text-session",
     )
-    assert client.call_args.kwargs["aws_session_token"] == "stub-token"
 
 
 def test_bedrock_text_cohere_v3(bedrock_runtime, mocker):

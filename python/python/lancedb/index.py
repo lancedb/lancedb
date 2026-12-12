@@ -817,10 +817,11 @@ class IvfFlat:
 
         This is used when training the index to calculate the IVF partitions
         (vectors are grouped in partitions with similar vectors according to this
-        distance type) and to calculate a subvector's code during quantization.
+        distance type).
 
-        The distance type used to train an index MUST match the distance type used
-        to search the index.  Failure to do so will yield inaccurate results.
+        The index can serve searches that use this metric. See
+        [LanceVectorQueryBuilder.distance_type][lancedb.query.LanceVectorQueryBuilder.distance_type]
+        for index selection and fallback.
 
         The following distance types are available:
 
@@ -969,8 +970,9 @@ class IvfPq:
         (vectors are grouped in partitions with similar vectors according to this
         distance type) and to calculate a subvector's code during quantization.
 
-        The distance type used to train an index MUST match the distance type used
-        to search the index.  Failure to do so will yield inaccurate results.
+        The index can serve searches that use this metric. See
+        [LanceVectorQueryBuilder.distance_type][lancedb.query.LanceVectorQueryBuilder.distance_type]
+        for index selection and fallback.
 
         The following distance types are available:
 
@@ -1150,6 +1152,7 @@ __all__ = [
     "LabelList",
     "Fm",
     "NGram",
+    "ZoneMap",
     "RTree",
     "ScalarPlugin",
     "BloomFilter",

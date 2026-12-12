@@ -21,6 +21,7 @@ pub struct AddColumnsBuilder {
     functions: Vec<(FunctionApplication, Option<String>)>,
     read_columns: Option<Vec<String>>,
     options: Option<ComputedColumnOptions>,
+    output_group: bool,
 }
 
 impl std::fmt::Debug for AddColumnsBuilder {
@@ -31,6 +32,7 @@ impl std::fmt::Debug for AddColumnsBuilder {
             .field("computed", &self.computed)
             .field("function_count", &self.functions.len())
             .field("read_columns", &self.read_columns)
+            .field("output_group", &self.output_group)
             .finish()
     }
 }
@@ -44,6 +46,7 @@ impl AddColumnsBuilder {
             functions: Vec::new(),
             read_columns: None,
             options: None,
+            output_group: false,
         }
     }
 
@@ -208,6 +211,38 @@ impl AddColumnsBuilder {
         self
     }
 
+    /// Declare the [`computed`](Self::computed) columns of this call as one
+    /// output group, such as the fields of one struct-returning call: each
+    /// carries the same [`OUTPUT_GROUP_META_KEY`](super::computed_columns::OUTPUT_GROUP_META_KEY),
+    /// and refreshing any of them fills all of them in one commit. Requires
+    /// at least two columns, none reading another.
+    ///
+    /// Members are stored as kind [`SQL_OUTPUT_KIND`](super::computed_columns::SQL_OUTPUT_KIND),
+    /// which older lancedb versions refuse to refresh. Declaring a group needs
+    /// a LanceDB Embedded build with `experimental-functions`; LanceDB
+    /// Enterprise returns `NotSupported` for now.
+    ///
+    /// ```no_run
+    /// # use lancedb::Table;
+    /// # async fn declare(table: &Table) -> lancedb::Result<()> {
+    /// let call = "named_struct('total', price * qty, 'label', upper(name))";
+    /// table
+    ///     .add_columns()
+    ///     .computed("total", format!("{call}['total']"))
+    ///     .computed("label", format!("{call}['label']"))
+    ///     .output_group()
+    ///     .execute()
+    ///     .await?;
+    /// // Fills `total` and `label` in one commit.
+    /// table.refresh_column("total").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn output_group(mut self) -> Self {
+        self.output_group = true;
+        self
+    }
+
     /// Add the columns.
     pub async fn execute(self) -> Result<AddColumnsResult> {
         let Self {
@@ -217,7 +252,13 @@ impl AddColumnsBuilder {
             functions,
             read_columns,
             options,
+            output_group,
         } = self;
+        if output_group && (computed.len() < 2 || !functions.is_empty() || transform.is_some()) {
+            return Err(Error::InvalidInput {
+                message: "an output group takes two or more SQL computed columns".into(),
+            });
+        }
         if let Some(options) = &options {
             options.validate()?;
             if computed.is_empty() && functions.is_empty() {
@@ -265,7 +306,11 @@ impl AddColumnsBuilder {
                             .into(),
                     });
                 }
-                parent.add_computed_columns(&computed, options).await
+                if output_group {
+                    parent.add_computed_output_group(&computed, options).await
+                } else {
+                    parent.add_computed_columns(&computed, options).await
+                }
             }
             (None, true, bindings) => {
                 if read_columns.is_some() {
@@ -406,6 +451,113 @@ mod tests {
                 .get("auto_refresh_interval_seconds")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn an_output_group_shares_one_id_per_declaration() {
+        use crate::table::computed_columns::OUTPUT_GROUP_META_KEY;
+        use crate::table::{ColumnAlteration, FieldMetadataUpdate};
+
+        let table = table_with_two_columns("output_group").await;
+        let call = "named_struct('a', x + 1, 'b', y * 2)";
+        for (a, b) in [("a1", "b1"), ("a2", "b2")] {
+            table
+                .add_columns()
+                .computed(a, format!("{call}['a']"))
+                .computed(b, format!("{call}['b']"))
+                .output_group()
+                .execute()
+                .await
+                .unwrap();
+        }
+        table
+            .add_columns()
+            .computed("plain", "x")
+            .execute()
+            .await
+            .unwrap();
+        let schema = table.schema().await.unwrap();
+        let group = |name: &str| {
+            schema
+                .field_with_name(name)
+                .unwrap()
+                .metadata()
+                .get(OUTPUT_GROUP_META_KEY)
+                .cloned()
+        };
+        assert!(group("a1").is_some());
+        assert_eq!(group("a1"), group("b1"));
+        assert_eq!(group("a2"), group("b2"));
+        assert_ne!(group("a1"), group("a2"));
+        assert_eq!(group("plain"), None);
+        let declared = crate::table::computed_columns::computed_columns(&schema);
+        let declared_group = |name: &str| {
+            declared
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap()
+                .output_group
+                .clone()
+        };
+        assert_eq!(declared_group("b1"), group("b1"));
+        // Versions that cannot refresh a group together refuse its kind.
+        assert_eq!(
+            schema
+                .field_with_name("a1")
+                .unwrap()
+                .metadata()
+                .get(crate::table::computed_columns::KIND_META_KEY)
+                .map(String::as_str),
+            Some(crate::table::computed_columns::SQL_OUTPUT_KIND)
+        );
+        assert_eq!(declared_group("plain"), None);
+
+        // The id is part of the declaration: it cannot be added, moved or
+        // stripped, and a rename carries it.
+        for update in [
+            FieldMetadataUpdate::new("a1").set(OUTPUT_GROUP_META_KEY, "other"),
+            FieldMetadataUpdate::new("plain").set(OUTPUT_GROUP_META_KEY, group("a1").unwrap()),
+        ] {
+            let err = table.update_field_metadata(&[update]).await.unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        }
+        table
+            .alter_columns(&[ColumnAlteration::new("b1".into()).rename("renamed".into())])
+            .await
+            .unwrap();
+        let schema = table.schema().await.unwrap();
+        assert_eq!(
+            schema
+                .field_with_name("renamed")
+                .unwrap()
+                .metadata()
+                .get(OUTPUT_GROUP_META_KEY),
+            group("a1").as_ref()
+        );
+
+        let err = table
+            .add_columns()
+            .computed("alone", "x")
+            .output_group()
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+
+        // One snapshot fills every member, so none may read another.
+        let err = table
+            .add_columns()
+            .computed("first", "x + 1")
+            .computed("second", "first * 2")
+            .output_group()
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("same output group"), "{err}");
     }
 
     #[tokio::test]

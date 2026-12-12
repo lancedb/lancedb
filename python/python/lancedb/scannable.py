@@ -345,19 +345,31 @@ def _register_optional_converters():
         @to_scannable.register(HFDatasetDict)
         def _from_hf_dataset_dict(data: HFDatasetDict) -> Scannable:
             # HuggingFace DatasetDict: combine all splits with a 'split' column
-            schema = data[list(data.keys())[0]].features.arrow_schema
-            if "split" not in schema.names:
+            split_schema = None
+            for dataset in data.values():
+                if split_schema is None:
+                    split_schema = dataset.features.arrow_schema
+                elif split_schema != dataset.features.arrow_schema:
+                    # Columns are combined by position, so splits with
+                    # reordered or different columns would mix up values.
+                    raise TypeError(
+                        "All datasets in a HuggingFace DatasetDict must have "
+                        "the same schema"
+                    )
+            schema = split_schema
+            has_split_column = "split" in schema.names
+            if not has_split_column:
                 schema = schema.append(pa.field("split", pa.string()))
 
             def gen():
                 for split_name, dataset in data.items():
                     for batch in _hf_batches(dataset):
-                        split_arr = pa.array(
-                            [split_name] * len(batch), type=pa.string()
-                        )
-                        yield pa.RecordBatch.from_arrays(
-                            list(batch.columns) + [split_arr], schema=schema
-                        )
+                        columns = list(batch.columns)
+                        if not has_split_column:
+                            columns.append(
+                                pa.array([split_name] * len(batch), type=pa.string())
+                            )
+                        yield pa.RecordBatch.from_arrays(columns, schema=schema)
 
             total_rows = sum(len(dataset) for dataset in data.values())
             return Scannable(

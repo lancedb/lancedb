@@ -76,7 +76,7 @@ pub fn query_schemas(
             (Arc::new(fts_schema), vec_schema)
         }
         (Some(fts_schema), None) => {
-            let vec_schema = with_field_name_replaced(&fts_schema, DIST_COL, SCORE_COL);
+            let vec_schema = with_field_name_replaced(&fts_schema, SCORE_COL, DIST_COL);
             (fts_schema, Arc::new(vec_schema))
         }
         (None, None) => (Arc::new(empty_fts_schema()), Arc::new(empty_vec_schema())),
@@ -345,5 +345,47 @@ mod test {
             scores.iter().map(|e| e.unwrap()).collect::<Vec<_>>(),
             vec![0.0, 0.0, 0.0, 0.0, 0.0]
         );
+    }
+
+    #[test]
+    fn test_query_schemas() {
+        let fts_schema = Arc::new(Schema::new(vec![
+            Field::new("text", DataType::Utf8, false),
+            Field::new(SCORE_COL, DataType::Float32, false),
+            Field::new(ROW_ID, DataType::UInt64, false),
+        ]));
+        let vec_schema = Arc::new(Schema::new(vec![
+            Field::new("text", DataType::Utf8, false),
+            Field::new(DIST_COL, DataType::Float32, false),
+            Field::new(ROW_ID, DataType::UInt64, false),
+        ]));
+
+        let fts_batch = RecordBatch::new_empty(fts_schema.clone());
+        let vec_batch = RecordBatch::new_empty(vec_schema.clone());
+
+        // Both legs present
+        let (fts_out, vec_out) = query_schemas(
+            std::slice::from_ref(&fts_batch),
+            std::slice::from_ref(&vec_batch),
+        );
+        assert_eq!(fts_out, fts_schema);
+        assert_eq!(vec_out, vec_schema);
+
+        // Only vector leg present -> synthesize FTS schema with SCORE_COL
+        let (fts_out, vec_out) = query_schemas(&[], std::slice::from_ref(&vec_batch));
+        assert_eq!(vec_out, vec_schema);
+        assert!(fts_out.column_with_name(SCORE_COL).is_some());
+        assert!(fts_out.column_with_name(DIST_COL).is_none());
+
+        // Only FTS leg present -> synthesize vector schema with DIST_COL
+        let (fts_out, vec_out) = query_schemas(std::slice::from_ref(&fts_batch), &[]);
+        assert_eq!(fts_out, fts_schema);
+        assert!(vec_out.column_with_name(DIST_COL).is_some());
+        assert!(vec_out.column_with_name(SCORE_COL).is_none());
+
+        // Both legs empty
+        let (fts_out, vec_out) = query_schemas(&[], &[]);
+        assert!(fts_out.column_with_name(SCORE_COL).is_some());
+        assert!(vec_out.column_with_name(DIST_COL).is_some());
     }
 }

@@ -18,7 +18,9 @@ use lance_index::scalar::{
     BuiltinIndexType, ScalarIndexParams, bitmap::BitmapIndexPlugin, fmindex::FMIndexPlugin,
     label_list::LabelListIndexPlugin,
 };
-use lance_index::vector::bq::RQBuildParams;
+use lance_index::vector::bq::{
+    RABIT_MAX_NUM_BITS, RABIT_MIN_NUM_BITS, RQBuildParams, validate_rq_num_bits,
+};
 use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
@@ -97,8 +99,11 @@ impl NativeTable {
         }
         let suggested = suggested_num_sub_vectors(dim);
         if num_bits.is_some_and(|num_bits| num_bits == 4) && !suggested.is_multiple_of(2) {
-            // num_sub_vectors must be even when 4 bits are used
-            suggested + 1
+            // 4-bit PQ packs two codes per byte, so num_sub_vectors must be
+            // even while still dividing `dim`. Doubling an odd suggestion turns
+            // dim/16 -> dim/8, dim/8 -> dim/4, and 1 -> 2, all of which are
+            // even divisors of any positive even `dim`.
+            suggested * 2
         } else {
             suggested
         }
@@ -172,30 +177,30 @@ impl NativeTable {
         opts: &crate::index::IndexBuilder,
         column: &str,
     ) -> Result<Option<String>> {
-        let name = if opts.exist_ok {
-            Some(if let Some(name) = &opts.name {
-                name.clone()
-            } else {
-                let names = lance_core::datatypes::parse_field_path(column)?;
-                let default_name = if matches!(&opts.index, Index::FTS(_))
-                    || names.iter().any(|name| name.contains('.'))
-                {
-                    column.to_string()
-                } else {
-                    names.join(".")
-                };
-                let suffix = if matches!(&opts.index, Index::FTS(params) if params.get_document_granularity().is_list_element())
-                {
-                    "_list_element_idx"
-                } else {
-                    "_idx"
-                };
-                format!("{default_name}{suffix}")
-            })
+        opts.exist_ok
+            .then(|| Self::index_name(opts, column))
+            .transpose()
+    }
+
+    pub(super) fn index_name(opts: &crate::index::IndexBuilder, column: &str) -> Result<String> {
+        if let Some(name) = &opts.name {
+            return Ok(name.clone());
+        }
+        let names = lance_core::datatypes::parse_field_path(column)?;
+        let default_name = if matches!(&opts.index, Index::FTS(_))
+            || names.iter().any(|name| name.contains('.'))
+        {
+            column.to_string()
         } else {
-            None
+            names.join(".")
         };
-        Ok(name)
+        let suffix = if matches!(&opts.index, Index::FTS(params) if params.get_document_granularity().is_list_element())
+        {
+            "_list_element_idx"
+        } else {
+            "_idx"
+        };
+        Ok(format!("{default_name}{suffix}"))
     }
 
     /// Builds a prepared index and publishes the new dataset version.
@@ -443,10 +448,19 @@ impl NativeTable {
                     index.sample_rate,
                     index.max_iterations,
                 );
-                let rq_params = index
-                    .num_bits
-                    .map(|num_bits| RQBuildParams::new(num_bits as u8))
-                    .unwrap_or_default();
+                let rq_params = match index.num_bits {
+                    Some(num_bits) => {
+                        let num_bits = u8::try_from(num_bits).map_err(|_| Error::InvalidInput {
+                            message: format!(
+                                "IVF_RQ num_bits must be in {}..={}, got {}",
+                                RABIT_MIN_NUM_BITS, RABIT_MAX_NUM_BITS, num_bits
+                            ),
+                        })?;
+                        validate_rq_num_bits(num_bits)?;
+                        RQBuildParams::new(num_bits)
+                    }
+                    None => RQBuildParams::default(),
+                };
                 let lance_idx_params = VectorIndexParams::with_ivf_rq_params(
                     index.distance_type.into(),
                     ivf_params,
@@ -535,7 +549,7 @@ impl NativeTable {
     }
 
     // Helper method to get the correct IndexType based on the Index variant and field data type
-    fn get_index_type_for_field(field: &Field, index: &Index) -> Result<IndexType> {
+    pub(super) fn get_index_type_for_field(field: &Field, index: &Index) -> Result<IndexType> {
         let index_type = match index {
             Index::Auto => match AutoIndex::resolve(field) {
                 Some(AutoIndex::IvfPq) => IndexType::Vector,
@@ -3121,5 +3135,185 @@ mod tests {
         let result = table.list_indices().await.unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].index_type, crate::index::IndexType::Bitmap);
+    }
+
+    #[tokio::test]
+    async fn test_create_ivf_rq_rejects_out_of_range_num_bits() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let dims = 16;
+        let num_rows = 300;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "vector",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dims),
+            false,
+        )]));
+        let values = Float32Array::from_iter_values((0..(num_rows * dims)).map(|i| i as f32));
+        let vectors = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            dims,
+            Arc::new(values),
+            None,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(vectors)]).unwrap();
+        let table = conn
+            .create_table("test_ivf_rq_num_bits", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        for num_bits in [0, 10, 256, 257, 261, u32::MAX] {
+            let err = table
+                .create_index(
+                    &["vector"],
+                    Index::IvfRq(
+                        crate::index::vector::IvfRqIndexBuilder::default()
+                            .num_partitions(2)
+                            .num_bits(num_bits),
+                    ),
+                )
+                .execute()
+                .await
+                .expect_err(&format!("num_bits={num_bits} should be rejected"));
+
+            assert!(
+                matches!(&err, crate::Error::InvalidInput { message } if message.contains(&format!("got {num_bits}"))),
+                "unexpected error for num_bits={num_bits}: {err:?}"
+            );
+        }
+
+        assert!(table.list_indices().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_get_num_sub_vectors_4bit_always_divides_even_dimensions() {
+        use super::NativeTable;
+
+        for dim in (2..=1024).step_by(2) {
+            let m = NativeTable::get_num_sub_vectors(None, dim, Some(4));
+            assert!(m > 0, "dim={dim}: num_sub_vectors must be positive");
+            assert_eq!(
+                m % 2,
+                0,
+                "dim={dim}: 4-bit PQ num_sub_vectors ({m}) must be even"
+            );
+            assert_eq!(
+                dim % m,
+                0,
+                "dim={dim}: 4-bit PQ num_sub_vectors ({m}) must divide dim"
+            );
+        }
+
+        // Specific dimensions that previously produced non-divisors (e.g. 5+1=6 for dim=80, 40)
+        assert_eq!(NativeTable::get_num_sub_vectors(None, 80, Some(4)), 10);
+        assert_eq!(NativeTable::get_num_sub_vectors(None, 40, Some(4)), 10);
+        assert_eq!(NativeTable::get_num_sub_vectors(None, 144, Some(4)), 18);
+        assert_eq!(NativeTable::get_num_sub_vectors(None, 400, Some(4)), 50);
+        // Even suggested counts stay unchanged
+        assert_eq!(NativeTable::get_num_sub_vectors(None, 128, Some(4)), 8);
+        assert_eq!(NativeTable::get_num_sub_vectors(None, 32, Some(4)), 2);
+        // 8-bit / default behavior stays unchanged
+        assert_eq!(NativeTable::get_num_sub_vectors(None, 80, None), 5);
+        assert_eq!(NativeTable::get_num_sub_vectors(None, 80, Some(8)), 5);
+        // Explicit user value is always preserved
+        assert_eq!(NativeTable::get_num_sub_vectors(Some(4), 80, Some(4)), 4);
+    }
+
+    #[tokio::test]
+    async fn test_create_4bit_pq_indices_with_default_num_sub_vectors() {
+        use crate::index::vector::{IvfHnswPqIndexBuilder, IvfPqIndexBuilder};
+        use crate::query::ExecutableQuery;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let num_rows = 256;
+
+        for dims in [6_i32, 40_i32, 80_i32] {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new(
+                    "vector",
+                    DataType::FixedSizeList(
+                        Arc::new(Field::new("item", DataType::Float32, true)),
+                        dims,
+                    ),
+                    false,
+                ),
+            ]));
+            let ids = Int32Array::from_iter_values(0..num_rows);
+            let values = Float32Array::from_iter_values(
+                (0..(num_rows * dims)).map(|i| ((i % 97) as f32) * 0.01),
+            );
+            let vectors = FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                dims,
+                Arc::new(values),
+                None,
+            )
+            .unwrap();
+            let batch =
+                RecordBatch::try_new(schema, vec![Arc::new(ids), Arc::new(vectors)]).unwrap();
+
+            let table = conn
+                .create_table(format!("test_pq4_dim_{dims}"), batch)
+                .execute()
+                .await
+                .unwrap();
+
+            table
+                .create_index(
+                    &["vector"],
+                    Index::IvfPq(IvfPqIndexBuilder::default().num_partitions(2).num_bits(4)),
+                )
+                .execute()
+                .await
+                .unwrap();
+
+            let results = table
+                .query()
+                .nearest_to(vec![0.1_f32; dims as usize])
+                .unwrap()
+                .limit(5)
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(results.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
+
+            // Also verify IVF_HNSW_PQ with 4-bit quantization and default num_sub_vectors
+            table
+                .create_index(
+                    &["vector"],
+                    Index::IvfHnswPq(
+                        IvfHnswPqIndexBuilder::default()
+                            .num_partitions(2)
+                            .num_bits(4),
+                    ),
+                )
+                .replace(true)
+                .execute()
+                .await
+                .unwrap();
+
+            let hnsw_results = table
+                .query()
+                .nearest_to(vec![0.1_f32; dims as usize])
+                .unwrap()
+                .limit(5)
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(
+                hnsw_results
+                    .iter()
+                    .map(RecordBatch::num_rows)
+                    .sum::<usize>(),
+                5
+            );
+        }
     }
 }

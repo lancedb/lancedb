@@ -12,6 +12,7 @@ use futures::TryStreamExt;
 use lance::Dataset;
 use lance::blob::blob_field as blob;
 use lance::dataset::WriteParams;
+use lance::io::ObjectStoreParams;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_table::format::BasePath;
 use lancedb::{
@@ -22,6 +23,7 @@ use lancedb::{
         ListingDatabaseOptions, NewTableConfig, OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS,
         OPT_NEW_TABLE_STORAGE_VERSION,
     },
+    index::Index,
     query::{ExecutableQuery, QueryBase},
     table::{AddDataMode, CompactionOptions, OptimizeAction, OptimizeStats, WriteOptions},
 };
@@ -1662,7 +1664,18 @@ async fn external_uri_struct_round_trips_with_flag() -> Result<()> {
         .await?;
 
     let ids = collect_row_ids(&table).await?;
-    let bytes = table.fetch_blobs("image", &ids).await?;
+    let err = table.fetch_blobs("image", &ids).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("allow_external_blob_outside_bases"),
+        "default read handle must reject unregistered external blobs, got: {err}"
+    );
+    let reopened = db
+        .open_table("t")
+        .allow_external_blob_outside_bases(true)
+        .execute()
+        .await?;
+    let bytes = reopened.fetch_blobs("image", &ids).await?;
     assert_eq!(bytes.value(0), payload);
     Ok(())
 }
@@ -1732,7 +1745,33 @@ async fn external_ranges_round_trip_with_registered_base_and_opt_in() -> Result<
             .allow_external_blob_outside_bases(!registered_base)
             .execute()
             .await?;
-        let reopened = db.open_table(name).execute().await?;
+        let reopened = if registered_base {
+            let err = db.open_table(name).execute().await.unwrap_err();
+            assert!(
+                err.to_string().contains("base_store_params"),
+                "reopening external base without grant must fail closed, got: {err}"
+            );
+            db.open_table(name)
+                .base_store_params([(base_uri.clone(), ObjectStoreParams::default())])
+                .execute()
+                .await?
+        } else {
+            let default_reopened = db.open_table(name).execute().await?;
+            let default_ids = collect_row_ids(&default_reopened).await?;
+            let err = default_reopened
+                .fetch_blobs("image", &default_ids)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("allow_external_blob_outside_bases"),
+                "default read handle must reject unregistered external blobs, got: {err}"
+            );
+            db.open_table(name)
+                .allow_external_blob_outside_bases(true)
+                .execute()
+                .await?
+        };
         let ids = collect_row_ids(&reopened).await?;
         let bytes = reopened.fetch_blobs("image", &ids).await?;
         assert_eq!(bytes.value(0), &payload[..6]);
@@ -1776,6 +1815,67 @@ async fn external_uri_add_requires_opt_in() -> Result<()> {
     Ok(())
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn merge_insert_external_uri_requires_opt_in(
+    #[values(false, true)] indexed: bool,
+    #[values(false, true)] string_uri: bool,
+) -> Result<()> {
+    let tmp = tempdir().unwrap();
+    let db = connect(tmp.path().join("db").to_str().unwrap())
+        .execute()
+        .await?;
+    let payload: &[u8] = b"external-merge-payload";
+    let uri = write_payload_file_uri(tmp.path(), "payload.bin", payload);
+    let table =
+        create_inline_blob_table(&db, "t", &[1], &[Some(b"inline-bytes".as_slice())]).await?;
+    if indexed {
+        table.create_index(&["id"], Index::Auto).execute().await?;
+    }
+    let source = |id| {
+        if string_uri {
+            uri_string_batch(id, &uri)
+        } else {
+            uri_struct_batch(id, &uri)
+        }
+    };
+    let mut merge = table.merge_insert(&["id"]);
+    merge
+        .when_matched_update_all(None)
+        .when_not_matched_insert_all();
+
+    // Row 1 takes the update path and row 2 the insert path.
+    for id in [1, 2] {
+        let version = table.version().await?;
+        let err = merge.clone().execute(source(id)).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("outside registered external bases"),
+            "got: {err}"
+        );
+        assert_eq!(table.version().await?, version);
+
+        let mut allowed = merge.clone();
+        allowed.allow_external_blob_outside_bases(true);
+        let result = allowed.execute(source(id)).await?;
+        assert_eq!(result.num_updated_rows, u64::from(id == 1));
+        assert_eq!(result.num_inserted_rows, u64::from(id == 2));
+    }
+
+    let reopened = db
+        .open_table("t")
+        .allow_external_blob_outside_bases(true)
+        .execute()
+        .await?;
+    let pairs = collect_id_rowid(&reopened).await?;
+    assert_eq!(pairs.len(), 2);
+    let row_ids: Vec<u64> = pairs.iter().map(|(_, row_id)| *row_id).collect();
+    let bytes = reopened.fetch_blobs("image", &row_ids).await?;
+    assert_eq!(bytes.value(0), payload);
+    assert_eq!(bytes.value(1), payload);
+    Ok(())
+}
+
 #[tokio::test]
 async fn string_uri_input_round_trips_as_external_reference() -> Result<()> {
     let tmp = tempdir().unwrap();
@@ -1796,10 +1896,21 @@ async fn string_uri_input_round_trips_as_external_reference() -> Result<()> {
         .await?;
 
     let ids = collect_row_ids(&table).await?;
-    let bytes = table.fetch_blobs("image", &ids).await?;
+    let err = table.fetch_blobs("image", &ids).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("allow_external_blob_outside_bases"),
+        "default read handle must reject unregistered external blobs, got: {err}"
+    );
+    let reopened = db
+        .open_table("t")
+        .allow_external_blob_outside_bases(true)
+        .execute()
+        .await?;
+    let bytes = reopened.fetch_blobs("image", &ids).await?;
     assert_eq!(bytes.value(0), payload);
 
-    let files = table.fetch_blob_files("image", &ids).await?;
+    let files = reopened.fetch_blob_files("image", &ids).await?;
     let file = files[0].as_ref().expect("missing blob file");
     assert_eq!(file.uri(), Some(uri.as_str()));
     Ok(())
@@ -1867,7 +1978,18 @@ async fn external_uri_rows_mix_with_inline_rows() -> Result<()> {
 
     let pairs = collect_id_rowid(&table).await?;
     let row_ids: Vec<u64> = pairs.iter().map(|(_, r)| *r).collect();
-    let bytes = table.fetch_blobs("image", &row_ids).await?;
+    let err = table.fetch_blobs("image", &row_ids).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("allow_external_blob_outside_bases"),
+        "default read handle must reject unregistered external blobs, got: {err}"
+    );
+    let reopened = db
+        .open_table("t")
+        .allow_external_blob_outside_bases(true)
+        .execute()
+        .await?;
+    let bytes = reopened.fetch_blobs("image", &row_ids).await?;
     for (i, (id, _)) in pairs.iter().enumerate() {
         match id {
             1 => assert_eq!(bytes.value(i), b"inline-bytes"),
@@ -2169,7 +2291,16 @@ async fn create_table_with_data_registers_initial_base_atomically() -> Result<()
     assert_eq!(registered.path, base_uri);
     assert!(!registered.is_dataset_root);
 
-    let reopened = db.open_table("videos").execute().await?;
+    let err = db.open_table("videos").execute().await.unwrap_err();
+    assert!(
+        err.to_string().contains("base_store_params"),
+        "reopening external base without grant must fail closed, got: {err}"
+    );
+    let reopened = db
+        .open_table("videos")
+        .base_store_params([(base_uri, ObjectStoreParams::default())])
+        .execute()
+        .await?;
     let ids = collect_row_ids(&reopened).await?;
     let files = reopened.fetch_blob_files("image", &ids).await?;
     let file = files[0].as_ref().unwrap();
@@ -2209,8 +2340,22 @@ async fn create_table_with_data_accepts_unregistered_uri_only_with_opt_in() -> R
         .execute()
         .await?;
     assert_eq!(table.version().await?, 1);
-    let reopened = db.open_table("videos").execute().await?;
-    let ids = collect_row_ids(&reopened).await?;
+    let default_reopened = db.open_table("videos").execute().await?;
+    let ids = collect_row_ids(&default_reopened).await?;
+    let err = default_reopened
+        .fetch_blobs("image", &ids)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("allow_external_blob_outside_bases"),
+        "default read handle must reject unregistered external blobs, got: {err}"
+    );
+    let reopened = db
+        .open_table("videos")
+        .allow_external_blob_outside_bases(true)
+        .execute()
+        .await?;
     let bytes = reopened.fetch_blobs("image", &ids).await?;
     assert_eq!(bytes.value(0), &payload[..6]);
     Ok(())
@@ -2249,7 +2394,16 @@ async fn create_empty_table_with_initial_bases_bootstraps_base_with_auto_id() ->
         ))
         .execute()
         .await?;
-    let reopened = db.open_table("videos").execute().await?;
+    let err = db.open_table("videos").execute().await.unwrap_err();
+    assert!(
+        err.to_string().contains("base_store_params"),
+        "reopening external base without grant must fail closed, got: {err}"
+    );
+    let reopened = db
+        .open_table("videos")
+        .base_store_params([(base_uri, ObjectStoreParams::default())])
+        .execute()
+        .await?;
     let ids = collect_row_ids(&reopened).await?;
     let files = reopened.fetch_blob_files("image", &ids).await?;
     assert_eq!(files[0].as_ref().unwrap().uri(), Some("clip.mp4"));
@@ -2290,7 +2444,10 @@ async fn created_bases_read_back_with_scoped_storage_options() -> Result<()> {
                 &[None, None],
             ),
         )
-        .initial_bases(vec![local_base(1, base_a), local_base(2, base_b)])
+        .initial_bases(vec![
+            local_base(1, base_a.clone()),
+            local_base(2, base_b.clone()),
+        ])
         .storage_options(storage_options)
         .execute()
         .await?;
@@ -2299,6 +2456,10 @@ async fn created_bases_read_back_with_scoped_storage_options() -> Result<()> {
     let reopened = db
         .open_table("videos")
         .storage_options(storage_options)
+        .base_store_params([
+            (base_a, ObjectStoreParams::default()),
+            (base_b, ObjectStoreParams::default()),
+        ])
         .execute()
         .await?;
     let ids = collect_row_ids(&reopened).await?;
@@ -2337,13 +2498,20 @@ async fn scoped_storage_options_do_not_leak_between_bases_on_reopen() -> Result<
             &[None, None],
         ),
     )
-    .initial_bases(vec![local_base(1, base_a), local_base(2, base_b)])
+    .initial_bases(vec![
+        local_base(1, base_a.clone()),
+        local_base(2, base_b.clone()),
+    ])
     .execute()
     .await?;
 
     let reopened = db
         .open_table("videos")
         .storage_options([("base_1.scheduler_error_mode", "invalid")])
+        .base_store_params([
+            (base_a, ObjectStoreParams::default()),
+            (base_b, ObjectStoreParams::default()),
+        ])
         .execute()
         .await?;
     let pairs = sorted_id_rowid(&reopened).await?;
@@ -2429,13 +2597,20 @@ async fn namespace_reopen_applies_scoped_options_to_their_own_base() -> Result<(
             &[None, None],
         ),
     )
-    .initial_bases(vec![local_base(1, base_a), local_base(2, base_b)])
+    .initial_bases(vec![
+        local_base(1, base_a.clone()),
+        local_base(2, base_b.clone()),
+    ])
     .execute()
     .await?;
 
     let reopened = db
         .open_table("videos")
         .storage_options([("base_1.scheduler_error_mode", "invalid")])
+        .base_store_params([
+            (base_a, ObjectStoreParams::default()),
+            (base_b, ObjectStoreParams::default()),
+        ])
         .execute()
         .await?;
     let pairs = sorted_id_rowid(&reopened).await?;

@@ -53,6 +53,7 @@ pub struct SdkSqlExecutor {
     authentication: crate::server_config::Authentication,
     tls: crate::server_config::TlsOptions,
     azure_storage_account_name: Option<String>,
+    connect_timeout: std::time::Duration,
 }
 
 impl SdkSqlExecutor {
@@ -61,6 +62,7 @@ impl SdkSqlExecutor {
             Self::new_with_authentication(String::new(), conn.authentication.clone())
                 .with_tls(conn.tls.clone());
         executor.azure_storage_account_name = conn.azure_storage_account_name.clone();
+        executor.connect_timeout = conn.connect_timeout;
         executor
     }
 
@@ -75,6 +77,9 @@ impl SdkSqlExecutor {
             authentication,
             tls: Default::default(),
             azure_storage_account_name: None,
+            connect_timeout: std::time::Duration::from_secs(
+                crate::server_config::DEFAULT_CONNECT_TIMEOUT_SECS,
+            ),
         }
     }
 
@@ -141,11 +146,21 @@ impl SqlQueryExecutor for SdkSqlExecutor {
         }
         let mut config =
             crate::lancedb_client_config(&self.tls, &self.authentication).unwrap_or_default();
-        // Preserve the CLI's bounded startup probe, including the TLS handshake.
-        config.timeout_config.connect_timeout = Some(std::time::Duration::from_secs(5));
+        // The SDK bounds the TCP/TLS connect and its reply check by this
+        // timeout. The CLI bounds both together by `connect_timeout` below, so
+        // give the SDK a little more and the CLI's error, which names the
+        // setting, is the one reported.
+        config.timeout_config.connect_timeout =
+            Some(self.connect_timeout + std::time::Duration::from_secs(1));
         builder = builder.client_config(config);
-        let connection = builder.execute().await?;
-        connection.check_sql_connection().await?;
+        let timeout = self.connect_timeout;
+        let connection = tokio::time::timeout(timeout, async {
+            let connection = builder.execute().await?;
+            connection.check_sql_connection().await?;
+            Ok::<_, anyhow::Error>(connection)
+        })
+        .await
+        .map_err(|_| crate::client::ConnectCheckTimeout { timeout })??;
         self.connection = Some(connection);
         Ok(())
     }

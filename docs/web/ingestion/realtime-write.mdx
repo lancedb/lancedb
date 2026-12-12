@@ -27,6 +27,15 @@ does underneath differs:
 
 ## Getting started {#getting-started}
 
+Run the Python setup and upsert examples in order in one session. Start with
+a new LanceDB Embedded database, or replace the connection line with the
+settings for your LanceDB Enterprise deployment.
+
+The Embedded examples were verified with Python SDK versions 0.41.0,
+0.42.0, and 0.42.1. The Enterprise guidance covers server versions 1.12.0,
+1.13.0, 1.14.0–1.14.2, 1.16.0, and 1.16.1. The Enterprise Python examples
+use SDK 0.41.0.
+
 ### 1\. Create a table with a primary key {#primary-key}
 
 RTE deduplicates writes by primary key. Create the table with a non-nullable
@@ -43,13 +52,15 @@ like [LeRobotDataset](/integrations/lerobotdataset)'s `frames` table —
 ```python Python icon="python"
 from datetime import timedelta
 
+import lancedb
 import numpy as np
 import pyarrow as pa
 from lancedb import RTEWriteSpec
 from lancedb.index import FTS, BTree, IvfPq
 
-# Embedded: db = lancedb.connect("./my_db")
-db = lancedb.connect("db://my_db", api_key="...", host_override="https://...")
+db = lancedb.connect("./my_db")
+# For Enterprise, use your database URI, API key, and API endpoint.
+# db = lancedb.connect("db://my_db", api_key="...", host_override="https://...")
 
 dim = 768
 schema = pa.schema([
@@ -103,7 +114,8 @@ frames.set_unenforced_primary_key(["frame_id"]).await?;
 ```
 </CodeGroup>
 
-Or in SQL:
+On LanceDB Enterprise, you can also declare the key with
+[Flight SQL](/basics/sql#sql-is-remote). On Embedded, use the SDK method above.
 
 <CodeGroup>
 ```sql SQL
@@ -114,8 +126,9 @@ ALTER TABLE frames SET UNENFORCED PRIMARY KEY (frame_id)
 ### 2\. Create indexes {#indexes}
 
 By default, RTE maintains every supported index on the table, including
-indexes created after it is enabled. A scalar index on the primary key is
-required for partial updates and deletes.
+indexes created after it is enabled. On LanceDB Enterprise, the partial
+update and delete operations below require an integer or string primary key
+with a scalar index.
 
 <CodeGroup>
 ```python Python icon="python"
@@ -144,7 +157,7 @@ frames.enable_rte(RTEWriteSpec::unsharded()).await?;
 ```
 </CodeGroup>
 
-Or in SQL:
+On LanceDB Enterprise, you can also enable RTE with Flight SQL.
 
 <CodeGroup>
 ```sql SQL
@@ -155,10 +168,9 @@ ALTER TABLE frames SET RTE
 ### 4\. Write {#write}
 
 <Warning>
-On an RTE table, an upsert through `merge_insert` is the only way to write
-rows. Use the form below exactly: `when_matched_update_all()` with no filter,
-plus `when_not_matched_insert_all()`. Other `merge_insert` forms, such as
-conditional updates or deleting rows missing from the source, are rejected.
+On an Embedded RTE table, use `merge_insert` with complete rows. Call
+`when_matched_update_all()` without a filter and
+`when_not_matched_insert_all()`.
 </Warning>
 
 Writes go through `merge_insert` on the primary key, and are visible to queries
@@ -182,10 +194,30 @@ frames.merge_insert("frame_id") \
 ```
 </CodeGroup>
 
-**Partial updates.** Send the primary key plus only the columns you want to
-change; omitted columns keep their current values. This requires a scalar
-index on the primary key. A re-captioning job, for example, only touches
-`caption`:
+**Change a caption on Embedded.** Include every column in the upsert. To
+reuse the batch above, its other field values must still be current.
+For later edits, coordinate writes to the same key and read the current
+complete row before changing its caption.
+
+<CodeGroup>
+```python Python icon="python"
+revised_frames = new_frames.set_column(
+    schema.get_field_index("caption"),
+    schema.field("caption"),
+    pa.array(["a two-finger gripper closing on a cup", "the cup resting upright"]),
+)
+(
+    frames.merge_insert("frame_id")
+    .when_matched_update_all()
+    .when_not_matched_insert_all()
+    .execute(revised_frames)
+)
+```
+</CodeGroup>
+
+**Partial updates on Enterprise.** For existing rows, send the primary key
+and the columns you want to change. Omitted columns keep their current values.
+The following merge updates matching keys and skips missing keys.
 
 <CodeGroup>
 ```python Python icon="python"
@@ -193,13 +225,19 @@ patch = pa.table(
     {"frame_id": [2000, 2001], "caption": ["a two-finger gripper closing on a cup", "the cup resting upright"]},
     schema=pa.schema([schema.field("frame_id"), schema.field("caption")]),
 )
-frames.merge_insert("frame_id").when_matched_update_all().when_not_matched_insert_all().execute(patch)
+frames.merge_insert("frame_id").when_matched_update_all().execute(patch)
 ```
 </CodeGroup>
 
-**Deletes.** The predicate must bind the primary key to literal values. Ranges,
-`OR`, and filters on other columns are rejected. Deletes require a scalar index
-on the primary key.
+**Deletes on Embedded.** `delete()` applies its predicate to the base table
+only. A range, `OR`, or a filter on another column can delete matching base
+rows. A matching fresh row stays visible, even if the delete removes the
+base row with the same key.
+
+**Deletes on Enterprise.** For the `int64` key in this example, use equality
+or `IN` with literal key values. Ranges, `OR`, and predicates on other
+columns are rejected. Verify the result with an
+[RTE-enabled read](/search/realtime-read).
 
 <CodeGroup>
 ```python Python icon="python"
@@ -241,4 +279,4 @@ for the numbers.
 - [Distributed RTE Write](/enterprise/distributed-real-time-write) — how Enterprise shards and scales this
 - [How the Realtime Engine works](/tables/realtime-engine#memwal-format)
 - [Merge insert](/ingestion/merge-insert)
-- [`ALTER TABLE ... SET RTE`](/sql/ddl/table#properties)
+- [Enterprise SQL table properties](/sql/ddl/table#properties)
