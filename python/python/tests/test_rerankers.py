@@ -700,6 +700,33 @@ def test_rrf_multivector_ranks_each_result_list():
     assert result["_rowid"].to_pylist() == [2, 1, 3]
 
 
+@pytest.mark.parametrize(
+    "reranker, expected",
+    [
+        (RRFReranker(), [2 / 61, 1 / 63]),
+        (MRRReranker(), [1.0, 1 / 6]),
+    ],
+)
+@pytest.mark.parametrize("method", ["hybrid", "multivector"])
+def test_rank_fusion_counts_only_the_first_hit_per_ranking(reranker, expected, method):
+    # Row 10 gets one vote from each list. Row 20 remains at rank three.
+    first = pa.table({"_rowid": [10, 10, 20]})
+    second = pa.table({"_rowid": [10]})
+
+    if method == "hybrid":
+        result = reranker.rerank_hybrid("query", first, second)
+    else:
+        result = reranker.rerank_multivector([first, second])
+        kept = reranker.rerank_multivector([first, second], deduplicate=False)
+        assert kept["_rowid"].to_pylist() == [10, 10, 10, 20]
+        assert kept["_relevance_score"].to_pylist() == pytest.approx(
+            [expected[0]] * 3 + [expected[1]]
+        )
+
+    assert result["_rowid"].to_pylist() == [10, 20]
+    assert result["_relevance_score"].to_pylist() == pytest.approx(expected)
+
+
 @pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
 @pytest.mark.parametrize("deduplicate", [True, False])
 def test_rank_fusion_multivector_rejects_null_row_ids(reranker_cls, deduplicate):

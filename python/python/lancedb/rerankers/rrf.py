@@ -16,7 +16,8 @@ class RRFReranker(Reranker):
     """
     Rerank vector, full-text, or hybrid search results using Reciprocal Rank
     Fusion (RRF). Each list contributes `1 / (K + rank)` per row, with ranks
-    starting at 1. A single list keeps its input order.
+    starting at 1. When fusing lists, a repeated row ID contributes only
+    its first rank within each list. A single list keeps its input order.
 
     For vector reranking, run independent searches one query vector at a time.
     Multiple query vectors against a multivector column form one ranked list.
@@ -85,14 +86,10 @@ class RRFReranker(Reranker):
         vector_results: pa.Table,
         fts_results: pa.Table,
     ):
-        vector_ids = self._rank_fusion_ids(vector_results)
-        fts_ids = self._rank_fusion_ids(fts_results)
         rrf_score_map = defaultdict(float)
-
-        # Calculate RRF score of each result
-        for ids in [vector_ids, fts_ids]:
-            for i, result_id in enumerate(ids, 1):
-                rrf_score_map[result_id] += 1 / (i + self.K)
+        for results in (vector_results, fts_results):
+            for rank, result_id in self._rank_fusion_ranks(results):
+                rrf_score_map[result_id] += 1 / (rank + self.K)
 
         # Sort the results based on RRF score. With return_score="all", a row found
         # by both searches must keep its `_distance` and its `_score`.
@@ -153,8 +150,8 @@ class RRFReranker(Reranker):
         # position within the list it came from, not within the concatenation.
         rrf_score_map = defaultdict(float)
         for result in vector_results:
-            for i, result_id in enumerate(self._rank_fusion_ids(result), 1):
-                rrf_score_map[result_id] += 1 / (i + self.K)
+            for rank, result_id in self._rank_fusion_ranks(result):
+                rrf_score_map[result_id] += 1 / (rank + self.K)
 
         combined = pa.concat_tables(vector_results, **self._concat_tables_args)
         if deduplicate:

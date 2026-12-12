@@ -4,7 +4,7 @@
 
 from abc import ABC, abstractmethod
 from packaging.version import Version
-from typing import Union, List, TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterator, List, Union
 
 import numpy as np
 import pyarrow as pa
@@ -228,13 +228,18 @@ class Reranker(ABC):
         return reranked
 
     @staticmethod
-    def _rank_fusion_ids(results: pa.Table) -> list:
+    def _rank_fusion_ranks(results: pa.Table) -> Iterator[tuple[int, int]]:
+        """Yield each row's first rank in this list, preserving other positions."""
         if not results:
-            return []
+            return
         row_ids = results["_rowid"]
         if row_ids.null_count:
             raise ValueError("'_rowid' must not contain nulls for rank fusion")
-        return row_ids.to_pylist()
+        seen = set()
+        for rank, row_id in enumerate(row_ids.to_pylist(), 1):
+            if row_id not in seen:
+                seen.add(row_id)
+                yield rank, row_id
 
     def _deduplicate(self, table: pa.Table):
         """
