@@ -85,8 +85,8 @@ class RRFReranker(Reranker):
         vector_results: pa.Table,
         fts_results: pa.Table,
     ):
-        vector_ids = vector_results["_rowid"].to_pylist() if vector_results else []
-        fts_ids = fts_results["_rowid"].to_pylist() if fts_results else []
+        vector_ids = self._rank_fusion_ids(vector_results)
+        fts_ids = self._rank_fusion_ids(fts_results)
         rrf_score_map = defaultdict(float)
 
         # Calculate RRF score of each result
@@ -148,14 +148,12 @@ class RRFReranker(Reranker):
                     add _rowid to search results like this: \
                     `search().with_row_id(True)`"
             )
-        if any(result["_rowid"].null_count for result in vector_results):
-            raise ValueError("'_rowid' must not contain nulls for rank fusion")
 
         # RRF ranks each result list on its own, so a document's rank is its
         # position within the list it came from, not within the concatenation.
         rrf_score_map = defaultdict(float)
         for result in vector_results:
-            for i, result_id in enumerate(result["_rowid"].to_pylist(), 1):
+            for i, result_id in enumerate(self._rank_fusion_ids(result), 1):
                 rrf_score_map[result_id] += 1 / (i + self.K)
 
         combined = pa.concat_tables(vector_results, **self._concat_tables_args)

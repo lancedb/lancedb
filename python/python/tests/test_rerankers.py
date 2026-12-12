@@ -731,6 +731,21 @@ def test_rank_fusion_multivector_can_keep_duplicate_rows(reranker_cls):
 
 
 @pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+@pytest.mark.parametrize("vector_id, fts_id", [(None, None), (None, 1), (1, None)])
+def test_rank_fusion_hybrid_rejects_null_row_ids(
+    reranker_cls, return_score, vector_id, fts_id
+):
+    vector = pa.table(
+        {"_rowid": pa.array([vector_id], pa.uint64()), "_distance": [0.1]}
+    )
+    fts = pa.table({"_rowid": pa.array([fts_id], pa.uint64()), "_score": [1.0]})
+
+    with pytest.raises(ValueError, match="'_rowid' must not contain nulls"):
+        reranker_cls(return_score=return_score).rerank_hybrid("query", vector, fts)
+
+
+@pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
 def test_rank_fusion_return_score_all_keeps_both_scores(reranker_cls):
     # A row found by both searches must keep its vector `_distance` and its FTS
     # `_score` when the reranker is asked to return all scores.
