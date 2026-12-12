@@ -45,7 +45,9 @@ export class OpenAIEmbeddingFunction extends EmbeddingFunction<
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       Openai = require("openai");
     } catch {
-      throw new Error("please install openai@^4.24.1 using npm install openai");
+      throw new Error(
+        "Install the OpenAI embedding provider with npm install openai@^4.29.2",
+      );
     }
 
     const configuration = {
