@@ -5004,27 +5004,32 @@ def test_append_rejects_reordered_extension_fields_in_reader(mem_db):
 
 
 @pytest.mark.parametrize("storage_order", ["xy", "yx"])
-def test_append_checks_reader_extension_storage_field_order(mem_db, storage_order):
+@pytest.mark.parametrize("dictionary_encoded", [False, True])
+def test_append_checks_reader_extension_storage_field_order(
+    mem_db, storage_order, dictionary_encoded
+):
     class PointType(pa.ExtensionType):
-        def __init__(self, names):
-            super().__init__(
-                pa.struct([(name, pa.int64()) for name in names]), "example.point"
-            )
+        def __init__(self, storage_type):
+            super().__init__(storage_type, "example.point")
 
         def __arrow_ext_serialize__(self):
             return b"xy"
 
         @classmethod
         def __arrow_ext_deserialize__(cls, storage_type, serialized):
-            return cls([field.name for field in storage_type])
+            return cls(storage_type)
 
-    schema = pa.schema([("point", PointType("xy"))])
-    table = mem_db.create_table("points", schema=schema)
-    actual_type = PointType(storage_order)
+    xy = pa.struct([(name, pa.int64()) for name in "xy"])
+    actual = pa.struct([(name, pa.int64()) for name in storage_order])
+    table = mem_db.create_table("points", schema=pa.schema([("point", PointType(xy))]))
     data = [{"x": 1, "y": 2}]
-    array = pa.ExtensionArray.from_storage(
-        actual_type, pa.array(data, type=actual_type.storage_type)
-    )
+    storage = pa.array(data, type=actual)
+    if dictionary_encoded:
+        indices = pa.array([0], type=pa.int8())
+        storage = pa.DictionaryArray.from_arrays(indices, storage)
+        xy = pa.dictionary(indices.type, xy)
+    schema = pa.schema([("point", PointType(xy))])
+    array = pa.ExtensionArray.from_storage(PointType(storage.type), storage)
     batch = pa.record_batch([array], names=["point"])
     reader = pa.RecordBatchReader.from_batches(schema, [batch])
 
