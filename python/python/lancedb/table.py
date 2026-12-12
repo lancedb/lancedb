@@ -60,7 +60,6 @@ from lancedb.sql import QueryParameters, to_parameter_batch
 from lancedb.background_loop import LOOP, embedding_executor
 from lancedb.exceptions import ReferenceNotFoundError
 from lancedb.prewarm import PrewarmDataPlan, PrewarmDataResult
-from lancedb.remote.errors import HttpError
 from lancedb.job import AsyncJob, Job, _typed_job
 from lancedb.compaction import CompactionResult
 from lancedb.cleanup import CleanupPlan, CleanupResult, _validate_min_age_seconds
@@ -11313,6 +11312,10 @@ class AsyncTable:
             else:
                 await self._inner.checkout(version)
         except RuntimeError as e:
+            # Imported here because lancedb.remote.errors loads lance_namespace,
+            # which `import lancedb` must not pull in.
+            from lancedb.remote.errors import HttpError
+
             if isinstance(e, (ValueError, HttpError)):
                 raise
             if "not found" in str(e).lower():
