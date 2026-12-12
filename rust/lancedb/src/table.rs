@@ -421,6 +421,10 @@ pub enum RTEWriteSpec {
     },
 }
 
+/// A check [`Table::enable_rte_with_precondition`] runs on the version the
+/// RTE write spec is installed on.
+pub type RtePrecondition = Arc<dyn Fn(&lance::Dataset) -> Result<()> + Send + Sync>;
+
 impl RTEWriteSpec {
     /// Construct a hash-bucket sharding spec maintaining every index on the table.
     pub fn bucket(column: impl Into<String>, num_buckets: u32) -> Self {
@@ -860,6 +864,19 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     async fn enable_rte(&self, _spec: RTEWriteSpec) -> Result<()> {
         Err(Error::NotSupported {
             message: "enable_rte is not supported on this table type".into(),
+        })
+    }
+    /// Install an [`RTEWriteSpec`] if `check` passes on the version it is
+    /// installed on; see [`Table::enable_rte_with_precondition`].
+    ///
+    /// The default implementation returns `NotSupported`.
+    async fn enable_rte_with_precondition(
+        &self,
+        _spec: RTEWriteSpec,
+        _check: RtePrecondition,
+    ) -> Result<()> {
+        Err(Error::NotSupported {
+            message: "enable_rte_with_precondition is not supported on this table type".into(),
         })
     }
     /// Remove the [`RTEWriteSpec`] from this table.
@@ -3125,6 +3142,24 @@ impl Table {
     /// ```
     pub async fn enable_rte(&self, spec: RTEWriteSpec) -> Result<()> {
         self.inner.enable_rte(spec).await
+    }
+
+    /// [`Table::enable_rte`], refused unless `check` passes on the version the
+    /// spec is installed on.
+    ///
+    /// `check` runs on the latest version, after `enable_rte`'s own validations
+    /// and before the install commits on that version. If Lance rejects the
+    /// install for a commit that landed in between (a retryable conflict, such
+    /// as a `CompositeOperation`), the latest version is checked out and
+    /// `check` runs again, a bounded number of times. Commits Lance rebases
+    /// the install over, such as `UpdateConfig` and `UpdateBases`, are not
+    /// re-checked: write the state `check` reads as a `CompositeOperation`.
+    pub async fn enable_rte_with_precondition(
+        &self,
+        spec: RTEWriteSpec,
+        check: RtePrecondition,
+    ) -> Result<()> {
+        self.inner.enable_rte_with_precondition(spec, check).await
     }
 
     /// Remove the [`RTEWriteSpec`] from this table, reverting to the standard
@@ -6020,7 +6055,15 @@ impl BaseTable for NativeTable {
     }
 
     async fn enable_rte(&self, spec: RTEWriteSpec) -> Result<()> {
-        merge::lsm::enable_rte(self, spec).await
+        merge::lsm::enable_rte(self, spec, None).await
+    }
+
+    async fn enable_rte_with_precondition(
+        &self,
+        spec: RTEWriteSpec,
+        check: RtePrecondition,
+    ) -> Result<()> {
+        merge::lsm::enable_rte(self, spec, Some(check)).await
     }
 
     async fn disable_rte(&self) -> Result<()> {
@@ -8938,6 +8981,172 @@ mod tests {
         table.set_unenforced_primary_key(["id"]).await.unwrap();
         table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
         assert!(installed(&table).await);
+    }
+
+    /// Config key the precondition tests refuse an install over.
+    const FORBIDDEN_KEY: &str = "forbidden";
+
+    /// A table with an unenforced primary key.
+    async fn rte_ready_table(uri: &str) -> Table {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(arrow_array::Int64Array::from(vec![1, 2]))],
+        )
+        .unwrap();
+        let conn = ConnectBuilder::new(uri)
+            .read_consistency_interval(Duration::from_secs(0))
+            .execute()
+            .await
+            .unwrap();
+        let reader: Box<dyn arrow_array::RecordBatchReader + Send> =
+            Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema));
+        let table = conn.create_table("t", reader).execute().await.unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table
+    }
+
+    async fn mem_wal_installed(table: &Table) -> bool {
+        use lance::dataset::mem_wal::DatasetMemWalExt;
+        table.checkout_latest().await.unwrap();
+        let dataset = table.as_native().unwrap().dataset.get().await.unwrap();
+        dataset.mem_wal_index_details().await.unwrap().is_some()
+    }
+
+    /// Commit [`FORBIDDEN_KEY`] from a handle separate from the table's, as a
+    /// `CompositeOperation` or a legacy `UpdateConfig`.
+    fn commit_forbidden_key(dataset: &Dataset, composite: bool) {
+        use lance::dataset::CommitBuilder;
+        use lance::dataset::transaction::{Operation, Transaction, UpdateMap};
+        use lance_table::transaction::action::{
+            Action, CompositeOperation, ConfigUpdate, UserStep,
+        };
+        let mut dataset = dataset.clone();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                if composite {
+                    let update = ConfigUpdate::default().with_config(UpdateMap {
+                        update_entries: vec![
+                            (FORBIDDEN_KEY.to_string(), Some("1".to_string())).into(),
+                        ],
+                        replace: false,
+                    });
+                    let transaction = Transaction::new_from_version(
+                        dataset.version().version,
+                        Operation::CompositeOperation(CompositeOperation::new(vec![
+                            UserStep::new("forbid", vec![Action::ConfigUpdate(update)]),
+                        ])),
+                    );
+                    CommitBuilder::new(Arc::new(dataset))
+                        .with_experimental_composite_operations(true)
+                        .execute(transaction)
+                        .await
+                        .unwrap();
+                } else {
+                    dataset
+                        .update_config([(FORBIDDEN_KEY.to_string(), "1".to_string())])
+                        .await
+                        .unwrap();
+                }
+            })
+        });
+    }
+
+    /// A precondition refusing [`FORBIDDEN_KEY`] that counts its calls and, on
+    /// its first call only, commits the key after passing.
+    fn racing_precondition(calls: Arc<AtomicUsize>, race: Option<bool>) -> RtePrecondition {
+        Arc::new(move |dataset: &Dataset| {
+            if dataset.config().contains_key(FORBIDDEN_KEY) {
+                return Err(Error::InvalidInput {
+                    message: "forbidden key present".into(),
+                });
+            }
+            if calls.fetch_add(1, Ordering::SeqCst) == 0
+                && let Some(composite) = race
+            {
+                commit_forbidden_key(dataset, composite);
+            }
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
+    async fn test_enable_rte_precondition_refuses() {
+        let tmp_dir = tempdir().unwrap();
+        let table = rte_ready_table(tmp_dir.path().to_str().unwrap()).await;
+        table
+            .as_native()
+            .unwrap()
+            .update_config([(FORBIDDEN_KEY.to_string(), "1".to_string())])
+            .await
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let err = table
+            .enable_rte_with_precondition(
+                RTEWriteSpec::unsharded(),
+                racing_precondition(calls, None),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "got {err:?}");
+        assert!(!mem_wal_installed(&table).await);
+    }
+
+    /// A `CompositeOperation` landing between the check and the install makes
+    /// Lance reject the install; the retry's check sees the key and refuses.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_enable_rte_precondition_rechecks_after_conflict() {
+        let tmp_dir = tempdir().unwrap();
+        let table = rte_ready_table(tmp_dir.path().to_str().unwrap()).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let err = table
+            .enable_rte_with_precondition(
+                RTEWriteSpec::unsharded(),
+                racing_precondition(calls.clone(), Some(true)),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("forbidden")),
+            "got {err:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!mem_wal_installed(&table).await);
+    }
+
+    /// Negative control: a check made before plain `enable_rte` does not
+    /// cover a commit landing before its checkout, so the install lands.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_enable_rte_check_before_call_misses_race() {
+        let tmp_dir = tempdir().unwrap();
+        let table = rte_ready_table(tmp_dir.path().to_str().unwrap()).await;
+        let check = racing_precondition(Arc::new(AtomicUsize::new(0)), Some(true));
+        let dataset = table.as_native().unwrap().dataset.get().await.unwrap();
+        check(&dataset).unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+        assert!(mem_wal_installed(&table).await);
+        let dataset = table.as_native().unwrap().dataset.get().await.unwrap();
+        assert!(dataset.config().contains_key(FORBIDDEN_KEY));
+    }
+
+    /// Lance rebases the install over a legacy `UpdateConfig`, so the check is
+    /// not re-run and the install lands over the key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_enable_rte_precondition_not_rechecked_over_update_config() {
+        let tmp_dir = tempdir().unwrap();
+        let table = rte_ready_table(tmp_dir.path().to_str().unwrap()).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        table
+            .enable_rte_with_precondition(
+                RTEWriteSpec::unsharded(),
+                racing_precondition(calls.clone(), Some(false)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(mem_wal_installed(&table).await);
+        let dataset = table.as_native().unwrap().dataset.get().await.unwrap();
+        assert!(dataset.config().contains_key(FORBIDDEN_KEY));
     }
 
     #[tokio::test]
