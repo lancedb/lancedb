@@ -178,6 +178,14 @@ impl AddDataBuilder {
         self.parent.clone().add(self).await
     }
 
+    pub(crate) fn is_overwrite(&self) -> bool {
+        self.write_options
+            .lance_write_params
+            .as_ref()
+            .is_some_and(|p| matches!(p.mode, WriteMode::Overwrite))
+            || matches!(self.mode, AddDataMode::Overwrite)
+    }
+
     /// Build a DataFusion execution plan that applies embeddings, casts data to
     /// the table schema, and optionally rejects NaN vectors.
     ///
@@ -188,12 +196,7 @@ impl AddDataBuilder {
         table_schema: &Schema,
         table_def: &TableDefinition,
     ) -> Result<PreprocessingOutput> {
-        let overwrite = self
-            .write_options
-            .lance_write_params
-            .as_ref()
-            .is_some_and(|p| matches!(p.mode, WriteMode::Overwrite))
-            || matches!(self.mode, AddDataMode::Overwrite);
+        let overwrite = self.is_overwrite();
 
         if !overwrite {
             validate_schema(&self.data.schema(), table_schema)?;
@@ -582,6 +585,69 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.count_rows(None).await.unwrap(), new_batch.num_rows());
+    }
+
+    #[tokio::test]
+    async fn test_add_with_lance_write_params_reconciles_mode() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let initial = record_batch!(("x", Int32, [1, 2, 3])).unwrap();
+        let table = conn
+            .create_table("test", initial.clone())
+            .execute()
+            .await
+            .unwrap();
+
+        // WriteParams::default().mode is WriteMode::Create; passing custom
+        // WriteParams without setting mode must append rather than failing with
+        // DatasetAlreadyExists.
+        table
+            .add(record_batch!(("x", Int32, [4, 5])).unwrap())
+            .write_options(WriteOptions {
+                lance_write_params: Some(WriteParams {
+                    max_rows_per_file: 100,
+                    ..Default::default()
+                }),
+            })
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), 5);
+
+        // AddDataMode::Overwrite with WriteParams::default() (WriteMode::Create)
+        // must overwrite instead of failing with DatasetAlreadyExists.
+        let overwrite_batch = record_batch!(("x", Int32, [10, 20])).unwrap();
+        table
+            .add(overwrite_batch.clone())
+            .mode(AddDataMode::Overwrite)
+            .write_options(WriteOptions {
+                lance_write_params: Some(WriteParams {
+                    max_rows_per_file: 100,
+                    ..Default::default()
+                }),
+            })
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), 2);
+
+        // AddDataMode::Overwrite with WriteParams { mode: WriteMode::Append, .. }
+        // must overwrite (replacing the schema) instead of silently appending.
+        let new_schema_batch = record_batch!(("y", Float32, [1.5])).unwrap();
+        table
+            .add(new_schema_batch.clone())
+            .mode(AddDataMode::Overwrite)
+            .write_options(WriteOptions {
+                lance_write_params: Some(WriteParams {
+                    mode: WriteMode::Append,
+                    max_rows_per_file: 100,
+                    ..Default::default()
+                }),
+            })
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), 1);
+        assert_eq!(table.schema().await.unwrap(), new_schema_batch.schema());
     }
 
     #[tokio::test]

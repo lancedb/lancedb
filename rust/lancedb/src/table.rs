@@ -5501,7 +5501,7 @@ fn validate_embedded_add(table_schema: &Schema, add: &AddDataBuilder) -> Result<
             .iter()
             .map(|field| field.name().as_str()),
     )?;
-    if matches!(add.mode, AddDataMode::Overwrite) {
+    if add.is_overwrite() {
         computed_columns::ensure_no_foreign_declarations(input_schema.fields())?;
     }
     Ok(())
@@ -5787,16 +5787,12 @@ impl BaseTable for NativeTable {
 
         let output = add.into_plan(&table_schema, &table_def)?;
 
-        let mut lance_params = output
-            .write_options
-            .lance_write_params
-            .unwrap_or(WriteParams {
-                mode: match output.mode {
-                    AddDataMode::Append => WriteMode::Append,
-                    AddDataMode::Overwrite => WriteMode::Overwrite,
-                },
-                ..Default::default()
-            });
+        let mut lance_params = output.write_options.lance_write_params.unwrap_or_default();
+        lance_params.mode = if output.overwrite {
+            WriteMode::Overwrite
+        } else {
+            WriteMode::Append
+        };
         if output.allow_external_blob_outside_bases {
             lance_params.allow_external_blob_outside_bases = true;
         }
