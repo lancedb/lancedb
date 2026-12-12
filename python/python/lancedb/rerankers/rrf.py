@@ -117,6 +117,7 @@ class RRFReranker(Reranker):
         Combine the ranked lists from multiple vector searches using RRF.
 
         Set `deduplicate=False` to keep all result rows with their fused scores.
+        Rank fusion requires a non-null `_rowid` for every row in either mode.
         """
         if not vector_results:
             raise ValueError("vector_results must not be empty")
@@ -142,6 +143,8 @@ class RRFReranker(Reranker):
                     add _rowid to search results like this: \
                     `search().with_row_id(True)`"
             )
+        if any(result["_rowid"].null_count for result in vector_results):
+            raise ValueError("'_rowid' must not contain nulls for rank fusion")
 
         # RRF ranks each result list on its own, so a document's rank is its
         # position within the list it came from, not within the concatenation.
