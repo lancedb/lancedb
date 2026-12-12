@@ -227,6 +227,15 @@ class Reranker(ABC):
 
         return reranked
 
+    @staticmethod
+    def _rank_fusion_ids(results: pa.Table) -> list:
+        if not results:
+            return []
+        row_ids = results["_rowid"]
+        if row_ids.null_count:
+            raise ValueError("'_rowid' must not contain nulls for rank fusion")
+        return row_ids.to_pylist()
+
     def _deduplicate(self, table: pa.Table):
         """
         Deduplicate the table based on the `_rowid` column.
