@@ -26,12 +26,17 @@ class LinearCombinationReranker(Reranker):
         The type of score to return. If "relevance", will return only the relevance
         score. If "all", will return all scores from the vector and FTS search along
         with the relevance score.
+
+    Raises
+    ------
+    ValueError
+        If `weight` is not between 0 and 1, inclusive.
     """
 
     def __init__(
         self, weight: float = 0.7, fill: float = 1.0, return_score="relevance"
     ):
-        if weight < 0 or weight > 1:
+        if not 0 <= weight <= 1:
             raise ValueError("weight must be between 0 and 1.")
         super().__init__(return_score)
         self.weight = weight
