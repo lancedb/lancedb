@@ -9382,16 +9382,36 @@ def _promote_integer_vector_type(
     return None
 
 
+def _needs_compaction(array: pa.Array) -> bool:
+    """Return whether casting ``array`` would touch unreferenced child values."""
+    if array.offset != 0:
+        return True
+    if isinstance(array, pa.FixedSizeListArray):
+        if (
+            array.null_count != 0
+            or len(array.values) != len(array) * array.type.list_size
+        ):
+            return True
+        return _needs_compaction(array.values)
+    if isinstance(array, (pa.ListArray, pa.LargeListArray)):
+        if array.null_count != 0:
+            return True
+        if len(array) == 0:
+            return len(array.values) != 0
+        offsets = array.offsets
+        if offsets[0].as_py() != 0 or offsets[len(array)].as_py() != len(array.values):
+            return True
+        return _needs_compaction(array.values)
+    return False
+
+
 def _cast_vector_array(vectors: pa.Array, vector_type: pa.DataType) -> pa.Array:
-    """Cast a vector array to ``vector_type``, limiting checks to logical rows."""
-    try:
-        return vectors.cast(vector_type)
-    except pa.ArrowInvalid:
-        # PyArrow checks the full underlying child buffer on nested casts, so
-        # compact out-of-slice and masked-null entries before retrying.
-        return pc.take(vectors, np.arange(len(vectors), dtype=np.int64)).cast(
-            vector_type
-        )
+    """Cast a vector array to ``vector_type``, bounded to logical rows."""
+    if vectors.null_count == len(vectors):
+        return pa.nulls(len(vectors), type=vector_type)
+    if _needs_compaction(vectors):
+        vectors = pc.take(vectors, np.arange(len(vectors), dtype=np.int64))
+    return vectors.cast(vector_type)
 
 
 def _merge_metadata(*metadata_dicts: Optional[dict]) -> dict:

@@ -802,6 +802,53 @@ def test_sliced_integer_vector_batches_end_to_end(
     assert table.to_arrow()["vector"].to_pylist() == [[1.0, 0.0, 0.0], embedding]
 
 
+@pytest.mark.parametrize("slice_offset", [0, 500], ids=["head_zero", "mid_slice"])
+def test_append_vector_columns_bounds_converted_child_buffer(
+    generated_vector_schema, slice_offset: int
+) -> None:
+    n, d, batch_size = 2000, 16, 10
+    schema = generated_vector_schema(pa.list_(pa.float32(), d), [[0.5] * d])
+    vectors = pa.FixedSizeListArray.from_arrays(
+        pa.array(np.ones(n * d, dtype=np.int64)), d
+    )
+    sliced = pa.table({"text": ["provided"] * n, "vector": vectors}).slice(
+        slice_offset, batch_size
+    )
+
+    output = _append_vector_columns(sliced.to_reader(), schema).read_next_batch()[
+        "vector"
+    ]
+
+    assert len(output) == batch_size
+    assert len(output.values) == batch_size * d
+    assert output.values.buffers()[1].size == batch_size * d * 4
+
+
+def test_append_vector_columns_bounds_multivector_child_buffer(
+    generated_vector_schema,
+) -> None:
+    n, tokens_per_row, d, batch_size = 1000, 2, 8, 10
+    schema = generated_vector_schema(pa.list_(pa.list_(pa.float32(), d)), [[[0.5] * d]])
+    inner = pa.FixedSizeListArray.from_arrays(
+        pa.array(np.ones(n * tokens_per_row * d, dtype=np.int64)), d
+    )
+    offsets = pa.array(
+        np.arange(0, n * tokens_per_row + 1, tokens_per_row, dtype=np.int32)
+    )
+    vectors = pa.ListArray.from_arrays(offsets, inner)
+    sliced = pa.table({"text": ["provided"] * n, "vector": vectors}).slice(
+        250, batch_size
+    )
+
+    output = _append_vector_columns(sliced.to_reader(), schema).read_next_batch()[
+        "vector"
+    ]
+
+    assert len(output) == batch_size
+    assert len(output.values) == batch_size * tokens_per_row
+    assert output.values.values.buffers()[1].size == batch_size * tokens_per_row * d * 4
+
+
 @pytest.mark.parametrize("outer_list", [pa.list_, pa.large_list])
 @pytest.mark.parametrize("existing_column", [False, True])
 def test_append_generated_multivectors(
