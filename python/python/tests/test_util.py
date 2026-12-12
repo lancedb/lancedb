@@ -1075,6 +1075,49 @@ def test_into_pyarrow_table(data):
     assert output == expected
 
 
+@pytest.mark.parametrize(
+    "batches",
+    [
+        [[{"id": 1, "count": 10}], [{"count": 20, "id": 2}]],
+        [
+            pa.record_batch({"id": [1], "count": [10]}),
+            pa.record_batch({"count": [20], "id": pa.array([2], pa.int32())}),
+        ],
+    ],
+    ids=["rows", "record_batches_with_cast"],
+)
+def test_iterator_reordered_columns(mem_db, batches):
+    table = mem_db.create_table("items", data=iter(batches))
+
+    assert table.to_arrow().to_pylist() == [
+        {"id": 1, "count": 10},
+        {"id": 2, "count": 20},
+    ]
+
+
+def test_iterator_reordered_struct_fields():
+    first = pa.record_batch({"x": [1], "y": [10]})
+    second = pa.record_batch({"y": [20], "x": [2]})
+    batches = (
+        pa.record_batch({"point": batch.to_struct_array()}) for batch in (first, second)
+    )
+
+    with pytest.raises(ValueError, match="does not match the schema of other batches"):
+        list(_into_pyarrow_reader(batches))
+
+
+@pytest.mark.parametrize("nullable", [True, False])
+def test_iterator_struct_child_nullability(mem_db, nullable):
+    def batch(value, nullable):
+        point = pa.struct([pa.field("x", pa.int64(), nullable=nullable)])
+        return pa.record_batch({"point": pa.array([{"x": value}], type=point)})
+
+    batches = iter([batch(1, nullable), batch(2, not nullable)])
+    table = mem_db.create_table("points", data=batches)
+
+    assert table.to_arrow().to_pylist() == [{"point": {"x": 1}}, {"point": {"x": 2}}]
+
+
 @pytest.mark.parametrize("data", ["score", ""])
 def test_into_pyarrow_reader_rejects_text(data):
     with pytest.raises(TypeError, match="Unknown data type"):
