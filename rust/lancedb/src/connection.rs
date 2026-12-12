@@ -2606,9 +2606,10 @@ impl ConnectNamespaceBuilder {
     /// the result. For example, `when_not_matched_by_source_delete` can delete
     /// a row whose match appears in another call.
     ///
-    /// Some query options cannot be represented in the namespace request. A query
-    /// with a nonempty `order_by` executes locally and requires client access to
-    /// the table storage.
+    /// Queries with a nonempty `order_by` or a dynamic projection
+    /// (`Select::dynamic`) run in Embedded. This also applies to vector and
+    /// full-text searches with `disable_scoring_autoprojection` set.
+    /// These queries require the client to have read access to the table storage.
     ///
     /// By default, no operations are pushed down (all executed locally).
     pub fn pushdown_operation(mut self, operation: NamespaceClientPushdownOperation) -> Self {
