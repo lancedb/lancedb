@@ -10664,11 +10664,17 @@ class AsyncTable:
 
         See [Table.begin_write][lancedb.table.Table.begin_write].
         """
-        return AsyncStagedWrite(await self._inner.begin_write(mode))
+        return AsyncStagedWrite(
+            await self._inner.begin_write(mode),
+            inherit_embeddings_on_overwrite=self._inner._is_native(),
+        )
 
     async def open_write(self, write_id: str) -> AsyncStagedWrite:
         """Reopen a staged write on its original writable table and branch."""
-        return AsyncStagedWrite(await self._inner.open_write(write_id))
+        return AsyncStagedWrite(
+            await self._inner.open_write(write_id),
+            inherit_embeddings_on_overwrite=self._inner._is_native(),
+        )
 
     def merge_insert(self, on: Union[str, Iterable[str]]) -> LanceMergeInsertBuilder:
         """
@@ -13365,8 +13371,14 @@ class AsyncStagedWrite:
     Created by [AsyncTable.begin_write][lancedb.table.AsyncTable.begin_write].
     """
 
-    def __init__(self, inner: NativeStagedWrite):
+    def __init__(
+        self,
+        inner: NativeStagedWrite,
+        *,
+        inherit_embeddings_on_overwrite: bool = False,
+    ):
         self._inner = inner
+        self._inherit_embeddings_on_overwrite = inherit_embeddings_on_overwrite
 
     @property
     def id(self) -> str:
@@ -13415,7 +13427,7 @@ class AsyncStagedWrite:
             on_bad_vectors,
             fill_value,
             # Enterprise staged overwrites require empty schema metadata.
-            inherit_embeddings_on_overwrite=False,
+            inherit_embeddings_on_overwrite=self._inherit_embeddings_on_overwrite,
         )
         try:
             await self._inner.add(prepared, idempotency_key)

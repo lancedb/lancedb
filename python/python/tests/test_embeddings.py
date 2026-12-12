@@ -132,6 +132,21 @@ async def test_async_overwrite_reuses_embedding_function(
     assert result[0]["text"] == "newer"
 
 
+@pytest.mark.parametrize("reopen", [False, True], ids=["original", "reopened"])
+def test_staged_overwrite_reuses_embedding_function(tmp_db, overwrite_embedder, reopen):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = tmp_db.create_table("docs", [{"text": "old"}], schema=schema)
+
+    write = table.begin_write("overwrite")
+    worker = tmp_db.open_table("docs").open_write(write.id) if reopen else write
+    worker.add([{"text": "new"}])
+    write.commit()
+
+    reopened = tmp_db.open_table("docs")
+    assert reopened.to_arrow().to_pylist() == [{"text": "new", "vector": [1, 3]}]
+    assert reopened.schema.metadata == schema.metadata
+
+
 @pytest.mark.parametrize(
     "second_vector", [[8.0, 9.0], None], ids=["precomputed", "null"]
 )
