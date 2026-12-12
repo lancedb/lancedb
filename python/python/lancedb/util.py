@@ -559,6 +559,18 @@ def _(value: Union[list, tuple]):
     return "make_array(" + ", ".join(elements) + ")"
 
 
+@value_to_sql.register(set)
+@value_to_sql.register(frozenset)
+def _(value: Union[set, frozenset]):
+    # Written as a list, sorted when the elements allow, as model_to_dict does
+    # for a LanceModel set field.
+    try:
+        elements = sorted(value)
+    except TypeError:
+        elements = list(value)
+    return value_to_sql(elements)
+
+
 @value_to_sql.register(dict)
 def _(value: dict):
     # https://datafusion.apache.org/user-guide/sql/scalar_functions.html#named-struct
