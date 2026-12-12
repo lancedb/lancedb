@@ -185,8 +185,10 @@ class ObjectStoreRegistry:
     ``Session(store_registry=...)`` so connections that use the session
     resolve URIs with the registered schemes through these providers.
 
-    Through such a connection you can connect, create, write, open and query
-    tables, and read them with [Permutation][lancedb.permutation.Permutation],
+    Through such a connection you can connect, open and query tables, create
+    and write them when the provider supports writes (providers using the
+    versioned interface version 1 are read-only), and read them with
+    [Permutation][lancedb.permutation.Permutation],
     [permutation_builder][lancedb.permutation.permutation_builder] and
     [StreamingDataset][lancedb.streaming.StreamingDataset]. Operations that go
     through pylance do not see session providers, so for a scheme only a
