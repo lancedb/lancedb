@@ -20,7 +20,10 @@
 //! returning a capsule named `lance_object_store_provider_abi_v1`. The pointer
 //! follows Lance's versioned C provider interface, imported by `lance-io-ffi`.
 //! Providers can use their own compiler and dependencies. Version 1 supports
-//! reads and paginated listings; writes return a not-supported error.
+//! reads and paginated listings; writes return a not-supported error. Hosts must
+//! implement this interface version. The provider library must remain loaded
+//! while its callbacks, buffers, or background work can still be used. Unless
+//! the loader can prove those lifetimes have ended, keep it loaded until exit.
 //!
 //! # The lockstep capsule contract
 //!
@@ -470,25 +473,46 @@ pub fn _test_object_store_provider_capsule(
 }
 
 /// Export a file store through the versioned interface for Python regression tests.
+/// An optional root makes keys relative to a fixture directory, independent of the URL.
+/// Malformed variants exercise host validation before any provider callback runs.
 #[cfg(all(debug_assertions, feature = "test-object-store-provider"))]
 #[pyfunction]
+#[pyo3(signature = (root=None, malformed=None))]
 pub fn _test_versioned_object_store_provider_capsule(
     py: Python<'_>,
+    root: Option<String>,
+    malformed: Option<&str>,
 ) -> PyResult<Bound<'_, PyCapsule>> {
     use lance_io_ffi::export::{ExportProvider, ExportStore, ExportedProvider, OpenStoreRequest};
 
+    // The interface must be the first field: the capsule points to this struct.
+    #[repr(C)]
+    struct TestCapsule {
+        ffi: FfiProvider,
+        _owner: ExportedProvider,
+    }
+
+    // SAFETY: all interface callbacks are thread-safe. The owner keeps the
+    // provider state valid when the capsule moves between Python threads.
+    unsafe impl Send for TestCapsule {}
+
     #[derive(Debug)]
-    struct FileProvider;
+    struct FileProvider(Option<String>);
 
     #[async_trait::async_trait]
     impl ExportProvider for FileProvider {
-        async fn open_store(
-            &self,
-            _request: OpenStoreRequest,
-        ) -> object_store::Result<ExportStore> {
-            Ok(ExportStore::new(Arc::new(
-                object_store::local::LocalFileSystem::new(),
-            )))
+        async fn open_store(&self, request: OpenStoreRequest) -> object_store::Result<ExportStore> {
+            if request.storage_options.contains_key("test.deny") {
+                return Err(object_store::Error::PermissionDenied {
+                    path: request.url,
+                    source: "test provider denied access".into(),
+                });
+            }
+            let store = match &self.0 {
+                Some(root) => object_store::local::LocalFileSystem::new_with_prefix(root)?,
+                None => object_store::local::LocalFileSystem::new(),
+            };
+            Ok(ExportStore::new(Arc::new(store)))
         }
     }
 
@@ -497,8 +521,26 @@ pub fn _test_versioned_object_store_provider_capsule(
         .enable_all()
         .build()
         .map_err(|e| PyValueError::new_err(format!("cannot start provider runtime: {e}")))?;
-    let provider = ExportedProvider::new("test-file-store", FileProvider, runtime);
-    PyCapsule::new_with_value(py, provider, PYTHON_CAPSULE_NAME)
+    let provider = ExportedProvider::new("test-file-store", FileProvider(root), runtime)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    // SAFETY: this copy borrows the reference owned by `_owner`. It stays valid
+    // throughout capsule import, which retains a separate reference on success.
+    let mut ffi = unsafe { std::ptr::read(provider.as_ffi()) };
+    match malformed {
+        None => {}
+        Some("major") => ffi.header.abi_major += 1,
+        Some("size") => ffi.header.struct_size = 0,
+        Some("callback") => ffi.open_store = None,
+        Some(_) => return Err(PyValueError::new_err("unknown malformed provider variant")),
+    }
+    PyCapsule::new_with_value(
+        py,
+        TestCapsule {
+            ffi,
+            _owner: provider,
+        },
+        PYTHON_CAPSULE_NAME,
+    )
 }
 
 #[cfg(test)]
