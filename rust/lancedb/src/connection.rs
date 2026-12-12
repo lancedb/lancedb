@@ -2395,7 +2395,7 @@ impl ConnectBuilder {
 
     /// Establishes a connection to the database
     pub async fn execute(self) -> Result<Connection> {
-        if self.request.uri.starts_with("db") {
+        if self.request.uri.starts_with("db://") {
             self.execute_remote()
         } else if self.request.manifest_enabled {
             let internal = Arc::new(
@@ -2729,6 +2729,25 @@ mod tests {
     async fn test_connect() {
         let tc = new_test_connection().await.unwrap();
         assert_eq!(tc.connection.uri(), tc.uri);
+    }
+
+    #[tokio::test]
+    async fn test_connect_relative_path_starting_with_db() {
+        struct DirCleanup(std::path::PathBuf);
+        impl Drop for DirCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir_name = format!("db_connect_test_{}", uuid::Uuid::new_v4());
+        let _cleanup = DirCleanup(std::path::PathBuf::from(&dir_name));
+
+        let conn = connect(&dir_name).execute().await.expect(
+            "relative local path starting with 'db' should not be treated as a remote db:// URI",
+        );
+        assert_eq!(conn.uri(), dir_name);
+        assert!(conn.table_names().execute().await.unwrap().is_empty());
     }
 
     #[tokio::test]
