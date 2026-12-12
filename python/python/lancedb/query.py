@@ -5201,6 +5201,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
                 vector_results, fts_results
             )
 
+        batched_vector_query = (
+            _multivector_batch_dim(vector_query._execution_query_object().vector)
+            is not None
+        )
         results = self._combine_hybrid_results(
             fts_results=fts_results,
             vector_results=vector_results,
@@ -5210,6 +5214,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             limit=self._limit or DEFAULT_HYBRID_LIMIT,
             with_row_ids=True,
             offset=self._offset,
+            batched_vector_query=batched_vector_query,
         )
         return _merge_query_snapshot(results, fts_results, vector_results)
 
@@ -5242,6 +5247,28 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         return self._apply_arrow_blob_mode(results, blob_mode, blob_sources)
 
     @staticmethod
+    def _distance_indices(
+        original_row_ids: pa.ChunkedArray,
+        original_query_indices: Optional[pa.ChunkedArray],
+        results: pa.Table,
+    ):
+        if original_query_indices is None or "query_index" not in results.column_names:
+            return pc.index_in(results["_rowid"], original_row_ids, skip_nulls=True)
+
+        # A row can have a different distance to each vector in a batch.
+        positions: dict[tuple[Any, Any], int] = {}
+        for i, key in enumerate(
+            zip(original_row_ids.to_pylist(), original_query_indices.to_pylist())
+        ):
+            if key[0] is not None and key[1] is not None:
+                positions.setdefault(key, i)
+
+        result_keys = zip(
+            results["_rowid"].to_pylist(), results["query_index"].to_pylist()
+        )
+        return pa.array([positions.get(key) for key in result_keys], pa.int64())
+
+    @staticmethod
     def _combine_hybrid_results(
         fts_results: pa.Table,
         vector_results: pa.Table,
@@ -5251,6 +5278,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         limit: int,
         with_row_ids: bool,
         offset: Optional[int] = None,
+        batched_vector_query: Optional[bool] = None,
     ) -> pa.Table:
         # If both result sets are empty (e.g. after hard filtering),
         # return early to avoid errors in reranking or score restoration.
@@ -5276,8 +5304,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             return Reranker._keep_relevance_score(reranker, empty)
 
         original_distances = None
-        original_scores = None
         original_distance_row_ids = None
+        original_distance_query_indices = None
+        original_scores = None
         original_score_row_ids = None
         # normalize the scores to be between 0 and 1, 0 being most relevant
         # We check whether the results (vector and FTS) are empty, because when
@@ -5288,6 +5317,12 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             distance_i = vector_results.column_names.index("_distance")
             original_distances = vector_results.column(distance_i)
             original_distance_row_ids = vector_results.column("_rowid")
+            if (
+                batched_vector_query is not False
+                and "query_index" in vector_results.column_names
+                and "query_index" not in fts_results.column_names
+            ):
+                original_distance_query_indices = vector_results.column("query_index")
             if norm == "rank":
                 vector_results = LanceHybridQueryBuilder._rank(
                     vector_results, "_distance"
@@ -5320,10 +5355,16 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
 
         check_reranker_result(results)
 
-        if "_distance" in results.column_names and original_distances is not None:
+        if (
+            "_distance" in results.column_names
+            and original_distances is not None
+            and original_distance_row_ids is not None
+        ):
             # restore the original distances
-            indices = pc.index_in(
-                results["_rowid"], original_distance_row_ids, skip_nulls=True
+            indices = LanceHybridQueryBuilder._distance_indices(
+                original_distance_row_ids,
+                original_distance_query_indices,
+                results,
             )
             original_distances = pc.take(original_distances, indices)
             distance_i = results.column_names.index("_distance")
@@ -8650,6 +8691,15 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
                 vector_results, fts_results
             )
 
+        batched_vector_query = (
+            "query_index" in vector_results.column_names
+            and "query_index" not in fts_results.column_names
+            and (
+                vec_query._inner._multivector_meta() is not None
+                if hasattr(vec_query._inner, "_multivector_meta")
+                else len(vec_query._inner.to_query_request().query_vector) > 1
+            )
+        )
         result = LanceHybridQueryBuilder._combine_hybrid_results(
             fts_results=fts_results,
             vector_results=vector_results,
@@ -8659,6 +8709,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             limit=limit,
             with_row_ids=True,
             offset=offset,
+            batched_vector_query=batched_vector_query,
         )
         if self._pk_fusion is not None:  # WAL-PK-FUSION: delete this branch.
             result = self._pk_fusion.strip(result)

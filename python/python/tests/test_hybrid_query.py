@@ -822,6 +822,139 @@ def test_normalize_scores():
 
 
 @pytest.mark.parametrize("normalize", ["score", "rank"])
+@pytest.mark.parametrize("container", ["list", "numpy", "arrow"])
+def test_hybrid_batch_restores_distances_per_query(mem_db, normalize, container):
+    from lancedb.rerankers import LinearCombinationReranker
+
+    table = mem_db.create_table(
+        "docs",
+        [
+            {"text": "apple", "vector": [0.0, 0.0]},
+            {"text": "pear", "vector": [3.0, 0.0]},
+        ],
+    )
+    table.create_index("text", config=FTS())
+
+    vectors = [[3.0, 4.0], [0.0, 0.0]]
+    if container == "numpy":
+        vectors = np.array(vectors, dtype=np.float32)
+    elif container == "arrow":
+        vectors = pa.array(vectors, type=pa.list_(pa.float32(), 2))
+
+    # With no text matches the reranker keeps both hits for each document.
+    hits = (
+        table.search(query_type="hybrid")
+        .vector(vectors)
+        .text("banana")
+        .rerank(LinearCombinationReranker(return_score="all"), normalize=normalize)
+        .limit(4)
+        .to_list()
+    )
+
+    assert {(h["query_index"], h["text"]): h["_distance"] for h in hits} == {
+        (0, "apple"): 25.0,
+        (0, "pear"): 16.0,
+        (1, "apple"): 0.0,
+        (1, "pear"): 9.0,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("normalize", ["score", "rank"])
+@pytest.mark.parametrize("container", ["list", "numpy", "arrow"])
+async def test_async_hybrid_batch_restores_distances_per_query(normalize, container):
+    from lancedb.rerankers import LinearCombinationReranker
+
+    conn = await lancedb.connect_async("memory://")
+    table = await conn.create_table(
+        "async_docs_batch",
+        [
+            {"text": "apple", "vector": [0.0, 0.0]},
+            {"text": "pear", "vector": [3.0, 0.0]},
+        ],
+    )
+    await table.create_index("text", config=FTS())
+
+    vectors = [[3.0, 4.0], [0.0, 0.0]]
+    if container == "numpy":
+        vectors = np.array(vectors, dtype=np.float32)
+    elif container == "arrow":
+        vectors = pa.array(vectors, type=pa.list_(pa.float32(), 2))
+
+    hits = await (
+        table.vector_search(vectors)
+        .nearest_to_text("banana")
+        .rerank(LinearCombinationReranker(return_score="all"), normalize=normalize)
+        .limit(4)
+        .to_list()
+    )
+
+    assert {(h["query_index"], h["text"]): h["_distance"] for h in hits} == {
+        (0, "apple"): 25.0,
+        (0, "pear"): 16.0,
+        (1, "apple"): 0.0,
+        (1, "pear"): 9.0,
+    }
+
+
+@pytest.mark.parametrize("payload", [[7], None])
+def test_hybrid_single_vector_ignores_user_query_index_column(mem_db, payload):
+    from lancedb.rerankers import LinearCombinationReranker
+
+    schema = pa.schema(
+        [
+            pa.field("text", pa.string()),
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+            pa.field(
+                "query_index",
+                pa.list_(pa.int64()) if isinstance(payload, list) else pa.int64(),
+            ),
+        ]
+    )
+    table = mem_db.create_table(
+        "docs_user_query_index",
+        pa.table(
+            {"text": ["apple"], "vector": [[0.0, 0.0]], "query_index": [payload]},
+            schema=schema,
+        ),
+    )
+    table.create_index("text", config=FTS())
+
+    result = (
+        table.search(query_type="hybrid", vector_column_name="vector")
+        .vector([1.0, 0.0])
+        .text("banana")
+        .rerank(LinearCombinationReranker(return_score="all"))
+        .to_arrow()
+    )
+
+    assert result["_distance"].to_pylist() == [1.0]
+    assert result["query_index"].to_pylist() == [payload]
+
+
+@pytest.mark.asyncio
+async def test_async_hybrid_single_vector_ignores_user_query_index_column():
+    from lancedb.rerankers import LinearCombinationReranker
+
+    conn = await lancedb.connect_async("memory://")
+    table = await conn.create_table(
+        "async_docs_user_query_index",
+        [{"text": "apple", "vector": [0.0, 0.0], "query_index": [7]}],
+    )
+    await table.create_index("text", config=FTS())
+
+    result = await (
+        table.vector_search([1.0, 0.0])
+        .nearest_to_text("banana")
+        .rerank(LinearCombinationReranker(return_score="all"))
+        .to_arrow()
+    )
+
+    assert result["_distance"].to_pylist() == [1.0]
+    assert result["query_index"].to_pylist() == [[7]]
+
+
+@pytest.mark.parametrize("normalize", ["score", "rank"])
 def test_hybrid_single_fts_match_keeps_fts_weight(tmp_path, normalize):
     from lancedb.rerankers import LinearCombinationReranker
 
