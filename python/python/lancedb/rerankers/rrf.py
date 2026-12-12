@@ -30,6 +30,11 @@ class RRFReranker(Reranker):
         Whether to return only "_relevance_score" or "all" scores
         including "_distance" and "_score".
 
+    Raises
+    ------
+    ValueError
+        If `K` is not greater than 0.
+
     Examples
     --------
     For a vector query, pass the query text to the builder when supplying a
@@ -49,7 +54,7 @@ class RRFReranker(Reranker):
     """
 
     def __init__(self, K: int = 60, return_score="relevance"):
-        if K <= 0:
+        if not K > 0:
             raise ValueError("K must be greater than 0")
         super().__init__(return_score)
         self.K = K

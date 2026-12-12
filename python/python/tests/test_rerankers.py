@@ -338,6 +338,23 @@ def test_linear_combination(tmp_path):
     _run_test_hybrid_reranker(reranker, tmp_path)
 
 
+@pytest.mark.parametrize("weight", [float("nan"), -0.1, 1.1])
+def test_linear_combination_rejects_invalid_weight(weight):
+    with pytest.raises(ValueError, match="weight must be between 0 and 1"):
+        LinearCombinationReranker(weight=weight)
+
+
+@pytest.mark.parametrize("weight", [0.0, 1.0])
+def test_linear_combination_accepts_boundary_weight(weight):
+    assert LinearCombinationReranker(weight=weight).weight == weight
+
+
+@pytest.mark.parametrize("k", [float("nan"), 0, -1])
+def test_rrf_rejects_invalid_k(k):
+    with pytest.raises(ValueError, match="K must be greater than 0"):
+        RRFReranker(K=k)
+
+
 def test_rrf_reranker(tmp_path):
     reranker = RRFReranker()
     _run_test_hybrid_reranker(reranker, tmp_path)
