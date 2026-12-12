@@ -4444,10 +4444,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             result_set = self._reranker.rerank_vector(self._str_query, rs_table)
             check_reranker_result(result_set)
             result_set = _merge_query_snapshot(result_set, rs_table)
-            # convert result_set back to RecordBatchReader
-            result_set = pa.RecordBatchReader.from_batches(
-                result_set.schema, result_set.to_batches()
-            )
+            result_set = result_set.to_reader(max_chunksize=batch_size or None)
 
         return self._batches_in_mode(result_set, blob_mode, blob_sources, schema)
 

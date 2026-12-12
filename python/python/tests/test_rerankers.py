@@ -1157,6 +1157,21 @@ def test_typesafe_reranker_with_fake_client(tmp_path, batch_size, return_score):
         assert 1 <= len(questions) <= batch_size
 
 
+def test_reranked_vector_query_respects_batch_size(mem_db):
+    table = mem_db.create_table("docs", _query_text_table_data())
+    reranker = TypeSafeReranker()
+    reranker._client = _FakeTypeSafeClient()
+    query = table.search([0.1, 0.2]).rerank(reranker, query_string="goodbye world")
+
+    # Sorting by relevance can combine the original batches into one Arrow chunk.
+    batches = list(query.to_batches(batch_size=2))
+
+    assert max(batch.num_rows for batch in batches) <= 2
+    result = pa.Table.from_batches(batches)
+    assert result["text"].to_pylist() == ["goodbye world", "hello world", "hello there"]
+    assert result["_relevance_score"].to_pylist() == [1.0, 0.5, 0.0]
+
+
 def test_typesafe_reranker_scores_each_row():
     reranker = TypeSafeReranker(
         column="body",
