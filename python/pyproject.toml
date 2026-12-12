@@ -104,7 +104,8 @@ embeddings = [
     'ibm-watsonx-ai>=1.1.2; python_version >= "3.10"',
     "oci>=2.165.1",
     "ollama>=0.3.0",
-    "sentencepiece>=0.1.99"
+    "sentencepiece>=0.1.99",
+    "twelvelabs>=1.2.8"
 ]
 azure = ["adlfs>=2024.2.0"]
 
