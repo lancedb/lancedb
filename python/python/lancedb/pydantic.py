@@ -5,15 +5,19 @@
 
 from __future__ import annotations
 
+import copy
 import inspect
 import sys
 import types
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
     List,
     Literal,
@@ -234,6 +238,34 @@ def MultiVector(
     return MultiVectorList
 
 
+def _decimal_arrow_type(py_type: Any, field: FieldInfo) -> pa.DataType:
+    """Convert a ``Decimal`` field to the Arrow decimal type of its constraints.
+
+    The precision and scale come from ``Field(max_digits=..., decimal_places=...)``,
+    since a bare ``Decimal`` has neither.
+    """
+    max_digits = None
+    decimal_places = None
+    for meta in field.metadata:
+        max_digits = getattr(meta, "max_digits", max_digits)
+        decimal_places = getattr(meta, "decimal_places", decimal_places)
+    if max_digits is None or decimal_places is None:
+        raise TypeError(
+            "Converting Pydantic type to Arrow Type: unsupported type "
+            f"{py_type}. Set both max_digits and decimal_places, e.g. "
+            "Annotated[Decimal, Field(max_digits=10, decimal_places=2)]."
+        )
+    if max_digits <= 38:
+        return pa.decimal128(max_digits, decimal_places)
+    if max_digits <= 76:
+        return pa.decimal256(max_digits, decimal_places)
+    raise TypeError(
+        "Converting Pydantic type to Arrow Type: unsupported type "
+        f"{py_type}. Arrow decimals hold at most 76 digits, "
+        f"got max_digits={max_digits}."
+    )
+
+
 def _raise_bare_multivector_error(*_args):
     raise TypeError(
         "MultiVector must be parameterized with a dimension, e.g. MultiVector(128)."
@@ -282,6 +314,12 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
         return pa.time64("us")
     elif py_type is timedelta:
         return pa.duration("us")
+    elif py_type is Decimal:
+        return _decimal_arrow_type(py_type, field)
+    elif py_type is uuid.UUID:
+        # Stored as its canonical string: pyarrow cannot yet convert a UUID nested in
+        # a list, a struct or a map to the Arrow uuid extension type.
+        return pa.utf8()
     elif get_origin(py_type) is Literal:
         # Store a Literal as the type of its values, e.g. Literal["a", "b"] as utf8.
         # A None value makes the field nullable and has no type of its own.
@@ -290,6 +328,12 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
             raise TypeError(
                 "Converting Pydantic type to Arrow Type: unsupported type "
                 f"{py_type}. All values of a Literal must have the same type."
+            )
+        if uuid.UUID in value_types:
+            raise TypeError(
+                "Converting Pydantic type to Arrow Type: unsupported type "
+                f"{py_type}. A Literal of UUID values cannot be read back, because "
+                "a UUID is stored as a string; use a UUID field instead."
             )
         return _pydantic_type_to_arrow_type(value_types.pop(), field)
     elif getattr(py_type, "__origin__", None) in (set, frozenset):
@@ -359,12 +403,64 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
     )
 
 
+def _contains_uuid(tp: Any) -> bool:
+    """Whether ``uuid.UUID`` appears anywhere in a type annotation."""
+    return tp is uuid.UUID or any(_contains_uuid(arg) for arg in get_args(tp))
+
+
+def _has_strict_marker(tp: Any) -> bool:
+    """Whether a ``Strict`` marker appears anywhere in a type annotation."""
+    return any(
+        isinstance(arg, pydantic.Strict) or _has_strict_marker(arg)
+        for arg in get_args(tp)
+    )
+
+
+def _uuid_items_are_strict(model: pydantic.BaseModel, field: FieldInfo) -> bool:
+    """Whether the UUIDs inside a container of ``field`` are validated strictly.
+
+    ``Field(strict=False)`` on a container does not relax its items: they keep the
+    strict setting of the model and any ``Strict`` marker on them. A UUID that is
+    the whole field (or an ``Optional`` of it) is covered by ``_is_strict``.
+    """
+    unwrapped = _unwrap_optional_annotation(field.annotation)
+    if (field.annotation if unwrapped is None else unwrapped) is uuid.UUID:
+        return False
+    return bool(model.model_config.get("strict")) or _has_strict_marker(
+        field.annotation
+    )
+
+
+def _is_strict(model: pydantic.BaseModel, field: FieldInfo) -> bool:
+    """Whether Pydantic validates ``field`` in strict mode.
+
+    A ``Strict`` marker on the field overrides the strict setting of the model.
+    """
+    strict = bool(model.model_config.get("strict"))
+    for meta in field.metadata:
+        if isinstance(meta, pydantic.Strict):
+            strict = meta.strict
+    return strict
+
+
 def _pydantic_model_to_fields(model: pydantic.BaseModel) -> List[pa.Field]:
-    return [
-        _pydantic_to_field(name, field)
-        for name, field in model.model_fields.items()
-        if field.exclude is not True
-    ]
+    fields = []
+    for name, field in model.model_fields.items():
+        if field.exclude is True:
+            continue
+        if _contains_uuid(field.annotation) and (
+            _is_strict(model, field) or _uuid_items_are_strict(model, field)
+        ):
+            # A UUID is stored as a string, which strict validation does not turn
+            # back into a UUID.
+            raise TypeError(
+                "Converting Pydantic type to Arrow Type: unsupported type "
+                f"{field.annotation} in strict field {name!r}. A strict UUID "
+                "cannot be read back, because a UUID is stored as a string; "
+                "remove strict from the model or the field."
+            )
+        fields.append(_pydantic_to_field(name, field))
+    return fields
 
 
 def _pydantic_type_to_arrow_type(tp: Any, field: FieldInfo) -> pa.DataType:
@@ -375,6 +471,22 @@ def _pydantic_type_to_arrow_type(tp: Any, field: FieldInfo) -> pa.DataType:
             return False
 
     tp = _resolve_named_type(tp)
+    if get_origin(tp) is Annotated:
+        # Pydantic keeps Annotated on a constrained type nested in an Optional or a
+        # container, e.g. Optional[Annotated[Decimal, Field(max_digits=10, ...)]].
+        # Its constraints, which a Decimal needs for its precision and scale, are
+        # not on the field then, so add them to it. Other Annotated types stay
+        # unsupported there, as before.
+        inner, *annotations = get_args(tp)
+        unwrapped = _unwrap_optional_annotation(inner)
+        if (inner if unwrapped is None else unwrapped) is Decimal:
+            constraints = []
+            for annotation in annotations:
+                constraints.extend(getattr(annotation, "metadata", [annotation]))
+            if constraints:
+                field = copy.copy(field)
+                field.metadata = [*field.metadata, *constraints]
+            return _pydantic_type_to_arrow_type(Decimal, field)
     if inspect.isclass(tp):
         if _safe_issubclass(tp, pydantic.BaseModel):
             # Struct
@@ -400,6 +512,12 @@ def _pydantic_type_to_arrow_type(tp: Any, field: FieldInfo) -> pa.DataType:
                 if value_type is str:
                     # Use dictionary encoding for string enums
                     return pa.dictionary(pa.int32(), pa.utf8())
+                if value_type is uuid.UUID:
+                    raise TypeError(
+                        f"Converting Pydantic Enum {tp.__name__} to Arrow Type: "
+                        "UUID values cannot be read back, because a UUID is stored "
+                        "as a string; use a UUID field instead."
+                    )
                 return _py_type_to_arrow_type(value_type, field)
             return pa.utf8()
     return _py_type_to_arrow_type(tp, field)
@@ -745,6 +863,8 @@ def _model_value_to_arrow_compatible(value: Any) -> Any:
     # which is what the Arrow type of the field is derived from.
     if isinstance(value, Enum):
         value = value.value
+    if isinstance(value, uuid.UUID):
+        return str(value)
     if isinstance(value, time):
         if value.tzinfo is not None:
             raise ValueError(

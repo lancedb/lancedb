@@ -3,9 +3,11 @@
 
 import json
 import sys
+import uuid
 from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
 from enum import Enum
-from typing import Dict, List, Literal, NewType, Optional, Tuple
+from typing import Annotated, Dict, List, Literal, NewType, Optional, Tuple
 
 import numpy as np
 import pyarrow as pa
@@ -2301,3 +2303,263 @@ def test_tz_aware_time_is_rejected_before_write(mem_db, container):
     with pytest.raises(ValueError, match="timezone-naive wall-clock.*tzinfo"):
         mem_db.create_table(table_name, data=[row])
     assert table_name not in mem_db.table_names()
+
+
+def test_decimal_and_uuid_types():
+    class Nested(LanceModel):
+        ref: uuid.UUID
+
+    class TestModel(LanceModel):
+        id: uuid.UUID
+        price: Annotated[Decimal, Field(max_digits=10, decimal_places=2)]
+        tax: Optional[Annotated[Decimal, Field(max_digits=50, decimal_places=4)]]
+        ids: List[uuid.UUID]
+        nested: Nested
+
+    schema = pydantic_to_schema(TestModel)
+    assert schema.field("id").type == pa.utf8()
+    assert schema.field("price").type == pa.decimal128(10, 2)
+    assert schema.field("tax").type == pa.decimal256(50, 4)
+    assert schema.field("tax").nullable
+    assert schema.field("ids").type == pa.list_(pa.utf8())
+    assert schema.field("nested").type == pa.struct([pa.field("ref", pa.utf8(), False)])
+
+
+@pytest.mark.skipif(
+    Version(pydantic.VERSION) < Version("2.8"),
+    reason="Pydantic < 2.8 rejects max_digits on Annotated[Optional[Decimal], ...]",
+)
+def test_decimal_constraints_outside_optional():
+    class TestModel(LanceModel):
+        price: Annotated[Optional[Decimal], Field(max_digits=10, decimal_places=2)]
+
+    field = pydantic_to_schema(TestModel).field("price")
+    assert field.type == pa.decimal128(10, 2)
+    assert field.nullable
+
+
+def test_optional_decimal_without_constraints_raises_type_error():
+    class TestModel(LanceModel):
+        price: Optional[Decimal]
+
+    with pytest.raises(TypeError, match="Set both max_digits and decimal_places"):
+        pydantic_to_schema(TestModel)
+
+
+@pytest.mark.parametrize(
+    "annotation, message",
+    [
+        (Decimal, "Set both max_digits and decimal_places"),
+        (
+            Annotated[Decimal, Field(max_digits=10)],
+            "Set both max_digits and decimal_places",
+        ),
+        (
+            Annotated[Decimal, Field(max_digits=80, decimal_places=2)],
+            "at most 76 digits",
+        ),
+    ],
+)
+def test_decimal_without_usable_constraints_raises_type_error(annotation, message):
+    class TestModel(LanceModel):
+        value: annotation
+
+    with pytest.raises(TypeError, match=message):
+        pydantic_to_schema(TestModel)
+
+
+def test_decimal_and_uuid_round_trip(mem_db):
+    class Nested(LanceModel):
+        ref: uuid.UUID
+
+    class TestModel(LanceModel):
+        id: uuid.UUID
+        price: Annotated[Decimal, Field(max_digits=10, decimal_places=2)]
+        tax: Optional[Annotated[Decimal, Field(max_digits=50, decimal_places=4)]] = None
+        ids: List[uuid.UUID]
+        nested: Nested
+        by_name: Dict[str, uuid.UUID]
+        vector: Vector(2)
+
+    first = uuid.uuid4()
+    second = uuid.uuid4()
+    rows = [
+        TestModel(
+            id=first,
+            price=Decimal("12.34"),
+            tax=Decimal("1.2345"),
+            ids=[first, second],
+            nested=Nested(ref=second),
+            by_name={"a": first},
+            vector=[1.0, 2.0],
+        ),
+        TestModel(
+            id=second,
+            price=Decimal("0.05"),
+            ids=[],
+            nested=Nested(ref=first),
+            by_name={},
+            vector=[3.0, 4.0],
+        ),
+    ]
+    tbl = mem_db.create_table("test", schema=TestModel)
+    tbl.add(rows)
+
+    assert tbl.search().to_pydantic(TestModel) == rows
+    assert tbl.search().where(f"id = '{second}'").to_pydantic(TestModel) == [rows[1]]
+
+
+class PlainPriority(Enum):
+    HIGH = 3
+
+
+class UuidRef(Enum):
+    A = uuid.UUID("550e8400-e29b-41d4-a716-446655440000")
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        List[Annotated[Literal[PlainPriority.HIGH], Field(description="priority")]],
+        List[Annotated[int, Field(gt=0)]],
+    ],
+)
+def test_nested_annotated_non_decimal_stays_unsupported(annotation):
+    class TestModel(LanceModel):
+        items: annotation
+
+    with pytest.raises(TypeError, match="unsupported type"):
+        pydantic_to_schema(TestModel)
+
+
+def test_nested_annotated_decimals():
+    decimal = Annotated[Decimal, Field(max_digits=10, decimal_places=2)]
+
+    class TestModel(LanceModel):
+        prices: List[decimal]
+        by_name: Dict[str, decimal]
+        maybe: List[Optional[decimal]]
+
+    schema = pydantic_to_schema(TestModel)
+    assert schema.field("prices").type == pa.list_(pa.decimal128(10, 2))
+    assert schema.field("by_name").type == pa.map_(pa.utf8(), pa.decimal128(10, 2))
+    assert schema.field("maybe").type == pa.list_(
+        pa.field("item", pa.decimal128(10, 2), True)
+    )
+
+
+def test_nested_annotated_decimals_round_trip(mem_db):
+    decimal = Annotated[Decimal, Field(max_digits=10, decimal_places=2)]
+
+    class TestModel(LanceModel):
+        prices: List[decimal]
+        by_name: Dict[str, decimal]
+
+    rows = [TestModel(prices=[Decimal("1.50")], by_name={"a": Decimal("2.25")})]
+    tbl = mem_db.create_table("test", schema=TestModel)
+    tbl.add(rows)
+
+    assert tbl.search().to_pydantic(TestModel) == rows
+
+
+def test_uuid_literal_raises_type_error():
+    class TestModel(LanceModel):
+        ref: Literal[UuidRef.A.value]
+
+    with pytest.raises(TypeError, match="Literal of UUID values"):
+        pydantic_to_schema(TestModel)
+
+
+@pytest.mark.parametrize("annotation", [UuidRef, List[UuidRef], Literal[UuidRef.A]])
+def test_uuid_valued_enum_raises_type_error(annotation):
+    class TestModel(LanceModel):
+        ref: annotation
+
+    with pytest.raises(TypeError, match="UUID values cannot be read back"):
+        pydantic_to_schema(TestModel)
+
+
+def _strict_model():
+    class TestModel(LanceModel):
+        model_config = pydantic.ConfigDict(strict=True)
+        ref: uuid.UUID
+
+    return TestModel
+
+
+def _strict_list_model():
+    class TestModel(LanceModel):
+        model_config = pydantic.ConfigDict(strict=True)
+        refs: List[Optional[uuid.UUID]]
+
+    return TestModel
+
+
+def _strict_field_model():
+    class TestModel(LanceModel):
+        ref: Optional[uuid.UUID] = Field(None, strict=True)
+
+    return TestModel
+
+
+def _strict_annotated_model():
+    class TestModel(LanceModel):
+        ref: Annotated[uuid.UUID, pydantic.Strict()]
+
+    return TestModel
+
+
+def _strict_nested_model():
+    class Nested(LanceModel):
+        model_config = pydantic.ConfigDict(strict=True)
+        ref: uuid.UUID
+
+    class TestModel(LanceModel):
+        nested: List[Nested]
+
+    return TestModel
+
+
+def _strict_model_lax_container_model():
+    class TestModel(LanceModel):
+        model_config = pydantic.ConfigDict(strict=True)
+        refs: Optional[List[uuid.UUID]] = Field(None, strict=False)
+
+    return TestModel
+
+
+def _strict_item_marker_model():
+    class TestModel(LanceModel):
+        refs: List[Annotated[uuid.UUID, pydantic.Strict()]]
+
+    return TestModel
+
+
+@pytest.mark.parametrize(
+    "make_model",
+    [
+        _strict_model,
+        _strict_list_model,
+        _strict_field_model,
+        _strict_annotated_model,
+        _strict_nested_model,
+        _strict_model_lax_container_model,
+        _strict_item_marker_model,
+    ],
+)
+def test_strict_uuid_raises_type_error(make_model):
+    with pytest.raises(TypeError, match="strict UUID cannot be read back"):
+        pydantic_to_schema(make_model())
+
+
+def test_uuid_in_lax_field_of_strict_model_round_trip(mem_db):
+    class TestModel(LanceModel):
+        model_config = pydantic.ConfigDict(strict=True)
+        ref: uuid.UUID = Field(strict=False)
+        count: int
+
+    rows = [TestModel(ref=uuid.uuid4(), count=1)]
+    tbl = mem_db.create_table("test", schema=TestModel)
+    tbl.add(rows)
+
+    assert tbl.search().to_pydantic(TestModel) == rows
