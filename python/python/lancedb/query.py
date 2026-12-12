@@ -3058,10 +3058,14 @@ class LanceQueryBuilder(ABC):
         if isinstance(columns, Mapping):
             _validate_projection_dict(columns)
             self._columns = dict(columns)
-        elif isinstance(columns, list):
-            self._columns = columns
+        elif isinstance(columns, list) and all(
+            isinstance(column, str) for column in columns
+        ):
+            self._columns = list(columns)
         else:
-            raise ValueError("columns must be a list or a dictionary")
+            raise ValueError(
+                "columns must be a list of column names (str) or a dictionary"
+            )
         return self
 
     def where(self, where: Union[str, Expr], prefilter: bool = True) -> Self:

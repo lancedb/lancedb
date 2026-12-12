@@ -1612,6 +1612,36 @@ def test_select_arithmetic_with_distance(table, expression):
     )
 
 
+def test_select_rejects_non_string_list_members(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "items",
+        pa.table(
+            {
+                "id": [1, 2],
+                "vector": pa.array(
+                    [[1.0, 0.0], [0.0, 1.0]],
+                    type=pa.list_(pa.float32(), list_size=2),
+                ),
+            }
+        ),
+    )
+
+    for query in (table.search(), table.search([1.0, 0.0])):
+        for columns in (["id", 7], [None]):
+            with pytest.raises(ValueError, match="column names \\(str\\)"):
+                query.select(columns)
+
+        # A rejected selection must not modify the query's existing projection.
+        assert {"id", "vector"}.issubset(query.to_arrow().column_names)
+
+    assert table.search().select(["id"]).to_arrow().column_names == ["id"]
+    assert table.search([1.0, 0.0]).select(["id"]).to_arrow().column_names == [
+        "id",
+        "_distance",
+    ]
+
+
 @pytest.mark.asyncio
 async def test_distance_range_async(table_async: AsyncTable):
     q = [0, 0]
