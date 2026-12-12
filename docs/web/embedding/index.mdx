@@ -155,13 +155,11 @@ For non-sensitive settings such as inference device selection, you can also use 
 </CodeGroup>
 
 <Note>
-**Upgrading a Python table that stores a non-sensitive `$var`.** Older tables may store a placeholder such as
-`device="$var:device:cpu"`. Variables are now secret by default, and a restored table can't read a secret variable
-in a non-sensitive field, so it treats the variable as unset. With a fallback, the function silently uses the
-fallback, so embeddings may be computed on a different device than before. Without one, restoring the function
-fails, and so does `Table.add()`, even with precomputed vectors. To keep the previous behavior, call
-`set_var("device", "cuda", secret=False)` before opening the table in every process that opens it, as in the
-example above.
+**Non-sensitive variables in Python.** Python variables are secret by default, and a table restored from metadata
+reads a secret variable only in a sensitive field such as an API key. In any other field, such as
+`device="$var:device:cpu"`, a secret variable counts as unset: the function uses the fallback if there is one, and
+otherwise can't compute embeddings. Call `set_var("device", "cuda", secret=False)` for ordinary settings like this, in
+every process that computes embeddings, as in the example above.
 </Note>
 
 Find the full list of arguments for each provider in the [integrations](/integrations/embedding) section.
