@@ -667,6 +667,82 @@ describe.each(arrowVersions)(
       ).rejects.toThrow(message(4, 1));
     });
 
+    it("rejects binary values whose length differs from the column", async () => {
+      const db = await connect(tmpDir.name);
+      const binary = new arrow.FixedSizeBinary(4);
+      const schemaOf = (type: arrow.DataType) =>
+        new arrow.Schema([
+          new arrow.Field("id", new arrow.Int32(), true),
+          new arrow.Field("v", type, true),
+        ]);
+      const message = (length: number, row: number, column = "v") =>
+        `Expected a binary value of 4 bytes for column '${column}' but found ${length} bytes at row ${row}`;
+
+      const schema = schemaOf(binary);
+      const table = await db.createTable(
+        "binary_lengths",
+        [{ id: 1, v: Buffer.from([1, 2, 3, 4]) }],
+        { schema },
+      );
+      for (const v of [Buffer.from([5, 6]), new Uint8Array([5, 6, 7, 8, 9])]) {
+        const rows = [
+          { id: 2, v: null },
+          { id: 3, v },
+        ];
+        const error = message(v.length, 1);
+        await expect(table.add(rows)).rejects.toThrow(error);
+        await expect(
+          table
+            .mergeInsert("id")
+            .whenMatchedUpdateAll()
+            .whenNotMatchedInsertAll()
+            .execute(rows),
+        ).rejects.toThrow(error);
+        await expect(
+          db.createTable("binary_lengths_new", rows, { schema }),
+        ).rejects.toThrow(error);
+        expect(() => makeArrowTable(rows, { schema })).toThrow(error);
+      }
+      await table.add([{ id: 2, v: new Uint8Array([5, 6, 7, 8]) }]);
+      const stored = await table.query().toArray();
+      expect(stored.map((row) => Array.from(row.v))).toEqual([
+        [1, 2, 3, 4],
+        [5, 6, 7, 8],
+      ]);
+
+      // Binary values inside lists, structs and maps
+      const field = (name: string) => new arrow.Field(name, binary, true);
+      const nested: [arrow.DataType, unknown, string][] = [
+        [
+          new arrow.List(field("item")),
+          [Buffer.alloc(4), Buffer.alloc(2)],
+          "v",
+        ],
+        [new arrow.Struct([field("e")]), { e: Buffer.alloc(2) }, "v.e"],
+        [
+          new arrow.Map_(
+            new arrow.Field(
+              "entries",
+              new arrow.Struct([
+                new arrow.Field("key", new arrow.Utf8(), false),
+                field("value"),
+              ]),
+              false,
+            ),
+          ),
+          new Map([["k", Buffer.alloc(2)]]),
+          "v",
+        ],
+      ];
+      for (const [type, v, column] of nested) {
+        await expect(
+          db.createTable("binary_lengths_nested", [{ id: 1, v }], {
+            schema: schemaOf(type),
+          }),
+        ).rejects.toThrow(message(2, 0, column));
+      }
+    });
+
     it("finds dates in second and nanosecond columns by their value", async () => {
       const db = await connect(tmpDir.name);
       const schema = new arrow.Schema([

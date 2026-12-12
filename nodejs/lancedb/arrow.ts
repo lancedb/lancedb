@@ -615,6 +615,60 @@ function checkNestedFixedSizeLists(
   }
 }
 
+/** True for a FixedSizeBinary type, or one that holds it at any depth. */
+function holdsFixedSizeBinary(type: DataType): boolean {
+  return (
+    isFixedSizeBinary(type) ||
+    (type.children ?? []).some((child) => holdsFixedSizeBinary(child.type))
+  );
+}
+
+/**
+ * Throws if a binary value does not have the byte width its FixedSizeBinary
+ * type declares, also inside lists, structs and maps.  Like for vectors,
+ * Arrow's builder cuts a longer value and pads a shorter one with zeros.
+ */
+function checkFixedSizeBinaryWidths(
+  value: unknown,
+  type: DataType,
+  column: string | undefined,
+  row: number,
+): void {
+  if (typeof value !== "object" || value === null) return;
+  if (isFixedSizeBinary(type)) {
+    const length = listValueLength(value);
+    if (length !== undefined && length !== type.byteWidth) {
+      const name = column === undefined ? "" : ` for column '${column}'`;
+      throw new Error(
+        `Expected a binary value of ${type.byteWidth} bytes${name} but found ${length} bytes at row ${row}`,
+      );
+    }
+  } else if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
+    if (!Array.isArray(value)) return;
+    const child = type.children[0].type;
+    for (const item of value) {
+      checkFixedSizeBinaryWidths(item, child, column, row);
+    }
+  } else if (DataType.isStruct(type)) {
+    for (const child of type.children) {
+      checkFixedSizeBinaryWidths(
+        (value as Record<string, unknown>)[child.name],
+        child.type,
+        column,
+        row,
+      );
+    }
+  } else if (DataType.isMap(type)) {
+    const [key, item] = type.children[0].type.children;
+    const entries =
+      value instanceof Map ? Array.from(value) : Object.entries(value);
+    for (const [k, v] of entries) {
+      checkFixedSizeBinaryWidths(k, key.type, column, row);
+      checkFixedSizeBinaryWidths(v, item.type, column, row);
+    }
+  }
+}
+
 /** A valid value of the type, for a row that is only added to be dropped again. */
 function fillerValue(type: DataType): unknown {
   if (isFixedSizeList(type)) {
@@ -638,6 +692,11 @@ function vectorFromArray(
 ) {
   if (type !== undefined && holdsFixedSizeList(type)) {
     checkNestedFixedSizeLists(data, type, column);
+  }
+  if (type !== undefined && holdsFixedSizeBinary(type)) {
+    for (const [row, value] of (data as unknown[]).entries()) {
+      checkFixedSizeBinaryWidths(value, type, column, row);
+    }
   }
   // Workaround for: https://github.com/apache/arrow/issues/45862
   // If FSL type with float
