@@ -63,6 +63,10 @@ class BackgroundEventLoop:
         except BaseException:
             concurrent_future.cancel()
             raise
+        finally:
+            # The raised exception's traceback holds this frame; dropping the
+            # future breaks the cycle that pins every caller frame until GC.
+            del concurrent_future
 
 
 LOOP = BackgroundEventLoop()
