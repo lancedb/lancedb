@@ -3048,20 +3048,35 @@ class LanceQueryBuilder(ABC):
             List of column names to be fetched.
             Or a dictionary of column names to SQL expressions or
             :class:`~lancedb.expr.Expr` objects.
-            All columns are fetched if None or unspecified.
+            All columns are fetched if ``select()`` is not called.
+            A list is copied, so changing it after this call does not change
+            the query's projection; call ``select()`` again with the new list
+            instead.
 
         Returns
         -------
         LanceQueryBuilder
             The LanceQueryBuilder object.
+
+        Raises
+        ------
+        ValueError
+            If ``columns`` is neither a list nor a dictionary, or if a list
+            contains anything other than column-name strings. The error is
+            raised by this call, before the query runs, and the query's
+            projection is left unchanged.
         """
         if isinstance(columns, Mapping):
             _validate_projection_dict(columns)
             self._columns = dict(columns)
-        elif isinstance(columns, list):
-            self._columns = columns
+        elif isinstance(columns, list) and all(
+            isinstance(column, str) for column in columns
+        ):
+            self._columns = list(columns)
         else:
-            raise ValueError("columns must be a list or a dictionary")
+            raise ValueError(
+                "columns must be a list of column names (str) or a dictionary"
+            )
         return self
 
     def where(self, where: Union[str, Expr], prefilter: bool = True) -> Self:
