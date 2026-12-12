@@ -1,0 +1,171 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright The LanceDB Authors
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pyarrow as pa
+import pytest
+
+import lancedb
+from lancedb.index import FTS
+from lancedb.rerankers import (
+    CohereReranker,
+    JinaReranker,
+    VoyageAIReranker,
+    WatsonxReranker,
+)
+
+
+def _make_reranker(provider: str, return_score: str):
+    if provider == "cohere":
+        reranker = CohereReranker(return_score=return_score)
+        client = Mock()
+        client.rerank.return_value = SimpleNamespace(results=[])
+        reranker._client = client
+        return reranker
+    if provider == "jina":
+        reranker = JinaReranker(return_score=return_score)
+        client = Mock()
+        client.post.return_value.json.return_value = {"results": []}
+        reranker._client = client
+        return reranker
+    if provider == "voyageai":
+        reranker = VoyageAIReranker(model_name="rerank-2.5", return_score=return_score)
+        client = Mock()
+        client.rerank.return_value = SimpleNamespace(results=[])
+        reranker._client = client
+        return reranker
+    if provider == "watsonx":
+        reranker = WatsonxReranker(return_score=return_score)
+        client = Mock()
+        client.generate.return_value = {"results": []}
+        reranker._client = client
+        return reranker
+    raise ValueError(f"Unknown provider: {provider}")
+
+
+def _vector_candidates() -> pa.Table:
+    return pa.table(
+        {
+            "_rowid": pa.array([10, 11], type=pa.uint64()),
+            "id": pa.array([1, 2], type=pa.int64()),
+            "text": pa.array(["first doc", "second doc"], type=pa.string()),
+            "_distance": pa.array([0.1, 0.2], type=pa.float32()),
+        }
+    )
+
+
+def _fts_candidates() -> pa.Table:
+    return pa.table(
+        {
+            "_rowid": pa.array([10, 12], type=pa.uint64()),
+            "id": pa.array([1, 3], type=pa.int64()),
+            "text": pa.array(["first doc", "third doc"], type=pa.string()),
+            "_score": pa.array([2.0, 1.0], type=pa.float32()),
+        }
+    )
+
+
+PROVIDERS = ["cohere", "jina", "voyageai", "watsonx"]
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_rerank_vector_empty_api_results(provider: str, return_score: str):
+    candidates = _vector_candidates()
+    reranker = _make_reranker(provider, return_score=return_score)
+
+    result = reranker.rerank_vector("query", candidates)
+
+    assert len(result) == 0
+    assert result.schema.field("_relevance_score").type == pa.float32()
+    assert ("_distance" in result.column_names) == (return_score == "all")
+    assert (
+        result.select(["_rowid", "id", "text"]).schema
+        == candidates.select(["_rowid", "id", "text"]).schema
+    )
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_rerank_fts_empty_api_results(provider: str, return_score: str):
+    candidates = _fts_candidates()
+    reranker = _make_reranker(provider, return_score=return_score)
+
+    result = reranker.rerank_fts("query", candidates)
+
+    assert len(result) == 0
+    assert result.schema.field("_relevance_score").type == pa.float32()
+    assert ("_score" in result.column_names) == (return_score == "all")
+    assert (
+        result.select(["_rowid", "id", "text"]).schema
+        == candidates.select(["_rowid", "id", "text"]).schema
+    )
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_rerank_hybrid_empty_api_results(provider: str, return_score: str):
+    vector = _vector_candidates()
+    fts = _fts_candidates()
+    reranker = _make_reranker(provider, return_score=return_score)
+
+    result = reranker.rerank_hybrid("query", vector, fts)
+
+    assert len(result) == 0
+    assert result.schema.field("_relevance_score").type == pa.float32()
+    assert ("_distance" in result.column_names) == (return_score == "all")
+    assert ("_score" in result.column_names) == (return_score == "all")
+    assert (
+        result.select(["_rowid", "id", "text"]).schema
+        == vector.select(["_rowid", "id", "text"]).schema
+    )
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_table_search_with_empty_reranker_api_results(tmp_path, provider: str):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "docs",
+        [
+            {"id": 1, "text": "alpha beta", "vector": [1.0, 0.0]},
+            {"id": 2, "text": "alpha gamma", "vector": [0.0, 1.0]},
+        ],
+    )
+    table.create_index("text", config=FTS())
+
+    vector_result = (
+        table.search([1.0, 0.0], query_type="vector")
+        .rerank(
+            reranker=_make_reranker(provider, return_score="relevance"),
+            query_string="alpha",
+        )
+        .to_arrow()
+    )
+    assert len(vector_result) == 0
+    assert vector_result.schema.field("_relevance_score").type == pa.float32()
+
+    fts_result = (
+        table.search("alpha", query_type="fts")
+        .rerank(
+            reranker=_make_reranker(provider, return_score="relevance"),
+        )
+        .to_arrow()
+    )
+    assert len(fts_result) == 0
+    assert fts_result.schema.field("_relevance_score").type == pa.float32()
+
+    hybrid_result = (
+        table.search(query_type="hybrid")
+        .vector([1.0, 0.0])
+        .text("alpha")
+        .rerank(
+            reranker=_make_reranker(provider, return_score="all"),
+        )
+        .to_arrow()
+    )
+    assert len(hybrid_result) == 0
+    assert hybrid_result.schema.field("_relevance_score").type == pa.float32()
+    assert "_distance" in hybrid_result.column_names
+    assert "_score" in hybrid_result.column_names
