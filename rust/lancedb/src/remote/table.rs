@@ -1363,6 +1363,10 @@ impl<S: HttpSend> RemoteTable<S> {
         } else {
             self.send_unfenced(request, true).await?
         };
+        if response.status() == StatusCode::NOT_FOUND {
+            self.invalidate_schema_cache();
+            return Err(Self::table_lookup_404(&self.name, response, &request_id, Some(tag)).await);
+        }
         let response = self.check_table_response(&request_id, response).await?;
 
         match response.text().await {
@@ -1514,21 +1518,50 @@ impl<S: HttpSend> RemoteTable<S> {
         response: reqwest::Response,
         request_id: &str,
     ) -> Result<reqwest::Response> {
-        let status = response.status();
-        if status == StatusCode::NOT_FOUND {
-            let metadata = RemoteErrorMetadata::from_headers(response.headers());
-            let body = response.text().await.ok().unwrap_or_default();
-            let request_error = Error::Http {
-                source: Box::new(HttpErrorSource::new(body.clone(), Some(&body), metadata)),
-                request_id: request_id.into(),
-                status_code: Some(status),
-            };
-            return Err(Error::TableNotFound {
-                name: table_name.to_string(),
-                source: Box::new(request_error),
-            });
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(Self::table_lookup_404(table_name, response, request_id, None).await);
         }
         Ok(response)
+    }
+
+    async fn table_lookup_404(
+        table_name: &str,
+        response: reqwest::Response,
+        request_id: &str,
+        tag: Option<&str>,
+    ) -> Error {
+        let metadata = RemoteErrorMetadata::from_headers(response.headers());
+        let body = response.text().await.unwrap_or_default();
+        // Older servers report a missing tag through a legacy JSON diagnostic.
+        // Surface that diagnostic without synthesizing a server error code.
+        let tag_diagnostic = if let Some(tag) = tag
+            && metadata.error_code.is_none()
+            && let Ok(json) = serde_json::from_str::<serde_json::Value>(&body)
+            && json.get("error_code").is_none()
+            && json.get("code").and_then(|code| code.as_i64()) == Some(4)
+            && let Some(error) = json.get("error").and_then(|value| value.as_str())
+            && error == format!("Not found: tag {tag} does not exist")
+        {
+            Some(error.to_owned())
+        } else {
+            None
+        };
+        let request_error = Error::Http {
+            source: Box::new(HttpErrorSource::new(
+                tag_diagnostic.as_deref().unwrap_or(&body).to_owned(),
+                Some(&body),
+                metadata,
+            )),
+            request_id: request_id.into(),
+            status_code: Some(StatusCode::NOT_FOUND),
+        };
+        if tag_diagnostic.is_some() {
+            return request_error;
+        }
+        Error::TableNotFound {
+            name: table_name.to_string(),
+            source: Box::new(request_error),
+        }
     }
 
     /// Check if a status code should trigger schema cache invalidation

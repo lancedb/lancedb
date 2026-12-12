@@ -664,6 +664,47 @@ def test_remote_open_missing_table(cached, namespace_path, missing_table_handler
     assert "table does not exist" in str(error.__cause__)
 
 
+@pytest.mark.parametrize(
+    "body,expected_error,message",
+    [
+        (
+            b'{"code":4,"error":"Not found: tag nope does not exist"}',
+            HttpError,
+            "Not found: tag nope does not exist",
+        ),
+        (
+            b'{"code":4,"error":"Table t1 does not exist"}',
+            TableNotFoundError,
+            "Table 't1' was not found",
+        ),
+        (b"", TableNotFoundError, "Table 't1' was not found"),
+    ],
+)
+def test_remote_tag_version_not_found(body, expected_error, message):
+    request_ids = []
+
+    def handler(request):
+        if request.path == "/v1/table/t1/describe/":
+            return send_json(request, {})
+        assert request.path == "/v1/table/t1/tags/version/"
+        assert read_json_body(request) == {"tag": "nope"}
+        request_ids.append(request.headers["x-request-id"])
+        request.send_response(404)
+        request.send_header("Content-Type", "application/json")
+        request.end_headers()
+        request.wfile.write(body)
+
+    with mock_lancedb_connection(handler) as db:
+        table = db.open_table("t1")
+        with pytest.raises(expected_error) as exc:
+            table.tags.get_version("nope")
+    assert message in str(exc.value)
+    if expected_error is HttpError:
+        assert not isinstance(exc.value, TableNotFoundError)
+    assert exc.value.status_code == 404
+    assert request_ids == [exc.value.request_id]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cached", [False, True])
 @pytest.mark.parametrize("namespace_path", [[], ["ns"]])
