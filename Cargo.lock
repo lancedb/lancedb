@@ -5955,8 +5955,8 @@ dependencies = [
 
 [[package]]
 name = "lance-io-ffi"
-version = "16.0.0-beta.12"
-source = "git+https://github.com/lance-format/lance.git?tag=v16.0.0-beta.12#bcb5463d70b9c76c3b96ef4b5100f1040aefcdfe"
+version = "16.0.0-beta.18"
+source = "git+https://github.com/lance-format/lance.git?tag=v16.0.0-beta.18#d979611c9bb8cb53b003566dda08b9a6f92afdce"
 dependencies = [
  "async-trait",
  "bytes",
