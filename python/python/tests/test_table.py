@@ -4854,6 +4854,155 @@ def test_update_types(mem_db: DBConnection):
     assert actual == expected
 
 
+def _extension_batch(
+    row_id, value, metadata, *, nested, storage_type=pa.large_binary()
+):
+    field = pa.field("value", storage_type, metadata=metadata)
+    array = pa.array([value], type=storage_type)
+    if nested:
+        array = pa.StructArray.from_arrays([array], fields=[field])
+        field = pa.field("payload", array.type)
+    return pa.RecordBatch.from_arrays(
+        [pa.array([row_id]), array],
+        schema=pa.schema([pa.field("id", pa.int64()), field]),
+    )
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize(
+    "operation", ["merge", "append", "sanitized_append", "append_list", "append_reader"]
+)
+def test_write_rejects_conflicting_arrow_extension(mem_db, nested, operation):
+    metadata = {
+        b"ARROW:extension:name": b"example.geometry",
+        b"ARROW:extension:metadata": b"EPSG:4326",
+    }
+    original = _extension_batch(1, b"original", metadata, nested=nested)
+    table = mem_db.create_table("geometry", original)
+    version = table.version
+    conflict = _extension_batch(
+        1 if operation == "merge" else 3,
+        b"other CRS",
+        {**metadata, b"ARROW:extension:metadata": b"EPSG:3857"},
+        nested=nested,
+        storage_type=pa.binary() if operation == "merge" else pa.large_binary(),
+    )
+
+    with pytest.raises(
+        (ValueError, OSError, RuntimeError), match="conflicting Arrow extension"
+    ):
+        if operation == "merge":
+            table.merge_insert("id").when_matched_update_all().execute(conflict)
+        else:
+            unannotated = _extension_batch(2, b"unannotated", None, nested=nested)
+            if operation == "append":
+                table.add(iter([unannotated, conflict]))
+            elif operation == "sanitized_append":
+                table.add(iter([unannotated, conflict]), on_bad_vectors="fill")
+            elif operation == "append_list":
+                table.add([unannotated, conflict])
+            else:
+                table.add(
+                    pa.RecordBatchReader.from_batches(
+                        unannotated.schema, [unannotated, conflict]
+                    )
+                )
+
+    table = mem_db.open_table("geometry")
+    assert table.version == version
+    assert table.to_arrow().equals(
+        pa.Table.from_batches([original]), check_metadata=True
+    )
+
+
+@pytest.mark.parametrize(
+    "input_kind", ["iterator", "sanitized_iterator", "list", "reader", "tuple"]
+)
+def test_append_accepts_matching_arrow_extension_after_unmarked_batch(
+    mem_db, input_kind
+):
+    metadata = {
+        b"ARROW:extension:name": b"example.geometry",
+        b"ARROW:extension:metadata": b"EPSG:4326",
+    }
+    unannotated = _extension_batch(1, b"first", None, nested=True)
+    annotated = _extension_batch(2, b"second", metadata, nested=True)
+    table = mem_db.create_table("geometry", schema=annotated.schema)
+
+    batches = [unannotated, annotated]
+    if input_kind == "list":
+        table.add(batches)
+    elif input_kind == "tuple":
+        table.add(tuple(batches))
+    elif input_kind == "reader":
+        table.add(pa.RecordBatchReader.from_batches(unannotated.schema, batches))
+    else:
+        table.add(
+            iter(batches),
+            on_bad_vectors="fill" if input_kind == "sanitized_iterator" else "error",
+        )
+
+    result = table.to_arrow()
+    assert result["payload"].to_pylist() == [
+        {"value": b"first"},
+        {"value": b"second"},
+    ]
+    assert result.schema.field("payload").type.field("value").metadata == metadata
+
+
+def test_append_checks_serialized_arrow_extension_parameters(mem_db):
+    class GeometryType(pa.ExtensionType):
+        def __init__(self, crs):
+            self.crs = crs
+            super().__init__(pa.binary(), "example.parameterized_geometry")
+
+        def __arrow_ext_serialize__(self):
+            return self.crs
+
+        @classmethod
+        def __arrow_ext_deserialize__(cls, storage_type, serialized):
+            return cls(serialized)
+
+    def batch(crs):
+        array = pa.ExtensionArray.from_storage(GeometryType(crs), pa.array([b"value"]))
+        return pa.RecordBatch.from_arrays([array], names=["value"])
+
+    first = batch(b"EPSG:4326")
+    second = batch(b"EPSG:3857")
+    table = mem_db.create_table("geometry", schema=first.schema)
+    version = table.version
+
+    with pytest.raises((OSError, RuntimeError), match="conflicting Arrow extension"):
+        table.add(iter([first, second]))
+
+    table = mem_db.open_table("geometry")
+    assert table.version == version
+    assert table.count_rows() == 0
+
+
+def test_append_rejects_reordered_extension_fields_in_reader(mem_db):
+    schema = pa.schema(
+        [
+            pa.field(
+                name,
+                pa.binary(),
+                metadata={b"ARROW:extension:name": b"example." + name.encode()},
+            )
+            for name in ("a", "b")
+        ]
+    )
+    table = mem_db.create_table("geometry", schema=schema)
+    batch = pa.RecordBatch.from_arrays(
+        [pa.array([b"b"]), pa.array([b"a"])], schema=pa.schema(list(schema)[::-1])
+    )
+    reader = pa.RecordBatchReader.from_batches(schema, [batch])
+
+    with pytest.raises(RuntimeError, match="RecordBatchReader.*different field layout"):
+        table.add(reader)
+
+    assert mem_db.open_table("geometry").count_rows() == 0
+
+
 def test_merge_insert(mem_db: DBConnection):
     table = mem_db.create_table(
         "my_table",

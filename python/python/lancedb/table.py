@@ -39,13 +39,21 @@ from urllib.parse import urlparse
 
 from lancedb.scannable import (
     Scannable,
+    _checked_batches,
     _hf_batches,
     _register_optional_converters,
+    _table_from_batches,
+    _to_scannable_for_append,
     to_scannable,
 )
 
 from . import __version__
-from ._lancedb import FunctionColumnStatus, _parse_field_path, _uses_sql_subquery_filter
+from ._lancedb import (
+    FunctionColumnStatus,
+    _parse_field_path,
+    _uses_sql_subquery_filter,
+    _validate_arrow_extensions,
+)
 from ._blob import (
     BlobFile,
     _normalize_blob_descriptor,
@@ -1053,7 +1061,7 @@ def _into_pyarrow_reader(
             data = _serialize_json_values(data, schema or model_schema)
             return pa.Table.from_pylist(data, schema=model_schema).to_reader()
         elif isinstance(data[0], pa.RecordBatch):
-            return pa.Table.from_batches(data).to_reader()
+            return _table_from_batches(data, schema).to_reader()
         else:
             return _rows_to_reader(
                 data, schema, overwrite_schema, resolve_null_hints=resolve_null_hints
@@ -1073,7 +1081,7 @@ def _into_pyarrow_reader(
     elif isinstance(data, pa.dataset.Scanner):
         return data.to_reader()
     elif isinstance(data, pa.RecordBatchReader):
-        return data
+        return _checked_reader(data, schema)
     elif (
         type(data).__module__.startswith("polars")
         and data.__class__.__name__ == "DataFrame"
@@ -1352,6 +1360,27 @@ def _same_field_order(left: pa.Field, right: pa.Field) -> bool:
     )
 
 
+def _checked_reader(
+    reader: pa.RecordBatchReader, target_schema: Optional[pa.Schema]
+) -> pa.RecordBatchReader:
+    schema = reader.schema
+
+    def batches() -> Iterator[pa.RecordBatch]:
+        for batch in _checked_batches(reader, schema, target_schema):
+            # The C stream interprets each batch by position using this schema.
+            if len(batch.schema) != len(schema) or not all(
+                _same_field_order(actual, expected)
+                for actual, expected in zip(batch.schema, schema)
+            ):
+                raise ValueError(
+                    "Input RecordBatchReader yielded a batch "
+                    "with a different field layout"
+                )
+            yield batch
+
+    return pa.RecordBatchReader.from_batches(schema, batches())
+
+
 def _iterator_to_reader(
     data: Iterable,
     schema: Optional[pa.Schema] = None,
@@ -1409,13 +1438,15 @@ def _iterator_to_reader(
             schema = _finalize_overwrite_nulls(schema, overwrite_schema)
 
     def _cast_batch_table(table: pa.Table) -> pa.Table:
-        if table.schema.equals(schema, check_metadata=True):
-            return table
         try:
-            if overwrite_schema is not None:
+            if overwrite_schema is not None and not table.schema.equals(
+                schema, check_metadata=True
+            ):
                 # Arrow's struct cast can discard fields added in later batches.
                 _align_field_types(list(table.schema), list(schema))
-            cast_table = _cast_to_target_schema(table.to_reader(), schema).read_all()
+            cast_table = _cast_to_target_schema(
+                table.to_reader(), schema, extension_schema=target_schema
+            ).read_all()
             # Casting preserves input order, but the Arrow stream interprets every
             # batch by position against the first batch's schema.
             if cast_table.column_names != schema.names:
@@ -1429,12 +1460,12 @@ def _iterator_to_reader(
             if provisional_columns:
                 _validate_provisional_cast(table, cast_table, provisional_columns)
             return cast_table
-        except (ValueError, pa.ArrowNotImplementedError, pa.ArrowTypeError):
+        except (ValueError, pa.ArrowNotImplementedError, pa.ArrowTypeError) as error:
             raise ValueError(
                 f"Input iterator yielded a batch with schema that "
                 f"does not match the schema of other batches.\n"
-                f"Expected:\n{schema}\nGot:\n{table.schema}"
-            )
+                f"Expected:\n{schema}\nGot:\n{table.schema}\n{error}"
+            ) from error
 
     def gen():
         if buffered_tables is not None:
@@ -1521,10 +1552,16 @@ async def _prepare_add_data(
                 fill_value=fill_value,
                 allow_subschema=True,
             )
+        elif isinstance(data, pa.RecordBatchReader):
+            data = _into_pyarrow_reader(data, schema)
+        elif isinstance(data, list) and data and isinstance(data[0], pa.RecordBatch):
+            data = _table_from_batches(data, schema)
     _register_optional_converters()
     # Converting an iterator peeks at its first item.  A synchronous query in
     # that iterator schedules work on LOOP, so peeking on LOOP's own thread
     # would deadlock waiting for itself.
+    if mode != "overwrite":
+        return await asyncio.to_thread(_to_scannable_for_append, data, schema)
     return await asyncio.to_thread(to_scannable, data)
 
 
@@ -1690,10 +1727,16 @@ def _cast_to_target_schema(
     reader: pa.RecordBatchReader,
     target_schema: pa.Schema,
     allow_subschema: bool = False,
+    *,
+    extension_schema: Optional[pa.Schema] = None,
 ) -> pa.RecordBatchReader:
     # pa.Table.cast expects field order not to be changed.
     # Lance doesn't care about field order, so we don't need to rearrange fields
     # to match the target schema. We just need to correctly cast the fields.
+    # PyArrow extension types can compare equal despite different serialized metadata.
+    _validate_arrow_extensions(
+        reader.schema, target_schema if extension_schema is None else extension_schema
+    )
     if reader.schema.equals(target_schema, check_metadata=True):
         # Fast path when the schemas are already the same
         return reader
