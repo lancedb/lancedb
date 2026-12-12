@@ -49,6 +49,7 @@ use crate::table::RTEStats;
 use crate::table::RTEWriteSpec;
 use crate::table::Tags;
 use crate::table::UpdateResult;
+use crate::table::checkpoint::{CheckpointRequest, CheckpointStats};
 use crate::table::merge::MergeFilter;
 use crate::table::primary_key;
 use crate::table::query::create_multi_vector_plan;
@@ -2076,6 +2077,32 @@ impl<S: HttpSend> RemoteTable<S> {
         let (request_id, response) = self.send(request, false).await?;
         let response = self.check_table_response(&request_id, response).await?;
         Ok((request_id, response))
+    }
+
+    pub(crate) async fn fetch_rte_stats(
+        &self,
+        include_sstable_rows: bool,
+        checkpoint: Option<CheckpointRequest<'_>>,
+    ) -> Result<Option<CheckpointStats>> {
+        let mut body = serde_json::json!({ "include_sstable_rows": include_sstable_rows });
+        if let Some(checkpoint) = checkpoint {
+            body["checkpoint"] = serde_json::json!(checkpoint);
+        }
+        let request = self
+            .client
+            .post(&format!("/v1/table/{}/get_rte_stats/", self.identifier))
+            .json(&body);
+        let (request_id, response) = self.send_lsm_route(request).await?;
+        let body = response.text().await.err_to_http(request_id.clone())?;
+        let parsed: GetRTEStatsResponse = serde_json::from_str(&body).map_err(|e| Error::Http {
+            source: format!("Failed to parse get_rte_stats response: {e}").into(),
+            request_id,
+            status_code: None,
+        })?;
+        Ok(parsed.rte_stats.map(|stats| CheckpointStats {
+            stats,
+            checkpoint: parsed.checkpoint,
+        }))
     }
 
     /// Record a version returned by a write so subsequent reads can request at
@@ -4698,22 +4725,10 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     }
 
     async fn get_rte_stats(&self, include_sstable_rows: bool) -> Result<Option<RTEStats>> {
-        // Read-semantics POST, like `get_rte_spec`.
-        let request = self
-            .client
-            .post(&format!("/v1/table/{}/get_rte_stats/", self.identifier))
-            .json(&serde_json::json!({
-                "include_sstable_rows": include_sstable_rows,
-            }));
-        let (request_id, response) = self.send_lsm_route(request).await?;
-        let body = response.text().await.err_to_http(request_id.clone())?;
-        let parsed: GetRTEStatsResponse = serde_json::from_str(&body).map_err(|e| Error::Http {
-            source: format!("Failed to parse get_rte_stats response: {e}").into(),
-            request_id,
-            status_code: None,
-        })?;
-        // `null` — and only — when the table has no RTE write path.
-        Ok(parsed.rte_stats)
+        Ok(self
+            .fetch_rte_stats(include_sstable_rows, None)
+            .await?
+            .map(|response| response.stats))
     }
 
     async fn enable_rte(&self, spec: RTEWriteSpec) -> Result<()> {
@@ -16836,6 +16851,107 @@ mod tests {
 
     fn ok_json(body: String) -> http::Response<String> {
         http::Response::builder().status(200).body(body).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_checkpoint_uses_replacement_cursor_without_moving_target() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let compacts = Arc::new(AtomicUsize::new(0));
+        let seen = compacts.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            let path = request.url().path();
+            if path.contains("flush_rte") {
+                return accepted();
+            }
+            if path.contains("compact_rte") {
+                assert!(seen.fetch_add(1, Ordering::SeqCst) < 3);
+                return accepted();
+            }
+
+            let request: serde_json::Value =
+                serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+            let checkpoint = &request["checkpoint"];
+            let reply = if checkpoint == &serde_json::json!({}) {
+                let mut reply: serde_json::Value =
+                    serde_json::from_str(&stats_body(&[7], false)).unwrap();
+                reply["checkpoint"] = serde_json::json!({ "cursors": {"b0": "old"} });
+                reply
+            } else {
+                assert_eq!(checkpoint["shard_id"], "b0");
+                assert_eq!(checkpoint["target_generation"], 7);
+                let mut reply: serde_json::Value =
+                    serde_json::from_str(&stats_body(&[7, 9], false)).unwrap();
+                let attempts = seen.load(Ordering::SeqCst);
+                assert_eq!(
+                    checkpoint["cursor"],
+                    if attempts == 0 { "old" } else { "new" }
+                );
+                if attempts == 0 {
+                    reply["checkpoint"] = serde_json::json!({ "shard_id": "b0", "cursor": "new"});
+                } else if attempts == 3 {
+                    reply["checkpoint"] = serde_json::json!({
+                        "shard_id": "b0", "failed_generation": 7,
+                        "failure_kind": "compaction_job_failed",
+                    });
+                }
+                reply
+            };
+            ok_json(reply.to_string())
+        });
+
+        let error = table.checkpoint_rte().await.unwrap_err();
+        assert!(matches!(error, Error::Runtime { .. }));
+        assert!(error.to_string().contains("shard b0, SSTable generation 7"));
+        assert_eq!(compacts.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_checkpoint_rotates_observations_and_accepts_later_progress() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let observed = polls.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            let path = request.url().path();
+            if path.contains("flush_rte") || path.contains("compact_rte") {
+                return accepted();
+            }
+            let request: serde_json::Value =
+                serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+            let n = observed.fetch_add(1, Ordering::SeqCst);
+            let first: serde_json::Value =
+                serde_json::from_str(&stats_body(if n < 4 { &[7] } else { &[10] }, true)).unwrap();
+            let mut second: serde_json::Value =
+                serde_json::from_str(&stats_body(if n < 3 { &[8] } else { &[11] }, false)).unwrap();
+            second["rte_stats"]["table_shards"][0]["shard_id"] = serde_json::json!("b1");
+            let mut body = serde_json::json!({
+                "rte_stats": {"table_shards": [
+                    first["rte_stats"]["table_shards"][0],
+                    second["rte_stats"]["table_shards"][0],
+                ]}
+            });
+            match n {
+                0 => {
+                    assert_eq!(request["checkpoint"], serde_json::json!({}));
+                    body["checkpoint"] =
+                        serde_json::json!({"cursors": {"b0": "left", "b1": "right"}});
+                }
+                1 | 3 => assert_eq!(request["checkpoint"]["shard_id"], "b0"),
+                2 | 4 => assert_eq!(request["checkpoint"]["shard_id"], "b1"),
+                _ => panic!("checkpoint did not finish after both original targets drained"),
+            }
+            if n == 4 {
+                // A stale diagnostic cannot override the normal success predicate.
+                body["checkpoint"] = serde_json::json!({
+                    "shard_id": "b1", "failed_generation": 8,
+                    "failure_kind": "compaction_job_failed",
+                });
+            }
+            ok_json(body.to_string())
+        });
+        table.checkpoint_rte().await.unwrap();
+        assert_eq!(polls.load(Ordering::SeqCst), 5);
     }
 
     /// A flush landing in an empty SSTable tier finishes on the opening stats read

@@ -9860,14 +9860,10 @@ class AsyncTable:
         waited on, which is what lets it terminate on a table taking writes.
         Idempotent and safe on a cadence.
 
-        There is no deadline, and the caller owns that. It returns when the
-        target SSTables are gone, raises on a terminal server fault, and
-        otherwise waits however long the server takes. A slow table and a
-        stuck one are the same picture from the client: the compactor pool is
-        shared across every table on the node, so a checkpoint queued behind
-        unrelated work looks exactly like one that is merging. Wrap this in
-        ``asyncio.wait_for`` for a wall-clock bound; abandoning it partway
-        costs nothing.
+        A supporting Enterprise server reports repeated terminal compaction
+        failures for the same pending target. Queued jobs, index catch-up
+        and servers without failure evidence continue polling. Wrap this
+        in ``asyncio.wait_for`` if you need a wall-clock bound.
         """
         await self._inner.checkpoint_rte()
 
