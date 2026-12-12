@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-from typing import Any, Optional, Tuple
+import os
+from typing import Any, List, Optional, Tuple
 
 import numpy as np
 from pydantic import PrivateAttr
@@ -12,7 +13,7 @@ from .registry import register
 from .utils import TEXT
 
 
-@register("pylate")
+@register("pylate", safe_to_restore=True)
 class PylateEmbeddings(EmbeddingFunction):
     """ColBERT token embeddings produced by PyLate.
 
@@ -93,6 +94,13 @@ class PylateEmbeddings(EmbeddingFunction):
 
     def remote_code_model(self) -> Optional[Tuple[str, Optional[str]]]:
         return (self.name, self.revision)
+
+    def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
+        # pylate loads models with sentence-transformers, which imports the
+        # modules a local model directory names, even without trust_remote_code.
+        if os.path.exists(self.name):
+            return [(self.name, self.revision)]
+        return []
 
     def ndims(self) -> int:
         """Return the projected token dimension, rather than the backbone width."""

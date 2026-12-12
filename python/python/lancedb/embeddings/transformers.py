@@ -16,7 +16,7 @@ from .registry import register
 from .utils import TEXT
 
 
-@register("huggingface")
+@register("huggingface", safe_to_restore=True)
 class TransformersEmbeddingFunction(EmbeddingFunction):
     """
     Mean-pooled hidden states from a model in the transformers library.
@@ -105,7 +105,7 @@ class TransformersEmbeddingFunction(EmbeddingFunction):
         return embedding
 
 
-@register("colbert")
+@register("colbert", safe_to_restore=True)
 class ColbertEmbeddings(TransformersEmbeddingFunction):
     """
     Deprecated alias for mean-pooled Transformer embeddings.

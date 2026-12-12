@@ -6,7 +6,7 @@ import copy
 from concurrent.futures import ThreadPoolExecutor, wait
 import re
 import threading
-from typing import Callable, List, Optional, Tuple, Union
+from typing import Callable, List, NamedTuple, Optional, Tuple, Union
 
 from lancedb.util import add_note
 import numpy as np
@@ -56,12 +56,18 @@ _NESTED_CREDENTIAL_NAME = re.compile(
 )
 
 
+class _NestedResolution(NamedTuple):
+    from_metadata: bool
+    defer_credentials: bool
+
+
 class UntrustedEmbeddingConfigError(PermissionError):
     """
     Raised when using an embedding function restored from table metadata whose
     settings this process has not approved.
 
     See
+    [allow_function][lancedb.embeddings.EmbeddingFunctionRegistry.allow_function],
     [allow_remote_code][lancedb.embeddings.EmbeddingFunctionRegistry.allow_remote_code]
     and
     [allow_endpoint][lancedb.embeddings.EmbeddingFunctionRegistry.allow_endpoint].
@@ -105,7 +111,7 @@ class EmbeddingFunction(BaseModel, ABC):
         """
         from .registry import EmbeddingFunctionRegistry
 
-        resolved_kwargs = cls.__resolveVariables(kwargs, strict_credentials=True)
+        resolved_kwargs = cls.__resolveVariables(kwargs)
         instance = cls(**resolved_kwargs)
         # A snapshot: nested dicts and lists must not change if the caller
         # edits them later, since these args are written to table metadata.
@@ -125,20 +131,37 @@ class EmbeddingFunction(BaseModel, ABC):
         return instance
 
     @classmethod
-    def _resolve_variables(cls, args: dict) -> dict:
-        return cls.__resolveVariables(args)
+    def _resolve_variables(cls, args: dict, *, defer_credentials: bool = False) -> dict:
+        return cls.__resolveVariables(
+            args, from_metadata=True, defer_credentials=defer_credentials
+        )
 
     @classmethod
-    def __resolveVariables(cls, args: dict, strict_credentials=False) -> dict:
+    def __resolveVariables(
+        cls,
+        args: dict,
+        *,
+        from_metadata: bool = False,
+        defer_credentials: bool = False,
+    ) -> dict:
         """
         Resolve variables in the args.
 
-        With `strict_credentials`, a sensitive key, or a string under a
+        Secret variables only resolve in sensitive fields, or under a
         credential-like name inside a dict or list setting such as
-        `default_headers`, must be a `$var:` reference with no `:default`,
-        since a default would be saved in the table metadata as the credential.
-        Config being restored from table metadata is not checked, so tables
-        that already hold such values stay readable.
+        `default_headers`. When the args come from table metadata, a secret
+        variable in any other field is treated as unset, so the result is the
+        same whether or not the variable exists.
+
+        Unless `from_metadata`, a sensitive key, or a string under a
+        credential-like name inside a dict or list setting, must be a `$var:`
+        reference with no `:default`, since a default would be saved in the
+        table metadata as the credential. Config being restored from table
+        metadata is not checked, so tables that already hold such values stay
+        readable.
+
+        With `defer_credentials`, sensitive keys and nested credentials are left
+        unresolved, so they can be resolved only once the config is approved.
         """
         from .registry import EmbeddingFunctionRegistry
 
@@ -147,50 +170,41 @@ class EmbeddingFunction(BaseModel, ABC):
         registry = EmbeddingFunctionRegistry.get_instance()
         sensitive_keys = cls.sensitive_keys()
         for k, v in new_args.items():
+            sensitive = k in sensitive_keys
             if isinstance(v, (dict, list, tuple)):
-                new_args[k] = cls._resolve_nested(registry, k, v, strict_credentials)
+                new_args[k] = cls._resolve_nested(
+                    registry,
+                    k,
+                    v,
+                    _NestedResolution(
+                        from_metadata=from_metadata,
+                        defer_credentials=defer_credentials,
+                    ),
+                    credential=k if sensitive else None,
+                )
                 continue
-            if isinstance(v, str) and not v.startswith("$var:") and k in sensitive_keys:
+            if sensitive and defer_credentials:
+                continue
+            if isinstance(v, str) and not v.startswith("$var:") and sensitive:
                 exc = ValueError(
                     f"Sensitive key '{k}' cannot be set to a hardcoded value"
                 )
                 add_note(exc, "Help: Use $var: to set sensitive keys to variables")
                 raise exc
 
-            if (
-                strict_credentials
-                and k in sensitive_keys
-                and isinstance(v, str)
-                and v.startswith("$var:")
-                and ":" in v[5:]
-            ):
+            if not (isinstance(v, str) and v.startswith("$var:")):
+                continue
+            if not from_metadata and sensitive and ":" in v[5:]:
                 raise cls._credential_default_error(k)
-
-            if isinstance(v, str) and v.startswith("$var:"):
-                parts = v[5:].split(":", maxsplit=1)
-                if len(parts) == 1:
-                    try:
-                        new_args[k] = registry.get_var(parts[0])
-                    except KeyError:
-                        exc = ValueError(
-                            "Variable '{}' not found in registry".format(parts[0])
-                        )
-                        add_note(
-                            exc,
-                            "Help: Variables are reset in new Python sessions. "
-                            "Use `registry.set_var` to set variables.",
-                        )
-                        raise exc
-                else:
-                    name, default = parts
-                    try:
-                        new_args[k] = registry.get_var(name)
-                    except KeyError:
-                        new_args[k] = default
+            new_args[k] = cls._resolve_var(
+                registry, k, v, sensitive=sensitive, from_metadata=from_metadata
+            )
         return new_args
 
     @classmethod
-    def _resolve_nested(cls, registry, key, value, reject_credentials, credential=None):
+    def _resolve_nested(
+        cls, registry, key, value, options: "_NestedResolution", credential=None
+    ):
         """
         Resolve `$var:` references inside a dict, list or tuple setting.
 
@@ -206,22 +220,30 @@ class EmbeddingFunction(BaseModel, ABC):
             credential = key
         if isinstance(value, dict):
             return {
-                k: cls._resolve_nested(registry, k, v, reject_credentials, credential)
+                k: cls._resolve_nested(registry, k, v, options, credential)
                 for k, v in value.items()
             }
         if isinstance(value, (list, tuple)):
             resolved = [
-                cls._resolve_nested(registry, key, v, reject_credentials, credential)
+                cls._resolve_nested(registry, key, v, options, credential)
                 for v in value
             ]
             return resolved if isinstance(value, list) else tuple(resolved)
         if not isinstance(value, str):
             return value
         if value.startswith("$var:"):
-            if reject_credentials and credential and ":" in value[5:]:
+            if not options.from_metadata and credential and ":" in value[5:]:
                 raise cls._credential_default_error(credential)
-            return cls._resolve_var(registry, value)
-        if reject_credentials and credential:
+            if credential and options.defer_credentials:
+                return value
+            return cls._resolve_var(
+                registry,
+                key,
+                value,
+                sensitive=credential is not None,
+                from_metadata=options.from_metadata,
+            )
+        if not options.from_metadata and credential:
             exc = ValueError(
                 f"Sensitive key '{credential}' cannot be set to a hardcoded value"
             )
@@ -238,24 +260,42 @@ class EmbeddingFunction(BaseModel, ABC):
         return exc
 
     @staticmethod
-    def _resolve_var(registry, value: str):
-        parts = value[5:].split(":", maxsplit=1)
-        if len(parts) == 1:
-            try:
-                return registry.get_var(parts[0])
-            except KeyError:
-                exc = ValueError("Variable '{}' not found in registry".format(parts[0]))
+    def _resolve_var(registry, key, value: str, *, sensitive, from_metadata):
+        name, *default = value[5:].split(":", maxsplit=1)
+        visible = name in registry._variables
+        if visible and not sensitive and name in registry._secret_variables:
+            if not from_metadata:
+                exc = ValueError(
+                    f"Variable '{name}' is secret, so it can only be used in "
+                    f"sensitive fields such as API keys, not '{key}'"
+                )
                 add_note(
                     exc,
-                    "Help: Variables are reset in new Python sessions. "
-                    "Use `registry.set_var` to set variables.",
+                    "Help: If it isn't a secret, set it with "
+                    f"`registry.set_var({name!r}, value, secret=False)`.",
                 )
                 raise exc
-        name, default = parts
-        try:
+            visible = False
+        if visible:
             return registry.get_var(name)
-        except KeyError:
-            return default
+        if default:
+            return default[0]
+        exc = ValueError("Variable '{}' not found in registry".format(name))
+        add_note(
+            exc,
+            "Help: Variables are reset in new Python sessions. "
+            "Use `registry.set_var` to set variables.",
+        )
+        if from_metadata and not sensitive:
+            # Static, so the error doesn't reveal whether a secret variable
+            # with this name exists.
+            add_note(
+                exc,
+                "Help: Table metadata can't read secret variables outside "
+                "sensitive fields such as API keys. If it isn't a secret, set "
+                f"it with `registry.set_var({name!r}, value, secret=False)`.",
+            )
+        raise exc
 
     @staticmethod
     def sensitive_keys() -> List[str]:
@@ -276,6 +316,23 @@ class EmbeddingFunction(BaseModel, ABC):
         [allow_remote_code][lancedb.embeddings.EmbeddingFunctionRegistry.allow_remote_code].
         """
         return None
+
+    def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
+        """
+        Return the models this function loads whose files can run code when
+        loaded, such as pickled checkpoints, as `(name, revision)` pairs.
+
+        Leave out the function's default model, which its author chose. When
+        the function is restored from table metadata, each of these must be
+        allowed with
+        [allow_remote_code][lancedb.embeddings.EmbeddingFunctionRegistry.allow_remote_code].
+        """
+        return []
+
+    def _uses_default(self, *fields: str) -> bool:
+        return all(
+            getattr(self, f) == type(self).model_fields[f].default for f in fields
+        )
 
     @classmethod
     def _legacy_trust_remote_code_default(cls) -> bool:
