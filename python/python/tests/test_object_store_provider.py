@@ -10,7 +10,6 @@ unknown to Lance until it is registered.
 """
 
 import functools
-from collections import Counter
 import pathlib
 import tomllib
 
@@ -279,10 +278,6 @@ def _versioned_rows():
     ]
 
 
-def _row_counts(rows):
-    return Counter(tuple(sorted(row.items())) for row in rows)
-
-
 def _permutation_rows(permutation):
     return [
         row for batch in permutation.iter(5, skip_last_batch=False) for row in batch
@@ -351,7 +346,6 @@ def test_versioned_provider_permutations(versioned_table, db_path):
     assert row_ids != list(range(NUM_ROWS))
     actual = _permutation_rows(Permutation.from_tables(versioned_table, plan))
     assert actual == [expected[row_id] for row_id in row_ids]
-    assert _row_counts(actual) == _row_counts(expected)
 
 
 @pytest.mark.parametrize("block_size", [None, 4])
@@ -370,7 +364,6 @@ def test_versioned_provider_streaming(versioned_table, db_path, block_size):
     )
     actual = list(ds)
     assert actual == _versioned_rows()
-    assert _row_counts(actual) == _row_counts(_versioned_rows())
 
 
 def test_versioned_provider_preserves_store_errors(versioned_table, db_path):
@@ -417,7 +410,12 @@ def test_registry_refuses_objects_without_protocol():
 
 
 @pytest.mark.parametrize(
-    "name", ["something.else", "lance_object_store_provider_abi_v2", None]
+    "name",
+    [
+        "something.else",
+        "lance_object_store_provider_abi_v2",
+        pytest.param(None, id="lockstep-capsule"),
+    ],
 )
 def test_versioned_provider_refuses_foreign_capsules(name):
     class Provider:
