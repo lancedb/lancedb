@@ -297,6 +297,16 @@ class EmbeddingFunction(BaseModel, ABC):
         """
         return []
 
+    def fetches_input_urls(self) -> bool:
+        """
+        Return True if this function downloads URLs found in its input strings.
+
+        When the function is restored from table metadata, this must be allowed
+        with
+        [allow_input_urls][lancedb.embeddings.EmbeddingFunctionRegistry.allow_input_urls].
+        """
+        return False
+
     @abstractmethod
     def compute_query_embeddings(self, *args, **kwargs) -> list[Union[np.array, None]]:
         """
