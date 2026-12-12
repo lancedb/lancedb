@@ -39,6 +39,82 @@ def mock_embed_func(input_data):
     return [np.random.randn(128).tolist() for _ in range(len(input_data))]
 
 
+def _open_table_with_embedding_metadata(tmp_path, metadata):
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("text", pa.string()),
+            ("vector", pa.list_(pa.float32(), 2)),
+        ],
+        metadata={b"embedding_functions": metadata},
+    )
+    rows = pa.Table.from_pylist([{"id": 1, "text": "one", "vector": [0, 1]}], schema)
+    lance.write_dataset(rows, tmp_path / "example.lance")
+    return lancedb.connect(tmp_path).open_table("example")
+
+
+@pytest.mark.parametrize(
+    ("metadata", "detail"),
+    [
+        (b"", "expected UTF-8 JSON"),
+        (b"null", "expected a list"),
+        (b"{}", "expected a list"),
+        (b"[null]", "entry 0 must be an object"),
+        (b"[{}]", "entry 0 requires 'name' to be a str"),
+        (
+            b'[{"name":"example","source_column":"text","vector_column":"vector","model":[]}]',
+            "entry 0 requires 'model' to be a dict",
+        ),
+    ],
+)
+def test_malformed_embedding_metadata(tmp_path, metadata, detail):
+    table = _open_table_with_embedding_metadata(tmp_path, metadata)
+    error = f"Invalid embedding_functions metadata: {detail}"
+
+    assert table.count_rows() == 1
+    with pytest.raises(ValueError, match=error):
+        table.add([{"id": 2, "text": "two", "vector": [1, 0]}])
+    with pytest.raises(ValueError, match=error):
+        table.merge_insert("id").when_matched_update_all().execute(
+            [{"id": 1, "text": "updated", "vector": [1, 0]}]
+        )
+    with pytest.raises(ValueError, match=error):
+        table.update(where="id = 1", values={"text": "updated"})
+    with pytest.raises(ValueError, match=error):
+        _ = table.embedding_functions
+    assert table.to_arrow()["text"].to_pylist() == ["one"]
+
+
+def test_embedding_metadata_requires_utf8():
+    with pytest.raises(
+        ValueError, match="Invalid embedding_functions metadata: expected UTF-8 JSON"
+    ):
+        get_registry().parse_functions({b"embedding_functions": bytes([255])})
+
+
+def test_unregistered_embedding_metadata_preserves_precomputed_writes(tmp_path):
+    metadata = json.dumps(
+        [
+            {
+                "name": "example-unregistered",
+                "source_column": "text",
+                "vector_column": "vector",
+                "model": {},
+            }
+        ]
+    ).encode()
+    table = _open_table_with_embedding_metadata(tmp_path, metadata)
+
+    table.add([{"id": 2, "text": "two", "vector": [1, 0]}])
+    assert table.count_rows() == 2
+    with pytest.raises(ValueError, match="'example-unregistered' is not registered"):
+        _ = table.embedding_functions
+    # The native writer surfaces errors from the embedding stream as RuntimeError.
+    with pytest.raises(RuntimeError, match="'example-unregistered' is not registered"):
+        table.add([{"id": 3, "text": "needs an embedding"}])
+    assert table.count_rows() == 2
+
+
 @pytest.fixture
 def embedding_schema():
     func = MockTextEmbeddingFunction.create()

@@ -2,7 +2,18 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import json
-from typing import Dict, Mapping, Optional, Set, Tuple, Type, TypeVar, Union, cast
+from typing import (
+    Dict,
+    Mapping,
+    Optional,
+    Set,
+    Tuple,
+    Type,
+    TypedDict,
+    TypeVar,
+    Union,
+    cast,
+)
 
 from pydantic import TypeAdapter
 
@@ -15,6 +26,55 @@ from .base import (
 
 
 _MetadataKeyT = TypeVar("_MetadataKeyT", bound=Union[bytes, str])
+
+
+class _StoredEmbeddingFunction(TypedDict):
+    name: str
+    model: dict
+    source_column: str
+    vector_column: str
+
+
+def _parse_embedding_function_metadata(
+    metadata: Optional[Mapping[_MetadataKeyT, Union[bytes, str]]],
+) -> list[_StoredEmbeddingFunction]:
+    if metadata is None:
+        return []
+    # Widen the key type only for reading: Arrow uses bytes, while callers can
+    # also pass string keys.
+    lookup = cast(Mapping[Union[bytes, str], Union[bytes, str]], metadata)
+    serialized = lookup.get(b"embedding_functions", lookup.get("embedding_functions"))
+    if serialized is None:
+        return []
+    try:
+        if isinstance(serialized, bytes):
+            serialized = serialized.decode("utf-8")
+        configs = json.loads(serialized)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ValueError(
+            "Invalid embedding_functions metadata: expected UTF-8 JSON"
+        ) from None
+
+    if not isinstance(configs, list):
+        raise ValueError("Invalid embedding_functions metadata: expected a list")
+
+    for index, config in enumerate(configs):
+        if not isinstance(config, dict):
+            raise ValueError(
+                f"Invalid embedding_functions metadata: entry {index} must be an object"
+            )
+        for field, expected in (
+            ("name", str),
+            ("source_column", str),
+            ("vector_column", str),
+            ("model", dict),
+        ):
+            if not isinstance(config.get(field), expected):
+                raise ValueError(
+                    f"Invalid embedding_functions metadata: entry {index} "
+                    f"requires {field!r} to be a {expected.__name__}"
+                )
+    return cast(list[_StoredEmbeddingFunction], configs)
 
 
 def _embedding_column_pairs(
@@ -33,14 +93,8 @@ def _embedding_column_pairs(
     if metadata is None:
         return pairs
 
-    serialized = metadata.get(
-        b"embedding_functions", metadata.get("embedding_functions")
-    )
-    if serialized is not None:
-        if isinstance(serialized, bytes):
-            serialized = serialized.decode("utf-8")
-        for config in json.loads(serialized):
-            add_pair(config["source_column"], config["vector_column"])
+    for config in _parse_embedding_function_metadata(metadata):
+        add_pair(config["source_column"], config["vector_column"])
 
     serialized = metadata.get(
         b"lancedb::column_definitions", metadata.get("lancedb::column_definitions")
@@ -206,26 +260,13 @@ class EmbeddingFunctionRegistry:
             An empty dict is returned if input is None or does not
             contain b"embedding_functions" / "embedding_functions".
         """
-        if metadata is None:
-            return {}
-        # Look at both bytes and string keys, since we might use either.
-        # Cast only for read-only lookup because Mapping is invariant in its key type.
-        lookup = cast(Mapping[Union[bytes, str], Union[bytes, str]], metadata)
-        serialized = lookup.get(
-            b"embedding_functions", lookup.get("embedding_functions")
-        )
-        if serialized is None:
-            return {}
-        if isinstance(serialized, bytes):
-            serialized = serialized.decode("utf-8")
-        raw_list = json.loads(serialized)
         return {
             obj["vector_column"]: EmbeddingFunctionConfig(
                 vector_column=obj["vector_column"],
                 source_column=obj["source_column"],
                 function=self._restore(obj["name"], obj["model"]),
             )
-            for obj in raw_list
+            for obj in _parse_embedding_function_metadata(metadata)
         }
 
     def _restore(self, name: str, args: dict) -> EmbeddingFunction:
@@ -234,7 +275,13 @@ class EmbeddingFunctionRegistry:
         the table controls `args`, so settings that run model code or send data
         elsewhere must already be trusted by this process.
         """
-        cls = self.get(name)
+        try:
+            cls = self.get(name)
+        except KeyError:
+            raise ValueError(
+                f"Embedding function {name!r} is not registered in this process. "
+                "Register it before using it from table metadata."
+            ) from None
         resolved = cls._resolve_variables(args)
         # Inspect the config without running __init__, which may load a model.
         probe = cls.model_construct(**resolved)
