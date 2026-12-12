@@ -647,6 +647,32 @@ def generated_vector_schema(monkeypatch):
     return make_schema
 
 
+@pytest.mark.parametrize(
+    "input_type", [pa.list_(pa.int64()), pa.list_(pa.uint8(), 3)], ids=str
+)
+@pytest.mark.parametrize("operation", ["create", "append"])
+def test_generated_embeddings_keep_fractions_in_integer_batches(
+    mem_db, generated_vector_schema, input_type: pa.DataType, operation: str
+) -> None:
+    embedding = [0.25, -0.5, 0.75]
+    schema = generated_vector_schema(pa.list_(pa.float32(), 3), [embedding])
+    rows = pa.table(
+        {
+            "text": ["manual", "new"],
+            "vector": pa.array([[1, 0, 0], None], type=input_type),
+        }
+    )
+    # The second batch has only null vectors but retains the first batch's type.
+    reader = rows.to_reader(max_chunksize=1)
+    if operation == "create":
+        table = mem_db.create_table("docs", reader, schema=schema)
+    else:
+        table = mem_db.create_table("docs", schema=schema)
+        table.add(reader)
+
+    assert table.to_arrow()["vector"].to_pylist() == [[1.0, 0.0, 0.0], embedding]
+
+
 @pytest.mark.parametrize("outer_list", [pa.list_, pa.large_list])
 @pytest.mark.parametrize("existing_column", [False, True])
 def test_append_generated_multivectors(
