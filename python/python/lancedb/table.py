@@ -2605,8 +2605,12 @@ def _append_vector_columns(
                 fields.append(target_field)
             else:
                 fields[col_idx] = target_field
-        elif fill_partial_vectors and target_field is not None:
-            promoted = _promote_integer_vector_type(input_type, target_field.type)
+        elif target_field is not None:
+            # Even when partially filled batches are left alone, an all-null
+            # batch gets generated embeddings that need a floating-point type.
+            promoted = _promote_integer_vector_type(
+                input_type, target_field.type, infer_schema=fill_partial_vectors
+            )
             if promoted is not None:
                 fields[col_idx] = fields[col_idx].with_type(promoted)
     output_schema = pa.schema(fields, metadata=reader.schema.metadata)
@@ -2622,7 +2626,7 @@ def _append_vector_columns(
                     if pa.types.is_null(vectors.type):
                         vectors = None
                     elif vectors.type != vector_type:
-                        vectors = vectors.cast(vector_type)
+                        vectors = _cast_vector_array(vectors, vector_type)
                         batch = batch.set_column(
                             batch.schema.get_field_index(vector_column), field, vectors
                         )
@@ -9347,7 +9351,7 @@ def _is_floating_list_type(data_type: pa.DataType) -> bool:
 
 
 def _promote_integer_vector_type(
-    input_type: pa.DataType, target_type: pa.DataType
+    input_type: pa.DataType, target_type: pa.DataType, *, infer_schema: bool
 ) -> Optional[pa.DataType]:
     """Promote integer vector lists so generated float embeddings are not truncated."""
     if _is_floating_list_type(target_type) and _is_list_like(input_type):
@@ -9356,10 +9360,12 @@ def _promote_integer_vector_type(
         if pa.types.is_fixed_size_list(input_type):
             return pa.list_(target_type.value_type, input_type.list_size)
         make_list = pa.large_list if pa.types.is_large_list(input_type) else pa.list_
-        return make_list(pa.float64())
+        # Overwrite infers the final type later. For a declared schema, cast
+        # directly so Arrow checks that supplied integers fit the target precision.
+        return make_list(pa.float64() if infer_schema else target_type.value_type)
     if _is_list_like(target_type) and _is_list_like(input_type):
         promoted_inner = _promote_integer_vector_type(
-            input_type.value_type, target_type.value_type
+            input_type.value_type, target_type.value_type, infer_schema=infer_schema
         )
         if promoted_inner is not None:
             if pa.types.is_fixed_size_list(input_type) and pa.types.is_fixed_size_list(
@@ -9374,6 +9380,38 @@ def _promote_integer_vector_type(
             )
             return make_list(promoted_inner)
     return None
+
+
+def _needs_compaction(array: pa.Array) -> bool:
+    """Return whether casting ``array`` would touch unreferenced child values."""
+    if array.offset != 0:
+        return True
+    if isinstance(array, pa.FixedSizeListArray):
+        if (
+            array.null_count != 0
+            or len(array.values) != len(array) * array.type.list_size
+        ):
+            return True
+        return _needs_compaction(array.values)
+    if isinstance(array, (pa.ListArray, pa.LargeListArray)):
+        if array.null_count != 0:
+            return True
+        if len(array) == 0:
+            return len(array.values) != 0
+        offsets = array.offsets
+        if offsets[0].as_py() != 0 or offsets[len(array)].as_py() != len(array.values):
+            return True
+        return _needs_compaction(array.values)
+    return False
+
+
+def _cast_vector_array(vectors: pa.Array, vector_type: pa.DataType) -> pa.Array:
+    """Cast a vector array to ``vector_type``, bounded to logical rows."""
+    if vectors.null_count == len(vectors):
+        return pa.nulls(len(vectors), type=vector_type)
+    if _needs_compaction(vectors):
+        vectors = pc.take(vectors, np.arange(len(vectors), dtype=np.int64))
+    return vectors.cast(vector_type)
 
 
 def _merge_metadata(*metadata_dicts: Optional[dict]) -> dict:
