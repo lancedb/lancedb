@@ -56,6 +56,7 @@ import {
   getRegistry,
   parseEmbeddingMetadata,
 } from "./embedding/registry";
+import { validateArrowExtensionSchemas } from "./native";
 import {
   sanitizeField,
   sanitizeSchema,
@@ -1717,7 +1718,20 @@ async function applyEmbeddings<T>(
   schema?: SchemaLike,
 ): Promise<ArrowTable> {
   if (schema !== undefined && schema !== null) {
-    schema = sanitizeSchema(schema);
+    const target = sanitizeSchema(schema);
+    schema = target;
+    if (target.metadata.has("embedding_functions") || embeddings != null) {
+      const schemaBuffer = (value: Schema): Buffer =>
+        bufferView(
+          RecordBatchFileWriter.writeAll(new ArrowTable(value)).toUint8Array(
+            true,
+          ),
+        );
+      validateArrowExtensionSchemas(
+        schemaBuffer(table.schema),
+        schemaBuffer(target),
+      );
+    }
   }
   if (schema?.metadata.has("embedding_functions")) {
     return applyEmbeddingsFromMetadata(table, schema! as Schema);
@@ -2556,13 +2570,27 @@ function alignTableToSchema(
   );
   const fields: Field[] = [];
   const columns: Record<string, Vector> = {};
+  const sourceFields = new Map(
+    table.schema.fields.map((field) => [field.name, field]),
+  );
 
   for (const field of targetSchema.fields) {
     const existing = table.getChild(field.name);
     if (existing === null && embedded.has(field.name)) {
       continue;
     }
-    fields.push(field);
+    const sourceField = sourceFields.get(field.name);
+    // Keep the input declaration until applyEmbeddings can validate it.
+    fields.push(
+      sourceField === undefined
+        ? field
+        : new Field(
+            field.name,
+            field.type,
+            field.nullable,
+            sourceField.metadata,
+          ),
+    );
     columns[field.name] = existing ?? createNullVector(field, table.numRows);
   }
 
