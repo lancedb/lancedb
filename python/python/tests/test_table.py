@@ -6865,6 +6865,23 @@ def test_search_with_schema_inf_multiple_vector(mem_db: DBConnection):
         table.search(q).limit(1).to_arrow()
 
 
+@pytest.mark.parametrize("with_other_vector", [False, True])
+def test_search_infers_rank_one_tensor_column(mem_db: DBConnection, with_other_vector):
+    data = {
+        "id": [0, 1],
+        "embedding": pa.FixedShapeTensorArray.from_numpy_ndarray(
+            np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+        ),
+    }
+    if with_other_vector:
+        data["other"] = pa.array([[1, 2, 3], [4, 5, 6]], type=pa.list_(pa.float32(), 3))
+    table = mem_db.create_table("tensor_vectors", pa.table(data))
+
+    result = table.search([3.0, 4.0]).limit(1).to_list()
+    assert result[0]["id"] == 1
+    assert result[0]["_distance"] == 0.0
+
+
 def test_search_infers_single_nested_vector(mem_db: DBConnection):
     schema = pa.schema(
         [
