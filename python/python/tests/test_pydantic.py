@@ -540,10 +540,7 @@ def test_dict_rows_write_to_map_columns(mem_db, operation, input_type):
         table = mem_db.create_table("dicts", schema=_DictInputRow)
         table.add(data)
 
-    # Nullability is not compared: tables created from dict rows are nullable.
-    assert [(field.name, field.type) for field in table.schema] == [
-        (field.name, field.type) for field in _DictInputRow.to_arrow_schema()
-    ]
+    assert table.schema == _DictInputRow.to_arrow_schema()
     assert sorted(table.search().to_pydantic(_DictInputRow), key=lambda r: r.id) == [
         _DictInputRow(id=1, tags={"a": "x"}, counts={1: 2}, labels={"l": ["m"]}),
         _DictInputRow(id=2, tags={}, counts={}),

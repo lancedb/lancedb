@@ -276,17 +276,23 @@ async def test_overwrite_map_iterator_provisional_leading_batch(
     )
     batches = iter(
         [
-            [{"id": 1, "value": leading}],
-            [{"id": 2, "value": {8: replacement_value}}],
+            [
+                {"id": 1, "value": leading},
+                {"id": 2, "value": leading, "note": "keep me"},
+            ],
+            [{"id": 3, "value": {8: replacement_value}, "note": None}],
         ]
     )
 
     actual_schema, actual_rows = await write_overwrite(schema, batches)
 
     assert actual_schema.field("value").type == pa.map_(pa.int64(), expected_type)
-    rows_by_id = {row["id"]: row["value"] for row in actual_rows}
-    assert rows_by_id[1] == ([] if leading == {} else None)
-    actual_val = rows_by_id[2][0][1]
+    rows_by_id = {row["id"]: row for row in actual_rows}
+    empty_map = [] if leading == {} else None
+    assert rows_by_id[1] == {"id": 1, "value": empty_map, "note": None}
+    assert rows_by_id[2] == {"id": 2, "value": empty_map, "note": "keep me"}
+    assert rows_by_id[3]["note"] is None
+    actual_val = rows_by_id[3]["value"][0][1]
     assert type(actual_val) is type(replacement_value)
     if isinstance(actual_val, float):
         assert math.isfinite(actual_val)
