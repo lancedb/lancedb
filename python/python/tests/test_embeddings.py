@@ -649,12 +649,60 @@ def test_instructor_ndims_uses_instruction():
         assert instructor.ndims() == 384
 
     model.encode.assert_called_once_with(
-        [[instructor.source_instruction, "foo"]],
+        ["foo"],
+        prompt=instructor.source_instruction,
         batch_size=instructor.batch_size,
         show_progress_bar=instructor.show_progress_bar,
         normalize_embeddings=instructor.normalize_embeddings,
-        device=instructor.device,
     )
+
+
+def test_instructor_passes_instruction_as_prompt(monkeypatch):
+    from lancedb.embeddings import instructor as instructor_module
+
+    class FakeSentenceTransformer:
+        def __init__(self, name, device):
+            self.name = name
+            self.device = device
+            self.include_prompt = True
+            self.calls = []
+
+        def set_pooling_include_prompt(self, include_prompt):
+            self.include_prompt = include_prompt
+
+        def encode(self, texts, prompt, **kwargs):
+            self.calls.append((texts, prompt))
+            return np.zeros((len(texts), 2))
+
+    modules = {
+        "sentence_transformers": SimpleNamespace(
+            SentenceTransformer=FakeSentenceTransformer
+        ),
+        "torch": None,
+    }
+    monkeypatch.setattr(
+        instructor_module, "attempt_import_or_raise", lambda name, *_: modules[name]
+    )
+    instructor = (
+        get_registry()
+        .get("instructor")
+        .create(
+            name="org/instructor-model",
+            source_instruction="Represent the document: ",
+            query_instruction="Represent the question: ",
+        )
+    )
+
+    instructor.compute_source_embeddings(pa.array([" first", "second "]))
+    instructor.compute_query_embeddings("third")
+
+    model = instructor.get_model()
+    assert (model.name, model.device) == ("org/instructor-model", "cpu")
+    assert model.include_prompt is False
+    assert model.calls == [
+        (["first", "second"], "Represent the document: "),
+        (["third"], "Represent the question: "),
+    ]
 
 
 def test_embedding_function_variables():

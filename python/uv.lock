@@ -1483,15 +1483,6 @@ wheels = [
 ]
 
 [[package]]
-name = "instructorembedding"
-version = "1.0.1"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/e1/d3/f6b31a42a671818139cdffd00d68861e16189cccd615db789cd64e9f5c53/InstructorEmbedding-1.0.1.tar.gz", hash = "sha256:886495ddd561bad57e8e7d5e8ee44c4243b1d80b538a25d32d37350f6082ee62", size = 15817, upload-time = "2023-05-26T14:00:50.306Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/6c/fc/64375441f43cc9ddc81f76a1a8f516e6d63f5b6ecb67fffdcddc0445f0d3/InstructorEmbedding-1.0.1-py2.py3-none-any.whl", hash = "sha256:c8d0c11d0bab3ede023104e1f3de6a3471bf71208cc272d1ef72bae771e7d1a3", size = 19573, upload-time = "2023-05-26T14:00:47.336Z" },
-]
-
-[[package]]
 name = "ipykernel"
 version = "7.3.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1841,7 +1832,6 @@ embeddings = [
     { name = "google-genai" },
     { name = "huggingface-hub" },
     { name = "ibm-watsonx-ai" },
-    { name = "instructorembedding" },
     { name = "oci" },
     { name = "ollama" },
     { name = "open-clip-torch" },
@@ -1903,7 +1893,6 @@ requires-dist = [
     { name = "google-genai", marker = "extra == 'embeddings'", specifier = ">=1.0.0" },
     { name = "huggingface-hub", marker = "extra == 'embeddings'", specifier = ">=0.19.0" },
     { name = "ibm-watsonx-ai", marker = "python_full_version >= '3.10' and extra == 'embeddings'", specifier = ">=1.1.2" },
-    { name = "instructorembedding", marker = "extra == 'embeddings'", specifier = ">=1.0.1" },
     { name = "lance-namespace", specifier = ">=0.13.0" },
     { name = "maturin", marker = "extra == 'dev'", specifier = ">=1.10" },
     { name = "mkdocs", marker = "extra == 'docs'" },
@@ -1941,7 +1930,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'embeddings'", specifier = ">=2.31.0" },
     { name = "requests", marker = "extra == 'tests'", specifier = ">=2.31.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.3.0" },
-    { name = "sentence-transformers", marker = "extra == 'embeddings'", specifier = ">=2.2.0" },
+    { name = "sentence-transformers", marker = "extra == 'embeddings'", specifier = ">=2.4.0" },
     { name = "sentencepiece", marker = "extra == 'embeddings'", specifier = ">=0.1.99" },
     { name = "sentencepiece", marker = "extra == 'siglip'" },
     { name = "torch", marker = "extra == 'clip'" },
