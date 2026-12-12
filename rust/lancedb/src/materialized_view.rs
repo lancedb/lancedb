@@ -1263,6 +1263,11 @@ impl PreparedDeclaration {
         name: &str,
     ) -> Result<MaterializedView> {
         crate::require_experimental_functions()?;
+        if self.definition.projections.is_empty() {
+            return Err(Error::InvalidInput {
+                message: "a materialized view must project at least one column".into(),
+            });
+        }
         ensure_no_source_cycle(&self.database, namespace_path, name, &self.definition).await?;
         let empty: Vec<std::result::Result<arrow_array::RecordBatch, arrow_schema::ArrowError>> =
             vec![];
@@ -3028,5 +3033,49 @@ mod tests {
                 .unwrap(),
             3
         );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn create_rejects_zero_projection_declaration() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let source = conn
+            .create_table("src", record_batch!(("x", Int32, [1, 2])).unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let prepared = prepare_declaration(&source, Some(&[]), None, None)
+            .await
+            .unwrap();
+        let err = prepared.create("empty_mv").await.unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("at least one")),
+            "{err:?}"
+        );
+        // No poisoned table was committed, so listing views stays healthy.
+        let views: Vec<String> = conn
+            .list_materialized_views(Default::default())
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(views.is_empty());
+
+        // Starting from `Some(&[])` and adding a projection via `input_column` still works.
+        let mut prepared = prepare_declaration(&source, Some(&[]), None, None)
+            .await
+            .unwrap();
+        prepared.input_column("x").unwrap();
+        let view = prepared.create("from_input_column").await.unwrap();
+        view.refresh().execute().await.unwrap();
+        let views: Vec<String> = conn
+            .list_materialized_views(Default::default())
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(views, vec!["from_input_column".to_string()]);
     }
 }
