@@ -292,10 +292,13 @@ pub struct WriteOptions {
     // Coming soon: https://github.com/lancedb/lancedb/issues/992
     // /// What behavior to take if the data contains invalid vectors
     // pub on_bad_vectors: BadVectorHandling,
-    /// Advanced parameters that can be used to customize table creation
+    /// Advanced parameters that can be used to customize writes.
     ///
-    /// Overlapping `OpenTableBuilder` options (e.g. [AddDataBuilder::mode]) will take
-    /// precedence over their counterparts in `WriteOptions` (e.g. [WriteParams::mode]).
+    /// For [`Table::add`], requesting overwrite through either
+    /// [`AddDataBuilder::mode`] (`AddDataMode::Overwrite`) or
+    /// [`WriteParams::mode`] (`WriteMode::Overwrite`) overwrites the table;
+    /// otherwise `add` appends, including when `WriteParams::mode` is left at
+    /// its default (`WriteMode::Create`).
     ///
     /// In LanceDB Enterprise, `add` returns [`Error::NotSupported`] when
     /// `max_rows_per_file`, `max_rows_per_group`, or `max_bytes_per_file` is

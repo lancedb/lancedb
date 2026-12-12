@@ -106,11 +106,23 @@ impl AddDataBuilder {
         self
     }
 
+    /// Set the write mode for this `add` operation (defaults to [`AddDataMode::Append`]).
+    ///
+    /// If overwrite is requested via either this method (`AddDataMode::Overwrite`)
+    /// or [`WriteOptions::lance_write_params`] (`WriteMode::Overwrite`), the table
+    /// is overwritten; otherwise `add` appends, including when
+    /// `WriteParams::mode` is left at its default (`WriteMode::Create`).
     pub fn mode(mut self, mode: AddDataMode) -> Self {
         self.mode = mode;
         self
     }
 
+    /// Set advanced write options for this `add` operation.
+    ///
+    /// If overwrite is requested via either [`Self::mode`] (`AddDataMode::Overwrite`)
+    /// or `WriteParams::mode` (`WriteMode::Overwrite`), the table is overwritten;
+    /// otherwise `add` appends, including when `WriteParams::mode` is left at its
+    /// default (`WriteMode::Create`).
     pub fn write_options(mut self, options: WriteOptions) -> Self {
         self.write_options = options;
         self
