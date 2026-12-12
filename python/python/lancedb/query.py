@@ -7191,6 +7191,21 @@ class AsyncStandardQuery(AsyncQueryBase):
 
         By default, a plain search has no limit.  If this method is not
         called then every valid row from the table will be returned.
+
+        Parameters
+        ----------
+        limit: int
+            The maximum number of results to return. The value must be a
+            non-negative integer up to 4294967295 (2**32 - 1). Integer-like
+            objects implementing ``__index__``, such as NumPy integers, are
+            accepted. Booleans are rejected.
+
+        Raises
+        ------
+        ValueError
+            If the value is negative, a boolean, or not integer-like.
+        OverflowError
+            If the value exceeds 4294967295 (2**32 - 1).
         """
         limit = _validate_u32_query_option(limit, "limit")
         self._explicit_limit = True
@@ -7205,6 +7220,16 @@ class AsyncStandardQuery(AsyncQueryBase):
         ----------
         offset: int
             The offset to start fetching results from.
+            The value must be a non-negative integer up to 4294967295
+            (2**32 - 1). Integer-like objects implementing ``__index__``, such
+            as NumPy integers, are accepted. Booleans are rejected.
+
+        Raises
+        ------
+        ValueError
+            If the value is negative, a boolean, or not integer-like.
+        OverflowError
+            If the value exceeds 4294967295 (2**32 - 1).
         """
         offset = _validate_u32_query_option(offset, "offset")
         self._explicit_offset = True
