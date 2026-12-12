@@ -822,7 +822,8 @@ def test_normalize_scores():
 
 
 @pytest.mark.parametrize("normalize", ["score", "rank"])
-def test_hybrid_batch_restores_distances_per_query(mem_db, normalize):
+@pytest.mark.parametrize("container", ["list", "numpy", "arrow"])
+def test_hybrid_batch_restores_distances_per_query(mem_db, normalize, container):
     from lancedb.rerankers import LinearCombinationReranker
 
     table = mem_db.create_table(
@@ -834,11 +835,55 @@ def test_hybrid_batch_restores_distances_per_query(mem_db, normalize):
     )
     table.create_index("text", config=FTS())
 
+    vectors = [[3.0, 4.0], [0.0, 0.0]]
+    if container == "numpy":
+        vectors = np.array(vectors, dtype=np.float32)
+    elif container == "arrow":
+        vectors = pa.array(vectors, type=pa.list_(pa.float32(), 2))
+
     # With no text matches the reranker keeps both hits for each document.
     hits = (
         table.search(query_type="hybrid")
-        .vector([[3.0, 4.0], [0.0, 0.0]])
+        .vector(vectors)
         .text("banana")
+        .rerank(LinearCombinationReranker(return_score="all"), normalize=normalize)
+        .limit(4)
+        .to_list()
+    )
+
+    assert {(h["query_index"], h["text"]): h["_distance"] for h in hits} == {
+        (0, "apple"): 25.0,
+        (0, "pear"): 16.0,
+        (1, "apple"): 0.0,
+        (1, "pear"): 9.0,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("normalize", ["score", "rank"])
+@pytest.mark.parametrize("container", ["list", "numpy", "arrow"])
+async def test_async_hybrid_batch_restores_distances_per_query(normalize, container):
+    from lancedb.rerankers import LinearCombinationReranker
+
+    conn = await lancedb.connect_async("memory://")
+    table = await conn.create_table(
+        "async_docs_batch",
+        [
+            {"text": "apple", "vector": [0.0, 0.0]},
+            {"text": "pear", "vector": [3.0, 0.0]},
+        ],
+    )
+    await table.create_index("text", config=FTS())
+
+    vectors = [[3.0, 4.0], [0.0, 0.0]]
+    if container == "numpy":
+        vectors = np.array(vectors, dtype=np.float32)
+    elif container == "arrow":
+        vectors = pa.array(vectors, type=pa.list_(pa.float32(), 2))
+
+    hits = await (
+        table.vector_search(vectors)
+        .nearest_to_text("banana")
         .rerank(LinearCombinationReranker(return_score="all"), normalize=normalize)
         .limit(4)
         .to_list()

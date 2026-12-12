@@ -5187,8 +5187,8 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             )
 
         batched_vector_query = (
-            isinstance(vec_obj := vector_query._execution_query_object().vector, list)
-            and len(vec_obj) > 1
+            _multivector_batch_dim(vector_query._execution_query_object().vector)
+            is not None
         )
         results = self._combine_hybrid_results(
             fts_results=fts_results,
@@ -8676,7 +8676,15 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
                 vector_results, fts_results
             )
 
-        batched_vector_query = len(vec_query._inner.to_query_request().query_vector) > 1
+        batched_vector_query = (
+            "query_index" in vector_results.column_names
+            and "query_index" not in fts_results.column_names
+            and (
+                vec_query._inner._multivector_meta() is not None
+                if hasattr(vec_query._inner, "_multivector_meta")
+                else len(vec_query._inner.to_query_request().query_vector) > 1
+            )
+        )
         result = LanceHybridQueryBuilder._combine_hybrid_results(
             fts_results=fts_results,
             vector_results=vector_results,
