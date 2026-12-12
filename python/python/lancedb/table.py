@@ -1016,7 +1016,11 @@ def _split_map_values(data: Any, schema: Optional[pa.Schema]) -> Tuple[Any, dict
 
 
 def _map_input_type(
-    target_type: pa.DataType, values: list, *, use_target_for_nulls: bool = False
+    target_type: pa.DataType,
+    values: list,
+    *,
+    use_target_for_nulls: bool = False,
+    partial_merge: bool = False,
 ) -> pa.DataType:
     """The type of `values` with the map and struct layout of `target_type`.
 
@@ -1057,6 +1061,11 @@ def _map_input_type(
             if use_target_for_nulls and present
             else [*types, *sorted(input_names - types.keys())]
         )
+        # A merge clears fields supplied as null, so omit absent children from
+        # the source schema. Recurse only through structs since a merge replaces
+        # lists and maps as a whole.
+        if partial_merge and input_names:
+            names = [name for name in names if name in input_names]
         return pa.struct(
             [
                 (
@@ -1065,6 +1074,7 @@ def _map_input_type(
                         types.get(name, pa.null()),
                         [value.get(name) for value in present],
                         use_target_for_nulls=use_target_for_nulls,
+                        partial_merge=partial_merge,
                     ),
                 )
                 for name in names
@@ -1086,6 +1096,7 @@ def _set_map_columns(
     *,
     allow_replacement: bool,
     use_target_for_nulls: Optional[bool] = None,
+    partial_merge: bool = False,
 ) -> pa.Table:
     if use_target_for_nulls is None:
         use_target_for_nulls = allow_replacement
@@ -1103,7 +1114,10 @@ def _set_map_columns(
         map_values = [_model_value_to_arrow_compatible(v) for v in column_values]
         try:
             input_type = _map_input_type(
-                target_type, map_values, use_target_for_nulls=use_target_for_nulls
+                target_type,
+                map_values,
+                use_target_for_nulls=use_target_for_nulls,
+                partial_merge=partial_merge,
             )
             column = pa.array(map_values, type=input_type)
         except (TypeError, ValueError, pa.ArrowTypeError, pa.ArrowNotImplementedError):
@@ -1120,6 +1134,7 @@ def _rows_to_arrow(
     *,
     allow_replacement: bool = False,
     use_target_for_nulls: Optional[bool] = None,
+    partial_merge: bool = False,
 ) -> Optional[pa.Table]:
     """Convert Python rows or a pandas DataFrame whose blob or map fields need the
     target schema.
@@ -1153,6 +1168,7 @@ def _rows_to_arrow(
         schema,
         allow_replacement=allow_replacement,
         use_target_for_nulls=use_target_for_nulls,
+        partial_merge=partial_merge,
     )
 
 
@@ -1162,6 +1178,7 @@ def _rows_to_reader(
     overwrite_schema: Optional[pa.Schema],
     *,
     resolve_null_hints: bool = True,
+    partial_merge: bool = False,
 ) -> pa.RecordBatchReader:
     input_hints = schema if overwrite_schema is None else overwrite_schema
     data = _serialize_json_values(data, input_hints)
@@ -1172,6 +1189,7 @@ def _rows_to_reader(
         use_target_for_nulls=resolve_null_hints
         if overwrite_schema is not None
         else False,
+        partial_merge=partial_merge,
     )
     if table is None:
         if isinstance(data, list):
@@ -1202,6 +1220,7 @@ def _into_pyarrow_reader(
     *,
     overwrite_schema: Optional[pa.Schema] = None,
     resolve_null_hints: bool = True,
+    partial_merge: bool = False,
 ) -> pa.RecordBatchReader:
     from lancedb.dependencies import datasets
 
@@ -1243,11 +1262,19 @@ def _into_pyarrow_reader(
             return _table_from_batches(data, schema).to_reader()
         else:
             return _rows_to_reader(
-                data, schema, overwrite_schema, resolve_null_hints=resolve_null_hints
+                data,
+                schema,
+                overwrite_schema,
+                resolve_null_hints=resolve_null_hints,
+                partial_merge=partial_merge,
             )
     elif _check_for_pandas(data) and isinstance(data, pd.DataFrame):
         return _rows_to_reader(
-            data, schema, overwrite_schema, resolve_null_hints=resolve_null_hints
+            data,
+            schema,
+            overwrite_schema,
+            resolve_null_hints=resolve_null_hints,
+            partial_merge=partial_merge,
         )
     elif isinstance(data, pa.Table):
         return data.to_reader()
@@ -1272,7 +1299,9 @@ def _into_pyarrow_reader(
     ):
         return data.collect().to_arrow().to_reader()
     elif isinstance(data, Iterable) and not isinstance(data, str):
-        return _iterator_to_reader(data, schema, overwrite_schema=overwrite_schema)
+        return _iterator_to_reader(
+            data, schema, overwrite_schema=overwrite_schema, partial_merge=partial_merge
+        )
     else:
         raise TypeError(
             f"Unknown data type {type(data)}. "
@@ -1575,6 +1604,7 @@ def _iterator_to_reader(
     schema: Optional[pa.Schema] = None,
     *,
     overwrite_schema: Optional[pa.Schema] = None,
+    partial_merge: bool = False,
 ) -> pa.RecordBatchReader:
     # Each batch is treated as it's own reader, mainly so we can
     # re-use the _into_pyarrow_reader logic.
@@ -1594,6 +1624,7 @@ def _iterator_to_reader(
         target_schema,
         overwrite_schema=overwrite_schema,
         resolve_null_hints=not defer_nulls,
+        partial_merge=partial_merge,
     )
     schema = first.schema
     buffered_tables: Optional[deque[pa.Table]] = None
@@ -1670,6 +1701,7 @@ def _iterator_to_reader(
                 target_schema,
                 overwrite_schema=overwrite_schema,
                 resolve_null_hints=not defer_nulls,
+                partial_merge=partial_merge,
             ).read_all()
             yield from _cast_batch_table(table).to_batches()
 
@@ -1816,6 +1848,7 @@ def _sanitize_data(
     fill_value: float = 0.0,
     *,
     allow_subschema: bool = False,
+    partial_merge: bool = False,
     overwrite_schema: Optional[pa.Schema] = None,
 ) -> pa.RecordBatchReader:
     """
@@ -1838,6 +1871,8 @@ def _sanitize_data(
         If True, the input table is allowed to omit columns from the target schema.
         The target schema will be filtered to only include columns that are present
         in the input table before casting.
+    partial_merge : bool, default False
+        Preserve omitted struct fields when preparing Python rows for merge_insert.
     overwrite_schema : Optional[pa.Schema], default None
         For an overwrite, inherit applicable embedding metadata and use its
         vector fields for generated columns. Use existing fixed-size vector
@@ -1857,7 +1892,10 @@ def _sanitize_data(
     #    in the add_embeddings step.
     # 2. If `allow_subschemas` is True, there might be columns missing.
     reader = _into_pyarrow_reader(
-        data, target_schema, overwrite_schema=overwrite_schema
+        data,
+        target_schema,
+        overwrite_schema=overwrite_schema,
+        partial_merge=partial_merge,
     )
 
     inherited_embeddings = None
@@ -11772,6 +11810,7 @@ class AsyncTable:
             on_bad_vectors=on_bad_vectors,
             fill_value=fill_value,
             allow_subschema=True,
+            partial_merge=True,
         )
         if isinstance(data, pa.Table):
             data = pa.RecordBatchReader.from_batches(data.schema, data.to_batches())
