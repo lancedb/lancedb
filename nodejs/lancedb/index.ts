@@ -382,7 +382,9 @@ export interface TokenizeOptions {
  * Tokenize a full-text search query using an explicit tokenizer.
  *
  * This does not require a table or FTS index. The tokenizer options match
- * {@link Index.fts}.
+ * {@link Index.fts}. Unlike {@link Index.fts}, `tokenize` ignores option names
+ * it does not know: it only reads the tokens it returns and builds no index,
+ * so a misspelled option costs a query, not an index rebuild.
  */
 export async function tokenize(
   query: string,

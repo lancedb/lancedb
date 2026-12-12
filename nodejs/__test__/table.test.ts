@@ -21,6 +21,7 @@ import {
   TableDelta,
   TableDeltaReader,
   TagContents,
+  type TokenizeOptions,
   UnsupportedMetadataError,
   VectorQuery,
   blob,
@@ -3070,9 +3071,10 @@ describe("When creating an index", () => {
         [{ text }, { text: "unrelated" }],
         { mode: "overwrite" },
       );
+      const { name, ...ftsOptions } = options;
       await table.createIndex("text", {
-        config: Index.fts(options),
-        name: options.name,
+        config: Index.fts(ftsOptions),
+        name,
       });
       return table;
     }
@@ -3082,7 +3084,7 @@ describe("When creating an index", () => {
       return rows.map((row) => row.text);
     }
 
-    it("uses a shared code analyzer preset with extra keys", async () => {
+    it("uses a shared code analyzer preset by splitting off extra keys", async () => {
       const preset = {
         analyzer: "code" as const,
         splitIdentifiers: true,
@@ -3164,6 +3166,63 @@ describe("When creating an index", () => {
         "utf",
         "8",
       ]);
+    });
+
+    it("rejects unknown FTS option names", () => {
+      expect(() =>
+        Index.fts({ splitIdentifier: true } as unknown as Partial<FtsOptions>),
+      ).toThrow("Unknown FTS option(s): splitIdentifier");
+    });
+
+    it("tokenize ignores unknown option names", async () => {
+      const tokens = await tokenize("Hello World", {
+        lowercase: true,
+        splitIdentifier: true,
+      } as unknown as Partial<TokenizeOptions>);
+      expect(tokens.map((token) => token.text)).toEqual(["hello", "world"]);
+    });
+
+    it("lists every unknown FTS option name and the supported ones", () => {
+      expect(() =>
+        Index.fts({ foo: 1, bar: 2 } as unknown as Partial<FtsOptions>),
+      ).toThrow(
+        /Unknown FTS option\(s\): foo, bar\. Supported options: .*withPosition/,
+      );
+    });
+
+    it("rejects an options object shared with createIndex", async () => {
+      const preset = { lowercase: true, name: "body_fts" };
+      expect(() => Index.fts(preset as Partial<FtsOptions>)).toThrow(
+        "Unknown FTS option(s): name",
+      );
+      const { name, ...ftsOptions } = preset;
+      expect(name).toBe("body_fts");
+      expect(() => Index.fts(ftsOptions)).not.toThrow();
+    });
+
+    it("accepts every documented FTS option", () => {
+      expect(() =>
+        Index.fts({
+          withPosition: true,
+          baseTokenizer: "simple",
+          language: "English",
+          maxTokenLength: 40,
+          lowercase: true,
+          stem: false,
+          removeStopWords: false,
+          customStopWords: ["a"],
+          asciiFolding: true,
+          ngramMinLength: 3,
+          ngramMaxLength: 3,
+          prefixOnly: false,
+          blockSize: 128,
+          analyzer: "text",
+          splitIdentifiers: false,
+          splitOnNumerics: false,
+          preserveOriginal: false,
+          indexOperators: false,
+        }),
+      ).not.toThrow();
     });
 
     it("allows code flags set to false on a text index", () => {
