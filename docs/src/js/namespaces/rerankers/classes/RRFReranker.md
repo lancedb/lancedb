@@ -79,10 +79,18 @@ Score vector search results by their one-based rank.
 static create(k): Promise<RRFReranker>
 ```
 
+Creates an RRF reranker.
+
 #### Parameters
 
 * **k**: `number` = `60`
+    The constant used in the RRF formula. Must be greater than 0 and
+    finite as a 32-bit float (it is passed to the native reranker as an `f32`).
 
 #### Returns
 
 `Promise`&lt;[`RRFReranker`](RRFReranker.md)&gt;
+
+#### Throws
+
+If `k` is not greater than 0 or is not finite as a 32-bit float.

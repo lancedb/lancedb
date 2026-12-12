@@ -108,6 +108,19 @@ describe("rerankers", function () {
     expect(result).toHaveLength(2);
   });
 
+  it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY, 1e40])(
+    "rejects invalid RRF k %p",
+    async (k) => {
+      await expect(RRFReranker.create(k)).rejects.toThrow(
+        "RRF Reranker k must be a finite number greater than 0",
+      );
+    },
+  );
+
+  it.each([undefined, 1])("creates an RRF reranker with k %p", async (k) => {
+    await expect(RRFReranker.create(k)).resolves.toBeInstanceOf(RRFReranker);
+  });
+
   it("returns one-based RRF scores and the declared vector query schema", async function () {
     const query = table
       .vectorSearch([0.1, 0.1])
