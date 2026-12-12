@@ -85,6 +85,8 @@ class JinaReranker(Reranker):
             raise RuntimeError(response["detail"])
 
         results = response["results"]
+        if not results:
+            return self._handle_empty_results(result_set.slice(0, 0))
 
         indices, scores = list(
             zip(*[(result["index"], result["relevance_score"]) for result in results])
