@@ -1166,6 +1166,7 @@ def _inner_query_projection(inner: Any) -> QueryProjection:
 
 
 _U64_MAX = (1 << 64) - 1
+_U32_MAX = (1 << 32) - 1
 _USIZE_MAX = min(_U64_MAX, sys.maxsize * 2 + 1)
 _REMOTE_SCAN_MEMORY_ERROR = (
     "local scan memory bounds (io_buffer_size, batch_readahead, "
@@ -1219,6 +1220,20 @@ def _validate_max_results(max_results: int) -> int:
             f"max_results exceeds maximum supported value ({_USIZE_MAX})"
         )
     return max_results
+
+
+def _validate_u32_query_option(value: int, name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a non-negative integer")
+    try:
+        value = _as_index(value)
+    except TypeError:
+        raise ValueError(f"{name} must be a non-negative integer") from None
+    if value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    if value > _U32_MAX:
+        raise OverflowError(f"{name} exceeds maximum supported value ({_U32_MAX})")
+    return value
 
 
 def _has_scan_memory_bounds(
@@ -7177,6 +7192,7 @@ class AsyncStandardQuery(AsyncQueryBase):
         By default, a plain search has no limit.  If this method is not
         called then every valid row from the table will be returned.
         """
+        limit = _validate_u32_query_option(limit, "limit")
         self._explicit_limit = True
         self._inner.limit(limit)
         return self
@@ -7190,6 +7206,7 @@ class AsyncStandardQuery(AsyncQueryBase):
         offset: int
             The offset to start fetching results from.
         """
+        offset = _validate_u32_query_option(offset, "offset")
         self._explicit_offset = True
         self._inner.offset(offset)
         return self

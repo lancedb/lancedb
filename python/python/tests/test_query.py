@@ -2133,6 +2133,64 @@ async def check_query(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "value", "error", "message"),
+    [
+        ("limit", True, ValueError, "limit must be a non-negative integer"),
+        ("limit", 1.5, ValueError, "limit must be a non-negative integer"),
+        ("limit", -1, ValueError, "limit must be a non-negative integer"),
+        (
+            "limit",
+            2**32,
+            OverflowError,
+            "limit exceeds maximum supported value (4294967295)",
+        ),
+        ("offset", True, ValueError, "offset must be a non-negative integer"),
+        ("offset", 1.5, ValueError, "offset must be a non-negative integer"),
+        ("offset", -1, ValueError, "offset must be a non-negative integer"),
+        (
+            "offset",
+            2**32,
+            OverflowError,
+            "offset exceeds maximum supported value (4294967295)",
+        ),
+    ],
+)
+async def test_async_query_limit_offset_validation(
+    table_async: AsyncTable, method, value, error, message
+):
+    query = table_async.query()
+    with pytest.raises(error) as exc_info:
+        getattr(query, method)(value)
+    assert str(exc_info.value) == message
+
+    result = await query.limit(1).to_arrow()
+    assert result.num_rows == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "value"),
+    [
+        ("limit", 0),
+        ("limit", 2**32 - 1),
+        ("limit", np.int64(3)),
+        ("offset", 0),
+        ("offset", 2**32 - 1),
+        ("offset", np.int64(3)),
+    ],
+)
+async def test_async_query_limit_offset_accepts_u32_values(table_async, method, value):
+    query = table_async.query()
+    assert getattr(query, method)(value) is query
+
+    if value == np.int64(3):
+        result = await query.to_arrow()
+        expected_num_rows = 2 if method == "limit" else 0
+        assert result.num_rows == expected_num_rows
+
+
+@pytest.mark.asyncio
 async def test_query_async(table_async: AsyncTable):
     await check_query(
         table_async.query(),
