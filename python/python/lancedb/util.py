@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 import numpy as np
 import pyarrow as pa
 import pyarrow.fs as pa_fs
+import pydantic
 
 from ._lancedb import validate_table_name as native_validate_table_name
 from .dependencies import _check_for_pandas, pandas as pd
@@ -585,6 +586,14 @@ def _(value: dict):
         )
         + ")"
     )
+
+
+@value_to_sql.register(pydantic.BaseModel)
+def _(value: pydantic.BaseModel):
+    # A nested model is a struct, written the same way as in add().
+    from .pydantic import model_to_dict
+
+    return value_to_sql(model_to_dict(value))
 
 
 @value_to_sql.register(pa.Scalar)

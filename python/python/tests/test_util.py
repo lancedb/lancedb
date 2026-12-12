@@ -8,7 +8,7 @@ import pathlib
 import sys
 from datetime import time, timedelta, timezone
 from decimal import Decimal, localcontext
-from typing import Optional
+from typing import List, Optional
 
 from lancedb.conftest import MockTextEmbeddingFunction
 from lancedb.embeddings.base import EmbeddingFunctionConfig
@@ -295,6 +295,43 @@ def test_value_to_sql_set(tmp_path):
     assert table.to_arrow().to_pylist() == [{"id": 1, "tags": ["y", "z"], "codes": []}]
     assert table.search().to_pydantic(Item) == [
         Item(id=1, tags={"y", "z"}, codes=frozenset())
+    ]
+
+
+def test_value_to_sql_pydantic_model(tmp_path):
+    from lancedb.pydantic import LanceModel
+    from pydantic import BaseModel
+
+    class Address(BaseModel):
+        city: str
+        zip: Optional[str] = None
+
+    class Person(LanceModel):
+        id: int
+        address: Address
+        past: List[Address]
+
+    # A nested model is written as a struct, like the equivalent dict.
+    assert value_to_sql(Address(city="Oslo")) == value_to_sql(
+        {"city": "Oslo", "zip": None}
+    )
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("test", schema=Person)
+    table.add([Person(id=1, address=Address(city="Oslo"), past=[])])
+    table.update(
+        where="id = 1",
+        values={
+            "address": Address(city="Berlin", zip="10115"),
+            "past": [Address(city="Oslo"), Address(city="Rome")],
+        },
+    )
+    assert table.search().to_pydantic(Person) == [
+        Person(
+            id=1,
+            address=Address(city="Berlin", zip="10115"),
+            past=[Address(city="Oslo"), Address(city="Rome")],
+        )
     ]
 
 
