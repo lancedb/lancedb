@@ -84,7 +84,13 @@ class OpenaiReranker(Reranker):
                 raise ValueError("The model returned an invalid document index")
             if index in scores_by_index:
                 raise ValueError("The model returned a duplicate document index")
-            scores_by_index[index] = result["relevance_score"]
+            score = result.get("relevance_score")
+            if type(score) not in (int, float) or not 0 <= score <= 1:
+                raise ValueError(
+                    f"Model returned an invalid relevance_score for document {index}. "
+                    "Expected a number between 0 and 1."
+                )
+            scores_by_index[index] = score
         missing = len(docs) - len(scores_by_index)
         if missing:
             raise ValueError(

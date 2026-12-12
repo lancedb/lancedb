@@ -148,3 +148,25 @@ def test_structured_fts_query_keeps_openai_reranking_scores(tmp_path, query_type
 
     assert result["id"].to_pylist() == [2, 1]
     assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.2])
+
+
+@pytest.mark.parametrize("score", [None, True, "0.5", -0.1, 1.1, float("nan")])
+def test_invalid_relevance_score_is_rejected(score):
+    reranker = reranker_replying([{"index": 0, "relevance_score": score}])
+    with pytest.raises(ValueError, match="invalid relevance_score"):
+        reranker.rerank_vector("question", vector_results().slice(0, 1))
+
+
+def test_missing_relevance_score_is_rejected():
+    reranker = reranker_replying([{"index": 0}])
+    with pytest.raises(ValueError, match="invalid relevance_score"):
+        reranker.rerank_vector("question", vector_results().slice(0, 1))
+
+
+def test_integer_relevance_score_boundaries():
+    reranker = reranker_replying(
+        [{"index": 0, "relevance_score": 0}, {"index": 1, "relevance_score": 1}]
+    )
+    result = reranker.rerank_vector("question", vector_results().slice(0, 2))
+    assert result["id"].to_pylist() == [2, 1]
+    assert result["_relevance_score"].to_pylist() == [1.0, 0.0]
