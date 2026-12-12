@@ -1340,6 +1340,18 @@ def _validate_provisional_cast(
         )
 
 
+def _same_field_order(left: pa.Field, right: pa.Field) -> bool:
+    """Compare field names recursively, ignoring differences in nullability."""
+    if left.name != right.name:
+        return False
+    if left.type == right.type:
+        return True
+    return left.type.num_fields == right.type.num_fields and all(
+        _same_field_order(left.type.field(i), right.type.field(i))
+        for i in range(left.type.num_fields)
+    )
+
+
 def _iterator_to_reader(
     data: Iterable,
     schema: Optional[pa.Schema] = None,
@@ -1404,6 +1416,16 @@ def _iterator_to_reader(
                 # Arrow's struct cast can discard fields added in later batches.
                 _align_field_types(list(table.schema), list(schema))
             cast_table = _cast_to_target_schema(table.to_reader(), schema).read_all()
+            # Casting preserves input order, but the Arrow stream interprets every
+            # batch by position against the first batch's schema.
+            if cast_table.column_names != schema.names:
+                cast_table = cast_table.select(schema.names)
+            # Selecting columns cannot realign children of a nested type.
+            if not all(
+                _same_field_order(actual, expected)
+                for actual, expected in zip(cast_table.schema, schema)
+            ):
+                raise ValueError("Incompatible nested field layout")
             if provisional_columns:
                 _validate_provisional_cast(table, cast_table, provisional_columns)
             return cast_table
