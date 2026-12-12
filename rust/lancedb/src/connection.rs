@@ -619,6 +619,7 @@ impl OpenTableBuilder {
 /// Use this builder to configure the clone operation before executing it.
 pub struct CloneTableBuilder {
     parent: Arc<dyn Database>,
+    embedding_registry: Arc<dyn EmbeddingRegistry>,
     request: CloneTableRequest,
     source_collect_threshold_bytes: usize,
 }
@@ -735,9 +736,15 @@ impl ExecuteQueryAsyncBuilder {
 }
 
 impl CloneTableBuilder {
-    fn new(parent: Arc<dyn Database>, target_table_name: String, source_uri: String) -> Self {
+    fn new(
+        parent: Arc<dyn Database>,
+        embedding_registry: Arc<dyn EmbeddingRegistry>,
+        target_table_name: String,
+        source_uri: String,
+    ) -> Self {
         Self {
             parent,
+            embedding_registry,
             request: CloneTableRequest::new(target_table_name, source_uri),
             source_collect_threshold_bytes:
                 crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
@@ -803,7 +810,10 @@ impl CloneTableBuilder {
         let parent = self.parent.clone();
         let threshold = self.source_collect_threshold_bytes;
         let table = parent.clone_table(self.request).await?;
-        Ok(Table::new(table, parent).with_source_collect_threshold_bytes(threshold))
+        Ok(
+            Table::new_with_embedding_registry(table, parent, self.embedding_registry)
+                .with_source_collect_threshold_bytes(threshold),
+        )
     }
 }
 
@@ -998,6 +1008,7 @@ impl Connection {
     ) -> CloneTableBuilder {
         CloneTableBuilder::new(
             self.internal.clone(),
+            self.embedding_registry.clone(),
             target_table_name.into(),
             source_uri.into(),
         )
@@ -3528,6 +3539,44 @@ mod tests {
         let source_count = source_table.count_rows(None).await.unwrap();
         let cloned_count = cloned_table.count_rows(None).await.unwrap();
         assert_eq!(source_count, cloned_count);
+    }
+
+    #[tokio::test]
+    async fn test_clone_table_preserves_embedding_registry() {
+        use crate::embeddings::{EmbeddingDefinition, EmbeddingFunction};
+        use crate::test_utils::embeddings::MockEmbed;
+        use arrow_array::record_batch;
+
+        let registry = Arc::new(MemoryRegistry::new());
+        let mock_embed: Arc<dyn EmbeddingFunction> = Arc::new(MockEmbed::new("mock", 4));
+        registry.register("mock", mock_embed).unwrap();
+
+        let tmp_dir = tempdir().unwrap();
+        let uri = tmp_dir.path().to_str().unwrap();
+        let db = connect(uri)
+            .embedding_registry(registry)
+            .execute()
+            .await
+            .unwrap();
+
+        let initial = record_batch!(("text", Utf8, ["hello", "world"])).unwrap();
+        db.create_table("source_table", initial)
+            .add_embedding(EmbeddingDefinition::new("text", "mock", Some("vec")))
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+
+        let source_table_path = tmp_dir.path().join("source_table.lance");
+        let cloned_table = db
+            .clone_table("cloned_table", source_table_path.to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let extra = record_batch!(("text", Utf8, ["cloned"])).unwrap();
+        cloned_table.add(extra).execute().await.unwrap();
+        assert_eq!(cloned_table.count_rows(None).await.unwrap(), 3);
     }
 
     #[tokio::test]
