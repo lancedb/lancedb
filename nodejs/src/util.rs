@@ -4,7 +4,19 @@
 use arrow_ipc::writer::FileWriter;
 use arrow_schema::Schema;
 use lancedb::DistanceType;
+use lancedb::ipc::ipc_file_to_schema;
+use lancedb::table::datafusion::cast::validate_schema_cast_extensions;
 use napi::bindgen_prelude::Buffer;
+use napi_derive::napi;
+
+use crate::error::NapiErrorExt;
+
+#[napi]
+pub fn validate_arrow_extension_schemas(source: Buffer, target: Buffer) -> napi::Result<()> {
+    let source = ipc_file_to_schema(source.to_vec()).default_error()?;
+    let target = ipc_file_to_schema(target.to_vec()).default_error()?;
+    validate_schema_cast_extensions(&source, &target).default_error()
+}
 
 pub fn parse_distance_type(distance_type: impl AsRef<str>) -> napi::Result<DistanceType> {
     match distance_type.as_ref().to_lowercase().as_str() {

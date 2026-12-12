@@ -39,13 +39,21 @@ from urllib.parse import urlparse
 
 from lancedb.scannable import (
     Scannable,
+    _checked_batches,
     _hf_batches,
     _register_optional_converters,
+    _table_from_batches,
+    _to_scannable_for_append,
     to_scannable,
 )
 
 from . import __version__
-from ._lancedb import FunctionColumnStatus, _parse_field_path, _uses_sql_subquery_filter
+from ._lancedb import (
+    FunctionColumnStatus,
+    _parse_field_path,
+    _uses_sql_subquery_filter,
+    _validate_arrow_extensions,
+)
 from ._blob import (
     BlobFile,
     _normalize_blob_descriptor,
@@ -1055,7 +1063,7 @@ def _into_pyarrow_reader(
             data = _serialize_json_values(data, schema or model_schema)
             return pa.Table.from_pylist(data, schema=model_schema).to_reader()
         elif isinstance(data[0], pa.RecordBatch):
-            return pa.Table.from_batches(data).to_reader()
+            return _table_from_batches(data, schema).to_reader()
         else:
             return _rows_to_reader(
                 data, schema, overwrite_schema, resolve_null_hints=resolve_null_hints
@@ -1075,7 +1083,7 @@ def _into_pyarrow_reader(
     elif isinstance(data, pa.dataset.Scanner):
         return data.to_reader()
     elif isinstance(data, pa.RecordBatchReader):
-        return data
+        return _checked_reader(data, schema)
     elif (
         type(data).__module__.startswith("polars")
         and data.__class__.__name__ == "DataFrame"
@@ -1344,6 +1352,49 @@ def _validate_provisional_cast(
         )
 
 
+def _field_order_type(data_type: pa.DataType) -> pa.DataType:
+    while isinstance(data_type, (pa.BaseExtensionType, pa.DictionaryType)):
+        if isinstance(data_type, pa.BaseExtensionType):
+            data_type = data_type.storage_type
+        else:
+            data_type = data_type.value_type
+    return data_type
+
+
+def _same_field_order(left: pa.Field, right: pa.Field) -> bool:
+    """Compare field names recursively, ignoring differences in nullability."""
+    if left.name != right.name:
+        return False
+    # The C stream interprets extension storage and dictionary values by position.
+    left_type = _field_order_type(left.type)
+    right_type = _field_order_type(right.type)
+    return left_type.num_fields == right_type.num_fields and all(
+        _same_field_order(left_type.field(i), right_type.field(i))
+        for i in range(left_type.num_fields)
+    )
+
+
+def _checked_reader(
+    reader: pa.RecordBatchReader, target_schema: Optional[pa.Schema]
+) -> pa.RecordBatchReader:
+    schema = reader.schema
+
+    def batches() -> Iterator[pa.RecordBatch]:
+        for batch in _checked_batches(reader, schema, target_schema):
+            # The C stream interprets each batch by position using this schema.
+            if len(batch.schema) != len(schema) or not all(
+                _same_field_order(actual, expected)
+                for actual, expected in zip(batch.schema, schema)
+            ):
+                raise ValueError(
+                    "Input RecordBatchReader yielded a batch "
+                    "with a different field layout"
+                )
+            yield batch
+
+    return pa.RecordBatchReader.from_batches(schema, batches())
+
+
 def _iterator_to_reader(
     data: Iterable,
     schema: Optional[pa.Schema] = None,
@@ -1401,24 +1452,36 @@ def _iterator_to_reader(
             schema = _finalize_overwrite_nulls(schema, overwrite_schema)
 
     def _cast_batch_table(table: pa.Table) -> pa.Table:
-        if table.schema.equals(schema, check_metadata=True):
-            return table
         try:
-            if overwrite_schema is not None:
+            if overwrite_schema is not None and not table.schema.equals(
+                schema, check_metadata=True
+            ):
                 # Arrow's struct cast can discard fields added in later batches.
                 _align_field_types(
                     list(table.schema), list(schema), allow_subschema=False
                 )
-            cast_table = _cast_to_target_schema(table.to_reader(), schema).read_all()
+            cast_table = _cast_to_target_schema(
+                table.to_reader(), schema, extension_schema=target_schema
+            ).read_all()
+            # Casting preserves input order, but the Arrow stream interprets every
+            # batch by position against the first batch's schema.
+            if cast_table.column_names != schema.names:
+                cast_table = cast_table.select(schema.names)
+            # Selecting columns cannot realign children of a nested type.
+            if not all(
+                _same_field_order(actual, expected)
+                for actual, expected in zip(cast_table.schema, schema)
+            ):
+                raise ValueError("Incompatible nested field layout")
             if provisional_columns:
                 _validate_provisional_cast(table, cast_table, provisional_columns)
             return cast_table
-        except (ValueError, pa.ArrowNotImplementedError, pa.ArrowTypeError):
+        except (ValueError, pa.ArrowNotImplementedError, pa.ArrowTypeError) as error:
             raise ValueError(
                 f"Input iterator yielded a batch with schema that "
                 f"does not match the schema of other batches.\n"
-                f"Expected:\n{schema}\nGot:\n{table.schema}"
-            )
+                f"Expected:\n{schema}\nGot:\n{table.schema}\n{error}"
+            ) from error
 
     def gen():
         if buffered_tables is not None:
@@ -1505,10 +1568,16 @@ async def _prepare_add_data(
                 fill_value=fill_value,
                 allow_subschema=True,
             )
+        elif isinstance(data, pa.RecordBatchReader):
+            data = _into_pyarrow_reader(data, schema)
+        elif isinstance(data, list) and data and isinstance(data[0], pa.RecordBatch):
+            data = _table_from_batches(data, schema)
     _register_optional_converters()
     # Converting an iterator peeks at its first item.  A synchronous query in
     # that iterator schedules work on LOOP, so peeking on LOOP's own thread
     # would deadlock waiting for itself.
+    if mode != "overwrite":
+        return await asyncio.to_thread(_to_scannable_for_append, data, schema)
     return await asyncio.to_thread(to_scannable, data)
 
 
@@ -1674,10 +1743,16 @@ def _cast_to_target_schema(
     reader: pa.RecordBatchReader,
     target_schema: pa.Schema,
     allow_subschema: bool = False,
+    *,
+    extension_schema: Optional[pa.Schema] = None,
 ) -> pa.RecordBatchReader:
     # pa.Table.cast expects field order not to be changed.
     # Lance doesn't care about field order, so we don't need to rearrange fields
     # to match the target schema. We just need to correctly cast the fields.
+    # PyArrow extension types can compare equal despite different serialized metadata.
+    _validate_arrow_extensions(
+        reader.schema, target_schema if extension_schema is None else extension_schema
+    )
     if reader.schema.equals(target_schema, check_metadata=True):
         # Fast path when the schemas are already the same
         return reader
@@ -2600,8 +2675,12 @@ def _append_vector_columns(
                 fields.append(target_field)
             else:
                 fields[col_idx] = target_field
-        elif fill_partial_vectors and target_field is not None:
-            promoted = _promote_integer_vector_type(input_type, target_field.type)
+        elif target_field is not None:
+            # Even when partially filled batches are left alone, an all-null
+            # batch gets generated embeddings that need a floating-point type.
+            promoted = _promote_integer_vector_type(
+                input_type, target_field.type, infer_schema=fill_partial_vectors
+            )
             if promoted is not None:
                 fields[col_idx] = fields[col_idx].with_type(promoted)
     output_schema = pa.schema(fields, metadata=reader.schema.metadata)
@@ -2617,7 +2696,7 @@ def _append_vector_columns(
                     if pa.types.is_null(vectors.type):
                         vectors = None
                     elif vectors.type != vector_type:
-                        vectors = vectors.cast(vector_type)
+                        vectors = _cast_vector_array(vectors, vector_type)
                         batch = batch.set_column(
                             batch.schema.get_field_index(vector_column), field, vectors
                         )
@@ -9342,7 +9421,7 @@ def _is_floating_list_type(data_type: pa.DataType) -> bool:
 
 
 def _promote_integer_vector_type(
-    input_type: pa.DataType, target_type: pa.DataType
+    input_type: pa.DataType, target_type: pa.DataType, *, infer_schema: bool
 ) -> Optional[pa.DataType]:
     """Promote integer vector lists so generated float embeddings are not truncated."""
     if _is_floating_list_type(target_type) and _is_list_like(input_type):
@@ -9351,10 +9430,12 @@ def _promote_integer_vector_type(
         if pa.types.is_fixed_size_list(input_type):
             return pa.list_(target_type.value_type, input_type.list_size)
         make_list = pa.large_list if pa.types.is_large_list(input_type) else pa.list_
-        return make_list(pa.float64())
+        # Overwrite infers the final type later. For a declared schema, cast
+        # directly so Arrow checks that supplied integers fit the target precision.
+        return make_list(pa.float64() if infer_schema else target_type.value_type)
     if _is_list_like(target_type) and _is_list_like(input_type):
         promoted_inner = _promote_integer_vector_type(
-            input_type.value_type, target_type.value_type
+            input_type.value_type, target_type.value_type, infer_schema=infer_schema
         )
         if promoted_inner is not None:
             if pa.types.is_fixed_size_list(input_type) and pa.types.is_fixed_size_list(
@@ -9369,6 +9450,38 @@ def _promote_integer_vector_type(
             )
             return make_list(promoted_inner)
     return None
+
+
+def _needs_compaction(array: pa.Array) -> bool:
+    """Return whether casting ``array`` would touch unreferenced child values."""
+    if array.offset != 0:
+        return True
+    if isinstance(array, pa.FixedSizeListArray):
+        if (
+            array.null_count != 0
+            or len(array.values) != len(array) * array.type.list_size
+        ):
+            return True
+        return _needs_compaction(array.values)
+    if isinstance(array, (pa.ListArray, pa.LargeListArray)):
+        if array.null_count != 0:
+            return True
+        if len(array) == 0:
+            return len(array.values) != 0
+        offsets = array.offsets
+        if offsets[0].as_py() != 0 or offsets[len(array)].as_py() != len(array.values):
+            return True
+        return _needs_compaction(array.values)
+    return False
+
+
+def _cast_vector_array(vectors: pa.Array, vector_type: pa.DataType) -> pa.Array:
+    """Cast a vector array to ``vector_type``, bounded to logical rows."""
+    if vectors.null_count == len(vectors):
+        return pa.nulls(len(vectors), type=vector_type)
+    if _needs_compaction(vectors):
+        vectors = pc.take(vectors, np.arange(len(vectors), dtype=np.int64))
+    return vectors.cast(vector_type)
 
 
 def _merge_metadata(*metadata_dicts: Optional[dict]) -> dict:

@@ -684,6 +684,16 @@ def test_rrf_multivector_ranks_each_result_list():
 
 
 @pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
+@pytest.mark.parametrize("deduplicate", [True, False])
+def test_rank_fusion_multivector_rejects_null_row_ids(reranker_cls, deduplicate):
+    first = pa.table({"_rowid": [1, 2], "text": ["a", "b"]})
+    second = pa.table({"_rowid": [2, None, None], "text": ["b", "c", "d"]})
+
+    with pytest.raises(ValueError, match="'_rowid' must not contain nulls"):
+        reranker_cls().rerank_multivector([first, second], deduplicate=deduplicate)
+
+
+@pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
 def test_rank_fusion_multivector_can_keep_duplicate_rows(reranker_cls):
     first = pa.table({"_rowid": [10, 20], "_distance": [0.125, 0.25]})
     second = pa.table({"_rowid": [20, 30], "_distance": [0.0625, 0.5]})
@@ -1637,6 +1647,42 @@ def test_linear_combination_single_side_preserves_null_scores(
     if return_score == "all":
         assert result[present].combine_chunks().equals(scores)
         assert result[missing].combine_chunks().equals(pa.nulls(2, pa.float32()))
+    else:
+        assert result.column_names == ["_rowid", "_relevance_score"]
+
+
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+@pytest.mark.parametrize("distance, score", [(None, 0.5), (0.5, None)])
+def test_linear_combination_preserves_null_scores_with_both_sides(
+    return_score, distance, score
+):
+    reranker = LinearCombinationReranker(
+        weight=0.25, fill=0.4, return_score=return_score
+    )
+    vector = pa.table(
+        {
+            "_rowid": [1, 2, 3, 4],
+            "_distance": pa.array([0.0, distance, 0.2, None], pa.float32()),
+        }
+    )
+    fts = pa.table(
+        {
+            "_rowid": [1, 2, 5, 6],
+            "_score": pa.array([0.0, score, 0.9, None], pa.float32()),
+        }
+    )
+
+    result = reranker.rerank_hybrid("query", vector, fts)
+
+    # A missing match gets the fill penalty, but an explicit null stays null.
+    assert result["_rowid"].to_pylist() == [5, 3, 1, 2, 4, 6]
+    relevance = result["_relevance_score"]
+    assert relevance.type == pa.float32()
+    assert relevance.to_pylist()[:3] == pytest.approx([0.825, 0.65, 0.25])
+    assert relevance.to_pylist()[3:] == [None, None, None]
+    if return_score == "all":
+        assert result["_distance"].to_pylist()[3:] == [distance, None, None]
+        assert result["_score"].to_pylist()[3:] == [score, None, None]
     else:
         assert result.column_names == ["_rowid", "_relevance_score"]
 

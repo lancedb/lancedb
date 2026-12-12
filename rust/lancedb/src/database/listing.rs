@@ -130,6 +130,9 @@ impl ListingDatabaseOptions {
 
 impl DatabaseOptions for ListingDatabaseOptions {
     fn serialize_into_map(&self, map: &mut HashMap<String, String>) {
+        for (key, value) in &self.storage_options {
+            map.insert(key.clone(), value.clone());
+        }
         if let Some(storage_version) = &self.new_table_config.data_storage_version {
             map.insert(
                 OPT_NEW_TABLE_STORAGE_VERSION.to_string(),
@@ -377,19 +380,30 @@ impl ListingDatabase {
         url.to_string()
     }
 
+    fn build_object_store_params(storage_options: &HashMap<String, String>) -> ObjectStoreParams {
+        ObjectStoreParams {
+            storage_options_accessor: if storage_options.is_empty() {
+                None
+            } else {
+                Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                    storage_options.clone(),
+                )))
+            },
+            ..Default::default()
+        }
+    }
+
     async fn prepare_namespace_root(
         uri: &str,
         storage_options: &HashMap<String, String>,
         session: Arc<lance::session::Session>,
     ) -> Result<String> {
+        let os_params = Self::build_object_store_params(storage_options);
         match url::Url::parse(uri) {
             Ok(url) if url.scheme().len() == 1 && cfg!(windows) => {
-                let (object_store, _) = ObjectStore::from_uri_and_params(
-                    session.store_registry(),
-                    uri,
-                    &ObjectStoreParams::default(),
-                )
-                .await?;
+                let (object_store, _) =
+                    ObjectStore::from_uri_and_params(session.store_registry(), uri, &os_params)
+                        .await?;
                 if object_store.is_local() {
                     Self::try_create_dir(uri).context(CreateDirSnafu { path: uri })?;
                 }
@@ -421,16 +435,6 @@ impl ListingDatabase {
                 url.set_query(None);
                 let plain_uri = url.to_string();
 
-                let os_params = ObjectStoreParams {
-                    storage_options_accessor: if storage_options.is_empty() {
-                        None
-                    } else {
-                        Some(Arc::new(StorageOptionsAccessor::with_static_options(
-                            storage_options.clone(),
-                        )))
-                    },
-                    ..Default::default()
-                };
                 let (object_store, _) = ObjectStore::from_uri_and_params(
                     session.store_registry(),
                     &plain_uri,
@@ -446,12 +450,9 @@ impl ListingDatabase {
                 Ok(plain_uri)
             }
             Err(_) => {
-                let (object_store, _) = ObjectStore::from_uri_and_params(
-                    session.store_registry(),
-                    uri,
-                    &ObjectStoreParams::default(),
-                )
-                .await?;
+                let (object_store, _) =
+                    ObjectStore::from_uri_and_params(session.store_registry(), uri, &os_params)
+                        .await?;
                 if object_store.is_local() {
                     Self::try_create_dir(uri).context(CreateDirSnafu { path: uri })?;
                 }
@@ -509,6 +510,7 @@ impl ListingDatabase {
                     uri,
                     request.read_consistency_interval,
                     options.new_table_config,
+                    options.storage_options,
                     request.namespace_client_properties.clone(),
                     request.session.clone(),
                 )
@@ -573,16 +575,7 @@ impl ListingDatabase {
                     .session
                     .clone()
                     .unwrap_or_else(|| Arc::new(lance::session::Session::default()));
-                let os_params = ObjectStoreParams {
-                    storage_options_accessor: if options.storage_options.is_empty() {
-                        None
-                    } else {
-                        Some(Arc::new(StorageOptionsAccessor::with_static_options(
-                            options.storage_options.clone(),
-                        )))
-                    },
-                    ..Default::default()
-                };
+                let os_params = Self::build_object_store_params(&options.storage_options);
                 let (object_store, base_path) = ObjectStore::from_uri_and_params(
                     session.store_registry(),
                     &storage_base_uri,
@@ -597,8 +590,8 @@ impl ListingDatabase {
 
                 let write_store_wrapper = match mirrored_store {
                     Some(path) => {
-                        let mirrored_store = Arc::new(LocalFileSystem::new_with_prefix(path)?);
-                        let wrapper = MirroringObjectStoreWrapper::new(mirrored_store);
+                        let mirrored_store = LocalFileSystem::new_with_prefix(path)?;
+                        let wrapper = MirroringObjectStoreWrapper::new_local(mirrored_store);
                         Some(Arc::new(wrapper) as Arc<dyn WrappingObjectStore>)
                     }
                     None => None,
@@ -632,6 +625,7 @@ impl ListingDatabase {
                     uri,
                     request.read_consistency_interval,
                     options.new_table_config,
+                    options.storage_options,
                     request.namespace_client_properties.clone(),
                     request.session.clone(),
                 )
@@ -644,23 +638,21 @@ impl ListingDatabase {
         path: &str,
         read_consistency_interval: Option<std::time::Duration>,
         new_table_config: NewTableConfig,
+        storage_options: HashMap<String, String>,
         namespace_client_properties: HashMap<String, String>,
         session: Option<Arc<lance::session::Session>>,
     ) -> Result<Self> {
         let session = session.unwrap_or_else(|| Arc::new(lance::session::Session::default()));
-        let (object_store, base_path) = ObjectStore::from_uri_and_params(
-            session.store_registry(),
-            path,
-            &ObjectStoreParams::default(),
-        )
-        .await?;
+        let os_params = Self::build_object_store_params(&storage_options);
+        let (object_store, base_path) =
+            ObjectStore::from_uri_and_params(session.store_registry(), path, &os_params).await?;
         if object_store.is_local() {
             Self::try_create_dir(path).context(CreateDirSnafu { path })?;
         }
 
         let namespace_database = Self::connect_namespace_database(
             path,
-            HashMap::new(),
+            storage_options.clone(),
             namespace_client_properties,
             read_consistency_interval,
             session.clone(),
@@ -674,7 +666,7 @@ impl ListingDatabase {
             object_store,
             store_wrapper: None,
             read_consistency_interval,
-            storage_options: HashMap::new(),
+            storage_options,
             storage_options_provider: None,
             new_table_config,
             session,
@@ -757,21 +749,21 @@ impl ListingDatabase {
     }
 
     async fn drop_tables(&self, names: Vec<String>) -> Result<()> {
-        let object_store_params = ObjectStoreParams {
-            storage_options_accessor: if self.storage_options.is_empty() {
-                None
-            } else {
-                Some(Arc::new(StorageOptionsAccessor::with_static_options(
-                    self.storage_options.clone(),
-                )))
-            },
-            ..Default::default()
-        };
+        let object_store_params = Self::build_object_store_params(&self.storage_options);
         let mut uri = self.uri.clone();
         if let Some(query_string) = &self.query_string {
             uri.push_str(&format!("?{}", query_string));
         }
         let commit_handler = commit_handler_from_url(&uri, &Some(object_store_params)).await?;
+        // Apply the write mirror to drops that Lance routes through the object
+        // store. Native local directory removal goes through Lance's filesystem path.
+        let drop_store = self.store_wrapper.as_ref().map(|wrapper| {
+            let mut store = self.object_store.as_ref().clone();
+            store.apply_wrapper(wrapper.as_ref());
+            store
+        });
+        let drop_store = drop_store.as_ref().unwrap_or(self.object_store.as_ref());
+
         // One name that cannot be dropped must not strand the names after it: a caller
         // dropping every table would otherwise be left with a partly dropped database that
         // the same call cannot finish. Every name is attempted and the first failure is
@@ -785,7 +777,7 @@ impl ListingDatabase {
             let dropped: Result<()> = async {
                 commit_handler.delete(&full_path).await?;
 
-                self.object_store
+                drop_store
                     .remove_dir_all(full_path.clone())
                     .await
                     .map_err(|err| match err {
@@ -3678,6 +3670,52 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_listing_database_options_serializes_storage_options() {
+        let opts = ListingDatabaseOptions::builder()
+            .storage_option("timeout", "30s")
+            .storage_options([("allow_http", "true")])
+            .enable_v2_manifest_paths(true)
+            .build();
+
+        let mut serialized = HashMap::new();
+        opts.serialize_into_map(&mut serialized);
+        assert_eq!(serialized.get("timeout").map(String::as_str), Some("30s"));
+        assert_eq!(
+            serialized.get("allow_http").map(String::as_str),
+            Some("true")
+        );
+
+        let parsed = ListingDatabaseOptions::parse_from_map(&serialized).unwrap();
+        assert_eq!(
+            parsed.storage_options.get("timeout").map(String::as_str),
+            Some("30s")
+        );
+        assert_eq!(
+            parsed.storage_options.get("allow_http").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(parsed.new_table_config.enable_v2_manifest_paths, Some(true));
+
+        // End-to-end via connect(...).database_options(&opts)
+        let db = crate::connect("memory://")
+            .database_options(&opts)
+            .execute()
+            .await
+            .unwrap();
+        let batch = arrow_array::record_batch!(("id", Int32, [1, 2])).unwrap();
+        let table = db.create_table("tbl", batch).execute().await.unwrap();
+        let inherited = table
+            .initial_storage_options()
+            .await
+            .expect("storage options passed via database_options should be inherited by tables");
+        assert_eq!(inherited.get("timeout").map(String::as_str), Some("30s"));
+        assert_eq!(
+            inherited.get("allow_http").map(String::as_str),
+            Some("true")
+        );
+    }
+
     #[test]
     fn test_stable_row_ids_config_parse_false() {
         let mut options = HashMap::new();
@@ -5390,6 +5428,49 @@ mod tests {
         assert_eq!(
             fresh_manifest,
             HashMap::from([(1, base_b_uri), (2, base_a_uri)])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_open_path_preserves_storage_options() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let path_str = tmp_dir.path().to_str().unwrap();
+
+        let db = crate::connect(path_str)
+            .storage_options([("custom_key", "custom_val")])
+            .execute()
+            .await
+            .unwrap();
+
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            arrow_schema::DataType::Int32,
+            false,
+        )]));
+        let table = db
+            .create_empty_table("path_opts_table", schema)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(
+            table
+                .initial_storage_options()
+                .await
+                .as_ref()
+                .and_then(|opts| opts.get("custom_key"))
+                .map(String::as_str),
+            Some("custom_val")
+        );
+
+        let reopened = db.open_table("path_opts_table").execute().await.unwrap();
+        assert_eq!(
+            reopened
+                .initial_storage_options()
+                .await
+                .as_ref()
+                .and_then(|opts| opts.get("custom_key"))
+                .map(String::as_str),
+            Some("custom_val")
         );
     }
 }

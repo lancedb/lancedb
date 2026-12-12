@@ -1176,6 +1176,65 @@ describe.each(arrowVersions)(
       },
     );
 
+    it.each([
+      ["Duration", new arrow.DurationMillisecond(), 64],
+      ["Time64", new arrow.TimeNanosecond(), 64],
+      ["Time32", new arrow.TimeMillisecond(), 32],
+    ])(
+      "accepts number and bigint for %s values",
+      async (_name, type, bitWidth) => {
+        const db = await connect(tmpDir.name);
+        const schema = new arrow.Schema([
+          new arrow.Field("id", new arrow.Int32(), true),
+          new arrow.Field("value", type, true),
+          new arrow.Field(
+            "list",
+            new arrow.List(new arrow.Field("item", type, true)),
+            true,
+          ),
+          new arrow.Field(
+            "struct",
+            new arrow.Struct([new arrow.Field("v", type, true)]),
+            true,
+          ),
+        ]);
+        const rows = [
+          { id: 1, value: 5, list: [1, 2n, null], struct: { v: 3 } },
+          { id: 2, value: 6n, list: null, struct: { v: 4n } },
+        ];
+
+        const table = await db.createTable("times", rows, { schema });
+        await table.add(rows);
+        await table
+          .mergeInsert("id")
+          .whenMatchedUpdateAll()
+          .execute([{ ...rows[0], value: 7 }]);
+
+        const int = (value: number) =>
+          bitWidth === 64 ? BigInt(value) : value;
+        const first = await table.query().where("id = 1").toArray();
+        expect(first).toHaveLength(2);
+        for (const row of first) {
+          expect(row.value).toEqual(int(7));
+          expect([...row.list]).toEqual([int(1), int(2), null]);
+          expect(row.struct.v).toEqual(int(3));
+        }
+        const second = await table.query().where("id = 2").toArray();
+        expect(second).toHaveLength(2);
+        for (const row of second) {
+          expect(row.value).toEqual(int(6));
+          expect(row.list).toBeNull();
+          expect(row.struct.v).toEqual(int(4));
+        }
+
+        if (bitWidth === 64) {
+          await expect(table.add([{ id: 3, value: 1.5 }])).rejects.toThrow(
+            "not an integer",
+          );
+        }
+      },
+    );
+
     it("keeps all properties of structs whose integers are converted", async () => {
       const struct = new arrow.Struct([
         new arrow.Field("n", new arrow.Int64(), true),
@@ -1312,6 +1371,64 @@ describe.each(arrowVersions)(
 
       const table = await db.createTable("my_table", data);
       expect(await table.countRows()).toEqual(2);
+    });
+
+    it("should handle null rows at the end of vectors that are not floats", async () => {
+      const db = await connect("memory://");
+      const cases: [string, unknown, unknown[]][] = [
+        ["uint8", new arrow.Uint8(), [1, 2]],
+        ["int32", new arrow.Int32(), [-1, 2]],
+        ["int64", new arrow.Int64(), [1n, 2n]],
+        ["bool", new arrow.Bool(), [true, false]],
+      ];
+      for (const [name, itemType, vector] of cases) {
+        const vectorType = new arrow.FixedSizeList(
+          2,
+          // biome-ignore lint/suspicious/noExplicitAny: skip
+          new arrow.Field("item", itemType as any, true),
+        );
+        const schema = new arrow.Schema([
+          new arrow.Field("id", new arrow.Int32(), true),
+          new arrow.Field("vector", vectorType, true),
+          new arrow.Field(
+            "nested",
+            new arrow.Struct([new arrow.Field("vector", vectorType, true)]),
+            true,
+          ),
+        ]);
+        const table = await db.createEmptyTable(name, schema);
+        await table.add([
+          { id: 0, vector, nested: { vector } },
+          { id: 1, vector: null, nested: { vector: null } },
+          { id: 2, nested: { vector: undefined } },
+        ]);
+
+        const rows = await table.query().toArray();
+        rows.sort((a, b) => a.id - b.id);
+        const expected = [vector, null, null];
+        const toValues = (v: Iterable<unknown> | null) => v && Array.from(v);
+        expect(rows.map((r) => toValues(r.vector))).toEqual(expected);
+        expect(rows.map((r) => toValues(r.nested.vector))).toEqual(expected);
+      }
+    });
+
+    it("should add a batch with only null integer vectors", async () => {
+      const db = await connect("memory://");
+      const schema = new arrow.Schema([
+        new arrow.Field(
+          "vector",
+          new arrow.FixedSizeList(
+            8,
+            new arrow.Field("item", new arrow.Uint8(), true),
+          ),
+          true,
+        ),
+      ]);
+      const table = await db.createEmptyTable("only_nulls", schema);
+      await table.add([{ vector: null }, { vector: null }]);
+
+      const rows = await table.query().toArray();
+      expect(rows.map((r) => r.vector)).toEqual([null, null]);
     });
 
     it("should allow undefined and omitted nullable vector fields", async () => {
@@ -3958,6 +4075,50 @@ describe("when dealing with blob columns", () => {
       rows[0]._rowid as bigint,
     ]);
     expect(bytes[0]).toEqual(payload);
+  });
+
+  it("applies the external blob opt-in to one mergeInsert execution", async () => {
+    const { db, table, uri, payload } = await openExternalBlobTable();
+    await table.add([{ id: 1n, payload: Buffer.from("before") }]);
+    const merge = table
+      .mergeInsert("id")
+      .whenMatchedUpdateAll()
+      .whenNotMatchedInsertAll();
+    const rows = [
+      { id: 1n, payload: uri },
+      { id: 2n, payload: uri },
+    ];
+
+    const version = await table.version();
+    await expect(merge.execute(rows)).rejects.toThrow(
+      "outside registered external bases",
+    );
+    await expect(
+      merge.execute(rows, { allowExternalBlobOutsideBases: false }),
+    ).rejects.toThrow("outside registered external bases");
+    expect(await table.version()).toBe(version);
+
+    const result = await merge.execute(rows, {
+      allowExternalBlobOutsideBases: true,
+    });
+    expect(result.numUpdatedRows).toBe(1);
+    expect(result.numInsertedRows).toBe(1);
+
+    const readable = await db.openTable("external_blobs", undefined, {
+      allowExternalBlobOutsideBases: true,
+    });
+    const results = await readable.query().withRowId().toArray();
+    expect(
+      await readable.fetchBlobs(
+        "payload",
+        results.map((r) => r._rowid as bigint),
+      ),
+    ).toEqual([payload, payload]);
+
+    // Reusing the builder does not carry the opt-in over.
+    await expect(merge.execute(rows)).rejects.toThrow(
+      "outside registered external bases",
+    );
   });
 
   it.each([0, 4])(

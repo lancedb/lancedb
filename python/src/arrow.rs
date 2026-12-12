@@ -8,8 +8,8 @@ use crate::error::PythonErrorExt;
 use crate::runtime::{block_on_interruptible, future_into_py};
 use arrow::{
     array::RecordBatch,
-    datatypes::SchemaRef,
-    pyarrow::{IntoPyArrow, ToPyArrow},
+    datatypes::{Schema, SchemaRef},
+    pyarrow::{IntoPyArrow, PyArrowType, ToPyArrow},
     record_batch::{RecordBatchIterator, RecordBatchReader as ArrowRecordBatchReader},
 };
 use futures::{TryStreamExt, stream::StreamExt};
@@ -20,8 +20,17 @@ use lancedb::{
 use pyo3::{
     Bound, Py, PyAny, PyRef, PyResult, Python,
     exceptions::{PyRuntimeError, PyStopAsyncIteration},
-    pyclass, pymethods,
+    pyclass, pyfunction, pymethods,
 };
+
+#[pyfunction]
+pub(crate) fn _validate_arrow_extensions(
+    source: PyArrowType<Schema>,
+    target: PyArrowType<Schema>,
+) -> PyResult<()> {
+    lancedb::table::datafusion::cast::validate_schema_cast_extensions(&source.0, &target.0)
+        .infer_error()
+}
 
 #[pyclass]
 pub struct RecordBatchStream {

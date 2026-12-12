@@ -8,6 +8,25 @@
 
 ## Properties
 
+### allowExternalBlobOutsideBases?
+
+```ts
+optional allowExternalBlobOutsideBases: boolean;
+```
+
+Whether blob URIs outside registered external bases may be written.
+
+Defaults to `false` and applies to this execution only. This option is
+supported only in LanceDB Embedded; LanceDB Enterprise returns an error
+when it is enabled. An enabled write stores the absolute URI reference
+without registering a base or copying the external object into the
+database. The object must remain accessible when the blob is read later.
+
+Has no effect on writes routed through an RTE write spec, which already
+store these URIs without it.
+
+***
+
 ### retries?
 
 ```ts

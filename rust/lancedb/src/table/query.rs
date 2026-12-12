@@ -191,6 +191,15 @@ async fn can_execute_namespace_query(table: &NativeTable, query: &AnyQuery) -> R
 }
 
 fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
+    let base = query.base();
+    // QueryTable rejects dynamic projections and always auto-projects search scores.
+    if matches!(&base.select, Select::Dynamic(_))
+        || (base.disable_scoring_autoprojection
+            && (base.full_text_search.is_some() || matches!(query, AnyQuery::VectorQuery(_))))
+    {
+        return true;
+    }
+
     // The namespace QueryTable request cannot represent approx_mode, search_effort,
     // query_parallelism, use_rte, order_by, scan_in_order or row addresses.
     // RTE read routing lives only in `create_plan`, so a pushed-down query would
@@ -2647,6 +2656,89 @@ mod tests {
             self.query_table_calls.fetch_add(1, Ordering::SeqCst);
             panic!("query must not be pushed down to namespace query_table");
         }
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_projection_with_namespace_pushdown_runs_locally() {
+        let db = crate::connect("memory://").execute().await.unwrap();
+        let batch = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+        )])
+        .unwrap();
+        let table = db
+            .create_table("dynamic_projection", batch)
+            .execute()
+            .await
+            .unwrap();
+        let namespace = Arc::new(CountingNamespaceClient::default());
+        let mut native = table.as_native().unwrap().clone();
+        native.namespace_client = Some(namespace.clone());
+        native
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+        let table = crate::Table::new(Arc::new(native), table.database().clone());
+
+        let batches = table
+            .query()
+            .select(Select::dynamic(&[("doubled", "CAST(id * 2 AS INT)")]))
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(batches[0].schema().field(0).name(), "doubled");
+        assert_eq!(collect_i32(&batches), [2, 4]);
+        assert_eq!(namespace.query_table_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_fts_without_score_with_namespace_pushdown_runs_locally() {
+        use crate::query::HasQuery;
+
+        let db = crate::connect("memory://").execute().await.unwrap();
+        let batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef),
+            (
+                "text",
+                Arc::new(StringArray::from(vec!["dog", "cat"])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let table = db
+            .create_table("fts_without_score", batch)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+        let namespace = Arc::new(CountingNamespaceClient::default());
+        let mut native = table.as_native().unwrap().clone();
+        native.namespace_client = Some(namespace.clone());
+        native
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+        let table = crate::Table::new(Arc::new(native), table.database().clone());
+
+        let mut query = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("dog".into()))
+            .select(Select::columns(&["id"]));
+        query.mut_query().disable_scoring_autoprojection = true;
+        let batches = query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_i32(&batches), [1]);
+        assert_eq!(batches[0].num_columns(), 1);
+        assert_eq!(namespace.query_table_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

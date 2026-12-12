@@ -22,6 +22,7 @@ import {
   Float32,
   Float64,
   Int32,
+  LargeBinary,
   List,
   Schema,
   Struct,
@@ -50,6 +51,82 @@ describe("embedding functions", () => {
     tmpDir.removeCallback();
     getRegistry().reset();
   });
+
+  it.each(["createTable", "add", "mergeInsert"] as const)(
+    "rejects conflicting Arrow extensions before embedding on %s",
+    async (operation) => {
+      @register()
+      class LengthEmbedding extends EmbeddingFunction<string> {
+        ndims() {
+          return 1;
+        }
+        embeddingDataType() {
+          return new Float32();
+        }
+        async computeSourceEmbeddings(texts: string[]) {
+          return Array.from(texts, (text) => [text.length]);
+        }
+      }
+      const model = new LengthEmbedding();
+      const base = LanceSchema({
+        id: new Int32(),
+        text: model.sourceField(new Utf8()),
+        vector: model.vectorField(),
+      });
+      const geometry = (type: Binary | LargeBinary, crs: string) =>
+        new Field(
+          "geom",
+          type,
+          true,
+          new Map([
+            ["ARROW:extension:name", "geoarrow.wkb"],
+            ["ARROW:extension:metadata", JSON.stringify({ crs })],
+          ]),
+        );
+      const target = geometry(new LargeBinary(), "EPSG:4326");
+      const input = (field: Field<Binary | LargeBinary>, text: string) => {
+        const point = Buffer.alloc(21);
+        point[0] = 1; // Little endian WKB.
+        point.writeUInt32LE(1, 1); // Point.
+        return new Table(new Schema([base.fields[0], base.fields[1], field]), {
+          id: pinnedVectorFromArray([1], new Int32()),
+          text: pinnedVectorFromArray([text], new Utf8()),
+          geom: pinnedVectorFromArray([point], field.type),
+        });
+      };
+      const schema = new Schema([...base.fields, target], base.metadata);
+      const conflict = input(geometry(new Binary(), "EPSG:3857"), "conflict");
+      const matching = input(target, "valid");
+      const db = await connect(tmpDir.name);
+      const error = /conflicting Arrow extension for field 'geom'/;
+
+      if (operation === "createTable") {
+        await expect(
+          db.createTable("points", conflict, { schema }),
+        ).rejects.toThrow(error);
+        expect(await db.tableNames()).not.toContain("points");
+        const table = await db.createTable("points", matching, { schema });
+        expect(await table.countRows()).toBe(1);
+      } else {
+        const table = await db.createEmptyTable("points", schema);
+        if (operation === "mergeInsert") {
+          await table.add(matching);
+          await expect(
+            table.mergeInsert("id").whenMatchedUpdateAll().execute(conflict),
+          ).rejects.toThrow(error);
+          const reopened = await db.openTable("points");
+          expect(
+            (await reopened.query().toArray()).map((row) => row.text),
+          ).toEqual(["valid"]);
+        } else {
+          await expect(table.add(conflict)).rejects.toThrow(error);
+          expect(await (await db.openTable("points")).countRows()).toBe(0);
+          await table.add(matching);
+          expect(await table.countRows()).toBe(1);
+        }
+      }
+    },
+  );
 
   it("should be able to create a table with an embedding function", async () => {
     class MockEmbeddingFunction extends EmbeddingFunction<string> {

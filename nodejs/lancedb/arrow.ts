@@ -56,6 +56,7 @@ import {
   getRegistry,
   parseEmbeddingMetadata,
 } from "./embedding/registry";
+import { validateArrowExtensionSchemas } from "./native";
 import {
   sanitizeField,
   sanitizeSchema,
@@ -614,6 +615,20 @@ function checkNestedFixedSizeLists(
   }
 }
 
+/** A valid value of the type, for a row that is only added to be dropped again. */
+function fillerValue(type: DataType): unknown {
+  if (isFixedSizeList(type)) {
+    return new Array(type.listSize).fill(fillerValue(type.children[0].type));
+  }
+  if (isInt(type)) {
+    return type.bitWidth === 64 ? BigInt(0) : 0;
+  }
+  if (isFloat(type)) {
+    return 0;
+  }
+  return isBool(type) ? false : null;
+}
+
 function vectorFromArray(
   // biome-ignore lint/suspicious/noExplicitAny: skip
   data: any,
@@ -650,6 +665,14 @@ function vectorFromArray(
         builder.append(value);
       }
       return builder.finish().toVector();
+    }
+    if (isFixedSizeList(type) && data.length > 0 && data.at(-1) == null) {
+      // The same issue as for the floats above: before version 20, Arrow leaves
+      // out the child values of null rows at the end.
+      return badVectorFromArray([...data, fillerValue(type)], type).slice(
+        0,
+        data.length,
+      );
     }
     return badVectorFromArray(data, type);
   }
@@ -729,8 +752,8 @@ export class MakeArrowTableOptions {
  * A `Date` is rounded down to the unit of its timestamp column, including dates
  * before 1970.  For example, a column in seconds drops the milliseconds.
  *
- * Integer columns of any width accept both `number` and `bigint` values, also inside
- * lists, maps and structs.
+ * Integer, time and duration columns of any width accept both `number` and
+ * `bigint` values, also inside lists, maps and structs.
  *
  * If a schema is not provided then the types will be inferred and the field order
  * will be controlled by the order of properties in the first record.  If a type
@@ -1416,17 +1439,34 @@ function makeTimestampListVector(
 }
 
 /**
+ * The bit width of the integers that store a value of `type`, for integer,
+ * time and duration types; undefined for other types.
+ */
+function integerBitWidth(type: DataType): number | undefined {
+  if (DataType.isInt(type) || DataType.isTime(type)) {
+    return type.bitWidth;
+  }
+  if (DataType.isDuration(type)) {
+    return 64;
+  }
+  return undefined;
+}
+
+/**
  * Returns a function that converts the integers in a value of type `type` to
  * the JS type Arrow's builder needs: bigint for 64-bit columns and number for
- * the others.  Integers inside lists, maps and structs are included.
+ * the others.  Time and duration columns are stored as integers, so they are
+ * converted the same way.  Integers inside lists, maps and structs are
+ * included.
  *
  * Returns undefined when the type holds no integers.
  */
 function integerConverter(
   type: DataType,
 ): ((value: unknown) => unknown) | undefined {
-  if (DataType.isInt(type)) {
-    return type.bitWidth === 64
+  const bitWidth = integerBitWidth(type);
+  if (bitWidth !== undefined) {
+    return bitWidth === 64
       ? // wrap in BigInt to avoid bug: https://github.com/apache/arrow/issues/40051
         (value) => (typeof value === "number" ? BigInt(value) : value)
       : // Similarly, bigint isn't supported for 16 or 32-bit ints.
@@ -1678,7 +1718,20 @@ async function applyEmbeddings<T>(
   schema?: SchemaLike,
 ): Promise<ArrowTable> {
   if (schema !== undefined && schema !== null) {
-    schema = sanitizeSchema(schema);
+    const target = sanitizeSchema(schema);
+    schema = target;
+    if (target.metadata.has("embedding_functions") || embeddings != null) {
+      const schemaBuffer = (value: Schema): Buffer =>
+        bufferView(
+          RecordBatchFileWriter.writeAll(new ArrowTable(value)).toUint8Array(
+            true,
+          ),
+        );
+      validateArrowExtensionSchemas(
+        schemaBuffer(table.schema),
+        schemaBuffer(target),
+      );
+    }
   }
   if (schema?.metadata.has("embedding_functions")) {
     return applyEmbeddingsFromMetadata(table, schema! as Schema);
@@ -2517,13 +2570,27 @@ function alignTableToSchema(
   );
   const fields: Field[] = [];
   const columns: Record<string, Vector> = {};
+  const sourceFields = new Map(
+    table.schema.fields.map((field) => [field.name, field]),
+  );
 
   for (const field of targetSchema.fields) {
     const existing = table.getChild(field.name);
     if (existing === null && embedded.has(field.name)) {
       continue;
     }
-    fields.push(field);
+    const sourceField = sourceFields.get(field.name);
+    // Keep the input declaration until applyEmbeddings can validate it.
+    fields.push(
+      sourceField === undefined
+        ? field
+        : new Field(
+            field.name,
+            field.type,
+            field.nullable,
+            sourceField.metadata,
+          ),
+    );
     columns[field.name] = existing ?? createNullVector(field, table.numRows);
   }
 

@@ -938,4 +938,52 @@ describe("connectNamespace", () => {
     });
     await expect(db.createNamespace(["mixed"])).rejects.toThrow();
   });
+
+  it("keeps omitted newNamespacePath in source namespace and moves explicit [] to root", async () => {
+    const defaultDir = tmp.dirSync({ unsafeCleanup: true });
+    try {
+      const defaultDb = await connectNamespace("dir", {
+        root: defaultDir.name,
+      });
+      await defaultDb.createNamespace(["test_ns"]);
+      await defaultDb.createTable("src", [{ id: 1 }], ["test_ns"]);
+      await defaultDb.renameTable("src", "dst", {
+        namespacePath: ["test_ns"],
+      });
+      await expect(defaultDb.tableNames(["test_ns"])).resolves.toEqual(["dst"]);
+      await expect(defaultDb.tableNames()).resolves.toEqual([]);
+    } finally {
+      defaultDir.removeCallback();
+    }
+
+    const manifestDir = tmp.dirSync({ unsafeCleanup: true });
+    try {
+      const db = await connectNamespace("dir", {
+        root: manifestDir.name,
+        extraProperties: {
+          // biome-ignore lint/style/useNamingConvention: backend property key
+          manifest_enabled: "true",
+          // biome-ignore lint/style/useNamingConvention: backend property key
+          dir_listing_enabled: "false",
+        },
+      });
+      await db.createNamespace(["test_ns"]);
+      await db.createTable("src", [{ id: 1 }], ["test_ns"]);
+
+      await db.renameTable("src", "in_place", {
+        namespacePath: ["test_ns"],
+      });
+      await expect(db.tableNames(["test_ns"])).resolves.toEqual(["in_place"]);
+      await expect(db.tableNames()).resolves.toEqual([]);
+
+      await db.renameTable("in_place", "moved_root", {
+        namespacePath: ["test_ns"],
+        newNamespacePath: [],
+      });
+      await expect(db.tableNames(["test_ns"])).resolves.toEqual([]);
+      await expect(db.tableNames()).resolves.toEqual(["moved_root"]);
+    } finally {
+      manifestDir.removeCallback();
+    }
+  });
 });

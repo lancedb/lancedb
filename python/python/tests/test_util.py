@@ -275,6 +275,29 @@ def test_value_to_sql_time_and_timedelta(tmp_path):
         assert table.search().where(where).to_arrow()["id"].to_pylist() == [1]
 
 
+def test_value_to_sql_set(tmp_path):
+    from lancedb.pydantic import LanceModel
+
+    # Sets are written as sorted lists, like a LanceModel set field.
+    assert value_to_sql({3, 1, 2}) == "[1, 2, 3]"
+    assert value_to_sql(frozenset({"b", "a"})) == "['a', 'b']"
+    assert value_to_sql(set()) == "[]"
+
+    class Item(LanceModel):
+        id: int
+        tags: set[str]
+        codes: frozenset[int]
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("test", schema=Item)
+    table.add([Item(id=1, tags={"a"}, codes=frozenset({1}))])
+    table.update(where="id = 1", values={"tags": {"z", "y"}, "codes": frozenset()})
+    assert table.to_arrow().to_pylist() == [{"id": 1, "tags": ["y", "z"], "codes": []}]
+    assert table.search().to_pydantic(Item) == [
+        Item(id=1, tags={"y", "z"}, codes=frozenset())
+    ]
+
+
 @pytest.mark.parametrize(
     "value,count,unit",
     [
@@ -645,6 +668,208 @@ def generated_vector_schema(monkeypatch):
         )
 
     return make_schema
+
+
+@pytest.mark.parametrize(
+    "input_type", [pa.list_(pa.int64()), pa.list_(pa.uint8(), 3)], ids=str
+)
+@pytest.mark.parametrize("operation", ["create", "append"])
+def test_generated_embeddings_keep_fractions_in_integer_batches(
+    mem_db, generated_vector_schema, input_type: pa.DataType, operation: str
+) -> None:
+    embedding = [0.25, -0.5, 0.75]
+    schema = generated_vector_schema(pa.list_(pa.float32(), 3), [embedding])
+    rows = pa.table(
+        {
+            "text": ["manual", "new"],
+            "vector": pa.array([[1, 0, 0], None], type=input_type),
+        }
+    )
+    # The second batch has only null vectors but retains the first batch's type.
+    reader = rows.to_reader(max_chunksize=1)
+    if operation == "create":
+        table = mem_db.create_table("docs", reader, schema=schema)
+    else:
+        table = mem_db.create_table("docs", schema=schema)
+        table.add(reader)
+
+    assert table.to_arrow()["vector"].to_pylist() == [[1.0, 0.0, 0.0], embedding]
+
+
+@pytest.mark.parametrize(
+    ("vector_type", "input_type", "rows_data", "slice_args", "expected"),
+    [
+        (
+            pa.list_(pa.float32(), 3),
+            pa.list_(pa.int64(), 3),
+            [[16777217, 0, 0], [1, 0, 0]],
+            (1,),
+            [[1.0, 0.0, 0.0]],
+        ),
+        (
+            pa.list_(pa.float32(), 3),
+            pa.list_(pa.int64(), 3),
+            [[1, 0, 0], [16777217, 0, 0]],
+            (0, 1),
+            [[1.0, 0.0, 0.0]],
+        ),
+        (
+            pa.list_(pa.float32(), 3),
+            pa.list_(pa.int64()),
+            [[16777217, 0, 0], [1, 0, 0]],
+            (1,),
+            [[1.0, 0.0, 0.0]],
+        ),
+        (
+            pa.list_(pa.list_(pa.float32(), 3)),
+            pa.list_(pa.list_(pa.int64(), 3)),
+            [[[16777217, 0, 0]], [[1, 0, 0]]],
+            (1,),
+            [[[1.0, 0.0, 0.0]]],
+        ),
+    ],
+    ids=["fsl_head_slice", "fsl_tail_slice", "list_head_slice", "multivector_slice"],
+)
+def test_append_vector_columns_casts_only_logical_slice(
+    generated_vector_schema,
+    vector_type: pa.DataType,
+    input_type: pa.DataType,
+    rows_data: list,
+    slice_args: tuple[int, ...],
+    expected: list,
+) -> None:
+    schema = generated_vector_schema(vector_type, [[0.25, -0.5, 0.75]])
+    table = pa.table(
+        {
+            "text": ["a", "b"],
+            "vector": pa.array(rows_data, type=input_type),
+        }
+    ).slice(*slice_args)
+
+    output = _append_vector_columns(table.to_reader(), schema).read_all()
+
+    assert output["vector"].to_pylist() == expected
+
+
+def test_append_vector_columns_ignores_masked_null_out_of_range_ints(
+    generated_vector_schema,
+) -> None:
+    schema = generated_vector_schema(pa.list_(pa.float32(), 3), [[0.25, -0.5, 0.75]])
+    vectors = pa.FixedSizeListArray.from_arrays(
+        pa.array([16777217, 0, 0, 1, 0, 0], type=pa.int64()),
+        3,
+        mask=pa.array([True, False]),
+    )
+    table = pa.table({"text": ["null_row", "valid_row"], "vector": vectors})
+
+    output = _append_vector_columns(table.to_reader(), schema).read_all()
+
+    assert output["vector"].to_pylist() == [None, [1.0, 0.0, 0.0]]
+
+
+@pytest.mark.parametrize(
+    ("vector_type", "input_type", "rows_data"),
+    [
+        (
+            pa.list_(pa.float32(), 3),
+            pa.list_(pa.int64(), 3),
+            [[1, 0, 0], [16777217, 0, 0]],
+        ),
+        (
+            pa.list_(pa.float32(), 3),
+            pa.list_(pa.int64()),
+            [[1, 0, 0], [16777217, 0, 0]],
+        ),
+        (
+            pa.list_(pa.list_(pa.float32(), 3)),
+            pa.list_(pa.list_(pa.int64(), 3)),
+            [[[1, 0, 0]], [[16777217, 0, 0]]],
+        ),
+    ],
+    ids=["fsl", "list", "multivector"],
+)
+def test_append_vector_columns_rejects_selected_out_of_range_ints(
+    generated_vector_schema,
+    vector_type: pa.DataType,
+    input_type: pa.DataType,
+    rows_data: list,
+) -> None:
+    schema = generated_vector_schema(vector_type, [[0.25, -0.5, 0.75]])
+    table = pa.table(
+        {
+            "text": ["ok", "overflow"],
+            "vector": pa.array(rows_data, type=input_type),
+        }
+    ).slice(1)
+
+    with pytest.raises(pa.ArrowInvalid):
+        _append_vector_columns(table.to_reader(), schema).read_all()
+
+
+def test_sliced_integer_vector_batches_end_to_end(
+    mem_db, generated_vector_schema
+) -> None:
+    embedding = [0.25, -0.5, 0.75]
+    schema = generated_vector_schema(pa.list_(pa.float32(), 3), [embedding])
+    rows = pa.table(
+        {
+            "text": ["dropped", "manual", "new"],
+            "vector": pa.array(
+                [[16777217, 0, 0], [1, 0, 0], None], type=pa.list_(pa.int64(), 3)
+            ),
+        }
+    ).slice(1)
+
+    table = mem_db.create_table("docs", rows.to_reader(max_chunksize=1), schema=schema)
+
+    assert table.to_arrow()["vector"].to_pylist() == [[1.0, 0.0, 0.0], embedding]
+
+
+@pytest.mark.parametrize("slice_offset", [0, 500], ids=["head_zero", "mid_slice"])
+def test_append_vector_columns_bounds_converted_child_buffer(
+    generated_vector_schema, slice_offset: int
+) -> None:
+    n, d, batch_size = 2000, 16, 10
+    schema = generated_vector_schema(pa.list_(pa.float32(), d), [[0.5] * d])
+    vectors = pa.FixedSizeListArray.from_arrays(
+        pa.array(np.ones(n * d, dtype=np.int64)), d
+    )
+    sliced = pa.table({"text": ["provided"] * n, "vector": vectors}).slice(
+        slice_offset, batch_size
+    )
+
+    output = _append_vector_columns(sliced.to_reader(), schema).read_next_batch()[
+        "vector"
+    ]
+
+    assert len(output) == batch_size
+    assert len(output.values) == batch_size * d
+    assert output.values.buffers()[1].size == batch_size * d * 4
+
+
+def test_append_vector_columns_bounds_multivector_child_buffer(
+    generated_vector_schema,
+) -> None:
+    n, tokens_per_row, d, batch_size = 1000, 2, 8, 10
+    schema = generated_vector_schema(pa.list_(pa.list_(pa.float32(), d)), [[[0.5] * d]])
+    inner = pa.FixedSizeListArray.from_arrays(
+        pa.array(np.ones(n * tokens_per_row * d, dtype=np.int64)), d
+    )
+    offsets = pa.array(
+        np.arange(0, n * tokens_per_row + 1, tokens_per_row, dtype=np.int32)
+    )
+    vectors = pa.ListArray.from_arrays(offsets, inner)
+    sliced = pa.table({"text": ["provided"] * n, "vector": vectors}).slice(
+        250, batch_size
+    )
+
+    output = _append_vector_columns(sliced.to_reader(), schema).read_next_batch()[
+        "vector"
+    ]
+
+    assert len(output) == batch_size
+    assert len(output.values) == batch_size * tokens_per_row
+    assert output.values.values.buffers()[1].size == batch_size * tokens_per_row * d * 4
 
 
 @pytest.mark.parametrize("outer_list", [pa.list_, pa.large_list])
@@ -1073,6 +1298,49 @@ def test_into_pyarrow_table(data):
     expected = pa.table({"a": [1], "b": [2]})
     output = _into_pyarrow_reader(data()).read_all()
     assert output == expected
+
+
+@pytest.mark.parametrize(
+    "batches",
+    [
+        [[{"id": 1, "count": 10}], [{"count": 20, "id": 2}]],
+        [
+            pa.record_batch({"id": [1], "count": [10]}),
+            pa.record_batch({"count": [20], "id": pa.array([2], pa.int32())}),
+        ],
+    ],
+    ids=["rows", "record_batches_with_cast"],
+)
+def test_iterator_reordered_columns(mem_db, batches):
+    table = mem_db.create_table("items", data=iter(batches))
+
+    assert table.to_arrow().to_pylist() == [
+        {"id": 1, "count": 10},
+        {"id": 2, "count": 20},
+    ]
+
+
+def test_iterator_reordered_struct_fields():
+    first = pa.record_batch({"x": [1], "y": [10]})
+    second = pa.record_batch({"y": [20], "x": [2]})
+    batches = (
+        pa.record_batch({"point": batch.to_struct_array()}) for batch in (first, second)
+    )
+
+    with pytest.raises(ValueError, match="does not match the schema of other batches"):
+        list(_into_pyarrow_reader(batches))
+
+
+@pytest.mark.parametrize("nullable", [True, False])
+def test_iterator_struct_child_nullability(mem_db, nullable):
+    def batch(value, nullable):
+        point = pa.struct([pa.field("x", pa.int64(), nullable=nullable)])
+        return pa.record_batch({"point": pa.array([{"x": value}], type=point)})
+
+    batches = iter([batch(1, nullable), batch(2, not nullable)])
+    table = mem_db.create_table("points", data=batches)
+
+    assert table.to_arrow().to_pylist() == [{"point": {"x": 1}}, {"point": {"x": 2}}]
 
 
 @pytest.mark.parametrize("data", ["score", ""])
