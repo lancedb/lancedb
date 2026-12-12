@@ -130,6 +130,9 @@ impl ListingDatabaseOptions {
 
 impl DatabaseOptions for ListingDatabaseOptions {
     fn serialize_into_map(&self, map: &mut HashMap<String, String>) {
+        for (key, value) in &self.storage_options {
+            map.insert(key.clone(), value.clone());
+        }
         if let Some(storage_version) = &self.new_table_config.data_storage_version {
             map.insert(
                 OPT_NEW_TABLE_STORAGE_VERSION.to_string(),
@@ -3664,6 +3667,52 @@ mod tests {
         assert_eq!(
             serialized.get(OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS),
             Some(&"true".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_listing_database_options_serializes_storage_options() {
+        let opts = ListingDatabaseOptions::builder()
+            .storage_option("timeout", "30s")
+            .storage_options([("allow_http", "true")])
+            .enable_v2_manifest_paths(true)
+            .build();
+
+        let mut serialized = HashMap::new();
+        opts.serialize_into_map(&mut serialized);
+        assert_eq!(serialized.get("timeout").map(String::as_str), Some("30s"));
+        assert_eq!(
+            serialized.get("allow_http").map(String::as_str),
+            Some("true")
+        );
+
+        let parsed = ListingDatabaseOptions::parse_from_map(&serialized).unwrap();
+        assert_eq!(
+            parsed.storage_options.get("timeout").map(String::as_str),
+            Some("30s")
+        );
+        assert_eq!(
+            parsed.storage_options.get("allow_http").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(parsed.new_table_config.enable_v2_manifest_paths, Some(true));
+
+        // End-to-end via connect(...).database_options(&opts)
+        let db = crate::connect("memory://")
+            .database_options(&opts)
+            .execute()
+            .await
+            .unwrap();
+        let batch = arrow_array::record_batch!(("id", Int32, [1, 2])).unwrap();
+        let table = db.create_table("tbl", batch).execute().await.unwrap();
+        let inherited = table
+            .initial_storage_options()
+            .await
+            .expect("storage options passed via database_options should be inherited by tables");
+        assert_eq!(inherited.get("timeout").map(String::as_str), Some("30s"));
+        assert_eq!(
+            inherited.get("allow_http").map(String::as_str),
+            Some("true")
         );
     }
 
