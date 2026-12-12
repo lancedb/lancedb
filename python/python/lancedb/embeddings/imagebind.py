@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+from collections import defaultdict
 from functools import cached_property
 from typing import List, Optional, Union
 
@@ -128,24 +129,36 @@ class ImageBindEmbeddings(EmbeddingFunction):
     ) -> List[Optional[np.ndarray]]:
         """
         Get the embeddings for the given sourcefield column in the pydantic model.
+        Batch inputs by modality and return embeddings in source order.
         Null rows get a null embedding.
         """
         source = self.sanitize_input(source)
-        valid = [value for value in source if value is not None]
-        if not valid:
-            return [None] * len(source)
+        indices_by_modality: dict[str, list[int]] = defaultdict(list)
+        for i, value in enumerate(source):
+            if value is None:
+                continue
+            lower_value = value.lower()
+            if lower_value.endswith(self._audio_extensions):
+                modality = "audio"
+            elif lower_value.endswith(self._image_extensions):
+                modality = "image"
+            else:
+                modality = "text"
+            indices_by_modality[modality].append(i)
 
-        if valid[0].lower().endswith(self._audio_extensions):
-            embeddings = self.generate_audio_embeddings(valid)
-        elif valid[0].lower().endswith(self._image_extensions):
-            embeddings = self.generate_image_embeddings(valid)
-        else:
-            embeddings = self.generate_text_embeddings(valid)
-
-        # The generate_* methods squeeze the result, so a single row comes back
-        # as one flat vector.
-        rows = iter(embeddings.reshape(len(valid), -1))
-        return [None if value is None else next(rows) for value in source]
+        embeddings: List[Optional[np.ndarray]] = [None] * len(source)
+        for modality, indices in indices_by_modality.items():
+            values = [source[i] for i in indices]
+            if modality == "audio":
+                vectors = self.generate_audio_embeddings(values)
+            elif modality == "image":
+                vectors = self.generate_image_embeddings(values)
+            else:
+                vectors = self.generate_text_embeddings(values)
+            # The encoder squeezes a single row into one flat vector.
+            for i, vector in zip(indices, vectors.reshape(len(indices), -1)):
+                embeddings[i] = vector
+        return embeddings
 
     def sanitize_input(
         self, input: Union[IMAGES, AUDIO]
