@@ -1096,7 +1096,13 @@ impl PreparedDeclaration {
             .iter()
             .map(|f| f.as_ref().clone())
             .collect();
-        fields.push(without_declarations(&field.with_name(name.clone())));
+        let mut field = without_declarations(&field.with_name(name.clone()));
+        // Match plan(): only top-level column projections preserve source
+        // nullability; nested field access is always nullable.
+        if source_column.contains('.') {
+            field = field.with_nullable(true);
+        }
+        fields.push(field);
         self.definition.projections.push(ViewProjection {
             output: name.clone(),
             expression: source_column
@@ -3077,5 +3083,98 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(views, vec!["from_input_column".to_string()]);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn input_column_nested_non_nullable_leaf_refreshes() {
+        use arrow_array::{Int32Array, RecordBatch, StructArray};
+        use arrow_buffer::NullBuffer;
+        use arrow_schema::Fields;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let meta_fields = Fields::from(vec![ArrowField::new("age", DataType::Int32, false)]);
+        let opt_meta_fields = Fields::from(vec![ArrowField::new("score", DataType::Int32, false)]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("code", DataType::Int32, false),
+            ArrowField::new("meta", DataType::Struct(meta_fields.clone()), false),
+            ArrowField::new("opt_meta", DataType::Struct(opt_meta_fields.clone()), true),
+        ]));
+        let meta = StructArray::try_new(
+            meta_fields,
+            vec![Arc::new(Int32Array::from(vec![10, 20]))],
+            None,
+        )
+        .unwrap();
+        let opt_meta = StructArray::try_new(
+            opt_meta_fields,
+            vec![Arc::new(Int32Array::from(vec![100, 200]))],
+            Some(NullBuffer::from(vec![true, false])),
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![7, 8])),
+                Arc::new(meta),
+                Arc::new(opt_meta),
+            ],
+        )
+        .unwrap();
+        let source = conn.create_table("src", batch).execute().await.unwrap();
+
+        let mut prepared =
+            prepare_declaration(&source, Some(&[("id".into(), "id".into())]), None, None)
+                .await
+                .unwrap();
+        let code_col = prepared.input_column("code").unwrap();
+        let age_col = prepared.input_column("meta.age").unwrap();
+        let score_col = prepared.input_column("opt_meta.score").unwrap();
+        assert!(
+            !prepared
+                .schema()
+                .field_with_name(&code_col)
+                .unwrap()
+                .is_nullable(),
+            "top-level non-nullable input_column should preserve non-nullability"
+        );
+        assert!(
+            prepared
+                .schema()
+                .field_with_name(&age_col)
+                .unwrap()
+                .is_nullable(),
+            "nested input_column projection must match plan()'s nullable schema"
+        );
+        assert!(
+            prepared
+                .schema()
+                .field_with_name(&score_col)
+                .unwrap()
+                .is_nullable(),
+            "nested input_column under nullable struct must be nullable"
+        );
+        let view = prepared.create("v").await.unwrap();
+        view.refresh().execute().await.unwrap();
+        assert_eq!(view.table().count_rows(None).await.unwrap(), 2);
+        assert_eq!(
+            view.table()
+                .count_rows(Some(format!("{age_col} = 20")))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            view.table()
+                .count_rows(Some(format!("{score_col} IS NULL")))
+                .await
+                .unwrap(),
+            1
+        );
     }
 }
