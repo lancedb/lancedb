@@ -105,6 +105,7 @@ def test_http_conflict_error_preserves_reason_and_metadata(error_code):
         ("not_found", "secret", 404, SecretNotFoundError),
         ("not_found", "function", 404, FunctionNotFoundError),
         ("not_found", "namespace", 404, NamespaceNotFoundError),
+        ("not_found", "table", 404, TableNotFoundError),
         ("already_exists", "secret", 409, AlreadyExistsError),
     ],
 )
@@ -157,6 +158,24 @@ def test_http_error_without_known_structured_fields_stays_generic(
     assert type(err) is HttpError
     assert err.error_code == error_code
     assert err.resource_kind == resource_kind
+
+
+@pytest.mark.parametrize("status_code", [None, 400, 500, 503])
+def test_http_error_table_not_found_requires_404(status_code):
+    err = HttpError(
+        "temporarily unavailable",
+        "req-server",
+        status_code,
+        "not_found",
+        "table",
+        "my_table",
+        [],
+    )
+
+    assert type(err) is HttpError
+    assert not isinstance(err, TableNotFoundError)
+    assert err.status_code == status_code
+    assert err.resource_kind == "table"
 
 
 @pytest.mark.parametrize(

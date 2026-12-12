@@ -1376,9 +1376,9 @@ would be returned again.
 SQL response failures raise `SqlError`, retaining the numeric `grpc_code` and
 `request_id`. Servers that report a recognized `x-lancedb-error-code` select a
 specific input-error subclass. HTTP failures use the corresponding `HttpError`
-subclass. Missing metadata stays absent; diagnostic text is never used to guess
-the error type. An Internal or Unavailable response remains a server failure,
-even if its message or metadata resembles an input error.
+subclass. Missing metadata stays absent, and diagnostic text never selects an
+input-error subclass. An Internal or Unavailable response remains a server
+failure, even if its message or metadata resembles an input error.
 
 For errors that can arrive over either transport, catch the shared input type:
 
@@ -1397,6 +1397,39 @@ except (HttpError, SqlError) as error:
 `ReferenceNotFoundError` identifies a missing branch or table reference. Table
 errors are `TableNotFoundError` for HTTP and `SqlTableNotFoundError` for SQL;
 both remain compatible with `lance_namespace.errors.TableNotFoundError`.
+
+An HTTP 404 from a table operation does not always mean the table is missing:
+
+| Cause | Exception |
+| --- | --- |
+| Missing table, or a 404 that does not identify what is missing | `TableNotFoundError` |
+| Missing tag, branch or version, reported with the `reference_not_found` error code | `ReferenceNotFoundError` |
+| Missing tag, branch or version, reported only in the message by an older server | `HttpError` |
+| The server does not provide the endpoint | `NotImplementedError` |
+
+Without an error code, the 404 message is used only to tell these causes apart.
+Branch delete, diff and cherry-pick treat an empty 404 as a missing branch and
+raise `HttpError`.
+Plain `HttpError` is not a `ValueError`, unlike `TableNotFoundError` and
+`ReferenceNotFoundError`, so catch `HttpError` to cover every missing resource.
+`NotImplementedError` is not an `HttpError` and needs its own handler:
+
+```python
+from lancedb.remote.errors import HttpError, TableNotFoundError
+
+try:
+    version = table.tags.get_version("release")
+except TableNotFoundError:
+    print("the table does not exist")
+except HttpError as error:
+    print("lookup failed:", error.status_code, error)
+except NotImplementedError:
+    print("this server does not support tags")
+```
+
+In LanceDB Embedded, `table.checkout(tag)` raises
+`lancedb.exceptions.ReferenceNotFoundError`, a `ValueError`, when the tag does
+not exist.
 
 A background SQL job still raises `JobFailedError`. Its `__cause__` is the typed
 `SqlError` when available, and both carry the current `request_id` and original

@@ -153,10 +153,15 @@ def _http_error_class(
         return ConflictError
     if error_code != "not_found" or resource_kind is None:
         return None
+    # Callers pick missing-table recovery from TableNotFoundError, so a server
+    # failure that carries not_found metadata must stay a plain HttpError.
+    if resource_kind == "table" and status_code != 404:
+        return None
     return {
         "secret": SecretNotFoundError,
         "function": FunctionNotFoundError,
         "namespace": NamespaceNotFoundError,
+        "table": TableNotFoundError,
     }.get(resource_kind)
 
 

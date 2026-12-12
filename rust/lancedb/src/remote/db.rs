@@ -24,7 +24,7 @@ use crate::database::{
     ExecuteQueryRequest, JobInfo, JobListFilter, OpenTableRequest, ReadConsistency,
     TableNamesRequest,
 };
-use crate::error::Result;
+use crate::error::{HttpErrorSource, RemoteErrorMetadata, Result};
 use crate::function::{
     FunctionRegistrationRequest, FunctionResultStability, FunctionVersion, GpuClass,
 };
@@ -1687,10 +1687,15 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
         let (request_id, rsp) = self.client.send(req).await?;
 
         let status = rsp.status();
-        if status != StatusCode::OK {
+        if !status.is_success() {
+            let metadata = RemoteErrorMetadata::from_headers(rsp.headers());
             let body = rsp.text().await.err_to_http(request_id.clone())?;
             return Err(crate::Error::Http {
-                source: format!("Failed to clone table: {}", body).into(),
+                source: Box::new(HttpErrorSource::new(
+                    format!("Failed to clone table: {}", body),
+                    Some(&body),
+                    metadata,
+                )),
                 request_id,
                 status_code: Some(status),
             });
@@ -4046,6 +4051,31 @@ mod tests {
         } else {
             panic!("Expected HTTP error");
         }
+    }
+
+    #[tokio::test]
+    async fn test_clone_table_preserves_remote_error_metadata() {
+        let conn = Connection::new_with_handler(|_| {
+            http::Response::builder()
+                .status(404)
+                .header("x-lancedb-error-code", "reference_not_found")
+                .body(r#"{"code":4,"error":"tag v1 does not exist"}"#)
+                .unwrap()
+        });
+
+        let err = conn
+            .clone_table("cloned_table", "s3://bucket/source_table")
+            .source_tag("v1")
+            .execute()
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), Some(http::StatusCode::NOT_FOUND));
+        assert_eq!(
+            err.remote_error_metadata()
+                .and_then(|m| m.error_code.as_deref()),
+            Some("reference_not_found")
+        );
+        assert!(err.to_string().contains("tag v1 does not exist"), "{err}");
     }
 
     #[tokio::test]

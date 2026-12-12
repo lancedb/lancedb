@@ -10368,3 +10368,163 @@ async def test_remote_output_schema_preserves_http_error_without_bounds(sync_api
                 await table.query().output_schema()
             assert exc_info.value.status_code == 403
             assert exc_info.value.request_id == request_id_holder["request_id"]
+
+
+def test_remote_non_table_404_not_mapped_to_table_not_found():
+    from lancedb.remote.errors import ReferenceNotFoundError
+
+    def handler(request):
+        length = int(request.headers.get("Content-Length", 0))
+        raw = request.rfile.read(length)
+        if request.path == "/v1/table/t1/describe/":
+            body = json.loads(raw.decode() or "{}")
+            if body.get("version") == 999:
+                request.send_response(404)
+                request.send_header("Content-Type", "application/json")
+                request.end_headers()
+                request.wfile.write(
+                    json.dumps(
+                        {
+                            "code": 4,
+                            "error": (
+                                "Version not found error: "
+                                "version main:999 does not exist"
+                            ),
+                        }
+                    ).encode()
+                )
+                return
+            request.send_response(200)
+            request.send_header("Content-Type", "application/json")
+            request.end_headers()
+            request.wfile.write(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "schema": {
+                            "fields": [
+                                {
+                                    "name": "id",
+                                    "type": {"type": "int64"},
+                                    "nullable": False,
+                                }
+                            ]
+                        },
+                    }
+                ).encode()
+            )
+        elif request.path in (
+            "/v1/table/t1/tags/version/",
+            "/v1/table/t1/tags/delete/",
+        ):
+            request.send_response(404)
+            request.send_header("Content-Type", "application/json")
+            request.end_headers()
+            request.wfile.write(
+                json.dumps(
+                    {"code": 4, "error": "Not found: tag nope does not exist"}
+                ).encode()
+            )
+        elif request.path == "/v1/table/t1/tags/update/":
+            request.send_response(404)
+            request.send_header("Content-Type", "application/json")
+            request.send_header("x-lancedb-error-code", "reference_not_found")
+            request.end_headers()
+            request.wfile.write(
+                json.dumps({"code": 4, "error": "tag nope does not exist"}).encode()
+            )
+        elif request.path == "/v1/table/t1/tags/create/":
+            request.send_response(404)
+            request.send_header("Content-Type", "application/json")
+            request.end_headers()
+            request.wfile.write(
+                json.dumps(
+                    {
+                        "code": 4,
+                        "error": (
+                            "Version not found error: version main:99 does not exist"
+                        ),
+                    }
+                ).encode()
+            )
+        elif request.path == "/v1/table/t1/stats/":
+            request.send_response(404)
+            request.send_header("Content-Type", "application/json")
+            request.end_headers()
+            request.wfile.write(
+                json.dumps(
+                    {
+                        "code": 0,
+                        "error": "Route not found: POST /v1/table/t1/stats/",
+                    }
+                ).encode()
+            )
+        elif request.path in (
+            "/v1/table/t1/branches/delete/",
+            "/v1/table/t1/branches/diff/",
+            "/v1/table/t1/branches/cherry_pick/",
+        ):
+            request.send_response(404)
+            request.send_header("Content-Type", "application/json")
+            request.end_headers()
+            request.wfile.write(
+                json.dumps(
+                    {"code": 4, "error": "Not found: Branch b1 does not exist"}
+                ).encode()
+            )
+        elif request.path == "/v1/table/cloned/clone":
+            request.send_response(404)
+            request.send_header("Content-Type", "application/json")
+            request.send_header("x-lancedb-error-code", "reference_not_found")
+            request.end_headers()
+            request.wfile.write(
+                json.dumps({"code": 4, "error": "tag v1 does not exist"}).encode()
+            )
+        else:
+            request.send_response(404)
+            request.end_headers()
+
+    with mock_lancedb_connection(handler) as db:
+        table = db.open_table("t1")
+
+        for call in (
+            lambda: table.tags.get_version("nope"),
+            lambda: table.tags.delete("nope"),
+            lambda: table.checkout("nope"),
+        ):
+            with pytest.raises(HttpError, match="tag nope does not exist") as exc_info:
+                call()
+            assert not isinstance(exc_info.value, TableNotFoundError)
+            assert exc_info.value.status_code == 404
+
+        with pytest.raises(ReferenceNotFoundError, match="tag nope does not exist"):
+            table.tags.update("nope", 1)
+
+        with pytest.raises(
+            HttpError, match="version main:99 does not exist"
+        ) as exc_info:
+            table.tags.create("v9", 99)
+        assert not isinstance(exc_info.value, TableNotFoundError)
+
+        with pytest.raises(
+            HttpError, match="version main:999 does not exist"
+        ) as exc_info:
+            table.checkout(999)
+        assert not isinstance(exc_info.value, TableNotFoundError)
+        assert exc_info.value.status_code == 404
+
+        with pytest.raises(NotImplementedError, match="Route not found"):
+            table.stats()
+
+        for call in (
+            lambda: table.branches.delete("b1"),
+            lambda: table.branches.diff("b1"),
+            lambda: table.branches.cherry_pick("b1"),
+        ):
+            with pytest.raises(HttpError, match="Branch b1 does not exist") as exc_info:
+                call()
+            assert not isinstance(exc_info.value, TableNotFoundError)
+            assert exc_info.value.status_code == 404
+
+        with pytest.raises(ReferenceNotFoundError, match="tag v1 does not exist"):
+            db.clone_table("cloned", "s3://bucket/src", source_tag="v1")
