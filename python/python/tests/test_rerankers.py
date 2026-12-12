@@ -1641,6 +1641,42 @@ def test_linear_combination_single_side_preserves_null_scores(
         assert result.column_names == ["_rowid", "_relevance_score"]
 
 
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+@pytest.mark.parametrize("distance, score", [(None, 0.5), (0.5, None)])
+def test_linear_combination_preserves_null_scores_with_both_sides(
+    return_score, distance, score
+):
+    reranker = LinearCombinationReranker(
+        weight=0.25, fill=0.4, return_score=return_score
+    )
+    vector = pa.table(
+        {
+            "_rowid": [1, 2, 3, 4],
+            "_distance": pa.array([0.0, distance, 0.2, None], pa.float32()),
+        }
+    )
+    fts = pa.table(
+        {
+            "_rowid": [1, 2, 5, 6],
+            "_score": pa.array([0.0, score, 0.9, None], pa.float32()),
+        }
+    )
+
+    result = reranker.rerank_hybrid("query", vector, fts)
+
+    # A missing match gets the fill penalty, but an explicit null stays null.
+    assert result["_rowid"].to_pylist() == [5, 3, 1, 2, 4, 6]
+    relevance = result["_relevance_score"]
+    assert relevance.type == pa.float32()
+    assert relevance.to_pylist()[:3] == pytest.approx([0.825, 0.65, 0.25])
+    assert relevance.to_pylist()[3:] == [None, None, None]
+    if return_score == "all":
+        assert result["_distance"].to_pylist()[3:] == [distance, None, None]
+        assert result["_score"].to_pylist()[3:] == [score, None, None]
+    else:
+        assert result.column_names == ["_rowid", "_relevance_score"]
+
+
 @pytest.mark.parametrize("empty_side", ["vector", "fts"])
 def test_linear_combination_empty_side_scores_are_null(empty_side):
     """With return_score="all", the missing side's score column is null, not NaN."""

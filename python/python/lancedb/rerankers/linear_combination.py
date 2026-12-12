@@ -129,13 +129,18 @@ class LinearCombinationReranker(Reranker):
             # Convert vector distance to a relevance score in [0, 1] where
             # higher is better.  Missing vector entries are penalised with
             # `_invert_score(fill)` = 1 - fill (= 0.0 for the default fill=1).
-            vector_score = self._invert_score(result.get("_distance", fill))
+            distance = result.get("_distance", fill)
             # FTS scores (BM25) are already in a "higher = more relevant" space.
             # Missing FTS entries are penalised symmetrically: we use
             # `1 - fill` so that the same `fill` value drives both missing-vector
             # and missing-FTS penalties in the same direction.
             fts_score = result.get("_score", missing_fts_score)
-            relevance_scores.append(self._combine_score(vector_score, fts_score))
+            if distance is None or fts_score is None:
+                relevance_scores.append(None)
+                continue
+            relevance_scores.append(
+                self._combine_score(self._invert_score(distance), fts_score)
+            )
 
         tbl = pa.concat_tables(
             [vector_results, fts_results], **self._concat_tables_args
