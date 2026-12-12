@@ -587,8 +587,8 @@ impl ListingDatabase {
 
                 let write_store_wrapper = match mirrored_store {
                     Some(path) => {
-                        let mirrored_store = Arc::new(LocalFileSystem::new_with_prefix(path)?);
-                        let wrapper = MirroringObjectStoreWrapper::new(mirrored_store);
+                        let mirrored_store = LocalFileSystem::new_with_prefix(path)?;
+                        let wrapper = MirroringObjectStoreWrapper::new_local(mirrored_store);
                         Some(Arc::new(wrapper) as Arc<dyn WrappingObjectStore>)
                     }
                     None => None,
@@ -752,6 +752,15 @@ impl ListingDatabase {
             uri.push_str(&format!("?{}", query_string));
         }
         let commit_handler = commit_handler_from_url(&uri, &Some(object_store_params)).await?;
+        // Apply the write mirror to drops that Lance routes through the object
+        // store. Native local directory removal goes through Lance's filesystem path.
+        let drop_store = self.store_wrapper.as_ref().map(|wrapper| {
+            let mut store = self.object_store.as_ref().clone();
+            store.apply_wrapper(wrapper.as_ref());
+            store
+        });
+        let drop_store = drop_store.as_ref().unwrap_or(self.object_store.as_ref());
+
         // One name that cannot be dropped must not strand the names after it: a caller
         // dropping every table would otherwise be left with a partly dropped database that
         // the same call cannot finish. Every name is attempted and the first failure is
@@ -765,7 +774,7 @@ impl ListingDatabase {
             let dropped: Result<()> = async {
                 commit_handler.delete(&full_path).await?;
 
-                self.object_store
+                drop_store
                     .remove_dir_all(full_path.clone())
                     .await
                     .map_err(|err| match err {

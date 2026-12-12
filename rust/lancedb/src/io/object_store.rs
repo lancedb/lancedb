@@ -3,14 +3,14 @@
 
 //! A mirroring object store that mirror writes to a secondary object store
 
-use std::{fmt::Formatter, sync::Arc};
+use std::{fmt::Formatter, io::ErrorKind, sync::Arc};
 
 use futures::{StreamExt, TryFutureExt, stream::BoxStream};
 use lance::io::WrappingObjectStore;
 use object_store::{
     CopyOptions, Error, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
     ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
-    UploadPart, list::PaginatedListStore, path::Path,
+    UploadPart, list::PaginatedListStore, local::LocalFileSystem, path::Path,
 };
 
 use async_trait::async_trait;
@@ -19,6 +19,7 @@ use async_trait::async_trait;
 struct MirroringObjectStore {
     primary: Arc<dyn ObjectStore>,
     secondary: Arc<dyn ObjectStore>,
+    secondary_directories: Option<Arc<LocalFileSystem>>,
 }
 
 impl std::fmt::Display for MirroringObjectStore {
@@ -117,17 +118,22 @@ impl ObjectStore for MirroringObjectStore {
     ) -> BoxStream<'static, Result<Path>> {
         let primary = self.primary.clone();
         let secondary = self.secondary.clone();
+        let secondary_directories = self.secondary_directories.clone();
         locations
             .map(move |location| {
                 let primary = primary.clone();
                 let secondary = secondary.clone();
+                let secondary_directories = secondary_directories.clone();
                 async move {
                     let location = location?;
-                    if !location.primary_only() {
-                        match secondary.delete(&location).await {
-                            Err(Error::NotFound { .. }) | Ok(_) => {}
-                            Err(e) => return Err(e),
-                        }
+                    let secondary_result = match secondary_directories {
+                        Some(store) => remove_local_directory(&store, &location).await,
+                        None if !location.primary_only() => secondary.delete(&location).await,
+                        None => Ok(()),
+                    };
+                    match secondary_result {
+                        Err(Error::NotFound { .. }) | Ok(()) => {}
+                        Err(err) => return Err(err),
                     }
                     primary.delete(&location).await?;
                     Ok(location)
@@ -150,6 +156,25 @@ impl ObjectStore for MirroringObjectStore {
             }
             self.primary.copy_opts(from, to, options).await
         }
+    }
+}
+
+async fn remove_local_directory(store: &LocalFileSystem, location: &Path) -> Result<()> {
+    // Use a valid file name to map directory paths that may end in #<digits>.
+    let mut directory =
+        store.path_to_filesystem(&location.clone().join("__lancedb_directory__"))?;
+    directory.pop();
+    let Err(source) = tokio::fs::remove_dir(&directory).await else {
+        return Ok(());
+    };
+    match source.kind() {
+        // A same-stem file or children present only in the mirror can keep
+        // this path occupied after the primary's file deletions.
+        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::DirectoryNotEmpty => Ok(()),
+        _ => Err(Error::Generic {
+            store: "MirroringObjectStore",
+            source: Box::new(source),
+        }),
     }
 }
 
@@ -181,11 +206,24 @@ impl MultipartUpload for MirroringUpload {
 #[derive(Debug)]
 pub struct MirroringObjectStoreWrapper {
     secondary: Arc<dyn ObjectStore>,
+    local_secondary: Option<Arc<LocalFileSystem>>,
 }
 
 impl MirroringObjectStoreWrapper {
+    /// Mirror object writes and file deletes. Directory marker deletes go to the primary.
     pub fn new(secondary: Arc<dyn ObjectStore>) -> Self {
-        Self { secondary }
+        Self {
+            secondary,
+            local_secondary: None,
+        }
+    }
+
+    pub(crate) fn new_local(secondary: LocalFileSystem) -> Self {
+        let secondary = Arc::new(secondary);
+        Self {
+            secondary: secondary.clone(),
+            local_secondary: Some(secondary),
+        }
     }
 }
 
@@ -194,6 +232,23 @@ impl WrappingObjectStore for MirroringObjectStoreWrapper {
         Arc::new(MirroringObjectStore {
             primary,
             secondary: self.secondary.clone(),
+            secondary_directories: None,
+        })
+    }
+
+    fn wrap_directory_removal(
+        &self,
+        _store_prefix: &str,
+        directory_store: Arc<dyn ObjectStore>,
+    ) -> Arc<dyn ObjectStore> {
+        let Some(local_secondary) = &self.local_secondary else {
+            // An opaque secondary only exposes file deletes.
+            return directory_store;
+        };
+        Arc::new(MirroringObjectStore {
+            primary: directory_store,
+            secondary: self.secondary.clone(),
+            secondary_directories: Some(local_secondary.clone()),
         })
     }
 
@@ -214,7 +269,7 @@ mod test {
     use futures::TryStreamExt;
     use lance::{dataset::WriteParams, io::ObjectStoreParams};
     use lance_testing::datagen::{BatchGenerator, IncrementingInt32, RandomVector};
-    use object_store::{local::LocalFileSystem, memory::InMemory};
+    use object_store::memory::InMemory;
     use std::time::Duration;
     use tempfile;
 
@@ -287,10 +342,8 @@ mod test {
             Arc::new(LocalFileSystem::new_with_prefix(primary_dir.path()).unwrap());
         let secondary: Arc<dyn ObjectStore> =
             Arc::new(LocalFileSystem::new_with_prefix(secondary_dir.path()).unwrap());
-        let store = MirroringObjectStore {
-            primary: primary.clone(),
-            secondary: secondary.clone(),
-        };
+        let store =
+            MirroringObjectStoreWrapper::new(secondary.clone()).wrap("test", primary.clone());
         let staging = Path::from("_versions/1.manifest-staging");
         let finalized = Path::from("_versions/1.manifest");
 
@@ -325,10 +378,7 @@ mod test {
         let secondary: Arc<dyn ObjectStore> = Arc::new(EvictBeforeCopyStore {
             inner: secondary_inner.clone(),
         });
-        let store = MirroringObjectStore {
-            primary: primary.clone(),
-            secondary,
-        };
+        let store = MirroringObjectStoreWrapper::new(secondary).wrap("test", primary.clone());
         let staging = Path::from("_versions/1.manifest-staging");
         let finalized = Path::from("_versions/1.manifest");
 
@@ -358,18 +408,102 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_mirror_directory_removal() {
+        let secondary_root = tempfile::tempdir().unwrap();
+        let secondary = LocalFileSystem::new_with_prefix(secondary_root.path()).unwrap();
+        let wrapper = MirroringObjectStoreWrapper::new_local(secondary);
+        let primary = Arc::new(InMemory::new());
+        let files = wrapper.wrap("test", primary.clone());
+        let same_stem = Path::from("table.lance/same-stem");
+        files.put(&same_stem, "contents".into()).await.unwrap();
+
+        let empty = Path::parse("table.lance/empty#42").unwrap();
+        let empty_dir = secondary_root.path().join(empty.as_ref());
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let missing = Path::from("table.lance/missing");
+
+        // The primary directory view stores markers independently of file keys.
+        let primary_markers = Arc::new(InMemory::new());
+        let directories = wrapper.wrap_directory_removal("test", primary_markers.clone());
+        for directory in [&same_stem, &empty, &missing] {
+            primary_markers.put(directory, "".into()).await.unwrap();
+            directories.delete(directory).await.unwrap();
+            assert!(matches!(
+                primary_markers.head(directory).await,
+                Err(Error::NotFound { .. })
+            ));
+        }
+        assert!(!empty_dir.try_exists().unwrap());
+        let mirrored_file = secondary_root.path().join(same_stem.as_ref());
+        assert_eq!(std::fs::read(&mirrored_file).unwrap(), b"contents");
+        let primary_file = primary
+            .get(&same_stem)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(primary_file, "contents");
+
+        files.delete(&same_stem).await.unwrap();
+        assert!(!mirrored_file.try_exists().unwrap());
+        assert!(matches!(
+            primary.head(&same_stem).await,
+            Err(Error::NotFound { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_mirror_directory_removal_propagates_secondary_io_error() {
+        let secondary_root = tempfile::tempdir().unwrap();
+        let secondary = LocalFileSystem::new_with_prefix(secondary_root.path()).unwrap();
+        let wrapper = MirroringObjectStoreWrapper::new_local(secondary);
+        let primary_markers = Arc::new(InMemory::new());
+        let directories = wrapper.wrap_directory_removal("test", primary_markers.clone());
+        let marker = Path::from("loop/child");
+        primary_markers.put(&marker, "".into()).await.unwrap();
+        std::os::unix::fs::symlink("loop", secondary_root.path().join("loop")).unwrap();
+        let directory = secondary_root.path().join(marker.as_ref());
+        let expected_error = std::fs::remove_dir(&directory).unwrap_err();
+
+        let error = directories.delete(&marker).await.unwrap_err();
+        let Error::Generic { source, .. } = error else {
+            panic!("Unexpected directory removal error {error}");
+        };
+        let source = source.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(source.raw_os_error(), expected_error.raw_os_error());
+        primary_markers.head(&marker).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_mirror_directory_removal_with_opaque_secondary() {
+        let secondary = Arc::new(InMemory::new());
+        let wrapper = MirroringObjectStoreWrapper::new(secondary.clone());
+        let primary_markers = Arc::new(InMemory::new());
+        let directories = wrapper.wrap_directory_removal("test", primary_markers.clone());
+        let marker = Path::from("table.lance/same-stem");
+        primary_markers.put(&marker, "".into()).await.unwrap();
+        secondary.put(&marker, "contents".into()).await.unwrap();
+
+        directories.delete(&marker).await.unwrap();
+        assert!(matches!(
+            primary_markers.head(&marker).await,
+            Err(Error::NotFound { .. })
+        ));
+        secondary.head(&marker).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn test_e2e() {
         let dir1 = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
         let dir2 = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
 
         let secondary_store = LocalFileSystem::new_with_prefix(dir2.to_str().unwrap()).unwrap();
-        let object_store_wrapper = Arc::new(MirroringObjectStoreWrapper {
-            secondary: Arc::new(secondary_store),
-        });
+        let object_store_wrapper =
+            Arc::new(MirroringObjectStoreWrapper::new_local(secondary_store));
 
-        // Lance writes `file://` tables through LocalWriter, which skips object store
-        // wrappers. `file-object-store://` writes the same local files through the
-        // wrapped store.
+        // Exercise mirroring through Lance's object-backed filesystem provider.
         let db = connect(&format!("file-object-store://{}", dir1.display()))
             .execute()
             .await
