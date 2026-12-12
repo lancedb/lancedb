@@ -759,7 +759,11 @@ describe.each(arrowVersions)(
         ),
       ];
       for (const e of [Buffer.alloc(2), Buffer.alloc(6)]) {
-        for (const structValue of [new Map([["e", e]]), [e]]) {
+        // Arrow reads a Map subclass by property, not with get()
+        const MapRow = class extends Map {
+          e = e;
+        };
+        for (const structValue of [new Map([["e", e]]), [e], new MapRow()]) {
           const values = [[structValue], new Map([["k", structValue]])];
           for (const [i, type] of structTypes.entries()) {
             const rows = [{ id: 1, v: values[i] }];

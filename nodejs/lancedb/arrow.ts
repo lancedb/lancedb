@@ -650,16 +650,15 @@ function checkFixedSizeBinaryWidths(
       checkFixedSizeBinaryWidths(item, child, column, row);
     }
   } else if (DataType.isStruct(type)) {
-    // Read each field the way Arrow's struct setter does.
+    // Read each field the way Arrow's StructBuilder does: by position for an
+    // array, with get() only for a plain Map (a Map subclass is read by
+    // property, like any other object).
     for (const [index, child] of type.children.entries()) {
-      const field =
-        value instanceof Map
-          ? value.get(child.name)
-          : value instanceof Vector
-            ? value.get(index)
-            : Array.isArray(value)
-              ? value[index]
-              : (value as Record<string, unknown>)[child.name];
+      const field = Array.isArray(value)
+        ? value[index]
+        : value.constructor === Map
+          ? (value as Map<string, unknown>).get(child.name)
+          : (value as Record<string, unknown>)[child.name];
       checkFixedSizeBinaryWidths(field, child.type, column, row);
     }
   } else if (DataType.isMap(type)) {
