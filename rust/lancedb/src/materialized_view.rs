@@ -342,11 +342,20 @@ pub(crate) fn definition_to_metadata(definition: &MaterializedViewDefinition) ->
     ))
 }
 
+/// The format a raw SQL definition needs when serialized: if it parses as a
+/// [`MaterializedViewDefinition`], use [`format_of`]; broader queries outside
+/// the local grammar stay at format 1.
+fn format_of_sql(sql: &str) -> u64 {
+    MaterializedViewDefinition::from_sql(sql)
+        .map(|definition| format_of(&definition))
+        .unwrap_or(1)
+}
+
 /// Serialize an arbitrary SQL definition into the materialized-view metadata
 /// envelope. Sophon uses this for SQL queries that are broader than the local
 /// refresh engine's supported shape.
 pub fn definition_metadata_from_sql(sql: &str) -> String {
-    definition_metadata_from_sql_with_format(sql, 1)
+    definition_metadata_from_sql_with_format(sql, format_of_sql(sql))
 }
 
 /// Serialize an arbitrary SQL definition together with the resolution
@@ -358,7 +367,7 @@ pub fn definition_metadata_from_sql_with_defaults(
 ) -> String {
     serde_json::json!({
         "kind": "query",
-        "format": 1,
+        "format": format_of_sql(sql),
         "query": sql,
         "default_database": default_database,
         "default_namespace_path": default_namespace_path,
@@ -2514,6 +2523,49 @@ mod tests {
             definition.default_namespace_path,
             Some(vec!["analytics".to_string()])
         );
+    }
+
+    #[test]
+    fn sql_definition_metadata_uses_format_for_grouped_queries() {
+        let grouped_sql = "SELECT k, count(x) AS n FROM source GROUP BY k";
+        let expected = MaterializedViewDefinition::from_sql(grouped_sql).unwrap();
+
+        let plain_raw = definition_metadata_from_sql(grouped_sql);
+        let plain_meta = HashMap::from([(DEFINITION_META_KEY.to_string(), plain_raw.clone())]);
+        assert_eq!(
+            read_definition(&plain_meta).unwrap(),
+            Some(StoredDefinition::Query(expected.clone()))
+        );
+        let plain_json: serde_json::Value = serde_json::from_str(&plain_raw).unwrap();
+        assert_eq!(plain_json["format"], 2);
+
+        let defaults_raw = definition_metadata_from_sql_with_defaults(
+            grouped_sql,
+            "db",
+            &["analytics".to_string()],
+        );
+        let defaults_meta =
+            HashMap::from([(DEFINITION_META_KEY.to_string(), defaults_raw.clone())]);
+        assert_eq!(
+            read_definition(&defaults_meta).unwrap(),
+            Some(StoredDefinition::Query(expected))
+        );
+        let defaults_json: serde_json::Value = serde_json::from_str(&defaults_raw).unwrap();
+        assert_eq!(defaults_json["format"], 2);
+
+        // Ordinary queries and SQL outside the local grammar stay at format 1.
+        let simple_json: serde_json::Value =
+            serde_json::from_str(&definition_metadata_from_sql("SELECT x FROM source")).unwrap();
+        assert_eq!(simple_json["format"], 1);
+        let remote_sql = "SELECT a.x, b.y FROM a JOIN b ON a.id = b.id";
+        let remote_json: serde_json::Value =
+            serde_json::from_str(&definition_metadata_from_sql(remote_sql)).unwrap();
+        assert_eq!(remote_json["format"], 1);
+        let remote_defaults_json: serde_json::Value = serde_json::from_str(
+            &definition_metadata_from_sql_with_defaults(remote_sql, "db", &[]),
+        )
+        .unwrap();
+        assert_eq!(remote_defaults_json["format"], 1);
     }
 
     #[tokio::test]
