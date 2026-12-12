@@ -249,3 +249,198 @@ def test_foreign_capsule_is_refused():
         lancedb.ObjectStoreProvider.from_capsule(_test_capsule("something.else"))
     with pytest.raises(TypeError, match="PyCapsule"):
         lancedb.ObjectStoreProvider.from_capsule(object())
+
+
+class _VersionedProvider:
+    def __init__(self, root=None):
+        self.root = root
+
+    def __lance_object_store_provider__(self):
+        # Return a fresh capsule: only the imported provider keeps it alive.
+        return _lancedb._test_versioned_object_store_provider_capsule(self.root)
+
+
+def _versioned_session(root=None, scheme=SCHEME):
+    registry = lancedb.ObjectStoreRegistry()
+    registry.register_provider(scheme, _VersionedProvider(root))
+    return lancedb.Session(store_registry=registry)
+
+
+def _open_versioned_table(uri, name, root=None):
+    return lancedb.connect(uri, session=_versioned_session(root)).open_table(name)
+
+
+def _versioned_rows():
+    # Include identical rows so full-value assertions also check multiplicity.
+    return [
+        {"id": i // 2, "text": f"value-{i // 2}", "score": (i // 2) / 4.0}
+        for i in range(NUM_ROWS)
+    ]
+
+
+def _permutation_rows(permutation):
+    return [
+        row for batch in permutation.iter(5, skip_last_batch=False) for row in batch
+    ]
+
+
+def _versioned_uri():
+    # The provider maps these keys under db_path. Built-in file routing cannot
+    # resolve the data at this URL, so successful reads require the ABI store.
+    return f"{SCHEME}://bucket"
+
+
+@pytest.fixture
+def versioned_table(db_path):
+    if not hasattr(_lancedb, "_test_versioned_object_store_provider_capsule"):
+        pytest.skip("requires the test-object-store-provider Cargo feature")
+    # Version 1 is read-only: seed the table through the built-in file store.
+    lancedb.connect(db_path).create_table("t", pa.Table.from_pylist(_versioned_rows()))
+    return _open_versioned_table(_versioned_uri(), "t", str(db_path))
+
+
+def test_versioned_provider_reads_and_lists(versioned_table, db_path):
+    import gc
+    import weakref
+
+    registry = lancedb.ObjectStoreRegistry()
+    provider = _VersionedProvider(str(db_path))
+    reference = weakref.ref(provider)
+    registry.register_provider(SCHEME, provider)
+    del provider
+    gc.collect()
+    assert reference() is None
+    assert versioned_table.to_arrow().to_pylist() == _versioned_rows()
+    db = lancedb.connect(
+        _versioned_uri(), session=lancedb.Session(store_registry=registry)
+    )
+    assert "t" in list(db.list_tables())
+    assert db.open_table("t").count_rows() == NUM_ROWS
+
+
+def test_versioned_provider_rejects_writes(versioned_table, db_path):
+    with pytest.raises(Exception, match="(?i)not supported|read.only"):
+        versioned_table.add(pa.Table.from_pylist(_versioned_rows()[:1]))
+    db = lancedb.connect(_versioned_uri(), session=_versioned_session(str(db_path)))
+    with pytest.raises(Exception, match="(?i)not supported|read.only"):
+        db.create_table("new_table", pa.table({"id": [1]}))
+    assert (
+        lancedb.connect(db_path).open_table("t").to_arrow().to_pylist()
+        == _versioned_rows()
+    )
+
+
+def test_versioned_provider_permutations(versioned_table, db_path):
+    expected = _versioned_rows()
+    assert _permutation_rows(Permutation.identity(versioned_table)) == expected
+
+    # Persist the generated plan through the writable built-in file store, then
+    # reopen both tables through the versioned provider for permutation reads.
+    plan_db = lancedb.connect(db_path)
+    permutation_builder(versioned_table).shuffle(seed=7).persist(
+        plan_db, "versioned_plan"
+    ).execute()
+    plan = _open_versioned_table(_versioned_uri(), "versioned_plan", str(db_path))
+    row_ids = plan.to_arrow()["row_id"].to_pylist()
+    assert sorted(row_ids) == list(range(NUM_ROWS))
+    assert row_ids != list(range(NUM_ROWS))
+    actual = _permutation_rows(Permutation.from_tables(versioned_table, plan))
+    assert actual == [expected[row_id] for row_id in row_ids]
+
+
+@pytest.mark.parametrize("block_size", [None, 4])
+def test_versioned_provider_streaming(versioned_table, db_path, block_size):
+    pytest.importorskip("torch")
+    from lancedb.streaming import StreamingDataset
+
+    factory = functools.partial(
+        _open_versioned_table, _versioned_uri(), root=str(db_path)
+    )
+    ds = StreamingDataset(
+        versioned_table,
+        block_size=block_size,
+        shuffle=False,
+        connection_factory=factory,
+    )
+    actual = list(ds)
+    assert actual == _versioned_rows()
+
+
+def test_versioned_provider_preserves_store_errors(versioned_table, db_path):
+    # A fresh session avoids an already-open store bypassing the failing open.
+    with pytest.raises(Exception, match="test provider denied access"):
+        db = lancedb.connect(
+            _versioned_uri(),
+            session=_versioned_session(str(db_path)),
+            storage_options={"test.deny": "true"},
+        )
+        db.open_table("t").to_arrow()
+
+
+@pytest.mark.parametrize(
+    "malformed, message",
+    [
+        ("major", "major version"),
+        ("size", "struct_size"),
+        ("callback", "required function"),
+    ],
+)
+def test_versioned_provider_validates_interface_header(malformed, message):
+    if not hasattr(_lancedb, "_test_versioned_object_store_provider_capsule"):
+        pytest.skip("requires the test-object-store-provider Cargo feature")
+
+    class Provider:
+        def __lance_object_store_provider__(self):
+            return _lancedb._test_versioned_object_store_provider_capsule(
+                malformed=malformed
+            )
+
+    registry = lancedb.ObjectStoreRegistry()
+    with pytest.raises(ValueError, match=message):
+        registry.register_provider(SCHEME, Provider())
+    assert registry.registered_schemes == []
+
+
+def test_registry_refuses_objects_without_protocol():
+    registry = lancedb.ObjectStoreRegistry()
+    for provider in [object(), _test_capsule()]:
+        with pytest.raises(TypeError, match="__lance_object_store_provider__"):
+            registry.register_provider(SCHEME, provider)
+    assert registry.registered_schemes == []
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "something.else",
+        "lance_object_store_provider_abi_v2",
+        pytest.param(None, id="lockstep-capsule"),
+    ],
+)
+def test_versioned_provider_refuses_foreign_capsules(name):
+    class Provider:
+        def __lance_object_store_provider__(self):
+            return _test_capsule(name)
+
+    registry = lancedb.ObjectStoreRegistry()
+    with pytest.raises(ValueError, match="lance_object_store_provider_abi_v1"):
+        registry.register_provider(SCHEME, Provider())
+    assert registry.registered_schemes == []
+
+
+def test_versioned_provider_requires_capsule():
+    class Provider:
+        def __lance_object_store_provider__(self):
+            return object()
+
+    with pytest.raises(TypeError, match="must return a PyCapsule"):
+        lancedb.ObjectStoreRegistry().register_provider(SCHEME, Provider())
+
+
+def test_versioned_provider_preserves_protocol_errors():
+    class Provider:
+        def __lance_object_store_provider__(self):
+            raise RuntimeError("provider initialization failed")
+
+    with pytest.raises(RuntimeError, match="provider initialization failed"):
+        lancedb.ObjectStoreRegistry().register_provider(SCHEME, Provider())

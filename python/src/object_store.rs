@@ -14,7 +14,18 @@
 //!   providers under schemes. Passing it to `Session(store_registry=...)` makes
 //!   those schemes available to every connection that uses the session.
 //!
-//! # The capsule contract
+//! # Versioned provider interface
+//!
+//! Separately distributed providers can implement `__lance_object_store_provider__()`
+//! returning a capsule named `lance_object_store_provider_abi_v1`. The pointer
+//! follows Lance's versioned C provider interface, imported by `lance-io-ffi`.
+//! Providers can use their own compiler and dependencies. Version 1 supports
+//! reads and paginated listings; writes return a not-supported error. Hosts must
+//! implement this interface version. The provider library must remain loaded
+//! while its callbacks, buffers, or background work can still be used. Unless
+//! the loader can prove those lifetimes have ended, keep it loaded until exit.
+//!
+//! # The lockstep capsule contract
 //!
 //! This is the one complete statement of what a provider must meet; the
 //! Python-facing docs point here.
@@ -70,6 +81,8 @@ use std::ffi::{CStr, CString};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use lance_io::object_store::{ObjectStoreProvider, ObjectStoreRegistry};
+use lance_io_ffi::abi::{FfiProvider, PYTHON_CAPSULE_NAME, PYTHON_PROTOCOL_METHOD};
+use lance_io_ffi::host::ForeignProvider;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods};
@@ -262,14 +275,50 @@ impl PyObjectStoreProvider {
     }
 }
 
+/// Import a versioned provider, or preserve an existing lockstep wrapper.
+fn provider_from_py(provider: &Bound<'_, PyAny>) -> PyResult<Arc<dyn ObjectStoreProvider>> {
+    if let Ok(provider) = provider.extract::<PyObjectStoreProvider>() {
+        return Ok(provider.inner);
+    }
+    if !provider.hasattr(PYTHON_PROTOCOL_METHOD)? {
+        return Err(PyTypeError::new_err(format!(
+            "provider must be an ObjectStoreProvider or implement {PYTHON_PROTOCOL_METHOD}()"
+        )));
+    }
+    let capsule = provider.call_method0(PYTHON_PROTOCOL_METHOD)?;
+    let capsule = capsule.cast::<PyCapsule>().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "{PYTHON_PROTOCOL_METHOD}() must return a PyCapsule named {:?}",
+            PYTHON_CAPSULE_NAME.to_string_lossy(),
+        ))
+    })?;
+    // Validate the interface major version before interpreting the pointer.
+    let pointer = capsule
+        .pointer_checked(Some(PYTHON_CAPSULE_NAME))
+        .map_err(|e| {
+            PyValueError::new_err(format!(
+                "{PYTHON_PROTOCOL_METHOD}() must return a PyCapsule named {:?}: {e}",
+                PYTHON_CAPSULE_NAME.to_string_lossy(),
+            ))
+        })?;
+    // SAFETY: the named capsule carries an FfiProvider following the interface
+    // contract and keeps it alive during import. Import retains its own reference,
+    // so neither the capsule nor the Python provider needs to remain alive.
+    let provider = unsafe { ForeignProvider::import(pointer.as_ptr().cast::<FfiProvider>()) }
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(Arc::new(provider))
+}
+
 /// A set of object store providers keyed by URI scheme.
 ///
 /// A new registry holds Lance's built-in schemes. Pass it to
 /// ``Session(store_registry=...)`` so connections that use the session
 /// resolve URIs with the registered schemes through these providers.
 ///
-/// Through such a connection you can connect, create, write, open and query
-/// tables, and read them with [Permutation][lancedb.permutation.Permutation],
+/// Through such a connection you can connect, open and query tables, create
+/// and write them when the provider supports writes (providers using the
+/// versioned interface version 1 are read-only), and read them with
+/// [Permutation][lancedb.permutation.Permutation],
 /// [permutation_builder][lancedb.permutation.permutation_builder] and
 /// [StreamingDataset][lancedb.streaming.StreamingDataset]. Operations that go
 /// through pylance do not see session providers, so for a scheme only a
@@ -287,7 +336,7 @@ impl PyObjectStoreProvider {
 /// Examples
 /// --------
 /// Register a provider from a separately compiled extension (here a
-/// hypothetical ``my_provider`` module that returns its capsule) and open a
+/// hypothetical ``my_provider`` module implementing the versioned protocol) and open a
 /// table through it:
 ///
 /// ```python
@@ -295,7 +344,7 @@ impl PyObjectStoreProvider {
 /// import my_provider
 ///
 /// registry = lancedb.ObjectStoreRegistry()
-/// provider = lancedb.ObjectStoreProvider.from_capsule(my_provider.capsule())
+/// provider = my_provider.Provider()
 /// registry.register_provider("myfs", provider)
 /// session = lancedb.Session(store_registry=registry)
 ///
@@ -355,11 +404,18 @@ impl PyObjectStoreRegistry {
     /// scheme : str
     ///     The URI scheme, without ``"://"``, for example ``"myfs"``.
     ///     Schemes are case-insensitive.
-    /// provider : ObjectStoreProvider
-    ///     The provider that opens stores for this scheme.
-    fn register_provider(&self, scheme: &str, provider: &PyObjectStoreProvider) -> PyResult<()> {
+    /// provider : ObjectStoreProvider or object
+    ///     A lockstep provider wrapper, or an object implementing
+    ///     ``__lance_object_store_provider__()`` returning a ``PyCapsule`` named
+    ///     ``lance_object_store_provider_abi_v1``. The latter follows Lance's
+    ///     versioned C provider interface and may be built independently of
+    ///     this package. Version 1 supports reads and listings only; writes
+    ///     raise a not-supported error. Registration retains the provider even
+    ///     after the Python object and capsule are collected.
+    fn register_provider(&self, scheme: &str, provider: &Bound<'_, PyAny>) -> PyResult<()> {
         let scheme = normalize_scheme(scheme)?;
-        self.inner.insert(&scheme, provider.inner.clone());
+        let provider = provider_from_py(provider)?;
+        self.inner.insert(&scheme, provider);
         self.registered
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -416,6 +472,77 @@ pub fn _test_object_store_provider_capsule(
     let provider: Arc<dyn ObjectStoreProvider> =
         Arc::new(lance_io::object_store::providers::local::FileStoreProvider);
     PyCapsule::new_with_value(py, provider, name)
+}
+
+/// Export a file store through the versioned interface for Python regression tests.
+/// An optional root makes keys relative to a fixture directory, independent of the URL.
+/// Malformed variants exercise host validation before any provider callback runs.
+#[cfg(all(debug_assertions, feature = "test-object-store-provider"))]
+#[pyfunction]
+#[pyo3(signature = (root=None, malformed=None))]
+pub fn _test_versioned_object_store_provider_capsule<'py>(
+    py: Python<'py>,
+    root: Option<String>,
+    malformed: Option<&str>,
+) -> PyResult<Bound<'py, PyCapsule>> {
+    use lance_io_ffi::export::{ExportProvider, ExportStore, ExportedProvider, OpenStoreRequest};
+
+    // The interface must be the first field: the capsule points to this struct.
+    #[repr(C)]
+    struct TestCapsule {
+        ffi: FfiProvider,
+        _owner: ExportedProvider,
+    }
+
+    // SAFETY: all interface callbacks are thread-safe. The owner keeps the
+    // provider state valid when the capsule moves between Python threads.
+    unsafe impl Send for TestCapsule {}
+
+    #[derive(Debug)]
+    struct FileProvider(Option<String>);
+
+    #[async_trait::async_trait]
+    impl ExportProvider for FileProvider {
+        async fn open_store(&self, request: OpenStoreRequest) -> object_store::Result<ExportStore> {
+            if request.storage_options.contains_key("test.deny") {
+                return Err(object_store::Error::PermissionDenied {
+                    path: request.url,
+                    source: "test provider denied access".into(),
+                });
+            }
+            let store = match &self.0 {
+                Some(root) => object_store::local::LocalFileSystem::new_with_prefix(root)?,
+                None => object_store::local::LocalFileSystem::new(),
+            };
+            Ok(ExportStore::new(Arc::new(store)))
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .map_err(|e| PyValueError::new_err(format!("cannot start provider runtime: {e}")))?;
+    let provider = ExportedProvider::new("test-file-store", FileProvider(root), runtime)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    // SAFETY: this copy borrows the reference owned by `_owner`. It stays valid
+    // throughout capsule import, which retains a separate reference on success.
+    let mut ffi = unsafe { std::ptr::read(provider.as_ffi()) };
+    match malformed {
+        None => {}
+        Some("major") => ffi.header.abi_major += 1,
+        Some("size") => ffi.header.struct_size = 0,
+        Some("callback") => ffi.open_store = None,
+        Some(_) => return Err(PyValueError::new_err("unknown malformed provider variant")),
+    }
+    PyCapsule::new_with_value(
+        py,
+        TestCapsule {
+            ffi,
+            _owner: provider,
+        },
+        PYTHON_CAPSULE_NAME,
+    )
 }
 
 #[cfg(test)]
