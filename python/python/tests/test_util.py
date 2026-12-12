@@ -275,6 +275,29 @@ def test_value_to_sql_time_and_timedelta(tmp_path):
         assert table.search().where(where).to_arrow()["id"].to_pylist() == [1]
 
 
+def test_value_to_sql_set(tmp_path):
+    from lancedb.pydantic import LanceModel
+
+    # Sets are written as sorted lists, like a LanceModel set field.
+    assert value_to_sql({3, 1, 2}) == "[1, 2, 3]"
+    assert value_to_sql(frozenset({"b", "a"})) == "['a', 'b']"
+    assert value_to_sql(set()) == "[]"
+
+    class Item(LanceModel):
+        id: int
+        tags: set[str]
+        codes: frozenset[int]
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("test", schema=Item)
+    table.add([Item(id=1, tags={"a"}, codes=frozenset({1}))])
+    table.update(where="id = 1", values={"tags": {"z", "y"}, "codes": frozenset()})
+    assert table.to_arrow().to_pylist() == [{"id": 1, "tags": ["y", "z"], "codes": []}]
+    assert table.search().to_pydantic(Item) == [
+        Item(id=1, tags={"y", "z"}, codes=frozenset())
+    ]
+
+
 @pytest.mark.parametrize(
     "value,count,unit",
     [
