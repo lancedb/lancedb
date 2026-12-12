@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import timers = require("node:timers/promises");
 import * as apiArrow from "apache-arrow";
 
 import * as tmp from "tmp";
@@ -375,6 +376,7 @@ describe("Restoring embedding functions from table metadata", () => {
     constructed = [];
   });
   afterEach(() => {
+    jest.restoreAllMocks();
     registry.reset();
   });
 
@@ -469,7 +471,11 @@ describe("Restoring embedding functions from table metadata", () => {
     expect(func).toBeInstanceOf(UntrustedEmbeddingFunction);
     // Nothing ran with the table's options, and secrets were never resolved.
     expect(constructed).toEqual([]);
-    const error = await func.computeQueryEmbeddings("hello").catch((e) => e);
+    const wait = jest.spyOn(timers, "setTimeout").mockResolvedValue(undefined);
+    const error = await func
+      .computeQueryEmbeddingsWithRetry("hello")
+      .catch((e) => e);
+    expect(wait).not.toHaveBeenCalled();
     expect(error).toBeInstanceOf(UntrustedEmbeddingConfigError);
     expect(error.message).toContain('allowModel("attacker/model")');
     expect(error.message).not.toContain(secret);

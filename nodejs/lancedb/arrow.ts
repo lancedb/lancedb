@@ -1668,7 +1668,7 @@ async function applyEmbeddingsFromMetadata(
     }
     const embedding = await provider.create(model);
     const values = source.toArray();
-    const vectors = await embedding.computeSourceEmbeddings(values);
+    const vectors = await embedding.computeSourceEmbeddingsWithRetry(values);
     if (vectors.length !== values.length) {
       throw new Error(
         "Embedding function did not return an embedding for each input element",
@@ -1820,7 +1820,7 @@ async function applyEmbeddings<T>(
       );
     }
     const values = sourceColumn.toArray();
-    const vectors = await embeddings.function.computeSourceEmbeddings(
+    const vectors = await embeddings.function.computeSourceEmbeddingsWithRetry(
       values as T[],
     );
     if (vectors.length !== values.length) {

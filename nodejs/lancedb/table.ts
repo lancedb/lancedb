@@ -2273,7 +2273,10 @@ export class LocalTable extends Table {
             throw new Error("Invalid embedding function metadata");
           return {
             column: embeddingFunc.vectorColumn,
-            vector: await embeddingFunc.function.computeQueryEmbeddings(query),
+            vector:
+              await embeddingFunc.function.computeQueryEmbeddingsWithRetry(
+                query,
+              ),
           };
         },
       );
@@ -2289,7 +2292,8 @@ export class LocalTable extends Table {
       }
       return {
         column: embeddingFunc.vectorColumn,
-        vector: await embeddingFunc.function.computeQueryEmbeddings(query),
+        vector:
+          await embeddingFunc.function.computeQueryEmbeddingsWithRetry(query),
       };
     });
   }
