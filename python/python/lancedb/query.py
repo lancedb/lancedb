@@ -4414,8 +4414,6 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             raise ValueError("Reranking currently only supports string queries")
         self._reranker = reranker
         self._str_query = query_string if query_string is not None else self._str_query
-        if reranker.score == "all":
-            self.with_row_id(True)
         return self
 
     def bypass_vector_index(self) -> LanceVectorQueryBuilder:
@@ -4750,8 +4748,6 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             The LanceQueryBuilder object.
         """
         self._reranker = reranker
-        if reranker.score == "all":
-            self.with_row_id(True)
         return self
 
 
