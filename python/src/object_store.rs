@@ -478,11 +478,11 @@ pub fn _test_object_store_provider_capsule(
 #[cfg(all(debug_assertions, feature = "test-object-store-provider"))]
 #[pyfunction]
 #[pyo3(signature = (root=None, malformed=None))]
-pub fn _test_versioned_object_store_provider_capsule(
-    py: Python<'_>,
+pub fn _test_versioned_object_store_provider_capsule<'py>(
+    py: Python<'py>,
     root: Option<String>,
     malformed: Option<&str>,
-) -> PyResult<Bound<'_, PyCapsule>> {
+) -> PyResult<Bound<'py, PyCapsule>> {
     use lance_io_ffi::export::{ExportProvider, ExportStore, ExportedProvider, OpenStoreRequest};
 
     // The interface must be the first field: the capsule points to this struct.
