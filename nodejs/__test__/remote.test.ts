@@ -348,7 +348,12 @@ describe("remote connection", () => {
     expect(requests).toEqual([]);
   });
 
-  it.each([{ indexCacheSize: 5 }, { storageOptions: { x: "y" } }])(
+  it.each([
+    { indexCacheSize: 5 },
+    { storageOptions: { x: "y" } },
+    { baseStoreParams: { "s3://bucket/prefix": {} } },
+    { allowExternalBlobOutsideBases: true },
+  ])(
     "rejects local open options %j before sending a request",
     async (options) => {
       const requests: string[] = [];
@@ -731,6 +736,45 @@ describe("remote connection", () => {
       expect(queryRequests).toBe(1);
     },
   );
+
+  it("rejects the external blob opt-in in mergeInsert before writing", async () => {
+    const otherRequests: string[] = [];
+    await withMockDatabase(
+      (req, res) => {
+        if (req.url?.endsWith("/describe/")) {
+          res.writeHead(200, { "Content-Type": "application/json" }).end(
+            JSON.stringify({
+              name: "items",
+              version: 1,
+              schema: {
+                fields: [
+                  { name: "id", type: { type: "int64" }, nullable: true },
+                ],
+              },
+            }),
+          );
+          return;
+        }
+        otherRequests.push(req.url ?? "");
+        req.resume();
+        req.on("end", () => res.writeHead(200).end('{"version":2}'));
+      },
+      async (db) => {
+        const table = await db.openTable("items");
+        const merge = table.mergeInsert("id").whenNotMatchedInsertAll();
+
+        await expect(
+          merge.execute([{ id: 1n }], { allowExternalBlobOutsideBases: true }),
+        ).rejects.toThrow("only supported in LanceDB Embedded");
+        expect(otherRequests).toEqual([]);
+
+        await expect(
+          merge.execute([{ id: 1n }], { allowExternalBlobOutsideBases: false }),
+        ).resolves.toMatchObject({ version: 2 });
+      },
+    );
+    expect(otherRequests).toHaveLength(1);
+  });
 
   it("rejects the external blob opt-in without blocking regular adds", async () => {
     let insertRequests = 0;
@@ -3153,6 +3197,22 @@ describe("remote connection", () => {
         new_table_name: "table2",
         // biome-ignore lint/style/useNamingConvention: snake_case mandated by the server wire format
         new_namespace: ["ns2"],
+      });
+    });
+
+    it("includes empty new_namespace when explicitly moving to root", async () => {
+      const { url, body } = await captureRenameRequest(async (db) => {
+        await db.renameTable("table1", "table2", {
+          namespacePath: ["ns1"],
+          newNamespacePath: [],
+        });
+      });
+      expect(url).toBe("/v1/table/ns1$table1/rename/");
+      expect(body).toEqual({
+        // biome-ignore lint/style/useNamingConvention: snake_case mandated by the server wire format
+        new_table_name: "table2",
+        // biome-ignore lint/style/useNamingConvention: snake_case mandated by the server wire format
+        new_namespace: [],
       });
     });
   });

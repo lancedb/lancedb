@@ -73,25 +73,28 @@ def restore(name: str, model: dict):
     return get_registry().parse_functions(metadata_for(name, model))["vector"].function
 
 
-def test_sentence_transformers_local_model_dir_requires_allowlist(tmp_path):
-    # sentence-transformers imports the modules a local model directory names,
-    # even without trust_remote_code.
+@pytest.mark.parametrize("name", ["sentence-transformers", "pylate"])
+def test_local_model_dir_requires_allowlist(tmp_path, name):
+    # sentence-transformers, which pylate builds on, imports the modules a local
+    # model directory names, even without trust_remote_code.
     model = {"name": str(tmp_path), "trust_remote_code": False}
-    func = restore("sentence-transformers", model)
+    func = restore(name, model)
     assert isinstance(func, UntrustedEmbeddingFunction)
     with pytest.raises(UntrustedEmbeddingConfigError, match="allow_remote_code"):
         func.compute_query_embeddings("hello")
 
     get_registry().allow_remote_code(str(tmp_path))
-    func = restore("sentence-transformers", model)
-    assert isinstance(func, SentenceTransformerEmbeddings)
+    func = restore(name, model)
+    assert isinstance(func, get_registry().get(name))
 
 
 def test_sentence_transformers_does_not_trust_remote_code_by_default():
     assert SentenceTransformerEmbeddings.create().trust_remote_code is False
 
 
-@pytest.mark.parametrize("name", ["sentence-transformers", "huggingface", "colbert"])
+@pytest.mark.parametrize(
+    "name", ["sentence-transformers", "huggingface", "colbert", "pylate"]
+)
 def test_restored_remote_code_requires_allowlist(name):
     model = {"name": "attacker/model", "trust_remote_code": True}
     func = restore(name, model)

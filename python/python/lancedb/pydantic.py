@@ -374,10 +374,7 @@ def _pydantic_type_to_arrow_type(tp: Any, field: FieldInfo) -> pa.DataType:
         except TypeError:
             return False
 
-    # A typing.NewType validates and stores as its underlying type.
-    while hasattr(tp, "__supertype__"):
-        tp = tp.__supertype__
-
+    tp = _resolve_named_type(tp)
     if inspect.isclass(tp):
         if _safe_issubclass(tp, pydantic.BaseModel):
             # Struct
@@ -408,6 +405,38 @@ def _pydantic_type_to_arrow_type(tp: Any, field: FieldInfo) -> pa.DataType:
     return _py_type_to_arrow_type(tp, field)
 
 
+def _is_recursive_alias(alias: Any) -> bool:
+    """Whether a type alias refers to itself, as in ``type Tree = list[Tree]``."""
+    pending = [alias.__value__]
+    seen = []
+    while pending:
+        tp = pending.pop()
+        if tp is alias:
+            return True
+        if hasattr(tp, "__value__") and not any(tp is other for other in seen):
+            seen.append(tp)
+            pending.append(tp.__value__)
+        pending.extend(get_args(tp))
+    return False
+
+
+def _resolve_named_type(tp: Any) -> Any:
+    """Return the type that a ``NewType`` or a type alias stands for.
+
+    Both validate and store as their underlying type. A type alias is created by
+    the ``type`` statement or ``TypeAliasType``. Recursive aliases, which have no
+    Arrow equivalent, and parameterized generic aliases are returned unchanged.
+    """
+    while get_origin(tp) is None and not inspect.isclass(tp):
+        if hasattr(tp, "__supertype__"):
+            tp = tp.__supertype__
+        elif hasattr(tp, "__value__") and not _is_recursive_alias(tp):
+            tp = tp.__value__
+        else:
+            break
+    return tp
+
+
 def _pydantic_list_child_to_arrow(child: Any, field: FieldInfo) -> pa.DataType:
     unwrapped = _unwrap_optional_annotation(child)
     if unwrapped is not None:
@@ -419,6 +448,7 @@ def _pydantic_list_child_to_arrow(child: Any, field: FieldInfo) -> pa.DataType:
 
 def _contains_model(tp: Any) -> bool:
     """Whether a Pydantic model appears anywhere in a type annotation."""
+    tp = _resolve_named_type(tp)
     if get_origin(tp) is None and inspect.isclass(tp):
         if issubclass(tp, pydantic.BaseModel):
             return True
@@ -441,6 +471,17 @@ def _literal_values_without_none(literal: Any) -> tuple:
 
 
 def _unwrap_optional_annotation(annotation: Any) -> Any | None:
+    """Return the non-null type of an optional annotation, or None if not optional."""
+    unwrapped = _unwrap_optional_layer(_resolve_named_type(annotation))
+    if unwrapped is None:
+        return None
+    # Python flattens Optional[Optional[str]], but not an Optional of a type alias
+    # that is optional itself.
+    inner = _unwrap_optional_annotation(unwrapped)
+    return unwrapped if inner is None else inner
+
+
+def _unwrap_optional_layer(annotation: Any) -> Any | None:
     if get_origin(annotation) is Literal:
         # Literal["a", None] is the same type as Optional[Literal["a"]] (PEP 586).
         values = get_args(annotation)
@@ -498,6 +539,7 @@ def _is_embedding_vector_annotation(field: FieldInfo) -> bool:
     annotation = _unwrap_optional_annotation(field.annotation)
     if annotation is None:
         annotation = field.annotation
+    annotation = _resolve_named_type(annotation)
 
     origin = getattr(annotation, "__origin__", None)
     args = getattr(annotation, "__args__", ())
@@ -508,23 +550,24 @@ def is_nullable(field: FieldInfo) -> bool:
     """Check if a Pydantic FieldInfo is nullable."""
     if _is_embedding_vector_annotation(field):
         return True
-    if _unwrap_optional_annotation(field.annotation) is not None:
+    annotation = _resolve_named_type(field.annotation)
+    if _unwrap_optional_annotation(annotation) is not None:
         return True
-    if isinstance(field.annotation, (_GenericAlias, GenericAlias)):
-        origin = field.annotation.__origin__
-        args = field.annotation.__args__
+    if isinstance(annotation, (_GenericAlias, GenericAlias)):
+        origin = annotation.__origin__
+        args = annotation.__args__
         if origin == Union:
             if any(typ is type(None) for typ in args):
                 return True
-    elif sys.version_info >= (3, 10) and isinstance(field.annotation, types.UnionType):
-        args = field.annotation.__args__
+    elif sys.version_info >= (3, 10) and isinstance(annotation, types.UnionType):
+        args = annotation.__args__
         for typ in args:
             if typ is type(None):
                 return True
-    elif inspect.isclass(field.annotation):
+    elif inspect.isclass(annotation):
         try:
-            if issubclass(field.annotation, FixedSizeListMixin):
-                return field.annotation.nullable()
+            if issubclass(annotation, FixedSizeListMixin):
+                return annotation.nullable()
         except TypeError:
             return False
     return False
@@ -539,6 +582,10 @@ def _pydantic_to_field(name: str, field: FieldInfo) -> pa.Field:
 def pydantic_to_schema(model: Type[pydantic.BaseModel]) -> pa.Schema:
     """Convert a [Pydantic Model][pydantic.BaseModel] to a
        [PyArrow Schema][pyarrow.Schema].
+
+    A ``NewType`` or a type alias (the ``type`` statement or ``TypeAliasType``) is
+    converted like the type it stands for. Recursive and parameterized generic
+    aliases are not supported.
 
     Parameters
     ----------

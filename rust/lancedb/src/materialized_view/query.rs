@@ -18,7 +18,7 @@
 //! query: fail closed, never materialize it at the wrong cardinality.
 
 use datafusion_sql::sqlparser::ast::{
-    Expr, FunctionArg, FunctionArgExpr, GroupByExpr, JoinOperator, LimitClause, ObjectName,
+    Expr, FunctionArg, FunctionArgExpr, GroupByExpr, Ident, JoinOperator, LimitClause, ObjectName,
     ObjectNamePart, Query, SelectItem, SetExpr, Statement, TableFactor, TableFunctionArgs,
     TableWithJoins, Value,
 };
@@ -176,8 +176,14 @@ pub fn parse(sql: &str) -> Result<MaterializedViewDefinition> {
     Ok(definition)
 }
 
+/// Canonicalize an AST identifier's quoting to match [`ident_sql`].
+fn normalize_ident(ident: &mut Ident) {
+    ident.quote_style = needs_quote(&ident.value).then_some('`');
+}
+
 /// One spelling per relation: `FROM t CROSS JOIN UNNEST(..)` is
-/// `FROM t, UNNEST(..)`, and the alias always takes `AS`.
+/// `FROM t, UNNEST(..)`, the alias always takes `AS`, and identifier positions
+/// that [`render`] formats with [`ident_sql`] carry canonical quoting.
 fn normalize_from(mut query: Query) -> Query {
     if let SetExpr::Select(select) = query.body.as_mut() {
         if select.from.len() == 1
@@ -194,12 +200,25 @@ fn normalize_from(mut query: Query) -> Query {
                 joins: Vec::new(),
             });
         }
+        if let Some(TableWithJoins {
+            relation: TableFactor::Table { name, .. },
+            ..
+        }) = select.from.first_mut()
+        {
+            for part in &mut name.0 {
+                if let ObjectNamePart::Identifier(ident) = part {
+                    normalize_ident(ident);
+                }
+            }
+        }
         // `meta.title AS title` names what `meta.title` already names.
         for item in &mut select.projection {
-            if let SelectItem::ExprWithAlias { expr, alias } = item
-                && column_ref_name(expr).as_deref() == Some(alias.value.as_str())
-            {
-                *item = SelectItem::UnnamedExpr(expr.clone());
+            if let SelectItem::ExprWithAlias { expr, alias } = item {
+                if column_ref_name(expr).as_deref() == Some(alias.value.as_str()) {
+                    *item = SelectItem::UnnamedExpr(expr.clone());
+                } else {
+                    normalize_ident(alias);
+                }
             }
         }
         if let Some(item) = select.from.get_mut(1) {
@@ -225,14 +244,34 @@ fn normalize_from(mut query: Query) -> Query {
                     index_hints: Vec::new(),
                 };
             }
-            // `UNNEST(c) e` and `f(x) e` take `AS`.
+            // `UNNEST(c) e` and `f(x) e` take `AS`, and their identifier
+            // positions match `render`'s `ident_sql` quoting.
             match &mut item.relation {
                 TableFactor::UNNEST {
-                    alias: Some(alias), ..
+                    alias, array_exprs, ..
+                } => {
+                    if let [Expr::Identifier(ident)] = array_exprs.as_mut_slice() {
+                        normalize_ident(ident);
+                    }
+                    if let Some(alias) = alias {
+                        alias.explicit = true;
+                        normalize_ident(&mut alias.name);
+                    }
                 }
-                | TableFactor::Table {
-                    alias: Some(alias), ..
-                } => alias.explicit = true,
+                TableFactor::Table {
+                    name,
+                    args: Some(_),
+                    alias,
+                    ..
+                } => {
+                    if let [ObjectNamePart::Identifier(ident)] = name.0.as_mut_slice() {
+                        normalize_ident(ident);
+                    }
+                    if let Some(alias) = alias {
+                        alias.explicit = true;
+                        normalize_ident(&mut alias.name);
+                    }
+                }
                 _ => {}
             }
         }
@@ -547,6 +586,28 @@ mod tests {
                 "SELECT meta.title AS title, id AS id FROM t",
                 "SELECT meta.title, id FROM t",
             ),
+            ("SELECT id FROM MyTable", "SELECT id FROM `MyTable`"),
+            (
+                "SELECT id FROM MyNs.MyTable",
+                "SELECT id FROM `MyNs`.`MyTable`",
+            ),
+            (
+                "SELECT x * 2 AS Twice FROM t",
+                "SELECT x * 2 AS `Twice` FROM t",
+            ),
+            ("SELECT x AS offset FROM t", "SELECT x AS `offset` FROM t"),
+            (
+                "SELECT kind, count(*) AS Total FROM Events GROUP BY kind",
+                "SELECT kind, count(*) AS `Total` FROM `Events` GROUP BY kind",
+            ),
+            (
+                "SELECT id, C.text FROM Docs, UNNEST(Chunks) AS C",
+                "SELECT id, C.text FROM `Docs`, UNNEST(`Chunks`) AS `C`",
+            ),
+            (
+                "SELECT id, C.text FROM Docs, ChunkFn(body) AS C",
+                "SELECT id, C.text FROM `Docs`, `ChunkFn`(body) AS `C`",
+            ),
         ] {
             let definition = parse(sql).unwrap();
             assert_eq!(render(&definition), canonical, "{sql}");
@@ -602,6 +663,7 @@ mod tests {
     fn unsupported_clauses_are_refused() {
         for sql in [
             "SELECT id FROM t ORDER BY id",
+            "SELECT id FROM MyTable ORDER BY id",
             "SELECT DISTINCT id FROM t",
             "SELECT id FROM t LIMIT 5 OFFSET 2",
             "SELECT id FROM t JOIN u ON t.id = u.id",

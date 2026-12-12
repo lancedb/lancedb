@@ -30,7 +30,7 @@ Supported parameters (to be passed in `create` method) are:
 | `model_name` | `str` | `"Metric-AI/ColQwen2.5-3b-multilingual-v1.0"` | The name of the model to use. |
 | `device` | `str` | `"auto"` | The device for inference. Can be `"auto"`, `"cpu"`, `"cuda"`, or `"mps"`. |
 | `dtype` | `str` | `"bfloat16"` | Data type for model weights (bfloat16, float16, float32, float64). |
-| `pooling_strategy` | `str` | `"hierarchical"` | Token pooling strategy: `"hierarchical"`, `"lambda"`, or `None`. |
+| `pooling_strategy` | `str` | `"hierarchical"` | Token pooling strategy for image embeddings: `"hierarchical"`, `"lambda"`, or `None`. Query embeddings are not pooled. |
 | `pool_factor` | `int` | `2` | Factor to reduce sequence length when pooling is enabled. |
 | `batch_size` | `int` | `2` | Batch size for processing inputs. |
 | `quantization_config` | `Optional[BitsAndBytesConfig]` | `None` | Quantization configuration for the model (requires bitsandbytes). |

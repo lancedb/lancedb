@@ -6,7 +6,7 @@ import copy
 from concurrent.futures import ThreadPoolExecutor, wait
 import re
 import threading
-from typing import List, NamedTuple, Optional, Tuple, Union
+from typing import Callable, List, NamedTuple, Optional, Tuple, Union
 
 from lancedb.util import add_note
 import numpy as np
@@ -591,15 +591,20 @@ class TextEmbeddingFunction(EmbeddingFunction):
     def compute_source_embeddings(
         self, texts: TEXT, *args, **kwargs
     ) -> list[Union[np.array, None]]:
+        return self._embed_non_null(texts, self.generate_embeddings)
+
+    def _embed_non_null(
+        self, texts: TEXT, generate: Callable[[Union[List[str], np.ndarray]], list]
+    ) -> list:
         texts = self.sanitize_input(texts)
         # A null text has no embedding. Pass only real texts to the function so none
         # of them has to deal with null, then put None back in its place.
         present = [i for i, text in enumerate(texts) if text is not None]
         if len(present) == len(texts):
-            return self.generate_embeddings(texts)
+            return generate(texts)
         embeddings = [None] * len(texts)
         if present:
-            generated = self.generate_embeddings([texts[i] for i in present])
+            generated = generate([texts[i] for i in present])
             if len(generated) != len(present):
                 raise ValueError(
                     f"{type(self).__name__} returned {len(generated)} embeddings "

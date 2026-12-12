@@ -7,8 +7,10 @@ import os
 import subprocess
 import sys
 from types import SimpleNamespace
+from typing import Optional
 
 import lancedb
+import pyarrow as pa
 import pytest
 from lancedb.embeddings import CohereEmbeddingFunction, get_registry
 from lancedb.pydantic import LanceModel
@@ -176,6 +178,49 @@ assert db.open_table("docs").search("matching query").limit(1).to_list()[0][
             ("search_query", ["matching query"]),
             ("search_query", ["matching query"]),
         ]
+    ]
+
+
+def test_foundry_cohere_add_with_null_text(foundry_cohere, mem_db):
+    options, requests, _ = foundry_cohere
+    func = CohereEmbeddingFunction.create(**options)
+
+    class Document(LanceModel):
+        text: Optional[str] = func.SourceField()
+        vector: list[float] = func.VectorField()
+
+    table = mem_db.create_table("docs", schema=Document)
+    table.add(
+        [{"text": "matching document"}, {"text": None}, {"text": "distractor"}],
+        on_bad_vectors="null",
+    )
+
+    assert func.compute_source_embeddings(pa.array([None], pa.string())) == [None]
+    assert [body["texts"] for _, _, body in requests] == [
+        ["matching document", "distractor"]
+    ]
+    vectors = table.to_arrow()["vector"].to_pylist()
+    assert [v and v[:2] for v in vectors] == [[1.0, 0.0], None, [0.0, 1.0]]
+
+
+def test_cohere_source_embeddings_skip_null_texts(monkeypatch):
+    requests = []
+
+    def embed(*, texts, model, input_type):
+        requests.append((texts, input_type))
+        return SimpleNamespace(embeddings=[[float(i)] for i in range(len(texts))])
+
+    monkeypatch.setattr(CohereEmbeddingFunction, "_init_client", lambda self: None)
+    monkeypatch.setattr(CohereEmbeddingFunction, "client", SimpleNamespace(embed=embed))
+    func = CohereEmbeddingFunction.create(source_input_type="classification")
+
+    result = func.compute_source_embeddings(pa.array(["first", None, "last"]))
+    assert result == [[0.0], None, [1.0]]
+    assert func.compute_source_embeddings(pa.array([None, None])) == [None, None]
+    assert func.compute_query_embeddings("query") == [[0.0]]
+    assert requests == [
+        (["first", "last"], "classification"),
+        (["query"], "search_query"),
     ]
 
 

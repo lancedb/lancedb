@@ -11,6 +11,7 @@ import pickle
 import warnings
 import http.server
 import json
+from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 from unittest.mock import Mock
 import pytest
@@ -231,6 +232,55 @@ def test_namespace_to_lance_preserves_storage_options_and_refresh(tmp_path, entr
     namespace.options = {"vended": "refreshed"}
     assert dataset.latest_storage_options()["vended"] == "refreshed"
     assert dataset.to_table()["id"].to_pylist() == [1]
+
+
+def test_namespace_to_lance_keeps_refresh_provider_when_filtered_to_empty(tmp_path):
+    pytest.importorskip("lance")
+    location = str(tmp_path / "filtered.lance")
+    table_id = ["events"]
+
+    class BaseOnlyVendingNamespace(LanceNamespace):
+        options = {"base_1.vended_opt": "ephemeral-only"}
+
+        def namespace_id(self):
+            return f"to-lance-filtered-empty:{location}"
+
+        def declare_table(self, request):
+            assert request.model_dump()["id"] == table_id
+            return DeclareTableResponse(location=location, storage_options=self.options)
+
+        def describe_table(self, request):
+            assert request.model_dump()["id"] == table_id
+            return DescribeTableResponse(
+                location=location, storage_options=self.options
+            )
+
+    namespace = BaseOnlyVendingNamespace()
+    db = LanceNamespaceDBConnection(namespace)
+    table = db.create_table("events", [{"id": 1}])
+
+    # When describe_table returns only base_<id>.* options (filtering down to {}),
+    # storage_options must stay Some({}) so PyLance still attaches its namespace
+    # refresh provider without serializing scoped values.
+    ds_empty = table.to_lance()
+    accessor = ds_empty._ds.storage_options_accessor()
+    assert accessor is not None and accessor.has_provider()
+    assert ds_empty.initial_storage_options == {}
+    assert ds_empty.__getstate__()[1] == {}
+    assert "ephemeral-only" not in repr(ds_empty.__getstate__())
+
+    # With an expired primary marker alongside filtered base_<id>.* options,
+    # latest_storage_options() refreshes from the namespace provider while
+    # keeping serialized state free of scoped values.
+    namespace.options = {
+        "base_1.vended_opt": "ephemeral-only",
+        "expires_at_millis": "1",
+    }
+    ds_refresh = table.to_lance()
+    assert "ephemeral-only" not in repr(ds_refresh.__getstate__())
+    namespace.options = {"vended": "refreshed"}
+    assert ds_refresh.latest_storage_options()["vended"] == "refreshed"
+    assert ds_refresh.to_table()["id"].to_pylist() == [1]
 
 
 def test_table_pickle_allows_declared_namespace_without_properties(tmp_path):
@@ -1180,6 +1230,47 @@ class TestNamespaceConnection:
         assert table.namespace == [destination_namespace]
         assert table.to_arrow().equals(data)
 
+    def test_rename_table_omitted_vs_explicit_root_destination(self):
+        """Omitting new_namespace_path keeps the table in cur_namespace_path,
+        while passing [] explicitly moves it to the root namespace."""
+        # Default directory namespace: omitted destination stays in child namespace.
+        default_root = Path(self.temp_dir) / "default_dir"
+        default_root.mkdir(parents=True, exist_ok=True)
+        default_db = lancedb.connect_namespace("dir", {"root": str(default_root)})
+        default_db.create_namespace(["test_ns"])
+        default_db.create_table("src", data=[{"id": 1}], namespace_path=["test_ns"])
+        default_db.rename_table("src", "dst", cur_namespace_path=["test_ns"])
+        assert default_db.list_tables(namespace_path=["test_ns"]).tables == ["dst"]
+        assert default_db.list_tables().tables == []
+
+        # Manifest-only directory namespace: omitted stays in child, [] moves to root.
+        manifest_root = Path(self.temp_dir) / "manifest_only"
+        manifest_root.mkdir(parents=True, exist_ok=True)
+        db = lancedb.connect_namespace(
+            "dir",
+            {
+                "root": str(manifest_root),
+                "manifest_enabled": "true",
+                "dir_listing_enabled": "false",
+            },
+        )
+        db.create_namespace(["test_ns"])
+        db.create_table("src", data=[{"id": 1}], namespace_path=["test_ns"])
+
+        db.rename_table("src", "in_place", cur_namespace_path=["test_ns"])
+        assert db.list_tables(namespace_path=["test_ns"]).tables == ["in_place"]
+        assert db.list_tables().tables == []
+
+        db.rename_table(
+            "in_place",
+            "moved_root",
+            cur_namespace_path=["test_ns"],
+            new_namespace_path=[],
+        )
+        assert db.list_tables(namespace_path=["test_ns"]).tables == []
+        assert db.list_tables().tables == ["moved_root"]
+        assert db.open_table("moved_root").count_rows() == 1
+
     def test_drop_all_tables(self):
         """Test dropping all tables through namespace."""
         db = lancedb.connect_namespace("dir", {"root": self.temp_dir})
@@ -1536,6 +1627,50 @@ class TestAsyncNamespaceConnection:
         namespace_id = ns_client.namespace_id().replace("\\\\", "\\")
         assert str(self.temp_dir) in namespace_id
         assert db._namespace_client is ns_client
+
+    async def test_rename_table_omitted_vs_explicit_root_destination_async(self):
+        """Async rename_table keeps omitted destinations in cur_namespace_path
+        and moves explicit [] destinations to root."""
+        default_root = Path(self.temp_dir) / "async_default_dir"
+        default_root.mkdir(parents=True, exist_ok=True)
+        default_db = lancedb.connect_namespace_async("dir", {"root": str(default_root)})
+        await default_db.create_namespace(["test_ns"])
+        await default_db.create_table(
+            "src", data=[{"id": 1}], namespace_path=["test_ns"]
+        )
+        await default_db.rename_table("src", "dst", cur_namespace_path=["test_ns"])
+        assert (await default_db.list_tables(namespace_path=["test_ns"])).tables == [
+            "dst"
+        ]
+        assert (await default_db.list_tables()).tables == []
+
+        manifest_root = Path(self.temp_dir) / "async_manifest_only"
+        manifest_root.mkdir(parents=True, exist_ok=True)
+        db = lancedb.connect_namespace_async(
+            "dir",
+            {
+                "root": str(manifest_root),
+                "manifest_enabled": "true",
+                "dir_listing_enabled": "false",
+            },
+        )
+        await db.create_namespace(["test_ns"])
+        await db.create_table("src", data=[{"id": 1}], namespace_path=["test_ns"])
+
+        await db.rename_table("src", "in_place", cur_namespace_path=["test_ns"])
+        assert (await db.list_tables(namespace_path=["test_ns"])).tables == ["in_place"]
+        assert (await db.list_tables()).tables == []
+
+        await db.rename_table(
+            "in_place",
+            "moved_root",
+            cur_namespace_path=["test_ns"],
+            new_namespace_path=[],
+        )
+        assert (await db.list_tables(namespace_path=["test_ns"])).tables == []
+        assert (await db.list_tables()).tables == ["moved_root"]
+        root_table = await db.open_table("moved_root")
+        assert await root_table.count_rows() == 1
 
     # Async connect via namespace helper is not enabled yet.
 

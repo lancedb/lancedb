@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
-import { Data, Schema, fromDataToBuffer, tableFromIPC } from "./arrow";
+import {
+  Data,
+  Schema,
+  fromDataToBuffer,
+  isArrowTable,
+  tableFromIPC,
+} from "./arrow";
+import { parseEmbeddingMetadata } from "./embedding/registry";
 import { MergeResult, NativeMergeInsertBuilder } from "./native";
 
 /** A builder used to create and run a merge insert operation */
@@ -182,15 +189,52 @@ export class MergeInsertBuilder {
     const buffer = await fromDataToBuffer(
       data,
       undefined,
-      schema,
+      mergeSourceSchema(data, schema),
       schemaTrusted ? { schemaTrusted: true } : undefined,
     );
     return await this.#native.execute(
       buffer,
       execOptions?.retries,
       execOptions?.timeoutMs,
+      execOptions?.allowExternalBlobOutsideBases,
     );
   }
+}
+
+/**
+ * The schema of the columns a merge writes: those in `data`, and the vector
+ * columns embedded from them. With the full schema of a table that has embedding
+ * functions, the conversion would fill in the other columns with nulls, and the
+ * merge would write those over the values in the matched rows.
+ */
+function mergeSourceSchema(data: Data, schema: Schema): Schema {
+  const embeddings = schema.metadata.get("embedding_functions");
+  if (embeddings === undefined) {
+    return schema;
+  }
+  const columns = new Set(
+    isArrowTable(data)
+      ? data.schema.fields.map((field) => field.name)
+      : data.flatMap((row) => Object.keys(row)),
+  );
+  if (columns.size === 0) {
+    return schema;
+  }
+  const active = parseEmbeddingMetadata(embeddings).filter((embedding) =>
+    columns.has(embedding.sourceColumn),
+  );
+  const metadata = new Map(schema.metadata);
+  if (active.length > 0) {
+    metadata.set("embedding_functions", JSON.stringify(active));
+  } else {
+    metadata.delete("embedding_functions");
+  }
+  const fields = schema.fields.filter(
+    ({ name }) =>
+      columns.has(name) ||
+      active.some(({ vectorColumn }) => vectorColumn === name),
+  );
+  return new Schema(fields, metadata);
 }
 
 export interface WriteExecutionOptions {
@@ -225,4 +269,18 @@ export interface WriteExecutionOptions {
    * contents before manually repeating a merge whose commit outcome is unknown.
    */
   retries?: number;
+
+  /**
+   * Whether blob URIs outside registered external bases may be written.
+   *
+   * Defaults to `false` and applies to this execution only. This option is
+   * supported only in LanceDB Embedded; LanceDB Enterprise returns an error
+   * when it is enabled. An enabled write stores the absolute URI reference
+   * without registering a base or copying the external object into the
+   * database. The object must remain accessible when the blob is read later.
+   *
+   * Has no effect on writes routed through an RTE write spec, which already
+   * store these URIs without it.
+   */
+  allowExternalBlobOutsideBases?: boolean;
 }

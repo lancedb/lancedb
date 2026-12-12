@@ -24,7 +24,7 @@ from unittest.mock import MagicMock, patch
 import lancedb
 from lancedb import table as table_module
 from lancedb.dependencies import _PANDAS_AVAILABLE
-from lancedb.index import BTree, FTS, HnswFlat, HnswPq, HnswSq, IvfFlat, IvfPq
+from lancedb.index import BTree, FTS, HnswFlat, HnswPq, HnswSq, IvfFlat, IvfPq, IvfSq
 import numpy as np
 import polars as pl
 import pyarrow as pa
@@ -777,6 +777,19 @@ def test_add_from_iterator_that_queries_table(mem_db: DBConnection):
     target.add(batches())
 
     assert target.count_rows() == 50
+
+
+def test_merge_insert_from_iterator_that_queries_table(mem_db: DBConnection):
+    source = mem_db.create_table("source", data=pa.table({"id": range(16)}))
+    target = mem_db.create_table("target", data=pa.table({"id": range(10)}))
+
+    def batches():
+        for offset in (8, 12):
+            yield source.to_arrow().slice(offset, 4)
+
+    target.merge_insert("id").when_not_matched_insert_all().execute(batches())
+
+    assert target.count_rows() == 16
 
 
 def test_create_table_from_iterator_that_queries_table(mem_db: DBConnection):
@@ -2717,6 +2730,86 @@ def test_create_index_valid_wait_timeout(mem_db: DBConnection, method, wait_time
     assert len(table.list_indices()) == 1
 
 
+@pytest.mark.parametrize(
+    "index_config",
+    [
+        pytest.param(
+            IvfPq(distance_type="cosine", num_partitions=1, num_sub_vectors=1),
+            id="IVF_PQ",
+        ),
+        pytest.param(IvfSq(distance_type="cosine", num_partitions=1), id="IVF_SQ"),
+        pytest.param(
+            HnswPq(distance_type="cosine", num_partitions=1, num_sub_vectors=1),
+            id="IVF_HNSW_PQ",
+        ),
+        pytest.param(
+            HnswSq(distance_type="cosine", num_partitions=1), id="IVF_HNSW_SQ"
+        ),
+    ],
+)
+def test_quantized_cosine_matches_pylance_on_same_snapshot(tmp_db, index_config):
+    pytest.importorskip("lance")
+
+    # The first five rows are isolated in cosine distance. The far rows fill
+    # the PQ training set without making the expected top-k depend on ties.
+    dim = 8
+    similarity = np.concatenate(
+        ([0.92, 0.75, 0.62, 0.48, 0.23], np.linspace(-0.2, -0.95, 251))
+    ).astype(np.float32)
+    vectors = np.zeros((len(similarity), dim), dtype=np.float32)
+    vectors[:, 0] = similarity
+    vectors[:, 1] = np.sqrt(1 - similarity**2)
+    table = tmp_db.create_table(
+        "cosine_snapshot",
+        pa.table(
+            {
+                "id": pa.array(np.arange(len(vectors))),
+                "vector": pa.FixedSizeListArray.from_arrays(
+                    pa.array(vectors.ravel()), dim
+                ),
+            }
+        ),
+    )
+    table.create_index("vector", config=index_config)
+    query = np.eye(1, dim, dtype=np.float32)[0]
+    dataset = table.to_lance()
+    assert dataset.version == table.version
+
+    for bounds, expected_ids in [(None, [0, 1, 2]), ((0.2, 0.5), [1, 2])]:
+        sdk = (
+            table.search(query, vector_column_name="vector")
+            .distance_type("cosine")
+            .nprobes(1)
+            .ef(256)
+            .limit(3)
+            .select(["id"])
+        )
+        nearest = {
+            "column": "vector",
+            "q": query,
+            "k": 3,
+            "metric": "cosine",
+            "nprobes": 1,
+            "ef": 256,
+        }
+        if bounds is not None:
+            sdk = sdk.distance_range(*bounds)
+            nearest["distance_range"] = bounds
+
+        sdk_result = sdk.to_arrow()
+        lance_result = dataset.scanner(columns=["id"], nearest=nearest).to_table()
+        assert sdk_result["id"].to_pylist() == expected_ids
+        assert lance_result["id"].to_pylist() == expected_ids
+        distances = sdk_result["_distance"].to_numpy()
+        np.testing.assert_allclose(
+            distances, lance_result["_distance"].to_numpy(), atol=1e-6
+        )
+        expected = 1 - similarity[expected_ids]
+        np.testing.assert_allclose(distances, expected, atol=0.015, rtol=0)
+        if bounds is not None:
+            assert ((bounds[0] <= distances) & (distances < bounds[1])).all()
+
+
 @patch("lancedb.table.AsyncTable.create_index")
 def test_create_index_method(mock_create_index, mem_db: DBConnection):
     table = mem_db.create_table(
@@ -2994,6 +3087,37 @@ def test_accelerated_index_progress_callback(mem_db: DBConnection, monkeypatch):
     callback = dataset.create_index.call_args.kwargs["progress_callback"]
     callback(SimpleNamespace(**payload))
     assert events == [payload]
+
+
+@pytest.mark.parametrize("api", ["new", "legacy"])
+def test_accelerated_index_forwards_custom_name(
+    mem_db: DBConnection, monkeypatch, api: str
+):
+    table = mem_db.create_table("test", [{"vector": [1.0, 2.0]}])
+    dataset = MagicMock()
+    monkeypatch.setattr(table, "to_lance", lambda: dataset)
+    monkeypatch.setattr(table_module, "_validate_index_accelerator", lambda _: None)
+
+    if api == "new":
+        table.create_index(
+            "vector",
+            config=IvfPq(accelerator="cuda"),
+            name="custom_vec_idx",
+        )
+    else:
+        with pytest.warns(DeprecationWarning, match="create_index"):
+            table.create_index(
+                "l2",
+                vector_column_name="vector",
+                accelerator="cuda",
+                name="custom_vec_idx",
+            )
+
+    assert dataset.create_index.call_args.kwargs["name"] == "custom_vec_idx"
+
+    dataset.create_index.reset_mock()
+    table.create_index("vector", config=IvfPq(accelerator="cuda"))
+    assert "name" not in dataset.create_index.call_args.kwargs
 
 
 @patch("lancedb.table.AsyncTable.create_index")
@@ -4728,6 +4852,199 @@ def test_update_types(mem_db: DBConnection):
         binary=b"def",
     )
     assert actual == expected
+
+
+def _extension_batch(
+    row_id, value, metadata, *, nested, storage_type=pa.large_binary()
+):
+    field = pa.field("value", storage_type, metadata=metadata)
+    array = pa.array([value], type=storage_type)
+    if nested:
+        array = pa.StructArray.from_arrays([array], fields=[field])
+        field = pa.field("payload", array.type)
+    return pa.RecordBatch.from_arrays(
+        [pa.array([row_id]), array],
+        schema=pa.schema([pa.field("id", pa.int64()), field]),
+    )
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize(
+    "operation", ["merge", "append", "sanitized_append", "append_list", "append_reader"]
+)
+def test_write_rejects_conflicting_arrow_extension(mem_db, nested, operation):
+    metadata = {
+        b"ARROW:extension:name": b"example.geometry",
+        b"ARROW:extension:metadata": b"EPSG:4326",
+    }
+    original = _extension_batch(1, b"original", metadata, nested=nested)
+    table = mem_db.create_table("geometry", original)
+    version = table.version
+    conflict = _extension_batch(
+        1 if operation == "merge" else 3,
+        b"other CRS",
+        {**metadata, b"ARROW:extension:metadata": b"EPSG:3857"},
+        nested=nested,
+        storage_type=pa.binary() if operation == "merge" else pa.large_binary(),
+    )
+
+    with pytest.raises(
+        (ValueError, OSError, RuntimeError), match="conflicting Arrow extension"
+    ):
+        if operation == "merge":
+            table.merge_insert("id").when_matched_update_all().execute(conflict)
+        else:
+            unannotated = _extension_batch(2, b"unannotated", None, nested=nested)
+            if operation == "append":
+                table.add(iter([unannotated, conflict]))
+            elif operation == "sanitized_append":
+                table.add(iter([unannotated, conflict]), on_bad_vectors="fill")
+            elif operation == "append_list":
+                table.add([unannotated, conflict])
+            else:
+                table.add(
+                    pa.RecordBatchReader.from_batches(
+                        unannotated.schema, [unannotated, conflict]
+                    )
+                )
+
+    table = mem_db.open_table("geometry")
+    assert table.version == version
+    assert table.to_arrow().equals(
+        pa.Table.from_batches([original]), check_metadata=True
+    )
+
+
+@pytest.mark.parametrize(
+    "input_kind", ["iterator", "sanitized_iterator", "list", "reader", "tuple"]
+)
+def test_append_accepts_matching_arrow_extension_after_unmarked_batch(
+    mem_db, input_kind
+):
+    metadata = {
+        b"ARROW:extension:name": b"example.geometry",
+        b"ARROW:extension:metadata": b"EPSG:4326",
+    }
+    unannotated = _extension_batch(1, b"first", None, nested=True)
+    annotated = _extension_batch(2, b"second", metadata, nested=True)
+    table = mem_db.create_table("geometry", schema=annotated.schema)
+
+    batches = [unannotated, annotated]
+    if input_kind == "list":
+        table.add(batches)
+    elif input_kind == "tuple":
+        table.add(tuple(batches))
+    elif input_kind == "reader":
+        table.add(pa.RecordBatchReader.from_batches(unannotated.schema, batches))
+    else:
+        table.add(
+            iter(batches),
+            on_bad_vectors="fill" if input_kind == "sanitized_iterator" else "error",
+        )
+
+    result = table.to_arrow()
+    assert result["payload"].to_pylist() == [
+        {"value": b"first"},
+        {"value": b"second"},
+    ]
+    assert result.schema.field("payload").type.field("value").metadata == metadata
+
+
+def test_append_checks_serialized_arrow_extension_parameters(mem_db):
+    class GeometryType(pa.ExtensionType):
+        def __init__(self, crs):
+            self.crs = crs
+            super().__init__(pa.binary(), "example.parameterized_geometry")
+
+        def __arrow_ext_serialize__(self):
+            return self.crs
+
+        @classmethod
+        def __arrow_ext_deserialize__(cls, storage_type, serialized):
+            return cls(serialized)
+
+    def batch(crs):
+        array = pa.ExtensionArray.from_storage(GeometryType(crs), pa.array([b"value"]))
+        return pa.RecordBatch.from_arrays([array], names=["value"])
+
+    first = batch(b"EPSG:4326")
+    second = batch(b"EPSG:3857")
+    table = mem_db.create_table("geometry", schema=first.schema)
+    version = table.version
+
+    with pytest.raises((OSError, RuntimeError), match="conflicting Arrow extension"):
+        table.add(iter([first, second]))
+
+    table = mem_db.open_table("geometry")
+    assert table.version == version
+    assert table.count_rows() == 0
+
+
+def test_append_rejects_reordered_extension_fields_in_reader(mem_db):
+    schema = pa.schema(
+        [
+            pa.field(
+                name,
+                pa.binary(),
+                metadata={b"ARROW:extension:name": b"example." + name.encode()},
+            )
+            for name in ("a", "b")
+        ]
+    )
+    table = mem_db.create_table("geometry", schema=schema)
+    batch = pa.RecordBatch.from_arrays(
+        [pa.array([b"b"]), pa.array([b"a"])], schema=pa.schema(list(schema)[::-1])
+    )
+    reader = pa.RecordBatchReader.from_batches(schema, [batch])
+
+    with pytest.raises(RuntimeError, match="RecordBatchReader.*different field layout"):
+        table.add(reader)
+
+    assert mem_db.open_table("geometry").count_rows() == 0
+
+
+@pytest.mark.parametrize("storage_order", ["xy", "yx"])
+@pytest.mark.parametrize("dictionary_encoded", [False, True])
+def test_append_checks_reader_extension_storage_field_order(
+    mem_db, storage_order, dictionary_encoded
+):
+    class PointType(pa.ExtensionType):
+        def __init__(self, storage_type):
+            super().__init__(storage_type, "example.point")
+
+        def __arrow_ext_serialize__(self):
+            return b"xy"
+
+        @classmethod
+        def __arrow_ext_deserialize__(cls, storage_type, serialized):
+            return cls(storage_type)
+
+    xy = pa.struct([(name, pa.int64()) for name in "xy"])
+    actual = pa.struct([(name, pa.int64()) for name in storage_order])
+    table = mem_db.create_table("points", schema=pa.schema([("point", PointType(xy))]))
+    data = [{"x": 1, "y": 2}]
+    storage = pa.array(data, type=actual)
+    if dictionary_encoded:
+        indices = pa.array([0], type=pa.int8())
+        storage = pa.DictionaryArray.from_arrays(indices, storage)
+        xy = pa.dictionary(indices.type, xy)
+    schema = pa.schema([("point", PointType(xy))])
+    array = pa.ExtensionArray.from_storage(PointType(storage.type), storage)
+    batch = pa.record_batch([array], names=["point"])
+    reader = pa.RecordBatchReader.from_batches(schema, [batch])
+
+    if storage_order == "yx":
+        version = table.version
+        with pytest.raises(
+            RuntimeError, match="RecordBatchReader.*different field layout"
+        ):
+            table.add(reader)
+        table = mem_db.open_table("points")
+        assert table.version == version
+        assert table.count_rows() == 0
+    else:
+        table.add(reader)
+        assert table.to_arrow().to_pylist() == [{"point": data[0]}]
 
 
 def test_merge_insert(mem_db: DBConnection):

@@ -111,6 +111,17 @@ not backfill the remaining rows in that batch. In Python, `table.add(..., mode="
 compatible embedding definitions and backfills only the null rows when a vector column is partially
 supplied, preserving the provided non-null vectors.
 
+Other nullable columns that the appended data leaves out are stored as null. In TypeScript this applies to
+arrays of records and to Arrow tables. A struct column that is left out is stored there as a struct whose fields
+are null, not as a null struct.
+
+In TypeScript, the built-in `openai` and `huggingface` functions skip rows whose source text is null and store
+a null vector for them, so the vector column must be nullable if the source column can contain nulls. Custom
+embedding functions receive the null values and must handle them, for example by returning null for that row.
+
+In TypeScript, `add` and `mergeInsert` reject columns that are not in the table's schema, with or without an
+embedding definition. Remove extra columns such as `_distance` before you write search results back.
+
 For reusable runtime configuration, the registry also supports `$var:` placeholders in embedding-function config.
 This is useful for provider secrets and environment-specific settings in Python and TypeScript.
 
@@ -187,8 +198,8 @@ when this process has approved them:
 - Custom endpoints such as OpenAI `base_url`, Ollama `host`, or watsonx `url`, which receive your data and API keys.
 - A non-default model for `open-clip`, `instructor`, `colpali`, `siglip`, or `gte-text`, whose loaders can run code
   from the model repository. Approve it with `allow_remote_code`.
-- A local model directory for `sentence-transformers`, whose loader imports the code the directory names. Approve it
-  with `allow_remote_code`.
+- A local model directory for `sentence-transformers` or `pylate`, whose loaders import the code the directory names.
+  Approve it with `allow_remote_code`.
 - Any settings for `assetfeed`, `bedrock-text`, `bedrock-image`, or `oci-genai`, whose settings choose where requests
   go. Approve them with `allow_function`.
 

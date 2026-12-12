@@ -702,6 +702,32 @@ describe("clone table functionality", () => {
     expect(await clonedTable.countRows()).toBe(2);
   });
 
+  it("should require baseStoreParams when reopening a cross-store shallow clone", async () => {
+    const sourceTmpDir = tmp.dirSync({ unsafeCleanup: true });
+    try {
+      const sourceDb = await connect(sourceTmpDir.name);
+      await sourceDb.createTable("source", [
+        { id: 1, text: "hello", vector: [1.0, 2.0] },
+        { id: 2, text: "world", vector: [3.0, 4.0] },
+      ]);
+
+      const sourceUri = `${sourceTmpDir.name}/source.lance`;
+      const clonedTable = await db.cloneTable("ext_cloned", sourceUri);
+      expect(await clonedTable.countRows()).toBe(2);
+
+      await expect(db.openTable("ext_cloned")).rejects.toThrow(
+        "base_store_params",
+      );
+
+      const reopened = await db.openTable("ext_cloned", undefined, {
+        baseStoreParams: { [sourceUri]: {} },
+      });
+      expect(await reopened.countRows()).toBe(2);
+    } finally {
+      sourceTmpDir.removeCallback();
+    }
+  });
+
   it("should fail when attempting deep clone", async () => {
     // Create source table with some data
     const data = [
@@ -911,5 +937,53 @@ describe("connectNamespace", () => {
       manifest_enabled: "false",
     });
     await expect(db.createNamespace(["mixed"])).rejects.toThrow();
+  });
+
+  it("keeps omitted newNamespacePath in source namespace and moves explicit [] to root", async () => {
+    const defaultDir = tmp.dirSync({ unsafeCleanup: true });
+    try {
+      const defaultDb = await connectNamespace("dir", {
+        root: defaultDir.name,
+      });
+      await defaultDb.createNamespace(["test_ns"]);
+      await defaultDb.createTable("src", [{ id: 1 }], ["test_ns"]);
+      await defaultDb.renameTable("src", "dst", {
+        namespacePath: ["test_ns"],
+      });
+      await expect(defaultDb.tableNames(["test_ns"])).resolves.toEqual(["dst"]);
+      await expect(defaultDb.tableNames()).resolves.toEqual([]);
+    } finally {
+      defaultDir.removeCallback();
+    }
+
+    const manifestDir = tmp.dirSync({ unsafeCleanup: true });
+    try {
+      const db = await connectNamespace("dir", {
+        root: manifestDir.name,
+        extraProperties: {
+          // biome-ignore lint/style/useNamingConvention: backend property key
+          manifest_enabled: "true",
+          // biome-ignore lint/style/useNamingConvention: backend property key
+          dir_listing_enabled: "false",
+        },
+      });
+      await db.createNamespace(["test_ns"]);
+      await db.createTable("src", [{ id: 1 }], ["test_ns"]);
+
+      await db.renameTable("src", "in_place", {
+        namespacePath: ["test_ns"],
+      });
+      await expect(db.tableNames(["test_ns"])).resolves.toEqual(["in_place"]);
+      await expect(db.tableNames()).resolves.toEqual([]);
+
+      await db.renameTable("in_place", "moved_root", {
+        namespacePath: ["test_ns"],
+        newNamespacePath: [],
+      });
+      await expect(db.tableNames(["test_ns"])).resolves.toEqual([]);
+      await expect(db.tableNames()).resolves.toEqual(["moved_root"]);
+    } finally {
+      manifestDir.removeCallback();
+    }
   });
 });

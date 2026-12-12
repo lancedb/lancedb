@@ -4,7 +4,7 @@
 
 import inspect
 import os
-from functools import cached_property
+from functools import cached_property, partial
 from importlib.metadata import version
 from typing import ClassVar, List, Literal, Optional, Union
 from urllib.parse import urlsplit
@@ -230,12 +230,13 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
             return self._embed_v2(query, "search_query")
         return self.compute_source_embeddings(query, input_type=self.query_input_type)
 
-    def compute_source_embeddings(self, texts: TEXT, *args, **kwargs) -> List[np.array]:
-        texts = self.sanitize_input(texts)
-        input_type = (
-            kwargs.get("input_type") or self.source_input_type
-        )  # assume source input type if not passed by `compute_query_embeddings`
-        return self.generate_embeddings(texts, input_type=input_type)
+    def compute_source_embeddings(
+        self, texts: TEXT, *args, **kwargs
+    ) -> List[Optional[List[float]]]:
+        input_type = kwargs.get("input_type") or self.source_input_type
+        return self._embed_non_null(
+            texts, partial(self.generate_embeddings, input_type=input_type)
+        )
 
     def generate_embeddings(
         self, texts: Union[List[str], np.ndarray], *args, **kwargs
@@ -268,10 +269,19 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
 
         return embeddings
 
-    def compute_source_embeddings_with_retry(self, texts: TEXT, *args, **kwargs):
+    def compute_source_embeddings_with_retry(
+        self, texts: TEXT, *args, **kwargs
+    ) -> List[Optional[List[float]]]:
         if self.base_url is None:
             return super().compute_source_embeddings_with_retry(texts, *args, **kwargs)
-        return self._embed_v2(texts, "search_document", max_retries=self.max_retries)
+        return self._embed_non_null(
+            texts,
+            partial(
+                self._embed_v2,
+                input_type="search_document",
+                max_retries=self.max_retries,
+            ),
+        )
 
     def compute_query_embeddings_with_retry(self, query: str, *args, **kwargs):
         if self.base_url is None:

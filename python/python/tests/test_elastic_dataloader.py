@@ -6647,3 +6647,244 @@ def test_latency_summary_warmup_after_history_rollover(tmp_path):
     assert summary.count == 4
     assert summary.warmup_skipped == 0
     assert summary.overall.consumer_wait_ms.count == 4
+
+
+def test_checkpoint_provenance_cross_branch_external_plan(tmp_path):
+    """Cross-branch plans resolve schema and generation on the plan's branch."""
+    from lancedb.permutation import permutation_builder
+
+    db = lancedb.connect(tmp_path)
+    main_tbl = db.create_table("items", pa.table({"id": list(range(8))}))
+    exp_tbl = main_tbl.branches.create("exp")
+    exp_tbl.add_columns({"doubled": "id * 2"})
+    # Advance main to v2 with a different schema so both branches have v2.
+    main_tbl.add_columns({"tripled": "id * 3"})
+    assert main_tbl.version == 2
+    assert exp_tbl.version == 2
+
+    permutation_builder(exp_tbl).split_sequential(fixed=2).persist(
+        db, "plan_exp"
+    ).execute()
+    permutation_builder(main_tbl).split_sequential(fixed=2).persist(
+        db, "plan_main"
+    ).execute()
+
+    # 1. Direct snapshot checkout works in both directions without mutating caller.
+    snap_exp = streaming._checkout_private_snapshot(main_tbl, exp_tbl.version, "exp")
+    assert snap_exp is not main_tbl
+    assert snap_exp.current_branch() == "exp"
+    assert snap_exp.version == 2
+    assert snap_exp.schema.names == ["id", "doubled"]
+    assert main_tbl.current_branch() is None
+    assert main_tbl.version == 2
+    assert main_tbl.schema.names == ["id", "tripled"]
+
+    snap_main = streaming._checkout_private_snapshot(exp_tbl, main_tbl.version, None)
+    assert snap_main is not exp_tbl
+    assert snap_main.current_branch() is None
+    assert snap_main.version == 2
+    assert snap_main.schema.names == ["id", "tripled"]
+    assert exp_tbl.current_branch() == "exp"
+    assert exp_tbl.version == 2
+
+    # 2. main_tbl + plan_exp matches exp_tbl + plan_exp (distinct v2 generation).
+    ds_main_on_exp = StreamingDataset(
+        main_tbl, permutation_table=db.open_table("plan_exp")
+    )
+    ds_exp_on_exp = StreamingDataset(
+        exp_tbl, permutation_table=db.open_table("plan_exp")
+    )
+    state_main = ds_main_on_exp.state_dict()
+    state_exp = ds_exp_on_exp.state_dict()
+
+    assert state_main["table_branch"] == "exp"
+    assert state_main["table_version"] == 2
+    assert state_main["table_generation"] is not None
+    assert state_main["table_generation"] == state_exp["table_generation"]
+    assert (
+        state_main["output_schema_fingerprint"]
+        == state_exp["output_schema_fingerprint"]
+    )
+    ds_exp_on_exp.load_state_dict(state_main)
+    ds_main_on_exp.load_state_dict(state_exp)
+
+    # 3. Branch-only column works for state_dict() and lazy fingerprint fallback.
+    ds_cols = StreamingDataset(
+        main_tbl,
+        permutation_table=db.open_table("plan_exp"),
+        columns=["id", "doubled"],
+    )
+    cols_state = ds_cols.state_dict()
+    ds_cols._output_schema_fingerprint = None
+    assert (
+        ds_cols._ensure_output_schema_fingerprint()
+        == cols_state["output_schema_fingerprint"]
+    )
+
+    # 4. Reverse direction: exp_tbl + plan_main matches main_tbl + plan_main provenance.
+    ds_exp_on_main = StreamingDataset(
+        exp_tbl, permutation_table=db.open_table("plan_main")
+    )
+    ds_main_on_main = StreamingDataset(
+        main_tbl, permutation_table=db.open_table("plan_main")
+    )
+    s_e2m = ds_exp_on_main.state_dict()
+    s_m2m = ds_main_on_main.state_dict()
+    assert s_e2m["table_branch"] is None
+    assert s_e2m["table_generation"] == s_m2m["table_generation"]
+    assert s_e2m["table_generation"] != state_exp["table_generation"]
+    assert s_e2m["output_schema_fingerprint"] == s_m2m["output_schema_fingerprint"]
+    ds_main_on_main.load_state_dict(s_e2m)
+
+
+def test_checkpoint_provenance_enterprise_cross_branch_external_plan(tmp_path):
+    """Enterprise handles pin plan branch and version to exchange checkpoints."""
+    import http.server
+    from urllib.parse import parse_qs, urlsplit
+
+    from lancedb.permutation import permutation_builder
+    from utils import _make_handler, start_server_thread
+
+    class _BranchVersionServer(MockPermutationServer):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.branch_ts = {None: 1770000000000, "exp": 1770000123000}
+
+        def __call__(self, request):
+            parsed = urlsplit(request.path)
+            branch = parse_qs(parsed.query).get("branch", [None])[0]
+            if parsed.path == f"/v1/table/{self.name}/branches/list/":
+                self._read_body(request)
+                return self._json(
+                    request,
+                    {
+                        "branches": {
+                            "exp": {
+                                "parentBranch": "main",
+                                "parentVersion": 1,
+                                "createAt": 1770000100,
+                                "manifestSize": 100,
+                            }
+                        }
+                    },
+                )
+            if parsed.path == f"/v1/table/{self.name}/version/list/":
+                self._read_body(request)
+                return self._json(
+                    request,
+                    {
+                        "versions": [
+                            {"version": 1, "timestamp_millis": self.branch_ts[branch]}
+                        ]
+                    },
+                )
+            request.path = parsed.path
+            return super().__call__(request)
+
+    server = _BranchVersionServer(name="items", num_rows=8)
+    with http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), _make_handler(server)
+    ) as srv:
+        thread = start_server_thread(srv)
+        try:
+            conn = lancedb.connect(
+                "db://dev",
+                api_key="fake",
+                host_override=f"http://127.0.0.1:{srv.server_address[1]}",
+                client_config={"timeout_config": {"connect_timeout": 5}},
+            )
+            main_tbl = conn.open_table("items")
+            exp_tbl = main_tbl.branches.checkout("exp")
+            plan_db = lancedb.connect(tmp_path)
+            exp_plan = (
+                permutation_builder(exp_tbl)
+                .split_sequential(fixed=2)
+                .persist(plan_db, "exp_plan")
+                .execute()
+            )
+            main_plan = (
+                permutation_builder(main_tbl)
+                .split_sequential(fixed=2)
+                .persist(plan_db, "main_plan")
+                .execute()
+            )
+
+            # Plan created on exp opened through both main and exp handles.
+            ds_main_on_exp = StreamingDataset(main_tbl, permutation_table=exp_plan)
+            ds_exp_on_exp = StreamingDataset(exp_tbl, permutation_table=exp_plan)
+            ckpt_main_on_exp = ds_main_on_exp.state_dict()
+            ckpt_exp_on_exp = ds_exp_on_exp.state_dict()
+
+            assert ckpt_main_on_exp["table_branch"] == "exp"
+            assert ckpt_main_on_exp["table_generation"] == "ts:1:1770000123000000"
+            assert (
+                ckpt_main_on_exp["table_generation"]
+                == ckpt_exp_on_exp["table_generation"]
+            )
+            ds_main_on_exp.load_state_dict(ckpt_exp_on_exp)
+            ds_exp_on_exp.load_state_dict(ckpt_main_on_exp)
+            assert main_tbl.current_branch() is None
+            assert exp_tbl.current_branch() == "exp"
+
+            # Reverse direction: main plan opened through both exp and main handles.
+            ds_exp_on_main = StreamingDataset(exp_tbl, permutation_table=main_plan)
+            ds_main_on_main = StreamingDataset(main_tbl, permutation_table=main_plan)
+            ckpt_exp_on_main = ds_exp_on_main.state_dict()
+            ckpt_main_on_main = ds_main_on_main.state_dict()
+
+            assert ckpt_exp_on_main["table_branch"] is None
+            assert ckpt_exp_on_main["table_generation"] == "ts:1:1770000000000000"
+            assert (
+                ckpt_exp_on_main["table_generation"]
+                == ckpt_main_on_main["table_generation"]
+            )
+            ds_exp_on_main.load_state_dict(ckpt_main_on_main)
+            ds_main_on_main.load_state_dict(ckpt_exp_on_main)
+            assert exp_tbl.current_branch() == "exp"
+            assert main_tbl.current_branch() is None
+
+            # Cross-branch checkout failure must surface instead of recording
+            # the caller branch's generation.
+            with patch.object(
+                type(main_tbl.branches),
+                "checkout",
+                side_effect=IOError("transient remote branch failure"),
+            ):
+                with pytest.raises(IOError, match="transient remote branch failure"):
+                    StreamingDataset(main_tbl, permutation_table=exp_plan)
+        finally:
+            srv.shutdown()
+            thread.join()
+
+
+def test_cross_branch_checkpoint_after_reopen_failure(tmp_path):
+    """Cross-branch checkout errors surface instead of poisoning checkpoints."""
+    from lancedb.permutation import permutation_builder
+    from lancedb.table import LanceTable
+
+    db = lancedb.connect(tmp_path)
+    main = db.create_table("items", pa.table({"id": list(range(8))}))
+    exp = main.branches.create("exp")
+    exp.add_columns({"doubled": "id * 2"})
+    main.add_columns({"tripled": "id * 3"})
+    permutation_builder(exp).split_sequential(fixed=2).persist(db, "exp_plan").execute()
+    plan = db.open_table("exp_plan")
+
+    with patch.object(
+        LanceTable,
+        "_open_from_pickle_state",
+        side_effect=IOError("transient read failure"),
+    ):
+        with pytest.raises(IOError, match="transient read failure"):
+            StreamingDataset(main, permutation_table=plan)
+
+    # Lazy schema fingerprint computation must also surface cross-branch errors.
+    ds = StreamingDataset(main, permutation_table=plan)
+    ds._output_schema_fingerprint = None
+    with patch.object(
+        LanceTable,
+        "_open_from_pickle_state",
+        side_effect=IOError("transient lazy schema failure"),
+    ):
+        with pytest.raises(IOError, match="transient lazy schema failure"):
+            ds.state_dict()

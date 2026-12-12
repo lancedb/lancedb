@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use http::StatusCode;
-use lance_io::object_store::StorageOptions;
+use lance_io::object_store::{ObjectStoreParams, StorageOptions};
 use lance_namespace_impls::{DynamicContextProvider, OperationInfo};
 use reqwest::Response;
 use reqwest::header::CONTENT_TYPE;
@@ -1760,6 +1760,21 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
         Ok(table)
     }
 
+    async fn open_table_with_base_store_params(
+        &self,
+        request: OpenTableRequest,
+        base_store_params: HashMap<String, ObjectStoreParams>,
+    ) -> Result<Arc<dyn BaseTable>> {
+        if !base_store_params.is_empty() {
+            return Err(Error::NotSupported {
+                message:
+                    "base_store_params is not supported for table access in LanceDB Enterprise"
+                        .to_string(),
+            });
+        }
+        self.open_table(request).await
+    }
+
     async fn rename_table(
         &self,
         current_name: &str,
@@ -1770,7 +1785,7 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
         let current_identifier = build_table_identifier(current_name, cur_namespace_path)?;
 
         let mut body = serde_json::json!({ "new_table_name": new_name });
-        if !new_namespace_path.is_empty() {
+        if new_namespace_path != cur_namespace_path {
             body["new_namespace"] = serde_json::Value::Array(
                 new_namespace_path
                     .iter()
@@ -3764,6 +3779,41 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_rename_table_same_child_namespace_and_move_to_root() {
+        let same_ns_conn = Connection::new_with_handler(|request| {
+            assert_eq!(request.url().path(), "/v1/table/ns1$table1/rename/");
+            let body: serde_json::Value =
+                serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+            assert_eq!(body, serde_json::json!({ "new_table_name": "table2" }));
+            http::Response::builder().status(200).body("").unwrap()
+        });
+        same_ns_conn
+            .rename_table(
+                "table1",
+                "table2",
+                &["ns1".to_string()],
+                &["ns1".to_string()],
+            )
+            .await
+            .unwrap();
+
+        let to_root_conn = Connection::new_with_handler(|request| {
+            assert_eq!(request.url().path(), "/v1/table/ns1$table1/rename/");
+            let body: serde_json::Value =
+                serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+            assert_eq!(
+                body,
+                serde_json::json!({ "new_table_name": "table2", "new_namespace": [] })
+            );
+            http::Response::builder().status(200).body("").unwrap()
+        });
+        to_root_conn
+            .rename_table("table1", "table2", &["ns1".to_string()], &[])
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

@@ -1229,6 +1229,36 @@ db.create_table(
 )
 ```
 
+External base reads are **default-deny**: when reopening a table whose registered
+bases live outside the database root, explicitly authorize each external prefix
+with independent storage options (primary table credentials never inherit into
+external bases):
+
+- **Python**: `db.open_table("videos", base_store_params={"s3://bucket": {...}})`
+- **TypeScript**: `await db.openTable("videos", undefined, { baseStoreParams: { "s3://bucket": { ... } } })`
+- **Rust**: `db.open_table("videos").with_base_storage_options("s3://bucket", opts).execute().await?`
+
+The legacy `allow_external_blob_outside_bases` opt-in has two separate,
+independent surfaces — enabling one does not enable the other:
+
+- **Write opt-in** (`create_table(..., allow_external_blob_outside_bases=True)` /
+  `table.add(..., allow_external_blob_outside_bases=True)` /
+  `table.merge_insert(...).execute(..., allow_external_blob_outside_bases=True)`
+  in Python,
+  `allowExternalBlobOutsideBases: true` on `createTable`/`add`/`mergeInsert` in
+  TypeScript,
+  and `WriteParams { allow_external_blob_outside_bases: true, .. }` or the
+  `allow_external_blob_outside_bases` setter on the add and merge-insert
+  builders in Rust):
+  allows writing an unregistered external blob URI (`base_id = 0`) for that
+  single write only.
+- **Read opt-in** (`db.open_table(..., allow_external_blob_outside_bases=True)`
+  in Python, `db.openTable(..., { allowExternalBlobOutsideBases: true })` in
+  TypeScript, and `db.open_table(...).allow_external_blob_outside_bases(true)`
+  in Rust): allows opening and reading trusted legacy tables that contain
+  unregistered `base_id = 0` external blobs or ungranted storage bases. Prefer
+  `base_store_params` whenever bases are registered.
+
 LanceDB Enterprise SQL returns blob bytes by default. Select `blob_descriptor(video)` to
 return an openable reference instead, then use
 [`open_blob_file`][lancedb.table.Table.open_blob_file] or the lazy iterable
