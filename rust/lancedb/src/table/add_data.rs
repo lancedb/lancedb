@@ -54,6 +54,12 @@ pub enum NaNVectorBehavior {
     Keep,
 }
 
+/// Upper bound on the number of write partitions a single `add` may create.
+///
+/// Kept conservative on purpose: each partition holds its own writer state and
+/// buffers, so an unbounded value is a resource-exhaustion entry point.
+pub const MAX_WRITE_PARALLELISM: usize = 64;
+
 /// A builder for configuring a [`crate::table::Table::add`] operation
 pub struct AddDataBuilder {
     pub(crate) parent: Arc<dyn BaseTable>,
@@ -169,9 +175,11 @@ impl AddDataBuilder {
     }
 
     pub async fn execute(self) -> Result<AddResult> {
-        if self.write_parallelism.map(|p| p == 0).unwrap_or(false) {
+        if let Some(parallelism) = self.write_parallelism
+            && (parallelism == 0 || parallelism > MAX_WRITE_PARALLELISM)
+        {
             return Err(Error::InvalidInput {
-                message: "write_parallelism must be greater than 0".to_string(),
+                message: format!("write_parallelism must be between 1 and {MAX_WRITE_PARALLELISM}"),
             });
         }
 
