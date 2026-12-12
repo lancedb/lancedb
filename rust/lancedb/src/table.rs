@@ -292,10 +292,13 @@ pub struct WriteOptions {
     // Coming soon: https://github.com/lancedb/lancedb/issues/992
     // /// What behavior to take if the data contains invalid vectors
     // pub on_bad_vectors: BadVectorHandling,
-    /// Advanced parameters that can be used to customize table creation
+    /// Advanced parameters that can be used to customize writes.
     ///
-    /// Overlapping `OpenTableBuilder` options (e.g. [AddDataBuilder::mode]) will take
-    /// precedence over their counterparts in `WriteOptions` (e.g. [WriteParams::mode]).
+    /// For [`Table::add`], requesting overwrite through either
+    /// [`AddDataBuilder::mode`] (`AddDataMode::Overwrite`) or
+    /// [`WriteParams::mode`] (`WriteMode::Overwrite`) overwrites the table;
+    /// otherwise `add` appends, including when `WriteParams::mode` is left at
+    /// its default (`WriteMode::Create`).
     ///
     /// In LanceDB Enterprise, `add` returns [`Error::NotSupported`] when
     /// `max_rows_per_file`, `max_rows_per_group`, or `max_bytes_per_file` is
@@ -5501,7 +5504,7 @@ fn validate_embedded_add(table_schema: &Schema, add: &AddDataBuilder) -> Result<
             .iter()
             .map(|field| field.name().as_str()),
     )?;
-    if matches!(add.mode, AddDataMode::Overwrite) {
+    if add.is_overwrite() {
         computed_columns::ensure_no_foreign_declarations(input_schema.fields())?;
     }
     Ok(())
@@ -5787,16 +5790,12 @@ impl BaseTable for NativeTable {
 
         let output = add.into_plan(&table_schema, &table_def)?;
 
-        let mut lance_params = output
-            .write_options
-            .lance_write_params
-            .unwrap_or(WriteParams {
-                mode: match output.mode {
-                    AddDataMode::Append => WriteMode::Append,
-                    AddDataMode::Overwrite => WriteMode::Overwrite,
-                },
-                ..Default::default()
-            });
+        let mut lance_params = output.write_options.lance_write_params.unwrap_or_default();
+        lance_params.mode = if output.overwrite {
+            WriteMode::Overwrite
+        } else {
+            WriteMode::Append
+        };
         if output.allow_external_blob_outside_bases {
             lance_params.allow_external_blob_outside_bases = true;
         }
