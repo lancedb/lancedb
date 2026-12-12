@@ -703,7 +703,10 @@ impl Database for LanceNamespaceDatabase {
         let mut cur_table_id = cur_namespace_path.to_vec();
         cur_table_id.push(cur_name.to_string());
 
-        let new_namespace_id = if new_namespace_path.is_empty() {
+        // An omitted `new_namespace_id` keeps the table in its current
+        // namespace per the Lance Namespace spec, whereas `Some(vec![])`
+        // explicitly moves it to the root namespace.
+        let new_namespace_id = if new_namespace_path == cur_namespace_path {
             None
         } else {
             Some(new_namespace_path.to_vec())
@@ -2249,6 +2252,81 @@ mod tests {
         assert!(
             matches!(error, Error::TableAlreadyExists { ref name } if name == "taken"),
             "expected TableAlreadyExists for the destination, got: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_namespace_rename_table_from_child_to_root() {
+        let tmp_dir = tempdir().unwrap();
+        let mut properties = HashMap::new();
+        properties.insert(
+            "root".to_string(),
+            tmp_dir.path().to_str().unwrap().to_string(),
+        );
+        properties.insert("manifest_enabled".to_string(), "true".to_string());
+        properties.insert("dir_listing_enabled".to_string(), "false".to_string());
+        let conn = connect_namespace("dir", properties)
+            .execute()
+            .await
+            .expect("Failed to connect to namespace");
+
+        conn.create_namespace(CreateNamespaceRequest {
+            id: Some(vec!["test_ns".into()]),
+            ..Default::default()
+        })
+        .await
+        .expect("Failed to create namespace");
+
+        conn.create_table("src", create_test_data())
+            .namespace(vec!["test_ns".into()])
+            .execute()
+            .await
+            .expect("Failed to create table");
+
+        // Move table from child namespace ["test_ns"] to root namespace [].
+        conn.rename_table("src", "dst", &["test_ns".into()], &[])
+            .await
+            .expect("Failed to rename table from child namespace to root");
+
+        let root_tables = conn.table_names().execute().await.unwrap();
+        assert_eq!(root_tables, vec!["dst".to_string()]);
+        let child_tables = conn
+            .table_names()
+            .namespace(vec!["test_ns".into()])
+            .execute()
+            .await
+            .unwrap();
+        assert!(
+            child_tables.is_empty(),
+            "expected table to leave child namespace, found: {child_tables:?}"
+        );
+        let root_table = conn
+            .open_table("dst")
+            .execute()
+            .await
+            .expect("moved table should open in root namespace");
+        assert_eq!(root_table.count_rows(None).await.unwrap(), 5);
+
+        // Moving back from root [] to child ["test_ns"] and renaming in place still work.
+        conn.rename_table("dst", "moved_back", &[], &["test_ns".into()])
+            .await
+            .expect("Failed to move table back to child namespace");
+        conn.rename_table(
+            "moved_back",
+            "final_name",
+            &["test_ns".into()],
+            &["test_ns".into()],
+        )
+        .await
+        .expect("Failed to rename table in place within child namespace");
+        assert!(conn.table_names().execute().await.unwrap().is_empty());
+        assert_eq!(
+            conn.table_names()
+                .namespace(vec!["test_ns".into()])
+                .execute()
+                .await
+                .unwrap(),
+            vec!["final_name".to_string()]
         );
     }
 

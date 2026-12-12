@@ -909,7 +909,7 @@ class LanceNamespaceDBConnection(DBConnection):
         if cur_namespace_path is None:
             cur_namespace_path = []
         if new_namespace_path is None:
-            new_namespace_path = []
+            new_namespace_path = cur_namespace_path
         try:
             LOOP.run(
                 self._inner.rename_table(
@@ -1593,7 +1593,7 @@ class AsyncLanceNamespaceDBConnection:
         if cur_namespace_path is None:
             cur_namespace_path = []
         if new_namespace_path is None:
-            new_namespace_path = []
+            new_namespace_path = cur_namespace_path
         try:
             await self._inner.rename_table(
                 cur_name,

@@ -1024,7 +1024,7 @@ class RemoteDBConnection(DBConnection):
         if cur_namespace_path is None:
             cur_namespace_path = []
         if new_namespace_path is None:
-            new_namespace_path = []
+            new_namespace_path = cur_namespace_path
         LOOP.run(
             self._conn.rename_table(
                 cur_name,
