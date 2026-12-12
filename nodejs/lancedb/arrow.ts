@@ -650,13 +650,17 @@ function checkFixedSizeBinaryWidths(
       checkFixedSizeBinaryWidths(item, child, column, row);
     }
   } else if (DataType.isStruct(type)) {
-    for (const child of type.children) {
-      checkFixedSizeBinaryWidths(
-        (value as Record<string, unknown>)[child.name],
-        child.type,
-        column,
-        row,
-      );
+    // Read each field the way Arrow's struct setter does.
+    for (const [index, child] of type.children.entries()) {
+      const field =
+        value instanceof Map
+          ? value.get(child.name)
+          : value instanceof Vector
+            ? value.get(index)
+            : Array.isArray(value)
+              ? value[index]
+              : (value as Record<string, unknown>)[child.name];
+      checkFixedSizeBinaryWidths(field, child.type, column, row);
     }
   } else if (DataType.isMap(type)) {
     const [key, item] = type.children[0].type.children;

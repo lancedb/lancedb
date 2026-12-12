@@ -741,6 +741,34 @@ describe.each(arrowVersions)(
           }),
         ).rejects.toThrow(message(2, 0, column));
       }
+
+      // Structs given as a Map or a positional array, inside a list or as
+      // the value of a map
+      const struct = new arrow.Struct([field("e")]);
+      const structTypes = [
+        new arrow.List(new arrow.Field("item", struct, true)),
+        new arrow.Map_(
+          new arrow.Field(
+            "entries",
+            new arrow.Struct([
+              new arrow.Field("key", new arrow.Utf8(), false),
+              new arrow.Field("value", struct, true),
+            ]),
+            false,
+          ),
+        ),
+      ];
+      for (const e of [Buffer.alloc(2), Buffer.alloc(6)]) {
+        for (const structValue of [new Map([["e", e]]), [e]]) {
+          const values = [[structValue], new Map([["k", structValue]])];
+          for (const [i, type] of structTypes.entries()) {
+            const rows = [{ id: 1, v: values[i] }];
+            expect(() =>
+              makeArrowTable(rows, { schema: schemaOf(type) }),
+            ).toThrow(message(e.length, 0));
+          }
+        }
+      }
     });
 
     it("finds dates in second and nanosecond columns by their value", async () => {
