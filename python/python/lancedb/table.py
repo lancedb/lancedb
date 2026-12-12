@@ -1348,15 +1348,22 @@ def _validate_provisional_cast(
         )
 
 
+def _field_order_type(data_type: pa.DataType) -> pa.DataType:
+    while isinstance(data_type, pa.BaseExtensionType):
+        data_type = data_type.storage_type
+    return data_type
+
+
 def _same_field_order(left: pa.Field, right: pa.Field) -> bool:
     """Compare field names recursively, ignoring differences in nullability."""
     if left.name != right.name:
         return False
-    if left.type == right.type:
-        return True
-    return left.type.num_fields == right.type.num_fields and all(
-        _same_field_order(left.type.field(i), right.type.field(i))
-        for i in range(left.type.num_fields)
+    # The C stream uses the extension's storage layout for its child arrays.
+    left_type = _field_order_type(left.type)
+    right_type = _field_order_type(right.type)
+    return left_type.num_fields == right_type.num_fields and all(
+        _same_field_order(left_type.field(i), right_type.field(i))
+        for i in range(left_type.num_fields)
     )
 
 

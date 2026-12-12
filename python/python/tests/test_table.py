@@ -5003,6 +5003,45 @@ def test_append_rejects_reordered_extension_fields_in_reader(mem_db):
     assert mem_db.open_table("geometry").count_rows() == 0
 
 
+@pytest.mark.parametrize("storage_order", ["xy", "yx"])
+def test_append_checks_reader_extension_storage_field_order(mem_db, storage_order):
+    class PointType(pa.ExtensionType):
+        def __init__(self, names):
+            super().__init__(
+                pa.struct([(name, pa.int64()) for name in names]), "example.point"
+            )
+
+        def __arrow_ext_serialize__(self):
+            return b"xy"
+
+        @classmethod
+        def __arrow_ext_deserialize__(cls, storage_type, serialized):
+            return cls([field.name for field in storage_type])
+
+    schema = pa.schema([("point", PointType("xy"))])
+    table = mem_db.create_table("points", schema=schema)
+    actual_type = PointType(storage_order)
+    data = [{"x": 1, "y": 2}]
+    array = pa.ExtensionArray.from_storage(
+        actual_type, pa.array(data, type=actual_type.storage_type)
+    )
+    batch = pa.record_batch([array], names=["point"])
+    reader = pa.RecordBatchReader.from_batches(schema, [batch])
+
+    if storage_order == "yx":
+        version = table.version
+        with pytest.raises(
+            RuntimeError, match="RecordBatchReader.*different field layout"
+        ):
+            table.add(reader)
+        table = mem_db.open_table("points")
+        assert table.version == version
+        assert table.count_rows() == 0
+    else:
+        table.add(reader)
+        assert table.to_arrow().to_pylist() == [{"point": data[0]}]
+
+
 def test_merge_insert(mem_db: DBConnection):
     table = mem_db.create_table(
         "my_table",
