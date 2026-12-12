@@ -1686,7 +1686,7 @@ def test_frameworks_agno_openai_examples() -> None:
 
     # --8<-- [start:frameworks_agno_agent]
     agent = Agent(
-        model=OpenAIResponses(id="gpt-5-mini"),
+        model=OpenAIResponses(id="gpt-6.1-terra"),
         knowledge=knowledge,
         search_knowledge=True,
         instructions="Search the transcript and answer only from retrieved context.",
