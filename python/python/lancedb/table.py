@@ -2626,7 +2626,7 @@ def _append_vector_columns(
                     if pa.types.is_null(vectors.type):
                         vectors = None
                     elif vectors.type != vector_type:
-                        vectors = vectors.cast(vector_type)
+                        vectors = _cast_vector_array(vectors, vector_type)
                         batch = batch.set_column(
                             batch.schema.get_field_index(vector_column), field, vectors
                         )
@@ -9380,6 +9380,18 @@ def _promote_integer_vector_type(
             )
             return make_list(promoted_inner)
     return None
+
+
+def _cast_vector_array(vectors: pa.Array, vector_type: pa.DataType) -> pa.Array:
+    """Cast a vector array to ``vector_type``, limiting checks to logical rows."""
+    try:
+        return vectors.cast(vector_type)
+    except pa.ArrowInvalid:
+        # PyArrow checks the full underlying child buffer on nested casts, so
+        # compact out-of-slice and masked-null entries before retrying.
+        return pc.take(vectors, np.arange(len(vectors), dtype=np.int64)).cast(
+            vector_type
+        )
 
 
 def _merge_metadata(*metadata_dicts: Optional[dict]) -> dict:
