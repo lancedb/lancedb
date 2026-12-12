@@ -736,7 +736,8 @@ def model_to_dict(model: pydantic.BaseModel) -> dict[str, Any]:
         If a ``datetime.time`` value has a non-null ``tzinfo``. LanceDB stores
         times as timezone-naive wall-clock values and cannot preserve the offset.
     """
-    return _model_value_to_arrow_compatible(model.model_dump())
+    # Arrow matches keys to the field names used by _pydantic_model_to_fields.
+    return _model_value_to_arrow_compatible(model.model_dump(by_alias=False))
 
 
 def _model_value_to_arrow_compatible(value: Any) -> Any:
