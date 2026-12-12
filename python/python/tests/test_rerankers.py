@@ -684,6 +684,16 @@ def test_rrf_multivector_ranks_each_result_list():
 
 
 @pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
+@pytest.mark.parametrize("deduplicate", [True, False])
+def test_rank_fusion_multivector_rejects_null_row_ids(reranker_cls, deduplicate):
+    first = pa.table({"_rowid": [1, 2], "text": ["a", "b"]})
+    second = pa.table({"_rowid": [2, None, None], "text": ["b", "c", "d"]})
+
+    with pytest.raises(ValueError, match="'_rowid' must not contain nulls"):
+        reranker_cls().rerank_multivector([first, second], deduplicate=deduplicate)
+
+
+@pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
 def test_rank_fusion_multivector_can_keep_duplicate_rows(reranker_cls):
     first = pa.table({"_rowid": [10, 20], "_distance": [0.125, 0.25]})
     second = pa.table({"_rowid": [20, 30], "_distance": [0.0625, 0.5]})
