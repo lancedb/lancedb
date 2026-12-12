@@ -630,6 +630,10 @@ def _(value: pa.MapScalar):
 
 @value_to_sql.register(np.ndarray)
 def _(value: np.ndarray):
+    if value.dtype.type in (np.datetime64, np.timedelta64):
+        # Keep NumPy scalars for the unit-aware serializers. tolist() turns
+        # nanoseconds into bare integers and other timestamps into naive datetimes.
+        return value_to_sql(value[()] if value.ndim == 0 else list(value))
     return value_to_sql(value.tolist())
 
 
