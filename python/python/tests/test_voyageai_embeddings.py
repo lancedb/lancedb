@@ -6,6 +6,8 @@
 These tests verify model registration and configuration without requiring API calls.
 """
 
+import io
+
 import numpy as np
 import pyarrow as pa
 import pytest
@@ -253,3 +255,72 @@ def test_contextual_source_embeddings_send_each_row_as_its_own_document():
     client.contextualized_embed.assert_called_once_with(
         inputs=[["first"], ["second"]], model="voyage-context-3", input_type="document"
     )
+
+
+def _multimodal_client():
+    """A client that returns each input's text length or position as its embedding."""
+    from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
+
+    client = MagicMock()
+    sent = []
+
+    def multimodal_embed(inputs, **kwargs):
+        start = len(sent)
+        sent.extend(inputs)
+        return MagicMock(embeddings=[[float(start + i)] for i in range(len(inputs))])
+
+    client.multimodal_embed.side_effect = multimodal_embed
+    VoyageAIEmbeddingFunction.client = client
+    return client
+
+
+def _png(width, height):
+    image_module = pytest.importorskip("PIL.Image")
+    buffer = io.BytesIO()
+    image_module.new("RGB", (width, height)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _batch_sizes(client):
+    return [len(c.kwargs["inputs"]) for c in client.multimodal_embed.call_args_list]
+
+
+@pytest.mark.parametrize(
+    "inputs,expected_batch_sizes",
+    [
+        # At most 1,000 inputs per request. A 10x10 image counts as 89 tokens.
+        pytest.param([(10, 10)] * 2001, [1000, 1000, 1], id="input-limit"),
+        # 2,000,000 pixels or more count as 3,571 tokens, so 89 fit in 320,000
+        pytest.param([(2000, 1000)] * 100, [89, 11], id="token-limit"),
+    ],
+)
+def test_image_source_embeddings_are_batched(inputs, expected_batch_sizes):
+    client = _multimodal_client()
+    func = get_registry().get("voyageai").create(name="voyage-multimodal-3")
+    images = {size: _png(*size) for size in set(inputs)}
+
+    embeddings = func.compute_source_embeddings([images[size] for size in inputs])
+
+    assert _batch_sizes(client) == expected_batch_sizes
+    assert embeddings == [[float(i)] for i in range(len(inputs))]
+
+
+@pytest.mark.parametrize(
+    "url,expected_batch_sizes",
+    [
+        # The size of a linked image is unknown, so it counts as the largest one
+        ("https://example.com/cat.jpg", [89, 11]),
+        # A video counts as the most one input can cost, so 10 fit
+        ("https://example.com/cat.mp4", [10] * 10),
+    ],
+    ids=["image-url", "video-url"],
+)
+def test_linked_media_source_embeddings_are_batched(url, expected_batch_sizes):
+    pytest.importorskip("PIL.Image")
+    client = _multimodal_client()
+    func = get_registry().get("voyageai").create(name="voyage-multimodal-3.5")
+
+    embeddings = func.compute_source_embeddings([url] * 100)
+
+    assert _batch_sizes(client) == expected_batch_sizes
+    assert len(embeddings) == 100
