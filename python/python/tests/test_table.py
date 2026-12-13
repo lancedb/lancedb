@@ -295,6 +295,62 @@ def test_table_to_pandas_default_matches_arrow(tmp_db: DBConnection):
     pd.testing.assert_frame_equal(table.to_pandas(), expected)
 
 
+def test_table_conversion_filter_and_projection(tmp_db: DBConnection):
+    pd = pytest.importorskip("pandas")
+    data = pa.table({"id": [1, 2], "text": ["one", "two"], "score": [100, 200]})
+    table = tmp_db.create_table("test_filtered_conversion", data=data)
+
+    assert table.to_arrow(columns=["text", "id"]).equals(data.select(["text", "id"]))
+    assert table.to_arrow(filter="id = 2").equals(data.slice(1))
+    assert table.to_arrow(filter=col("id") == 2, columns=["text"]).equals(
+        data.slice(1).select(["text"])
+    )
+    expected = (
+        data.slice(1).select(["text", "id"]).to_pandas(types_mapper=pd.ArrowDtype)
+    )
+    result = table.to_pandas(
+        filter="id = 2", columns=["text", "id"], types_mapper=pd.ArrowDtype
+    )
+    pd.testing.assert_frame_equal(result, expected)
+
+
+@pytest.mark.asyncio
+async def test_async_table_conversion_filter_and_projection(tmp_db_async):
+    pd = pytest.importorskip("pandas")
+    data = pa.table({"id": [1, 2], "text": ["one", "two"]})
+    table = await tmp_db_async.create_table("test_async_filtered_conversion", data=data)
+
+    options = {"filter": "id = 2", "columns": ["text"]}
+    expected = data.slice(1).select(["text"])
+    assert (await table.to_arrow(**options)).equals(expected)
+    pd.testing.assert_frame_equal(
+        await table.to_pandas(**options), expected.to_pandas()
+    )
+    empty = await table.to_arrow(filter="id < 0", columns=["text"])
+    assert empty.equals(expected.slice(0, 0))
+    with pytest.raises(ValueError, match="No field named missing"):
+        await table.to_arrow(columns=["missing"])
+
+
+@pytest.mark.parametrize("method", ["to_arrow", "to_pandas"])
+def test_table_conversion_rejects_empty_projection(tmp_db, method):
+    table = tmp_db.create_table("empty_projection", [{"id": 1, "payload": "example"}])
+
+    with pytest.raises(ValueError, match="columns must contain at least one column"):
+        getattr(table, method)(filter="id = 1", columns=[])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["to_arrow", "to_pandas"])
+async def test_async_table_conversion_rejects_empty_projection(tmp_db_async, method):
+    table = await tmp_db_async.create_table(
+        "empty_projection", [{"id": 1, "payload": "example"}]
+    )
+
+    with pytest.raises(ValueError, match="columns must contain at least one column"):
+        await getattr(table, method)(filter="id = 1", columns=[])
+
+
 def test_table_to_pandas_invalid_blob_mode_non_blob_table(tmp_db: DBConnection):
     data = pa.table({"id": [1, 2], "text": ["one", "two"]})
     table = tmp_db.create_table("test_to_pandas_invalid_blob_mode", data=data)
