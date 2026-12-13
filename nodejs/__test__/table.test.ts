@@ -5604,6 +5604,30 @@ describe("query option validation", () => {
     // limit(0) still returns no rows from a plain query.
     expect(await table.query().limit(0).toArray()).toHaveLength(0);
   });
+
+  it("checks offset against the native u32 range", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable("my_table", [
+      { id: 1n, vector: [0.1, 0.2] },
+      { id: 2n, vector: [0.3, 0.4] },
+    ]);
+    const invalidOffsets = [2.5, -1, NaN, 4294967296];
+    for (const offset of invalidOffsets) {
+      expect(() => table.query().offset(offset)).toThrow(
+        "offset must be an integer between 0 and 4294967295",
+      );
+      expect(() => table.vectorSearch([0.1, 0.2]).offset(offset)).toThrow(
+        "offset must be an integer between 0 and 4294967295",
+      );
+    }
+    expect(() => table.query().offset(4294967295)).not.toThrow();
+    expect(() =>
+      table.vectorSearch([0.1, 0.2]).offset(4294967295),
+    ).not.toThrow();
+    expect(() => table.query().offset(0)).not.toThrow();
+    expect(() => table.vectorSearch([0.1, 0.2]).offset(0)).not.toThrow();
+    expect(await table.query().offset(1).toArray()).toHaveLength(1);
+  });
 });
 
 describe("when dealing with branches", () => {
