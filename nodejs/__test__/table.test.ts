@@ -1861,6 +1861,39 @@ describe("merge insert", () => {
 
     expect(result.map((row) => ({ ...row }))).toEqual(expected);
   });
+  test("partial record merges preserve omitted non-nullable vectors", async () => {
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field("title", new Utf8(), false),
+      new Field(
+        "vector",
+        new FixedSizeList(2, new Field("item", new Float32(), true)),
+        false,
+      ),
+    ]);
+    const documents = await conn.createTable(
+      "documents",
+      [{ id: 1, title: "before", vector: [1, 2] }],
+      { schema },
+    );
+
+    const result = await documents
+      .mergeInsert("id")
+      .whenMatchedUpdateAll()
+      .execute([{ id: 1, title: "after" }]);
+    expect(result.numUpdatedRows).toBe(1);
+    await expect(
+      documents
+        .mergeInsert("id")
+        .whenNotMatchedInsertAll()
+        .execute([{ id: 2, title: "new" }]),
+    ).rejects.toThrow();
+    const rows = await documents.query().toArray();
+    expect(
+      rows.map(({ id, title, vector }) => ({ id, title, vector: [...vector] })),
+    ).toEqual([{ id: 1, title: "after", vector: [1, 2] }]);
+  });
+
   test("upsert on a composite key", async () => {
     const composite = await conn.createTable("composite", [
       { shard: "a", id: 1, val: "x" },
