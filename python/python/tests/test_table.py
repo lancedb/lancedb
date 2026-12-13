@@ -18,7 +18,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, localcontext
 from time import sleep
 from types import MappingProxyType, SimpleNamespace
-from typing import Any, List
+from typing import Any, Dict, List, Optional
 from unittest.mock import MagicMock, patch
 
 import lancedb
@@ -4715,6 +4715,49 @@ async def test_update_map_arrow_scalar(tmp_path, async_api, entries):
     assert result.rows_updated == 1
     assert actual.schema.field("attrs").type == map_type
     assert actual.sort_by("id")["attrs"].to_pylist() == [entries, entries]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True])
+async def test_update_dict_values_on_map_columns(tmp_path, async_api):
+    class Info(BaseModel):
+        labels: Dict[str, str]
+
+    class Item(LanceModel):
+        id: int
+        attrs: Dict[int, str]
+        info: Optional[Info] = None
+        history: List[Dict[str, int]] = []
+
+    updates = {
+        "attrs": {5: "five", 6: None},
+        "info": Info(labels={"k": "v"}),
+        "history": [{"z": 9}, {}],
+    }
+    row = Item(id=1, attrs={1: "one"}, info=Info(labels={"x": "y"}), history=[])
+    if async_api:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.create_table("maps", schema=Item)
+        await table.add([row])
+        result = await table.update(updates, where="id = 1")
+        actual = await table.query().to_arrow()
+    else:
+        db = lancedb.connect(tmp_path)
+        table = db.create_table("maps", schema=Item)
+        table.add([row])
+        result = table.update(values=updates, where="id = 1")
+        actual = table.to_arrow()
+
+    assert result.rows_updated == 1
+    assert actual.schema.field("attrs").type == pa.map_(pa.int64(), pa.string())
+    assert actual.to_pylist() == [
+        {
+            "id": 1,
+            "attrs": [(5, "five"), (6, None)],
+            "info": {"labels": [("k", "v")]},
+            "history": [[("z", 9)], []],
+        }
+    ]
 
 
 @pytest.mark.parametrize(
