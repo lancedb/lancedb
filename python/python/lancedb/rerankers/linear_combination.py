@@ -114,6 +114,11 @@ class LinearCombinationReranker(Reranker):
                     pa.nulls(len(vector_results), type=pa.float32()),
                 )
             return results
+
+        # A null ID would merge unrelated hits under the same None key.
+        if vector_results["_rowid"].null_count or fts_results["_rowid"].null_count:
+            raise ValueError("'_rowid' must not contain nulls for linear combination")
+
         # Convert only the values used for scoring to Python. The payload stays
         # in Arrow so types such as time64[ns] keep their full precision.
         score_columns = ("_rowid", "_distance", "_score")
