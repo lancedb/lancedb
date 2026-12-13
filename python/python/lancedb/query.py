@@ -234,6 +234,13 @@ def _table_to_rows(table: pa.Table) -> List[dict]:
     return rows
 
 
+# Per-model cache of fields whose annotations contain a nested BaseModel.
+# Scalar-only fields (for example list[float] embeddings) skip recursion.
+_nested_model_fields_cache: dict[
+    type[pydantic.BaseModel], tuple[tuple[str, Any], ...]
+] = {}
+
+
 def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:
     """Build ``model`` instances from result rows.
 
@@ -245,6 +252,56 @@ def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:
     for row in rows:
         _apply_alias_fallbacks(model, row, renames_by_model)
     return [model(**row) for row in rows]
+
+
+def _nested_model_fields(
+    model: type[pydantic.BaseModel],
+) -> tuple[tuple[str, Any], ...]:
+    """Fields of ``model`` whose annotations contain a nested BaseModel."""
+    from .pydantic import _contains_model
+
+    cached = _nested_model_fields_cache.get(model)
+    if cached is not None:
+        return cached
+    fields = tuple(
+        (name, field)
+        for name, field in model.model_fields.items()
+        if _contains_model(field.annotation)
+    )
+    _nested_model_fields_cache[model] = fields
+    return fields
+
+
+def _flat_alias_claims_key(
+    model: type[pydantic.BaseModel], key: str, *, excluding: str
+) -> bool:
+    """Whether another field claims ``key`` as a flat validation alias."""
+    for name, field in model.model_fields.items():
+        if name == excluding:
+            continue
+        for alias in _alias_choices(field.validation_alias or field.alias):
+            if isinstance(alias, str) and alias == key:
+                return True
+            if (
+                isinstance(alias, pydantic.AliasPath)
+                and len(alias.path) == 1
+                and alias.path[0] == key
+            ):
+                return True
+    return False
+
+
+def _has_deeper_path_readers(model: type[pydantic.BaseModel], key: str) -> bool:
+    """Whether an AliasPath reads nested keys under ``key`` on ``model``."""
+    for field in model.model_fields.values():
+        for alias in _alias_choices(field.validation_alias or field.alias):
+            if (
+                isinstance(alias, pydantic.AliasPath)
+                and len(alias.path) > 1
+                and alias.path[0] == key
+            ):
+                return True
+    return False
 
 
 def _alias_renames(model: type[pydantic.BaseModel]) -> dict:
@@ -292,11 +349,24 @@ def _alias_renames(model: type[pydantic.BaseModel]) -> dict:
 
 
 def _apply_alias_fallbacks(
-    model: type[pydantic.BaseModel], row: dict, renames_by_model: dict
+    model: type[pydantic.BaseModel],
+    row: dict,
+    renames_by_model: dict,
+    *,
+    preserve_names: bool = False,
 ) -> None:
-    for name, field in model.model_fields.items():
-        if name in row:
-            _apply_nested_alias_fallbacks(field.annotation, row[name], renames_by_model)
+    for name, field in _nested_model_fields(model):
+        if name not in row:
+            continue
+        # Another field's flat alias owns this key; leave it for pydantic.
+        if _flat_alias_claims_key(model, name, excluding=name):
+            continue
+        _apply_nested_alias_fallbacks(
+            field.annotation,
+            row[name],
+            renames_by_model,
+            preserve_names=preserve_names or _has_deeper_path_readers(model, name),
+        )
 
     if model not in renames_by_model:
         renames_by_model[model] = _alias_renames(model)
@@ -309,17 +379,36 @@ def _apply_alias_fallbacks(
             # root point inside the stored value instead of to the value.
             if any(_has_alias_value(alias, candidate) for alias in choices[:index]):
                 continue
-            row[target] = row.pop(name)
+            if preserve_names:
+                # Keep the stored name so AliasPath readers on the parent still
+                # resolve; pydantic picks the alias for this model.
+                row[target] = row[name]
+            else:
+                row[target] = row.pop(name)
             break
 
 
+def _mapping_value_annotation(origin: Any, args: tuple[Any, ...]) -> Any | None:
+    """Return the value annotation for a Mapping/dict origin, if any."""
+    if len(args) >= 2 and (
+        origin in (dict, Dict, Mapping)
+        or (inspect.isclass(origin) and issubclass(origin, Mapping))
+    ):
+        return args[1]
+    return None
+
+
 def _apply_nested_alias_fallbacks(
-    annotation: Any, value: Any, renames_by_model: dict
+    annotation: Any,
+    value: Any,
+    renames_by_model: dict,
+    *,
+    preserve_names: bool = False,
 ) -> None:
     """Apply alias fallbacks to the nested model values stored in ``value``."""
-    from .pydantic import _resolve_named_type
+    from .pydantic import _contains_model, _resolve_named_type
 
-    if value is None:
+    if value is None or not _contains_model(annotation):
         return
     tp = _resolve_named_type(annotation)
     origin = get_origin(tp)
@@ -330,23 +419,51 @@ def _apply_nested_alias_fallbacks(
             and issubclass(tp, pydantic.BaseModel)
             and isinstance(value, dict)
         ):
-            _apply_alias_fallbacks(tp, value, renames_by_model)
+            _apply_alias_fallbacks(
+                tp, value, renames_by_model, preserve_names=preserve_names
+            )
         return
     if origin is Annotated:
-        _apply_nested_alias_fallbacks(args[0], value, renames_by_model)
-    elif origin is Union or origin is UnionType:
+        _apply_nested_alias_fallbacks(
+            args[0], value, renames_by_model, preserve_names=preserve_names
+        )
+        return
+    if origin is Union or origin is UnionType:
         members = [arg for arg in args if arg is not type(None)]
         # With several candidates the stored value does not say which one it is.
         if len(members) == 1:
-            _apply_nested_alias_fallbacks(members[0], value, renames_by_model)
-    elif not isinstance(value, list) or not args:
+            _apply_nested_alias_fallbacks(
+                members[0], value, renames_by_model, preserve_names=preserve_names
+            )
         return
-    elif origin is tuple and not (len(args) == 2 and args[1] is Ellipsis):
-        for item_type, item in zip(args, value):
-            _apply_nested_alias_fallbacks(item_type, item, renames_by_model)
-    elif inspect.isclass(origin) and issubclass(origin, AbcIterable):
+    value_annotation = _mapping_value_annotation(origin, args)
+    if value_annotation is not None:
+        if isinstance(value, Mapping):
+            for item in value.values():
+                _apply_nested_alias_fallbacks(
+                    value_annotation,
+                    item,
+                    renames_by_model,
+                    preserve_names=preserve_names,
+                )
+        return
+    if not args:
+        return
+    if origin is tuple and not (len(args) == 2 and args[1] is Ellipsis):
+        if isinstance(value, (list, tuple)):
+            for item_type, item in zip(args, value):
+                _apply_nested_alias_fallbacks(
+                    item_type, item, renames_by_model, preserve_names=preserve_names
+                )
+        return
+    if isinstance(value, (list, tuple, set, frozenset)) and (
+        origin in (list, List, tuple, Tuple, set, frozenset)
+        or (inspect.isclass(origin) and issubclass(origin, AbcIterable))
+    ):
         for item in value:
-            _apply_nested_alias_fallbacks(args[0], item, renames_by_model)
+            _apply_nested_alias_fallbacks(
+                args[0], item, renames_by_model, preserve_names=preserve_names
+            )
 
 
 AnalyzePlanDistributedMetrics = Literal["aggregate", "per_worker", "full"]

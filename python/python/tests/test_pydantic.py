@@ -1355,6 +1355,9 @@ class _Person(LanceModel):
     home: _Address
     work: Optional[_Address] = None
     previous: List[_Address] = []
+    addresses: dict[str, _Address] = {}
+    optional_addresses: Optional[dict[str, _Address]] = None
+    address_lists: list[dict[str, _Address]] = []
     vector: Vector(2)
 
 
@@ -1362,6 +1365,9 @@ _PERSON = _Person(
     personId=1,
     home=_Address(zipCode="12345", street=_Street(streetName="Main St")),
     previous=[_Address(zipCode="111"), _Address(street=_Street(streetName="Old"))],
+    addresses={"home": _Address(zipCode="12345")},
+    optional_addresses={"work": _Address(zipCode="999")},
+    address_lists=[{"old": _Address(zipCode="111")}],
     vector=[0.5, 0.25],
 )
 
@@ -1382,6 +1388,70 @@ async def test_aliased_nested_models_read_back_their_own_table_async(mem_db_asyn
     await tbl.add([_PERSON])
 
     assert await tbl.query().to_pydantic(_Person) == [_PERSON]
+
+
+def test_to_pydantic_leaves_aliased_dict_inputs_alone(mem_db):
+    # A flat alias on another field can share a nested model's field name.
+    # Conversion must not rewrite that field's dict as if it were the model.
+    class Child(BaseModel):
+        user_id: int = Field(alias="userId")
+
+    class Row(LanceModel):
+        nested: Optional[Child] = Field(None, alias="other")
+        record: dict[str, int] = Field(alias="nested")
+
+    tbl = mem_db.create_table("collision", data=[{"nested": {"user_id": 42}}])
+    assert Row(**tbl.to_arrow().to_pylist()[0]).record == {"user_id": 42}
+    assert tbl.search().to_pydantic(Row)[0].record == {"user_id": 42}
+
+
+@pytest.mark.asyncio
+async def test_to_pydantic_leaves_aliased_dict_inputs_alone_async(mem_db_async):
+    class Child(BaseModel):
+        user_id: int = Field(alias="userId")
+
+    class Row(LanceModel):
+        nested: Optional[Child] = Field(None, alias="other")
+        record: dict[str, int] = Field(alias="nested")
+
+    tbl = await mem_db_async.create_table(
+        "collision", data=[{"nested": {"user_id": 42}}]
+    )
+    assert (await tbl.query().to_pydantic(Row))[0].record == {"user_id": 42}
+
+
+def test_to_pydantic_preserves_aliaspath_inputs(mem_db):
+    # Rewriting nested keys in place must not drop a parent AliasPath value.
+    from pydantic import AliasPath
+
+    class Address(BaseModel):
+        zip_code: int = Field(0, alias="zipCode")
+
+    class Order(LanceModel):
+        home: Address
+        saved_zip: int = Field(0, validation_alias=AliasPath("home", "zip_code"))
+
+    tbl = mem_db.create_table("path", data=[{"home": {"zip_code": 42}}])
+    [result] = tbl.search().to_pydantic(Order)
+    assert result.saved_zip == 42
+    assert result.home.zip_code == 42
+
+
+@pytest.mark.asyncio
+async def test_to_pydantic_preserves_aliaspath_inputs_async(mem_db_async):
+    from pydantic import AliasPath
+
+    class Address(BaseModel):
+        zip_code: int = Field(0, alias="zipCode")
+
+    class Order(LanceModel):
+        home: Address
+        saved_zip: int = Field(0, validation_alias=AliasPath("home", "zip_code"))
+
+    tbl = await mem_db_async.create_table("path", data=[{"home": {"zip_code": 42}}])
+    [result] = await tbl.query().to_pydantic(Order)
+    assert result.saved_zip == 42
+    assert result.home.zip_code == 42
 
 
 @pytest.mark.skipif(
