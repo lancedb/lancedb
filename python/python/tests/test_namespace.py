@@ -2935,3 +2935,70 @@ def test_namespace_hybrid_fts_fallback_keeps_consistent_snapshot(tmp_path, case)
     )
     assert pushdown_calls == 0
     assert set(result["id"].to_pylist()) == {1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    ["combined_fields", "auto_fuzziness", "document_granularity"],
+)
+async def test_async_namespace_hybrid_fts_fallback_keeps_consistent_snapshot(
+    tmp_path, case
+):
+    pytest.importorskip("lance.namespace")
+    from lance.namespace import DirectoryNamespace
+    from lancedb.index import FTS
+    from lancedb.query import CombinedFieldsQuery, DocumentGranularity, MatchQuery
+
+    if case == "combined_fields":
+        fts_query = CombinedFieldsQuery("hello", ["title", "body"])
+    elif case == "auto_fuzziness":
+        fts_query = MatchQuery("hellp", "title", fuzziness=None)
+    else:
+        fts_query = MatchQuery(
+            "hello", "title", document_granularity=DocumentGranularity.ROW
+        )
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "t", [{"id": 1, "vector": [0.0, 0.0], "title": "hello", "body": "world"}]
+    )
+    table.create_index("title", config=FTS())
+    table.create_index("body", config=FTS())
+    backend = DirectoryNamespace(root=str(tmp_path), manifest_enabled="false")
+    pushdown_calls = 0
+
+    class HybridFallbackNamespace(LanceNamespace):
+        def namespace_id(self):
+            return f"async-hybrid-fallback:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            nonlocal pushdown_calls
+            pushdown_calls += 1
+            return backend.query_table(request).data
+
+    adb = lancedb.AsyncLanceNamespaceDBConnection(
+        HybridFallbackNamespace(),
+        namespace_client_pushdown_operations=["QueryTable"],
+    )
+    pushed = await adb.open_table("t")
+    assert await pushed.count_rows() == 1
+
+    db.create_table(
+        "t",
+        [{"id": 2, "vector": [0.0, 0.0], "title": "other", "body": "new"}],
+        mode="overwrite",
+    )
+
+    result = (
+        await pushed.query()
+        .nearest_to([0.0, 0.0])
+        .nearest_to_text(fts_query)
+        .limit(10)
+        .to_arrow()
+    )
+    assert pushdown_calls == 0
+    assert set(result["id"].to_pylist()) == {1}

@@ -8564,16 +8564,11 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             AsyncVectorQuery(self._inner.to_vector_query(), self._table)
         )
 
-        # A non-default wand_factor or an FTS feature unsupported by namespace
-        # QueryTable forces the FTS leg to execute locally. Force the vector leg
-        # local as well so both legs use the same embedded table handle and
-        # snapshot. The default wand_factor (1.0) does not require local execution.
-        fts_inner = fts_query.to_query_object().full_text_query
-        if (self.get_wand_factor() is not None and self.get_wand_factor() != 1.0) or (
-            fts_inner is not None
-            and isinstance(fts_inner.query, FullTextQuery)
-            and _unsupported_namespace_fts_feature(fts_inner.query) is not None
-        ):
+        # A non-default wand_factor forces the FTS leg to execute locally.
+        # Force the vector leg local as well so both legs use the same
+        # embedded table handle and snapshot. The default factor (1.0)
+        # does not require local execution.
+        if self.get_wand_factor() is not None and self.get_wand_factor() != 1.0:
             vec_query._force_local_namespace_execution()
 
         # Only one of the two sub-queries carries the limit when it was never
