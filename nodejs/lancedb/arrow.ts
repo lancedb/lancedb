@@ -711,10 +711,17 @@ function checkListValues(
         `Expected a list${name} but found ${typeof value === "object" ? "string" : typeof value} ${shown} at row ${row}`,
       );
     }
-    if (!Array.isArray(value)) return;
+    // The builder reads typed arrays by index too, so their elements are
+    // checked like array items.
+    if (
+      !Array.isArray(value) &&
+      !(ArrayBuffer.isView(value) && !(value instanceof DataView))
+    ) {
+      return;
+    }
     const child = type.children[0].type;
     if (!holdsList(child)) return;
-    for (const item of value) {
+    for (const item of value as ArrayLike<unknown> & Iterable<unknown>) {
       checkListValues(item, child, column, row);
     }
   } else if (DataType.isStruct(type)) {

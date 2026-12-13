@@ -880,7 +880,7 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
     // Arrow's list builder reads any value by length and index: it would
     // store "abc" as ["a", "b", "c"] and a number or boolean as [].
     it("rejects a string, number or boolean given for a list", async function () {
-      const item = (type: DataType) => new Field("item", type, true);
+      const item = (type: unknown) => new Field("item", type, true);
       const schema = new Schema([
         new Field("tags", new List(item(new Utf8())), true),
         new Field("ids", new List(item(new Int32())), true),
@@ -937,6 +937,10 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
         [
           { nested: [[1], 5] },
           "Expected a list for column 'nested' but found number 5 at row 0",
+        ],
+        [
+          { nested: new Int32Array([1, 2]) },
+          "Expected a list for column 'nested' but found number 1 at row 0",
         ],
         [
           { times: "abc" },
