@@ -804,12 +804,12 @@ def test_rank_fusion_multivector_can_keep_duplicate_rows(reranker_cls):
     ]
 
 
-@pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
+@pytest.mark.parametrize(
+    "reranker_cls", [RRFReranker, MRRReranker, LinearCombinationReranker]
+)
 @pytest.mark.parametrize("return_score", ["relevance", "all"])
 @pytest.mark.parametrize("vector_id, fts_id", [(None, None), (None, 1), (1, None)])
-def test_rank_fusion_hybrid_rejects_null_row_ids(
-    reranker_cls, return_score, vector_id, fts_id
-):
+def test_hybrid_rejects_null_row_ids(reranker_cls, return_score, vector_id, fts_id):
     vector = pa.table(
         {"_rowid": pa.array([vector_id], pa.uint64()), "_distance": [0.1]}
     )
