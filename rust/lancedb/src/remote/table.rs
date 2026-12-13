@@ -1772,19 +1772,38 @@ impl<S: HttpSend> RemoteTable<S> {
                             .into(),
                     });
                 }
-                let has_and = match &full_text_search.query {
-                    FtsQuery::Match(query) => query.operator == Operator::And,
-                    FtsQuery::MultiMatch(query) => query
-                        .match_queries
-                        .iter()
-                        .any(|query| query.operator == Operator::And),
-                    _ => false,
-                };
-                if has_and {
-                    return Err(Error::NotSupported {
-                        message: "AND full-text queries require server version 0.3.0 or later"
-                            .into(),
-                    });
+                match &full_text_search.query {
+                    FtsQuery::Boolean(_) => {
+                        return Err(Error::NotSupported {
+                            message: "Boolean full-text queries require LanceDB Enterprise server version 0.3.0 or later"
+                                .into(),
+                        });
+                    }
+                    FtsQuery::Boost(_) => {
+                        return Err(Error::NotSupported {
+                            message: "Boost full-text queries require LanceDB Enterprise server version 0.3.0 or later"
+                                .into(),
+                        });
+                    }
+                    FtsQuery::Match(query) if query.operator == Operator::And => {
+                        return Err(Error::NotSupported {
+                            message: "AND full-text queries require server version 0.3.0 or later"
+                                .into(),
+                        });
+                    }
+                    FtsQuery::MultiMatch(query)
+                        if query
+                            .match_queries
+                            .iter()
+                            .any(|query| query.operator == Operator::And) =>
+                    {
+                        return Err(Error::NotSupported {
+                            message: "AND full-text queries require server version 0.3.0 or later"
+                                .into(),
+                        });
+                    }
+                    FtsQuery::Match(_) | FtsQuery::Phrase(_) | FtsQuery::MultiMatch(_) => {}
+                    FtsQuery::CombinedFields(_) => unreachable!("checked above"),
                 }
                 body["full_text_query"] = serde_json::json!({
                     "columns": full_text_search.columns().into_iter().collect::<Vec<_>>(),
@@ -10217,6 +10236,56 @@ mod tests {
             assert!(matches!(result, Err(Error::NotSupported { message })
                 if message.contains("CombinedFields") && message.contains("0.3.0")));
         }
+    }
+
+    #[tokio::test]
+    async fn test_query_boolean_and_boost_fts_rejected_on_legacy_server() {
+        use lance_index::scalar::inverted::query::{BooleanQuery, BoostQuery, Occur};
+
+        let table = Table::new_with_handler_version::<&str>(
+            "my_table",
+            semver::Version::new(0, 2, 0),
+            |request| {
+                panic!(
+                    "unexpected legacy FTS request: {:?}",
+                    request_body_json(&request)
+                )
+            },
+        );
+        let positive: FtsQuery = MatchQuery::new("rust".into())
+            .with_column(Some("title".into()))
+            .into();
+        let negative: FtsQuery = MatchQuery::new("python".into())
+            .with_column(Some("body".into()))
+            .into();
+
+        let boolean_query: FtsQuery = BooleanQuery::new(vec![
+            (Occur::Must, positive.clone()),
+            (Occur::MustNot, negative.clone()),
+        ])
+        .into();
+        let boolean_result = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new_query(boolean_query))
+            .execute()
+            .await;
+        assert!(matches!(
+            boolean_result,
+            Err(Error::NotSupported { message })
+                if message.contains("Boolean") && message.contains("0.3.0")
+        ));
+
+        let boost_query: FtsQuery = BoostQuery::new(positive, negative, Some(0.2)).into();
+        let boost_result = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new_query(boost_query))
+            .execute()
+            .await;
+        assert!(matches!(
+            boost_result,
+            Err(Error::NotSupported { message })
+                if message.contains("Boost") && message.contains("0.3.0")
+        ));
     }
 
     #[tokio::test]
