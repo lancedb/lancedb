@@ -8,7 +8,7 @@ availability:
   enterprise: available
 ---
 
-import { PyFilterSearch, TsFilterSearchBody, TsFilterSearchTail } from '/snippets/search_examples.mdx';
+import { PyCompareVectorFilterModes, PyFilterSearch, TsFilterSearchBody, TsFilterSearchTail } from '/snippets/search_examples.mdx';
 import { RsExampleBody as RsFilterSearchBody, RsExampleTail as RsFilterSearchTail } from '/snippets/search_filter_search.mdx';
 
 A filter restricts results to rows that satisfy a condition. Use it on its
@@ -58,6 +58,25 @@ vector and full-text searches.
 
 SDK filters use SQL expressions without requiring a SQL connection. For
 Enterprise SQL queries, see [SELECT](/sql/dql/select#filtering).
+
+### Search a subset of a shared table {#search-a-subset-of-a-shared-table}
+
+Use prefiltering when you need the nearest match within a group, such as one
+character's memories in a shared table. On the sample table above, the closest
+vector belongs to the gardening record. Prefiltering returns the nearest animal
+record. Postfiltering takes the gardening record first, then discards it. Both
+queries below bypass the vector index so the difference comes from filter timing.
+
+<CodeBlock filename="Python" language="python" icon="python">
+{PyCompareVectorFilterModes}
+</CodeBlock>
+
+For a filter that matches few rows, start with an exact search over the eligible
+rows. For larger groups, compare the latency and recall of approximate search
+using a [vector index](/indexing/vector-index). A [scalar index](/indexing/scalar-index)
+on the filter column can speed up finding eligible rows. Compare a shared table
+with one table per group using your own group sizes and query patterns before
+choosing a layout.
 
 ## Prefilter with keys from another table {#prefilter-with-subquery}
 
