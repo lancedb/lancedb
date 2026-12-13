@@ -154,7 +154,43 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
     def from_fragment(self, **kwargs):
         raise NotImplementedError
 
+    def _expression_source_schema(self) -> pa.Schema:
+        query = self.table.search()
+        output_schema = getattr(query, "output_schema", None)
+        if output_schema is None:
+            # Test doubles and older custom Table implementations may not expose
+            # schema planning. Their logical schema is the best data-free fallback.
+            return self.table.schema
+
+        # Blob scans automatically expose _rowid to the source reader even when
+        # it was not explicitly requested. Mirror that preparation so expression
+        # filters bind against exactly the schema to_batches() will return.
+        query_for_scan = getattr(query, "_query_for_scan", None)
+        if query_for_scan is not None and query_for_scan().with_row_id:
+            query = query.with_row_id(True)
+        query = query.limit(1)
+        return query.output_schema()
+
     def head(self, num_rows: int):
+        if num_rows == 0:
+            if isinstance(self.filter, pa.compute.Expression):
+                source_reader = pa.RecordBatchReader.from_batches(
+                    self._expression_source_schema(), iter(())
+                )
+                try:
+                    scanner = pa.dataset.Scanner.from_batches(
+                        source_reader,
+                        columns=self.columns,
+                        filter=self.filter,
+                    )
+                    return scanner.projected_schema.empty_table()
+                finally:
+                    source_reader.close()
+            reader = self.to_reader(limit=1)
+            try:
+                return reader.schema.empty_table()
+            finally:
+                reader.close()
         return self.to_reader(limit=num_rows).read_all()
 
     @property
@@ -195,13 +231,11 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
             query = query.where(self.filter, prefilter=True)
         return self._to_batches_with_readahead_fallback(query)
 
-    def _to_reader_with_expression(self, *, limit: Optional[int] = None):
+    def _scanner_with_expression(self):
         # LanceDB filters are SQL strings, but engines such as DuckDB push down
         # pyarrow compute expressions.  Scan the table and apply the filter and
         # projection with pyarrow, since the filter may reference columns that
         # are not part of the projection.
-        if limit is not None and limit <= 0:
-            raise ValueError("limit must be positive")
         query = self.table.search()
         if self._is_local_native_table():
             query = query.limit(None)
@@ -217,10 +251,21 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
             from_batches_kwargs["batch_readahead"] = self.batch_readahead
         if self.fragment_readahead is not None:
             from_batches_kwargs["fragment_readahead"] = self.fragment_readahead
-        scanner = pa.dataset.Scanner.from_batches(
-            self._to_batches_with_readahead_fallback(query),
-            **from_batches_kwargs,
-        )
+        source_reader = self._to_batches_with_readahead_fallback(query)
+        try:
+            scanner = pa.dataset.Scanner.from_batches(
+                source_reader,
+                **from_batches_kwargs,
+            )
+        except Exception:
+            source_reader.close()
+            raise
+        return scanner, source_reader
+
+    def _to_reader_with_expression(self, *, limit: Optional[int] = None):
+        if limit is not None and limit <= 0:
+            raise ValueError("limit must be positive")
+        scanner, _ = self._scanner_with_expression()
         if limit is None:
             return scanner.to_reader()
         return scanner.head(limit).to_reader()

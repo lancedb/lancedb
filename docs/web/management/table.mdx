@@ -276,6 +276,14 @@ on LanceDB Embedded tables. On LanceDB Enterprise tables, use
 `table.search().limit(100).to_pandas()` instead of `table.to_pandas()`, and
 `table.search().limit(100).to_arrow()` instead of `table.to_arrow()`.
 
+Pass `filter` to select rows and `columns` to read only the listed columns.
+LanceDB applies both before converting the result to Arrow or pandas.
+Use `columns=None` to read all columns. An empty column list raises `ValueError`.
+
+```python
+filtered = table.to_arrow(filter="price > 15", columns=["item", "price"])
+```
+
 ## Rename and clone tables {#rename-clone}
 
 <CodeGroup>

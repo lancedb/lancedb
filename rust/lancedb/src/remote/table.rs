@@ -22973,6 +22973,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_hybrid_remote_output_schema_splits_legs_and_includes_relevance_score() {
+        const SNAPSHOT_ID: &str =
+            "v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = bodies.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            let body = request_body_json(&request);
+            let has_fts = body.get("full_text_query").is_some_and(|v| !v.is_null());
+            let has_vec = body
+                .get("vector")
+                .and_then(|v| v.as_array())
+                .is_some_and(|v| !v.is_empty());
+            assert!(
+                has_fts ^ has_vec,
+                "hybrid output_schema must send separate FTS and vector leg requests, got: {body}"
+            );
+            recorded.lock().unwrap().push((has_fts, has_vec));
+            let batch = if has_fts {
+                leg("_score", vec!["a"], true)
+            } else {
+                leg("_distance", vec!["a"], true)
+            };
+            http::Response::builder()
+                .status(200)
+                .header(QUERY_VERSION_HEADER.as_str(), "7")
+                .header(QUERY_SNAPSHOT_HEADER, SNAPSHOT_ID)
+                .body(write_ipc_file(&batch))
+                .unwrap()
+        });
+
+        let schema = hybrid(&table).limit(2).output_schema().await.unwrap();
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        assert!(schema.field_with_name("_relevance_score").is_ok());
+        assert!(schema.field_with_name(ROW_ID).is_err());
+        assert_eq!(
+            schema.metadata().get("lancedb:query_version"),
+            Some(&"7".to_string())
+        );
+        assert_eq!(
+            schema.metadata().get("lancedb:query_snapshot"),
+            Some(&SNAPSHOT_ID.to_string())
+        );
+    }
+
+    #[tokio::test]
     async fn test_stats_num_deleted_rows_is_none_when_absent() {
         // The stats endpoint does not report num_deleted_rows, so the response
         // must still parse and value set to None.

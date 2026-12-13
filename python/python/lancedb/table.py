@@ -32,6 +32,7 @@ from typing import (
     Sequence,
     Tuple,
     TypedDict,
+    TypeVar,
     Union,
     overload,
 )
@@ -2801,6 +2802,21 @@ def _normalize_progress(progress):
     return progress, False
 
 
+_TableScan = TypeVar("_TableScan", LanceEmptyQueryBuilder, AsyncQuery)
+
+
+def _project_table_scan(
+    query: _TableScan, filter: str | Expr | None, columns: list[str] | None
+) -> _TableScan:
+    if columns is not None and not columns:
+        raise ValueError("columns must contain at least one column name or be None")
+    if filter is not None:
+        query = query.where(filter)
+    if columns is not None:
+        query = query.select(columns)
+    return query
+
+
 class Table(ABC):
     """
     A Table is a collection of Records in a LanceDB Database.
@@ -3011,7 +3027,14 @@ class Table(ABC):
         """
         raise NotImplementedError("count_rows is not supported for this table type")
 
-    def to_pandas(self, blob_mode: BlobMode = "lazy", **kwargs) -> "pandas.DataFrame":
+    def to_pandas(
+        self,
+        blob_mode: BlobMode = "lazy",
+        *,
+        filter: str | Expr | None = None,
+        columns: list[str] | None = None,
+        **kwargs,
+    ) -> "pandas.DataFrame":
         """Return the table as a pandas DataFrame.
 
         This method raises ``NotImplementedError`` on LanceDB Enterprise tables.
@@ -3026,6 +3049,11 @@ class Table(ABC):
         blob_mode: str, default "lazy"
             Controls how blob columns are returned for backends that support
             Lance blob-aware pandas conversion.
+        filter: str or Expr, optional
+            Select rows matching this SQL predicate or expression.
+        columns: list of str, optional
+            Read only these columns, in order. Pass None to read all columns.
+            An empty list raises ValueError.
         **kwargs
             Forwarded to PyArrow / Lance pandas conversion.
 
@@ -3033,10 +3061,20 @@ class Table(ABC):
         -------
         pd.DataFrame
         """
+        if filter is not None or columns is not None:
+            return self.to_arrow(
+                blob_mode=blob_mode, filter=filter, columns=columns
+            ).to_pandas(**kwargs)
         return self.to_arrow().to_pandas(**kwargs)
 
     @abstractmethod
-    def to_arrow(self, *, blob_mode: BlobMode = "lazy") -> pa.Table:
+    def to_arrow(
+        self,
+        *,
+        blob_mode: BlobMode = "lazy",
+        filter: str | Expr | None = None,
+        columns: list[str] | None = None,
+    ) -> pa.Table:
         """Return the table as a pyarrow Table.
 
         This method raises ``NotImplementedError`` on LanceDB Enterprise tables.
@@ -3052,6 +3090,11 @@ class Table(ABC):
             ``fetch_blobs`` reads. ``"descriptions"`` returns them without it.
             ``"bytes"`` returns payload bytes for supported row-addressable blob
             columns and raises for blobs inside lists.
+        filter: str or Expr, optional
+            Select rows matching this SQL predicate or expression.
+        columns: list of str, optional
+            Read only these columns, in order. Pass None to read all columns.
+            An empty list raises ValueError.
 
         Returns
         -------
@@ -7177,13 +7220,25 @@ class LanceTable(Table):
         """Return the first n rows of the table."""
         return LOOP.run(self._table.head(n))
 
-    def to_pandas(self, blob_mode: BlobMode = "lazy", **kwargs) -> "pd.DataFrame":
+    def to_pandas(
+        self,
+        blob_mode: BlobMode = "lazy",
+        *,
+        filter: str | Expr | None = None,
+        columns: list[str] | None = None,
+        **kwargs,
+    ) -> "pd.DataFrame":
         """Return the table as a pandas DataFrame.
 
         Parameters
         ----------
         blob_mode: str, default "lazy"
             Controls how Lance blob columns are returned.
+        filter: str or Expr, optional
+            Select rows matching this SQL predicate or expression.
+        columns: list of str, optional
+            Read only these columns, in order. Pass None to read all columns.
+            An empty list raises ValueError.
         **kwargs
             Forwarded to Lance pandas conversion.
 
@@ -7192,6 +7247,9 @@ class LanceTable(Table):
         pd.DataFrame
         """
         validate_blob_mode(blob_mode)
+        if filter is not None or columns is not None:
+            query = _project_table_scan(self.search(), filter, columns)
+            return query.to_pandas(blob_mode=blob_mode, **kwargs)
         if blob_mode == "descriptions" or not schema_has_blob_field(self.schema):
             arrow_tbl = self.to_arrow()
             if blob_mode == "descriptions":
@@ -7212,7 +7270,13 @@ class LanceTable(Table):
 
         return self.to_lance().to_pandas(blob_mode=blob_mode, **kwargs)
 
-    def to_arrow(self, *, blob_mode: BlobMode = "lazy") -> pa.Table:
+    def to_arrow(
+        self,
+        *,
+        blob_mode: BlobMode = "lazy",
+        filter: str | Expr | None = None,
+        columns: list[str] | None = None,
+    ) -> pa.Table:
         """Return the table as a pyarrow Table.
 
         Parameters
@@ -7222,11 +7286,19 @@ class LanceTable(Table):
             ``fetch_blobs`` reads. ``"descriptions"`` returns them without it.
             ``"bytes"`` returns payload bytes for supported row-addressable blob
             columns and raises for blobs inside lists.
+        filter: str or Expr, optional
+            Select rows matching this SQL predicate or expression.
+        columns: list of str, optional
+            Read only these columns, in order. Pass None to read all columns.
+            An empty list raises ValueError.
 
         Returns
         -------
         pa.Table"""
         validate_blob_mode(blob_mode)
+        if filter is not None or columns is not None:
+            query = _project_table_scan(self.search(), filter, columns)
+            return query.to_arrow(blob_mode=blob_mode)
         if blob_mode != "lazy" and schema_has_blob_field(self.schema):
             return self.search().to_arrow(blob_mode=blob_mode)
         if (
@@ -10104,7 +10176,14 @@ class AsyncTable:
     async def _set_tracking_branch(self, branch: Optional[str] = None) -> None:
         await self._inner._set_tracking_branch(branch)
 
-    async def to_pandas(self, blob_mode: BlobMode = "lazy", **kwargs) -> "pd.DataFrame":
+    async def to_pandas(
+        self,
+        blob_mode: BlobMode = "lazy",
+        *,
+        filter: str | Expr | None = None,
+        columns: list[str] | None = None,
+        **kwargs,
+    ) -> "pd.DataFrame":
         """Return the table as a pandas DataFrame.
 
         Parameters
@@ -10112,6 +10191,11 @@ class AsyncTable:
         blob_mode: str, default "lazy"
             Controls how Lance blob columns are returned. LanceDB Enterprise supports
             "descriptions"; "bytes" and "lazy" are not yet supported.
+        filter: str or Expr, optional
+            Select rows matching this SQL predicate or expression.
+        columns: list of str, optional
+            Read only these columns, in order. Pass None to read all columns.
+            An empty list raises ValueError.
         **kwargs
             Forwarded to PyArrow / Lance pandas conversion.
 
@@ -10120,6 +10204,9 @@ class AsyncTable:
         pd.DataFrame
         """
         validate_blob_mode(blob_mode)
+        if filter is not None or columns is not None:
+            query = _project_table_scan(self.query(), filter, columns)
+            return await query.to_pandas(blob_mode=blob_mode, **kwargs)
         schema = await self.schema()
         if blob_mode == "descriptions" or not schema_has_blob_field(schema):
             arrow_tbl = await self.to_arrow()
@@ -10138,7 +10225,13 @@ class AsyncTable:
             return await self.query().to_pandas(blob_mode=blob_mode, **kwargs)
         return (await self.to_lance()).to_pandas(blob_mode=blob_mode, **kwargs)
 
-    async def to_arrow(self, *, blob_mode: BlobMode = "lazy") -> pa.Table:
+    async def to_arrow(
+        self,
+        *,
+        blob_mode: BlobMode = "lazy",
+        filter: str | Expr | None = None,
+        columns: list[str] | None = None,
+    ) -> pa.Table:
         """Return the table as a pyarrow Table.
 
         Parameters
@@ -10148,12 +10241,20 @@ class AsyncTable:
             ``fetch_blobs`` reads. ``"descriptions"`` returns them without it.
             ``"bytes"`` returns payload bytes for supported row-addressable blob
             columns and raises for blobs inside lists.
+        filter: str or Expr, optional
+            Select rows matching this SQL predicate or expression.
+        columns: list of str, optional
+            Read only these columns, in order. Pass None to read all columns.
+            An empty list raises ValueError.
 
         Returns
         -------
         pa.Table
         """
         validate_blob_mode(blob_mode)
+        if filter is not None or columns is not None:
+            query = _project_table_scan(self.query(), filter, columns)
+            return await query.to_arrow(blob_mode=blob_mode)
         schema = await self.schema()
         fetches_bytes = blob_mode == "bytes" and schema_has_blob_field(schema)
         if (

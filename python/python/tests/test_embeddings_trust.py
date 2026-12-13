@@ -1047,6 +1047,13 @@ def test_allow_function_still_gates_models_and_endpoints(
         func.compute_query_embeddings("hello")
 
 
+def test_gemini_multimodal_restores_settings_without_approval():
+    # It calls one fixed Google endpoint and loads no model, like gemini-text.
+    func = restore("gemini-multimodal", {"dim": 768, "mime_type": "image/jpeg"})
+    assert isinstance(func, get_registry().get("gemini-multimodal"))
+    assert func.dim == 768
+
+
 def test_builtin_functions_are_inspectable():
     registry = get_registry()
     uninspectable = [

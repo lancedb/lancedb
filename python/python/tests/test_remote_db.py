@@ -10352,6 +10352,38 @@ def test_remote_pyarrow_adapter_ignores_readahead_hints():
         assert out["id"].to_pylist() == [1, 2]
 
 
+@pytest.mark.parametrize("use_scanner", [False, True])
+def test_expression_zero_head_bounds_enterprise_query(use_scanner):
+    from lancedb.integrations.pyarrow import PyarrowDatasetAdapter
+
+    rows = pa.table(
+        {
+            "text": ["x"] * 64,
+            "vector": pa.array([[1.0, 2.0, 3.0]] * 64, type=pa.list_(pa.float32(), 3)),
+        }
+    )
+    requests = []
+
+    def query_handler(body):
+        result = rows.slice(0, body["k"])
+        requests.append((body["k"], result.num_rows))
+        return result
+
+    with query_test_table(query_handler, server_version=Version("0.2.0")) as table:
+        dataset = PyarrowDatasetAdapter(table)
+        filt = pa.compute.field("text") == "absent"
+        result = (
+            dataset.scanner(columns=["text"], filter=filt).head(0)
+            if use_scanner
+            else dataset.head(0, columns=["text"], filter=filt)
+        )
+        assert result.num_rows == 0
+
+    assert requests and all(k <= 1 and num_rows <= 1 for k, num_rows in requests), (
+        requests
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sync_api", [True, False], ids=["sync", "async"])
 async def test_remote_output_schema_preserves_http_error_without_bounds(sync_api):
