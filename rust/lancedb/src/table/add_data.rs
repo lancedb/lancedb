@@ -643,7 +643,43 @@ mod tests {
         assert_eq!(table.count_rows(None).await.unwrap(), 2);
 
         // AddDataMode::Overwrite with WriteParams { mode: WriteMode::Append, .. }
-        // must overwrite (replacing the schema) instead of silently appending.
+        // on a same-schema batch must replace prior rows instead of appending.
+        let same_schema_overwrite = record_batch!(("x", Int32, [99])).unwrap();
+        table
+            .add(same_schema_overwrite.clone())
+            .mode(AddDataMode::Overwrite)
+            .write_options(WriteOptions {
+                lance_write_params: Some(WriteParams {
+                    mode: WriteMode::Append,
+                    max_rows_per_file: 100,
+                    ..Default::default()
+                }),
+            })
+            .execute()
+            .await
+            .unwrap();
+        let batches: Vec<RecordBatch> = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0]
+                .column_by_name("x")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values(),
+            &[99]
+        );
+
+        // AddDataMode::Overwrite with WriteParams { mode: WriteMode::Append, .. }
+        // must also overwrite when replacing the schema.
         let new_schema_batch = record_batch!(("y", Float32, [1.5])).unwrap();
         table
             .add(new_schema_batch.clone())
