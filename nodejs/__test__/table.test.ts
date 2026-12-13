@@ -1343,6 +1343,78 @@ describe.each(arrowVersions)(
       },
     );
 
+    it.each([
+      ["Float64", new arrow.Float64()],
+      ["Float32", new arrow.Float32()],
+      ["Float16", new arrow.Float16()],
+    ])("accepts bigint for %s values", async (_name, type) => {
+      const db = await connect(tmpDir.name);
+      const schema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), true),
+        new arrow.Field("value", type, true),
+        new arrow.Field(
+          "vector",
+          new arrow.FixedSizeList(2, new arrow.Field("item", type, true)),
+          true,
+        ),
+        new arrow.Field(
+          "list",
+          new arrow.List(new arrow.Field("item", type, true)),
+          true,
+        ),
+        new arrow.Field(
+          "struct",
+          new arrow.Struct([new arrow.Field("v", type, true)]),
+          true,
+        ),
+      ]);
+      const rows = [
+        {
+          id: 1,
+          value: 5n,
+          vector: [1n, 2.5],
+          list: [1.5, 2n, null],
+          struct: { v: 3n },
+        },
+        { id: 2, value: 6, vector: [3, 4], list: null, struct: { v: 4.5 } },
+      ];
+
+      const table = await db.createTable("floats", rows, { schema });
+      await table.add(rows);
+      await table
+        .mergeInsert("id")
+        .whenMatchedUpdateAll()
+        .execute([{ ...rows[0], value: 7n }]);
+
+      const first = await table.query().where("id = 1").toArray();
+      expect(first).toHaveLength(2);
+      for (const row of first) {
+        expect(row.value).toBe(7);
+        expect([...row.vector]).toEqual([1, 2.5]);
+        expect([...row.list]).toEqual([1.5, 2, null]);
+        expect(row.struct.v).toBe(3);
+      }
+      const second = await table.query().where("id = 2").toArray();
+      expect(second).toHaveLength(2);
+      for (const row of second) {
+        expect(row.value).toBe(6);
+        expect([...row.vector]).toEqual([3, 4]);
+        expect(row.list).toBeNull();
+        expect(row.struct.v).toBe(4.5);
+      }
+
+      // Int64 values come back from a query as bigint.
+      const ints = await db.createTable("ints", [{ id: 3, value: 8n }], {
+        schema: new arrow.Schema([
+          new arrow.Field("id", new arrow.Int32(), true),
+          new arrow.Field("value", new arrow.Int64(), true),
+        ]),
+      });
+      await table.add(await ints.query().toArray());
+      const [copied] = await table.query().where("id = 3").toArray();
+      expect(copied.value).toBe(8);
+    });
+
     it("keeps all properties of structs whose integers are converted", async () => {
       const struct = new arrow.Struct([
         new arrow.Field("n", new arrow.Int64(), true),
