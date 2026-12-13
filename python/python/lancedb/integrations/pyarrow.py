@@ -154,11 +154,27 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
     def from_fragment(self, **kwargs):
         raise NotImplementedError
 
+    def _expression_source_schema(self) -> pa.Schema:
+        query = self.table.search()
+        output_schema = getattr(query, "output_schema", None)
+        if output_schema is None:
+            # Test doubles and older custom Table implementations may not expose
+            # schema planning. Their logical schema is the best data-free fallback.
+            return self.table.schema
+
+        # Blob scans automatically expose _rowid to the source reader even when
+        # it was not explicitly requested. Mirror that preparation so expression
+        # filters bind against exactly the schema to_batches() will return.
+        query_for_scan = getattr(query, "_query_for_scan", None)
+        if query_for_scan is not None and query_for_scan().with_row_id:
+            query = query.with_row_id(True)
+        return query.output_schema()
+
     def head(self, num_rows: int):
         if num_rows == 0:
             if isinstance(self.filter, pa.compute.Expression):
                 source_reader = pa.RecordBatchReader.from_batches(
-                    self.table.schema, iter(())
+                    self._expression_source_schema(), iter(())
                 )
                 try:
                     scanner = pa.dataset.Scanner.from_batches(

@@ -87,6 +87,49 @@ def test_dataset_adapter_head_zero(tmp_path):
         assert result.schema == scanner.head(1).schema
 
 
+@pytest.mark.parametrize("use_scanner", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+def test_dataset_adapter_expression_head_zero_blob_schema(
+    tmp_path, use_scanner, nested
+):
+    blob = (
+        pa.field("payload", pa.struct([lancedb.blob("image")]))
+        if nested
+        else lancedb.blob("payload")
+    )
+    schema = pa.schema([pa.field("id", pa.int64()), blob])
+    table = lancedb.connect(tmp_path).create_table("test", schema=schema)
+    payload = {"image": b"hello"} if nested else b"hello"
+    table.add(pa.table({"id": [1], "payload": [payload]}))
+    dataset = PyarrowDatasetAdapter(table)
+    filt = pc.field("id") > 0
+
+    def head(n):
+        if use_scanner:
+            return dataset.scanner(columns=["payload"], filter=filt).head(n)
+        return dataset.head(n, columns=["payload"], filter=filt)
+
+    expected = head(1).schema
+    assert head(0).schema == expected
+
+
+@pytest.mark.parametrize("use_scanner", [False, True])
+def test_dataset_adapter_expression_head_zero_row_id_filter(tmp_path, use_scanner):
+    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("payload")])
+    table = lancedb.connect(tmp_path).create_table("test", schema=schema)
+    table.add([{"id": 1, "payload": b"one"}])
+    dataset = PyarrowDatasetAdapter(table)
+    filt = pc.field("_rowid") >= 0
+
+    def head(n):
+        if use_scanner:
+            return dataset.scanner(columns=["id"], filter=filt).head(n)
+        return dataset.head(n, columns=["id"], filter=filt)
+
+    expected = head(1).schema
+    assert head(0).schema == expected
+
+
 def test_dataset_adapter_expression_head_zero_does_not_consume_batches():
     schema = pa.schema({"x": pa.int64()})
     reads = []
