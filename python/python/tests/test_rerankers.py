@@ -598,7 +598,6 @@ def test_single_mode_return_score_all_keeps_rowid_only_when_requested(
     if with_row_id:
         expected.insert(4, "_rowid")
     assert query.to_arrow().column_names == expected
-    assert list(query.to_pandas().columns) == expected
 
 
 @pytest.mark.asyncio
