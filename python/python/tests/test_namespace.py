@@ -2354,6 +2354,33 @@ class AttributeAccessNamespace(LanceNamespace):
         return self._inner.describe_table(request)
 
 
+def test_namespace_pushdown_expr_filter(tmp_path):
+    from lancedb.expr import col
+
+    source = lancedb.connect(tmp_path).create_table("t", data=PUSHDOWN_DATA)
+    filters = []
+
+    class QueryNamespace(LanceNamespace):
+        def namespace_id(self):
+            return f"expr-filter:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            filters.append(request.filter)
+            return _ipc_file(source.search().where(request.filter).to_arrow())
+
+    table = LanceNamespaceDBConnection(
+        QueryNamespace(), namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t")
+    predicate = (col("id") >= 2) & (col("id") < 3)
+    result = table.search().where(predicate).to_arrow()
+
+    assert filters == [predicate.to_sql()]
+    assert result.to_pylist() == [{"id": 2, "text": "row-2"}]
+
+
 def test_query_result_uses_custom_namespace_route(tmp_path):
     from lancedb.exceptions import UnsupportedMetadata
 
