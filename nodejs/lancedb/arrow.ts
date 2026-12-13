@@ -815,7 +815,9 @@ export class MakeArrowTableOptions {
  * before 1970.  For example, a column in seconds drops the milliseconds.
  *
  * Integer, time and duration columns of any width accept both `number` and
- * `bigint` values, also inside lists, maps and structs.
+ * `bigint` values, also inside lists, maps and structs.  Float columns accept
+ * `bigint` values too (converted to `number`), except float vector
+ * (fixed-size list) columns.
  *
  * If a schema is not provided then the types will be inferred and the field order
  * will be controlled by the order of properties in the first record.  If a type
@@ -1515,17 +1517,22 @@ function integerBitWidth(type: DataType): number | undefined {
 }
 
 /**
- * Returns a function that converts the integers in a value of type `type` to
- * the JS type Arrow's builder needs: bigint for 64-bit columns and number for
- * the others.  Time and duration columns are stored as integers, so they are
- * converted the same way.  Integers inside lists, maps and structs are
- * included.
+ * Returns a function that converts the numbers in a value of type `type` to
+ * the JS type Arrow's builder needs: bigint for 64-bit integer columns and
+ * number for the others.  Time and duration columns are stored as integers,
+ * so they are converted the same way.  Float columns get numbers, so a bigint
+ * (for example an Int64 value read back from a table) can be written to them.
+ * Numbers inside lists, maps and structs are included, but not the items of
+ * float vectors (fixed-size lists of floats).
  *
- * Returns undefined when the type holds no integers.
+ * Returns undefined when the type holds no numbers.
  */
-function integerConverter(
+function numberConverter(
   type: DataType,
 ): ((value: unknown) => unknown) | undefined {
+  if (DataType.isFloat(type)) {
+    return (value) => (typeof value === "bigint" ? Number(value) : value);
+  }
   const bitWidth = integerBitWidth(type);
   if (bitWidth !== undefined) {
     return bitWidth === 64
@@ -1535,19 +1542,28 @@ function integerConverter(
         (value) => (typeof value === "bigint" ? Number(value) : value);
   }
   if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
-    const convert = integerConverter((type as List).children[0].type);
+    const childType = (type as List).children[0].type;
+    if (isFixedSizeList(type) && DataType.isFloat(childType)) {
+      // Float vectors are left to the vector fast path, which reads each
+      // element once and keeps Arrow's handling of bigint elements.
+      return undefined;
+    }
+    const convert = numberConverter(childType);
     if (convert === undefined) {
       return undefined;
     }
     return (value) => {
       if (Array.isArray(value)) {
-        return value.map((item) => convert(item));
+        // Most arrays need no change: keep them instead of copying every one.
+        return value.some((item) => !Object.is(convert(item), item))
+          ? value.map((item) => convert(item))
+          : value;
       }
       if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
         // All items of a typed array have the same JS type, so the first one
         // shows whether they need converting.
         const items = value as unknown as ArrayLike<unknown>;
-        return items.length === 0 || convert(items[0]) === items[0]
+        return items.length === 0 || Object.is(convert(items[0]), items[0])
           ? value
           : Array.from(items, (item) => convert(item));
       }
@@ -1557,7 +1573,7 @@ function integerConverter(
   if (DataType.isStruct(type)) {
     const children = type.children.map((child) => ({
       name: child.name,
-      convert: integerConverter(child.type),
+      convert: numberConverter(child.type),
     }));
     if (children.every(({ convert }) => convert === undefined)) {
       return undefined;
@@ -1579,8 +1595,8 @@ function integerConverter(
   }
   if (DataType.isMap(type)) {
     const [key, item] = type.children[0].type.children;
-    const convertKey = integerConverter(key.type);
-    const convertItem = integerConverter(item.type);
+    const convertKey = numberConverter(key.type);
+    const convertItem = numberConverter(item.type);
     if (convertKey === undefined && convertItem === undefined) {
       return undefined;
     }
@@ -1641,7 +1657,7 @@ function makeVector(
     }
 
     // No need for inference, let Arrow create it
-    const convert = integerConverter(type);
+    const convert = numberConverter(type);
     if (convert !== undefined) {
       values = values.map(convert);
     }
