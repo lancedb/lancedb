@@ -42,6 +42,7 @@ from lancedb.scannable import (
     _checked_batches,
     _hf_batches,
     _register_optional_converters,
+    _resolve_null_types,
     _table_from_batches,
     _to_scannable_for_append,
     to_scannable,
@@ -1430,6 +1431,11 @@ def _iterator_to_reader(
         resolve_null_hints=not defer_nulls,
     )
     schema = first.schema
+    if target_schema is not None and not defer_nulls:
+        resolved = _resolve_null_types(schema, target_schema)
+        if not resolved.equals(schema):
+            first = first.read_all().cast(resolved).to_reader()
+            schema = resolved
     buffered_tables: Optional[deque[pa.Table]] = None
     provisional_columns: set[str] = set()
     if defer_nulls and _has_provisional_overwrite_null(schema, overwrite_schema):

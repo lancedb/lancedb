@@ -803,6 +803,39 @@ def test_create_table_from_iterator_that_queries_table(mem_db: DBConnection):
     assert target.count_rows() == 10
 
 
+def test_iterator_with_all_null_first_batch_uses_table_types(mem_db: DBConnection):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("note", pa.string()),
+            pa.field("tags", pa.list_(pa.string())),
+            pa.field("meta", pa.struct([pa.field("a", pa.string())])),
+        ]
+    )
+
+    def batches(start):
+        # Every value in the first batch is null or empty, so it is inferred as
+        # null types. The table schema decides the types instead.
+        yield [{"id": start, "note": None, "tags": [], "meta": {"a": None}}]
+        yield [{"id": start + 1, "note": "hi", "tags": ["x"], "meta": {"a": "b"}}]
+
+    expected = [
+        {"id": 2, "note": None, "tags": [], "meta": {"a": None}},
+        {"id": 3, "note": "hi", "tags": ["x"], "meta": {"a": "b"}},
+    ]
+
+    table = mem_db.create_table("added", schema=schema)
+    table.add(batches(2))
+    assert table.to_arrow().to_pylist() == expected
+
+    table = mem_db.create_table("created", batches(2), schema=schema)
+    assert table.to_arrow().to_pylist() == expected
+
+    table = mem_db.create_table("merged", schema=schema)
+    table.merge_insert("id").when_not_matched_insert_all().execute(batches(2))
+    assert table.to_arrow().sort_by("id").to_pylist() == expected
+
+
 def test_add_releases_arrow_buffers_without_gc(mem_db: DBConnection):
     """Regression test for https://github.com/lancedb/lancedb/issues/2512."""
     schema = pa.schema([pa.field("x", pa.int64())])

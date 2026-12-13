@@ -12,6 +12,7 @@ import pyarrow.dataset as ds
 
 from ._lancedb import _validate_arrow_extensions
 from .pydantic import LanceModel
+from .schema import is_blob_like_field
 
 
 def _validate_batch_extensions(
@@ -22,6 +23,88 @@ def _validate_batch_extensions(
     # An unannotated first batch can inherit the destination's declaration.
     _validate_arrow_extensions(
         batch_schema, stream_schema if target_schema is None else target_schema
+    )
+
+
+def _has_required_child(data_type: pa.DataType) -> bool:
+    # Arrow cannot cast null struct rows to a struct whose children are not
+    # nullable, so such columns keep the null type.
+    if pa.types.is_struct(data_type):
+        children = list(data_type)
+    elif pa.types.is_map(data_type):
+        children = [data_type.item_field]
+    elif (
+        pa.types.is_list(data_type)
+        or pa.types.is_large_list(data_type)
+        or pa.types.is_fixed_size_list(data_type)
+    ):
+        children = [data_type.value_field]
+    else:
+        return False
+    return any(
+        not child.nullable or _has_required_child(child.type) for child in children
+    )
+
+
+def _resolve_null_field(inferred: pa.Field, target: pa.Field) -> pa.Field:
+    inferred_type, target_type = inferred.type, target.type
+    if pa.types.is_null(inferred_type):
+        if (
+            isinstance(target_type, pa.BaseExtensionType)
+            or b"ARROW:extension:name" in (target.metadata or {})
+            or is_blob_like_field(target)
+            or _has_required_child(target_type)
+        ):
+            return inferred
+        return inferred.with_type(target_type).with_nullable(True)
+    if pa.types.is_struct(inferred_type) and pa.types.is_struct(target_type):
+        children = {field.name: field for field in target_type}
+        return inferred.with_type(
+            pa.struct(
+                [
+                    _resolve_null_field(field, children[field.name])
+                    if field.name in children
+                    else field
+                    for field in inferred_type
+                ]
+            )
+        )
+    if (
+        pa.types.is_map(inferred_type)
+        and pa.types.is_map(target_type)
+        and inferred_type.key_type == target_type.key_type
+    ):
+        item = _resolve_null_field(inferred_type.item_field, target_type.item_field)
+        return inferred.with_type(pa.map_(inferred_type.key_field, item))
+    for is_list, make in (
+        (pa.types.is_list, pa.list_),
+        (pa.types.is_large_list, pa.large_list),
+    ):
+        if is_list(inferred_type) and is_list(target_type):
+            value = _resolve_null_field(
+                inferred_type.value_field, target_type.value_field
+            )
+            return inferred.with_type(make(value))
+    return inferred
+
+
+def _resolve_null_types(schema: pa.Schema, target_schema: pa.Schema) -> pa.Schema:
+    """Give columns that were inferred as null the type of the target column.
+
+    A batch whose column is all None (or only empty lists) is inferred as
+    ``null``. When that batch is the first one of an iterator, its schema is
+    the schema of the whole stream, so later batches with real values could not
+    be cast to it.
+    """
+    targets = {field.name: field for field in target_schema}
+    return pa.schema(
+        [
+            _resolve_null_field(field, targets[field.name])
+            if field.name in targets
+            else field
+            for field in schema
+        ],
+        metadata=schema.metadata,
     )
 
 
@@ -293,6 +376,10 @@ def _from_iterable(
     if first_item is None:
         raise ValueError("Cannot create table from empty iterator")
     first = to_arrow(first_item)
+    if target_schema is not None:
+        resolved = _resolve_null_types(first.schema, target_schema)
+        if not resolved.equals(first.schema):
+            first = first.cast(resolved)
     schema = first.schema
 
     def iter():
