@@ -17,8 +17,8 @@
   "author": "Lance Devs",
   "license": "Apache-2.0",
   "dependencies": {
-    "@huggingface/transformers": "^3.0.2",
-    "@lancedb/lancedb": "^0.31.0",
+    "@huggingface/transformers": "^4.3.2",
+    "@lancedb/lancedb": "^0.42.1",
     "openai": "^4.29.2",
     "sharp": "^0.35.5"
   },
