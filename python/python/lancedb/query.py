@@ -5479,6 +5479,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             The method to normalize the scores. Can be "rank" or "score". If "rank",
             the scores are converted to ranks and then normalized. If "score", the
             scores are normalized directly.
+            Both methods preserve null scores. Rank normalization excludes them
+            when assigning ranks. Custom rerankers should check for nulls in
+            `_distance` and `_score` before combining scores.
         Returns
         -------
         LanceHybridQueryBuilder
@@ -8429,6 +8432,9 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             The method to normalize the scores. Can be "rank" or "score". If "rank",
             the scores are converted to ranks and then normalized. If "score", the
             scores are normalized directly.
+            Both methods preserve null scores. Rank normalization excludes them
+            when assigning ranks. Custom rerankers should check for nulls in
+            `_distance` and `_score` before combining scores.
         Returns
         -------
         AsyncHybridQuery
