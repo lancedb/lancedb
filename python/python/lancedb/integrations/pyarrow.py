@@ -157,8 +157,15 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
     def head(self, num_rows: int):
         if num_rows == 0:
             if isinstance(self.filter, pa.compute.Expression):
-                scanner, source_reader = self._scanner_with_expression()
+                source_reader = pa.RecordBatchReader.from_batches(
+                    self.table.schema, iter(())
+                )
                 try:
+                    scanner = pa.dataset.Scanner.from_batches(
+                        source_reader,
+                        columns=self.columns,
+                        filter=self.filter,
+                    )
                     return scanner.projected_schema.empty_table()
                 finally:
                     source_reader.close()

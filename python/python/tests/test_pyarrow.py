@@ -105,6 +105,7 @@ def test_dataset_adapter_expression_head_zero_does_not_consume_batches():
 
     table = SimpleNamespace(
         search=Query,
+        schema=schema,
         _table=SimpleNamespace(_inner=SimpleNamespace(_is_native=lambda: True)),
     )
     scanner = PyarrowScannerAdapter(table, filter=pc.field("x") < 0)
@@ -121,6 +122,30 @@ def test_dataset_adapter_expression_head_zero_does_not_consume_batches():
         with pytest.raises(pa.ArrowInvalid) as head_zero_error:
             PyarrowScannerAdapter(table, columns=columns, filter=filt).head(0)
         assert head_zero_error.type is head_one_error.type
+
+
+def test_dataset_adapter_expression_head_zero_does_not_query_namespace():
+    rows = pa.table({"x": range(64)})
+    table = lancedb.connect("memory://").create_table("test", rows)
+    requests = []
+
+    class Namespace:
+        def query_table(self, request):
+            result = rows.slice(0, request.k)
+            requests.append((request.k, len(result)))
+            out = pa.BufferOutputStream()
+            with pa.ipc.new_file(out, rows.schema) as writer:
+                writer.write_table(result)
+            return out.getvalue().to_pybytes()
+
+    table._namespace_client = Namespace()
+    table._pushdown_operations = {"QueryTable"}
+    adapter = PyarrowDatasetAdapter(table)
+    filt = pc.field("x") < 0
+
+    assert adapter.head(0, filter=filt).num_rows == 0
+    assert adapter.scanner(filter=filt).head(0).num_rows == 0
+    assert requests == []
 
 
 @pytest.mark.parametrize("use_scanner", [False, True])
