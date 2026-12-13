@@ -2698,3 +2698,51 @@ def test_namespace_pushdown_vector_shape_and_dtype_parity(tmp_path):
     ):
         assert table.search(vec).limit(1).to_arrow()["id"].to_pylist() == [1]
         assert ns.requests[-1].vector.single_vector == expected_single
+
+
+def test_query_table_pushdown_lowers_expr_column_projections(tmp_path):
+    from lancedb.expr import col
+
+    lancedb.connect(tmp_path).create_table("t", data=[{"id": 1, "x": 10}])
+    expected = pa.table({"doubled": [20], "raw": [1]})
+    requests = []
+
+    class ExprProjectionNamespace(LanceNamespace):
+        def namespace_id(self):
+            return f"expr-proj:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            requests.append(request)
+            return _ipc_file(expected)
+
+    table = LanceNamespaceDBConnection(
+        ExprProjectionNamespace(), namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t")
+
+    result = (
+        table.search()
+        .select({"doubled": col("x") * 2, "raw": "id"})
+        .limit(1)
+        .to_arrow()
+    )
+    assert result.equals(expected)
+    assert len(requests) == 1
+    assert requests[0].columns is not None
+    assert requests[0].columns.column_aliases == {
+        "doubled": (col("x") * 2).to_sql(),
+        "raw": "id",
+    }
+
+    # Tuple-pair projections should lower Expr values identically.
+    tuple_req = _query_to_namespace_request(
+        ["t"],
+        Query(columns=[("doubled", col("x") * 2), ("raw", "id")]),
+    )
+    assert tuple_req.columns is not None
+    assert tuple_req.columns.column_aliases == {
+        "doubled": (col("x") * 2).to_sql(),
+        "raw": "id",
+    }

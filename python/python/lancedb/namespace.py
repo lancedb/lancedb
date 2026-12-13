@@ -137,6 +137,7 @@ def _query_to_namespace_request(
     QueryTableRequest
         The namespace QueryTableRequest
     """
+    from lancedb.expr import Expr
     from lancedb.query import Query, _filter_to_sql
 
     if not isinstance(query, Query):
@@ -172,7 +173,21 @@ def _query_to_namespace_request(
     columns_request = None
     if query.columns is not None:
         if isinstance(query.columns, dict):
-            columns_request = QueryTableRequestColumns(column_aliases=query.columns)
+            column_aliases = {
+                name: expr.to_sql() if isinstance(expr, Expr) else expr
+                for name, expr in query.columns.items()
+            }
+            columns_request = QueryTableRequestColumns(column_aliases=column_aliases)
+        elif (
+            isinstance(query.columns, list)
+            and query.columns
+            and all(isinstance(col, tuple) and len(col) == 2 for col in query.columns)
+        ):
+            column_aliases = {
+                name: expr.to_sql() if isinstance(expr, Expr) else expr
+                for name, expr in query.columns
+            }
+            columns_request = QueryTableRequestColumns(column_aliases=column_aliases)
         else:
             columns_request = QueryTableRequestColumns(column_names=query.columns)
 
