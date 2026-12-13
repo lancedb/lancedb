@@ -1175,6 +1175,31 @@ def test_empty_result_reranker():
         )
 
 
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_empty_hybrid_result_preserves_payload_schema(tmp_path, return_score):
+    schema = pa.schema(
+        [
+            pa.field("text", pa.string(), nullable=False, metadata={"lang": "en"}),
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+        ],
+        metadata={"source": "documents"},
+    )
+    data = pa.Table.from_pylist([{"text": "red fox", "vector": [1.0, 2.0]}], schema)
+    table = lancedb.connect(tmp_path).create_table("t", data)
+    table.create_index("text", config=FTS())
+
+    def search(where):
+        query = table.search(query_type="hybrid").vector([1.0, 2.0]).text("fox")
+        query = query.where(where, prefilter=True).rerank(
+            RRFReranker(return_score=return_score)
+        )
+        return query.to_arrow().select(["text", "vector"])
+
+    empty = search("text = 'none'")
+    assert empty.num_rows == 0
+    assert empty.schema.equals(search("text = 'red fox'").schema, check_metadata=True)
+
+
 def test_empty_hybrid_result_reranker():
     """Test that hybrid search with empty results after filtering doesn't crash.
 
