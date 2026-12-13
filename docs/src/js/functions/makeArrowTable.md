@@ -30,7 +30,8 @@ before 1970.  For example, a column in seconds drops the milliseconds.
 
 Integer, time and duration columns of any width accept both `number` and
 `bigint` values, also inside lists, maps and structs.  Float columns accept
-`bigint` values too; they are converted to `number`.
+`bigint` values too (converted to `number`), except float vector
+(fixed-size list) columns.
 
 If a schema is not provided then the types will be inferred and the field order
 will be controlled by the order of properties in the first record.  If a type

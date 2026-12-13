@@ -816,7 +816,8 @@ export class MakeArrowTableOptions {
  *
  * Integer, time and duration columns of any width accept both `number` and
  * `bigint` values, also inside lists, maps and structs.  Float columns accept
- * `bigint` values too; they are converted to `number`.
+ * `bigint` values too (converted to `number`), except float vector
+ * (fixed-size list) columns.
  *
  * If a schema is not provided then the types will be inferred and the field order
  * will be controlled by the order of properties in the first record.  If a type
@@ -1521,7 +1522,8 @@ function integerBitWidth(type: DataType): number | undefined {
  * number for the others.  Time and duration columns are stored as integers,
  * so they are converted the same way.  Float columns get numbers, so a bigint
  * (for example an Int64 value read back from a table) can be written to them.
- * Numbers inside lists, maps and structs are included.
+ * Numbers inside lists, maps and structs are included, but not the items of
+ * float vectors (fixed-size lists of floats).
  *
  * Returns undefined when the type holds no numbers.
  */
@@ -1540,14 +1542,19 @@ function numberConverter(
         (value) => (typeof value === "bigint" ? Number(value) : value);
   }
   if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
-    const convert = numberConverter((type as List).children[0].type);
+    const childType = (type as List).children[0].type;
+    if (isFixedSizeList(type) && DataType.isFloat(childType)) {
+      // Float vectors are left to the vector fast path, which reads each
+      // element once and keeps Arrow's handling of bigint elements.
+      return undefined;
+    }
+    const convert = numberConverter(childType);
     if (convert === undefined) {
       return undefined;
     }
     return (value) => {
       if (Array.isArray(value)) {
-        // Most arrays (e.g. vectors of floats) need no change: keep them
-        // instead of copying every one.
+        // Most arrays need no change: keep them instead of copying every one.
         return value.some((item) => !Object.is(convert(item), item))
           ? value.map((item) => convert(item))
           : value;

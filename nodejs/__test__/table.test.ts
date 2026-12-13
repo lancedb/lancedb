@@ -1372,7 +1372,7 @@ describe.each(arrowVersions)(
         {
           id: 1,
           value: 5n,
-          vector: [1n, 2.5],
+          vector: [1, 2.5],
           list: [1.5, 2n, null],
           struct: { v: 3n },
         },
