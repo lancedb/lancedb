@@ -682,19 +682,38 @@ function holdsList(type: DataType): boolean {
   );
 }
 
+/** True for a type that holds a list or a Bool at any depth. */
+function holdsCheckedValues(type: DataType): boolean {
+  return (
+    holdsList(type) ||
+    DataType.isBool(type) ||
+    (type.children ?? []).some((child) => holdsCheckedValues(child.type))
+  );
+}
+
 /**
- * Throws if a list value is a string, number, boolean or bigint, also inside
- * lists, structs and maps.  Arrow's list builder reads any value by length
- * and index, so it would store "abc" as ["a", "b", "c"] and a number or
- * boolean as an empty list.
+ * Throws if a list value is a string, number, boolean or bigint, or a Bool
+ * value is a string, also inside lists, structs and maps.  Arrow's list
+ * builder reads any value by length and index, so it would store "abc" as
+ * ["a", "b", "c"] and a number or boolean as an empty list.  Its Bool builder
+ * stores every string, "true" included, as false.
  */
-function checkListValues(
+function checkListAndBoolValues(
   value: unknown,
   type: DataType,
   column: string | undefined,
   row: number,
 ): void {
   if (value === null || value === undefined) return;
+  if (DataType.isBool(type)) {
+    if (typeof value === "string" || value instanceof String) {
+      const name = column === undefined ? "" : ` for column '${column}'`;
+      throw new Error(
+        `Expected a boolean${name} but found string ${JSON.stringify(String(value))} at row ${row}`,
+      );
+    }
+    return;
+  }
   if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
     if (
       (typeof value !== "object" && typeof value !== "function") ||
@@ -720,22 +739,22 @@ function checkListValues(
       return;
     }
     const child = type.children[0].type;
-    if (!holdsList(child)) return;
+    if (!holdsCheckedValues(child)) return;
     for (const item of value as ArrayLike<unknown> & Iterable<unknown>) {
-      checkListValues(item, child, column, row);
+      checkListAndBoolValues(item, child, column, row);
     }
   } else if (DataType.isStruct(type)) {
     if (typeof value !== "object") return;
     // Read each field the way Arrow's StructBuilder does, like
     // checkFixedSizeBinaryWidths.
     for (const [index, child] of type.children.entries()) {
-      if (!holdsList(child.type)) continue;
+      if (!holdsCheckedValues(child.type)) continue;
       const field = Array.isArray(value)
         ? value[index]
         : value.constructor === Map
           ? (value as Map<string, unknown>).get(child.name)
           : (value as Record<string, unknown>)[child.name];
-      checkListValues(field, child.type, column, row);
+      checkListAndBoolValues(field, child.type, column, row);
     }
   } else if (DataType.isMap(type)) {
     if (typeof value !== "object") return;
@@ -743,8 +762,8 @@ function checkListValues(
     const entries =
       value instanceof Map ? Array.from(value) : Object.entries(value);
     for (const [k, v] of entries) {
-      checkListValues(k, key.type, column, row);
-      checkListValues(v, item.type, column, row);
+      checkListAndBoolValues(k, key.type, column, row);
+      checkListAndBoolValues(v, item.type, column, row);
     }
   }
 }
@@ -782,11 +801,11 @@ function vectorFromArray(
   // numberConverter.
   if (
     type !== undefined &&
-    holdsList(type) &&
+    holdsCheckedValues(type) &&
     !(DataType.isFixedSizeList(type) && DataType.isFloat(type.valueType))
   ) {
     for (const [row, value] of (data as unknown[]).entries()) {
-      checkListValues(value, type, column, row);
+      checkListAndBoolValues(value, type, column, row);
     }
   }
   // Workaround for: https://github.com/apache/arrow/issues/45862
@@ -930,6 +949,9 @@ export class MakeArrowTableOptions {
  * structs.  A string, number, boolean or `bigint` is rejected instead of being
  * stored as a list of its characters or as an empty list (except in float vector
  * (fixed-size list) columns).
+ *
+ * A boolean column rejects a string, also inside lists, maps and structs,
+ * instead of storing it as `false` (`"true"` included).
  *
  * If the input is empty then a schema must be provided to create an empty table.
  *
