@@ -332,6 +332,25 @@ async def test_async_table_conversion_filter_and_projection(tmp_db_async):
         await table.to_arrow(columns=["missing"])
 
 
+@pytest.mark.parametrize("method", ["to_arrow", "to_pandas"])
+def test_table_conversion_rejects_empty_projection(tmp_db, method):
+    table = tmp_db.create_table("empty_projection", [{"id": 1, "payload": "example"}])
+
+    with pytest.raises(ValueError, match="columns must contain at least one column"):
+        getattr(table, method)(filter="id = 1", columns=[])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["to_arrow", "to_pandas"])
+async def test_async_table_conversion_rejects_empty_projection(tmp_db_async, method):
+    table = await tmp_db_async.create_table(
+        "empty_projection", [{"id": 1, "payload": "example"}]
+    )
+
+    with pytest.raises(ValueError, match="columns must contain at least one column"):
+        await getattr(table, method)(filter="id = 1", columns=[])
+
+
 def test_table_to_pandas_invalid_blob_mode_non_blob_table(tmp_db: DBConnection):
     data = pa.table({"id": [1, 2], "text": ["one", "two"]})
     table = tmp_db.create_table("test_to_pandas_invalid_blob_mode", data=data)

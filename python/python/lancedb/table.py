@@ -2808,6 +2808,8 @@ _TableScan = TypeVar("_TableScan", LanceEmptyQueryBuilder, AsyncQuery)
 def _project_table_scan(
     query: _TableScan, filter: str | Expr | None, columns: list[str] | None
 ) -> _TableScan:
+    if columns is not None and not columns:
+        raise ValueError("columns must contain at least one column name or be None")
     if filter is not None:
         query = query.where(filter)
     if columns is not None:
@@ -3050,7 +3052,8 @@ class Table(ABC):
         filter: str or Expr, optional
             Select rows matching this SQL predicate or expression.
         columns: list of str, optional
-            Read only these columns, in the order supplied.
+            Read only these columns, in order. Pass None to read all columns.
+            An empty list raises ValueError.
         **kwargs
             Forwarded to PyArrow / Lance pandas conversion.
 
@@ -3090,7 +3093,8 @@ class Table(ABC):
         filter: str or Expr, optional
             Select rows matching this SQL predicate or expression.
         columns: list of str, optional
-            Read only these columns, in the order supplied.
+            Read only these columns, in order. Pass None to read all columns.
+            An empty list raises ValueError.
 
         Returns
         -------
@@ -7233,7 +7237,8 @@ class LanceTable(Table):
         filter: str or Expr, optional
             Select rows matching this SQL predicate or expression.
         columns: list of str, optional
-            Read only these columns, in the order supplied.
+            Read only these columns, in order. Pass None to read all columns.
+            An empty list raises ValueError.
         **kwargs
             Forwarded to Lance pandas conversion.
 
@@ -7284,7 +7289,8 @@ class LanceTable(Table):
         filter: str or Expr, optional
             Select rows matching this SQL predicate or expression.
         columns: list of str, optional
-            Read only these columns, in the order supplied.
+            Read only these columns, in order. Pass None to read all columns.
+            An empty list raises ValueError.
 
         Returns
         -------
@@ -10188,7 +10194,8 @@ class AsyncTable:
         filter: str or Expr, optional
             Select rows matching this SQL predicate or expression.
         columns: list of str, optional
-            Read only these columns, in the order supplied.
+            Read only these columns, in order. Pass None to read all columns.
+            An empty list raises ValueError.
         **kwargs
             Forwarded to PyArrow / Lance pandas conversion.
 
@@ -10237,7 +10244,8 @@ class AsyncTable:
         filter: str or Expr, optional
             Select rows matching this SQL predicate or expression.
         columns: list of str, optional
-            Read only these columns, in the order supplied.
+            Read only these columns, in order. Pass None to read all columns.
+            An empty list raises ValueError.
 
         Returns
         -------

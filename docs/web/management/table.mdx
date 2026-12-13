@@ -278,6 +278,7 @@ on LanceDB Embedded tables. On LanceDB Enterprise tables, use
 
 Pass `filter` to select rows and `columns` to read only the listed columns.
 LanceDB applies both before converting the result to Arrow or pandas.
+Use `columns=None` to read all columns. An empty column list raises `ValueError`.
 
 ```python
 filtered = table.to_arrow(filter="price > 15", columns=["item", "price"])
