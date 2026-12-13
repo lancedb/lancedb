@@ -1570,6 +1570,35 @@ describe.each(arrowVersions)(
       }
     });
 
+    it("keeps distinct nested dictionary values apart", async () => {
+      const entries = new arrow.Struct([
+        new arrow.Field("key", new arrow.Utf8(), false),
+        new arrow.Field("value", new arrow.Int8(), true),
+      ]);
+      const map = new arrow.Map_(
+        new arrow.Field("entries", entries, false),
+        false,
+      );
+      const item = new arrow.Dictionary(map, new arrow.Int32());
+      const schema = new arrow.Schema([
+        new arrow.Field(
+          "items",
+          new arrow.List(new arrow.Field("item", item, true)),
+          true,
+        ),
+      ]);
+      const table = makeArrowTable(
+        [{ items: [{ a: 1 }, new Map([["a", 2]])] }],
+        { schema },
+      );
+      const values = table.getChild("items")?.get(0);
+      expect([values?.get(0)?.a, values?.get(1)?.a]).toEqual([1, 2]);
+      // Nested values are still checked.
+      expect(() =>
+        makeArrowTable([{ items: [{ a: 300 }] }], { schema }),
+      ).toThrow("Int8");
+    });
+
     it("keeps all properties of structs whose integers are converted", async () => {
       const struct = new arrow.Struct([
         new arrow.Field("n", new arrow.Int64(), true),

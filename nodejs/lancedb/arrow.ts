@@ -1687,7 +1687,19 @@ function numberConverter(
   if (DataType.isDictionary(type)) {
     // Arrow's DictionaryBuilder writes the values with a builder of the
     // dictionary's value type, which truncates and wraps around the same way.
-    return numberConverter(type.dictionary);
+    const convert = numberConverter(type.dictionary);
+    if (convert === undefined) {
+      return undefined;
+    }
+    return (value) => {
+      const converted = convert(value);
+      // DictionaryBuilder finds a value's entry by its string form, so a
+      // nested value rebuilt as a new Map or object could be merged with
+      // another value ("[object Map]").  Nested values are only checked.
+      return typeof converted === "object" && converted !== null
+        ? value
+        : converted;
+    };
   }
   if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
     const childType = (type as List).children[0].type;
