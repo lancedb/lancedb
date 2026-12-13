@@ -33,6 +33,11 @@ Integer, time and duration columns of any width accept both `number` and
 `bigint` values too (converted to `number`), except float vector
 (fixed-size list) columns.
 
+A value an integer, time or duration column cannot hold throws instead of
+being truncated or wrapped around: a fraction such as `1.5`, `NaN`, a
+string that is not an integer, or a number outside the column's range
+(for example `300` or `-1` for `Uint8`).
+
 If a schema is not provided then the types will be inferred and the field order
 will be controlled by the order of properties in the first record.  If a type
 is inferred it will always be nullable.

@@ -1415,6 +1415,114 @@ describe.each(arrowVersions)(
       expect(copied.value).toBe(8);
     });
 
+    it.each([
+      ["Int8", new arrow.Int8(), -128n, 127n],
+      ["Uint8", new arrow.Uint8(), 0n, 255n],
+      ["Int16", new arrow.Int16(), -32768n, 32767n],
+      ["Uint16", new arrow.Uint16(), 0n, 65535n],
+      ["Int32", new arrow.Int32(), -(2n ** 31n), 2n ** 31n - 1n],
+      ["Uint32", new arrow.Uint32(), 0n, 2n ** 32n - 1n],
+      ["Int64", new arrow.Int64(), -(2n ** 63n), 2n ** 63n - 1n],
+      ["Uint64", new arrow.Uint64(), 0n, 2n ** 64n - 1n],
+      ["Time32", new arrow.TimeSecond(), -(2n ** 31n), 2n ** 31n - 1n],
+    ])(
+      "rejects %s values the column cannot hold",
+      async (name, type, min, max) => {
+        const bitWidth = (type as arrow.Int).bitWidth ?? 32;
+        const int = (value: bigint) =>
+          bitWidth === 64 ? value : Number(value);
+        const struct = new arrow.Struct([
+          new arrow.Field("n", type, true),
+          new arrow.Field("label", new arrow.Utf8(), true),
+        ]);
+        const schema = new arrow.Schema([
+          new arrow.Field("id", new arrow.Int32(), true),
+          new arrow.Field("value", type, true),
+          new arrow.Field(
+            "fixed",
+            new arrow.FixedSizeList(2, new arrow.Field("item", type, true)),
+            true,
+          ),
+          new arrow.Field(
+            "structs",
+            new arrow.List(new arrow.Field("item", struct, true)),
+            true,
+          ),
+          new arrow.Field(
+            "map",
+            new arrow.Map_(
+              new arrow.Field(
+                "entries",
+                new arrow.Struct([
+                  new arrow.Field("key", new arrow.Utf8(), false),
+                  new arrow.Field("value", type, true),
+                ]),
+                false,
+              ),
+            ),
+            true,
+          ),
+        ]);
+        const db = await connect(tmpDir.name);
+        // The smallest and largest values are kept, also when given as
+        // bigint, number, numeric string or inside a struct given as a Map
+        // or an array (the forms Arrow's StructBuilder reads).
+        const rows = [
+          {
+            id: 1,
+            value: min,
+            fixed: [int(min), String(max)],
+            structs: [
+              new Map<string, unknown>([
+                ["n", int(max)],
+                ["label", "a"],
+              ]),
+              [int(min), "b"],
+              { n: 7 },
+            ],
+            map: new Map([["a", int(max)]]),
+          },
+        ];
+        const table = await db.createTable("integers", rows, { schema });
+        const [stored] = await table.query().toArray();
+        expect(stored.value).toEqual(int(min));
+        expect([...stored.fixed]).toEqual([int(min), int(max)]);
+        const structs = [...stored.structs];
+        expect(structs.map((item) => item.n)).toEqual([
+          int(max),
+          int(min),
+          int(7n),
+        ]);
+        expect(structs.map((item) => item.label)).toEqual(["a", "b", null]);
+        expect([...stored.map].map(([, value]) => value)).toEqual([int(max)]);
+
+        const bad: [string, Record<string, unknown>][] = [
+          ["not an integer", { value: 1.5 }],
+          ["not an integer", { value: Number.NaN }],
+          ["not an integer", { value: "abc" }],
+          ["out of range", { value: max + 1n }],
+          ["out of range", { value: min - 1n }],
+          ["out of range", { value: Number(max) * 2 }],
+          ["not an integer", { fixed: [1, 2.5] }],
+          ["out of range", { fixed: [1, max + 1n] }],
+          ["not an integer", { structs: [{ n: 0.5 }] }],
+          ["not an integer", { structs: [new Map([["n", 0.5]])] }],
+          ["out of range", { structs: [[min - 1n, "x"]] }],
+          ["not an integer", { map: new Map([["a", "1.5"]]) }],
+        ];
+        for (const [message, fields] of bad) {
+          const row = { id: 2, ...fields };
+          await expect(table.add([row])).rejects.toThrow(message);
+          await expect(table.add([row])).rejects.toThrow(String(type));
+          expect(() => makeArrowTable([row], { schema })).toThrow(message);
+          await expect(
+            db.createTable(`bad_${name}`, [row], { schema }),
+          ).rejects.toThrow(message);
+        }
+        expect(await table.countRows()).toBe(1);
+      },
+    );
+
     it("keeps all properties of structs whose integers are converted", async () => {
       const struct = new arrow.Struct([
         new arrow.Field("n", new arrow.Int64(), true),
