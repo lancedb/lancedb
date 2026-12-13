@@ -2698,3 +2698,120 @@ def test_namespace_pushdown_vector_shape_and_dtype_parity(tmp_path):
     ):
         assert table.search(vec).limit(1).to_arrow()["id"].to_pylist() == [1]
         assert ns.requests[-1].vector.single_vector == expected_single
+
+
+def test_query_table_pushdown_serializes_structured_fts_queries(tmp_path):
+    from lancedb.index import FTS
+    from lancedb.query import (
+        BooleanQuery,
+        BoostQuery,
+        CombinedFieldsQuery,
+        DocumentGranularity,
+        MatchQuery,
+        MultiMatchQuery,
+        Occur,
+        PhraseQuery,
+    )
+
+    local_tbl = lancedb.connect(tmp_path).create_table(
+        "t", data=[{"id": 1, "title": "hello world", "body": "quick brown fox"}]
+    )
+    local_tbl.create_index("title", config=FTS(with_position=True))
+    local_tbl.create_index("body", config=FTS(with_position=True))
+    expected = pa.table({"id": [1], "title": ["hello world"], "_score": [1.0]})
+    requests = []
+
+    class StructuredFtsNamespace(LanceNamespace):
+        def namespace_id(self):
+            return f"structured-fts:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            requests.append(request)
+            return _ipc_file(expected)
+
+    table = LanceNamespaceDBConnection(
+        StructuredFtsNamespace(), namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t")
+
+    queries = [
+        MatchQuery("hello", "title", fuzziness=1, operator="AND"),
+        PhraseQuery("hello world", "title", slop=1),
+        BooleanQuery(
+            [
+                (Occur.MUST, MatchQuery("hello", "title")),
+                (Occur.SHOULD, PhraseQuery("quick brown", "body")),
+            ]
+        ),
+        BoostQuery(
+            MatchQuery("hello", "title"),
+            MatchQuery("spam", "body"),
+            negative_boost=0.25,
+        ),
+        MultiMatchQuery("hello", ["title", "body"], boosts=[2.0, 1.0], operator="AND"),
+    ]
+
+    for query in queries:
+        result = table.search(query).limit(5).to_arrow()
+        assert result.equals(expected)
+        req_fts = requests[-1].to_dict()["full_text_query"]
+        assert "structured_query" in req_fts
+        assert "string_query" not in req_fts
+        expected_query = json.loads(query.to_json())
+        if isinstance(query, MultiMatchQuery):
+            assert req_fts["structured_query"]["query"] == {
+                "multi_match": {
+                    "match_queries": expected_query["multi_match"]["match_queries"]
+                }
+            }
+        else:
+            assert req_fts["structured_query"]["query"] == expected_query
+
+    # fts_columns binds unbound leaf queries (including multi-column MatchQuery).
+    table.search(MatchQuery("hello", fuzziness=1), fts_columns=["title", "body"]).limit(
+        5
+    ).to_arrow()
+    bound = requests[-1].to_dict()["full_text_query"]["structured_query"]["query"]
+    assert [q["column"] for q in bound["multi_match"]["match_queries"]] == [
+        "title",
+        "body",
+    ]
+    assert all(q["fuzziness"] == 1 for q in bound["multi_match"]["match_queries"])
+
+    # Conflicting fts_columns must raise ValueError before sending the request.
+    with pytest.raises(ValueError, match="Conflicting columns"):
+        _query_to_namespace_request(
+            ["t"],
+            Query(
+                full_text_query=FullTextSearchQuery(
+                    query=MatchQuery("hello", "title"), columns=["body"]
+                )
+            ),
+        )
+
+    # Queries using features not represented by QueryTable FtsQuery fall back locally
+    # and raise ValueError if passed directly to _query_to_namespace_request.
+    for unsupported in (
+        CombinedFieldsQuery("hello", ["title", "body"]),
+        BooleanQuery([(Occur.MUST, CombinedFieldsQuery("hello", ["title", "body"]))]),
+        MatchQuery("hello", "title", document_granularity=DocumentGranularity.ROW),
+        PhraseQuery(
+            "hello world", "title", document_granularity=DocumentGranularity.ROW
+        ),
+    ):
+        with pytest.raises(ValueError, match="namespace QueryTable does not support"):
+            _query_to_namespace_request(
+                ["t"],
+                Query(full_text_query=FullTextSearchQuery(query=unsupported)),
+            )
+
+    before = len(requests)
+    local_result = (
+        table.search(CombinedFieldsQuery("hello", ["title", "body"]))
+        .limit(5)
+        .to_arrow()
+    )
+    assert len(requests) == before
+    assert local_result["id"].to_pylist() == [1]

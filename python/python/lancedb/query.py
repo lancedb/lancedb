@@ -1915,6 +1915,29 @@ def _fts_query_text(query: Union[str, FullTextQuery]) -> str:
     raise TypeError(f"Unsupported full-text query type: {type(query).__name__}")
 
 
+def _unsupported_namespace_fts_feature(query: FullTextQuery) -> Optional[str]:
+    """Return the name of a structured FTS feature not representable by
+    namespace QueryTable's FtsQuery schema, or None if pushdown-compatible.
+    """
+    if isinstance(query, CombinedFieldsQuery):
+        return "CombinedFieldsQuery"
+    if isinstance(query, (MatchQuery, PhraseQuery)):
+        if query.document_granularity is not None:
+            return "document_granularity"
+        return None
+    if isinstance(query, BoostQuery):
+        return _unsupported_namespace_fts_feature(
+            query.positive
+        ) or _unsupported_namespace_fts_feature(query.negative)
+    if isinstance(query, BooleanQuery):
+        for _, clause in query.queries:
+            unsupported = _unsupported_namespace_fts_feature(clause)
+            if unsupported is not None:
+                return unsupported
+        return None
+    return None
+
+
 class FullTextSearchQuery(pydantic.BaseModel):
     """A LanceDB Full Text Search Query
 

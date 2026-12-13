@@ -173,11 +173,19 @@ def _should_push_down_query_table(
 def _requires_local_namespace_execution(
     query: Query, table: Optional[AsyncTable] = None
 ) -> bool:
+    from lancedb.query import FullTextQuery, _unsupported_namespace_fts_feature
+
     # The namespace QueryTable request does not support these query options.
     _fts_wand = (
         query.full_text_query.wand_factor if query.full_text_query is not None else None
     )
-    _fts_forces_local = _fts_wand is not None and _fts_wand != 1.0
+    _fts_inner = (
+        query.full_text_query.query if query.full_text_query is not None else None
+    )
+    _fts_forces_local = (_fts_wand is not None and _fts_wand != 1.0) or (
+        isinstance(_fts_inner, FullTextQuery)
+        and _unsupported_namespace_fts_feature(_fts_inner) is not None
+    )
     return (
         (isinstance(query.filter, str) and _uses_sql_subquery_filter(query.filter))
         or query.take_offsets is not None
