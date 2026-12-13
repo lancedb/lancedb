@@ -183,6 +183,19 @@ def test_ollama_embedding_function_is_hashable():
     hash(ollama)
 
 
+def test_ollama_embedding_function_hash_matches_equal_httpx_headers():
+    httpx = pytest.importorskip("httpx")
+    ollama = get_registry().get("ollama")
+    headers = {"X-Test": "value"}
+
+    first = ollama.create(ollama_client_kwargs={"headers": httpx.Headers(headers)})
+    second = ollama.create(ollama_client_kwargs={"headers": headers})
+
+    assert first == second
+    assert hash(first) == hash(second)
+    assert second in {first}
+
+
 @pytest.fixture
 def embedding_schema():
     func = MockTextEmbeddingFunction.create()
