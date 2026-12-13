@@ -6013,6 +6013,11 @@ class AsyncQueryBase(object):
         self._batch_readahead: Optional[int] = None
         self._fragment_readahead: Optional[int] = None
         self._batch_size_bytes: Optional[int] = None
+        # Set by order_by() and carried across conversions by
+        # _inherit_query_options, so a hybrid query (vector or FTS legs
+        # fused and reranked) can reject an ordering set before the
+        # conversion, not just one set directly on the hybrid query.
+        self._order_by_is_set = False
 
     def _has_pagination(self) -> bool:
         return (
@@ -6181,7 +6186,16 @@ class AsyncQueryBase(object):
         query._max_results = self._max_results
         query._explicit_limit = self._explicit_limit
         query._explicit_offset = self._explicit_offset
+        query._order_by_is_set = self._order_by_is_set
         self._copy_scan_memory_bounds_to(query)
+        if isinstance(query, AsyncHybridQuery) and query._order_by_is_set:
+            # The two legs are fused and reranked, so an ordering set before
+            # becoming hybrid (as well as the one rejected directly by
+            # AsyncHybridQuery.order_by) does not define the final order.
+            raise NotImplementedError(
+                "order_by is not supported for hybrid queries; "
+                "sort the returned results after reranking instead."
+            )
         return query
 
     def _blob_auto_row_id_enabled(self) -> bool:
@@ -7361,6 +7375,7 @@ class AsyncStandardQuery(AsyncQueryBase):
             self._inner.order_by(None)
         else:
             self._inner.order_by([o.model_dump() for o in normalized])
+        self._order_by_is_set = bool(normalized)
         return self
 
     def fast_search(self, enabled: bool = True) -> Self:
@@ -8409,6 +8424,28 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         # WAL-PK-FUSION: delete.
         # Set by `_create_child_queries` when the legs are fused on the key.
         self._pk_fusion: Optional[_wal_hybrid.PkFusion] = None
+
+    def order_by(self, ordering: _OrderingInput = None) -> Self:
+        """
+        Set the ordering for the results.
+
+        Hybrid results are fused and reranked, so ordering the two search legs
+        does not define the final result order. Order the returned rows after
+        reranking instead.
+
+        Parameters
+        ----------
+        ordering: Optional[Union[str, tuple, ColumnOrdering, dict, list]]
+            Must be ``None`` or an empty list. Any non-empty ordering raises
+            ``NotImplementedError``.
+        """
+        normalized = _normalize_ordering(ordering)
+        if normalized:
+            raise NotImplementedError(
+                "order_by is not supported for hybrid queries; "
+                "sort the returned results after reranking instead."
+            )
+        return self
 
     def rerank(
         self, reranker: Reranker = RRFReranker(), normalize: str = "score"

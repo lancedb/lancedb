@@ -1459,6 +1459,34 @@ def test_order_by_hybrid_sync_is_explicitly_unsupported(table):
         query.order_by([{"column": "id"}])
 
 
+@pytest.mark.asyncio
+async def test_order_by_hybrid_async_is_explicitly_unsupported(table_async: AsyncTable):
+    # Set directly on an already-hybrid query (vector -> hybrid), like the
+    # sync builder above.
+    hybrid = table_async.query().nearest_to([1.0, 2.0]).nearest_to_text("a")
+    with pytest.raises(NotImplementedError, match="order_by is not supported"):
+        hybrid.order_by(["id"])
+
+    # Set before the conversion to hybrid, through either leg: the query is
+    # fused and reranked, so an ordering applied to a single leg before
+    # fusion does not define the final order any more than one applied
+    # after. https://github.com/lancedb/lancedb/issues/5366
+    with pytest.raises(NotImplementedError, match="order_by is not supported"):
+        table_async.query().order_by("id").nearest_to([1.0, 2.0]).nearest_to_text("a")
+    with pytest.raises(NotImplementedError, match="order_by is not supported"):
+        table_async.query().order_by("id").nearest_to_text("a").nearest_to([1.0, 2.0])
+
+    # Clearing it before the conversion is still allowed.
+    cleared = (
+        table_async.query()
+        .order_by("id")
+        .order_by(None)
+        .nearest_to([1.0, 2.0])
+        .nearest_to_text("a")
+    )
+    assert cleared.to_query_object().order_by is None
+
+
 def test_query_builder(table):
     rs = (
         LanceVectorQueryBuilder(table, [0, 0], "vector")
