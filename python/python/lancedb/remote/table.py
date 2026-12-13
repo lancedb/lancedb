@@ -1548,7 +1548,9 @@ class RemoteTable(Table):
         )
 
     def wait_for_index(
-        self, index_names: Iterable[str], timeout: timedelta = timedelta(seconds=300)
+        self,
+        index_names: Union[str, Iterable[str]],
+        timeout: timedelta = timedelta(seconds=300),
     ):
         return LOOP.run(self._table.wait_for_index(index_names, timeout))
 

@@ -3684,7 +3684,9 @@ class Table(ABC):
         raise NotImplementedError("drop_index is not supported for this table type")
 
     def wait_for_index(
-        self, index_names: Iterable[str], timeout: timedelta = timedelta(seconds=300)
+        self,
+        index_names: Union[str, Iterable[str]],
+        timeout: timedelta = timedelta(seconds=300),
     ) -> None:
         """
         Wait for indexing to complete for the given index names.
@@ -3693,8 +3695,8 @@ class Table(ABC):
 
         Parameters
         ----------
-        index_names: str
-            The name of the indices to poll
+        index_names: str or iterable of str
+            The name or names of the indices to poll.
         timeout: timedelta
             Timeout to wait for asynchronous indexing. The default is 5 minutes.
         """
@@ -7785,7 +7787,9 @@ class LanceTable(Table):
         )
 
     def wait_for_index(
-        self, index_names: Iterable[str], timeout: timedelta = timedelta(seconds=300)
+        self,
+        index_names: Union[str, Iterable[str]],
+        timeout: timedelta = timedelta(seconds=300),
     ) -> None:
         return LOOP.run(self._table.wait_for_index(index_names, timeout))
 
@@ -10618,7 +10622,9 @@ class AsyncTable:
         )
 
     async def wait_for_index(
-        self, index_names: Iterable[str], timeout: timedelta = timedelta(seconds=300)
+        self,
+        index_names: Union[str, Iterable[str]],
+        timeout: timedelta = timedelta(seconds=300),
     ) -> None:
         """
         Wait for indexing to complete for the given index names.
@@ -10627,12 +10633,14 @@ class AsyncTable:
 
         Parameters
         ----------
-        index_names: str
-            The name of the indices to poll
+        index_names: str or iterable of str
+            The name or names of the indices to poll.
         timeout: timedelta
             Timeout to wait for asynchronous indexing. The default is 5 minutes.
         """
-        await self._inner.wait_for_index(index_names, timeout)
+        if isinstance(index_names, str):
+            index_names = [index_names]
+        await self._inner.wait_for_index(list(index_names), timeout)
 
     async def stats(self) -> TableStatistics:
         """
