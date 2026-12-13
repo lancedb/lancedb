@@ -1341,6 +1341,55 @@ def test_aliased_lance_model_reads_back_its_own_table(mem_db):
     assert item.user_id == 1
 
 
+@pytest.mark.skipif(
+    Version(pydantic.VERSION) < Version("2.11"),
+    reason="serialize_by_alias requires pydantic>=2.11",
+)
+@pytest.mark.parametrize("operation", ["create", "add"])
+def test_lance_model_writes_use_field_names_with_serialize_by_alias(mem_db, operation):
+    class Metadata(BaseModel):
+        model_config = pydantic.ConfigDict(serialize_by_alias=True)
+        source_id: Optional[int] = Field(serialization_alias="sourceId")
+
+    class Item(LanceModel):
+        model_config = pydantic.ConfigDict(serialize_by_alias=True)
+        vector: Vector(2) = Field(alias="embedding")
+        metadata: Metadata
+
+    item = Item(embedding=[1.0, 2.0], metadata=Metadata(source_id=42))
+    if operation == "create":
+        table = mem_db.create_table("items", data=[item])
+    else:
+        table = mem_db.create_table("items", schema=Item)
+        table.add([item])
+
+    assert table.to_arrow().to_pylist() == [
+        {"vector": [1.0, 2.0], "metadata": {"source_id": 42}}
+    ]
+    assert table.search([1.0, 2.0]).to_pydantic(Item) == [item]
+    from lancedb.arrow import to_arrow
+
+    assert to_arrow([item]).to_pylist() == [
+        {"vector": [1.0, 2.0], "metadata": {"source_id": 42}}
+    ]
+
+
+@pytest.mark.skipif(
+    Version(pydantic.VERSION) < Version("2.11"),
+    reason="serialize_by_alias requires pydantic>=2.11",
+)
+def test_update_struct_preserves_serialize_by_alias(mem_db):
+    class Meta(BaseModel):
+        model_config = pydantic.ConfigDict(serialize_by_alias=True)
+        keep: int
+        source_id: int = Field(serialization_alias="sourceId")
+
+    table = mem_db.create_table("items", data=[{"meta": {"keep": 0, "sourceId": 7}}])
+    table.update(values={"meta": Meta(keep=1, source_id=42)})
+
+    assert table.to_arrow().to_pylist() == [{"meta": {"keep": 1, "sourceId": 42}}]
+
+
 @pytest.mark.parametrize(
     "validation_alias",
     [

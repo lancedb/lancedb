@@ -727,8 +727,19 @@ def get_extras(field_info: FieldInfo, key: str) -> Any:
     return extras.get(key) if isinstance(extras, Mapping) else None
 
 
-def model_to_dict(model: pydantic.BaseModel) -> dict[str, Any]:
+def model_to_dict(
+    model: pydantic.BaseModel, *, by_alias: bool | None = None
+) -> dict[str, Any]:
     """Convert a Pydantic model to a dictionary.
+
+    Parameters
+    ----------
+    model : pydantic.BaseModel
+        The model instance to convert.
+    by_alias : bool, optional
+        Passed through to ``model.model_dump(by_alias=...)`` when explicitly
+        provided; defaults to ``model.model_dump()`` (respecting the model's
+        configured ``serialize_by_alias`` setting).
 
     Raises
     ------
@@ -736,7 +747,10 @@ def model_to_dict(model: pydantic.BaseModel) -> dict[str, Any]:
         If a ``datetime.time`` value has a non-null ``tzinfo``. LanceDB stores
         times as timezone-naive wall-clock values and cannot preserve the offset.
     """
-    return _model_value_to_arrow_compatible(model.model_dump())
+    dumped = (
+        model.model_dump() if by_alias is None else model.model_dump(by_alias=by_alias)
+    )
+    return _model_value_to_arrow_compatible(dumped)
 
 
 def _model_value_to_arrow_compatible(value: Any) -> Any:

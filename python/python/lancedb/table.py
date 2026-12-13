@@ -1057,7 +1057,8 @@ def _into_pyarrow_reader(
         # convert to list of dict if data is a bunch of LanceModels
         if isinstance(data[0], LanceModel):
             model_schema = data[0].__class__.to_arrow_schema()
-            data = [model_to_dict(d) for d in data]
+            # Arrow matches keys to the field names used by _pydantic_model_to_fields.
+            data = [model_to_dict(d, by_alias=False) for d in data]
             data = _serialize_json_values(data, schema or model_schema)
             return pa.Table.from_pylist(data, schema=model_schema).to_reader()
         elif isinstance(data[0], pa.RecordBatch):
