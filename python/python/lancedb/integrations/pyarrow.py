@@ -155,6 +155,12 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
         raise NotImplementedError
 
     def head(self, num_rows: int):
+        if num_rows == 0:
+            reader = self.to_reader(limit=1)
+            try:
+                return reader.schema.empty_table()
+            finally:
+                reader.close()
         return self.to_reader(limit=num_rows).read_all()
 
     @property

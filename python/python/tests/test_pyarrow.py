@@ -67,6 +67,23 @@ def test_dataset_adapter_expression_filter(tmp_path):
     assert adapter.scanner(filter=filt).count_rows() == 2
 
 
+def test_dataset_adapter_head_zero(tmp_path):
+    data = pa.table({"x": [1, 2, 3, 4], "y": [5, 6, 7, 8]})
+    conn = lancedb.connect(tmp_path)
+    tbl = conn.create_table("test", data)
+    adapter = PyarrowDatasetAdapter(tbl)
+
+    for filt in ("x > 2", pc.field("x") > 2):
+        result = adapter.head(0, columns=["y"], filter=filt)
+        assert result.num_rows == 0
+        assert result.schema == adapter.head(1, columns=["y"], filter=filt).schema
+
+        scanner = adapter.scanner(columns=["y"], filter=filt)
+        result = scanner.head(0)
+        assert result.num_rows == 0
+        assert result.schema == scanner.head(1).schema
+
+
 def test_dataset_adapter_readahead_forwarding_and_validation(tmp_path, monkeypatch):
     import pytest
 
