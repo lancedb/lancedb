@@ -4628,7 +4628,12 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let input: Arc<dyn ExecutionPlan> =
             Arc::new(crate::table::datafusion::scannable_exec::ScannableExec::new(source, None));
         let table_schema = self.schema().await?;
-        let input = if crate::blob::has_blob_columns(&table_schema) {
+        let needs_cast = crate::blob::has_blob_columns(&table_schema)
+            || table_schema
+                .fields()
+                .iter()
+                .any(|field| lance_arrow::json::has_json_fields(field));
+        let input = if needs_cast {
             crate::table::merge::validate_merge_source_fields(
                 input.schema().fields(),
                 table_schema.fields(),
@@ -7552,6 +7557,118 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.to_string().contains("Hit retry limit"));
+    }
+
+    #[tokio::test]
+    async fn test_merge_insert_casts_and_validates_json_columns() {
+        use arrow_array::LargeBinaryArray;
+        use lance_arrow::ARROW_EXT_NAME_KEY;
+        use lance_arrow::json::{ARROW_JSON_EXT_NAME, json_field};
+
+        let table_schema = Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            json_field("payload", true),
+        ]);
+        let describe_body = describe_response(&table_schema);
+
+        // 1. Plain Utf8 JSON strings must be labelled as arrow.json in the IPC body.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let describe_body_c = describe_body.clone();
+        let table = Table::new_with_handler("my_table", move |mut request| {
+            match request.url().path() {
+                "/v1/table/my_table/describe/" => http::Response::builder()
+                    .status(200)
+                    .body(describe_body_c.clone())
+                    .unwrap(),
+                "/v1/table/my_table/merge_insert/" => {
+                    let mut body_out = reqwest::Body::from(Vec::new());
+                    std::mem::swap(request.body_mut().as_mut().unwrap(), &mut body_out);
+                    sender.send(body_out).unwrap();
+                    http::Response::builder()
+                        .status(200)
+                        .body(
+                            r#"{"version": 2, "num_deleted_rows": 0, "num_inserted_rows": 1, "num_updated_rows": 0}"#
+                                .to_string(),
+                        )
+                        .unwrap()
+                }
+                path => panic!("Unexpected request path: {path}"),
+            }
+        });
+
+        let json_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("payload", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(StringArray::from(vec![Some(r#"{"a":1}"#)])),
+            ],
+        )
+        .unwrap();
+        let json_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            [Ok(json_batch.clone())],
+            json_batch.schema(),
+        ));
+
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        merge.execute(json_reader).await.unwrap();
+
+        let body = collect_body(receiver.recv().unwrap()).await;
+        let mut reader =
+            arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(body), None).unwrap();
+        let sent_batch = reader.next().unwrap().unwrap();
+        let sent_schema = sent_batch.schema();
+        let payload_field = sent_schema.field_with_name("payload").unwrap();
+        assert_eq!(
+            payload_field
+                .metadata()
+                .get(ARROW_EXT_NAME_KEY)
+                .map(String::as_str),
+            Some(ARROW_JSON_EXT_NAME),
+            "expected remote merge_insert to label Utf8 JSON input with arrow.json"
+        );
+
+        // 2. Unlabelled LargeBinary for a lance.json column must be rejected client-side
+        // before sending a merge_insert HTTP request.
+        let reject_table =
+            Table::new_with_handler("my_table", move |request| match request.url().path() {
+                "/v1/table/my_table/describe/" => http::Response::builder()
+                    .status(200)
+                    .body(describe_body.clone())
+                    .unwrap(),
+                path => panic!("must not send merge_insert for invalid JSON input: {path}"),
+            });
+
+        let bad_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("payload", DataType::LargeBinary, true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(LargeBinaryArray::from(vec![Some(b"raw".as_slice())])),
+            ],
+        )
+        .unwrap();
+        let bad_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            [Ok(bad_batch.clone())],
+            bad_batch.schema(),
+        ));
+
+        let mut merge = reject_table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let err = merge.execute(bad_reader).await.unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }),
+            "expected InvalidInput for unlabelled LargeBinary JSON input, got {err:?}"
+        );
     }
 
     #[rstest]
