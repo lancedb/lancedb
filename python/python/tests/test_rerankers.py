@@ -349,10 +349,27 @@ def test_linear_combination_accepts_boundary_weight(weight):
     assert LinearCombinationReranker(weight=weight).weight == weight
 
 
-@pytest.mark.parametrize("k", [float("nan"), 0, -1])
+@pytest.mark.parametrize("fill", [float("nan"), float("inf"), float("-inf")])
+def test_linear_combination_rejects_non_finite_fill(fill):
+    with pytest.raises(ValueError, match="fill must be finite"):
+        LinearCombinationReranker(fill=fill)
+
+
+@pytest.mark.parametrize("k", [float("nan"), float("inf"), float("-inf"), 0, -1])
 def test_rrf_rejects_invalid_k(k):
-    with pytest.raises(ValueError, match="K must be greater than 0"):
+    with pytest.raises(ValueError, match="K must be finite and greater than 0"):
         RRFReranker(K=k)
+
+
+def test_rrf_accepts_finite_k():
+    results = pa.table({"id": [1, 2, 3]})
+
+    reranked = RRFReranker(K=1).rerank_vector("query", results)
+
+    assert reranked["id"].to_pylist() == [1, 2, 3]
+    assert reranked["_relevance_score"].to_pylist() == pytest.approx(
+        [1 / 2, 1 / 3, 1 / 4]
+    )
 
 
 def test_rrf_reranker(tmp_path):
