@@ -4,13 +4,45 @@
 from dataclasses import dataclass
 from functools import singledispatch
 import sys
-from typing import Callable, Iterator, Optional
+from typing import Callable, Iterable, Iterator, Optional
 from lancedb.arrow import to_arrow
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
 
+from ._lancedb import _validate_arrow_extensions
 from .pydantic import LanceModel
+
+
+def _validate_batch_extensions(
+    batch_schema: pa.Schema,
+    stream_schema: pa.Schema,
+    target_schema: Optional[pa.Schema],
+) -> None:
+    # An unannotated first batch can inherit the destination's declaration.
+    _validate_arrow_extensions(
+        batch_schema, stream_schema if target_schema is None else target_schema
+    )
+
+
+def _checked_batches(
+    batches: Iterable[pa.RecordBatch],
+    stream_schema: pa.Schema,
+    target_schema: Optional[pa.Schema],
+) -> Iterator[pa.RecordBatch]:
+    for batch in batches:
+        _validate_batch_extensions(batch.schema, stream_schema, target_schema)
+        yield batch
+
+
+def _table_from_batches(
+    batches: list[pa.RecordBatch], target_schema: Optional[pa.Schema]
+) -> pa.Table:
+    schema = batches[0].schema
+    return pa.Table.from_batches(
+        list(_checked_batches(batches, schema, target_schema)), schema=schema
+    )
+
 
 # pyarrow's default scanner settings are tuned for narrow rows. For wide rows
 # (e.g. embedding columns) they buffer a huge read-ahead window in host memory
@@ -180,6 +212,13 @@ def to_scannable(data) -> Scannable:
     raise NotImplementedError(f"to_scannable not implemented for type {type(data)}")
 
 
+def _to_scannable_for_append(data, target_schema: pa.Schema) -> Scannable:
+    converter = to_scannable.dispatch(type(data))
+    if converter is to_scannable.dispatch(object) and hasattr(data, "__iter__"):
+        return _from_iterable(iter(data), target_schema=target_schema)
+    return converter(data)
+
+
 @to_scannable.register(pa.RecordBatchReader)
 def _from_reader(data: pa.RecordBatchReader) -> Scannable:
     # RecordBatchReader can only be consumed once - not rescannable
@@ -247,7 +286,9 @@ def _from_lance_model(data: LanceModel) -> Scannable:
     raise ValueError("Cannot add a single LanceModel to a table. Use a list.")
 
 
-def _from_iterable(data: Iterator) -> Scannable:
+def _from_iterable(
+    data: Iterator, *, target_schema: Optional[pa.Schema] = None
+) -> Scannable:
     first_item = next(data, None)
     if first_item is None:
         raise ValueError("Cannot create table from empty iterator")
@@ -258,6 +299,7 @@ def _from_iterable(data: Iterator) -> Scannable:
         yield from first.to_batches()
         for item in data:
             batch = to_arrow(item)
+            _validate_batch_extensions(batch.schema, schema, target_schema)
             if batch.schema != schema:
                 try:
                     batch = batch.cast(schema)

@@ -26,12 +26,17 @@ class LinearCombinationReranker(Reranker):
         The type of score to return. If "relevance", will return only the relevance
         score. If "all", will return all scores from the vector and FTS search along
         with the relevance score.
+
+    Raises
+    ------
+    ValueError
+        If `weight` is not between 0 and 1, inclusive.
     """
 
     def __init__(
         self, weight: float = 0.7, fill: float = 1.0, return_score="relevance"
     ):
-        if weight < 0 or weight > 1:
+        if not 0 <= weight <= 1:
             raise ValueError("weight must be between 0 and 1.")
         super().__init__(return_score)
         self.weight = weight
@@ -129,13 +134,18 @@ class LinearCombinationReranker(Reranker):
             # Convert vector distance to a relevance score in [0, 1] where
             # higher is better.  Missing vector entries are penalised with
             # `_invert_score(fill)` = 1 - fill (= 0.0 for the default fill=1).
-            vector_score = self._invert_score(result.get("_distance", fill))
+            distance = result.get("_distance", fill)
             # FTS scores (BM25) are already in a "higher = more relevant" space.
             # Missing FTS entries are penalised symmetrically: we use
             # `1 - fill` so that the same `fill` value drives both missing-vector
             # and missing-FTS penalties in the same direction.
             fts_score = result.get("_score", missing_fts_score)
-            relevance_scores.append(self._combine_score(vector_score, fts_score))
+            if distance is None or fts_score is None:
+                relevance_scores.append(None)
+                continue
+            relevance_scores.append(
+                self._combine_score(self._invert_score(distance), fts_score)
+            )
 
         tbl = pa.concat_tables(
             [vector_results, fts_results], **self._concat_tables_args

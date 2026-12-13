@@ -65,6 +65,7 @@ impl NativeMergeInsertBuilder {
         buf: Buffer,
         retries: Option<u32>,
         timeout_ms: Option<u32>,
+        allow_external_blob_outside_bases: Option<bool>,
     ) -> napi::Result<MergeResult> {
         let data = ipc_file_to_batches(buf.to_vec()).map_err(|e| convert_error(&e))?;
 
@@ -76,6 +77,9 @@ impl NativeMergeInsertBuilder {
             let retries = u8::try_from(retries)
                 .map_err(|_| napi::Error::from_reason("retries must be between 0 and 255"))?;
             this.inner.retries(retries);
+        }
+        if let Some(allow) = allow_external_blob_outside_bases {
+            this.inner.allow_external_blob_outside_bases(allow);
         }
 
         let res = this

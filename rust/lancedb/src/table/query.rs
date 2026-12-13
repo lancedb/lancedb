@@ -191,6 +191,15 @@ async fn can_execute_namespace_query(table: &NativeTable, query: &AnyQuery) -> R
 }
 
 fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
+    let base = query.base();
+    // QueryTable rejects dynamic projections and always auto-projects search scores.
+    if matches!(&base.select, Select::Dynamic(_))
+        || (base.disable_scoring_autoprojection
+            && (base.full_text_search.is_some() || matches!(query, AnyQuery::VectorQuery(_))))
+    {
+        return true;
+    }
+
     // The namespace QueryTable request cannot represent approx_mode, search_effort,
     // query_parallelism, use_rte, order_by, scan_in_order or row addresses.
     // RTE read routing lives only in `create_plan`, so a pushed-down query would
@@ -221,6 +230,16 @@ fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
         .as_ref()
         .and_then(|fts| fts.wand_factor)
         .is_some_and(|wf| wf != 1.0)
+    {
+        return true;
+    }
+
+    if query
+        .base()
+        .full_text_search
+        .as_ref()
+        .and_then(|fts| unsupported_namespace_fts_feature(&fts.query))
+        .is_some()
     {
         return true;
     }
@@ -1531,7 +1550,49 @@ async fn execute_namespace_query(
     parse_arrow_ipc_response(response_bytes).await
 }
 
+fn unsupported_namespace_fts_feature(query: &FtsQuery) -> Option<&'static str> {
+    match query {
+        FtsQuery::CombinedFields(_) => Some("CombinedFieldsQuery"),
+        FtsQuery::Match(match_query) => {
+            if match_query.document_granularity.is_some() {
+                Some("document_granularity")
+            } else if match_query.fuzziness.is_none() {
+                Some("automatic fuzziness")
+            } else {
+                None
+            }
+        }
+        FtsQuery::Phrase(phrase_query) => phrase_query
+            .document_granularity
+            .map(|_| "document_granularity"),
+        FtsQuery::MultiMatch(multi_match) => multi_match.match_queries.iter().find_map(|q| {
+            if q.document_granularity.is_some() {
+                Some("document_granularity")
+            } else if q.fuzziness.is_none() {
+                Some("automatic fuzziness")
+            } else {
+                None
+            }
+        }),
+        FtsQuery::Boost(boost) => unsupported_namespace_fts_feature(&boost.positive)
+            .or_else(|| unsupported_namespace_fts_feature(&boost.negative)),
+        FtsQuery::Boolean(boolean) => boolean
+            .must
+            .iter()
+            .chain(boolean.should.iter())
+            .chain(boolean.must_not.iter())
+            .find_map(unsupported_namespace_fts_feature),
+    }
+}
+
 fn namespace_fts_query(fts: &FullTextSearchQuery) -> Result<Box<QueryTableRequestFullTextQuery>> {
+    if let Some(feature) = unsupported_namespace_fts_feature(&fts.query) {
+        return Err(Error::NotSupported {
+            message: format!(
+                "namespace QueryTable does not support {feature}; execute the query locally"
+            ),
+        });
+    }
     if !matches!(&fts.query, FtsQuery::Match(query) if query.operator == FullTextOperator::Or) {
         let query = serde_json::to_value(&fts.query)
             .and_then(serde_json::from_value)
@@ -2254,6 +2315,60 @@ mod tests {
     }
 
     #[test]
+    fn test_namespace_query_unsupported_fts_features_fall_back_locally() {
+        use lance_index::scalar::inverted::DocumentGranularity;
+        use lance_index::scalar::inverted::query::{
+            BooleanQuery, CombinedFieldsQuery, MatchQuery, Occur, PhraseQuery,
+        };
+
+        let combined = CombinedFieldsQuery::try_new(
+            "hello".to_string(),
+            vec!["title".to_string(), "body".to_string()],
+        )
+        .unwrap();
+        let nested_combined =
+            BooleanQuery::new([(Occur::Must, FtsQuery::CombinedFields(combined.clone()))]);
+        let match_auto_fuzz = MatchQuery::new("hellp".to_string())
+            .with_column(Some("title".to_string()))
+            .with_fuzziness(None);
+        let nested_auto_fuzz =
+            BooleanQuery::new([(Occur::Must, FtsQuery::Match(match_auto_fuzz.clone()))]);
+        let match_granularity = MatchQuery::new("hello".to_string())
+            .with_column(Some("title".to_string()))
+            .with_document_granularity(DocumentGranularity::Row);
+        let phrase_granularity = PhraseQuery::new("hello world".to_string())
+            .with_column(Some("title".to_string()))
+            .with_document_granularity(DocumentGranularity::Row);
+
+        for (fts_query, expected_feature) in [
+            (FtsQuery::CombinedFields(combined), "CombinedFieldsQuery"),
+            (FtsQuery::Boolean(nested_combined), "CombinedFieldsQuery"),
+            (FtsQuery::Match(match_auto_fuzz), "automatic fuzziness"),
+            (FtsQuery::Boolean(nested_auto_fuzz), "automatic fuzziness"),
+            (FtsQuery::Match(match_granularity), "document_granularity"),
+            (FtsQuery::Phrase(phrase_granularity), "document_granularity"),
+        ] {
+            let query = AnyQuery::Query(QueryRequest {
+                full_text_search: Some(lance_index::scalar::FullTextSearchQuery::new_query(
+                    fts_query,
+                )),
+                ..Default::default()
+            });
+            assert!(
+                requires_local_namespace_execution(&query),
+                "expected {expected_feature} to require local execution"
+            );
+            assert!(
+                matches!(
+                    convert_to_namespace_query(&query),
+                    Err(Error::NotSupported { message }) if message.contains(expected_feature)
+                ),
+                "expected NotSupported mentioning {expected_feature}"
+            );
+        }
+    }
+
+    #[test]
     fn test_convert_to_namespace_query_plain_query() {
         let q = QueryRequest {
             limit: Some(20),
@@ -2647,6 +2762,89 @@ mod tests {
             self.query_table_calls.fetch_add(1, Ordering::SeqCst);
             panic!("query must not be pushed down to namespace query_table");
         }
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_projection_with_namespace_pushdown_runs_locally() {
+        let db = crate::connect("memory://").execute().await.unwrap();
+        let batch = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+        )])
+        .unwrap();
+        let table = db
+            .create_table("dynamic_projection", batch)
+            .execute()
+            .await
+            .unwrap();
+        let namespace = Arc::new(CountingNamespaceClient::default());
+        let mut native = table.as_native().unwrap().clone();
+        native.namespace_client = Some(namespace.clone());
+        native
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+        let table = crate::Table::new(Arc::new(native), table.database().clone());
+
+        let batches = table
+            .query()
+            .select(Select::dynamic(&[("doubled", "CAST(id * 2 AS INT)")]))
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(batches[0].schema().field(0).name(), "doubled");
+        assert_eq!(collect_i32(&batches), [2, 4]);
+        assert_eq!(namespace.query_table_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_fts_without_score_with_namespace_pushdown_runs_locally() {
+        use crate::query::HasQuery;
+
+        let db = crate::connect("memory://").execute().await.unwrap();
+        let batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef),
+            (
+                "text",
+                Arc::new(StringArray::from(vec!["dog", "cat"])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let table = db
+            .create_table("fts_without_score", batch)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+        let namespace = Arc::new(CountingNamespaceClient::default());
+        let mut native = table.as_native().unwrap().clone();
+        native.namespace_client = Some(namespace.clone());
+        native
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+        let table = crate::Table::new(Arc::new(native), table.database().clone());
+
+        let mut query = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("dog".into()))
+            .select(Select::columns(&["id"]));
+        query.mut_query().disable_scoring_autoprojection = true;
+        let batches = query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_i32(&batches), [1]);
+        assert_eq!(batches[0].num_columns(), 1);
+        assert_eq!(namespace.query_table_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

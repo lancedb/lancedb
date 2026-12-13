@@ -28,6 +28,11 @@ types.  Fields will also be reordered to fit the order defined by the schema.
 A `Date` is rounded down to the unit of its timestamp column, including dates
 before 1970.  For example, a column in seconds drops the milliseconds.
 
+Integer, time and duration columns of any width accept both `number` and
+`bigint` values, also inside lists, maps and structs.  Float columns accept
+`bigint` values too (converted to `number`), except float vector
+(fixed-size list) columns.
+
 If a schema is not provided then the types will be inferred and the field order
 will be controlled by the order of properties in the first record.  If a type
 is inferred it will always be nullable.
@@ -36,7 +41,11 @@ If not all fields are found in the data, then a subset of the schema will be
 returned.
 
 A value that only some records leave out is null.  Writing it to a column that
-is not nullable fails, like an explicit null.
+is not nullable fails, like an explicit null.  The same applies to a field that a
+struct inside a list or map leaves out.
+
+A field that is not part of the provided schema is an error, at any depth.  A
+field whose value is `undefined` is ignored.
 
 If the input is empty then a schema must be provided to create an empty table.
 

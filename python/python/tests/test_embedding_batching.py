@@ -98,11 +98,37 @@ def test_input_is_split_into_slices_in_order(to_input):
     assert lengths(result) == [1, 2, 3, 4, 5, 6, 7]
 
 
+def test_keyword_inputs_are_batched_in_order():
+    func, calls, _ = make_function(batch_size=3)
+    result = func.compute_source_embeddings_with_retry(texts=pa.array(TEXTS))
+    assert [len(c) for c in calls] == [3, 3, 1]
+    assert lengths(result) == [1, 2, 3, 4, 5, 6, 7]
+
+
 def test_input_that_fits_is_not_split_and_strings_are_passed_through():
     func, calls, _ = make_function(batch_size=10)
     func.compute_source_embeddings_with_retry(pa.array(TEXTS))
     func.compute_source_embeddings_with_retry("a single text")
     assert [len(c) for c in calls] == [7, 1]
+
+
+def test_keyword_batches_preserve_other_arguments():
+    seen = []
+
+    class KeywordOnly(TextEmbeddingFunction):
+        def ndims(self):
+            return 1
+
+        def generate_embeddings(self, texts, *args, **kwargs):
+            return [np.zeros(1) for _ in texts]
+
+        def compute_source_embeddings(self, *, inputs, mode):
+            seen.append((len(inputs), mode))
+            return super().compute_source_embeddings(inputs)
+
+    func = KeywordOnly(batch_size=3)
+    func.compute_source_embeddings_with_retry(mode="doc", inputs=TEXTS)
+    assert seen == [(3, "doc"), (3, "doc"), (1, "doc")]
 
 
 def test_extra_arguments_reach_every_slice():

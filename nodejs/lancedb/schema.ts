@@ -19,7 +19,8 @@ import {
   Utf8,
   util as arrowUtil,
 } from "apache-arrow";
-import { typedArrayToArrowType } from "./arrow_type";
+import { isLargeList, typedArrayToArrowType } from "./arrow_type";
+import { isBlobField } from "./blob";
 import { sanitizeType } from "./sanitize";
 
 type InferenceOptions = {
@@ -44,16 +45,24 @@ export function inferSchema(
 
 class SchemaInferrer {
   private readonly fields = new FieldTree();
+  private readonly structCollections: StructCollection[];
 
   constructor(
     private readonly providedSchema: Schema | undefined,
     private readonly options: InferenceOptions,
-  ) {}
+  ) {
+    this.structCollections = findStructCollections(
+      providedSchema?.fields ?? [],
+    );
+  }
 
   infer(data: Array<Record<string, unknown>>): Schema {
     for (const [row, record] of data.entries()) {
       for (const [path, value] of recordPathsAndValues(record)) {
         this.observe(path, value, row);
+      }
+      for (const { path, type } of this.structCollections) {
+        assertKnownFields(valueAtPath(record, path), type, path.join("."), row);
       }
     }
 
@@ -590,6 +599,119 @@ function fieldAtPath(schema: Schema, path: string[]): Field | undefined {
     fields = field.type.children;
   }
   return field;
+}
+
+/** A list or map column, possibly inside a struct, that contains structs. */
+type StructCollection = { path: string[]; type: DataType };
+
+/** The item field of a list, or the key and value fields of a map. */
+function collectionFields(type: DataType): Field[] {
+  if (DataType.isList(type) || DataType.isFixedSizeList(type)) {
+    return type.children;
+  }
+  if (isLargeList(type)) {
+    return (type as unknown as List).children;
+  }
+  if (DataType.isMap(type)) {
+    return type.children[0].type.children;
+  }
+  return [];
+}
+
+function containsStruct(field: Field): boolean {
+  if (DataType.isStruct(field.type)) {
+    return !isBlobField(field);
+  }
+  return collectionFields(field.type).some(containsStruct);
+}
+
+function findStructCollections(
+  fields: Field[],
+  parent: string[] = [],
+): StructCollection[] {
+  return fields.flatMap((field) => {
+    const path = [...parent, field.name];
+    if (DataType.isStruct(field.type)) {
+      return isBlobField(field)
+        ? []
+        : findStructCollections(field.type.children, path);
+    }
+    return containsStruct(field) ? [{ path, type: field.type }] : [];
+  });
+}
+
+function valueAtPath(record: Record<string, unknown>, path: string[]): unknown {
+  let value: unknown = record;
+  for (const name of path) {
+    if (!isRecord(value)) {
+      return undefined;
+    }
+    value = value[name];
+  }
+  return value;
+}
+
+/**
+ * Rejects fields of structs inside lists and maps that the schema does not
+ * have.  Arrow's builders only read the fields they know, so the values would
+ * be dropped silently.
+ */
+function assertKnownFields(
+  value: unknown,
+  type: DataType,
+  label: string,
+  row: number,
+): void {
+  if (DataType.isStruct(type)) {
+    if (
+      typeof value !== "object" ||
+      value === null ||
+      Array.isArray(value) ||
+      ArrayBuffer.isView(value)
+    ) {
+      return;
+    }
+    // Arrow also accepts a Map from field name to value as a struct.
+    const entries = value instanceof Map ? value : Object.entries(value);
+    for (const [name, child] of entries) {
+      if (child === undefined) {
+        continue;
+      }
+      const field = type.children.find((candidate) => candidate.name === name);
+      if (field === undefined) {
+        throw new Error(
+          `Found field not in schema: ${label}.${name} at row ${row}`,
+        );
+      }
+      if (!isBlobField(field)) {
+        assertKnownFields(child, field.type, `${label}.${name}`, row);
+      }
+    }
+    return;
+  }
+
+  const fields = collectionFields(type);
+  if (!fields.some(containsStruct)) {
+    return;
+  }
+  if (DataType.isMap(type)) {
+    let entries: [unknown, unknown][] = [];
+    if (value instanceof Map) {
+      entries = [...value];
+    } else if (isRecord(value)) {
+      entries = Object.entries(value);
+    }
+    for (const [index, [key, item]] of entries.entries()) {
+      // An object as key has no readable form, so its position is named.
+      const name = typeof key === "object" ? index : String(key);
+      assertKnownFields(key, fields[0].type, `${label}[${name}]`, row);
+      assertKnownFields(item, fields[1].type, `${label}[${name}]`, row);
+    }
+  } else if (Array.isArray(value)) {
+    for (const [index, item] of value.entries()) {
+      assertKnownFields(item, fields[0].type, `${label}[${index}]`, row);
+    }
+  }
 }
 
 function isDeferredValue(value: unknown): boolean {

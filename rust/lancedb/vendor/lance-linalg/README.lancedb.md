@@ -1,5 +1,5 @@
 This directory contains `rust/lance-linalg` from Lance commit
-`7dfd9c5b059b7e76093b31c696bbe20b38422f83` (version `16.0.0-beta.14`), licensed
+`55877043f487636980f0742468bdd3b0223fea09` (version `16.0.0-beta.15`), licensed
 under Apache-2.0.
 
 LanceDB patches `src/distance/cosine.rs` and the multivector norm-reuse guards in

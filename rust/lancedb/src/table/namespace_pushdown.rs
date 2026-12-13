@@ -223,6 +223,10 @@ impl NativeTable {
                 params.source_collect_threshold_bytes != DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
                 "source_collect_threshold_bytes",
             ),
+            (
+                params.allow_external_blob_outside_bases,
+                "allow_external_blob_outside_bases",
+            ),
         ] {
             if supplied {
                 return Err(unsupported_option("MergeInsertIntoTable", option));

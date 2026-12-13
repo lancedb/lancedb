@@ -2733,6 +2733,7 @@ impl Table {
         if let Some(validate_single_shard) = parameters.validate_single_shard {
             builder.validate_single_shard(validate_single_shard);
         }
+        builder.allow_external_blob_outside_bases(parameters.allow_external_blob_outside_bases);
 
         future_into_py(self_.py(), async move {
             let res = builder.execute(Box::new(batches)).await.infer_error()?;
@@ -3720,6 +3721,8 @@ pub struct MergeInsertParams {
     use_index: Option<bool>,
     use_rte: Option<bool>,
     validate_single_shard: Option<bool>,
+    #[pyo3(default)]
+    allow_external_blob_outside_bases: bool,
 }
 
 #[pyclass]

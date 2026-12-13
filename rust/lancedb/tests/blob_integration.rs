@@ -23,6 +23,7 @@ use lancedb::{
         ListingDatabaseOptions, NewTableConfig, OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS,
         OPT_NEW_TABLE_STORAGE_VERSION,
     },
+    index::Index,
     query::{ExecutableQuery, QueryBase},
     table::{AddDataMode, CompactionOptions, OptimizeAction, OptimizeStats, WriteOptions},
 };
@@ -1811,6 +1812,67 @@ async fn external_uri_add_requires_opt_in() -> Result<()> {
         "got: {err}"
     );
     assert_eq!(table.count_rows(None).await?, 0);
+    Ok(())
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn merge_insert_external_uri_requires_opt_in(
+    #[values(false, true)] indexed: bool,
+    #[values(false, true)] string_uri: bool,
+) -> Result<()> {
+    let tmp = tempdir().unwrap();
+    let db = connect(tmp.path().join("db").to_str().unwrap())
+        .execute()
+        .await?;
+    let payload: &[u8] = b"external-merge-payload";
+    let uri = write_payload_file_uri(tmp.path(), "payload.bin", payload);
+    let table =
+        create_inline_blob_table(&db, "t", &[1], &[Some(b"inline-bytes".as_slice())]).await?;
+    if indexed {
+        table.create_index(&["id"], Index::Auto).execute().await?;
+    }
+    let source = |id| {
+        if string_uri {
+            uri_string_batch(id, &uri)
+        } else {
+            uri_struct_batch(id, &uri)
+        }
+    };
+    let mut merge = table.merge_insert(&["id"]);
+    merge
+        .when_matched_update_all(None)
+        .when_not_matched_insert_all();
+
+    // Row 1 takes the update path and row 2 the insert path.
+    for id in [1, 2] {
+        let version = table.version().await?;
+        let err = merge.clone().execute(source(id)).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("outside registered external bases"),
+            "got: {err}"
+        );
+        assert_eq!(table.version().await?, version);
+
+        let mut allowed = merge.clone();
+        allowed.allow_external_blob_outside_bases(true);
+        let result = allowed.execute(source(id)).await?;
+        assert_eq!(result.num_updated_rows, u64::from(id == 1));
+        assert_eq!(result.num_inserted_rows, u64::from(id == 2));
+    }
+
+    let reopened = db
+        .open_table("t")
+        .allow_external_blob_outside_bases(true)
+        .execute()
+        .await?;
+    let pairs = collect_id_rowid(&reopened).await?;
+    assert_eq!(pairs.len(), 2);
+    let row_ids: Vec<u64> = pairs.iter().map(|(_, row_id)| *row_id).collect();
+    let bytes = reopened.fetch_blobs("image", &row_ids).await?;
+    assert_eq!(bytes.value(0), payload);
+    assert_eq!(bytes.value(1), payload);
     Ok(())
 }
 

@@ -155,6 +155,8 @@ class WatsonxReranker(Reranker):
             params=self._build_params(),
         )
         results = response["results"]
+        if not results:
+            return self._handle_empty_results(result_set.slice(0, 0))
 
         indices, scores = zip(
             *[(result["index"], result["score"]) for result in results]

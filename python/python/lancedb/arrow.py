@@ -124,7 +124,8 @@ def _arrow_from_list(data: list) -> pa.Table:
 
     if isinstance(data[0], LanceModel):
         schema = data[0].__class__.to_arrow_schema()
-        dicts = [model_to_dict(d) for d in data]
+        # Arrow matches keys to the field names used by _pydantic_model_to_fields.
+        dicts = [model_to_dict(d, by_alias=False) for d in data]
         return pa.Table.from_pylist(dicts, schema=schema)
 
     if isinstance(data[0], pa.RecordBatch):

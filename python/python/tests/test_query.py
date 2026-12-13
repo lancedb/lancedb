@@ -4,8 +4,11 @@
 from typing import List, Union
 import unittest.mock as mock
 from datetime import timedelta
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 import random
+import warnings
 
 import lancedb
 from lancedb.arrow import AsyncRecordBatchReader
@@ -32,6 +35,7 @@ from lancedb.query import (
     ColumnOrdering,
     LanceEmptyQueryBuilder,
     LanceFtsQueryBuilder,
+    LanceHybridQueryBuilder,
     LanceVectorQueryBuilder,
     MatchQuery,
     PhraseQuery,
@@ -1612,6 +1616,36 @@ def test_select_arithmetic_with_distance(table, expression):
     )
 
 
+def test_select_rejects_non_string_list_members(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "items",
+        pa.table(
+            {
+                "id": [1, 2],
+                "vector": pa.array(
+                    [[1.0, 0.0], [0.0, 1.0]],
+                    type=pa.list_(pa.float32(), list_size=2),
+                ),
+            }
+        ),
+    )
+
+    for query in (table.search(), table.search([1.0, 0.0])):
+        for columns in (["id", 7], [None]):
+            with pytest.raises(ValueError, match="column names \\(str\\)"):
+                query.select(columns)
+
+        # A rejected selection must not modify the query's existing projection.
+        assert {"id", "vector"}.issubset(query.to_arrow().column_names)
+
+    assert table.search().select(["id"]).to_arrow().column_names == ["id"]
+    assert table.search([1.0, 0.0]).select(["id"]).to_arrow().column_names == [
+        "id",
+        "_distance",
+    ]
+
+
 @pytest.mark.asyncio
 async def test_distance_range_async(table_async: AsyncTable):
     q = [0, 0]
@@ -2192,6 +2226,193 @@ async def check_query(
         num_rows += batch.num_rows
     if expected_num_rows is not None:
         assert num_rows == expected_num_rows
+
+
+@pytest.mark.parametrize("method", ["limit", "offset"])
+@pytest.mark.parametrize(
+    ("value", "error", "message"),
+    [
+        (True, ValueError, "{} must be an integer, not a boolean"),
+        (False, ValueError, "{} must be an integer, not a boolean"),
+        (np.bool_(True), ValueError, "{} must be an integer, not a boolean"),
+        (np.array(True), ValueError, "{} must be an integer, not a boolean"),
+        (2.5, ValueError, "{} must be a whole number, got 2.5"),
+        (float("nan"), ValueError, "{} must be a whole number, got nan"),
+        (
+            float("inf"),
+            OverflowError,
+            "{} exceeds maximum supported value (4294967295)",
+        ),
+        (1e20, OverflowError, "{} exceeds maximum supported value (4294967295)"),
+        (1e30, OverflowError, "{} exceeds maximum supported value (4294967295)"),
+        ("3", TypeError, "{} must be an integer, got str"),
+        (Decimal("2.5"), ValueError, "{} must be a whole number, got Decimal('2.5')"),
+        (2**32, OverflowError, "{} exceeds maximum supported value (4294967295)"),
+        (
+            float(2**32),
+            OverflowError,
+            "{} exceeds maximum supported value (4294967295)",
+        ),
+    ],
+)
+def test_sync_query_limit_offset_validation(method, value, error, message):
+    query = LanceEmptyQueryBuilder(mock.Mock())
+    with pytest.raises(error) as exc_info:
+        getattr(query, method)(value)
+    assert str(exc_info.value) == message.format(method)
+
+    assert query.limit(1)._limit == 1
+
+
+@pytest.mark.parametrize("method", ["limit", "offset"])
+def test_sync_query_limit_offset_rejects_float32_above_u32(method):
+    query = LanceEmptyQueryBuilder(mock.Mock())
+
+    with pytest.raises(
+        OverflowError, match=f"{method} exceeds maximum supported value"
+    ):
+        getattr(query, method)(np.float32(2**32))
+
+
+@pytest.mark.parametrize("method", ["limit", "offset"])
+def test_sync_query_limit_offset_accepts_float16_without_warning(method):
+    query = LanceEmptyQueryBuilder(mock.Mock())
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert getattr(query, method)(np.float16(3)) is query
+
+    stored = getattr(query, f"_{method}")
+    assert type(stored) is int
+    assert stored == 3
+
+
+@pytest.mark.parametrize("method", ["limit", "offset"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        np.int64(3),
+        2**32 - 1,
+        3.0,
+        np.float32(3.0),
+        np.float64(3.0),
+        np.array(3.0),
+        Decimal("3"),
+        Fraction(3, 1),
+    ],
+)
+def test_sync_query_limit_offset_accepts_integer_like_u32_values(method, value):
+    query = LanceEmptyQueryBuilder(mock.Mock())
+    assert getattr(query, method)(value) is query
+
+    stored = getattr(query, f"_{method}")
+    assert type(stored) is int
+    assert stored == int(value)
+
+
+@pytest.mark.parametrize(
+    ("method", "value", "expected_stored", "expected_num_rows"),
+    [
+        ("limit", 0, 0, 0),
+        ("limit", -1, None, 2),
+        ("limit", None, None, 2),
+        ("offset", 0, 0, 2),
+        ("offset", -1, 0, 2),
+        ("offset", None, 0, 2),
+        ("limit", 1.0, 1, 1),
+        ("offset", 1.0, 1, 1),
+        ("limit", -2.5, None, 2),
+        ("offset", -2.5, 0, 2),
+    ],
+)
+def test_sync_query_limit_offset_preserves_legacy_values(
+    table, method, value, expected_stored, expected_num_rows
+):
+    query = getattr(table.search(), method)(value)
+
+    assert getattr(query, f"_{method}") == expected_stored
+    assert query.to_arrow().num_rows == expected_num_rows
+
+
+def test_sync_query_limit_validates_subclass_overrides():
+    table = mock.Mock()
+    fts_query = LanceFtsQueryBuilder(table, "a")
+    with pytest.raises(ValueError, match="limit must be an integer"):
+        fts_query.limit(True)
+    assert not fts_query._explicit_zero_limit
+
+    assert fts_query.limit(np.int64(0)) is fts_query
+    assert fts_query._explicit_zero_limit
+
+    hybrid_query = LanceHybridQueryBuilder(table, "a")
+    with pytest.raises(ValueError, match="offset must be an integer"):
+        hybrid_query.offset(True)
+    with pytest.raises(OverflowError, match="limit exceeds maximum"):
+        hybrid_query.limit(2**32)
+
+    vector_query = LanceVectorQueryBuilder(table, [0, 0], "vector")
+    with pytest.raises(ValueError, match="limit must be a whole number"):
+        vector_query.limit(2.5)
+    with pytest.raises(ValueError, match="Limit is required for ANN/KNN queries"):
+        vector_query.limit(-1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "value", "error", "message"),
+    [
+        ("limit", True, ValueError, "limit must be a non-negative integer"),
+        ("limit", 1.5, ValueError, "limit must be a non-negative integer"),
+        ("limit", -1, ValueError, "limit must be a non-negative integer"),
+        (
+            "limit",
+            2**32,
+            OverflowError,
+            "limit exceeds maximum supported value (4294967295)",
+        ),
+        ("offset", True, ValueError, "offset must be a non-negative integer"),
+        ("offset", 1.5, ValueError, "offset must be a non-negative integer"),
+        ("offset", -1, ValueError, "offset must be a non-negative integer"),
+        (
+            "offset",
+            2**32,
+            OverflowError,
+            "offset exceeds maximum supported value (4294967295)",
+        ),
+    ],
+)
+async def test_async_query_limit_offset_validation(
+    table_async: AsyncTable, method, value, error, message
+):
+    query = table_async.query()
+    with pytest.raises(error) as exc_info:
+        getattr(query, method)(value)
+    assert str(exc_info.value) == message
+
+    result = await query.limit(1).to_arrow()
+    assert result.num_rows == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "value"),
+    [
+        ("limit", 0),
+        ("limit", 2**32 - 1),
+        ("limit", np.int64(3)),
+        ("offset", 0),
+        ("offset", 2**32 - 1),
+        ("offset", np.int64(3)),
+    ],
+)
+async def test_async_query_limit_offset_accepts_u32_values(table_async, method, value):
+    query = table_async.query()
+    assert getattr(query, method)(value) is query
+
+    if value == np.int64(3):
+        result = await query.to_arrow()
+        expected_num_rows = 2 if method == "limit" else 0
+        assert result.num_rows == expected_num_rows
 
 
 @pytest.mark.asyncio

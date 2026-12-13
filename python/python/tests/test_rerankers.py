@@ -338,6 +338,23 @@ def test_linear_combination(tmp_path):
     _run_test_hybrid_reranker(reranker, tmp_path)
 
 
+@pytest.mark.parametrize("weight", [float("nan"), -0.1, 1.1])
+def test_linear_combination_rejects_invalid_weight(weight):
+    with pytest.raises(ValueError, match="weight must be between 0 and 1"):
+        LinearCombinationReranker(weight=weight)
+
+
+@pytest.mark.parametrize("weight", [0.0, 1.0])
+def test_linear_combination_accepts_boundary_weight(weight):
+    assert LinearCombinationReranker(weight=weight).weight == weight
+
+
+@pytest.mark.parametrize("k", [float("nan"), 0, -1])
+def test_rrf_rejects_invalid_k(k):
+    with pytest.raises(ValueError, match="K must be greater than 0"):
+        RRFReranker(K=k)
+
+
 def test_rrf_reranker(tmp_path):
     reranker = RRFReranker()
     _run_test_hybrid_reranker(reranker, tmp_path)
@@ -564,10 +581,40 @@ async def test_rrf_single_mode_query(
     )
     source_score = "_distance" if query_type == "vector" else "_score"
     assert (source_score in result.column_names) == (return_score == "all")
-    # The synchronous builder also requests row IDs for return_score="all".
-    assert ("_rowid" in result.column_names) == (
-        with_row_id or (not asynchronous and return_score == "all")
+    assert ("_rowid" in result.column_names) == with_row_id
+
+
+@pytest.mark.parametrize("query_type", ["vector", "fts"])
+@pytest.mark.parametrize("with_row_id", [None, False, True])
+def test_single_mode_return_score_all_keeps_rowid_only_when_requested(
+    mem_db, query_type, with_row_id
+):
+    table = mem_db.create_table(
+        "docs",
+        [
+            {"id": 1, "text": "dog dog", "vector": [0.0, 0.0]},
+            {"id": 2, "text": "cat", "vector": [1.0, 1.0]},
+            {"id": 3, "text": "dog in a garden", "vector": [2.0, 2.0]},
+        ],
     )
+    table.create_index("text", config=FTS())
+    if query_type == "vector":
+        query = table.search([0.0, 0.0])
+    else:
+        query = table.search("dog", query_type="fts")
+    if with_row_id is not None:
+        query = query.with_row_id(with_row_id)
+    reranker = RRFReranker(return_score="all")
+    if query_type == "vector":
+        query = query.rerank(reranker, query_string="dog")
+    else:
+        query = query.rerank(reranker)
+
+    score = "_distance" if query_type == "vector" else "_score"
+    expected = ["id", "text", "vector", score, "_relevance_score"]
+    if with_row_id:
+        expected.insert(4, "_rowid")
+    assert query.to_arrow().column_names == expected
 
 
 @pytest.mark.asyncio
@@ -683,6 +730,43 @@ def test_rrf_multivector_ranks_each_result_list():
     assert result["_rowid"].to_pylist() == [2, 1, 3]
 
 
+@pytest.mark.parametrize(
+    "reranker, expected",
+    [
+        (RRFReranker(), [2 / 61, 1 / 63]),
+        (MRRReranker(), [1.0, 1 / 6]),
+    ],
+)
+@pytest.mark.parametrize("method", ["hybrid", "multivector"])
+def test_rank_fusion_counts_only_the_first_hit_per_ranking(reranker, expected, method):
+    # Row 10 gets one vote from each list. Row 20 remains at rank three.
+    first = pa.table({"_rowid": [10, 10, 20]})
+    second = pa.table({"_rowid": [10]})
+
+    if method == "hybrid":
+        result = reranker.rerank_hybrid("query", first, second)
+    else:
+        result = reranker.rerank_multivector([first, second])
+        kept = reranker.rerank_multivector([first, second], deduplicate=False)
+        assert kept["_rowid"].to_pylist() == [10, 10, 10, 20]
+        assert kept["_relevance_score"].to_pylist() == pytest.approx(
+            [expected[0]] * 3 + [expected[1]]
+        )
+
+    assert result["_rowid"].to_pylist() == [10, 20]
+    assert result["_relevance_score"].to_pylist() == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
+@pytest.mark.parametrize("deduplicate", [True, False])
+def test_rank_fusion_multivector_rejects_null_row_ids(reranker_cls, deduplicate):
+    first = pa.table({"_rowid": [1, 2], "text": ["a", "b"]})
+    second = pa.table({"_rowid": [2, None, None], "text": ["b", "c", "d"]})
+
+    with pytest.raises(ValueError, match="'_rowid' must not contain nulls"):
+        reranker_cls().rerank_multivector([first, second], deduplicate=deduplicate)
+
+
 @pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
 def test_rank_fusion_multivector_can_keep_duplicate_rows(reranker_cls):
     first = pa.table({"_rowid": [10, 20], "_distance": [0.125, 0.25]})
@@ -701,6 +785,21 @@ def test_rank_fusion_multivector_can_keep_duplicate_rows(reranker_cls):
         default_scores[0],
         *default_scores,
     ]
+
+
+@pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+@pytest.mark.parametrize("vector_id, fts_id", [(None, None), (None, 1), (1, None)])
+def test_rank_fusion_hybrid_rejects_null_row_ids(
+    reranker_cls, return_score, vector_id, fts_id
+):
+    vector = pa.table(
+        {"_rowid": pa.array([vector_id], pa.uint64()), "_distance": [0.1]}
+    )
+    fts = pa.table({"_rowid": pa.array([fts_id], pa.uint64()), "_score": [1.0]})
+
+    with pytest.raises(ValueError, match="'_rowid' must not contain nulls"):
+        reranker_cls(return_score=return_score).rerank_hybrid("query", vector, fts)
 
 
 @pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
@@ -1074,6 +1173,31 @@ def test_empty_result_reranker():
             .rerank(reranker)
             .to_arrow()
         )
+
+
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_empty_hybrid_result_preserves_payload_schema(tmp_path, return_score):
+    schema = pa.schema(
+        [
+            pa.field("text", pa.string(), nullable=False, metadata={"lang": "en"}),
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+        ],
+        metadata={"source": "documents"},
+    )
+    data = pa.Table.from_pylist([{"text": "red fox", "vector": [1.0, 2.0]}], schema)
+    table = lancedb.connect(tmp_path).create_table("t", data)
+    table.create_index("text", config=FTS())
+
+    def search(where):
+        query = table.search(query_type="hybrid").vector([1.0, 2.0]).text("fox")
+        query = query.where(where, prefilter=True).rerank(
+            RRFReranker(return_score=return_score)
+        )
+        return query.to_arrow().select(["text", "vector"])
+
+    empty = search("text = 'none'")
+    assert empty.num_rows == 0
+    assert empty.schema.equals(search("text = 'red fox'").schema, check_metadata=True)
 
 
 def test_empty_hybrid_result_reranker():
@@ -1637,6 +1761,42 @@ def test_linear_combination_single_side_preserves_null_scores(
     if return_score == "all":
         assert result[present].combine_chunks().equals(scores)
         assert result[missing].combine_chunks().equals(pa.nulls(2, pa.float32()))
+    else:
+        assert result.column_names == ["_rowid", "_relevance_score"]
+
+
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+@pytest.mark.parametrize("distance, score", [(None, 0.5), (0.5, None)])
+def test_linear_combination_preserves_null_scores_with_both_sides(
+    return_score, distance, score
+):
+    reranker = LinearCombinationReranker(
+        weight=0.25, fill=0.4, return_score=return_score
+    )
+    vector = pa.table(
+        {
+            "_rowid": [1, 2, 3, 4],
+            "_distance": pa.array([0.0, distance, 0.2, None], pa.float32()),
+        }
+    )
+    fts = pa.table(
+        {
+            "_rowid": [1, 2, 5, 6],
+            "_score": pa.array([0.0, score, 0.9, None], pa.float32()),
+        }
+    )
+
+    result = reranker.rerank_hybrid("query", vector, fts)
+
+    # A missing match gets the fill penalty, but an explicit null stays null.
+    assert result["_rowid"].to_pylist() == [5, 3, 1, 2, 4, 6]
+    relevance = result["_relevance_score"]
+    assert relevance.type == pa.float32()
+    assert relevance.to_pylist()[:3] == pytest.approx([0.825, 0.65, 0.25])
+    assert relevance.to_pylist()[3:] == [None, None, None]
+    if return_score == "all":
+        assert result["_distance"].to_pylist()[3:] == [distance, None, None]
+        assert result["_score"].to_pylist()[3:] == [score, None, None]
     else:
         assert result.column_names == ["_rowid", "_relevance_score"]
 

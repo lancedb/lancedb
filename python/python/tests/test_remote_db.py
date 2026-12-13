@@ -315,6 +315,43 @@ async def test_add_retry_override(sync_api, retries, status):
 
 
 @pytest.mark.parametrize("sync_api", [False, True])
+@pytest.mark.asyncio
+async def test_merge_insert_rejects_external_blob_flag(sync_api):
+    def handler(request):
+        # Only the schema lookup may reach the server; the merge must not.
+        assert request.path == "/v1/table/test/describe/"
+        send_json(
+            request,
+            {
+                "version": 1,
+                "schema": {
+                    "fields": [
+                        {"name": "id", "type": {"type": "int64"}, "nullable": True}
+                    ]
+                },
+            },
+        )
+
+    def merge(table):
+        return (
+            table.merge_insert("id")
+            .when_not_matched_insert_all()
+            .execute([{"id": 1}], allow_external_blob_outside_bases=True)
+        )
+
+    match = "allow_external_blob_outside_bases is only supported in LanceDB Embedded"
+    if sync_api:
+        with mock_lancedb_connection(handler) as db:
+            with pytest.raises(NotImplementedError, match=match):
+                merge(db.open_table("test"))
+    else:
+        async with mock_lancedb_connection_async(handler) as db:
+            table = await db.open_table("test")
+            with pytest.raises(NotImplementedError, match=match):
+                await merge(table)
+
+
+@pytest.mark.parametrize("sync_api", [False, True])
 @pytest.mark.parametrize("namespace_path", [[], ["analytics", "features"]])
 @pytest.mark.parametrize("retries", [None, 0, 2])
 @pytest.mark.parametrize("status", [409, 429, 502, 503, 504])
@@ -4578,6 +4615,23 @@ def test_remote_fragment_constraints_fail_before_query():
     with query_test_table(query_handler) as table:
         with pytest.raises(NotImplementedError, match="fragment selection"):
             table.search().fragment_ids([0]).to_arrow()
+
+    assert query_calls == 0
+
+
+def test_remote_sync_query_limit_offset_fail_before_query():
+    query_calls = 0
+
+    def query_handler(body):
+        nonlocal query_calls
+        query_calls += 1
+        return pa.table({"id": [1]})
+
+    with query_test_table(query_handler) as table:
+        with pytest.raises(ValueError, match="limit must be an integer"):
+            table.search([1, 2, 3]).limit(True)
+        with pytest.raises(OverflowError, match="offset exceeds maximum"):
+            table.search([1, 2, 3]).offset(2**32)
 
     assert query_calls == 0
 
