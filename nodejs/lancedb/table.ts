@@ -933,6 +933,7 @@ export abstract class Table {
    * Create a query that returns a subset of the rows in the table.
    * @param offsets The offsets of the rows to return.
    * @returns A builder that can be used to parameterize the query.
+   * @throws If an offset is not a non-negative safe integer.
    */
   abstract takeOffsets(offsets: number[]): TakeQuery;
 
@@ -2138,6 +2139,13 @@ export class LocalTable extends Table {
   }
 
   takeOffsets(offsets: number[]): TakeQuery {
+    offsets.forEach((offset, index) => {
+      if (!(Number.isSafeInteger(offset) && offset >= 0)) {
+        throw new Error(
+          `Offset at index ${index} must be a non-negative safe integer, got ${String(offset)}`,
+        );
+      }
+    });
     return new TakeQuery(this.inner.takeOffsets(offsets), {
       table: this.inner,
       withRowId: false,

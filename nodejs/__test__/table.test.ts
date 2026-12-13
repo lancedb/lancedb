@@ -1190,6 +1190,21 @@ describe.each(arrowVersions)(
       expect(res.getChild("id")?.toJSON()).toEqual([2, 3]);
     });
 
+    it.each([1.7, -1, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53 + 2])(
+      "should reject invalid takeOffsets value %p",
+      (offset) => {
+        expect(() => table.takeOffsets([0, offset])).toThrow(
+          `Offset at index 1 must be a non-negative safe integer, got ${String(offset)}`,
+        );
+      },
+    );
+
+    it("should identify the invalid takeOffsets index", () => {
+      expect(() => table.takeOffsets([0, 1, -2])).toThrow(
+        "Offset at index 2 must be a non-negative safe integer, got -2",
+      );
+    });
+
     it.each([
       ["Int64", new arrow.Int64(), 64],
       ["Uint64", new arrow.Uint64(), 64],
