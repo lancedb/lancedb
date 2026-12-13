@@ -1014,6 +1014,22 @@ def test_hybrid_tied_fts_matches_share_fts_weight(tmp_path, normalize):
     assert results["text"].to_pylist()[-1] == "cherry plum"
 
 
+@pytest.mark.parametrize("column", ["_score", "_distance"])
+@pytest.mark.parametrize("ascending", [True, False])
+def test_rank_excludes_null_scores(column, ascending):
+    scores = pa.chunked_array([[None, 2.0], [1.0, None, 2.0]])
+    table = pa.table({column: scores})
+    ranked = LanceHybridQueryBuilder._rank(table, column, ascending=ascending)
+    expected = [None, 2.5, 1.0, None, 2.5] if ascending else [None, 1.5, 3.0, None, 1.5]
+    assert ranked[column].to_pylist() == expected
+
+
+def test_rank_preserves_all_null_scores():
+    table = pa.table({"_score": pa.nulls(2, type=pa.float32())})
+    ranked = LanceHybridQueryBuilder._rank(table, "_score")
+    assert ranked["_score"].null_count == 2
+
+
 def test_rank_gives_tied_scores_the_same_rank():
     table = pa.table({"_score": pa.array([0.5, 0.9, 0.5, 0.1], pa.float32())})
     ranked = LanceHybridQueryBuilder._rank(table, "_score")

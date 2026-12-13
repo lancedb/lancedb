@@ -379,11 +379,19 @@ describe("embedding functions", () => {
       vector: [11],
     });
 
+    await merge().execute([{ id: 1, title: "d", text: undefined }]);
+    expect((await rows())[0]).toEqual({
+      id: 1,
+      text: "hello again",
+      title: "d",
+      vector: [11],
+    });
+
     await merge().execute([{ id: 1, vector: [7] }]);
     expect((await rows())[0]).toEqual({
       id: 1,
       text: "hello again",
-      title: "c",
+      title: "d",
       vector: [7],
     });
 

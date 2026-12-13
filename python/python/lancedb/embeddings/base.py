@@ -3,6 +3,7 @@
 
 from abc import ABC, abstractmethod
 import copy
+import inspect
 from concurrent.futures import ThreadPoolExecutor, wait
 import re
 import threading
@@ -356,13 +357,32 @@ class EmbeddingFunction(BaseModel, ABC):
         compute = retry_with_exponential_backoff(
             self.compute_source_embeddings, max_retries=self.max_retries
         )
-        bounds = _slice_bounds(args[0], self.batch_size) if args else None
+        input_key = None
+        if not args and kwargs and self.batch_size is not None:
+            # Providers name the first argument differently (texts, images, inputs).
+            try:
+                parameters = inspect.signature(
+                    self.compute_source_embeddings
+                ).parameters
+            except (TypeError, ValueError):
+                return compute(**kwargs)
+            first = next(iter(parameters.values()), None)
+            if first is not None and first.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            ):
+                input_key = first.name
+        inputs = args[0] if args else kwargs.get(input_key)
+        bounds = _slice_bounds(inputs, self.batch_size)
         if bounds is None:
             return compute(*args, **kwargs)
-        inputs, rest = args[0], args[1:]
 
         def embed_slice(start: int, stop: int) -> list:
-            embeddings = list(compute(_slice(inputs, start, stop), *rest, **kwargs))
+            batch = _slice(inputs, start, stop)
+            if input_key is None:
+                embeddings = list(compute(batch, *args[1:], **kwargs))
+            else:
+                embeddings = list(compute(**{**kwargs, input_key: batch}))
             if len(embeddings) != stop - start:
                 raise ValueError(
                     f"{type(self).__name__} returned {len(embeddings)} embeddings "
@@ -456,7 +476,16 @@ class EmbeddingFunction(BaseModel, ABC):
         return vars(self) == vars(__value)
 
     def __hash__(self) -> int:
-        return hash(frozenset(vars(self).items()))
+        # __eq__ compares vars() without requiring matching concrete types. Hash only
+        # the scalar fields shared by every EmbeddingFunction; subclass settings can
+        # use equal mapping-like values with different representations.
+        return hash(
+            (
+                self.max_retries,
+                self.batch_size,
+                self.max_concurrency,
+            )
+        )
 
 
 class ImageEmbeddingFunction(EmbeddingFunction):

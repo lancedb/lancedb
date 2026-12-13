@@ -305,6 +305,15 @@ impl FreshnessHeaders {
         track_read_version_for_generation(freshness, self.generation, version);
     }
 
+    pub(super) fn observe_write_version(self, freshness: &Mutex<FreshnessState>, version: u64) {
+        if version == 0 {
+            return;
+        }
+        self.update_if_current(freshness, |state| {
+            state.min_version = Some(state.min_version.map_or(version, |v| v.max(version)));
+        });
+    }
+
     fn observe_headers(
         self,
         freshness: &Mutex<FreshnessState>,
@@ -857,6 +866,13 @@ impl<S: HttpSend> RemoteTable<S> {
                     .into(),
             });
         }
+        if let Some(wait_timeout) = index.wait_timeout
+            && wait_timeout > MAX_WAIT
+        {
+            return Err(Error::InvalidInput {
+                message: format!("timeout must be less than {:?}", MAX_WAIT),
+            });
+        }
         let mut request = self
             .client
             .post(&format!("/v1/table/{}/create_index/", self.identifier));
@@ -999,11 +1015,6 @@ impl<S: HttpSend> RemoteTable<S> {
 
         if let Some(wait_timeout) = index.wait_timeout {
             if let Some(job_id) = &job_id {
-                if wait_timeout > MAX_WAIT {
-                    return Err(Error::InvalidInput {
-                        message: format!("timeout must be less than {:?}", MAX_WAIT),
-                    });
-                }
                 // An older same-named index may still be ready while its
                 // replacement is building. Wait for this submission instead.
                 tokio::time::timeout(wait_timeout, self.index_job(job_id.clone()).wait())
@@ -1763,19 +1774,38 @@ impl<S: HttpSend> RemoteTable<S> {
                             .into(),
                     });
                 }
-                let has_and = match &full_text_search.query {
-                    FtsQuery::Match(query) => query.operator == Operator::And,
-                    FtsQuery::MultiMatch(query) => query
-                        .match_queries
-                        .iter()
-                        .any(|query| query.operator == Operator::And),
-                    _ => false,
-                };
-                if has_and {
-                    return Err(Error::NotSupported {
-                        message: "AND full-text queries require server version 0.3.0 or later"
-                            .into(),
-                    });
+                match &full_text_search.query {
+                    FtsQuery::Boolean(_) => {
+                        return Err(Error::NotSupported {
+                            message: "Boolean full-text queries require LanceDB Enterprise server version 0.3.0 or later"
+                                .into(),
+                        });
+                    }
+                    FtsQuery::Boost(_) => {
+                        return Err(Error::NotSupported {
+                            message: "Boost full-text queries require LanceDB Enterprise server version 0.3.0 or later"
+                                .into(),
+                        });
+                    }
+                    FtsQuery::Match(query) if query.operator == Operator::And => {
+                        return Err(Error::NotSupported {
+                            message: "AND full-text queries require server version 0.3.0 or later"
+                                .into(),
+                        });
+                    }
+                    FtsQuery::MultiMatch(query)
+                        if query
+                            .match_queries
+                            .iter()
+                            .any(|query| query.operator == Operator::And) =>
+                    {
+                        return Err(Error::NotSupported {
+                            message: "AND full-text queries require server version 0.3.0 or later"
+                                .into(),
+                        });
+                    }
+                    FtsQuery::Match(_) | FtsQuery::Phrase(_) | FtsQuery::MultiMatch(_) => {}
+                    FtsQuery::CombinedFields(_) => unreachable!("checked above"),
                 }
                 body["full_text_query"] = serde_json::json!({
                     "columns": full_text_search.columns().into_iter().collect::<Vec<_>>(),
@@ -2082,12 +2112,7 @@ impl<S: HttpSend> RemoteTable<S> {
     /// least that version via `x-lancedb-min-version`. A returned `0` from a
     /// backward-compatible old server is ignored.
     fn track_write_version(&self, freshness_request: FreshnessHeaders, version: u64) {
-        if version == 0 {
-            return;
-        }
-        freshness_request.update_if_current(&self.freshness, |state| {
-            state.min_version = Some(state.min_version.map_or(version, |v| v.max(version)));
-        });
+        freshness_request.observe_write_version(&self.freshness, version);
     }
 
     /// Record a committed dataset version observed in a table response so
@@ -2944,7 +2969,17 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
                     }
                     return Err(err);
                 }
-                return Err(multipart_outcome_error(&upload_id, err));
+                let outcome_err = multipart_outcome_error(&upload_id, err);
+                if output.overwrite
+                    && matches!(
+                        &outcome_err,
+                        Error::Http { source, .. }
+                            if source.downcast_ref::<UnknownWriteOutcome>().is_some()
+                    )
+                {
+                    self.invalidate_schema_cache();
+                }
+                return Err(outcome_err);
             }
         };
         if output.overwrite {
@@ -3948,9 +3983,14 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         if !dry_run
             && status == StatusCode::OK
             && result.status == crate::table::CherryPickStatus::CherryPicked
-            && let (Some(freshness), Some(version)) = (target_freshness, result.main_version_after)
+            && let Some(freshness) = target_freshness
         {
-            freshness.observe_version(&self.freshness, version);
+            if freshness.is_current(&self.freshness) {
+                self.invalidate_schema_cache();
+            }
+            if let Some(version) = result.main_version_after {
+                freshness.observe_version(&self.freshness, version);
+            }
         }
         Ok(result)
     }
@@ -4588,7 +4628,12 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let input: Arc<dyn ExecutionPlan> =
             Arc::new(crate::table::datafusion::scannable_exec::ScannableExec::new(source, None));
         let table_schema = self.schema().await?;
-        let input = if crate::blob::has_blob_columns(&table_schema) {
+        let needs_cast = crate::blob::has_blob_columns(&table_schema)
+            || table_schema
+                .fields()
+                .iter()
+                .any(|field| lance_arrow::json::has_json_fields(field));
+        let input = if needs_cast {
             crate::table::merge::validate_merge_source_fields(
                 input.schema().fields(),
                 table_schema.fields(),
@@ -5789,6 +5834,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         input: Arc<dyn ExecutionPlan>,
         write_params: lance::dataset::WriteParams,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.check_mutable().await?;
         let overwrite = matches!(write_params.mode, lance::dataset::WriteMode::Overwrite);
         Ok(Arc::new(
             insert::RemoteWriteExec::new(
@@ -5803,7 +5849,8 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             .with_freshness(
                 self.freshness.clone(),
                 self.client.read_consistency_interval,
-            ),
+            )
+            .with_schema_cache(self.schema_cache.clone()),
         ))
     }
 }
@@ -7510,6 +7557,118 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.to_string().contains("Hit retry limit"));
+    }
+
+    #[tokio::test]
+    async fn test_merge_insert_casts_and_validates_json_columns() {
+        use arrow_array::LargeBinaryArray;
+        use lance_arrow::ARROW_EXT_NAME_KEY;
+        use lance_arrow::json::{ARROW_JSON_EXT_NAME, json_field};
+
+        let table_schema = Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            json_field("payload", true),
+        ]);
+        let describe_body = describe_response(&table_schema);
+
+        // 1. Plain Utf8 JSON strings must be labelled as arrow.json in the IPC body.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let describe_body_c = describe_body.clone();
+        let table = Table::new_with_handler("my_table", move |mut request| {
+            match request.url().path() {
+                "/v1/table/my_table/describe/" => http::Response::builder()
+                    .status(200)
+                    .body(describe_body_c.clone())
+                    .unwrap(),
+                "/v1/table/my_table/merge_insert/" => {
+                    let mut body_out = reqwest::Body::from(Vec::new());
+                    std::mem::swap(request.body_mut().as_mut().unwrap(), &mut body_out);
+                    sender.send(body_out).unwrap();
+                    http::Response::builder()
+                        .status(200)
+                        .body(
+                            r#"{"version": 2, "num_deleted_rows": 0, "num_inserted_rows": 1, "num_updated_rows": 0}"#
+                                .to_string(),
+                        )
+                        .unwrap()
+                }
+                path => panic!("Unexpected request path: {path}"),
+            }
+        });
+
+        let json_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("payload", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(StringArray::from(vec![Some(r#"{"a":1}"#)])),
+            ],
+        )
+        .unwrap();
+        let json_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            [Ok(json_batch.clone())],
+            json_batch.schema(),
+        ));
+
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        merge.execute(json_reader).await.unwrap();
+
+        let body = collect_body(receiver.recv().unwrap()).await;
+        let mut reader =
+            arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(body), None).unwrap();
+        let sent_batch = reader.next().unwrap().unwrap();
+        let sent_schema = sent_batch.schema();
+        let payload_field = sent_schema.field_with_name("payload").unwrap();
+        assert_eq!(
+            payload_field
+                .metadata()
+                .get(ARROW_EXT_NAME_KEY)
+                .map(String::as_str),
+            Some(ARROW_JSON_EXT_NAME),
+            "expected remote merge_insert to label Utf8 JSON input with arrow.json"
+        );
+
+        // 2. Unlabelled LargeBinary for a lance.json column must be rejected client-side
+        // before sending a merge_insert HTTP request.
+        let reject_table =
+            Table::new_with_handler("my_table", move |request| match request.url().path() {
+                "/v1/table/my_table/describe/" => http::Response::builder()
+                    .status(200)
+                    .body(describe_body.clone())
+                    .unwrap(),
+                path => panic!("must not send merge_insert for invalid JSON input: {path}"),
+            });
+
+        let bad_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("payload", DataType::LargeBinary, true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(LargeBinaryArray::from(vec![Some(b"raw".as_slice())])),
+            ],
+        )
+        .unwrap();
+        let bad_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            [Ok(bad_batch.clone())],
+            bad_batch.schema(),
+        ));
+
+        let mut merge = reject_table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let err = merge.execute(bad_reader).await.unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }),
+            "expected InvalidInput for unlabelled LargeBinary JSON input, got {err:?}"
+        );
     }
 
     #[rstest]
@@ -10214,6 +10373,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_query_boolean_and_boost_fts_rejected_on_legacy_server() {
+        use lance_index::scalar::inverted::query::{BooleanQuery, BoostQuery, Occur};
+
+        let table = Table::new_with_handler_version::<&str>(
+            "my_table",
+            semver::Version::new(0, 2, 0),
+            |request| {
+                panic!(
+                    "unexpected legacy FTS request: {:?}",
+                    request_body_json(&request)
+                )
+            },
+        );
+        let positive: FtsQuery = MatchQuery::new("rust".into())
+            .with_column(Some("title".into()))
+            .into();
+        let negative: FtsQuery = MatchQuery::new("python".into())
+            .with_column(Some("body".into()))
+            .into();
+
+        let boolean_query: FtsQuery = BooleanQuery::new(vec![
+            (Occur::Must, positive.clone()),
+            (Occur::MustNot, negative.clone()),
+        ])
+        .into();
+        let boolean_result = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new_query(boolean_query))
+            .execute()
+            .await;
+        assert!(matches!(
+            boolean_result,
+            Err(Error::NotSupported { message })
+                if message.contains("Boolean") && message.contains("0.3.0")
+        ));
+
+        let boost_query: FtsQuery = BoostQuery::new(positive, negative, Some(0.2)).into();
+        let boost_result = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new_query(boost_query))
+            .execute()
+            .await;
+        assert!(matches!(
+            boost_result,
+            Err(Error::NotSupported { message })
+                if message.contains("Boost") && message.contains("0.3.0")
+        ));
+    }
+
+    #[tokio::test]
     async fn test_query_combined_fields_uses_structured_fts() {
         use lance_index::scalar::inverted::query::CombinedFieldsQuery;
 
@@ -11350,6 +11559,33 @@ mod tests {
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(indices.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_create_index_wait_timeout_exceeding_maximum_sends_no_http() {
+        let table = Table::new_with_handler::<&str>("my_table", |request| {
+            panic!(
+                "wait_timeout exceeding MAX_WAIT must fail before HTTP, got: {}",
+                request.url().path()
+            )
+        });
+        let too_long = Duration::from_secs(2 * 60 * 60 + 1);
+
+        let sync_err = table
+            .create_index(&["a"], Index::BTree(Default::default()))
+            .wait_timeout(too_long)
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(matches!(sync_err, Error::InvalidInput { .. }));
+
+        let async_err = table
+            .create_index(&["a"], Index::BTree(Default::default()))
+            .wait_timeout(too_long)
+            .execute_async()
+            .await
+            .unwrap_err();
+        assert!(matches!(async_err, Error::InvalidInput { .. }));
     }
 
     /// Servers that return no job id (e.g. an empty create-index response)
@@ -19519,6 +19755,72 @@ mod tests {
         assert_eq!(abort_count.load(Ordering::SeqCst), 0);
     }
 
+    #[tokio::test]
+    async fn test_multipart_overwrite_unknown_outcome_invalidates_schema_cache() {
+        let describe_count = Arc::new(AtomicUsize::new(0));
+        let describe_count_c = describe_count.clone();
+        let complete_seen = Arc::new(AtomicBool::new(false));
+        let complete_seen_c = complete_seen.clone();
+
+        let table = Table::new_with_handler_version_and_config(
+            "my_table",
+            semver::Version::new(0, 4, 0),
+            move |request| match request.url().path() {
+                "/v1/table/my_table/describe/" => {
+                    describe_count_c.fetch_add(1, Ordering::SeqCst);
+                    if complete_seen_c.load(Ordering::SeqCst) {
+                        http::Response::builder()
+                            .status(200)
+                            .body(
+                                r#"{"version": 2, "schema": {"fields": [{"name": "label", "type": {"type": "string"}, "nullable": false}]}}"#
+                                    .to_string(),
+                            )
+                            .unwrap()
+                    } else {
+                        simple_describe_response()
+                    }
+                }
+                "/v1/table/my_table/multipart_write/create" => http::Response::builder()
+                    .status(200)
+                    .body(r#"{"upload_id": "upload-1"}"#.to_string())
+                    .unwrap(),
+                "/v1/table/my_table/insert/" => http::Response::builder()
+                    .status(200)
+                    .body(r#"{"version": 1}"#.to_string())
+                    .unwrap(),
+                "/v1/table/my_table/multipart_write/complete" => {
+                    complete_seen_c.store(true, Ordering::SeqCst);
+                    http::Response::builder()
+                        .status(503)
+                        .body("Service Unavailable".to_string())
+                        .unwrap()
+                }
+                path => panic!("Unexpected request path: {}", path),
+            },
+            retry_config_no_backoff(),
+        );
+
+        // Prime schema_cache with [id].
+        assert!(table.schema().await.unwrap().field_with_name("id").is_ok());
+        assert_eq!(describe_count.load(Ordering::SeqCst), 1);
+
+        let batch = record_batch!(("label", Utf8, ["a", "b"])).unwrap();
+        let err = table
+            .add(vec![batch])
+            .mode(AddDataMode::Overwrite)
+            .write_parallelism(2)
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("commit outcome unknown"), "{err}");
+
+        // Because the overwrite may have committed before the 503, schema_cache
+        // must be invalidated so the next schema() fetches the updated schema.
+        let refreshed = table.schema().await.unwrap();
+        assert_eq!(describe_count.load(Ordering::SeqCst), 2);
+        assert!(refreshed.field_with_name("label").is_ok());
+    }
+
     // ---- Read freshness header tests ------------------------------------
 
     #[test]
@@ -21009,6 +21311,80 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("2")
         );
+    }
+
+    #[tokio::test]
+    async fn test_successful_cherry_pick_invalidates_main_schema_cache() {
+        let describe_count = Arc::new(AtomicUsize::new(0));
+        let describe_count_clone = describe_count.clone();
+        let committed = Arc::new(AtomicBool::new(false));
+        let committed_clone = committed.clone();
+
+        let table = Table::new_with_handler("my_table", move |request| {
+            match request.url().path() {
+                "/v1/table/my_table/describe/" => {
+                    describe_count_clone.fetch_add(1, Ordering::SeqCst);
+                    let schema_json = if committed_clone.load(Ordering::SeqCst) {
+                        r#"{"fields": [{"name": "id", "type": {"type": "int32"}, "nullable": false}, {"name": "tag", "type": {"type": "string"}, "nullable": true}]}"#
+                    } else {
+                        r#"{"fields": [{"name": "id", "type": {"type": "int32"}, "nullable": false}]}"#
+                    };
+                    let version = if committed_clone.load(Ordering::SeqCst) {
+                        2
+                    } else {
+                        1
+                    };
+                    http::Response::builder()
+                        .status(200)
+                        .body(format!(
+                            r#"{{"version": {version}, "schema": {schema_json}}}"#
+                        ))
+                        .unwrap()
+                }
+                "/v1/table/my_table/branches/cherry_pick/" => {
+                    let body = request_body_json(&request);
+                    let dry_run = body["dry_run"].as_bool().unwrap();
+                    let status_str = if dry_run {
+                        "ready"
+                    } else {
+                        committed_clone.store(true, Ordering::SeqCst);
+                        "cherryPicked"
+                    };
+                    let mut response = serde_json::json!({
+                        "status": status_str,
+                        "diff": serde_json::from_str::<serde_json::Value>(sample_branch_diff_json())
+                            .unwrap(),
+                        "preview": { "promotedColumns": ["tag"] }
+                    });
+                    if !dry_run {
+                        response["mainVersionAfter"] = serde_json::json!(2);
+                    }
+                    http::Response::builder()
+                        .status(200)
+                        .body(response.to_string())
+                        .unwrap()
+                }
+                path => panic!("unexpected path: {path}"),
+            }
+        });
+
+        // Prime schema_cache with pre-cherry-pick schema [id].
+        let initial = table.schema().await.unwrap();
+        assert_eq!(initial.fields().len(), 1);
+        assert_eq!(describe_count.load(Ordering::SeqCst), 1);
+
+        // Dry run must leave schema_cache intact.
+        let preview = table.cherry_pick("exp", true).await.unwrap();
+        assert_eq!(preview.status, crate::table::CherryPickStatus::Ready);
+        assert_eq!(table.schema().await.unwrap().fields().len(), 1);
+        assert_eq!(describe_count.load(Ordering::SeqCst), 1);
+
+        // Committed cherry-pick must invalidate schema_cache so promoted columns appear.
+        let result = table.cherry_pick("exp", false).await.unwrap();
+        assert_eq!(result.status, crate::table::CherryPickStatus::CherryPicked);
+        let refreshed = table.schema().await.unwrap();
+        assert_eq!(describe_count.load(Ordering::SeqCst), 2);
+        assert!(refreshed.field_with_name("tag").is_ok());
     }
 
     #[tokio::test]

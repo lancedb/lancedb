@@ -177,11 +177,19 @@ def _should_push_down_query_table(
 def _requires_local_namespace_execution(
     query: Query, table: Optional[AsyncTable] = None
 ) -> bool:
+    from lancedb.query import FullTextQuery, _unsupported_namespace_fts_feature
+
     # The namespace QueryTable request does not support these query options.
     _fts_wand = (
         query.full_text_query.wand_factor if query.full_text_query is not None else None
     )
-    _fts_forces_local = _fts_wand is not None and _fts_wand != 1.0
+    _fts_inner = (
+        query.full_text_query.query if query.full_text_query is not None else None
+    )
+    _fts_forces_local = (_fts_wand is not None and _fts_wand != 1.0) or (
+        isinstance(_fts_inner, FullTextQuery)
+        and _unsupported_namespace_fts_feature(_fts_inner) is not None
+    )
     return (
         (isinstance(query.filter, str) and _uses_sql_subquery_filter(query.filter))
         or query.take_offsets is not None
@@ -1061,7 +1069,8 @@ def _into_pyarrow_reader(
         # convert to list of dict if data is a bunch of LanceModels
         if isinstance(data[0], LanceModel):
             model_schema = data[0].__class__.to_arrow_schema()
-            data = [model_to_dict(d) for d in data]
+            # Arrow matches keys to the field names used by _pydantic_model_to_fields.
+            data = [model_to_dict(d, by_alias=False) for d in data]
             data = _serialize_json_values(data, schema or model_schema)
             return pa.Table.from_pylist(data, schema=model_schema).to_reader()
         elif isinstance(data[0], pa.RecordBatch):

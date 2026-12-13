@@ -316,6 +316,11 @@ pub fn compute_embeddings_for_batch(
 
     let mut result = batch;
     for ((fld, _), embedding) in embeddings.iter().zip(embedding_arrays.iter()) {
+        let src_nullable = result
+            .schema_ref()
+            .field_with_name(&fld.source_column)
+            .map(|f| f.is_nullable())
+            .unwrap_or(false);
         let dst_field_name = fld
             .dest_column
             .clone()
@@ -324,7 +329,7 @@ pub fn compute_embeddings_for_batch(
         let dst_field = Field::new(
             dst_field_name,
             embedding.data_type().clone(),
-            embedding.nulls().is_some(),
+            src_nullable || embedding.nulls().is_some(),
         );
 
         result = result.try_with_column(dst_field, embedding.clone())?;
@@ -417,13 +422,43 @@ impl<R: RecordBatchReader> Iterator for WithEmbeddings<R> {
     fn next(&mut self) -> Option<Self::Item> {
         let batch = self.inner.next()?;
         match batch {
-            Ok(batch) => match compute_embeddings_for_batch(batch, &self.embeddings) {
-                Ok(batch_with_embeddings) => Some(Ok(batch_with_embeddings)),
-                Err(e) => Some(Err(arrow_schema::ArrowError::ComputeError(format!(
-                    "Error computing embedding: {}",
-                    e
-                )))),
-            },
+            Ok(batch) => {
+                let output_schema = match self.table_definition() {
+                    Ok(table_def) => table_def.into_rich_schema(),
+                    Err(e) => {
+                        return Some(Err(arrow_schema::ArrowError::ComputeError(format!(
+                            "Error computing embedding schema: {}",
+                            e
+                        ))));
+                    }
+                };
+                let batch_with_embeddings =
+                    match compute_embeddings_for_batch(batch, &self.embeddings) {
+                        Ok(batch) => batch,
+                        Err(e) => {
+                            return Some(Err(arrow_schema::ArrowError::ComputeError(format!(
+                                "Error computing embedding: {}",
+                                e
+                            ))));
+                        }
+                    };
+                let columns: std::result::Result<Vec<Arc<dyn Array>>, arrow_schema::ArrowError> =
+                    output_schema
+                        .fields()
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, field)| {
+                            let col = batch_with_embeddings.column(idx);
+                            let target_type = field.data_type();
+                            if col.data_type() == target_type {
+                                Ok(col.clone())
+                            } else {
+                                crate::data::list_cast::cast_with_aligned_lists(col, target_type)
+                            }
+                        })
+                        .collect();
+                Some(columns.and_then(|cols| RecordBatch::try_new(output_schema, cols)))
+            }
             Err(e) => Some(Err(e)),
         }
     }
@@ -691,5 +726,104 @@ mod tests {
             matches!(err, Error::InvalidInput { ref message } if message.contains("invalid destination type")),
             "{err}"
         );
+    }
+
+    #[test]
+    fn with_embeddings_batches_match_reader_schema_across_nulls() {
+        use arrow_array::Float32Array;
+        use arrow_buffer::NullBuffer;
+
+        #[derive(Debug)]
+        struct NullableListEmbed;
+
+        impl EmbeddingFunction for NullableListEmbed {
+            fn name(&self) -> &str {
+                "nullable_list"
+            }
+
+            fn source_type(&self) -> Result<Cow<'_, DataType>> {
+                Ok(Cow::Owned(DataType::Utf8))
+            }
+
+            fn dest_type(&self) -> Result<Cow<'_, DataType>> {
+                Ok(Cow::Owned(DataType::new_fixed_size_list(
+                    DataType::Float32,
+                    2,
+                    true,
+                )))
+            }
+
+            fn compute_source_embeddings(&self, source: Arc<dyn Array>) -> Result<Arc<dyn Array>> {
+                let len = source.len();
+                let values = Arc::new(Float32Array::from(vec![1.0_f32; len * 2]));
+                let nulls = source.nulls().map(|n| NullBuffer::new(n.inner().clone()));
+                // Emit non-nullable child field to also verify list item alignment.
+                let list = FixedSizeListArray::try_new(
+                    Arc::new(Field::new("item", DataType::Float32, false)),
+                    2,
+                    values,
+                    nulls,
+                )?;
+                Ok(Arc::new(list))
+            }
+
+            fn compute_query_embeddings(&self, input: Arc<dyn Array>) -> Result<Arc<dyn Array>> {
+                self.compute_source_embeddings(input)
+            }
+        }
+
+        let input_schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "text",
+            DataType::Utf8,
+            true,
+        )]));
+        let batch_no_nulls = RecordBatch::try_new(
+            input_schema.clone(),
+            vec![Arc::new(StringArray::from(vec![Some("a"), Some("b")]))],
+        )
+        .unwrap();
+        let batch_with_null = RecordBatch::try_new(
+            input_schema.clone(),
+            vec![Arc::new(StringArray::from(vec![Some("c"), None]))],
+        )
+        .unwrap();
+
+        let embeddings = vec![(
+            EmbeddingDefinition::new("text", "nullable_list", None),
+            Arc::new(NullableListEmbed) as Arc<dyn EmbeddingFunction>,
+        )];
+
+        // compute_embeddings_for_batch must preserve source nullability even when a
+        // batch happens to have no nulls.
+        let single = compute_embeddings_for_batch(batch_no_nulls.clone(), &embeddings).unwrap();
+        assert!(
+            single
+                .schema()
+                .field_with_name("text_embedding")
+                .unwrap()
+                .is_nullable(),
+            "destination embedding field must remain nullable when source field is nullable"
+        );
+
+        let reader = arrow_array::RecordBatchIterator::new(
+            vec![Ok(batch_no_nulls), Ok(batch_with_null)],
+            input_schema,
+        );
+        let with_embeddings = WithEmbeddings::new(reader, embeddings);
+        let declared_schema = with_embeddings.schema();
+        let batches: Vec<RecordBatch> = with_embeddings
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(batches.len(), 2);
+        for batch in &batches {
+            assert_eq!(batch.schema(), declared_schema);
+        }
+
+        let mut writer =
+            arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &declared_schema).unwrap();
+        for batch in &batches {
+            writer.write(batch).unwrap();
+        }
+        writer.finish().unwrap();
     }
 }

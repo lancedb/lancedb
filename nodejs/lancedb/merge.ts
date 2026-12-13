@@ -202,27 +202,34 @@ export class MergeInsertBuilder {
 }
 
 /**
- * The schema of the columns a merge writes: those in `data`, and the vector
- * columns embedded from them. With the full schema of a table that has embedding
- * functions, the conversion would fill in the other columns with nulls, and the
- * merge would write those over the values in the matched rows.
+ * The schema of the columns a merge writes: those supplied in `data` and the
+ * vector columns embedded from them. Validate record input against this schema
+ * so columns that a partial update leaves out keep their existing values.
  */
 function mergeSourceSchema(data: Data, schema: Schema): Schema {
   const embeddings = schema.metadata.get("embedding_functions");
-  if (embeddings === undefined) {
+  const arrow = isArrowTable(data);
+  if (arrow && embeddings === undefined) {
     return schema;
   }
   const columns = new Set(
-    isArrowTable(data)
+    arrow
       ? data.schema.fields.map((field) => field.name)
-      : data.flatMap((row) => Object.keys(row)),
+      : data.flatMap((row) =>
+          Object.entries(row)
+            .filter(([, value]) => value !== undefined)
+            .map(([name]) => name),
+        ),
   );
   if (columns.size === 0) {
     return schema;
   }
-  const active = parseEmbeddingMetadata(embeddings).filter((embedding) =>
-    columns.has(embedding.sourceColumn),
-  );
+  const active =
+    embeddings === undefined
+      ? []
+      : parseEmbeddingMetadata(embeddings).filter((embedding) =>
+          columns.has(embedding.sourceColumn),
+        );
   const metadata = new Map(schema.metadata);
   if (active.length > 0) {
     metadata.set("embedding_functions", JSON.stringify(active));

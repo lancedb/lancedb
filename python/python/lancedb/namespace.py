@@ -82,7 +82,13 @@ from lancedb.materialized_view import (
     SelectArg,
 )
 from lancedb.table import AsyncTable, LanceTable, Table
-from lancedb.query import MatchQuery, MultiMatchQuery, PhraseQuery
+from lancedb.query import (
+    FullTextQuery,
+    MatchQuery,
+    MultiMatchQuery,
+    PhraseQuery,
+    _unsupported_namespace_fts_feature,
+)
 from lancedb.util import validate_table_name
 from lancedb.common import DATA
 from lancedb.pydantic import LanceModel
@@ -118,6 +124,75 @@ def _create_table_storage_options(
     return options
 
 
+def _bind_structured_fts_payload_columns(
+    payload: Dict[str, Any], columns: List[str]
+) -> Dict[str, Any]:
+    if not columns:
+        return payload
+    if "match" in payload:
+        match_q = dict(payload["match"])
+        existing = match_q.get("column")
+        if existing is not None:
+            if len(columns) != 1 or columns[0] != existing:
+                raise ValueError(
+                    f"Conflicting columns {columns!r} for MatchQuery "
+                    f"with explicit column {existing!r}."
+                )
+            return payload
+        if len(columns) == 1:
+            match_q["column"] = columns[0]
+            return {"match": match_q}
+        return {
+            "multi_match": {
+                "match_queries": [{**match_q, "column": col} for col in columns]
+            }
+        }
+    if "phrase" in payload:
+        phrase_q = dict(payload["phrase"])
+        existing = phrase_q.get("column")
+        if existing is not None:
+            if len(columns) != 1 or columns[0] != existing:
+                raise ValueError(
+                    f"Conflicting columns {columns!r} for PhraseQuery "
+                    f"with explicit column {existing!r}."
+                )
+            return payload
+        if len(columns) > 1:
+            raise ValueError("Phrase queries cannot be used with multiple columns.")
+        phrase_q["column"] = columns[0]
+        return {"phrase": phrase_q}
+    if "boost" in payload:
+        boost_q = dict(payload["boost"])
+        boost_q["positive"] = _bind_structured_fts_payload_columns(
+            boost_q["positive"], columns
+        )
+        boost_q["negative"] = _bind_structured_fts_payload_columns(
+            boost_q["negative"], columns
+        )
+        return {"boost": boost_q}
+    if "boolean" in payload:
+        bool_q = dict(payload["boolean"])
+        for clause_key in ("must", "should", "must_not"):
+            if clause_key in bool_q:
+                bool_q[clause_key] = [
+                    _bind_structured_fts_payload_columns(sub, columns)
+                    for sub in bool_q[clause_key]
+                ]
+        return {"boolean": bool_q}
+    if "multi_match" in payload:
+        match_queries = payload["multi_match"].get("match_queries", [])
+        existing_cols = [
+            q["column"] for q in match_queries if q.get("column") is not None
+        ]
+        if len(existing_cols) != len(match_queries) or existing_cols != columns:
+            raise ValueError(
+                f"Conflicting columns {columns!r} for MultiMatchQuery "
+                f"with explicit columns {existing_cols!r}."
+            )
+        return payload
+    return payload
+
+
 def _query_to_namespace_request(
     table_id: List[str],
     query: "Query",
@@ -137,7 +212,8 @@ def _query_to_namespace_request(
     QueryTableRequest
         The namespace QueryTableRequest
     """
-    from lancedb.query import Query
+    from lancedb.expr import Expr
+    from lancedb.query import Query, _filter_to_sql
 
     if not isinstance(query, Query):
         raise TypeError(f"Expected Query, got {type(query)}")
@@ -172,7 +248,21 @@ def _query_to_namespace_request(
     columns_request = None
     if query.columns is not None:
         if isinstance(query.columns, dict):
-            columns_request = QueryTableRequestColumns(column_aliases=query.columns)
+            column_aliases = {
+                name: expr.to_sql() if isinstance(expr, Expr) else expr
+                for name, expr in query.columns.items()
+            }
+            columns_request = QueryTableRequestColumns(column_aliases=column_aliases)
+        elif (
+            isinstance(query.columns, list)
+            and query.columns
+            and all(isinstance(col, tuple) and len(col) == 2 for col in query.columns)
+        ):
+            column_aliases = {
+                name: expr.to_sql() if isinstance(expr, Expr) else expr
+                for name, expr in query.columns
+            }
+            columns_request = QueryTableRequestColumns(column_aliases=column_aliases)
         else:
             columns_request = QueryTableRequestColumns(column_names=query.columns)
 
@@ -182,6 +272,20 @@ def _query_to_namespace_request(
         if isinstance(fts_query, str):
             full_text_query_request = QueryTableRequestFullTextQuery(
                 string_query=StringFtsQuery(query=fts_query)
+            )
+        elif isinstance(getattr(fts_query, "query", None), FullTextQuery):
+            unsupported = _unsupported_namespace_fts_feature(fts_query.query)
+            if unsupported is not None:
+                raise ValueError(
+                    f"namespace QueryTable does not support {unsupported}; "
+                    "execute the query locally"
+                )
+            payload = json.loads(fts_query.query.to_json())
+            columns = getattr(fts_query, "columns", None) or []
+            if columns:
+                payload = _bind_structured_fts_payload_columns(payload, list(columns))
+            full_text_query_request = QueryTableRequestFullTextQuery(
+                structured_query=StructuredFtsQuery.from_dict({"query": payload})
             )
         elif getattr(fts_query, "operator", None) is not None:
             columns = fts_query.columns or []
@@ -238,7 +342,7 @@ def _query_to_namespace_request(
     if query.vector_column is not None:
         kwargs["vector_column"] = query.vector_column
     if query.filter is not None:
-        kwargs["filter"] = query.filter
+        kwargs["filter"] = _filter_to_sql(query.filter)
     if prefilter is not None:
         kwargs["prefilter"] = prefilter
     if full_text_query_request is not None:

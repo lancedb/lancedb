@@ -55,6 +55,9 @@ def _parse_embedding_function_metadata(
             "Invalid embedding_functions metadata: expected UTF-8 JSON"
         ) from None
 
+    # Older readers treated an empty JSON object as having no embeddings.
+    if isinstance(configs, dict) and not configs:
+        return []
     if not isinstance(configs, list):
         raise ValueError("Invalid embedding_functions metadata: expected a list")
 
@@ -245,7 +248,10 @@ class EmbeddingFunctionRegistry:
         """
         Parse the metadata from an arrow table and
         return a mapping of the vector column to the
-        embedding function and source column
+        embedding function and source column.
+
+        Write a JSON list for new metadata. For compatibility with existing
+        tables, an empty JSON object also represents no embedding functions.
 
         Parameters
         ----------
