@@ -168,6 +168,7 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
         query_for_scan = getattr(query, "_query_for_scan", None)
         if query_for_scan is not None and query_for_scan().with_row_id:
             query = query.with_row_id(True)
+        query = query.limit(1)
         return query.output_schema()
 
     def head(self, num_rows: int):
