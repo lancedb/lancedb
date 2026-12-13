@@ -456,7 +456,16 @@ class EmbeddingFunction(BaseModel, ABC):
         return vars(self) == vars(__value)
 
     def __hash__(self) -> int:
-        return hash(frozenset(vars(self).items()))
+        # __eq__ compares vars() without requiring matching concrete types. Hash only
+        # the scalar fields shared by every EmbeddingFunction; subclass settings can
+        # use equal mapping-like values with different representations.
+        return hash(
+            (
+                self.max_retries,
+                self.batch_size,
+                self.max_concurrency,
+            )
+        )
 
 
 class ImageEmbeddingFunction(EmbeddingFunction):

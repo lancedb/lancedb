@@ -6,7 +6,9 @@ import json
 import os
 import pickle
 import threading
+from collections import UserDict, UserList
 from contextlib import nullcontext
+from functools import cached_property
 from types import SimpleNamespace
 from typing import List, Optional, Union
 from unittest.mock import MagicMock, patch
@@ -37,6 +39,161 @@ def isolated_embedding_registry(monkeypatch):
 
 def mock_embed_func(input_data):
     return [np.random.randn(128).tolist() for _ in range(len(input_data))]
+
+
+def test_embedding_function_hashes_nested_mutable_fields():
+    class NestedConfigEmbeddingFunction(TextEmbeddingFunction):
+        settings: dict
+        labels: list
+
+        def ndims(self):
+            return 1
+
+        def generate_embeddings(self, texts):
+            return [[0.0] for _ in texts]
+
+    first = NestedConfigEmbeddingFunction(
+        settings={"nested": [{"left": 1, "right": 2}]},
+        labels=["example", {"enabled": True}],
+    )
+    equal = NestedConfigEmbeddingFunction(
+        settings={"nested": [{"right": 2, "left": 1}]},
+        labels=["example", {"enabled": True}],
+    )
+    different = NestedConfigEmbeddingFunction(
+        settings={"nested": [{"right": 3, "left": 1}]},
+        labels=["example", {"enabled": True}],
+    )
+
+    assert first == equal
+    assert hash(first) == hash(equal)
+    assert equal in {first}
+    assert {first: "value"}[equal] == "value"
+    assert first != different
+
+
+def test_embedding_function_hash_ignores_cached_property_values():
+    class CachedClientEmbeddingFunction(TextEmbeddingFunction):
+        value: int = 1
+
+        @cached_property
+        def client(self):
+            return object()
+
+        def ndims(self):
+            return 1
+
+        def generate_embeddings(self, texts):
+            return [[0.0] for _ in texts]
+
+    function = CachedClientEmbeddingFunction()
+    functions = {function}
+    initial_hash = hash(function)
+
+    function.client
+
+    assert "client" in vars(function)
+    assert hash(function) == initial_hash
+    assert function in functions
+
+
+@pytest.mark.parametrize(
+    ("first_value", "second_value"),
+    [
+        (
+            UserDict({"items": UserList([bytearray(b"value")])}),
+            {"items": [b"value"]},
+        ),
+        (
+            UserList([UserDict({"keys": {"left": 1}.keys()})]),
+            [{"keys": {"left"}}],
+        ),
+    ],
+)
+def test_embedding_function_hashes_equal_collection_types_equally(
+    first_value, second_value
+):
+    class CollectionEmbeddingFunction(TextEmbeddingFunction):
+        value: object
+
+        def ndims(self):
+            return 1
+
+        def generate_embeddings(self, texts):
+            return [[0.0] for _ in texts]
+
+    first = CollectionEmbeddingFunction(value=first_value)
+    second = CollectionEmbeddingFunction(value=second_value)
+
+    assert first == second
+    assert hash(first) == hash(second)
+    assert second in {first}
+
+
+def test_embedding_function_hashes_equal_unhashable_types_equally():
+    class FirstEqualUnhashable:
+        __hash__ = None
+
+        def __eq__(self, other):
+            return isinstance(other, (FirstEqualUnhashable, SecondEqualUnhashable))
+
+    class SecondEqualUnhashable:
+        __hash__ = None
+
+        def __eq__(self, other):
+            return isinstance(other, (FirstEqualUnhashable, SecondEqualUnhashable))
+
+    class UnhashableEmbeddingFunction(TextEmbeddingFunction):
+        value: object
+
+        def ndims(self):
+            return 1
+
+        def generate_embeddings(self, texts):
+            return [[0.0] for _ in texts]
+
+    first = UnhashableEmbeddingFunction(value=FirstEqualUnhashable())
+    second = UnhashableEmbeddingFunction(value=SecondEqualUnhashable())
+
+    assert first == second
+    assert hash(first) == hash(second)
+
+
+def test_embedding_function_hashes_memoryview_like_bytes():
+    class BytesEmbeddingFunction(TextEmbeddingFunction):
+        value: object
+
+        def ndims(self):
+            return 1
+
+        def generate_embeddings(self, texts):
+            return [[0.0] for _ in texts]
+
+    writable_view = BytesEmbeddingFunction(value=memoryview(bytearray(b"value")))
+    read_only_view = BytesEmbeddingFunction(value=memoryview(b"value"))
+    raw = BytesEmbeddingFunction(value=b"value")
+
+    assert writable_view == read_only_view == raw
+    assert hash(writable_view) == hash(read_only_view) == hash(raw)
+
+
+def test_ollama_embedding_function_is_hashable():
+    ollama = get_registry().get("ollama").create()
+
+    hash(ollama)
+
+
+def test_ollama_embedding_function_hash_matches_equal_httpx_headers():
+    httpx = pytest.importorskip("httpx")
+    ollama = get_registry().get("ollama")
+    headers = {"X-Test": "value"}
+
+    first = ollama.create(ollama_client_kwargs={"headers": httpx.Headers(headers)})
+    second = ollama.create(ollama_client_kwargs={"headers": headers})
+
+    assert first == second
+    assert hash(first) == hash(second)
+    assert second in {first}
 
 
 @pytest.fixture
