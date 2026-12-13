@@ -822,7 +822,10 @@ export class MakeArrowTableOptions {
  * A value an integer, time or duration column cannot hold throws instead of
  * being truncated or wrapped around: a fraction such as `1.5`, `NaN`, a
  * string that is not an integer, or a number outside the column's range
- * (for example `300` or `-1` for `Uint8`).
+ * (for example `300` or `-1` for `Uint8`), also inside typed arrays and
+ * dictionary columns.  To keep the old behavior, normalize the values before
+ * writing them, for example with `Math.trunc()` for fractions and
+ * `BigInt.asIntN()` / `BigInt.asUintN()` to wrap values around.
  *
  * If a schema is not provided then the types will be inferred and the field order
  * will be controlled by the order of properties in the first record.  If a type
@@ -1588,6 +1591,12 @@ function toBigInt(value: unknown, type: DataType): bigint {
       `${value} is not an integer and cannot be stored in ${type}`,
     );
   }
+  if (typeof value === "string" && value.trim() === "") {
+    // BigInt() turns an empty or blank string into 0n.
+    throw new TypeError(
+      `${describeValue(value)} is not an integer and cannot be stored in ${type}`,
+    );
+  }
   try {
     return BigInt(value as bigint | boolean | number | string);
   } catch {
@@ -1595,6 +1604,48 @@ function toBigInt(value: unknown, type: DataType): bigint {
       `${describeValue(value)} is not an integer and cannot be stored in ${type}`,
     );
   }
+}
+
+/**
+ * The bit width and signedness of the integers in a typed array; undefined
+ * for float arrays.
+ */
+function typedArrayIntegers(
+  value: ArrayBufferView,
+): { bitWidth: number; signed: boolean } | undefined {
+  if (value instanceof Int8Array) return { bitWidth: 8, signed: true };
+  if (value instanceof Uint8Array || value instanceof Uint8ClampedArray) {
+    return { bitWidth: 8, signed: false };
+  }
+  if (value instanceof Int16Array) return { bitWidth: 16, signed: true };
+  if (value instanceof Uint16Array) return { bitWidth: 16, signed: false };
+  if (value instanceof Int32Array) return { bitWidth: 32, signed: true };
+  if (value instanceof Uint32Array) return { bitWidth: 32, signed: false };
+  if (value instanceof BigInt64Array) return { bitWidth: 64, signed: true };
+  if (value instanceof BigUint64Array) return { bitWidth: 64, signed: false };
+  return undefined;
+}
+
+/**
+ * Whether every item of typed array `value` can be stored in an integer
+ * column of `type` (`bitWidth` bits) as it is, judging by the array's element
+ * type alone: the items are of the JS type the builder needs (bigint only for
+ * 64-bit columns) and the element type's range lies inside the column's.
+ */
+function typedArrayFits(
+  value: ArrayBufferView,
+  type: DataType,
+  bitWidth: number,
+): boolean {
+  const source = typedArrayIntegers(value);
+  if (source === undefined || (source.bitWidth === 64) !== (bitWidth === 64)) {
+    return false;
+  }
+  const signed = !DataType.isInt(type) || type.isSigned;
+  if (source.signed) {
+    return signed && source.bitWidth <= bitWidth;
+  }
+  return signed ? source.bitWidth < bitWidth : source.bitWidth <= bitWidth;
 }
 
 function describeValue(value: unknown): string {
@@ -1633,6 +1684,11 @@ function numberConverter(
   if (bitWidth !== undefined) {
     return integerConverter(type, bitWidth);
   }
+  if (DataType.isDictionary(type)) {
+    // Arrow's DictionaryBuilder writes the values with a builder of the
+    // dictionary's value type, which truncates and wraps around the same way.
+    return numberConverter(type.dictionary);
+  }
   if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
     const childType = (type as List).children[0].type;
     if (isFixedSizeList(type) && DataType.isFloat(childType)) {
@@ -1644,6 +1700,7 @@ function numberConverter(
     if (convert === undefined) {
       return undefined;
     }
+    const childBitWidth = integerBitWidth(childType);
     return (value) => {
       if (Array.isArray(value)) {
         // Most arrays need no change: keep them instead of copying every one.
@@ -1652,12 +1709,21 @@ function numberConverter(
           : value;
       }
       if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
-        // All items of a typed array have the same JS type, so the first one
-        // shows whether they need converting.
+        if (
+          childBitWidth !== undefined &&
+          typedArrayFits(value, childType, childBitWidth)
+        ) {
+          return value;
+        }
+        // Otherwise every item is checked: any of them can be a fraction or
+        // out of range, whatever the first one is.
         const items = value as unknown as ArrayLike<unknown>;
-        return items.length === 0 || Object.is(convert(items[0]), items[0])
-          ? value
-          : Array.from(items, (item) => convert(item));
+        for (let i = 0; i < items.length; i++) {
+          if (!Object.is(convert(items[i]), items[i])) {
+            return Array.from(items, (item) => convert(item));
+          }
+        }
+        return value;
       }
       return value;
     };

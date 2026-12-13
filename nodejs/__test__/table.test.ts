@@ -1444,6 +1444,11 @@ describe.each(arrowVersions)(
             true,
           ),
           new arrow.Field(
+            "list",
+            new arrow.List(new arrow.Field("item", type, true)),
+            true,
+          ),
+          new arrow.Field(
             "structs",
             new arrow.List(new arrow.Field("item", struct, true)),
             true,
@@ -1472,6 +1477,13 @@ describe.each(arrowVersions)(
             id: 1,
             value: min,
             fixed: [int(min), String(max)],
+            // A typed array: the whole range of the column's integers
+            list:
+              bitWidth < 64
+                ? new Float64Array([Number(min), Number(max)])
+                : min < 0n
+                  ? new BigInt64Array([min, max])
+                  : new BigUint64Array([min, max]),
             structs: [
               new Map<string, unknown>([
                 ["n", int(max)],
@@ -1487,6 +1499,7 @@ describe.each(arrowVersions)(
         const [stored] = await table.query().toArray();
         expect(stored.value).toEqual(int(min));
         expect([...stored.fixed]).toEqual([int(min), int(max)]);
+        expect([...stored.list]).toEqual([int(min), int(max)]);
         const structs = [...stored.structs];
         expect(structs.map((item) => item.n)).toEqual([
           int(max),
@@ -1496,10 +1509,27 @@ describe.each(arrowVersions)(
         expect(structs.map((item) => item.label)).toEqual(["a", "b", null]);
         expect([...stored.map].map(([, value]) => value)).toEqual([int(max)]);
 
+        // Typed arrays whose first item fits and the second does not.
+        const fraction = new Float64Array([1, 1.5]);
+        const nan = new Float64Array([1, Number.NaN]);
+        const tooLarge =
+          bitWidth < 64
+            ? new Float64Array([1, Number(max) + 1])
+            : min < 0n
+              ? new BigUint64Array([1n, max + 1n])
+              : new BigInt64Array([1n, -1n]);
         const bad: [string, Record<string, unknown>][] = [
           ["not an integer", { value: 1.5 }],
           ["not an integer", { value: Number.NaN }],
           ["not an integer", { value: "abc" }],
+          ["not an integer", { value: "" }],
+          ["not an integer", { value: "  " }],
+          ["not an integer", { fixed: fraction }],
+          ["not an integer", { fixed: nan }],
+          ["out of range", { fixed: tooLarge }],
+          ["not an integer", { list: fraction }],
+          ["not an integer", { list: nan }],
+          ["out of range", { list: tooLarge }],
           ["out of range", { value: max + 1n }],
           ["out of range", { value: min - 1n }],
           ["out of range", { value: Number(max) * 2 }],
@@ -1522,6 +1552,23 @@ describe.each(arrowVersions)(
         expect(await table.countRows()).toBe(1);
       },
     );
+
+    it("rejects integers a dictionary column cannot hold", async () => {
+      const schema = new arrow.Schema([
+        new arrow.Field(
+          "code",
+          new arrow.Dictionary(new arrow.Int8(), new arrow.Int32()),
+          true,
+        ),
+      ]);
+      const table = makeArrowTable([{ code: 5 }, { code: -128 }, { code: 5 }], {
+        schema,
+      });
+      expect([...(table.getChild("code") ?? [])]).toEqual([5, -128, 5]);
+      for (const code of [300, 1.5, ""]) {
+        expect(() => makeArrowTable([{ code }], { schema })).toThrow("Int8");
+      }
+    });
 
     it("keeps all properties of structs whose integers are converted", async () => {
       const struct = new arrow.Struct([
