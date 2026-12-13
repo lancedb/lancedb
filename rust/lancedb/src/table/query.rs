@@ -192,6 +192,14 @@ async fn can_execute_namespace_query(table: &NativeTable, query: &AnyQuery) -> R
 
 fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
     let base = query.base();
+    // The directory namespace treats k = 0 as unbounded for plain scans.
+    if matches!(query, AnyQuery::Query(_))
+        && base.full_text_search.is_none()
+        && base.limit == Some(0)
+    {
+        return true;
+    }
+
     // QueryTable rejects dynamic projections and always auto-projects search scores.
     if matches!(&base.select, Select::Dynamic(_))
         || (base.disable_scoring_autoprojection
