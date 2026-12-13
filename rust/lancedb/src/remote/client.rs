@@ -1224,14 +1224,15 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
             let content_type = request
                 .headers()
                 .get("content-type")
-                .map(|v| v.to_str().unwrap());
+                .and_then(|v| v.to_str().ok());
             if body_logging == BodyLogging::Suppressed {
                 debug!(
                     "Sending request_id={}: {:?} with body suppressed",
                     request_id, request
                 );
-            } else if content_type == Some("application/json") {
-                let body = request.body().as_ref().unwrap().as_bytes().unwrap();
+            } else if content_type == Some("application/json")
+                && let Some(body) = request.body().and_then(|b| b.as_bytes())
+            {
                 let body = String::from_utf8_lossy(body);
                 debug!(
                     "Sending request_id={}: {:?} with body {}",
@@ -2996,5 +2997,72 @@ mod tests {
             std::env::remove_var("LANCE_CLIENT_MAX_REQUEST_DURATION");
         }
         assert!(matches!(err, Error::InvalidInput { .. }), "got: {err:?}");
+    }
+
+    #[tokio::test]
+    async fn test_log_request_does_not_panic_on_bodyless_streaming_or_non_utf8_content_type() {
+        struct ScopedDebugLogger;
+        impl log::Log for ScopedDebugLogger {
+            fn enabled(&self, metadata: &log::Metadata) -> bool {
+                metadata.level() <= log::Level::Debug
+                    && metadata.target() == "lancedb::remote::client"
+            }
+            fn log(&self, _record: &log::Record) {}
+            fn flush(&self) {}
+        }
+
+        static LOGGER: ScopedDebugLogger = ScopedDebugLogger;
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            let _ = log::set_logger(&LOGGER);
+            log::set_max_level(log::LevelFilter::Debug);
+        });
+
+        // Public API path: a HeaderProvider injecting `content-type: application/json`
+        // must not panic on a bodyless GET (such as `table_names()`).
+        let provider = TestHeaderProvider::new(HashMap::from([(
+            "content-type".to_string(),
+            "application/json".to_string(),
+        )]));
+        let config = ClientConfig {
+            header_provider: Some(Arc::new(provider)),
+            ..Default::default()
+        };
+        let conn = crate::Connection::new_with_handler_and_config(
+            |request| {
+                assert_eq!(request.url().path(), "/v1/table/");
+                http::Response::builder()
+                    .status(200)
+                    .body(r#"{"tables": ["t1"]}"#)
+                    .unwrap()
+            },
+            config,
+        );
+        let tables = conn.table_names().execute().await.unwrap();
+        assert_eq!(tables, vec!["t1".to_string()]);
+
+        // Streaming body and non-UTF-8 content-type must also not panic.
+        let client = test_utils::client_with_handler(|_| {
+            http::Response::builder().status(200).body("").unwrap()
+        });
+        let request_id = "req-1".to_string();
+
+        let stream = futures::stream::iter(vec![Ok::<_, std::io::Error>(
+            bytes::Bytes::from_static(b"{}"),
+        )]);
+        let streaming_req = client
+            .post("/v1/table/t1/insert/")
+            .header("content-type", "application/json")
+            .body(reqwest::Body::wrap_stream(stream))
+            .build()
+            .unwrap();
+        client.log_request(&streaming_req, &request_id, BodyLogging::Allowed);
+
+        let mut non_utf8_req = client.get("/v1/table/").build().unwrap();
+        non_utf8_req.headers_mut().insert(
+            "content-type",
+            HeaderValue::from_bytes(b"application/json;\xff").unwrap(),
+        );
+        client.log_request(&non_utf8_req, &request_id, BodyLogging::Allowed);
     }
 }
