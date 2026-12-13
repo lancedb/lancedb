@@ -25,6 +25,13 @@
     "./embedding/transformers": "./dist/embedding/transformers.js"
   },
   "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    "!dist/**/*.node",
+    "NODEJS_THIRD_PARTY_LICENSES.md",
+    "RUST_THIRD_PARTY_LICENSES.html",
+    "README.md"
+  ],
   "napi": {
     "binaryName": "lancedb",
     "targets": [
