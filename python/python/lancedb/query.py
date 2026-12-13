@@ -1236,6 +1236,38 @@ def _validate_u32_query_option(value: int, name: str) -> int:
     return value
 
 
+_SYNC_QUERY_INT = pydantic.TypeAdapter(int)
+
+
+def _normalize_sync_query_window(value: Union[int, float], name: str) -> int:
+    """Normalize a positive sync ``limit``/``offset`` argument to an ``int``.
+
+    Values that the query would reject later are rejected here instead.
+    Anything the ``Query`` model accepted before (integers, NumPy integers,
+    whole-number floats, ...) still works, and negative values keep their
+    legacy meaning (handled by the caller).
+    """
+    if isinstance(value, (bool, np.bool_)) or (
+        isinstance(value, np.ndarray) and value.dtype == np.bool_
+    ):
+        raise ValueError(f"{name} must be an integer, not a boolean")
+    try:
+        non_positive = bool(value <= 0)
+    except TypeError:
+        raise TypeError(
+            f"{name} must be an integer, got {type(value).__name__}"
+        ) from None
+    if non_positive:
+        # The caller maps every value <= 0 to its legacy meaning.
+        return value
+    if value > _U32_MAX:
+        raise OverflowError(f"{name} exceeds maximum supported value ({_U32_MAX})")
+    try:
+        return _SYNC_QUERY_INT.validate_python(value)
+    except pydantic.ValidationError:
+        raise ValueError(f"{name} must be a whole number, got {value!r}") from None
+
+
 def _has_scan_memory_bounds(
     io_buffer_size: Optional[int],
     batch_readahead: Optional[int],
@@ -2952,8 +2984,11 @@ class LanceQueryBuilder(ABC):
 
         Parameters
         ----------
-        limit: int
+        limit: int or None
             The maximum number of results to return.
+            Pass an integer (or an integer-like object such as a NumPy integer,
+            or a whole-number float) up to 4294967295 (2**32 - 1). ``None`` and
+            values <= 0 keep their existing meaning.
             The default query limit is 10 results.
             For ANN/KNN queries, you must specify a limit.
             For plain searches, all records are returned if limit not set.
@@ -2967,7 +3002,20 @@ class LanceQueryBuilder(ABC):
         -------
         LanceQueryBuilder
             The LanceQueryBuilder object.
+
+        Raises
+        ------
+        ValueError
+            If the value is a boolean or a number that is not a whole number,
+            or if the query is a vector query and the value is ``None`` or <= 0.
+        TypeError
+            If the value cannot be compared with a number, such as a string.
+            Pass an ``int`` instead.
+        OverflowError
+            If the value exceeds 4294967295 (2**32 - 1).
         """
+        if limit is not None:
+            limit = _normalize_sync_query_window(limit, "limit")
         if limit is None or limit <= 0:
             if isinstance(self, LanceVectorQueryBuilder):
                 raise ValueError("Limit is required for ANN/KNN queries")
@@ -2980,19 +3028,34 @@ class LanceQueryBuilder(ABC):
             self._explicit_limit = True
         return self
 
-    def offset(self, offset: int) -> Self:
+    def offset(self, offset: Union[int, None]) -> Self:
         """Set the offset for the results.
 
         Parameters
         ----------
-        offset: int
+        offset: int or None
             The offset to start fetching results from.
+            Pass an integer (or an integer-like object such as a NumPy integer,
+            or a whole-number float) up to 4294967295 (2**32 - 1). ``None`` and
+            values <= 0 mean no offset.
 
         Returns
         -------
         LanceQueryBuilder
             The LanceQueryBuilder object.
+
+        Raises
+        ------
+        ValueError
+            If the value is a boolean or a number that is not a whole number.
+        TypeError
+            If the value cannot be compared with a number, such as a string.
+            Pass an ``int`` instead.
+        OverflowError
+            If the value exceeds 4294967295 (2**32 - 1).
         """
+        if offset is not None:
+            offset = _normalize_sync_query_window(offset, "offset")
         if offset is None or offset <= 0:
             self._offset = 0
             if offset is not None:
@@ -4516,6 +4579,8 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
     def limit(self, limit: int | None) -> Self:
         # Legacy FTS terminals normalize zero to an unspecified limit. Preserve
         # the explicit empty page for to_result(), where it still has a count.
+        if limit is not None:
+            limit = _normalize_sync_query_window(limit, "limit")
         self._explicit_zero_limit = limit == 0
         return super().limit(limit)
 
@@ -4812,6 +4877,8 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
 
         Pass ``None`` to scan without a limit.
         """
+        if limit is not None:
+            limit = _normalize_sync_query_window(limit, "limit")
         if limit == 0:
             self._limit = 0
             self._explicit_limit = True
