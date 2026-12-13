@@ -2002,6 +2002,13 @@ timestamp, while namespace-backed listing may expose fields such as `manifest_pa
 prefer the table version APIs exposed by LanceDB Enterprise or the namespace service instead of
 mixing in lower-level Lance file operations.
 
+In the Python SDK, `list_versions()` returns the direct table-backed `timestamp` as a
+timezone-aware `datetime` in UTC. This keeps the commit instant identical across machines and
+timezones and allows direct comparison with other timezone-aware datetimes; use
+`astimezone()` for display in a local timezone. Earlier releases returned a naive datetime in
+the host's local timezone, so code that persisted or compared those values should switch to
+UTC-aware datetimes or convert explicitly.
+
 <Note>
 **System Operations**
 

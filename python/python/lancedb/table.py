@@ -6044,7 +6044,12 @@ class Table(ABC):
 
     @abstractmethod
     def list_versions(self) -> List[Dict[str, Any]]:
-        """List all versions of the table"""
+        """List all versions of the table.
+
+        Returns:
+            List[Dict[str, Any]]: Version records. The ``timestamp`` field is a
+                timezone-aware datetime in UTC.
+        """
 
     @cached_property
     def _dataset_uri(self) -> str:
@@ -6847,7 +6852,12 @@ class LanceTable(Table):
         return schema_sync()
 
     def list_versions(self) -> List[Dict[str, Any]]:
-        """List all versions of the table"""
+        """List all versions of the table.
+
+        Returns:
+            List[Dict[str, Any]]: Version records. The ``timestamp`` field is a
+                timezone-aware datetime in UTC.
+        """
         return LOOP.run(self._table.list_versions())
 
     def delta(
@@ -12358,7 +12368,11 @@ class AsyncTable:
 
     async def list_versions(self):
         """
-        List all versions of the table
+        List all versions of the table.
+
+        Returns:
+            List[Dict[str, Any]]: Version records. The ``timestamp`` field is a
+                timezone-aware datetime in UTC.
         """
         versions = await self._inner.list_versions()
         for v in versions:

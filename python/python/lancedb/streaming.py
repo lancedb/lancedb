@@ -227,8 +227,8 @@ def _generation_for_version(table, version: int) -> Optional[str]:
             if entry.get("version") == version:
                 ts = entry.get("timestamp")
                 if ts is not None:
-                    # list_versions() exposes naive local datetimes; convert to
-                    # UTC epoch microseconds so generation is timezone-agnostic.
+                    # list_versions() exposes timezone-aware UTC datetimes;
+                    # timestamp() gives the UTC epoch microseconds used here.
                     utc_us = int(round(ts.timestamp() * 1_000_000))
                     return f"ts:{version}:{utc_us}"
                 break
