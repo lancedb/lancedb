@@ -43,4 +43,72 @@ describe("Session", () => {
     expect(finalCacheItems).toBeGreaterThanOrEqual(initialCacheItems); // Items should not decrease
     expect(initialCacheSize).toBeLessThan(indexCacheSize + metadataCacheSize); // Within limits
   });
+
+  it("should forward session passed via positional connect(uri, options, session)", async () => {
+    const indexCacheSize = BigInt(1024 * 1024);
+    const metadataCacheSize = BigInt(512 * 1024);
+    const session = new Session(indexCacheSize, metadataCacheSize);
+    const initialCacheSize = session.sizeBytes();
+    const initialCacheItems = session.approxNumItems();
+
+    const db = await connect(tmpDir.name, {}, session);
+    const data = Array.from({ length: 100 }, (_, i) => ({
+      id: i,
+      text: `item ${i}`,
+    }));
+    const table = await db.createTable("test_positional", data);
+    const results = await table.query().limit(5).toArray();
+
+    expect(results).toHaveLength(5);
+    expect(session.sizeBytes()).toBeGreaterThan(initialCacheSize);
+    expect(session.approxNumItems()).toBeGreaterThan(initialCacheItems);
+  });
+
+  it("should forward session passed via connect(uri, undefined, session)", async () => {
+    const session = new Session(BigInt(1024 * 1024), BigInt(512 * 1024));
+    const initialCacheSize = session.sizeBytes();
+    const initialCacheItems = session.approxNumItems();
+
+    const db = await connect(tmpDir.name, undefined, session);
+    const table = await db.createTable("test_undef_opts", [
+      { id: 1, text: "a" },
+    ]);
+    await table.query().toArray();
+
+    expect(session.sizeBytes()).toBeGreaterThan(initialCacheSize);
+    expect(session.approxNumItems()).toBeGreaterThan(initialCacheItems);
+  });
+
+  it("should preserve options.session when positional session is omitted", async () => {
+    const session = new Session(BigInt(1024 * 1024), BigInt(512 * 1024));
+    const initialCacheSize = session.sizeBytes();
+    const initialCacheItems = session.approxNumItems();
+
+    const db = await connect(tmpDir.name, { session });
+    const table = await db.createTable("test_opts_session", [
+      { id: 1, text: "a" },
+    ]);
+    await table.query().toArray();
+
+    expect(session.sizeBytes()).toBeGreaterThan(initialCacheSize);
+    expect(session.approxNumItems()).toBeGreaterThan(initialCacheItems);
+  });
+
+  it("should forward session passed as second argument connect(uri, session)", async () => {
+    const session = new Session(BigInt(1024 * 1024), BigInt(512 * 1024));
+    const initialCacheSize = session.sizeBytes();
+    const initialCacheItems = session.approxNumItems();
+
+    const db = await connect(
+      tmpDir.name,
+      session as unknown as Parameters<typeof connect>[1],
+    );
+    const table = await db.createTable("test_second_arg", [
+      { id: 1, text: "a" },
+    ]);
+    await table.query().toArray();
+
+    expect(session.sizeBytes()).toBeGreaterThan(initialCacheSize);
+    expect(session.approxNumItems()).toBeGreaterThan(initialCacheItems);
+  });
 });

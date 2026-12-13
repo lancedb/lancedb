@@ -14,7 +14,7 @@ import {
   type ConnectionOptions,
   Connection as LanceDbConnection,
   JsHeaderProvider as NativeJsHeaderProvider,
-  type Session,
+  Session,
   tokenize as nativeTokenize,
 } from "./native.js";
 
@@ -515,9 +515,9 @@ export async function connect(
     uri = uriOrOptions;
 
     // Handle optionsOrSession parameter
-    if (optionsOrSession && "inner" in optionsOrSession) {
+    if (optionsOrSession instanceof Session) {
       // Second param is session, so no options provided
-      finalOptions = {};
+      finalOptions = { session: optionsOrSession };
     } else {
       // Second param is options
       finalOptions = (optionsOrSession as Partial<ConnectionOptions>) || {};
@@ -536,6 +536,12 @@ export async function connect(
         | (() => Promise<Record<string, string>>);
     } else {
       // Third param is session, header provider is fourth param
+      if (sessionOrHeaderProvider !== undefined) {
+        finalOptions = {
+          ...finalOptions,
+          session: sessionOrHeaderProvider as Session,
+        };
+      }
       finalHeaderProvider = headerProvider;
     }
   }
