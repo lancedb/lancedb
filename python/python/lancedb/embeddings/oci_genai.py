@@ -217,6 +217,10 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
         for start in range(0, len(valid), EMBEDDING_BATCH_SIZE):
             batch = valid[start : start + EMBEDDING_BATCH_SIZE]
             embeddings = self._embed_batch([text for _, text in batch], input_type)
+            if len(embeddings) != len(batch):
+                raise ValueError(
+                    f"OCI returned {len(embeddings)} embeddings for {len(batch)} inputs"
+                )
             for (idx, _), embedding in zip(batch, embeddings):
                 results[idx] = embedding
         return results
