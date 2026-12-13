@@ -311,6 +311,47 @@ def _create_accelerated_index(
         raise
 
 
+def _accelerated_index_kwargs_from_config(
+    column: str,
+    config: Any,
+    *,
+    replace: Optional[bool],
+    exist_ok: bool,
+    name: Optional[str],
+    progress: Any,
+) -> Dict[str, Any]:
+    index_type_map = {
+        "IvfFlat": "IVF_FLAT",
+        "IvfSq": "IVF_SQ",
+        "IvfPq": "IVF_PQ",
+        "IvfRq": "IVF_RQ",
+        "HnswPq": "IVF_HNSW_PQ",
+        "HnswSq": "IVF_HNSW_SQ",
+    }
+    cfg_type = type(config).__name__
+    lance_index_type = index_type_map.get(cfg_type, "IVF_PQ")
+
+    options: Dict[str, Any] = {
+        "progress": progress,
+        "exist_ok": exist_ok,
+        "name": name,
+        "column": column,
+        "index_type": lance_index_type,
+        "metric": getattr(config, "distance_type", "l2"),
+        "num_partitions": getattr(config, "num_partitions", None),
+        "num_sub_vectors": getattr(config, "num_sub_vectors", None),
+        "replace": (not exist_ok) if replace is None else replace,
+        "accelerator": getattr(config, "accelerator", None),
+        "m": getattr(config, "m", 20),
+        "ef_construction": getattr(config, "ef_construction", 300),
+        "target_partition_size": getattr(config, "target_partition_size", None),
+    }
+    num_bits = getattr(config, "num_bits", 8)
+    if num_bits is not None:
+        options["num_bits"] = num_bits
+    return options
+
+
 def _polars_predicate_pushdown_barrier(frame: Any) -> Any:
     """Return a Polars frame unchanged while blocking predicate pushdown."""
     return frame
@@ -7499,40 +7540,16 @@ class LanceTable(Table):
                     # Dispatch to pylance for GPU acceleration
                     self._ensure_mutable()
                     dataset = self.to_lance()
-                    index_type_map = {
-                        "IvfFlat": "IVF_FLAT",
-                        "IvfSq": "IVF_SQ",
-                        "IvfPq": "IVF_PQ",
-                        "IvfRq": "IVF_RQ",
-                        "HnswPq": "IVF_HNSW_PQ",
-                        "HnswSq": "IVF_HNSW_SQ",
-                    }
-                    cfg_type = type(config).__name__
-                    lance_index_type = index_type_map.get(cfg_type, "IVF_PQ")
-
-                    quantization_kwargs = {}
-                    num_bits = getattr(config, "num_bits", 8)
-                    if num_bits is not None:
-                        quantization_kwargs["num_bits"] = num_bits
-
                     _create_accelerated_index(
                         dataset,
-                        progress=progress,
-                        exist_ok=exist_ok,
-                        name=name,
-                        column=column,
-                        index_type=lance_index_type,
-                        metric=getattr(config, "distance_type", "l2"),
-                        num_partitions=getattr(config, "num_partitions", None),
-                        num_sub_vectors=getattr(config, "num_sub_vectors", None),
-                        replace=replace,
-                        accelerator=acc,
-                        m=getattr(config, "m", 20),
-                        ef_construction=getattr(config, "ef_construction", 300),
-                        target_partition_size=getattr(
-                            config, "target_partition_size", None
+                        **_accelerated_index_kwargs_from_config(
+                            column,
+                            config,
+                            replace=replace,
+                            exist_ok=exist_ok,
+                            name=name,
+                            progress=progress,
                         ),
-                        **quantization_kwargs,
                     )
                     self.checkout_latest()
                     return
@@ -9667,6 +9684,7 @@ class AsyncTable:
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         allow_external_blob_outside_bases: bool = False,
         storage_options: Optional[Dict[str, str]] = None,
+        checkout_version: Optional[Union[int, str, datetime]] = None,
     ):
         """Create a new AsyncTable object.
 
@@ -9686,6 +9704,16 @@ class AsyncTable:
         self._base_store_params = _normalize_base_store_params(base_store_params)
         self._allow_external_blob_outside_bases = allow_external_blob_outside_bases
         self._storage_options = dict(storage_options) if storage_options else None
+        self._checkout_version = checkout_version
+
+    def _ensure_mutable(self):
+        # Writes routed through pylance bypass the native pinned-version check,
+        # so reject them here with the same error the Rust write paths raise.
+        if self._checkout_version is not None:
+            raise ValueError(
+                "Invalid input, table cannot be modified when a specific version "
+                "is checked out"
+            )
 
     def _set_namespace_context(
         self,
@@ -10289,13 +10317,37 @@ class AsyncTable:
                     " BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree,"
                     " ScalarPlugin, BloomFilter, or FTS, but got " + str(type(config))
                 )
-        if (
-            "CreateTableIndex" in self._pushdown_operations
-            and getattr(config, "accelerator", None) is not None
-        ):
+        acc = getattr(config, "accelerator", None)
+        if "CreateTableIndex" in self._pushdown_operations and acc is not None:
+            self._ensure_mutable()
             raise NotImplementedError(
                 "CreateTableIndex namespace pushdown does not support accelerator"
             )
+        if acc is not None:
+            if not self._inner._is_native():
+                logging.warning(
+                    "GPU accelerator is not supported in LanceDB Enterprise "
+                    "and will be ignored."
+                )
+            else:
+                self._ensure_mutable()
+                if wait_timeout is not None and not isinstance(wait_timeout, timedelta):
+                    raise TypeError("wait_timeout must be a timedelta")
+                dataset = await self.to_lance()
+                await asyncio.to_thread(
+                    _create_accelerated_index,
+                    dataset,
+                    **_accelerated_index_kwargs_from_config(
+                        column,
+                        config,
+                        replace=replace,
+                        exist_ok=exist_ok,
+                        name=name,
+                        progress=progress,
+                    ),
+                )
+                await self.checkout_latest()
+                return
         try:
             await self._inner.create_index(
                 column,
@@ -10358,13 +10410,24 @@ class AsyncTable:
         ``wait_for_index`` and account for the replacement caveat described in
         [create_index][lancedb.table.AsyncTable.create_index].
         """
-        if (
-            "CreateTableIndex" in self._pushdown_operations
-            and getattr(config, "accelerator", None) is not None
-        ):
+        acc = getattr(config, "accelerator", None)
+        if "CreateTableIndex" in self._pushdown_operations and acc is not None:
+            self._ensure_mutable()
             raise NotImplementedError(
                 "CreateTableIndex namespace pushdown does not support accelerator"
             )
+        if acc is not None:
+            if not self._inner._is_native():
+                logging.warning(
+                    "GPU accelerator is not supported in LanceDB Enterprise "
+                    "and will be ignored."
+                )
+            else:
+                self._ensure_mutable()
+                raise NotImplementedError(
+                    "create_index_async does not support accelerator; "
+                    "use create_index() instead"
+                )
         job = await self._inner.create_index_async(
             column,
             index=config,
@@ -12355,11 +12418,13 @@ class AsyncTable:
 
     async def _checkout_current(self) -> "AsyncTable":
         """Return an independent handle pinned to the currently selected snapshot."""
-        return AsyncTable(await self._inner._checkout_current())
+        inner = await self._inner._checkout_current()
+        return AsyncTable(inner, checkout_version=await inner.version())
 
     async def _checkout_snapshot(self, branch: Optional[str], version: int) -> None:
         """Reopen a snapshot while retaining the handle's original branch."""
         await self._inner._checkout_snapshot(branch, version)
+        self._checkout_version = version
 
     async def _tracking_branch_identifier(self) -> Optional[str]:
         """Serialize the original branch identity for reopening."""
@@ -12438,6 +12503,7 @@ class AsyncTable:
                 await self._inner.checkout_as_of(version.astimezone(timezone.utc))
             else:
                 await self._inner.checkout(version)
+            self._checkout_version = version
         except RuntimeError as e:
             if "not found" in str(e):
                 raise ValueError(
@@ -12455,6 +12521,7 @@ class AsyncTable:
         It can also be used to undo a `[Self::checkout]` operation
         """
         await self._inner.checkout_latest()
+        self._checkout_version = None
 
     async def restore(self, version: Optional[int | str] = None):
         """
@@ -12474,6 +12541,7 @@ class AsyncTable:
         out state and the read_consistency_interval, if any, will apply.
         """
         await self._inner.restore(version)
+        self._checkout_version = None
 
     def take_offsets(
         self,
@@ -13748,6 +13816,7 @@ class AsyncBranches:
             base_store_params=self._base_store_params,
             allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
             storage_options=self._storage_options,
+            checkout_version=version,
         )
 
     async def delete(self, name: str) -> None:

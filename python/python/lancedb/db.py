@@ -3856,6 +3856,7 @@ class AsyncConnection(object):
             table,
             base_store_params=base_store_params,
             allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+            checkout_version=version,
         )
 
     async def _materialized_view_source(
