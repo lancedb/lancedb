@@ -114,6 +114,22 @@ def test_blob_thresholds_accept_integer_boundaries():
     }
 
 
+@pytest.mark.parametrize("nullable", ["false", "", 0, 1, None, object()])
+def test_blob_rejects_non_boolean_nullable(nullable):
+    with pytest.raises(
+        TypeError,
+        match=f"nullable must be a bool, got {type(nullable).__name__}",
+    ):
+        lancedb.blob("payload", nullable=nullable)
+
+
+@pytest.mark.parametrize(
+    "nullable,expected", [(True, True), (False, False), (np.bool_(True), True)]
+)
+def test_blob_accepts_boolean_nullable(nullable, expected):
+    assert lancedb.blob("payload", nullable=nullable).nullable is expected
+
+
 def test_blob_thresholds_control_writes_after_reopen(tmp_path):
     # Keep this in test_table.py: CI runs it without pylance or pandas installed.
     field = lancedb.blob(

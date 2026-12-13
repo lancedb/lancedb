@@ -35,6 +35,12 @@ _UINT32_MAX = 0xFFFF_FFFF
 _UINT64_MAX = 0xFFFF_FFFF_FFFF_FFFF
 
 
+def _validate_nullable(value, name: str = "nullable") -> bool:
+    if not isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
+    return bool(value)
+
+
 @dataclass(frozen=True)
 class BasePath:
     """A storage base registered on a table.
@@ -354,6 +360,11 @@ def blob(
         Maximum size in bytes of a single packed blob sidecar file before
         a new one is started. Must be positive.
 
+    Raises
+    ------
+    TypeError
+        If ``nullable`` is neither ``bool`` nor ``numpy.bool_``.
+
     Notes
     -----
     Thresholds are validated and stored as Arrow field metadata, with the
@@ -378,7 +389,9 @@ def blob(
     columns declared by this field, and ``table.add(...)`` does the same
     using the table's schema. PyArrow's ``RecordBatch.from_pylist`` does not
     perform this conversion; construct blob arrays explicitly instead.
+
     """
+    nullable = _validate_nullable(nullable)
     metadata = {}
     for threshold, value, allow_zero, key in (
         (
