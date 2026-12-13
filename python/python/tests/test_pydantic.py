@@ -991,6 +991,27 @@ def test_pydantic_vector_rejects_invalid_dimensions(factory):
         factory(2**31)
 
 
+@pytest.mark.parametrize("factory", [Vector, MultiVector])
+@pytest.mark.parametrize("nullable", ["false", "", 0, 1, None, object()])
+def test_pydantic_vector_rejects_non_boolean_nullable(factory, nullable):
+    with pytest.raises(
+        TypeError,
+        match=f"nullable must be a bool, got {type(nullable).__name__}",
+    ):
+        factory(2, nullable=nullable)
+
+
+@pytest.mark.parametrize("factory", [Vector, MultiVector])
+@pytest.mark.parametrize(
+    "nullable,expected", [(True, True), (False, False), (np.bool_(True), True)]
+)
+def test_pydantic_vector_accepts_boolean_nullable(factory, nullable, expected):
+    class TestModel(LanceModel):
+        vector: factory(2, nullable=nullable)
+
+    assert TestModel.to_arrow_schema().field("vector").nullable is expected
+
+
 def test_schema_vector_rejects_invalid_dimensions():
     import lancedb
 
