@@ -268,12 +268,19 @@ class JinaEmbeddings(ImageEmbeddingFunction):
         if "data" not in resp:
             raise RuntimeError(resp["detail"])
 
-        embeddings = resp["data"]
-
-        # Sort resulting embeddings by index
-        sorted_embeddings = sorted(embeddings, key=lambda e: e["index"])  # type: ignore
-
-        return [result["embedding"] for result in sorted_embeddings]
+        embeddings = {}
+        for item in resp["data"]:
+            index = item.get("index")
+            if type(index) is not int or not 0 <= index < len(input):
+                raise ValueError(f"Jina returned an invalid embedding index: {index!r}")
+            if index in embeddings:
+                raise ValueError(f"Jina returned a duplicate embedding index: {index}")
+            embeddings[index] = item["embedding"]
+        if len(embeddings) != len(input):
+            raise ValueError(
+                f"Jina returned {len(embeddings)} embeddings for {len(input)} inputs"
+            )
+        return [embeddings[i] for i in range(len(input))]
 
     @cached_property
     def _session(self):

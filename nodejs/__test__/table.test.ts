@@ -667,6 +667,114 @@ describe.each(arrowVersions)(
       ).rejects.toThrow(message(4, 1));
     });
 
+    it("rejects binary values whose length differs from the column", async () => {
+      const db = await connect(tmpDir.name);
+      const binary = new arrow.FixedSizeBinary(4);
+      const schemaOf = (type: arrow.DataType) =>
+        new arrow.Schema([
+          new arrow.Field("id", new arrow.Int32(), true),
+          new arrow.Field("v", type, true),
+        ]);
+      const message = (length: number, row: number, column = "v") =>
+        `Expected a binary value of 4 bytes for column '${column}' but found ${length} bytes at row ${row}`;
+
+      const schema = schemaOf(binary);
+      const table = await db.createTable(
+        "binary_lengths",
+        [{ id: 1, v: Buffer.from([1, 2, 3, 4]) }],
+        { schema },
+      );
+      for (const v of [Buffer.from([5, 6]), new Uint8Array([5, 6, 7, 8, 9])]) {
+        const rows = [
+          { id: 2, v: null },
+          { id: 3, v },
+        ];
+        const error = message(v.length, 1);
+        await expect(table.add(rows)).rejects.toThrow(error);
+        await expect(
+          table
+            .mergeInsert("id")
+            .whenMatchedUpdateAll()
+            .whenNotMatchedInsertAll()
+            .execute(rows),
+        ).rejects.toThrow(error);
+        await expect(
+          db.createTable("binary_lengths_new", rows, { schema }),
+        ).rejects.toThrow(error);
+        expect(() => makeArrowTable(rows, { schema })).toThrow(error);
+      }
+      await table.add([{ id: 2, v: new Uint8Array([5, 6, 7, 8]) }]);
+      const stored = await table.query().toArray();
+      expect(stored.map((row) => Array.from(row.v))).toEqual([
+        [1, 2, 3, 4],
+        [5, 6, 7, 8],
+      ]);
+
+      // Binary values inside lists, structs and maps
+      const field = (name: string) => new arrow.Field(name, binary, true);
+      const nested: [arrow.DataType, unknown, string][] = [
+        [
+          new arrow.List(field("item")),
+          [Buffer.alloc(4), Buffer.alloc(2)],
+          "v",
+        ],
+        [new arrow.Struct([field("e")]), { e: Buffer.alloc(2) }, "v.e"],
+        [
+          new arrow.Map_(
+            new arrow.Field(
+              "entries",
+              new arrow.Struct([
+                new arrow.Field("key", new arrow.Utf8(), false),
+                field("value"),
+              ]),
+              false,
+            ),
+          ),
+          new Map([["k", Buffer.alloc(2)]]),
+          "v",
+        ],
+      ];
+      for (const [type, v, column] of nested) {
+        await expect(
+          db.createTable("binary_lengths_nested", [{ id: 1, v }], {
+            schema: schemaOf(type),
+          }),
+        ).rejects.toThrow(message(2, 0, column));
+      }
+
+      // Structs given as a Map or a positional array, inside a list or as
+      // the value of a map
+      const struct = new arrow.Struct([field("e")]);
+      const structTypes = [
+        new arrow.List(new arrow.Field("item", struct, true)),
+        new arrow.Map_(
+          new arrow.Field(
+            "entries",
+            new arrow.Struct([
+              new arrow.Field("key", new arrow.Utf8(), false),
+              new arrow.Field("value", struct, true),
+            ]),
+            false,
+          ),
+        ),
+      ];
+      for (const e of [Buffer.alloc(2), Buffer.alloc(6)]) {
+        // Arrow reads a Map subclass by property, not with get()
+        const MapRow = class extends Map {
+          e = e;
+        };
+        for (const structValue of [new Map([["e", e]]), [e], new MapRow()]) {
+          const values = [[structValue], new Map([["k", structValue]])];
+          for (const [i, type] of structTypes.entries()) {
+            const rows = [{ id: 1, v: values[i] }];
+            expect(() =>
+              makeArrowTable(rows, { schema: schemaOf(type) }),
+            ).toThrow(message(e.length, 0));
+          }
+        }
+      }
+    });
+
     it("finds dates in second and nanosecond columns by their value", async () => {
       const db = await connect(tmpDir.name);
       const schema = new arrow.Schema([
@@ -1235,6 +1343,78 @@ describe.each(arrowVersions)(
       },
     );
 
+    it.each([
+      ["Float64", new arrow.Float64()],
+      ["Float32", new arrow.Float32()],
+      ["Float16", new arrow.Float16()],
+    ])("accepts bigint for %s values", async (_name, type) => {
+      const db = await connect(tmpDir.name);
+      const schema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), true),
+        new arrow.Field("value", type, true),
+        new arrow.Field(
+          "vector",
+          new arrow.FixedSizeList(2, new arrow.Field("item", type, true)),
+          true,
+        ),
+        new arrow.Field(
+          "list",
+          new arrow.List(new arrow.Field("item", type, true)),
+          true,
+        ),
+        new arrow.Field(
+          "struct",
+          new arrow.Struct([new arrow.Field("v", type, true)]),
+          true,
+        ),
+      ]);
+      const rows = [
+        {
+          id: 1,
+          value: 5n,
+          vector: [1, 2.5],
+          list: [1.5, 2n, null],
+          struct: { v: 3n },
+        },
+        { id: 2, value: 6, vector: [3, 4], list: null, struct: { v: 4.5 } },
+      ];
+
+      const table = await db.createTable("floats", rows, { schema });
+      await table.add(rows);
+      await table
+        .mergeInsert("id")
+        .whenMatchedUpdateAll()
+        .execute([{ ...rows[0], value: 7n }]);
+
+      const first = await table.query().where("id = 1").toArray();
+      expect(first).toHaveLength(2);
+      for (const row of first) {
+        expect(row.value).toBe(7);
+        expect([...row.vector]).toEqual([1, 2.5]);
+        expect([...row.list]).toEqual([1.5, 2, null]);
+        expect(row.struct.v).toBe(3);
+      }
+      const second = await table.query().where("id = 2").toArray();
+      expect(second).toHaveLength(2);
+      for (const row of second) {
+        expect(row.value).toBe(6);
+        expect([...row.vector]).toEqual([3, 4]);
+        expect(row.list).toBeNull();
+        expect(row.struct.v).toBe(4.5);
+      }
+
+      // Int64 values come back from a query as bigint.
+      const ints = await db.createTable("ints", [{ id: 3, value: 8n }], {
+        schema: new arrow.Schema([
+          new arrow.Field("id", new arrow.Int32(), true),
+          new arrow.Field("value", new arrow.Int64(), true),
+        ]),
+      });
+      await table.add(await ints.query().toArray());
+      const [copied] = await table.query().where("id = 3").toArray();
+      expect(copied.value).toBe(8);
+    });
+
     it("keeps all properties of structs whose integers are converted", async () => {
       const struct = new arrow.Struct([
         new arrow.Field("n", new arrow.Int64(), true),
@@ -1753,6 +1933,39 @@ describe("merge insert", () => {
 
     expect(result.map((row) => ({ ...row }))).toEqual(expected);
   });
+  test("partial record merges preserve omitted non-nullable vectors", async () => {
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field("title", new Utf8(), false),
+      new Field(
+        "vector",
+        new FixedSizeList(2, new Field("item", new Float32(), true)),
+        false,
+      ),
+    ]);
+    const documents = await conn.createTable(
+      "documents",
+      [{ id: 1, title: "before", vector: [1, 2] }],
+      { schema },
+    );
+
+    const result = await documents
+      .mergeInsert("id")
+      .whenMatchedUpdateAll()
+      .execute([{ id: 1, title: "after" }]);
+    expect(result.numUpdatedRows).toBe(1);
+    await expect(
+      documents
+        .mergeInsert("id")
+        .whenNotMatchedInsertAll()
+        .execute([{ id: 2, title: "new" }]),
+    ).rejects.toThrow();
+    const rows = await documents.query().toArray();
+    expect(
+      rows.map(({ id, title, vector }) => ({ id, title, vector: [...vector] })),
+    ).toEqual([{ id: 1, title: "after", vector: [1, 2] }]);
+  });
+
   test("upsert on a composite key", async () => {
     const composite = await conn.createTable("composite", [
       { shard: "a", id: 1, val: "x" },
@@ -5390,6 +5603,30 @@ describe("query option validation", () => {
     );
     // limit(0) still returns no rows from a plain query.
     expect(await table.query().limit(0).toArray()).toHaveLength(0);
+  });
+
+  it("checks offset against the native u32 range", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable("my_table", [
+      { id: 1n, vector: [0.1, 0.2] },
+      { id: 2n, vector: [0.3, 0.4] },
+    ]);
+    const invalidOffsets = [2.5, -1, NaN, 4294967296];
+    for (const offset of invalidOffsets) {
+      expect(() => table.query().offset(offset)).toThrow(
+        "offset must be an integer between 0 and 4294967295",
+      );
+      expect(() => table.vectorSearch([0.1, 0.2]).offset(offset)).toThrow(
+        "offset must be an integer between 0 and 4294967295",
+      );
+    }
+    expect(() => table.query().offset(4294967295)).not.toThrow();
+    expect(() =>
+      table.vectorSearch([0.1, 0.2]).offset(4294967295),
+    ).not.toThrow();
+    expect(() => table.query().offset(0)).not.toThrow();
+    expect(() => table.vectorSearch([0.1, 0.2]).offset(0)).not.toThrow();
+    expect(await table.query().offset(1).toArray()).toHaveLength(1);
   });
 });
 

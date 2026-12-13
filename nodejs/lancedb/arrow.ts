@@ -615,6 +615,63 @@ function checkNestedFixedSizeLists(
   }
 }
 
+/** True for a FixedSizeBinary type, or one that holds it at any depth. */
+function holdsFixedSizeBinary(type: DataType): boolean {
+  return (
+    isFixedSizeBinary(type) ||
+    (type.children ?? []).some((child) => holdsFixedSizeBinary(child.type))
+  );
+}
+
+/**
+ * Throws if a binary value does not have the byte width its FixedSizeBinary
+ * type declares, also inside lists, structs and maps.  Like for vectors,
+ * Arrow's builder cuts a longer value and pads a shorter one with zeros.
+ */
+function checkFixedSizeBinaryWidths(
+  value: unknown,
+  type: DataType,
+  column: string | undefined,
+  row: number,
+): void {
+  if (typeof value !== "object" || value === null) return;
+  if (isFixedSizeBinary(type)) {
+    const length = listValueLength(value);
+    if (length !== undefined && length !== type.byteWidth) {
+      const name = column === undefined ? "" : ` for column '${column}'`;
+      throw new Error(
+        `Expected a binary value of ${type.byteWidth} bytes${name} but found ${length} bytes at row ${row}`,
+      );
+    }
+  } else if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
+    if (!Array.isArray(value)) return;
+    const child = type.children[0].type;
+    for (const item of value) {
+      checkFixedSizeBinaryWidths(item, child, column, row);
+    }
+  } else if (DataType.isStruct(type)) {
+    // Read each field the way Arrow's StructBuilder does: by position for an
+    // array, with get() only for a plain Map (a Map subclass is read by
+    // property, like any other object).
+    for (const [index, child] of type.children.entries()) {
+      const field = Array.isArray(value)
+        ? value[index]
+        : value.constructor === Map
+          ? (value as Map<string, unknown>).get(child.name)
+          : (value as Record<string, unknown>)[child.name];
+      checkFixedSizeBinaryWidths(field, child.type, column, row);
+    }
+  } else if (DataType.isMap(type)) {
+    const [key, item] = type.children[0].type.children;
+    const entries =
+      value instanceof Map ? Array.from(value) : Object.entries(value);
+    for (const [k, v] of entries) {
+      checkFixedSizeBinaryWidths(k, key.type, column, row);
+      checkFixedSizeBinaryWidths(v, item.type, column, row);
+    }
+  }
+}
+
 /** A valid value of the type, for a row that is only added to be dropped again. */
 function fillerValue(type: DataType): unknown {
   if (isFixedSizeList(type)) {
@@ -638,6 +695,11 @@ function vectorFromArray(
 ) {
   if (type !== undefined && holdsFixedSizeList(type)) {
     checkNestedFixedSizeLists(data, type, column);
+  }
+  if (type !== undefined && holdsFixedSizeBinary(type)) {
+    for (const [row, value] of (data as unknown[]).entries()) {
+      checkFixedSizeBinaryWidths(value, type, column, row);
+    }
   }
   // Workaround for: https://github.com/apache/arrow/issues/45862
   // If FSL type with float
@@ -752,8 +814,15 @@ export class MakeArrowTableOptions {
  * A `Date` is rounded down to the unit of its timestamp column, including dates
  * before 1970.  For example, a column in seconds drops the milliseconds.
  *
+ * A date column takes a `Date` or integer epoch milliseconds (a date64 column
+ * also a `bigint`); a date32 column keeps the UTC day of the value.  Other
+ * values, such as a string or an Invalid Date, are rejected instead of being
+ * stored as 1970-01-01.
+ *
  * Integer, time and duration columns of any width accept both `number` and
- * `bigint` values, also inside lists, maps and structs.
+ * `bigint` values, also inside lists, maps and structs.  Float columns accept
+ * `bigint` values too (converted to `number`), except float vector
+ * (fixed-size list) columns.
  *
  * If a schema is not provided then the types will be inferred and the field order
  * will be controlled by the order of properties in the first record.  If a type
@@ -1306,11 +1375,89 @@ function makeListVector(lists: unknown[][]): Vector<unknown> {
   return listBuilder.finish().toVector();
 }
 
-/** True for a timestamp and for a list, at any depth, of timestamps. */
-function holdsTimestamps(type: DataType): type is Timestamp | List {
+/**
+ * True for a timestamp or date and for a list, at any depth, of timestamps
+ * or dates.
+ */
+function holdsTimestamps(type: DataType): type is Timestamp | Date_ | List {
   return (
     DataType.isTimestamp(type) ||
+    DataType.isDate(type) ||
     (isList(type) && holdsTimestamps(type.children[0].type))
+  );
+}
+
+const MILLIS_PER_DAY = 86_400_000;
+
+/**
+ * Build a date vector by writing the days (date32) or milliseconds (date64)
+ * directly.
+ *
+ * A value must be a Date, integer epoch milliseconds or (for date64) a
+ * bigint of epoch milliseconds.  Arrow's own builder stores anything else
+ * in a date32 column as 1970-01-01 without an error: a string such as
+ * "2024-01-02", an Invalid Date, NaN or a fraction.  Arrow 15 also rounds
+ * dates before 1970 toward zero: a date32 is a day late unless the Date is
+ * at midnight, and a date64 comes back about 49.7 days late (like
+ * timestamps, see `makeSignedTimestampVector`).  A Date that is not at
+ * midnight UTC is stored as its UTC day, as in newer Arrow versions.
+ */
+function makeDateVector(values: unknown[], type: Date_): Vector {
+  const days = type.unit === DateUnit.DAY;
+  const data = days
+    ? new Int32Array(values.length)
+    : new BigInt64Array(values.length);
+  const validity: boolean[] = [];
+  for (const [i, value] of values.entries()) {
+    if (value === null || value === undefined) {
+      validity.push(false);
+      continue;
+    }
+    let millis: number | bigint;
+    if (value instanceof Date) {
+      millis = value.getTime();
+      if (Number.isNaN(millis)) {
+        throw new Error("Cannot store an Invalid Date in a date column");
+      }
+    } else if (typeof value === "number" && Number.isInteger(value)) {
+      millis = value;
+    } else if (typeof value === "bigint" && !days) {
+      millis = value;
+    } else {
+      const shown =
+        typeof value === "string" ? JSON.stringify(value) : String(value);
+      throw new Error(
+        `Cannot store ${shown} in a date column: expected a Date or ` +
+          "integer epoch milliseconds",
+      );
+    }
+    if (days) {
+      const day = Math.floor((millis as number) / MILLIS_PER_DAY);
+      if (day < -(2 ** 31) || day >= 2 ** 31) {
+        throw new Error(
+          `Date ${millis} ms is out of range for a date32 column`,
+        );
+      }
+      data[i] = day;
+    } else {
+      const ms = BigInt(millis);
+      if (ms !== BigInt.asIntN(64, ms)) {
+        throw new Error(`Date ${ms} ms is out of range for a date64 column`);
+      }
+      data[i] = ms;
+    }
+    validity.push(true);
+  }
+  const nullCount = validity.filter((valid) => !valid).length;
+  return arrowMakeVector(
+    makeData({
+      type,
+      length: values.length,
+      nullCount,
+      nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
+      // Arrow 15 and 16 type the date64 buffer as Int32Array; same bytes.
+      data: data as unknown as Date_["TArray"],
+    }),
   );
 }
 
@@ -1389,8 +1536,9 @@ function makeSignedTimestampVector(
 }
 
 /**
- * Build a list of timestamps so its items go through
- * `makeSignedTimestampVector`; Arrow's own list builder would skip it.
+ * Build a list of timestamps or dates so its items go through
+ * `makeSignedTimestampVector` or `makeDateVector`; Arrow's own list builder
+ * would skip them.
  *
  * Returns undefined when a list is neither an array nor a typed array, so
  * the caller can leave those inputs to Arrow as before.
@@ -1453,17 +1601,22 @@ function integerBitWidth(type: DataType): number | undefined {
 }
 
 /**
- * Returns a function that converts the integers in a value of type `type` to
- * the JS type Arrow's builder needs: bigint for 64-bit columns and number for
- * the others.  Time and duration columns are stored as integers, so they are
- * converted the same way.  Integers inside lists, maps and structs are
- * included.
+ * Returns a function that converts the numbers in a value of type `type` to
+ * the JS type Arrow's builder needs: bigint for 64-bit integer columns and
+ * number for the others.  Time and duration columns are stored as integers,
+ * so they are converted the same way.  Float columns get numbers, so a bigint
+ * (for example an Int64 value read back from a table) can be written to them.
+ * Numbers inside lists, maps and structs are included, but not the items of
+ * float vectors (fixed-size lists of floats).
  *
- * Returns undefined when the type holds no integers.
+ * Returns undefined when the type holds no numbers.
  */
-function integerConverter(
+function numberConverter(
   type: DataType,
 ): ((value: unknown) => unknown) | undefined {
+  if (DataType.isFloat(type)) {
+    return (value) => (typeof value === "bigint" ? Number(value) : value);
+  }
   const bitWidth = integerBitWidth(type);
   if (bitWidth !== undefined) {
     return bitWidth === 64
@@ -1473,19 +1626,28 @@ function integerConverter(
         (value) => (typeof value === "bigint" ? Number(value) : value);
   }
   if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
-    const convert = integerConverter((type as List).children[0].type);
+    const childType = (type as List).children[0].type;
+    if (isFixedSizeList(type) && DataType.isFloat(childType)) {
+      // Float vectors are left to the vector fast path, which reads each
+      // element once and keeps Arrow's handling of bigint elements.
+      return undefined;
+    }
+    const convert = numberConverter(childType);
     if (convert === undefined) {
       return undefined;
     }
     return (value) => {
       if (Array.isArray(value)) {
-        return value.map((item) => convert(item));
+        // Most arrays need no change: keep them instead of copying every one.
+        return value.some((item) => !Object.is(convert(item), item))
+          ? value.map((item) => convert(item))
+          : value;
       }
       if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
         // All items of a typed array have the same JS type, so the first one
         // shows whether they need converting.
         const items = value as unknown as ArrayLike<unknown>;
-        return items.length === 0 || convert(items[0]) === items[0]
+        return items.length === 0 || Object.is(convert(items[0]), items[0])
           ? value
           : Array.from(items, (item) => convert(item));
       }
@@ -1495,7 +1657,7 @@ function integerConverter(
   if (DataType.isStruct(type)) {
     const children = type.children.map((child) => ({
       name: child.name,
-      convert: integerConverter(child.type),
+      convert: numberConverter(child.type),
     }));
     if (children.every(({ convert }) => convert === undefined)) {
       return undefined;
@@ -1517,8 +1679,8 @@ function integerConverter(
   }
   if (DataType.isMap(type)) {
     const [key, item] = type.children[0].type.children;
-    const convertKey = integerConverter(key.type);
-    const convertItem = integerConverter(item.type);
+    const convertKey = numberConverter(key.type);
+    const convertItem = numberConverter(item.type);
     if (convertKey === undefined && convertItem === undefined) {
       return undefined;
     }
@@ -1572,14 +1734,16 @@ function makeVector(
     if (holdsTimestamps(type)) {
       const vector = isList(type)
         ? makeTimestampListVector(values, type)
-        : makeSignedTimestampVector(values, type);
+        : DataType.isDate(type)
+          ? makeDateVector(values, type)
+          : makeSignedTimestampVector(values, type);
       if (vector !== undefined) {
         return vector;
       }
     }
 
     // No need for inference, let Arrow create it
-    const convert = integerConverter(type);
+    const convert = numberConverter(type);
     if (convert !== undefined) {
       values = values.map(convert);
     }

@@ -39,6 +39,14 @@ VOYAGE_TOTAL_TOKEN_LIMITS = {
 # Batch size for embedding requests (max number of items per batch)
 BATCH_SIZE = 1000
 
+# Limits of one multimodal embedding request
+# https://docs.voyageai.com/reference/multimodal-embeddings-api
+MULTIMODAL_TOKEN_LIMIT = 320_000
+MULTIMODAL_INPUT_TOKEN_LIMIT = 32_000
+MIN_IMAGE_PIXELS = 50_000
+MAX_IMAGE_PIXELS = 2_000_000
+PIXELS_PER_TOKEN = 560
+
 
 def is_valid_url(text):
     try:
@@ -137,6 +145,52 @@ def sanitize_multimodal_input(inputs: Union[TEXT, IMAGES]) -> List[Any]:
         raise ValueError("Each input should be either str, bytes, Path or Image.")
 
     return [transform_input(i) for i in inputs]
+
+
+def _estimate_multimodal_tokens(multimodal_input: dict) -> int:
+    """
+    Upper estimate of the tokens one input of a multimodal request costs.
+    """
+    PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
+    tokens = 0
+    for segment in multimodal_input["content"]:
+        if segment["type"] == "text":
+            # Counting characters errs on the high side
+            tokens += len(segment["text"])
+        elif segment["type"] == "image_base64":
+            data = base64.b64decode(segment["image_base64"].split(",", 1)[1])
+            with PIL_Image.open(BytesIO(data)) as image:
+                pixels = image.width * image.height
+            pixels = min(max(pixels, MIN_IMAGE_PIXELS), MAX_IMAGE_PIXELS)
+            tokens += pixels // PIXELS_PER_TOKEN
+        elif segment["type"] == "image_url":
+            # The size is unknown without downloading the image
+            tokens += MAX_IMAGE_PIXELS // PIXELS_PER_TOKEN
+        else:
+            # Videos: assume the most one input can cost
+            tokens += MULTIMODAL_INPUT_TOKEN_LIMIT
+    # Longer inputs are truncated by the API
+    return min(tokens, MULTIMODAL_INPUT_TOKEN_LIMIT)
+
+
+def _build_multimodal_batches(inputs: List[dict]) -> Generator[List[dict], None, None]:
+    """
+    Split inputs, in order, into batches within the limits of one request.
+    """
+    batch: List[dict] = []
+    batch_tokens = 0
+    for multimodal_input in inputs:
+        tokens = _estimate_multimodal_tokens(multimodal_input)
+        if batch and (
+            len(batch) >= BATCH_SIZE or batch_tokens + tokens > MULTIMODAL_TOKEN_LIMIT
+        ):
+            yield batch
+            batch = []
+            batch_tokens = 0
+        batch.append(multimodal_input)
+        batch_tokens += tokens
+    if batch:
+        yield batch
 
 
 def sanitize_text_input(inputs: TEXT) -> List[str]:
@@ -370,12 +424,19 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
                 inp["content"][0].get("type") != "text" for inp in sanitized
             )
             if has_images:
-                # Use non-batched API for images
+                # Images can't be tokenized like text, so batch them on an
+                # estimate of their token cost
                 kwargs = self._get_multimodal_kwargs(**kwargs)
-                result = client.multimodal_embed(
-                    inputs=sanitized, model=self.name, input_type="document", **kwargs
-                )
-                return result.embeddings
+                embeddings = []
+                for batch in _build_multimodal_batches(sanitized):
+                    result = client.multimodal_embed(
+                        inputs=batch,
+                        model=self.name,
+                        input_type="document",
+                        **kwargs,
+                    )
+                    embeddings.extend(result.embeddings)
+                return embeddings
             # Extract texts for batching
             inputs = [inp["content"][0]["text"] for inp in sanitized]
         else:

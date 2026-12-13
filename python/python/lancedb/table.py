@@ -91,7 +91,11 @@ from .embeddings import (
     EmbeddingFunctionConfig,
     EmbeddingFunctionRegistry,
 )
-from .embeddings.registry import _embedding_column_pairs, _embedding_for_column
+from .embeddings.registry import (
+    _embedding_column_pairs,
+    _embedding_for_column,
+    _parse_embedding_function_metadata,
+)
 from .index import (
     BTree,
     IvfFlat,
@@ -173,11 +177,19 @@ def _should_push_down_query_table(
 def _requires_local_namespace_execution(
     query: Query, table: Optional[AsyncTable] = None
 ) -> bool:
+    from lancedb.query import FullTextQuery, _unsupported_namespace_fts_feature
+
     # The namespace QueryTable request does not support these query options.
     _fts_wand = (
         query.full_text_query.wand_factor if query.full_text_query is not None else None
     )
-    _fts_forces_local = _fts_wand is not None and _fts_wand != 1.0
+    _fts_inner = (
+        query.full_text_query.query if query.full_text_query is not None else None
+    )
+    _fts_forces_local = (_fts_wand is not None and _fts_wand != 1.0) or (
+        isinstance(_fts_inner, FullTextQuery)
+        and _unsupported_namespace_fts_feature(_fts_inner) is not None
+    )
     return (
         (isinstance(query.filter, str) and _uses_sql_subquery_filter(query.filter))
         or query.take_offsets is not None
@@ -1057,7 +1069,8 @@ def _into_pyarrow_reader(
         # convert to list of dict if data is a bunch of LanceModels
         if isinstance(data[0], LanceModel):
             model_schema = data[0].__class__.to_arrow_schema()
-            data = [model_to_dict(d) for d in data]
+            # Arrow matches keys to the field names used by _pydantic_model_to_fields.
+            data = [model_to_dict(d, by_alias=False) for d in data]
             data = _serialize_json_values(data, schema or model_schema)
             return pa.Table.from_pylist(data, schema=model_schema).to_reader()
         elif isinstance(data[0], pa.RecordBatch):
@@ -2566,7 +2579,7 @@ def _append_vector_columns(
         metadata = _merge_metadata(schema.metadata, metadata)
     configs = {
         config["vector_column"]: config
-        for config in json.loads(metadata.get(b"embedding_functions", b"[]"))
+        for config in _parse_embedding_function_metadata(metadata)
     }
     active_functions = {
         vector_column: config
@@ -9055,7 +9068,7 @@ def _find_vector_columns(
     )
     embedding_function_columns = {
         config["vector_column"]
-        for config in json.loads(active_metadata.get(b"embedding_functions", b"[]"))
+        for config in _parse_embedding_function_metadata(active_metadata)
     }
     if target_schema is None:
         existing_fields = (
@@ -10664,11 +10677,17 @@ class AsyncTable:
 
         See [Table.begin_write][lancedb.table.Table.begin_write].
         """
-        return AsyncStagedWrite(await self._inner.begin_write(mode))
+        return AsyncStagedWrite(
+            await self._inner.begin_write(mode),
+            inherit_embeddings_on_overwrite=self._inner._is_native(),
+        )
 
     async def open_write(self, write_id: str) -> AsyncStagedWrite:
         """Reopen a staged write on its original writable table and branch."""
-        return AsyncStagedWrite(await self._inner.open_write(write_id))
+        return AsyncStagedWrite(
+            await self._inner.open_write(write_id),
+            inherit_embeddings_on_overwrite=self._inner._is_native(),
+        )
 
     def merge_insert(self, on: Union[str, Iterable[str]]) -> LanceMergeInsertBuilder:
         """
@@ -13365,8 +13384,14 @@ class AsyncStagedWrite:
     Created by [AsyncTable.begin_write][lancedb.table.AsyncTable.begin_write].
     """
 
-    def __init__(self, inner: NativeStagedWrite):
+    def __init__(
+        self,
+        inner: NativeStagedWrite,
+        *,
+        inherit_embeddings_on_overwrite: bool = False,
+    ):
         self._inner = inner
+        self._inherit_embeddings_on_overwrite = inherit_embeddings_on_overwrite
 
     @property
     def id(self) -> str:
@@ -13415,7 +13440,7 @@ class AsyncStagedWrite:
             on_bad_vectors,
             fill_value,
             # Enterprise staged overwrites require empty schema metadata.
-            inherit_embeddings_on_overwrite=False,
+            inherit_embeddings_on_overwrite=self._inherit_embeddings_on_overwrite,
         )
         try:
             await self._inner.add(prepared, idempotency_key)

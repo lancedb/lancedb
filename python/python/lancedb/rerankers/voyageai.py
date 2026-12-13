@@ -88,6 +88,8 @@ class VoyageAIReranker(Reranker):
         results = (
             response.results
         )  # returns list (text, idx, relevance) attributes sorted descending by score
+        if not results:
+            return self._handle_empty_results(result_set.slice(0, 0))
         indices, scores = list(
             zip(*[(result.index, result.relevance_score) for result in results])
         )  # tuples

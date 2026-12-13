@@ -185,6 +185,8 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
     Timestamp,
     TimestampMillisecond,
     TimeUnit,
+    DateDay,
+    DateMillisecond,
     tableFromIPC,
     DataType,
     Dictionary,
@@ -799,6 +801,78 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
           expect(() =>
             makeArrowTable([{ at: new Date("not a date") }], { schema }),
           ).toThrow("Cannot store an Invalid Date in a timestamp column");
+        }
+      }
+    });
+
+    // Arrow's builder stores these in a date32 column as 1970-01-01, and
+    // Arrow 15 rounds dates before 1970 toward zero (a date32 one day late,
+    // a date64 2^32 ms late).  CI resolves `apache-arrow` to 19 and later;
+    // swap in 15 to see the date64 values fail without the fix.
+    it("stores dates exactly in date32 and date64 columns", async function () {
+      const dates = [
+        new Date("2024-01-02T03:04:05.678Z"),
+        new Date("1969-12-31T23:59:59.999Z"),
+        new Date("1890-06-15T12:00:00.500Z"),
+        new Date("1960-03-04T00:00:00.000Z"),
+      ];
+      const expected = {
+        days: [19724, -1, -29054, -3590],
+        millis: dates.map((date) => BigInt(date.getTime())),
+      };
+      // biome-ignore lint/suspicious/noExplicitAny: Arrow Data
+      const stored = (data: any, bigints: boolean) => {
+        const { buffer, byteOffset, byteLength } = data.values;
+        const bytes = new Uint8Array(buffer, byteOffset, byteLength).slice();
+        const values = bigints
+          ? new BigInt64Array(bytes.buffer)
+          : new Int32Array(bytes.buffer);
+        return [...values].slice(0, data.length);
+      };
+
+      for (const [type, values] of [
+        [new DateDay(), expected.days],
+        [new DateMillisecond(), expected.millis],
+      ] as const) {
+        const schema = new Schema([
+          new Field("at", type, true),
+          new Field("list", new List(new Field("item", type, true)), true),
+          new Field(
+            "info",
+            new Struct([new Field("number", type, true)]),
+            true,
+          ),
+        ]);
+        const rows = dates.map((at) => ({
+          at,
+          list: [at],
+          info: { number: at.getTime() },
+        }));
+        const result = currentTableFromIPC(
+          await fromDataToBuffer(rows, undefined, schema),
+        );
+        const [at, list, info] = result.batches[0].data.children;
+        const bigints = type instanceof DateMillisecond;
+        expect(stored(at, bigints)).toEqual(values);
+        expect(stored(list.children[0], bigints)).toEqual(values);
+        expect(stored(info.children[0], bigints)).toEqual(values);
+
+        for (const [value, message] of [
+          [
+            new Date("not a date"),
+            "Cannot store an Invalid Date in a date column",
+          ],
+          ["2024-01-02", 'Cannot store "2024-01-02" in a date column'],
+          [Number.NaN, "Cannot store NaN in a date column"],
+          [1.5, "Cannot store 1.5 in a date column"],
+        ] as const) {
+          for (const row of [
+            { at: value },
+            { list: [value] },
+            { info: { number: value } },
+          ]) {
+            expect(() => makeArrowTable([row], { schema })).toThrow(message);
+          }
         }
       }
     });
