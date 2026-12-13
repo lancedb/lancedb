@@ -2969,7 +2969,17 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
                     }
                     return Err(err);
                 }
-                return Err(multipart_outcome_error(&upload_id, err));
+                let outcome_err = multipart_outcome_error(&upload_id, err);
+                if output.overwrite
+                    && matches!(
+                        &outcome_err,
+                        Error::Http { source, .. }
+                            if source.downcast_ref::<UnknownWriteOutcome>().is_some()
+                    )
+                {
+                    self.invalidate_schema_cache();
+                }
+                return Err(outcome_err);
             }
         };
         if output.overwrite {
@@ -19626,6 +19636,72 @@ mod tests {
         assert_eq!(complete_count.load(Ordering::SeqCst), 1);
         assert_eq!(create_count.load(Ordering::SeqCst), 1);
         assert_eq!(abort_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_multipart_overwrite_unknown_outcome_invalidates_schema_cache() {
+        let describe_count = Arc::new(AtomicUsize::new(0));
+        let describe_count_c = describe_count.clone();
+        let complete_seen = Arc::new(AtomicBool::new(false));
+        let complete_seen_c = complete_seen.clone();
+
+        let table = Table::new_with_handler_version_and_config(
+            "my_table",
+            semver::Version::new(0, 4, 0),
+            move |request| match request.url().path() {
+                "/v1/table/my_table/describe/" => {
+                    describe_count_c.fetch_add(1, Ordering::SeqCst);
+                    if complete_seen_c.load(Ordering::SeqCst) {
+                        http::Response::builder()
+                            .status(200)
+                            .body(
+                                r#"{"version": 2, "schema": {"fields": [{"name": "label", "type": {"type": "string"}, "nullable": false}]}}"#
+                                    .to_string(),
+                            )
+                            .unwrap()
+                    } else {
+                        simple_describe_response()
+                    }
+                }
+                "/v1/table/my_table/multipart_write/create" => http::Response::builder()
+                    .status(200)
+                    .body(r#"{"upload_id": "upload-1"}"#.to_string())
+                    .unwrap(),
+                "/v1/table/my_table/insert/" => http::Response::builder()
+                    .status(200)
+                    .body(r#"{"version": 1}"#.to_string())
+                    .unwrap(),
+                "/v1/table/my_table/multipart_write/complete" => {
+                    complete_seen_c.store(true, Ordering::SeqCst);
+                    http::Response::builder()
+                        .status(503)
+                        .body("Service Unavailable".to_string())
+                        .unwrap()
+                }
+                path => panic!("Unexpected request path: {}", path),
+            },
+            retry_config_no_backoff(),
+        );
+
+        // Prime schema_cache with [id].
+        assert!(table.schema().await.unwrap().field_with_name("id").is_ok());
+        assert_eq!(describe_count.load(Ordering::SeqCst), 1);
+
+        let batch = record_batch!(("label", Utf8, ["a", "b"])).unwrap();
+        let err = table
+            .add(vec![batch])
+            .mode(AddDataMode::Overwrite)
+            .write_parallelism(2)
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("commit outcome unknown"), "{err}");
+
+        // Because the overwrite may have committed before the 503, schema_cache
+        // must be invalidated so the next schema() fetches the updated schema.
+        let refreshed = table.schema().await.unwrap();
+        assert_eq!(describe_count.load(Ordering::SeqCst), 2);
+        assert!(refreshed.field_with_name("label").is_ok());
     }
 
     // ---- Read freshness header tests ------------------------------------
