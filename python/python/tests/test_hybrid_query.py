@@ -6,7 +6,13 @@ from unittest import mock
 
 import lancedb
 
-from lancedb.query import AsyncFTSQuery, AsyncVectorQuery, LanceHybridQueryBuilder
+from lancedb.query import (
+    AsyncFTSQuery,
+    AsyncVectorQuery,
+    LanceHybridQueryBuilder,
+    _hybrid_sub_query_limit,
+)
+from lancedb.rerankers import LinearCombinationReranker
 from lancedb.rerankers.base import Reranker
 from lancedb.rerankers.rrf import RRFReranker
 import numpy as np
@@ -68,6 +74,33 @@ async def test_async_hybrid_query(table: AsyncTable):
 
     # ensure there is no rowid by default
     assert "_rowid" not in result
+
+
+@pytest.mark.parametrize("reranker", [None, LinearCombinationReranker()])
+@pytest.mark.parametrize(
+    ("limit", "offset", "expected"),
+    [
+        (2**32 - 1, 1, ["a", "cat", "b"]),
+        (10, 2**32 - 1, []),
+    ],
+)
+@pytest.mark.asyncio
+async def test_async_hybrid_query_large_limit_with_offset(
+    table: AsyncTable, reranker, limit, offset, expected
+):
+    query = (
+        table.query()
+        .nearest_to([0.0, 0.4])
+        .nearest_to_text("dog")
+        .limit(limit)
+        .offset(offset)
+    )
+    if reranker is not None:
+        query = query.rerank(reranker)
+
+    result = await query.to_arrow()
+
+    assert result["text"].to_pylist() == expected
 
 
 @pytest.mark.asyncio
@@ -440,6 +473,32 @@ def test_hybrid_query_offset(sync_table: Table):
         .to_arrow()
     )
     assert offset_result["_rowid"].to_pylist() == full["_rowid"].to_pylist()[2:]
+
+
+@pytest.mark.parametrize("reranker", [None, LinearCombinationReranker()])
+@pytest.mark.parametrize(
+    ("limit", "offset", "expected"),
+    [
+        (2**32 - 1, 1, ["a", "cat", "b"]),
+        (10, 2**32 - 1, []),
+    ],
+)
+def test_hybrid_query_large_limit_with_offset(
+    sync_table: Table, reranker, limit, offset, expected
+):
+    query = (
+        sync_table.search(query_type="hybrid")
+        .vector([0.0, 0.4])
+        .text("dog")
+        .limit(limit)
+        .offset(offset)
+    )
+    if reranker is not None:
+        query = query.rerank(reranker)
+
+    result = query.to_arrow()
+
+    assert result["text"].to_pylist() == expected
 
 
 @pytest.mark.parametrize("kind", ["fts", "reranked_fts", "hybrid"])
@@ -1062,6 +1121,16 @@ class _RecordingReranker(Reranker):
         combined = self.merge_results(vector_results, fts_results)
         scores = pa.array([1.0] * len(combined), type=pa.float32())
         return combined.append_column("_relevance_score", scores)
+
+
+@pytest.mark.parametrize("reranker", [None, RRFReranker(), _RecordingReranker()])
+def test_hybrid_sub_query_limit_caps_window_at_uint32_max(reranker):
+    assert _hybrid_sub_query_limit(2**32 - 2, 1, reranker) == 2**32 - 1
+    assert _hybrid_sub_query_limit(2**32 - 1, 1, reranker) == 2**32 - 1
+    assert _hybrid_sub_query_limit(10, 2**32 - 1, reranker) == 2**32 - 1
+    assert _hybrid_sub_query_limit(2**32 - 1, 2**32 - 1, reranker) == 2**32 - 1
+
+    assert _hybrid_sub_query_limit(1, 2**32 - 1, RRFReranker()) == 2**32 - 1
 
 
 def _candidate_rows():
