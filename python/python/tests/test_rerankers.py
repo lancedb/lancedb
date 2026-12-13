@@ -3,6 +3,7 @@
 
 import json
 import os
+import sys
 from unittest.mock import MagicMock
 import random
 
@@ -1024,6 +1025,68 @@ def test_openai_reranker_does_not_send_temperature():
     reranker._rerank(pa.table({"text": ["a"]}), "query")
 
     assert "temperature" not in create.call_args.kwargs
+
+
+@pytest.mark.parametrize(
+    ("environment_variable", "dependency", "make_reranker", "message"),
+    [
+        (
+            "OPENAI_API_KEY",
+            "openai",
+            lambda: OpenaiReranker(api_key=None),
+            "OPENAI_API_KEY not set. Either set it in your environment or "
+            "pass it as `api_key` argument to the OpenaiReranker.",
+        ),
+        (
+            "COHERE_API_KEY",
+            "cohere",
+            lambda: CohereReranker(api_key=None),
+            "COHERE_API_KEY not set. Either set it in your environment or "
+            "pass it as `api_key` argument to the CohereReranker.",
+        ),
+        (
+            "VOYAGE_API_KEY",
+            "voyageai",
+            lambda: VoyageAIReranker(model_name="rerank-2.5", api_key=None),
+            "VOYAGE_API_KEY not set. Either set it in your environment or "
+            "pass it as `api_key` argument to the VoyageAIReranker.",
+        ),
+        (
+            "JINA_API_KEY",
+            "requests",
+            lambda: JinaReranker(api_key=None),
+            "JINA_API_KEY not set. Either set it in your environment or "
+            "pass it as `api_key` argument to the JinaReranker.",
+        ),
+    ],
+    ids=["openai", "cohere", "voyageai", "jina"],
+)
+def test_reranker_missing_api_key_message(
+    monkeypatch, environment_variable, dependency, make_reranker, message
+):
+    monkeypatch.delenv(environment_variable, raising=False)
+    # The SDK is imported before the key check; a stub keeps the test offline.
+    monkeypatch.setitem(sys.modules, dependency, MagicMock(spec=[]))
+    reranker = make_reranker()
+
+    with pytest.raises(ValueError) as exc_info:
+        reranker._client
+
+    assert str(exc_info.value) == message
+
+
+@pytest.mark.parametrize("reranker", [MRRReranker(), RRFReranker()], ids=["mrr", "rrf"])
+def test_rerank_multivector_missing_rowid_message(reranker):
+    results = [pa.table({"id": [1]}), pa.table({"id": [2]})]
+
+    with pytest.raises(ValueError) as exc_info:
+        reranker.rerank_multivector(results)
+
+    assert str(exc_info.value) == (
+        "'_rowid' is required for deduplication. "
+        "add _rowid to search results like this: "
+        "`search().with_row_id(True)`"
+    )
 
 
 @pytest.mark.skipif(

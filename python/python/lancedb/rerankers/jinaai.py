@@ -54,8 +54,8 @@ class JinaReranker(Reranker):
 
         if os.environ.get("JINA_API_KEY") is None and self.api_key is None:
             raise ValueError(
-                "JINA_API_KEY not set. Either set it in your environment or \
-                pass it as `api_key` argument to the JinaReranker."
+                "JINA_API_KEY not set. Either set it in your environment or "
+                "pass it as `api_key` argument to the JinaReranker."
             )
         self.api_key = self.api_key or os.environ.get("JINA_API_KEY")
         self._session = requests.Session()

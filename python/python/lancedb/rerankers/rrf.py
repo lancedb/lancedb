@@ -142,9 +142,9 @@ class RRFReranker(Reranker):
         # _rowid is required for RRF reranking
         if not all("_rowid" in result.column_names for result in vector_results):
             raise ValueError(
-                "'_rowid' is required for deduplication. \
-                    add _rowid to search results like this: \
-                    `search().with_row_id(True)`"
+                "'_rowid' is required for deduplication. "
+                "add _rowid to search results like this: "
+                "`search().with_row_id(True)`"
             )
 
         # RRF ranks each result list on its own, so a document's rank is its
