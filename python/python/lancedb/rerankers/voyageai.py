@@ -63,8 +63,8 @@ class VoyageAIReranker(Reranker):
         voyageai = attempt_import_or_raise("voyageai")
         if os.environ.get("VOYAGE_API_KEY") is None and self.api_key is None:
             raise ValueError(
-                "VOYAGE_API_KEY not set. Either set it in your environment or \
-                pass it as `api_key` argument to the VoyageAIReranker."
+                "VOYAGE_API_KEY not set. Either set it in your environment or "
+                "pass it as `api_key` argument to the VoyageAIReranker."
             )
         return voyageai.Client(
             api_key=self.api_key or os.environ.get("VOYAGE_API_KEY"),
