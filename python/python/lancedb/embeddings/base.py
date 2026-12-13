@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence, Set as AbstractSet
 import copy
 from concurrent.futures import ThreadPoolExecutor, wait
 import re
@@ -45,6 +46,28 @@ def _slice(inputs, start: int, stop: int):
     if isinstance(inputs, (pa.Array, pa.ChunkedArray)):
         return inputs.slice(start, stop - start)
     return inputs[start:stop]
+
+
+_UNHASHABLE = "<unhashable>"
+
+
+def _freeze_for_hash(value):
+    if isinstance(value, Mapping):
+        return frozenset(
+            (_freeze_for_hash(key), _freeze_for_hash(item))
+            for key, item in value.items()
+        )
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return _UNHASHABLE
+    if isinstance(value, Sequence) and not isinstance(value, str):
+        return tuple(_freeze_for_hash(item) for item in value)
+    if isinstance(value, AbstractSet):
+        return frozenset(_freeze_for_hash(item) for item in value)
+    try:
+        hash(value)
+    except TypeError:
+        return _UNHASHABLE
+    return value
 
 
 # Names that mark a string inside a nested setting, such as an HTTP header, as a
@@ -456,7 +479,11 @@ class EmbeddingFunction(BaseModel, ABC):
         return vars(self) == vars(__value)
 
     def __hash__(self) -> int:
-        return hash(frozenset(vars(self).items()))
+        values = vars(self)
+        fields = {
+            name: values[name] for name in type(self).model_fields if name in values
+        }
+        return hash(_freeze_for_hash(fields))
 
 
 class ImageEmbeddingFunction(EmbeddingFunction):
