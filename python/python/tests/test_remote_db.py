@@ -4619,6 +4619,23 @@ def test_remote_fragment_constraints_fail_before_query():
     assert query_calls == 0
 
 
+def test_remote_sync_query_limit_offset_fail_before_query():
+    query_calls = 0
+
+    def query_handler(body):
+        nonlocal query_calls
+        query_calls += 1
+        return pa.table({"id": [1]})
+
+    with query_test_table(query_handler) as table:
+        with pytest.raises(ValueError, match="limit must be an integer"):
+            table.search([1, 2, 3]).limit(True)
+        with pytest.raises(OverflowError, match="offset exceeds maximum"):
+            table.search([1, 2, 3]).offset(2**32)
+
+    assert query_calls == 0
+
+
 def test_remote_fts_count_rows_rejects_fragment_constraints():
     query_calls = 0
 
