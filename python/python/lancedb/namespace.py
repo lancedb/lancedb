@@ -137,7 +137,7 @@ def _query_to_namespace_request(
     QueryTableRequest
         The namespace QueryTableRequest
     """
-    from lancedb.query import Query
+    from lancedb.query import Query, _filter_to_sql
 
     if not isinstance(query, Query):
         raise TypeError(f"Expected Query, got {type(query)}")
@@ -238,7 +238,7 @@ def _query_to_namespace_request(
     if query.vector_column is not None:
         kwargs["vector_column"] = query.vector_column
     if query.filter is not None:
-        kwargs["filter"] = query.filter
+        kwargs["filter"] = _filter_to_sql(query.filter)
     if prefilter is not None:
         kwargs["prefilter"] = prefilter
     if full_text_query_request is not None:
