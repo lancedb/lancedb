@@ -305,6 +305,15 @@ impl FreshnessHeaders {
         track_read_version_for_generation(freshness, self.generation, version);
     }
 
+    pub(super) fn observe_write_version(self, freshness: &Mutex<FreshnessState>, version: u64) {
+        if version == 0 {
+            return;
+        }
+        self.update_if_current(freshness, |state| {
+            state.min_version = Some(state.min_version.map_or(version, |v| v.max(version)));
+        });
+    }
+
     fn observe_headers(
         self,
         freshness: &Mutex<FreshnessState>,
@@ -2082,12 +2091,7 @@ impl<S: HttpSend> RemoteTable<S> {
     /// least that version via `x-lancedb-min-version`. A returned `0` from a
     /// backward-compatible old server is ignored.
     fn track_write_version(&self, freshness_request: FreshnessHeaders, version: u64) {
-        if version == 0 {
-            return;
-        }
-        freshness_request.update_if_current(&self.freshness, |state| {
-            state.min_version = Some(state.min_version.map_or(version, |v| v.max(version)));
-        });
+        freshness_request.observe_write_version(&self.freshness, version);
     }
 
     /// Record a committed dataset version observed in a table response so
@@ -5789,6 +5793,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         input: Arc<dyn ExecutionPlan>,
         write_params: lance::dataset::WriteParams,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.check_mutable().await?;
         let overwrite = matches!(write_params.mode, lance::dataset::WriteMode::Overwrite);
         Ok(Arc::new(
             insert::RemoteWriteExec::new(
@@ -5803,7 +5808,8 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             .with_freshness(
                 self.freshness.clone(),
                 self.client.read_consistency_interval,
-            ),
+            )
+            .with_schema_cache(self.schema_cache.clone()),
         ))
     }
 }
