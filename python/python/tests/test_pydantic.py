@@ -1341,6 +1341,49 @@ def test_aliased_lance_model_reads_back_its_own_table(mem_db):
     assert item.user_id == 1
 
 
+class _Street(BaseModel):
+    street_name: str = Field(alias="streetName")
+
+
+class _Address(BaseModel):
+    zip_code: Optional[str] = Field(default=None, alias="zipCode")
+    street: Optional[_Street] = None
+
+
+class _Person(LanceModel):
+    person_id: int = Field(alias="personId")
+    home: _Address
+    work: Optional[_Address] = None
+    previous: List[_Address] = []
+    vector: Vector(2)
+
+
+_PERSON = _Person(
+    personId=1,
+    home=_Address(zipCode="12345", street=_Street(streetName="Main St")),
+    previous=[_Address(zipCode="111"), _Address(street=_Street(streetName="Old"))],
+    vector=[0.5, 0.25],
+)
+
+
+def test_aliased_nested_models_read_back_their_own_table(mem_db):
+    # Nested models are stored under field names too, like the top level.
+    tbl = mem_db.create_table("nested_aliased", schema=_Person)
+    tbl.add([_PERSON])
+    assert tbl.to_arrow()["home"].type.names == ["zip_code", "street"]
+
+    assert tbl.search([0.5, 0.25]).limit(1).to_pydantic(_Person) == [_PERSON]
+    assert tbl.search().to_pydantic(_Person) == [_PERSON]
+
+
+@pytest.mark.asyncio
+async def test_aliased_nested_models_read_back_their_own_table_async(mem_db_async):
+    tbl = await mem_db_async.create_table("nested_aliased", schema=_Person)
+    await tbl.add([_PERSON])
+
+    assert await tbl.query().to_pydantic(_Person) == [_PERSON]
+
+
 @pytest.mark.skipif(
     Version(pydantic.VERSION) < Version("2.11"),
     reason="serialize_by_alias requires pydantic>=2.11",

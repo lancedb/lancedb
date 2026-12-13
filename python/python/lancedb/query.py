@@ -16,6 +16,7 @@ from datetime import timedelta
 from enum import Enum
 from itertools import islice
 from operator import index as _as_index
+from types import UnionType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -30,6 +31,8 @@ from typing import (
     Type,
     TypeVar,
     Union,
+    get_args,
+    get_origin,
     runtime_checkable,
 )
 
@@ -234,17 +237,26 @@ def _table_to_rows(table: pa.Table) -> List[dict]:
 def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:
     """Build ``model`` instances from result rows.
 
-    A table created from a LanceModel stores each field under its name. Use a
-    flat validation alias for a stored value when no supplied alias resolves.
+    A table created from a LanceModel stores each field under its name, and so
+    does every nested model inside it. Use a flat validation alias for a stored
+    value when no supplied alias resolves.
     """
+    renames_by_model = {}
+    for row in rows:
+        _apply_alias_fallbacks(model, row, renames_by_model)
+    return [model(**row) for row in rows]
+
+
+def _alias_renames(model: type[pydantic.BaseModel]) -> dict:
+    """The flat aliases each field of ``model`` can be read under, by field name."""
     if model.model_config.get("validate_by_alias", True) is False:
         # Name-only validation: pydantic reads field names and ignores aliases.
-        return [model(**row) for row in rows]
+        return {}
     # populate_by_name is the pre-2.11 spelling; an explicit new flag wins.
     if model.model_config.get(
         "validate_by_name", model.model_config.get("populate_by_name", False)
     ):
-        return [model(**row) for row in rows]
+        return {}
 
     aliases = {
         name: _alias_choices(field.validation_alias or field.alias)
@@ -275,24 +287,66 @@ def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:
                 break
             targets.append((target, index))
         if targets:
-            renames[name] = targets
+            renames[name] = (choices, targets)
+    return renames
 
-    for row in rows:
-        for name, targets in renames.items():
-            choices = aliases[name]
-            if name not in row or any(
-                _has_alias_value(alias, row) for alias in choices
-            ):
+
+def _apply_alias_fallbacks(
+    model: type[pydantic.BaseModel], row: dict, renames_by_model: dict
+) -> None:
+    for name, field in model.model_fields.items():
+        if name in row:
+            _apply_nested_alias_fallbacks(field.annotation, row[name], renames_by_model)
+
+    if model not in renames_by_model:
+        renames_by_model[model] = _alias_renames(model)
+    for name, (choices, targets) in renames_by_model[model].items():
+        if name not in row or any(_has_alias_value(alias, row) for alias in choices):
+            continue
+        for target, index in targets:
+            candidate = {target: row[name]}
+            # Adding a flat alias can make an earlier path under the same
+            # root point inside the stored value instead of to the value.
+            if any(_has_alias_value(alias, candidate) for alias in choices[:index]):
                 continue
-            for target, index in targets:
-                candidate = {target: row[name]}
-                # Adding a flat alias can make an earlier path under the same
-                # root point inside the stored value instead of to the value.
-                if any(_has_alias_value(alias, candidate) for alias in choices[:index]):
-                    continue
-                row[target] = row.pop(name)
-                break
-    return [model(**row) for row in rows]
+            row[target] = row.pop(name)
+            break
+
+
+def _apply_nested_alias_fallbacks(
+    annotation: Any, value: Any, renames_by_model: dict
+) -> None:
+    """Apply alias fallbacks to the nested model values stored in ``value``."""
+    from .pydantic import _resolve_named_type
+
+    if value is None:
+        return
+    tp = _resolve_named_type(annotation)
+    origin = get_origin(tp)
+    args = get_args(tp)
+    if origin is None:
+        if (
+            inspect.isclass(tp)
+            and issubclass(tp, pydantic.BaseModel)
+            and isinstance(value, dict)
+        ):
+            _apply_alias_fallbacks(tp, value, renames_by_model)
+        return
+    if origin is Annotated:
+        _apply_nested_alias_fallbacks(args[0], value, renames_by_model)
+    elif origin is Union or origin is UnionType:
+        members = [arg for arg in args if arg is not type(None)]
+        # With several candidates the stored value does not say which one it is.
+        if len(members) == 1:
+            _apply_nested_alias_fallbacks(members[0], value, renames_by_model)
+    elif not isinstance(value, list) or not args:
+        return
+    elif origin is tuple and not (len(args) == 2 and args[1] is Ellipsis):
+        for item_type, item in zip(args, value):
+            _apply_nested_alias_fallbacks(item_type, item, renames_by_model)
+    elif inspect.isclass(origin) and issubclass(origin, AbcIterable):
+        for item in value:
+            _apply_nested_alias_fallbacks(args[0], item, renames_by_model)
 
 
 AnalyzePlanDistributedMetrics = Literal["aggregate", "per_worker", "full"]
