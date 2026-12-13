@@ -2700,6 +2700,54 @@ def test_namespace_pushdown_vector_shape_and_dtype_parity(tmp_path):
         assert ns.requests[-1].vector.single_vector == expected_single
 
 
+def test_query_table_pushdown_lowers_expr_column_projections(tmp_path):
+    from lancedb.expr import col
+
+    lancedb.connect(tmp_path).create_table("t", data=[{"id": 1, "x": 10}])
+    expected = pa.table({"doubled": [20], "raw": [1]})
+    requests = []
+
+    class ExprProjectionNamespace(LanceNamespace):
+        def namespace_id(self):
+            return f"expr-proj:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            requests.append(request)
+            return _ipc_file(expected)
+
+    table = LanceNamespaceDBConnection(
+        ExprProjectionNamespace(), namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t")
+
+    result = (
+        table.search()
+        .select({"doubled": col("x") * 2, "raw": "id"})
+        .limit(1)
+        .to_arrow()
+    )
+    assert result.equals(expected)
+    assert len(requests) == 1
+    assert requests[0].columns is not None
+    assert requests[0].columns.column_aliases == {
+        "doubled": (col("x") * 2).to_sql(),
+        "raw": "id",
+    }
+
+    # Tuple-pair projections should lower Expr values identically.
+    tuple_req = _query_to_namespace_request(
+        ["t"],
+        Query(columns=[("doubled", col("x") * 2), ("raw", "id")]),
+    )
+    assert tuple_req.columns is not None
+    assert tuple_req.columns.column_aliases == {
+        "doubled": (col("x") * 2).to_sql(),
+        "raw": "id",
+    }
+
+
 def test_query_table_pushdown_serializes_structured_fts_queries(tmp_path):
     from lancedb.index import FTS
     from lancedb.query import (
@@ -2796,6 +2844,8 @@ def test_query_table_pushdown_serializes_structured_fts_queries(tmp_path):
     for unsupported in (
         CombinedFieldsQuery("hello", ["title", "body"]),
         BooleanQuery([(Occur.MUST, CombinedFieldsQuery("hello", ["title", "body"]))]),
+        MatchQuery("hellp", "title", fuzziness=None),
+        BooleanQuery([(Occur.MUST, MatchQuery("hellp", "title", fuzziness=None))]),
         MatchQuery("hello", "title", document_granularity=DocumentGranularity.ROW),
         PhraseQuery(
             "hello world", "title", document_granularity=DocumentGranularity.ROW
@@ -2815,3 +2865,73 @@ def test_query_table_pushdown_serializes_structured_fts_queries(tmp_path):
     )
     assert len(requests) == before
     assert local_result["id"].to_pylist() == [1]
+
+    # Automatic fuzziness (fuzziness=None) falls back locally and preserves typo hits.
+    fuzzy_result = (
+        table.search(MatchQuery("hellp", "title", fuzziness=None)).limit(5).to_arrow()
+    )
+    assert len(requests) == before
+    assert fuzzy_result["id"].to_pylist() == [1]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["combined_fields", "auto_fuzziness", "document_granularity"],
+)
+def test_namespace_hybrid_fts_fallback_keeps_consistent_snapshot(tmp_path, case):
+    pytest.importorskip("lance.namespace")
+    from lance.namespace import DirectoryNamespace
+    from lancedb.index import FTS
+    from lancedb.query import CombinedFieldsQuery, DocumentGranularity, MatchQuery
+
+    if case == "combined_fields":
+        fts_query = CombinedFieldsQuery("hello", ["title", "body"])
+    elif case == "auto_fuzziness":
+        fts_query = MatchQuery("hellp", "title", fuzziness=None)
+    else:
+        fts_query = MatchQuery(
+            "hello", "title", document_granularity=DocumentGranularity.ROW
+        )
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "t", [{"id": 1, "vector": [0.0, 0.0], "title": "hello", "body": "world"}]
+    )
+    table.create_index("title", config=FTS())
+    table.create_index("body", config=FTS())
+    backend = DirectoryNamespace(root=str(tmp_path), manifest_enabled="false")
+    pushdown_calls = 0
+
+    class HybridFallbackNamespace(LanceNamespace):
+        def namespace_id(self):
+            return f"hybrid-fallback:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            nonlocal pushdown_calls
+            pushdown_calls += 1
+            return backend.query_table(request).data
+
+    pushed = LanceNamespaceDBConnection(
+        HybridFallbackNamespace(),
+        namespace_client_pushdown_operations=["QueryTable"],
+    ).open_table("t")
+    assert pushed.count_rows() == 1
+
+    db.create_table(
+        "t",
+        [{"id": 2, "vector": [0.0, 0.0], "title": "other", "body": "new"}],
+        mode="overwrite",
+    )
+
+    result = (
+        pushed.search(query_type="hybrid")
+        .vector([0.0, 0.0])
+        .text(fts_query)
+        .limit(10)
+        .to_arrow()
+    )
+    assert pushdown_calls == 0
+    assert set(result["id"].to_pylist()) == {1}

@@ -1553,16 +1553,27 @@ async fn execute_namespace_query(
 fn unsupported_namespace_fts_feature(query: &FtsQuery) -> Option<&'static str> {
     match query {
         FtsQuery::CombinedFields(_) => Some("CombinedFieldsQuery"),
-        FtsQuery::Match(match_query) => match_query
-            .document_granularity
-            .map(|_| "document_granularity"),
+        FtsQuery::Match(match_query) => {
+            if match_query.document_granularity.is_some() {
+                Some("document_granularity")
+            } else if match_query.fuzziness.is_none() {
+                Some("automatic fuzziness")
+            } else {
+                None
+            }
+        }
         FtsQuery::Phrase(phrase_query) => phrase_query
             .document_granularity
             .map(|_| "document_granularity"),
-        FtsQuery::MultiMatch(multi_match) => multi_match
-            .match_queries
-            .iter()
-            .find_map(|q| q.document_granularity.map(|_| "document_granularity")),
+        FtsQuery::MultiMatch(multi_match) => multi_match.match_queries.iter().find_map(|q| {
+            if q.document_granularity.is_some() {
+                Some("document_granularity")
+            } else if q.fuzziness.is_none() {
+                Some("automatic fuzziness")
+            } else {
+                None
+            }
+        }),
         FtsQuery::Boost(boost) => unsupported_namespace_fts_feature(&boost.positive)
             .or_else(|| unsupported_namespace_fts_feature(&boost.negative)),
         FtsQuery::Boolean(boolean) => boolean
@@ -2317,6 +2328,11 @@ mod tests {
         .unwrap();
         let nested_combined =
             BooleanQuery::new([(Occur::Must, FtsQuery::CombinedFields(combined.clone()))]);
+        let match_auto_fuzz = MatchQuery::new("hellp".to_string())
+            .with_column(Some("title".to_string()))
+            .with_fuzziness(None);
+        let nested_auto_fuzz =
+            BooleanQuery::new([(Occur::Must, FtsQuery::Match(match_auto_fuzz.clone()))]);
         let match_granularity = MatchQuery::new("hello".to_string())
             .with_column(Some("title".to_string()))
             .with_document_granularity(DocumentGranularity::Row);
@@ -2327,6 +2343,8 @@ mod tests {
         for (fts_query, expected_feature) in [
             (FtsQuery::CombinedFields(combined), "CombinedFieldsQuery"),
             (FtsQuery::Boolean(nested_combined), "CombinedFieldsQuery"),
+            (FtsQuery::Match(match_auto_fuzz), "automatic fuzziness"),
+            (FtsQuery::Boolean(nested_auto_fuzz), "automatic fuzziness"),
             (FtsQuery::Match(match_granularity), "document_granularity"),
             (FtsQuery::Phrase(phrase_granularity), "document_granularity"),
         ] {

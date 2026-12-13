@@ -141,6 +141,7 @@ pub(crate) async fn execute_declare(
     use lance::dataset::mem_wal::DatasetMemWalExt;
 
     crate::require_experimental_functions()?;
+    table.dataset.ensure_mutable()?;
 
     // An RTE write spec keeps visible rows in tiers refresh cannot reach;
     // checked against latest committed state, not this handle's snapshot.
@@ -1763,5 +1764,62 @@ mod tests {
         assert!(schema.field_with_name("my col").is_err());
         assert!(schema.field_with_name("my_col").is_err());
         assert!(schema.field_with_name("x").is_ok());
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn declare_computed_columns_rejects_checked_out_table_without_unpinning() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let table = conn
+            .create_table("t", record_batch!(("x", Int32, [1, 2])).unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let v1 = table.version().await.unwrap();
+        table
+            .add(record_batch!(("x", Int32, [3, 4])).unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let v2 = table.version().await.unwrap();
+        assert!(v2 > v1);
+
+        table.checkout(v1).await.unwrap();
+        assert_eq!(table.version().await.unwrap(), v1);
+
+        let err = table
+            .add_columns()
+            .computed("doubled", "x * 2")
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("specific version is checked out")),
+            "expected time-travel mutability error, got {err:?}"
+        );
+        // Handle must remain pinned at v1 and must not have committed a new version.
+        assert_eq!(table.version().await.unwrap(), v1);
+        assert!(
+            table
+                .schema()
+                .await
+                .unwrap()
+                .field_with_name("doubled")
+                .is_err()
+        );
+
+        table.checkout_latest().await.unwrap();
+        assert_eq!(table.version().await.unwrap(), v2);
+        assert!(
+            table
+                .schema()
+                .await
+                .unwrap()
+                .field_with_name("doubled")
+                .is_err()
+        );
     }
 }

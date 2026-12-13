@@ -1921,7 +1921,13 @@ def _unsupported_namespace_fts_feature(query: FullTextQuery) -> Optional[str]:
     """
     if isinstance(query, CombinedFieldsQuery):
         return "CombinedFieldsQuery"
-    if isinstance(query, (MatchQuery, PhraseQuery)):
+    if isinstance(query, MatchQuery):
+        if query.document_granularity is not None:
+            return "document_granularity"
+        if query.fuzziness is None:
+            return "automatic fuzziness"
+        return None
+    if isinstance(query, PhraseQuery):
         if query.document_granularity is not None:
             return "document_granularity"
         return None
@@ -5964,6 +5970,11 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             # for execution, so both legs can use standard namespace routing.
             if self._wand_factor != 1.0:
                 self._vector_query._force_local_namespace_execution()
+        if (
+            isinstance(self._fts_query._query, FullTextQuery)
+            and _unsupported_namespace_fts_feature(self._fts_query._query) is not None
+        ):
+            self._vector_query._force_local_namespace_execution()
         if self._distance_type:
             self._vector_query.metric(self._distance_type)
         if self._nprobes is not None:
@@ -8327,14 +8338,7 @@ class AsyncVectorQuery(
     ) -> pa.Table:
         self._ensure_scan_memory_bounds_supported()
         await self._check_rrf_vector_query(schema=schema)
-        if self._force_local_namespace and self._table is not None:
-            # Preserve local execution for the vector leg so it uses the same
-            # embedded table snapshot as the FTS leg.
-            query = self.to_query_object()
-            query._force_local_namespace = True
-            results = await self._table._execute_arrow(query, timeout=timeout)
-        else:
-            results = await super()._execute_eager(timeout=timeout, schema=schema)
+        results = await super()._execute_eager(timeout=timeout, schema=schema)
         if self._reranker:
             source = results
             results = self._reranker.rerank_vector(self._query_string, results)
@@ -8560,11 +8564,16 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             AsyncVectorQuery(self._inner.to_vector_query(), self._table)
         )
 
-        # A non-default wand_factor forces the FTS leg to execute locally.
-        # Force the vector leg local as well so both legs use the same
-        # embedded table handle and snapshot. The default factor (1.0)
-        # does not require local execution.
-        if self.get_wand_factor() is not None and self.get_wand_factor() != 1.0:
+        # A non-default wand_factor or an FTS feature unsupported by namespace
+        # QueryTable forces the FTS leg to execute locally. Force the vector leg
+        # local as well so both legs use the same embedded table handle and
+        # snapshot. The default wand_factor (1.0) does not require local execution.
+        fts_inner = fts_query.to_query_object().full_text_query
+        if (self.get_wand_factor() is not None and self.get_wand_factor() != 1.0) or (
+            fts_inner is not None
+            and isinstance(fts_inner.query, FullTextQuery)
+            and _unsupported_namespace_fts_feature(fts_inner.query) is not None
+        ):
             vec_query._force_local_namespace_execution()
 
         # Only one of the two sub-queries carries the limit when it was never
