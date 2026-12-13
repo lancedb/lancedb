@@ -3297,7 +3297,7 @@ class LanceQueryBuilder(ABC):
             return blob_v2_projection_sources(schema, self._columns), schema
         return self._validated_blob_sources(blob_mode, schema), schema
 
-    def _prepare_ranked_batch_execution(
+    def _prepare_batch_execution(
         self, blob_mode: BlobMode
     ) -> tuple[Self, dict[str, str], Optional[pa.Schema]]:
         validate_blob_mode(blob_mode)
@@ -3308,7 +3308,7 @@ class LanceQueryBuilder(ABC):
         if (
             blob_mode == "bytes"
             and not _is_remote_query_table(table)
-            and blob_v2_projection_sources(schema, query._columns)
+            and blob_projection_sources(schema, query._columns, include_legacy=True)
             and _supports_blob_fetch(
                 table._table, getattr(table, "_pushdown_operations", ())
             )
@@ -4496,8 +4496,8 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         """
         batch_size = _normalize_ranked_batch_size(batch_size)
         self._reject_paginated_terminal()
-        blob_sources, schema = self._prepare_blob_execution(blob_mode)
-        return self._to_batches_prepared(
+        builder, blob_sources, schema = self._prepare_batch_execution(blob_mode)
+        return builder._to_batches_prepared(
             batch_size=batch_size,
             timeout=timeout,
             blob_mode=blob_mode,
@@ -4867,7 +4867,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         """
         batch_size = _normalize_ranked_batch_size(batch_size)
         self._reject_paginated_terminal()
-        builder, sources, schema = self._prepare_ranked_batch_execution(blob_mode)
+        builder, sources, schema = self._prepare_batch_execution(blob_mode)
         builder._table._ensure_no_legacy_fts_index()
         builder._ensure_fragment_constraints_supported("to_batches()")
         if builder._reranker is not None:
@@ -5082,8 +5082,8 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
         blob_mode: BlobMode = "lazy",
     ) -> pa.RecordBatchReader:
         self._reject_paginated_terminal()
-        blob_sources, schema = self._prepare_blob_execution(blob_mode)
-        return self._to_batches_prepared(
+        builder, blob_sources, schema = self._prepare_batch_execution(blob_mode)
+        return builder._to_batches_prepared(
             batch_size=batch_size,
             timeout=timeout,
             blob_mode=blob_mode,
@@ -5364,7 +5364,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
                 return pinned, results, sources, pinned_schema
 
         if for_batches:
-            builder, sources, schema = self._prepare_ranked_batch_execution(blob_mode)
+            builder, sources, schema = self._prepare_batch_execution(blob_mode)
         else:
             builder = self
             sources, schema = self._prepare_blob_execution(blob_mode, schema=schema)
