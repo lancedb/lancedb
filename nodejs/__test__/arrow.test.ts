@@ -955,6 +955,83 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       }
     });
 
+    // Arrow's Bool builder stores every string, "true" included, as false.
+    it("rejects a string given for a boolean", async function () {
+      const item = (type: unknown) => new Field("item", type, true);
+      const schema = new Schema([
+        new Field("flag", new Bool(), true),
+        new Field("flags", new List(item(new Bool())), true),
+        new Field(
+          "info",
+          new Struct([new Field("flag", new Bool(), true)]),
+          true,
+        ),
+        new Field(
+          "byName",
+          new Map_(
+            new Field(
+              "entries",
+              new Struct([
+                new Field("key", new Utf8(), false),
+                new Field("value", new Bool(), true),
+              ]),
+              false,
+            ),
+            true,
+          ),
+          true,
+        ),
+      ]);
+
+      const valid = makeArrowTable(
+        [
+          {
+            flag: true,
+            flags: [false, null, true],
+            info: { flag: false },
+            byName: new Map([["a", true]]),
+          },
+          { flag: null, flags: null, info: null, byName: null },
+        ],
+        { schema },
+      );
+      expect(valid.getChild("flag")?.toArray()).toEqual([true, null]);
+      expect(valid.getChild("flags")?.get(0)?.toArray()).toEqual([
+        false,
+        null,
+        true,
+      ]);
+      expect(valid.getChild("info")?.get(0)?.toJSON()).toEqual({
+        flag: false,
+      });
+      expect(valid.getChild("byName")?.get(0)?.toJSON()).toEqual({ a: true });
+
+      for (const [row, message] of [
+        [
+          { flag: "true" },
+          `Expected a boolean for column 'flag' but found string "true" at row 0`,
+        ],
+        [
+          { flag: "false" },
+          `Expected a boolean for column 'flag' but found string "false" at row 0`,
+        ],
+        [
+          { flags: [true, "true"] },
+          `Expected a boolean for column 'flags' but found string "true" at row 0`,
+        ],
+        [
+          { info: { flag: "yes" } },
+          `Expected a boolean for column 'info.flag' but found string "yes" at row 0`,
+        ],
+        [
+          { byName: new Map([["a", "no"]]) },
+          `Expected a boolean for column 'byName' but found string "no" at row 0`,
+        ],
+      ] as const) {
+        expect(() => makeArrowTable([row], { schema })).toThrow(message);
+      }
+    });
+
     it("will infer FixedSizeList<Uint8> from Uint8Array values", async function () {
       const table = makeArrowTable([
         { id: "a", vector: new Uint8Array([1, 2, 3]) },
