@@ -18,6 +18,11 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 from lance_namespace.errors import NamespaceNotEmptyError, TableNotFoundError
+from lancedb.namespace_utils import (
+    _normalize_create_namespace_mode,
+    _normalize_drop_namespace_behavior,
+    _normalize_drop_namespace_mode,
+)
 from lancedb.pydantic import LanceModel, Vector
 
 
@@ -1374,6 +1379,69 @@ def test_drop_namespace_invalid_behavior_raises(tmp_path):
     db.create_namespace(["child"])
     with pytest.raises(ValueError, match="Invalid drop namespace behavior"):
         db.drop_namespace(["child"], behavior="frobnicate")
+
+
+@pytest.mark.parametrize(
+    ("normalizer", "value", "expected"),
+    [
+        (_normalize_create_namespace_mode, "CrEaTe", "create"),
+        (_normalize_drop_namespace_mode, "sKiP", "SKIP"),
+        (_normalize_drop_namespace_behavior, "cAsCaDe", "CASCADE"),
+    ],
+)
+def test_namespace_normalizers_are_case_insensitive(normalizer, value, expected):
+    assert normalizer(value) == expected
+
+
+@pytest.mark.parametrize(
+    "normalizer",
+    [
+        _normalize_create_namespace_mode,
+        _normalize_drop_namespace_mode,
+        _normalize_drop_namespace_behavior,
+    ],
+)
+def test_namespace_normalizers_allow_none(normalizer):
+    assert normalizer(None) is None
+
+
+@pytest.mark.parametrize(
+    ("normalizer", "message"),
+    [
+        (_normalize_create_namespace_mode, "Invalid create namespace mode"),
+        (_normalize_drop_namespace_mode, "Invalid drop namespace mode"),
+        (_normalize_drop_namespace_behavior, "Invalid drop namespace behavior"),
+    ],
+)
+def test_namespace_normalizers_reject_invalid_strings(normalizer, message):
+    with pytest.raises(ValueError, match=message):
+        normalizer("frobnicate")
+
+
+@pytest.mark.parametrize(
+    ("normalizer", "parameter"),
+    [
+        (_normalize_create_namespace_mode, "mode"),
+        (_normalize_drop_namespace_mode, "mode"),
+        (_normalize_drop_namespace_behavior, "behavior"),
+    ],
+)
+def test_namespace_normalizers_reject_non_strings(normalizer, parameter):
+    with pytest.raises(TypeError, match=rf"{parameter} must be a str or None, got int"):
+        normalizer(1)
+
+
+def test_embedded_namespace_modes_reject_non_strings(tmp_path):
+    db = lancedb.connect(tmp_path)
+
+    with pytest.raises(TypeError, match="mode must be a str or None, got int"):
+        db.create_namespace(["child"], mode=1)
+
+    db.create_namespace(["child"])
+    with pytest.raises(TypeError, match="mode must be a str or None, got int"):
+        db.drop_namespace(["child"], mode=1)
+    with pytest.raises(TypeError, match="behavior must be a str or None, got int"):
+        db.drop_namespace(["child"], behavior=1)
 
 
 def test_clone_table_latest_version(tmp_path):
