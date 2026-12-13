@@ -3215,14 +3215,10 @@ impl Table {
     /// table taking writes. Idempotent and safe on a cadence: an
     /// already-converged table costs two round trips and triggers nothing.
     ///
-    /// **No deadline, and the caller owns that.** It returns when the target
-    /// SSTables are gone, propagates a terminal server fault, and
-    /// otherwise waits however long the server takes. A slow table and a
-    /// stuck one are the same picture from here: the compactor pool is shared
-    /// across every table on the node, so a checkpoint queued behind
-    /// unrelated work is indistinguishable from one that is merging. Wrap
-    /// this in `tokio::time::timeout` for a wall-clock bound; abandoning it
-    /// partway costs nothing.
+    /// A supporting Enterprise server reports repeated terminal compaction
+    /// failures for a pending target. Queued jobs, index catch-up and servers
+    /// without failure evidence continue polling. Wrap this in
+    /// `tokio::time::timeout` if you need a wall-clock bound.
     ///
     /// # Example
     ///
@@ -3275,8 +3271,8 @@ impl Table {
     /// WAL off there is no manifest to report and a struct of zeros would
     /// read as measurements.
     ///
-    /// Do not build a checkpoint's termination on this: the completion
-    /// predicate lives in the `flush` and `compact` responses.
+    /// Use [`Table::checkpoint_rte`] to wait for a fixed set of SSTables to
+    /// drain and receive supported compaction diagnostics.
     pub async fn get_rte_stats(&self, include_sstable_rows: bool) -> Result<Option<RTEStats>> {
         self.inner.get_rte_stats(include_sstable_rows).await
     }
