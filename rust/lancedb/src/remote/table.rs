@@ -857,6 +857,13 @@ impl<S: HttpSend> RemoteTable<S> {
                     .into(),
             });
         }
+        if let Some(wait_timeout) = index.wait_timeout
+            && wait_timeout > MAX_WAIT
+        {
+            return Err(Error::InvalidInput {
+                message: format!("timeout must be less than {:?}", MAX_WAIT),
+            });
+        }
         let mut request = self
             .client
             .post(&format!("/v1/table/{}/create_index/", self.identifier));
@@ -999,11 +1006,6 @@ impl<S: HttpSend> RemoteTable<S> {
 
         if let Some(wait_timeout) = index.wait_timeout {
             if let Some(job_id) = &job_id {
-                if wait_timeout > MAX_WAIT {
-                    return Err(Error::InvalidInput {
-                        message: format!("timeout must be less than {:?}", MAX_WAIT),
-                    });
-                }
                 // An older same-named index may still be ready while its
                 // replacement is building. Wait for this submission instead.
                 tokio::time::timeout(wait_timeout, self.index_job(job_id.clone()).wait())
@@ -11350,6 +11352,33 @@ mod tests {
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(indices.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_create_index_wait_timeout_exceeding_maximum_sends_no_http() {
+        let table = Table::new_with_handler::<&str>("my_table", |request| {
+            panic!(
+                "wait_timeout exceeding MAX_WAIT must fail before HTTP, got: {}",
+                request.url().path()
+            )
+        });
+        let too_long = Duration::from_secs(2 * 60 * 60 + 1);
+
+        let sync_err = table
+            .create_index(&["a"], Index::BTree(Default::default()))
+            .wait_timeout(too_long)
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(matches!(sync_err, Error::InvalidInput { .. }));
+
+        let async_err = table
+            .create_index(&["a"], Index::BTree(Default::default()))
+            .wait_timeout(too_long)
+            .execute_async()
+            .await
+            .unwrap_err();
+        assert!(matches!(async_err, Error::InvalidInput { .. }));
     }
 
     /// Servers that return no job id (e.g. an empty create-index response)
