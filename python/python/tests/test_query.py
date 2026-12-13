@@ -8,6 +8,7 @@ from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 import random
+import warnings
 
 import lancedb
 from lancedb.arrow import AsyncRecordBatchReader
@@ -2181,6 +2182,7 @@ async def check_query(
             "{} exceeds maximum supported value (4294967295)",
         ),
         (1e20, OverflowError, "{} exceeds maximum supported value (4294967295)"),
+        (1e30, OverflowError, "{} exceeds maximum supported value (4294967295)"),
         ("3", TypeError, "{} must be an integer, got str"),
         (Decimal("2.5"), ValueError, "{} must be a whole number, got Decimal('2.5')"),
         (2**32, OverflowError, "{} exceeds maximum supported value (4294967295)"),
@@ -2198,6 +2200,29 @@ def test_sync_query_limit_offset_validation(method, value, error, message):
     assert str(exc_info.value) == message.format(method)
 
     assert query.limit(1)._limit == 1
+
+
+@pytest.mark.parametrize("method", ["limit", "offset"])
+def test_sync_query_limit_offset_rejects_float32_above_u32(method):
+    query = LanceEmptyQueryBuilder(mock.Mock())
+
+    with pytest.raises(
+        OverflowError, match=f"{method} exceeds maximum supported value"
+    ):
+        getattr(query, method)(np.float32(2**32))
+
+
+@pytest.mark.parametrize("method", ["limit", "offset"])
+def test_sync_query_limit_offset_accepts_float16_without_warning(method):
+    query = LanceEmptyQueryBuilder(mock.Mock())
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert getattr(query, method)(np.float16(3)) is query
+
+    stored = getattr(query, f"_{method}")
+    assert type(stored) is int
+    assert stored == 3
 
 
 @pytest.mark.parametrize("method", ["limit", "offset"])

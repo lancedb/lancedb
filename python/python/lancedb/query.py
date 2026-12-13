@@ -1260,12 +1260,26 @@ def _normalize_sync_query_window(value: Union[int, float], name: str) -> int:
     if non_positive:
         # The caller maps every value <= 0 to its legacy meaning.
         return value
-    if value > _U32_MAX:
-        raise OverflowError(f"{name} exceeds maximum supported value ({_U32_MAX})")
     try:
-        return _SYNC_QUERY_INT.validate_python(value)
-    except pydantic.ValidationError:
-        raise ValueError(f"{name} must be a whole number, got {value!r}") from None
+        normalized = _SYNC_QUERY_INT.validate_python(value)
+    except pydantic.ValidationError as error:
+        error_types = {detail["type"] for detail in error.errors()}
+        if "int_parsing_size" in error_types:
+            # Pydantic rejects some whole-number floats before returning an int.
+            normalized = int(value)
+        else:
+            try:
+                positive_infinity = math.isinf(value) and value > 0
+            except (TypeError, ValueError):
+                positive_infinity = False
+            if positive_infinity:
+                raise OverflowError(
+                    f"{name} exceeds maximum supported value ({_U32_MAX})"
+                ) from None
+            raise ValueError(f"{name} must be a whole number, got {value!r}") from None
+    if normalized > _U32_MAX:
+        raise OverflowError(f"{name} exceeds maximum supported value ({_U32_MAX})")
+    return normalized
 
 
 def _has_scan_memory_bounds(
