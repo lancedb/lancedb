@@ -1309,9 +1309,10 @@ async def test_list_versions_timestamp_precision():
     table = table_module.AsyncTable(FakeInner())
     versions = await table.list_versions()
 
-    expected = datetime.fromtimestamp(ts_nanos // 1_000_000_000)
+    expected = datetime.fromtimestamp(ts_nanos // 1_000_000_000, tz=timezone.utc)
     assert versions[0]["timestamp"] == expected + timedelta(microseconds=274000)
     assert versions[0]["timestamp"].microsecond == 274000
+    assert versions[0]["timestamp"].tzinfo == timezone.utc
 
 
 def test_list_versions_timestamp_precision_sync(mem_db: DBConnection):
@@ -1327,9 +1328,10 @@ def test_list_versions_timestamp_precision_sync(mem_db: DBConnection):
     table._table = table_module.AsyncTable(FakeInner())
     versions = table.list_versions()
 
-    expected = datetime.fromtimestamp(ts_nanos // 1_000_000_000)
+    expected = datetime.fromtimestamp(ts_nanos // 1_000_000_000, tz=timezone.utc)
     assert versions[0]["timestamp"] == expected + timedelta(microseconds=274000)
     assert versions[0]["timestamp"].microsecond == 274000
+    assert versions[0]["timestamp"].tzinfo == timezone.utc
 
 
 def test_list_versions_timestamp_precision_remote():
@@ -1348,9 +1350,10 @@ def test_list_versions_timestamp_precision_remote():
     table = RemoteTable(table_module.AsyncTable(FakeInner()), "dev")
     versions = table.list_versions()
 
-    expected = datetime.fromtimestamp(ts_nanos // 1_000_000_000)
+    expected = datetime.fromtimestamp(ts_nanos // 1_000_000_000, tz=timezone.utc)
     assert versions[0]["timestamp"] == expected + timedelta(microseconds=274000)
     assert versions[0]["timestamp"].microsecond == 274000
+    assert versions[0]["timestamp"].tzinfo == timezone.utc
 
 
 def test_lance_table_is_picklable(tmp_db: DBConnection):

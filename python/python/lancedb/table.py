@@ -12365,9 +12365,9 @@ class AsyncTable:
             # Use integer math: float division on ~1e18 nanosecond
             # values loses sub-millisecond precision.
             seconds, nanos = divmod(v["timestamp"], 1_000_000_000)
-            v["timestamp"] = datetime.fromtimestamp(seconds) + timedelta(
-                microseconds=nanos // 1000
-            )
+            v["timestamp"] = datetime.fromtimestamp(
+                seconds, tz=timezone.utc
+            ) + timedelta(microseconds=nanos // 1000)
 
         return versions
 
