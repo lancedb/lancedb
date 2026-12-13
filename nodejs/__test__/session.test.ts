@@ -99,10 +99,7 @@ describe("Session", () => {
     const initialCacheSize = session.sizeBytes();
     const initialCacheItems = session.approxNumItems();
 
-    const db = await connect(
-      tmpDir.name,
-      session as unknown as Parameters<typeof connect>[1],
-    );
+    const db = await connect(tmpDir.name, session);
     const table = await db.createTable("test_second_arg", [
       { id: 1, text: "a" },
     ]);
@@ -110,5 +107,27 @@ describe("Session", () => {
 
     expect(session.sizeBytes()).toBeGreaterThan(initialCacheSize);
     expect(session.approxNumItems()).toBeGreaterThan(initialCacheItems);
+  });
+
+  it("should preserve prototype storageOptions getter when positional session is passed", async () => {
+    const session = new Session(BigInt(1024 * 1024), BigInt(512 * 1024));
+    const initialCacheSize = session.sizeBytes();
+    let getterCalls = 0;
+
+    class OptionsWithGetter {
+      get storageOptions(): Record<string, string> {
+        getterCalls += 1;
+        return { timeout: "60s" };
+      }
+    }
+
+    const db = await connect(tmpDir.name, new OptionsWithGetter(), session);
+    const table = await db.createTable("test_getter_opts", [
+      { id: 1, text: "a" },
+    ]);
+    await table.query().toArray();
+
+    expect(getterCalls).toBe(1);
+    expect(session.sizeBytes()).toBeGreaterThan(initialCacheSize);
   });
 });
