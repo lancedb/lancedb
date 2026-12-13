@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+from types import SimpleNamespace
+
 import pyarrow as pa
 import pyarrow.compute as pc
+import pytest
 
 import lancedb
-from lancedb.integrations.pyarrow import PyarrowDatasetAdapter
+from lancedb.integrations.pyarrow import PyarrowDatasetAdapter, PyarrowScannerAdapter
 
 
 def test_dataset_adapter(tmp_path):
@@ -84,9 +87,63 @@ def test_dataset_adapter_head_zero(tmp_path):
         assert result.schema == scanner.head(1).schema
 
 
-def test_dataset_adapter_readahead_forwarding_and_validation(tmp_path, monkeypatch):
-    import pytest
+def test_dataset_adapter_expression_head_zero_does_not_consume_batches():
+    schema = pa.schema({"x": pa.int64()})
+    reads = []
 
+    def batches():
+        for i in range(64):
+            reads.append(i)
+            yield pa.record_batch([[i]], schema=schema)
+
+    class Query:
+        def limit(self, _):
+            return self
+
+        def to_batches(self, **_):
+            return pa.RecordBatchReader.from_batches(schema, batches())
+
+    table = SimpleNamespace(
+        search=Query,
+        _table=SimpleNamespace(_inner=SimpleNamespace(_is_native=lambda: True)),
+    )
+    scanner = PyarrowScannerAdapter(table, filter=pc.field("x") < 0)
+
+    assert scanner.head(0).schema == schema
+    assert reads == []
+
+    for columns, filt in [
+        (["missing"], pc.field("x") < 0),
+        (None, pc.field("missing") < 0),
+    ]:
+        with pytest.raises(pa.ArrowInvalid) as head_one_error:
+            PyarrowScannerAdapter(table, columns=columns, filter=filt).head(1)
+        with pytest.raises(pa.ArrowInvalid) as head_zero_error:
+            PyarrowScannerAdapter(table, columns=columns, filter=filt).head(0)
+        assert head_zero_error.type is head_one_error.type
+
+
+@pytest.mark.parametrize("use_scanner", [False, True])
+def test_dataset_adapter_expression_head_zero_skips_filter_evaluation(
+    tmp_path, use_scanner
+):
+    # PyArrow returns the projected empty table without evaluating the filter,
+    # so a value the filter cannot cast must not break a schema probe.
+    data = pa.table({"raw": ["bad"], "id": [1]})
+    tbl = lancedb.connect(tmp_path).create_table("test", data)
+    filt = pc.field("raw").cast(pa.int64()) > 0
+
+    def probe(dataset):
+        if use_scanner:
+            return dataset.scanner(columns=["id"], filter=filt).head(0)
+        return dataset.head(0, columns=["id"], filter=filt)
+
+    expected = probe(pa.dataset.dataset(data))
+    assert expected.equals(data.select(["id"]).slice(0, 0))
+    assert probe(PyarrowDatasetAdapter(tbl)).equals(expected)
+
+
+def test_dataset_adapter_readahead_forwarding_and_validation(tmp_path, monkeypatch):
     data = pa.table({"x": list(range(50)), "y": [f"row-{i}" for i in range(50)]})
     conn = lancedb.connect(tmp_path)
     tbl = conn.create_table("readahead_test", data.slice(0, 25))

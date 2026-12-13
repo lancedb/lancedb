@@ -156,6 +156,12 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
 
     def head(self, num_rows: int):
         if num_rows == 0:
+            if isinstance(self.filter, pa.compute.Expression):
+                scanner, source_reader = self._scanner_with_expression()
+                try:
+                    return scanner.projected_schema.empty_table()
+                finally:
+                    source_reader.close()
             reader = self.to_reader(limit=1)
             try:
                 return reader.schema.empty_table()
@@ -201,13 +207,11 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
             query = query.where(self.filter, prefilter=True)
         return self._to_batches_with_readahead_fallback(query)
 
-    def _to_reader_with_expression(self, *, limit: Optional[int] = None):
+    def _scanner_with_expression(self):
         # LanceDB filters are SQL strings, but engines such as DuckDB push down
         # pyarrow compute expressions.  Scan the table and apply the filter and
         # projection with pyarrow, since the filter may reference columns that
         # are not part of the projection.
-        if limit is not None and limit <= 0:
-            raise ValueError("limit must be positive")
         query = self.table.search()
         if self._is_local_native_table():
             query = query.limit(None)
@@ -223,10 +227,21 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
             from_batches_kwargs["batch_readahead"] = self.batch_readahead
         if self.fragment_readahead is not None:
             from_batches_kwargs["fragment_readahead"] = self.fragment_readahead
-        scanner = pa.dataset.Scanner.from_batches(
-            self._to_batches_with_readahead_fallback(query),
-            **from_batches_kwargs,
-        )
+        source_reader = self._to_batches_with_readahead_fallback(query)
+        try:
+            scanner = pa.dataset.Scanner.from_batches(
+                source_reader,
+                **from_batches_kwargs,
+            )
+        except Exception:
+            source_reader.close()
+            raise
+        return scanner, source_reader
+
+    def _to_reader_with_expression(self, *, limit: Optional[int] = None):
+        if limit is not None and limit <= 0:
+            raise ValueError("limit must be positive")
+        scanner, _ = self._scanner_with_expression()
         if limit is None:
             return scanner.to_reader()
         return scanner.head(limit).to_reader()
