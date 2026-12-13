@@ -3971,9 +3971,14 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         if !dry_run
             && status == StatusCode::OK
             && result.status == crate::table::CherryPickStatus::CherryPicked
-            && let (Some(freshness), Some(version)) = (target_freshness, result.main_version_after)
+            && let Some(freshness) = target_freshness
         {
-            freshness.observe_version(&self.freshness, version);
+            if freshness.is_current(&self.freshness) {
+                self.invalidate_schema_cache();
+            }
+            if let Some(version) = result.main_version_after {
+                freshness.observe_version(&self.freshness, version);
+            }
         }
         Ok(result)
     }
@@ -21084,6 +21089,80 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("2")
         );
+    }
+
+    #[tokio::test]
+    async fn test_successful_cherry_pick_invalidates_main_schema_cache() {
+        let describe_count = Arc::new(AtomicUsize::new(0));
+        let describe_count_clone = describe_count.clone();
+        let committed = Arc::new(AtomicBool::new(false));
+        let committed_clone = committed.clone();
+
+        let table = Table::new_with_handler("my_table", move |request| {
+            match request.url().path() {
+                "/v1/table/my_table/describe/" => {
+                    describe_count_clone.fetch_add(1, Ordering::SeqCst);
+                    let schema_json = if committed_clone.load(Ordering::SeqCst) {
+                        r#"{"fields": [{"name": "id", "type": {"type": "int32"}, "nullable": false}, {"name": "tag", "type": {"type": "string"}, "nullable": true}]}"#
+                    } else {
+                        r#"{"fields": [{"name": "id", "type": {"type": "int32"}, "nullable": false}]}"#
+                    };
+                    let version = if committed_clone.load(Ordering::SeqCst) {
+                        2
+                    } else {
+                        1
+                    };
+                    http::Response::builder()
+                        .status(200)
+                        .body(format!(
+                            r#"{{"version": {version}, "schema": {schema_json}}}"#
+                        ))
+                        .unwrap()
+                }
+                "/v1/table/my_table/branches/cherry_pick/" => {
+                    let body = request_body_json(&request);
+                    let dry_run = body["dry_run"].as_bool().unwrap();
+                    let status_str = if dry_run {
+                        "ready"
+                    } else {
+                        committed_clone.store(true, Ordering::SeqCst);
+                        "cherryPicked"
+                    };
+                    let mut response = serde_json::json!({
+                        "status": status_str,
+                        "diff": serde_json::from_str::<serde_json::Value>(sample_branch_diff_json())
+                            .unwrap(),
+                        "preview": { "promotedColumns": ["tag"] }
+                    });
+                    if !dry_run {
+                        response["mainVersionAfter"] = serde_json::json!(2);
+                    }
+                    http::Response::builder()
+                        .status(200)
+                        .body(response.to_string())
+                        .unwrap()
+                }
+                path => panic!("unexpected path: {path}"),
+            }
+        });
+
+        // Prime schema_cache with pre-cherry-pick schema [id].
+        let initial = table.schema().await.unwrap();
+        assert_eq!(initial.fields().len(), 1);
+        assert_eq!(describe_count.load(Ordering::SeqCst), 1);
+
+        // Dry run must leave schema_cache intact.
+        let preview = table.cherry_pick("exp", true).await.unwrap();
+        assert_eq!(preview.status, crate::table::CherryPickStatus::Ready);
+        assert_eq!(table.schema().await.unwrap().fields().len(), 1);
+        assert_eq!(describe_count.load(Ordering::SeqCst), 1);
+
+        // Committed cherry-pick must invalidate schema_cache so promoted columns appear.
+        let result = table.cherry_pick("exp", false).await.unwrap();
+        assert_eq!(result.status, crate::table::CherryPickStatus::CherryPicked);
+        let refreshed = table.schema().await.unwrap();
+        assert_eq!(describe_count.load(Ordering::SeqCst), 2);
+        assert!(refreshed.field_with_name("tag").is_ok());
     }
 
     #[tokio::test]
