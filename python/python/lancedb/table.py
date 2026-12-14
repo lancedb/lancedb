@@ -147,6 +147,7 @@ from .query import (
     Query,
 )
 from .util import (
+    _unwrap_rank1_tensor_type,
     add_note,
     fs_from_uri,
     get_uri_scheme,
@@ -1720,6 +1721,7 @@ def _sanitize_data(
 
     # This happens before the cast so we can fix vector columns with
     # incorrect lengths before they are cast to FSL.
+    declared_schema = reader.schema
     reader = _handle_bad_vectors(
         reader,
         on_bad_vectors=on_bad_vectors,
@@ -1727,6 +1729,18 @@ def _sanitize_data(
         target_schema=target_schema,
         metadata=metadata,
         overwrite_schema=overwrite_schema,
+    )
+    reader = _restore_declared_nullability(
+        reader,
+        declared_schema,
+        target_schema,
+        null_vector_columns=(
+            _vector_column_names(
+                declared_schema, target_schema, metadata, overwrite_schema
+            )
+            if on_bad_vectors == "null"
+            else ()
+        ),
     )
 
     if target_schema is None:
@@ -1753,6 +1767,82 @@ def _sanitize_data(
     reader = _cast_to_target_schema(reader, target_schema, allow_subschema)
 
     return reader
+
+
+def _vector_column_names(
+    schema: pa.Schema,
+    target_schema: Optional[pa.Schema],
+    metadata: Optional[dict],
+    overwrite_schema: Optional[pa.Schema],
+) -> Tuple[str, ...]:
+    return tuple(
+        column["name"]
+        for column in _find_vector_columns(
+            schema, target_schema, metadata, overwrite_schema=overwrite_schema
+        )
+    )
+
+
+def _restore_declared_nullability(
+    reader: pa.RecordBatchReader,
+    declared_schema: pa.Schema,
+    target_schema: Optional[pa.Schema],
+    *,
+    null_vector_columns: Sequence[str] = (),
+) -> pa.RecordBatchReader:
+    """Undo the nullable vector fields of on_bad_vectors="null" where nothing
+    allows nulls.
+
+    The sanitizer marks a non-nullable vector field nullable so that replaced
+    vectors can reach a nullable target field. A field stays non-nullable when
+    the input declared it so and the target field (if any) does too, so the
+    stored or cast schema keeps the requested constraint.
+
+    ``null_vector_columns`` are the vector columns that on_bad_vectors="null"
+    may have set to null. When the target field of one of them is
+    non-nullable, the field is made non-nullable whatever the input declared.
+    A null left in such a non-nullable vector field raises instead of being
+    stored.
+    """
+    fields = []
+    checked = []
+    changed = False
+    for field in reader.schema:
+        target_field = (
+            None
+            if target_schema is None or target_schema.get_field_index(field.name) < 0
+            else target_schema.field(field.name)
+        )
+        index = declared_schema.get_field_index(field.name)
+        declared_non_nullable = index >= 0 and not declared_schema.field(index).nullable
+        target_non_nullable = target_field is not None and not target_field.nullable
+        keep_non_nullable = target_non_nullable or (
+            declared_non_nullable and target_field is None
+        )
+        if field.name in null_vector_columns and keep_non_nullable:
+            checked.append(field.name)
+        if field.nullable and keep_non_nullable:
+            if field.name in null_vector_columns or declared_non_nullable:
+                field = field.with_nullable(False)
+                changed = True
+        fields.append(field)
+    if not changed and not checked:
+        return reader
+    schema = pa.schema(fields, metadata=reader.schema.metadata)
+
+    def gen():
+        for batch in reader:
+            for name in checked:
+                if batch.column(name).null_count:
+                    raise ValueError(
+                        f"Vector column '{name}' is not nullable, but "
+                        'on_bad_vectors="null" left null vectors in it. Use '
+                        'on_bad_vectors="drop" or "fill", or make the field '
+                        "nullable."
+                    )
+            yield pa.RecordBatch.from_arrays(batch.columns, schema=schema)
+
+    return pa.RecordBatchReader.from_batches(schema, gen())
 
 
 def _cast_to_target_schema(
@@ -9023,7 +9113,7 @@ def _handle_bad_vectors(
     if not vector_columns:
         return reader
 
-    output_schema = _vector_output_schema(reader.schema, vector_columns)
+    output_schema = _vector_output_schema(reader.schema, vector_columns, on_bad_vectors)
 
     def gen():
         for batch in reader:
@@ -9086,30 +9176,37 @@ def _find_vector_columns(
         )
         vector_columns = []
         for field in reader_schema:
-            if not _is_floating_list_type(field.type):
+            # Rank-1 fixed-shape tensors are stored as fixed-size lists.
+            field_type = _unwrap_rank1_tensor_type(field.type)
+            if not _is_floating_list_type(field_type):
                 continue
 
-            fixed_size = pa.types.is_fixed_size_list(field.type)
+            fixed_size = pa.types.is_fixed_size_list(field_type)
             if (
                 field.name in embedding_function_columns
                 or _name_suggests_vector_column(field.name)
-                or (fixed_size and field.type.list_size >= 10)
+                or (fixed_size and field_type.list_size >= 10)
             ):
                 # Typed input declares its own nullability. For inferred list
                 # input on overwrite, carry forward the old null policy only.
                 declared_field = (
                     field if fixed_size else existing_fields.get(field.name)
                 )
+                declared_type = (
+                    None
+                    if declared_field is None
+                    else _unwrap_rank1_tensor_type(declared_field.type)
+                )
                 vector_columns.append(
                     {
                         "name": field.name,
-                        "expected_dim": field.type.list_size if fixed_size else None,
+                        "expected_dim": field_type.list_size if fixed_size else None,
                         "expected_value_type": None,
                         "preserve_parent_nulls": (
                             declared_field is not None
                             and declared_field.nullable
-                            and pa.types.is_fixed_size_list(declared_field.type)
-                            and pa.types.is_floating(declared_field.type.value_type)
+                            and pa.types.is_fixed_size_list(declared_type)
+                            and pa.types.is_floating(declared_type.value_type)
                         ),
                     }
                 )
@@ -9120,22 +9217,24 @@ def _find_vector_columns(
     for field in target_schema:
         if field.name not in reader_column_names:
             continue
-        if not _is_floating_list_type(field.type):
+        # Rank-1 fixed-shape tensors are stored as fixed-size lists.
+        field_type = _unwrap_rank1_tensor_type(field.type)
+        if not _is_floating_list_type(field_type):
             continue
 
-        reader_field = reader_schema.field(field.name)
+        reader_type = _unwrap_rank1_tensor_type(reader_schema.field(field.name).type)
         named_vector_col = (
             field.name in embedding_function_columns
             or field.name == VECTOR_COLUMN_NAME
             or (
-                pa.types.is_fixed_size_list(field.type)
+                pa.types.is_fixed_size_list(field_type)
                 and _name_suggests_vector_column(field.name)
             )
         )
         typed_fixed_vector_col = (
-            pa.types.is_fixed_size_list(reader_field.type)
-            and pa.types.is_floating(reader_field.type.value_type)
-            and reader_field.type.list_size >= 10
+            pa.types.is_fixed_size_list(reader_type)
+            and pa.types.is_floating(reader_type.value_type)
+            and reader_type.list_size >= 10
         )
 
         if named_vector_col or typed_fixed_vector_col:
@@ -9143,13 +9242,13 @@ def _find_vector_columns(
                 {
                     "name": field.name,
                     "expected_dim": (
-                        field.type.list_size
-                        if pa.types.is_fixed_size_list(field.type)
+                        field_type.list_size
+                        if pa.types.is_fixed_size_list(field_type)
                         else None
                     ),
-                    "expected_value_type": field.type.value_type,
+                    "expected_value_type": field_type.value_type,
                     "preserve_parent_nulls": (
-                        field.nullable and pa.types.is_fixed_size_list(field.type)
+                        field.nullable and pa.types.is_fixed_size_list(field_type)
                     ),
                 }
             )
@@ -9160,16 +9259,20 @@ def _find_vector_columns(
 def _vector_output_schema(
     reader_schema: pa.Schema,
     vector_columns: List[dict],
+    on_bad_vectors: str = "error",
 ) -> pa.Schema:
     columns_by_name = {column["name"]: column for column in vector_columns}
     fields = []
     for field in reader_schema:
         column = columns_by_name.get(field.name)
+        nullable = field.nullable
         if column is None:
             output_type = field.type
         else:
             output_type = _vector_output_type(field, column)
-        fields.append(pa.field(field.name, output_type, field.nullable, field.metadata))
+            # on_bad_vectors="null" can add nulls to a non-nullable input column.
+            nullable = nullable or on_bad_vectors == "null"
+        fields.append(pa.field(field.name, output_type, nullable, field.metadata))
     return pa.schema(fields, metadata=reader_schema.metadata)
 
 
@@ -9195,6 +9298,60 @@ def _vector_output_type(field: pa.Field, vector_column: dict) -> pa.DataType:
 
 
 def _handle_bad_vector_column(
+    data: pa.RecordBatch,
+    vector_column_name: str,
+    on_bad_vectors: str = "error",
+    fill_value: float = 0.0,
+    expected_dim: Optional[int] = None,
+    expected_value_type: Optional[pa.DataType] = None,
+    preserve_parent_nulls: bool = False,
+) -> pa.RecordBatch:
+    """
+    Ensure that the vector column exists and has type fixed_size_list(float)
+
+    A rank-1 fixed-shape tensor column is checked through its fixed-size list
+    storage and wrapped back into the tensor type afterwards.
+    """
+    tensor_field = data.schema.field(vector_column_name)
+    tensor_type = tensor_field.type
+    if _unwrap_rank1_tensor_type(tensor_type) is tensor_type:
+        return _handle_bad_list_vector_column(
+            data,
+            vector_column_name,
+            on_bad_vectors=on_bad_vectors,
+            fill_value=fill_value,
+            expected_dim=expected_dim,
+            expected_value_type=expected_value_type,
+            preserve_parent_nulls=preserve_parent_nulls,
+        )
+
+    position = data.column_names.index(vector_column_name)
+    data = data.set_column(
+        position, vector_column_name, data[vector_column_name].storage
+    )
+    data = _handle_bad_list_vector_column(
+        data,
+        vector_column_name,
+        on_bad_vectors=on_bad_vectors,
+        fill_value=fill_value,
+        expected_dim=expected_dim,
+        expected_value_type=expected_value_type,
+        preserve_parent_nulls=preserve_parent_nulls,
+    )
+    storage = data[vector_column_name]
+    if storage.type != tensor_type.storage_type:
+        return data
+    # on_bad_vectors="null" can add nulls to a column declared non-nullable.
+    if storage.null_count:
+        tensor_field = tensor_field.with_nullable(True)
+    return data.set_column(
+        position,
+        tensor_field,
+        pa.ExtensionArray.from_storage(tensor_type, storage),
+    )
+
+
+def _handle_bad_list_vector_column(
     data: pa.RecordBatch,
     vector_column_name: str,
     on_bad_vectors: str = "error",
