@@ -18,7 +18,7 @@ use super::NativeTable;
 use crate::connection::NamespaceClientPushdownOperation;
 use crate::error::{Error, Result};
 use crate::expr::expr_to_sql_string;
-use crate::index::scalar::{FtsQuery, Operator as FullTextOperator};
+use crate::index::scalar::{FtsQuery, MatchQuery, Operator as FullTextOperator};
 use crate::query::{
     DEFAULT_TOP_K, MetadataRequest, PaginationError, QueryExecutionOptions, QueryFilter,
     QueryRequest, QueryResult, Select, VectorQueryRequest, validate_pagination_request,
@@ -1601,7 +1601,25 @@ fn namespace_fts_query(fts: &FullTextSearchQuery) -> Result<Box<QueryTableReques
             ),
         });
     }
-    if !matches!(&fts.query, FtsQuery::Match(query) if query.operator == FullTextOperator::Or) {
+    let is_plain_string_match = matches!(
+        &fts.query,
+        FtsQuery::Match(MatchQuery {
+            column: _,
+            terms: _,
+            boost,
+            fuzziness,
+            max_expansions,
+            operator,
+            prefix_length,
+            document_granularity,
+        }) if *boost == 1.0
+            && *fuzziness == Some(0)
+            && *max_expansions == 50
+            && *operator == FullTextOperator::Or
+            && *prefix_length == 0
+            && document_granularity.is_none()
+    );
+    if !is_plain_string_match {
         let query = serde_json::to_value(&fts.query)
             .and_then(serde_json::from_value)
             .map_err(|error| Error::InvalidInput {
@@ -2545,6 +2563,120 @@ mod tests {
             namespace_fts_query(&FullTextSearchQuery::new("gripper closed".to_string())).unwrap();
         assert_eq!(request.string_query.unwrap().query, "gripper closed");
         assert!(request.structured_query.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_namespace_fts_preserves_match_query_options_with_or_operator() {
+        use crate::connect_namespace;
+        use crate::index::Index;
+        use crate::index::scalar::FtsIndexBuilder;
+        use crate::table::NamespaceClientPushdownOperation;
+
+        // 1. Unit check: non-default MatchQuery options with Operator::Or must serialize
+        //    as StructuredFtsQuery instead of degrading to StringFtsQuery.
+        let cases = [
+            (
+                "fuzziness",
+                MatchQuery::new("hellp".to_string())
+                    .with_column(Some("text".to_string()))
+                    .with_fuzziness(Some(1)),
+                "fuzziness",
+                serde_json::json!(1),
+            ),
+            (
+                "boost",
+                MatchQuery::new("hello".to_string())
+                    .with_column(Some("text".to_string()))
+                    .with_boost(2.5),
+                "boost",
+                serde_json::json!(2.5),
+            ),
+            (
+                "max_expansions",
+                MatchQuery::new("hello".to_string())
+                    .with_column(Some("text".to_string()))
+                    .with_max_expansions(10),
+                "max_expansions",
+                serde_json::json!(10),
+            ),
+            (
+                "prefix_length",
+                MatchQuery::new("hello".to_string())
+                    .with_column(Some("text".to_string()))
+                    .with_prefix_length(2),
+                "prefix_length",
+                serde_json::json!(2),
+            ),
+        ];
+        for (label, mq, field, expected) in cases {
+            let fts = FullTextSearchQuery::new_query(FtsQuery::Match(mq));
+            let request = namespace_fts_query(&fts).unwrap();
+            assert!(
+                request.string_query.is_none(),
+                "{label}: expected StructuredFtsQuery, got StringFtsQuery"
+            );
+            let query = serde_json::to_value(
+                request
+                    .structured_query
+                    .expect("expected structured_query")
+                    .query,
+            )
+            .unwrap();
+            assert_eq!(query["match"][field], expected, "mismatch for {label}");
+        }
+
+        // 2. End-to-end check through QueryTable pushdown on a directory namespace:
+        //    fuzzy MatchQuery with default Operator::Or must match "hello world".
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect_namespace(
+            "dir",
+            std::collections::HashMap::from([(
+                "root".to_string(),
+                dir.path().to_string_lossy().to_string(),
+            )]),
+        )
+        .pushdown_operations([NamespaceClientPushdownOperation::QueryTable])
+        .execute()
+        .await
+        .unwrap();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["hello world", "goodbye moon"])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("fts_pushdown", batch)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["text"], Index::FTS(FtsIndexBuilder::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let q = MatchQuery::new("hellp".to_string())
+            .with_column(Some("text".to_string()))
+            .with_fuzziness(Some(1));
+        let batches = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(q)))
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 1);
     }
 
     #[tokio::test]
