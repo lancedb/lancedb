@@ -702,7 +702,7 @@ describe("clone table functionality", () => {
     expect(await clonedTable.countRows()).toBe(2);
   });
 
-  it("should require baseStoreParams when reopening a cross-store shallow clone", async () => {
+  it("should reopen same-authority clones directly and require baseStoreParams for cross-authority bases", async () => {
     const sourceTmpDir = tmp.dirSync({ unsafeCleanup: true });
     try {
       const sourceDb = await connect(sourceTmpDir.name);
@@ -715,14 +715,25 @@ describe("clone table functionality", () => {
       const clonedTable = await db.cloneTable("ext_cloned", sourceUri);
       expect(await clonedTable.countRows()).toBe(2);
 
+      // Both sourceDb and db use local file:// (same storage authority).
+      const reopened = await db.openTable("ext_cloned");
+      expect(await reopened.countRows()).toBe(2);
+
+      const reopenedExplicit = await db.openTable("ext_cloned", undefined, {
+        baseStoreParams: { [sourceUri]: {} },
+      });
+      expect(await reopenedExplicit.countRows()).toBe(2);
+
+      const crossAuthorityBase = "s3://external-bucket/media";
+      await clonedTable.addBases(crossAuthorityBase);
       await expect(db.openTable("ext_cloned")).rejects.toThrow(
         "base_store_params",
       );
 
-      const reopened = await db.openTable("ext_cloned", undefined, {
-        baseStoreParams: { [sourceUri]: {} },
+      const reopenedCross = await db.openTable("ext_cloned", undefined, {
+        baseStoreParams: { [crossAuthorityBase]: {} },
       });
-      expect(await reopened.countRows()).toBe(2);
+      expect(await reopenedCross.countRows()).toBe(2);
     } finally {
       sourceTmpDir.removeCallback();
     }

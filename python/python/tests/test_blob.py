@@ -3700,11 +3700,7 @@ async def test_create_table_initial_bases_store_relative_blob_ranges(
         table = await db.create_table("videos", data=batch, initial_bases=bases)
         assert await table.version() == 1
         created_schema = await table.schema()
-        with pytest.raises(ValueError, match="base_store_params"):
-            await db.open_table("videos")
-        reopened = await db.open_table(
-            "videos", base_store_params={base_dir.as_uri(): {}}
-        )
+        reopened = await db.open_table("videos")
         hits = await reopened.query().with_row_id().to_arrow()
         row_id = hits["_rowid"][0].as_py()
         assert (await reopened.fetch_blobs("video", hits)).to_pylist() == [payload[:6]]
@@ -3722,9 +3718,7 @@ async def test_create_table_initial_bases_store_relative_blob_ranges(
             registered = table.to_lance().base_paths()[1]
             assert registered.path == base_dir.as_uri()
             assert registered.is_dataset_root is False
-        with pytest.raises(ValueError, match="base_store_params"):
-            db.open_table("videos")
-        reopened = db.open_table("videos", base_store_params={base_dir.as_uri(): {}})
+        reopened = db.open_table("videos")
         hits = reopened.search().with_row_id(True).to_arrow()
         row_id = hits["_rowid"][0].as_py()
         assert reopened.fetch_blobs("video", hits).to_pylist() == [payload[:6]]
@@ -3757,9 +3751,7 @@ def test_create_table_initial_bases_bootstrap_empty_table_with_auto_id(tmp_path)
         [pa.array([1], pa.int64()), videos], schema=schema
     )
     table.add(rows)
-    with pytest.raises(ValueError, match="base_store_params"):
-        db.open_table("videos")
-    reopened = db.open_table("videos", base_store_params={base_dir.as_uri(): {}})
+    reopened = db.open_table("videos")
     by_id = _row_ids_by_id(reopened)
     assert reopened.fetch_blobs("video", [by_id[1]]).to_pylist() == [payload]
 
@@ -3861,8 +3853,12 @@ def test_create_table_initial_bases_keep_scoped_options_on_reopen(tmp_path):
     assert table.version == 1
     assert {base.id for base in table.to_lance().base_paths().values()} == {1, 2}
 
-    with pytest.raises(ValueError, match="base_store_params"):
-        db.open_table("videos", storage_options=storage_options)
+    reopened_scoped = db.open_table("videos", storage_options=storage_options)
+    by_id = _row_ids_by_id(reopened_scoped)
+    assert reopened_scoped.fetch_blobs("video", [by_id[1], by_id[2]]).to_pylist() == [
+        payload,
+        payload,
+    ]
 
     reopened = db.open_table(
         "videos",
@@ -3896,9 +3892,7 @@ def test_create_table_initial_bases_through_namespace(tmp_path):
         initial_bases=[lancedb.BasePath(path=base_dir.as_uri(), name="source", id=1)],
     )
     assert table.version == 1
-    with pytest.raises(ValueError, match="base_store_params"):
-        db.open_table("videos")
-    reopened = db.open_table("videos", base_store_params={base_dir.as_uri(): {}})
+    reopened = db.open_table("videos")
     hits = reopened.search().with_row_id(True).to_arrow()
     row_id = hits["_rowid"][0].as_py()
     assert reopened.fetch_blobs("video", hits).to_pylist() == [payload[:6]]
@@ -3969,8 +3963,11 @@ def test_namespace_reopen_applies_scoped_options_per_base(tmp_path):
     )
     assert table.version == 1
 
-    with pytest.raises(ValueError, match="base_store_params"):
-        db.open_table("videos")
+    reopened_default = db.open_table("videos")
+    default_by_id = _row_ids_by_id(reopened_default)
+    assert reopened_default.fetch_blobs(
+        "video", [default_by_id[1], default_by_id[2]]
+    ).to_pylist() == [payload_a, payload_b]
 
     reopened = db.open_table(
         "videos",
@@ -4003,9 +4000,7 @@ async def test_create_table_initial_bases_through_async_namespace(tmp_path):
         initial_bases=[lancedb.BasePath(path=base_dir.as_uri(), name="source", id=1)],
     )
     assert await table.version() == 1
-    with pytest.raises(ValueError, match="base_store_params"):
-        await db.open_table("videos")
-    reopened = await db.open_table("videos", base_store_params={base_dir.as_uri(): {}})
+    reopened = await db.open_table("videos")
     hits = await reopened.query().with_row_id().to_arrow()
     assert (await reopened.fetch_blobs("video", hits)).to_pylist() == [payload]
 
@@ -4188,17 +4183,19 @@ async def test_branch_to_lance_and_pickle_ignore_later_main_external_base(tmp_pa
     import pickle
 
     pytest.importorskip("lance")
-    later_base = tmp_path / "later_external"
-    later_base.mkdir()
+    later_base = "s3://later-external-bucket/base"
 
     db = lancedb.connect(tmp_path / "db")
     main_tbl = db.create_table("items", data=[{"id": 1}])
     branch_tbl = main_tbl.branches.create("exp")
     branch_tbl.add([{"id": 2}])
 
-    # Adding an external base to `main` after `exp` forked must not break
-    # `to_lance()` or `pickle` reopen of `exp`.
-    main_tbl.add_bases(later_base.as_uri())
+    # Adding a cross-authority external base to `main` after `exp` forked must
+    # block ungranted opens of `main` without breaking `to_lance()` or `pickle`
+    # reopen of `exp`.
+    main_tbl.add_bases(later_base)
+    with pytest.raises(ValueError, match="base_store_params"):
+        db.open_table("items")
 
     assert branch_tbl.to_lance().to_table()["id"].to_pylist() == [1, 2]
     restored = pickle.loads(pickle.dumps(branch_tbl))
@@ -4217,9 +4214,11 @@ async def test_branch_to_lance_and_pickle_ignore_later_main_external_base(tmp_pa
     ns_main = await async_ns_db.create_table("ns_items", data=[{"id": 1}])
     ns_branch = await ns_main.branches.create("exp")
     await ns_branch.add([{"id": 2}])
-    # Mutate `main` with an external base after `exp` forked.
+    # Mutate `main` with a cross-authority external base after `exp` forked.
     sync_ns_db = lancedb.connect_namespace("dir", {"root": ns_root})
-    sync_ns_db.open_table("ns_items").add_bases(later_base.as_uri())
+    sync_ns_db.open_table("ns_items").add_bases(later_base)
+    with pytest.raises(ValueError, match="base_store_params"):
+        sync_ns_db.open_table("ns_items")
 
     # Convert both the handle returned by branches.create() and a handle opened
     # directly at branch="exp" through the async namespace connection.
@@ -4256,24 +4255,17 @@ def test_namespace_reopen_state_omits_vended_base_credentials(tmp_path):
                 location=self.location,
                 storage_options={
                     "base_1.vended_opt": "ephemeral-b1-v1",
-                    "base_1.shared_key": "namespace-wins",
                     "base_2.vended_opt": "ephemeral-b2-v1",
-                    "base_2.same_value_key": "same-static-value",
                 },
             )
 
         def describe_table(self, request):
-            # Protocol allows namespaces to return base_<id>.* options even when
-            # vend_credentials is omitted (None); only vend_credentials=False
-            # explicitly opts out.
             opts = (
                 None
                 if getattr(request, "vend_credentials", None) is False
                 else {
                     "base_1.vended_opt": "ephemeral-b1-v2",
-                    "base_1.shared_key": "namespace-fresh",
                     "base_2.vended_opt": "ephemeral-b2-v2",
-                    "base_2.same_value_key": "same-static-value",
                 }
             )
             return DescribeTableResponse(
@@ -4300,10 +4292,6 @@ def test_namespace_reopen_state_omits_vended_base_credentials(tmp_path):
     ns = BaseVendingNamespace((tmp_path / "table.lance").as_uri())
     db = LanceNamespaceDBConnection(ns)
 
-    # First create assigns base_1 -> base1, base_2 -> base2.
-    # Caller sets `base_1.same_value_key = "same-static-value"`, matching the
-    # key/value that namespace vends for base_2 — durable state and to_lance()
-    # must track provenance by authoritative manifest base ID, never by value.
     table = db.create_table(
         "videos",
         data=rows,
@@ -4312,89 +4300,16 @@ def test_namespace_reopen_state_omits_vended_base_credentials(tmp_path):
             lancedb.BasePath(base1.as_uri(), name="b1"),
             lancedb.BasePath(base2.as_uri(), name="b2"),
         ],
-        storage_options={
-            "base_1.caller_only": "keep-caller",
-            "base_1.same_value_key": "same-static-value",
-        },
+        storage_options={"base_1.caller_only": "keep-caller"},
     )
-    durable = table._reopen_state()["base_store_params"]
-    assert durable == {base1.as_uri(): {}, base2.as_uri(): {}}
-    assert table._reopen_state()["storage_options"] == {
-        "base_1.caller_only": "keep-caller",
-        "base_1.same_value_key": "same-static-value",
-    }
+    reopen_state = table._reopen_state()
+    assert reopen_state["base_store_params"] is None
+    assert reopen_state["storage_options"] == {"base_1.caller_only": "keep-caller"}
+    assert "ephemeral-b1" not in repr(reopen_state)
+    assert "ephemeral-b2" not in repr(reopen_state)
 
-    # Converted PyLance dataset must retain caller's base_1.* options by
-    # authoritative manifest ID, must NOT bleed same_value_key onto base_2,
-    # and must NOT persist namespace-vended base options into its pickle state.
-    ds = table.to_lance()
-    ds_base_opts = ds._ds._base_storage_options()
-    assert ds_base_opts[base1.as_uri()] == {
-        "caller_only": "keep-caller",
-        "same_value_key": "same-static-value",
-    }
-    assert ds_base_opts[base2.as_uri()] == {}
-    ds_state_repr = repr(ds.__getstate__())
-    assert "ephemeral-b1" not in ds_state_repr
-    assert "ephemeral-b2" not in ds_state_repr
-    ds_hits = ds.take_blobs("video", indices=[0, 1])
-    assert [blob.readall() for blob in ds_hits] == [b"first-payload", b"second-payload"]
-
-    # Reopening via ExistOk with SWAPPED initial_bases order must bind fresh
-    # namespace options strictly by authoritative manifest IDs (1->b1, 2->b2).
-    retried = db.create_table(
-        "videos",
-        data=rows,
-        schema=schema,
-        initial_bases=[
-            lancedb.BasePath(base2.as_uri(), name="b2"),
-            lancedb.BasePath(base1.as_uri(), name="b1"),
-        ],
-        storage_options={
-            "base_1.caller_only": "keep-caller",
-            "base_1.same_value_key": "same-static-value",
-        },
-        exist_ok=True,
-    )
-    hits = retried.search().with_row_id(True).to_arrow()
-    assert retried.fetch_blobs("video", hits).to_pylist() == [
-        b"first-payload",
-        b"second-payload",
-    ]
-    effective = retried._effective_base_store_params()
-    assert effective[base1.as_uri()]["vended_opt"] == "ephemeral-b1-v2"
-    assert effective[base1.as_uri()]["shared_key"] == "namespace-fresh"
-    assert effective[base1.as_uri()]["caller_only"] == "keep-caller"
-    assert effective[base2.as_uri()]["vended_opt"] == "ephemeral-b2-v2"
-    assert "caller_only" not in effective[base2.as_uri()]
-    assert retried._reopen_state()["base_store_params"] == {
-        base1.as_uri(): {},
-        base2.as_uri(): {},
-    }
-    # Verify LanceDataset.__getstate__() (used by pickle) contains no vended
-    # per-base credentials in either primary _storage_options (slot 1) or
-    # base_store_params (slot 6) on both main and a named branch, even though
-    # describe_table vends base_<id>.* when vend_credentials is omitted.
-    ds_state = ds.__getstate__()
-    assert ds_state[6] == ds_base_opts
-    assert "ephemeral-b1" not in repr(ds_state)
-    assert "ephemeral-b2" not in repr(ds_state)
-
-    branch_tbl = table.branches.create("exp")
-    branch_ds = branch_tbl.to_lance()
-    branch_state = branch_ds.__getstate__()
-    assert branch_state[6] == ds_base_opts
-    assert "ephemeral-b1" not in repr(branch_state)
-    assert "ephemeral-b2" not in repr(branch_state)
-    assert [
-        blob.readall() for blob in branch_ds.take_blobs("video", indices=[0, 1])
-    ] == [
-        b"first-payload",
-        b"second-payload",
-    ]
-
-    # Explicit caller parent-prefix grant must NOT get shadowed by a narrower
-    # synthesized child binding when the namespace returns child base_<id>.* options.
+    # Explicit caller parent-prefix grant must remain authoritative and travel
+    # through pickle state and to_lance() without leaking vended credentials.
     parent_open = db.open_table(
         "videos",
         base_store_params={tmp_path.as_uri(): {"custom_parent_opt": "from-parent"}},
@@ -4403,7 +4318,7 @@ def test_namespace_reopen_state_omits_vended_base_credentials(tmp_path):
         tmp_path.as_uri(): {"custom_parent_opt": "from-parent"}
     }
     parent_ds = parent_open.to_lance()
-    assert parent_ds._ds._base_storage_options() == {
+    assert parent_ds._base_store_params == {
         tmp_path.as_uri(): {"custom_parent_opt": "from-parent"}
     }
     assert [
@@ -4412,7 +4327,8 @@ def test_namespace_reopen_state_omits_vended_base_credentials(tmp_path):
         b"first-payload",
         b"second-payload",
     ]
-    # Prove the parent grant is actually applied to child base reads (not shadowed).
+    # Prove the parent grant is actually applied to child base reads.
+    hits = parent_open.search().with_row_id(True).to_arrow()
     bad_parent_open = db.open_table(
         "videos",
         base_store_params={tmp_path.as_uri(): {"scheduler_error_mode": "invalid"}},
@@ -4851,3 +4767,94 @@ async def test_async_hybrid_blob_overlapping_descriptions_and_lazy_preserve_row_
     assert "_lance_row_id" in next_tbl.schema.field("image").type.names
     assert "_rowid" not in next_tbl.column_names
     assert proxy.to_query_request_calls == 0
+
+
+class _VendedBaseOptionsNamespace:
+    """Module-level namespace fixture whose describe_table vends base_<id>.* options."""
+
+    _registry: dict[str, dict[str, str]] = {}
+
+    def __init__(self, location: str):
+        self.location = location
+
+    def namespace_id(self) -> str:
+        return f"vending:{self.location}"
+
+    def declare_table(self, request):
+        from lance_namespace import DeclareTableResponse
+
+        return DeclareTableResponse(location=self.location)
+
+    def describe_table(self, request):
+        from lance_namespace import DescribeTableResponse
+
+        return DescribeTableResponse(
+            location=self.location,
+            storage_options=dict(self._registry[self.location]),
+        )
+
+
+def test_namespace_to_lance_omits_vended_base_options_from_pickle(tmp_path):
+    """Namespace-vended base_<id>.* options stay out of LanceDataset pickle state."""
+    pytest.importorskip("lance")
+    import pickle
+    from lance_namespace import LanceNamespace
+    from lancedb.namespace import LanceNamespaceDBConnection
+
+    class _PickleableVendingNamespace(_VendedBaseOptionsNamespace, LanceNamespace):
+        pass
+
+    _PickleableVendingNamespace.__name__ = "_PickleableVendingNamespace"
+    _PickleableVendingNamespace.__qualname__ = "_PickleableVendingNamespace"
+    globals()["_PickleableVendingNamespace"] = _PickleableVendingNamespace
+
+    location = (tmp_path / "t.lance").as_uri()
+    media = (tmp_path / "media").as_uri()
+    _VendedBaseOptionsNamespace._registry[location] = {
+        "base_1.region": "vended-base-marker",
+        "region": "main",
+    }
+    try:
+        ns = _PickleableVendingNamespace(location)
+        db = LanceNamespaceDBConnection(ns)
+        table = db.create_table(
+            "t", [{"id": 1}], initial_bases=[lancedb.BasePath(media)]
+        )
+        exp = table.branches.create("exp")
+        exp.add([{"id": 2}])
+
+        for current, expected in [(table, [1]), (exp, [1, 2])]:
+            ds = current.to_lance()
+            assert ds.to_table()["id"].to_pylist() == expected
+            state_opts = ds.__getstate__()[1] or {}
+            assert "base_1.region" not in state_opts
+            assert state_opts.get("region") == "main"
+            payload = pickle.dumps(ds)
+            assert b"vended-base-marker" not in payload
+            restored = pickle.loads(payload)
+            assert restored.to_table()["id"].to_pylist() == expected
+    finally:
+        _VendedBaseOptionsNamespace._registry.pop(location, None)
+        globals().pop("_PickleableVendingNamespace", None)
+
+
+def test_direct_branch_open_rejects_malformed_branch_names(tmp_path):
+    """Direct branch dataset helpers reject path traversal and invalid names."""
+    lance = pytest.importorskip("lance")
+    from lancedb.table import _open_lance_dataset_at_branch
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("target", [{"id": 1}])
+    db.create_table("sibling", [{"id": 99}])
+
+    for bad_branch in [
+        "../../sibling.lance",
+        "/leading",
+        "trailing/",
+        "a//b",
+        "a/./b",
+        "x.lock",
+        "",
+    ]:
+        with pytest.raises(ValueError):
+            _open_lance_dataset_at_branch(lance, table.uri, bad_branch, 1)
