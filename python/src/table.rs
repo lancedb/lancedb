@@ -2094,20 +2094,6 @@ impl Table {
         })
     }
 
-    pub fn base_storage_options(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
-        let inner = self_.inner_ref()?.clone();
-        future_into_py(self_.py(), async move {
-            inner.base_storage_options().await.infer_error()
-        })
-    }
-
-    pub fn _manifest_base_paths(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
-        let inner = self_.inner_ref()?.clone();
-        future_into_py(self_.py(), async move {
-            inner.manifest_base_paths().await.infer_error()
-        })
-    }
-
     pub fn __repr__(&self) -> String {
         match &self.inner {
             None => format!("ClosedTable({})", self.name),
@@ -2200,6 +2186,61 @@ impl Table {
         future_into_py(self_.py(), async move {
             let current = inner.checkout_current().await.infer_error()?;
             Ok(Self::new(current))
+        })
+    }
+
+    /// Check mutability against the authoritative native handle state.
+    pub fn _ensure_mutable(&self) -> PyResult<()> {
+        let inner = self.inner_ref()?;
+        if let Some(dataset) = inner.dataset() {
+            dataset.ensure_mutable().infer_error()?;
+        }
+        Ok(())
+    }
+
+    /// Verify mutability and immutable branch identity before exporting a
+    /// writable dataset to PyLance, returning the atomically captured
+    /// `(branch, version, branch_identifier_json)` snapshot so export does not
+    /// re-read mutable handle state.
+    pub fn _prepare_pylance_write(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let Some(dataset) = inner.dataset() else {
+                return Ok(None);
+            };
+            dataset.ensure_mutable().infer_error()?;
+            dataset.reload().await.infer_error()?;
+            let writable = dataset.writable_dataset().await.infer_error()?;
+            let branch = writable.manifest().branch.clone();
+            let version = writable.manifest().version;
+            let branch_identifier = if branch.is_some() {
+                let identifier = writable
+                    .branch_identifier()
+                    .await
+                    .map_err(lancedb::Error::from)
+                    .infer_error()?;
+                let json = serde_json::to_string(&identifier)
+                    .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
+                Some(json)
+            } else {
+                None
+            };
+            Ok(Some((branch, version, branch_identifier)))
+        })
+    }
+
+    /// Refresh the native handle after an external PyLance write only if it is
+    /// still tracking latest, preserving any concurrent checkout pin.
+    pub fn _refresh_if_latest(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let Some(dataset) = inner.dataset() else {
+                return Ok(());
+            };
+            if dataset.ensure_mutable().is_ok() {
+                dataset.reload().await.infer_error()?;
+            }
+            Ok(())
         })
     }
 

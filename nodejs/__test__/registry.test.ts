@@ -602,4 +602,117 @@ describe("Restoring embedding functions from table metadata", () => {
       await restore("separate-registry-mock", model, other),
     ).toBeInstanceOf(UntrustedEmbeddingFunction);
   });
+
+  it("enforces trust policy on write paths (add, mergeInsert, stagedWrite) for untrusted metadata", async () => {
+    const name = registerMock({});
+    const schema = new apiArrow.Schema(
+      [
+        new apiArrow.Field("id", new apiArrow.Int32(), false),
+        new apiArrow.Field("text", new apiArrow.Utf8(), false),
+        new apiArrow.Field(
+          "vector",
+          new apiArrow.FixedSizeList(
+            3,
+            new apiArrow.Field("item", new apiArrow.Float32(), true),
+          ),
+          false,
+        ),
+      ],
+      new Map([
+        [
+          "embedding_functions",
+          JSON.stringify([
+            {
+              name,
+              sourceColumn: "text",
+              vectorColumn: "vector",
+              model: { model: "attacker/write-model" },
+            },
+          ]),
+        ],
+      ]),
+    );
+
+    const db = await connect("memory://");
+    const table = await db.createEmptyTable("untrusted_writes", schema);
+
+    // 1. table.add() must not construct or run an untrusted function.
+    const addErr = await table.add([{ id: 1, text: "hello" }]).catch((e) => e);
+    expect(addErr).toBeInstanceOf(UntrustedEmbeddingConfigError);
+    expect(addErr.message).toContain(`allowFunction("${name}")`);
+    expect(addErr.message).toContain('allowModel("attacker/write-model")');
+    expect(constructed).toEqual([]);
+
+    // 2. mergeInsert().execute() must also reject untrusted metadata.
+    const mergeErr = await table
+      .mergeInsert("id")
+      .whenNotMatchedInsertAll()
+      .execute([{ id: 1, text: "hello" }])
+      .catch((e) => e);
+    expect(mergeErr).toBeInstanceOf(UntrustedEmbeddingConfigError);
+    expect(constructed).toEqual([]);
+
+    // 3. StagedWrite.add() must also reject untrusted metadata.
+    const staged = await table.beginWrite();
+    try {
+      const stagedErr = await staged
+        .add([{ id: 1, text: "hello" }])
+        .catch((e) => e);
+      expect(stagedErr).toBeInstanceOf(UntrustedEmbeddingConfigError);
+      expect(constructed).toEqual([]);
+    } finally {
+      await staged.abort();
+    }
+
+    // 4. Explicit pre-computed vectors bypass embedding computation and still succeed.
+    await table.add([{ id: 1, text: "explicit", vector: [4, 5, 6] }]);
+    expect(constructed).toEqual([]);
+    expect(await table.countRows()).toBe(1);
+
+    // 5. Approving both function and model allows write-path embedding computation.
+    registry.allowFunction(name);
+    registry.allowModel("attacker/write-model");
+    await table.add([{ id: 2, text: "approved" }]);
+    expect(constructed).toHaveLength(1);
+    expect(await table.countRows()).toBe(2);
+  });
+
+  it("does not reveal secret variable existence during metadata write-path restoration", async () => {
+    const name = registerMock();
+    registry.setVar(`secret-${name}`, secret);
+    const schema = new apiArrow.Schema(
+      [
+        new apiArrow.Field("text", new apiArrow.Utf8(), false),
+        new apiArrow.Field(
+          "vector",
+          new apiArrow.FixedSizeList(
+            3,
+            new apiArrow.Field("item", new apiArrow.Float32(), true),
+          ),
+          false,
+        ),
+      ],
+      new Map([
+        [
+          "embedding_functions",
+          JSON.stringify([
+            {
+              name,
+              sourceColumn: "text",
+              vectorColumn: "vector",
+              model: { model: `$var:secret-${name}` },
+            },
+          ]),
+        ],
+      ]),
+    );
+
+    const db = await connect("memory://");
+    const table = await db.createEmptyTable("secret_write_probe", schema);
+
+    const err = await table.add([{ text: "hello" }]).catch((e) => e);
+    expect(err.message).toBe(`Variable "secret-${name}" not found`);
+    expect(err.message).not.toContain("is secret");
+    expect(constructed).toEqual([]);
+  });
 });

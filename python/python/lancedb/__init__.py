@@ -687,7 +687,8 @@ async def connect_async(
             manifest_enabled,
             namespace_client_properties,
             oauth_config,
-        )
+        ),
+        session=session,
     )
 
 
