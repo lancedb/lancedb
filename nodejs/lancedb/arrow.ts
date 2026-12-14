@@ -1909,6 +1909,42 @@ function makeVector(
   }
 }
 
+/** Compute embeddings only for rows that lack a vector. */
+async function embedMissingRows<T>(
+  source: Vector,
+  existing: Vector | undefined,
+  embedding: EmbeddingFunction<T>,
+) {
+  const partial =
+    existing !== undefined && existing.nullCount < existing.length;
+  let inputs: T[];
+  if (partial) {
+    inputs = [];
+    for (let i = 0; i < existing.length; i++) {
+      if (!existing.isValid(i)) {
+        inputs.push(source.get(i));
+      }
+    }
+  } else {
+    inputs = source.toArray() as T[];
+  }
+
+  const vectors = await embedding.computeSourceEmbeddings(inputs);
+  if (vectors.length !== inputs.length) {
+    throw new Error(
+      "Embedding function did not return an embedding for each input element",
+    );
+  }
+  if (!partial) {
+    return vectors;
+  }
+
+  let next = 0;
+  return Array.from(existing, (vector) =>
+    vector == null ? vectors[next++] : Array.from(vector as Iterable<number>),
+  );
+}
+
 /** Helper function to apply embeddings from metadata to an input table */
 async function applyEmbeddingsFromMetadata(
   table: ArrowTable,
@@ -1929,10 +1965,7 @@ async function applyEmbeddingsFromMetadata(
   for (const entry of functions) {
     const { sourceColumn, vectorColumn } = entry;
     const existingColumn = columns[vectorColumn];
-    if (
-      table.numRows === 0 ||
-      (existingColumn && existingColumn.nullCount !== existingColumn.length)
-    ) {
+    if (table.numRows === 0 || existingColumn?.nullCount === 0) {
       continue;
     }
 
@@ -1946,13 +1979,7 @@ async function applyEmbeddingsFromMetadata(
       new Map([["embedding_functions", JSON.stringify([entry])]]),
     );
     const embedding = resolved.get(vectorColumn)!.function;
-    const values = source.toArray();
-    const vectors = await embedding.computeSourceEmbeddings(values);
-    if (vectors.length !== values.length) {
-      throw new Error(
-        "Embedding function did not return an embedding for each input element",
-      );
-    }
+    const vectors = await embedMissingRows(source, existingColumn, embedding);
     let destType: DataType;
     const dtype = schema.fields.find((f) => f.name === vectorColumn)!.type;
     if (isFixedSizeList(dtype)) {
@@ -2076,37 +2103,23 @@ async function applyEmbeddings<T>(
       );
     }
   } else {
-    // Check if destination column exists and handle accordingly
-    if (Object.prototype.hasOwnProperty.call(newColumns, destColumn)) {
-      const existingColumn = newColumns[destColumn];
-      // If the column exists but is all null, we can fill it with embeddings
-      if (existingColumn.nullCount !== existingColumn.length) {
-        // Column has non-null values, skip embedding application and return table as-is
-        let newTable = new ArrowTable(newColumns);
-        if (schema != null) {
-          newTable = alignTable(newTable, schema as Schema);
-        }
-        return new ArrowTable(
-          new Schema(newTable.schema.fields, schemaMetadata),
-          newTable.batches,
-        );
+    const existingColumn = newColumns[destColumn];
+    if (existingColumn?.nullCount === 0) {
+      let newTable = new ArrowTable(newColumns);
+      if (schema != null) {
+        newTable = alignTable(newTable, schema as Schema);
       }
+      return new ArrowTable(
+        new Schema(newTable.schema.fields, schemaMetadata),
+        newTable.batches,
+      );
     }
 
-    if (table.batches.length > 1) {
-      throw new Error(
-        "Internal error: `makeArrowTable` unexpectedly created a table with more than one batch",
-      );
-    }
-    const values = sourceColumn.toArray();
-    const vectors = await embeddings.function.computeSourceEmbeddings(
-      values as T[],
+    const vectors = await embedMissingRows<T>(
+      sourceColumn,
+      existingColumn,
+      embeddings.function,
     );
-    if (vectors.length !== values.length) {
-      throw new Error(
-        "Embedding function did not return an embedding for each input element",
-      );
-    }
     // A function may return null for a row it has no embedding for.
     const dimensions =
       (vectors as (ArrayLike<number> | null | undefined)[]).find(
@@ -2153,6 +2166,9 @@ async function applyEmbeddings<T>(
  * This function calls `makeArrowTable` first to create the Arrow Table.
  * Any provided `makeTableOptions` (e.g. a schema) will be passed on to
  * that call.
+ *
+ * Existing vectors are kept. The embedding function only receives source
+ * values for rows that are missing a vector.
  *
  * The embedding function will be passed a column of values (based on the
  * `sourceColumn` of the embedding function) and expects to receive back

@@ -197,6 +197,97 @@ describe("embedding functions", () => {
     expect(await table.countRows()).toBe(1);
   });
 
+  it.each([
+    "add",
+    "merge insert",
+    "Arrow add",
+    "explicit embedding",
+    "explicit Arrow create",
+    "Float16 add",
+  ])("fills only null vectors during %s", async (mode) => {
+    const calls: string[][] = [];
+    @register("mixed-vector-length")
+    class TextLength extends EmbeddingFunction<string> {
+      ndims() {
+        return 2;
+      }
+
+      embeddingDataType() {
+        return mode === "Float16 add" ? new Float16() : new Float32();
+      }
+
+      async computeSourceEmbeddings(texts: string[]) {
+        calls.push(Array.from(texts));
+        return Array.from(texts, (text) => [text.length, 1]);
+      }
+    }
+
+    const func = new TextLength();
+    const schema = LanceSchema({
+      id: new Int32(),
+      text: func.sourceField(new Utf8()),
+      vector: func.vectorField(),
+    });
+    const records = [
+      { id: 1, text: "cached", vector: [100.5, 1] },
+      { id: 2, text: "embed-me", vector: null },
+      { id: 3, text: "cached", vector: [90.25, 1] },
+      { id: 4, text: "also", vector: null },
+    ];
+    const expected = [
+      [100.5, 1],
+      [8, 1],
+      [90.25, 1],
+      [4, 1],
+    ];
+
+    if (mode === "explicit embedding") {
+      const arrow = await convertToTable(
+        records,
+        { function: func, sourceColumn: "text" },
+        { schema: new Schema(schema.fields) },
+      );
+      expect(
+        Array.from(arrow.getChild("vector")!, (vector) =>
+          vector == null ? null : Array.from(vector),
+        ),
+      ).toEqual(expected);
+    } else {
+      const db = await connect(tmpDir.name);
+      const arrowBatches = () => {
+        const first = makeArrowTable(records.slice(0, 2), { schema });
+        const last = makeArrowTable(records.slice(2), { schema });
+        return new Table([...first.batches, ...last.batches]);
+      };
+      const table =
+        mode === "explicit Arrow create"
+          ? await db.createTable("mixed_vectors", arrowBatches(), {
+              schema: new Schema(schema.fields),
+              embeddingFunction: { function: func, sourceColumn: "text" },
+            })
+          : await db.createEmptyTable("mixed_vectors", schema);
+      if (mode === "merge insert") {
+        await table
+          .mergeInsert("id")
+          .whenNotMatchedInsertAll()
+          .execute(records);
+      } else if (mode === "Arrow add") {
+        await table.add(arrowBatches());
+      } else if (mode !== "explicit Arrow create") {
+        await table.add(records);
+      }
+      const rows = await table.query().toArray();
+      expect(
+        rows
+          .sort((a, b) => a.id - b.id)
+          .map(({ vector }) => (vector == null ? null : Array.from(vector))),
+      ).toEqual(expected);
+      const nearest = await table.vectorSearch([8, 1]).limit(1).toArray();
+      expect(nearest[0].id).toBe(2);
+    }
+    expect(calls).toEqual([["embed-me", "also"]]);
+  });
+
   it.each(["embedding", "`alternate`"])(
     "searches the column %s bound to the query embedding function",
     async (vectorColumn) => {
