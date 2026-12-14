@@ -25,6 +25,7 @@ import pytest
 
 from lancedb import blob, col
 from lancedb.functions import (
+    Table,
     BlobWriter,
     FunctionDefinition,
     FunctionVersion,
@@ -137,42 +138,115 @@ def test_function_without_initialization_keeps_its_wire_form():
     assert request["artifact"]["kind"] == "python_callable"
 
 
-@pytest.mark.filterwarnings("ignore:lancedb.udf is deprecated:DeprecationWarning")
-@pytest.mark.parametrize("decorator", [function, udf])
-@pytest.mark.parametrize("explicit_schemas", [False, True])
+_CHUNK = pa.struct([pa.field("text", pa.string(), False), ("ordinal", pa.int64())])
+_CHUNK_FIELDS = [
+    {"name": "text", "arrow_type": "utf8", "nullable": False},
+    {"name": "ordinal", "arrow_type": "int64", "nullable": True},
+]
+
+
 @pytest.mark.parametrize("class_function", [False, True])
+def test_generator_function_registers_a_table_output(helper_package, class_function):
+    signature = "__call__(self, body: str)" if class_function else "chunk(body: str)"
+    source = (
+        f"def {signature} -> Table[Chunk]:\n    yield {{'text': body, 'ordinal': 0}}\n"
+    )
+    if class_function:
+        source = "class chunk:\n" + textwrap.indent(source, "    ")
+    header = (
+        "from typing import Annotated\n"
+        "import pyarrow as pa\n"
+        "from lancedb.functions import Table\n"
+        "Chunk = Annotated[dict, pa.struct([pa.field('text', pa.string(), False), "
+        "('ordinal', pa.int64())])]\n"
+    )
+    module = helper_package("fx_table", {"__init__.py": header + source})
+    request = json.loads(
+        function(module.chunk).registration_request.to_canonical_json()
+    )
+    assert request["signature"]["output"] == {"kind": "table", "fields": _CHUNK_FIELDS}
+
+
+@pytest.mark.parametrize("output_schema", [pa.schema(_CHUNK), _CHUNK])
+def test_generator_function_takes_its_rows_from_output_schema(output_schema):
+    @function(
+        input_schema=pa.schema([pa.field("body", pa.string(), nullable=False)]),
+        output_schema=output_schema,
+    )
+    def chunk(body) -> Table:
+        yield {"text": body, "ordinal": 0}
+
+    output = json.loads(chunk.registration_request.to_canonical_json())["signature"][
+        "output"
+    ]
+    assert output == {"kind": "table", "fields": _CHUNK_FIELDS}
+
+
 @pytest.mark.parametrize(
-    ("declaration", "statement"),
+    ("source", "options", "message"),
     [
-        ("def", "yield value"),
-        ("def", "yield from [value]"),
-        ("async def", "yield value"),
+        ("async def f(value: int) -> int:\n    yield value\n", {}, "async generator"),
+        ("def f(value: int) -> int:\n    yield value\n", {}, "returns a table"),
+        (
+            "def f(value: int) -> Iterator[Chunk]:\n    yield value\n",
+            {},
+            "returns a table",
+        ),
+        (
+            "def f(value):\n    yield value\n",
+            {
+                "input_schema": pa.schema([pa.field("value", pa.int64(), False)]),
+                "output_schema": pa.schema(_CHUNK),
+            },
+            "returns a table",
+        ),
+        ("def f(value: int) -> Table:\n    yield value\n", {}, "needs its columns"),
+        (
+            "def f(value: int) -> Table[Chunk]:\n    return value\n",
+            {},
+            "must be a generator",
+        ),
+        (
+            "def f(value: int) -> Table[int]:\n    yield value\n",
+            {},
+            "rows of a struct type",
+        ),
+        (
+            "def f(value: int) -> Table[Optional[Chunk]]:\n    yield None\n",
+            {},
+            "cannot yield None rows",
+        ),
+        (
+            "def f(value) -> Table:\n    yield value\n",
+            {
+                "input_schema": pa.schema([pa.field("value", pa.int64(), False)]),
+                "output_schema": pa.int64(),
+            },
+            "rows of a struct type",
+        ),
+        (
+            "def f(value: pa.Array) -> Table:\n    yield value\n",
+            {
+                "input_schema": pa.schema([pa.field("value", pa.int64(), False)]),
+                "output_schema": pa.schema(_CHUNK),
+            },
+            "one row per call",
+        ),
     ],
 )
-def test_generator_functions_are_rejected_at_decoration(
-    helper_package, decorator, explicit_schemas, class_function, declaration, statement
+def test_generator_function_rejects_a_non_table_declaration(
+    helper_package, source, options, message
 ):
-    signature = (
-        "__call__(self, value: int)" if class_function else "generates(value: int)"
+    header = (
+        "from collections.abc import Iterator\n"
+        "from typing import Annotated, Optional\n"
+        "import pyarrow as pa\n"
+        "from lancedb.functions import Table\n"
+        "Chunk = Annotated[dict, pa.struct([('text', pa.string())])]\n"
     )
-    source = f"{declaration} {signature} -> int:\n    {statement}\n"
-    if class_function:
-        source = "class generates:\n" + textwrap.indent(source, "    ")
-    module = helper_package("fx_generator", {"__init__.py": source})
-    options = (
-        {
-            "input_schema": pa.schema([pa.field("value", pa.int64(), nullable=False)]),
-            "output_schema": pa.int64(),
-        }
-        if explicit_schemas
-        else {}
-    )
-    with pytest.raises(TypeError) as error:
-        decorator(**options)(module.generates)
-    message = str(error.value)
-    assert "generator Functions are not supported" in message
-    assert "return a value" in message
-    assert "return a list" in message
+    module = helper_package("fx_generator", {"__init__.py": header + source})
+    with pytest.raises(TypeError, match=message):
+        function(**options)(module.f)
 
 
 @pytest.mark.filterwarnings("ignore:lancedb.udf is deprecated:DeprecationWarning")
