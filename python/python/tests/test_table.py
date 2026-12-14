@@ -3796,6 +3796,43 @@ def test_null_bad_vectors_keep_requested_non_nullable_schema(
     assert table.count_rows() == 1
 
 
+@pytest.mark.parametrize("tensor", [False, True])
+@pytest.mark.parametrize("mode", ["create", "overwrite"])
+def test_null_bad_vectors_rejected_by_non_nullable_target(
+    mem_db: DBConnection, tensor, mode
+):
+    vectors = pa.FixedShapeTensorArray.from_numpy_ndarray(
+        np.array([[1.0, 2.0], [np.nan, 4.0], [5.0, 6.0]], dtype=np.float32)
+    )
+    if not tensor:
+        vectors = vectors.storage
+    # The input field is nullable (PyArrow's default), the requested one is not.
+    data = pa.table({"id": [0, 1, 2], "vector": vectors})
+    schema = data.schema.set(1, pa.field("vector", vectors.type, nullable=False))
+    if mode == "overwrite":
+        mem_db.create_table("test", data.slice(0, 1).cast(schema), schema=schema)
+
+    # The sanitizer's error surfaces through the native writer as RuntimeError.
+    with pytest.raises((ValueError, RuntimeError), match="is not nullable"):
+        mem_db.create_table(
+            "test", data, schema=schema, on_bad_vectors="null", mode=mode
+        )
+
+    if mode == "overwrite":
+        table = mem_db.open_table("test")
+        assert not table.schema.field("vector").nullable
+        assert table.to_arrow()["vector"].to_pylist() == [[1.0, 2.0]]
+    # Replacing the bad vector instead of nulling it still works.
+    table = mem_db.create_table(
+        "test", data, schema=schema, on_bad_vectors="fill", mode="overwrite"
+    )
+    assert table.to_arrow()["vector"].to_pylist() == [
+        [1.0, 2.0],
+        [0.0, 4.0],
+        [5.0, 6.0],
+    ]
+
+
 @pytest.mark.parametrize("bad_prefix", [[np.nan, 3.0], [np.nan, 3.0, 4.0]])
 def test_bad_vectors_inferred_reader_uses_surviving_rows(
     mem_db: DBConnection, bad_prefix

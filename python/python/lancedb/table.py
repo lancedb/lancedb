@@ -1722,7 +1722,18 @@ def _sanitize_data(
         metadata=metadata,
         overwrite_schema=overwrite_schema,
     )
-    reader = _restore_declared_nullability(reader, declared_schema, target_schema)
+    reader = _restore_declared_nullability(
+        reader,
+        declared_schema,
+        target_schema,
+        null_vector_columns=(
+            _vector_column_names(
+                declared_schema, target_schema, metadata, overwrite_schema
+            )
+            if on_bad_vectors == "null"
+            else ()
+        ),
+    )
 
     if target_schema is None:
         vector_columns = (
@@ -1750,10 +1761,26 @@ def _sanitize_data(
     return reader
 
 
+def _vector_column_names(
+    schema: pa.Schema,
+    target_schema: Optional[pa.Schema],
+    metadata: Optional[dict],
+    overwrite_schema: Optional[pa.Schema],
+) -> Tuple[str, ...]:
+    return tuple(
+        column["name"]
+        for column in _find_vector_columns(
+            schema, target_schema, metadata, overwrite_schema=overwrite_schema
+        )
+    )
+
+
 def _restore_declared_nullability(
     reader: pa.RecordBatchReader,
     declared_schema: pa.Schema,
     target_schema: Optional[pa.Schema],
+    *,
+    null_vector_columns: Sequence[str] = (),
 ) -> pa.RecordBatchReader:
     """Undo the nullable vector fields of on_bad_vectors="null" where nothing
     allows nulls.
@@ -1762,28 +1789,49 @@ def _restore_declared_nullability(
     vectors can reach a nullable target field. A field stays non-nullable when
     the input declared it so and the target field (if any) does too, so the
     stored or cast schema keeps the requested constraint.
+
+    ``null_vector_columns`` are the vector columns that on_bad_vectors="null"
+    may have set to null. When the target field of one of them is
+    non-nullable, the field is made non-nullable whatever the input declared.
+    A null left in such a non-nullable vector field raises instead of being
+    stored.
     """
     fields = []
+    checked = []
     changed = False
     for field in reader.schema:
+        target_field = (
+            None
+            if target_schema is None or target_schema.get_field_index(field.name) < 0
+            else target_schema.field(field.name)
+        )
         index = declared_schema.get_field_index(field.name)
-        if field.nullable and index >= 0 and not declared_schema.field(index).nullable:
-            target_field = (
-                None
-                if target_schema is None
-                or target_schema.get_field_index(field.name) < 0
-                else target_schema.field(field.name)
-            )
-            if target_field is None or not target_field.nullable:
+        declared_non_nullable = index >= 0 and not declared_schema.field(index).nullable
+        target_non_nullable = target_field is not None and not target_field.nullable
+        keep_non_nullable = target_non_nullable or (
+            declared_non_nullable and target_field is None
+        )
+        if field.name in null_vector_columns and keep_non_nullable:
+            checked.append(field.name)
+        if field.nullable and keep_non_nullable:
+            if field.name in null_vector_columns or declared_non_nullable:
                 field = field.with_nullable(False)
                 changed = True
         fields.append(field)
-    if not changed:
+    if not changed and not checked:
         return reader
     schema = pa.schema(fields, metadata=reader.schema.metadata)
 
     def gen():
         for batch in reader:
+            for name in checked:
+                if batch.column(name).null_count:
+                    raise ValueError(
+                        f"Vector column '{name}' is not nullable, but "
+                        'on_bad_vectors="null" left null vectors in it. Use '
+                        'on_bad_vectors="drop" or "fill", or make the field '
+                        "nullable."
+                    )
             yield pa.RecordBatch.from_arrays(batch.columns, schema=schema)
 
     return pa.RecordBatchReader.from_batches(schema, gen())
