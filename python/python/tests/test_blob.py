@@ -4756,6 +4756,7 @@ class _VendedBaseOptionsNamespace:
 
 def test_namespace_to_lance_omits_vended_base_options_from_pickle(tmp_path):
     """Namespace-vended base_<id>.* options stay out of LanceDataset pickle state."""
+    pytest.importorskip("lance")
     import pickle
     from lance_namespace import LanceNamespace
     from lancedb.namespace import LanceNamespaceDBConnection
