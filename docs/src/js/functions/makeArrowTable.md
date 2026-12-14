@@ -52,6 +52,14 @@ struct inside a list or map leaves out.
 A field that is not part of the provided schema is an error, at any depth.  A
 field whose value is `undefined` is ignored.
 
+A list column takes an array or a typed array, also inside lists, maps and
+structs.  A string, number, boolean or `bigint` is rejected instead of being
+stored as a list of its characters or as an empty list (except in float vector
+(fixed-size list) columns).
+
+A boolean column rejects a string, also inside lists, maps and structs,
+instead of storing it as `false` (`"true"` included).
+
 If the input is empty then a schema must be provided to create an empty table.
 
 When a schema is not specified then data types will be inferred.  The inference

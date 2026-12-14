@@ -3,6 +3,7 @@
 
 import json
 import os
+import sys
 from unittest.mock import MagicMock
 import random
 
@@ -349,10 +350,27 @@ def test_linear_combination_accepts_boundary_weight(weight):
     assert LinearCombinationReranker(weight=weight).weight == weight
 
 
-@pytest.mark.parametrize("k", [float("nan"), 0, -1])
+@pytest.mark.parametrize("fill", [float("nan"), float("inf"), float("-inf")])
+def test_linear_combination_rejects_non_finite_fill(fill):
+    with pytest.raises(ValueError, match="fill must be finite"):
+        LinearCombinationReranker(fill=fill)
+
+
+@pytest.mark.parametrize("k", [float("nan"), float("inf"), float("-inf"), 0, -1])
 def test_rrf_rejects_invalid_k(k):
-    with pytest.raises(ValueError, match="K must be greater than 0"):
+    with pytest.raises(ValueError, match="K must be finite and greater than 0"):
         RRFReranker(K=k)
+
+
+def test_rrf_accepts_finite_k():
+    results = pa.table({"id": [1, 2, 3]})
+
+    reranked = RRFReranker(K=1).rerank_vector("query", results)
+
+    assert reranked["id"].to_pylist() == [1, 2, 3]
+    assert reranked["_relevance_score"].to_pylist() == pytest.approx(
+        [1 / 2, 1 / 3, 1 / 4]
+    )
 
 
 def test_rrf_reranker(tmp_path):
@@ -787,12 +805,12 @@ def test_rank_fusion_multivector_can_keep_duplicate_rows(reranker_cls):
     ]
 
 
-@pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
+@pytest.mark.parametrize(
+    "reranker_cls", [RRFReranker, MRRReranker, LinearCombinationReranker]
+)
 @pytest.mark.parametrize("return_score", ["relevance", "all"])
 @pytest.mark.parametrize("vector_id, fts_id", [(None, None), (None, 1), (1, None)])
-def test_rank_fusion_hybrid_rejects_null_row_ids(
-    reranker_cls, return_score, vector_id, fts_id
-):
+def test_hybrid_rejects_null_row_ids(reranker_cls, return_score, vector_id, fts_id):
     vector = pa.table(
         {"_rowid": pa.array([vector_id], pa.uint64()), "_distance": [0.1]}
     )
@@ -1009,6 +1027,68 @@ def test_openai_reranker_does_not_send_temperature():
     assert "temperature" not in create.call_args.kwargs
 
 
+@pytest.mark.parametrize(
+    ("environment_variable", "dependency", "make_reranker", "message"),
+    [
+        (
+            "OPENAI_API_KEY",
+            "openai",
+            lambda: OpenaiReranker(api_key=None),
+            "OPENAI_API_KEY not set. Either set it in your environment or "
+            "pass it as `api_key` argument to the OpenaiReranker.",
+        ),
+        (
+            "COHERE_API_KEY",
+            "cohere",
+            lambda: CohereReranker(api_key=None),
+            "COHERE_API_KEY not set. Either set it in your environment or "
+            "pass it as `api_key` argument to the CohereReranker.",
+        ),
+        (
+            "VOYAGE_API_KEY",
+            "voyageai",
+            lambda: VoyageAIReranker(model_name="rerank-2.5", api_key=None),
+            "VOYAGE_API_KEY not set. Either set it in your environment or "
+            "pass it as `api_key` argument to the VoyageAIReranker.",
+        ),
+        (
+            "JINA_API_KEY",
+            "requests",
+            lambda: JinaReranker(api_key=None),
+            "JINA_API_KEY not set. Either set it in your environment or "
+            "pass it as `api_key` argument to the JinaReranker.",
+        ),
+    ],
+    ids=["openai", "cohere", "voyageai", "jina"],
+)
+def test_reranker_missing_api_key_message(
+    monkeypatch, environment_variable, dependency, make_reranker, message
+):
+    monkeypatch.delenv(environment_variable, raising=False)
+    # The SDK is imported before the key check; a stub keeps the test offline.
+    monkeypatch.setitem(sys.modules, dependency, MagicMock(spec=[]))
+    reranker = make_reranker()
+
+    with pytest.raises(ValueError) as exc_info:
+        reranker._client
+
+    assert str(exc_info.value) == message
+
+
+@pytest.mark.parametrize("reranker", [MRRReranker(), RRFReranker()], ids=["mrr", "rrf"])
+def test_rerank_multivector_missing_rowid_message(reranker):
+    results = [pa.table({"id": [1]}), pa.table({"id": [2]})]
+
+    with pytest.raises(ValueError) as exc_info:
+        reranker.rerank_multivector(results)
+
+    assert str(exc_info.value) == (
+        "'_rowid' is required for deduplication. "
+        "add _rowid to search results like this: "
+        "`search().with_row_id(True)`"
+    )
+
+
 @pytest.mark.skipif(
     os.environ.get("JINA_API_KEY") is None, reason="JINA_API_KEY not set"
 )
@@ -1075,6 +1155,46 @@ def test_typesafe_reranker_with_fake_client(tmp_path, batch_size, return_score):
     else:
         assert set(state) == {"query"}
         assert 1 <= len(questions) <= batch_size
+
+
+def test_reranked_vector_query_respects_batch_size(mem_db):
+    table = mem_db.create_table("docs", _query_text_table_data())
+    reranker = TypeSafeReranker()
+    reranker._client = _FakeTypeSafeClient()
+    query = table.search([0.1, 0.2]).rerank(reranker, query_string="goodbye world")
+
+    # Sorting by relevance can combine the original batches into one Arrow chunk.
+    batches = list(query.to_batches(batch_size=2))
+
+    assert max(batch.num_rows for batch in batches) <= 2
+    result = pa.Table.from_batches(batches)
+    assert result["text"].to_pylist() == ["goodbye world", "hello world", "hello there"]
+    assert result["_relevance_score"].to_pylist() == [1.0, 0.5, 0.0]
+
+
+@pytest.mark.parametrize("batch_size", [-1, 2**32])
+def test_reranked_vector_query_validates_batch_size_before_execution(
+    mem_db, monkeypatch, batch_size
+):
+    table = mem_db.create_table("docs", _query_text_table_data())
+    vector_results = table.search([0.1, 0.2]).to_arrow()
+    reranker = TypeSafeReranker()
+    reranker._client = _FakeTypeSafeClient()
+    query = table.search([0.1, 0.2]).rerank(reranker, query_string="goodbye world")
+
+    executed = False
+
+    def fake_execute_query(*args, **kwargs):
+        nonlocal executed
+        executed = True
+        return vector_results.to_reader()
+
+    monkeypatch.setattr(table, "_execute_query", fake_execute_query)
+
+    with pytest.raises(OverflowError, match="unsigned 32-bit"):
+        query.to_batches(batch_size=batch_size)
+
+    assert not executed
 
 
 def test_typesafe_reranker_scores_each_row():

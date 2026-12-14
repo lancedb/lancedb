@@ -16,6 +16,7 @@ from datetime import timedelta
 from enum import Enum
 from itertools import islice
 from operator import index as _as_index
+from time import monotonic
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -900,9 +901,12 @@ def _hybrid_sub_query_limit(
     default RRF reranker the window is raised to DEFAULT_HYBRID_RANK_WINDOW so
     that a smaller page does not change the fused ranking (#4758). Custom and
     model rerankers keep the caller's `limit + offset` budget, since every
-    candidate is sent to them, and an empty page never gets the floor.
+    candidate is sent to them, and an empty page never gets the floor. The
+    window saturates at ``2**32 - 1``, as the Rust hybrid path does with
+    ``saturating_add``, so a page past that many candidates per side comes back
+    short.
     """
-    window = limit + offset
+    window = min(limit + offset, _U32_MAX)
     if limit > 0 and (reranker is None or type(reranker) is RRFReranker):
         return max(window, DEFAULT_HYBRID_RANK_WINDOW)
     return window
@@ -2690,32 +2694,40 @@ class LanceQueryBuilder(ABC):
                 **kwargs,
             )
 
-        table_schema = self._table.schema
-        has_blob_columns = schema_has_blob_field(table_schema)
-        output_schema = getattr(self, "output_schema", None)
-        if (
-            has_blob_columns
-            and output_schema is not None
-            and schema_has_blob_field(output_schema())
-        ):
-            if (flatten is None or blob_mode != "lazy") and timeout is None:
-                df = self._plain_scan_to_pandas(
-                    blob_mode, flatten=flatten, _schema=table_schema, **kwargs
-                )
-                if df is not None:
-                    return df
-            if _query_needs_lance_scanner(self):
-                raise _unsupported_blob_pandas_error(
-                    "this query shape cannot use Lance native pandas conversion"
-                )
-
         arrow_mode: BlobMode = "descriptions" if blob_mode == "lazy" else blob_mode
-        tbl = self._to_arrow_in_mode(timeout, arrow_mode, schema=table_schema)
+        if type(self) is LanceHybridQueryBuilder and self._uses_builtin_to_arrow():
+            # Use the execution schema for conversion, including when the
+            # candidate searches and payload take run on a pinned handle.
+            tbl, table_schema = self._collect_hybrid_arrow(
+                timeout=timeout, blob_mode=arrow_mode
+            )
+        else:
+            table_schema = self._table.schema
+            output_schema = getattr(self, "output_schema", None)
+            if (
+                schema_has_blob_field(table_schema)
+                and output_schema is not None
+                and schema_has_blob_field(output_schema())
+            ):
+                if (flatten is None or blob_mode != "lazy") and timeout is None:
+                    df = self._plain_scan_to_pandas(
+                        blob_mode, flatten=flatten, _schema=table_schema, **kwargs
+                    )
+                    if df is not None:
+                        return df
+                if _query_needs_lance_scanner(self):
+                    raise _unsupported_blob_pandas_error(
+                        "this query shape cannot use Lance native pandas conversion"
+                    )
+            tbl = self._to_arrow_in_mode(timeout, arrow_mode, schema=table_schema)
+
         if (
             blob_mode == "lazy"
             and schema_has_blob_field(tbl.schema)
             and not blob_v2_projection_sources(
-                table_schema if has_blob_columns else self._table.schema,
+                table_schema
+                if schema_has_blob_field(table_schema)
+                else self._table.schema,
                 self._columns,
             )
         ):
@@ -4071,7 +4083,16 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         -------
         LanceVectorQueryBuilder
             The LanceQueryBuilder object.
+
+        Raises
+        ------
+        TypeError
+            If distance_type is not a string.
         """
+        if not isinstance(distance_type, str):
+            raise TypeError(
+                f"distance_type must be a str, got {type(distance_type).__name__}"
+            )
         self._distance_type = distance_type.lower()
         return self
 
@@ -4441,10 +4462,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             result_set = self._reranker.rerank_vector(self._str_query, rs_table)
             check_reranker_result(result_set)
             result_set = _merge_query_snapshot(result_set, rs_table)
-            # convert result_set back to RecordBatchReader
-            result_set = pa.RecordBatchReader.from_batches(
-                result_set.schema, result_set.to_batches()
-            )
+            result_set = result_set.to_reader(max_chunksize=batch_size or None)
 
         return self._batches_in_mode(result_set, blob_mode, blob_sources, schema)
 
@@ -4476,6 +4494,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         -------
         pa.RecordBatchReader
         """
+        batch_size = _normalize_ranked_batch_size(batch_size)
         self._reject_paginated_terminal()
         blob_sources, schema = self._prepare_blob_execution(blob_mode)
         return self._to_batches_prepared(
@@ -5247,11 +5266,110 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
         self._reject_paginated_terminal()
-        blob_sources, schema = self._prepare_blob_execution(blob_mode, schema=schema)
-        results = self._rank_hybrid(timeout=timeout, schema=schema)
-        return self._finish_hybrid_results(
+        table, _ = self._collect_hybrid_arrow(
+            timeout=timeout, blob_mode=blob_mode, schema=schema
+        )
+        return table
+
+    def _collect_hybrid_arrow(
+        self,
+        *,
+        timeout: Optional[timedelta],
+        blob_mode: BlobMode,
+        schema: Optional[pa.Schema] = None,
+    ) -> tuple[pa.Table, Optional[pa.Schema]]:
+        builder, results, blob_sources, schema = self._execute_hybrid_page(
+            timeout=timeout, blob_mode=blob_mode, schema=schema
+        )
+        table = builder._finish_hybrid_results(
             results, blob_mode=blob_mode, blob_sources=blob_sources, schema=schema
         )
+        return table, schema
+
+    def _late_materialization_snapshot(
+        self,
+    ) -> Optional[tuple[LanceHybridQueryBuilder, pa.Schema]]:
+        from .table import LanceTable
+
+        table = self._table
+        if (
+            type(table) is not LanceTable
+            or table._namespace_client is not None
+            or "QueryTable" in table._pushdown_operations
+            or _is_remote_query_table(table)
+            or (self._reranker is not None and type(self._reranker) is not RRFReranker)
+            or isinstance(self._columns, dict)
+            or self._has_scan_memory_bounds()
+            or self._use_rte is True
+            or _wal_hybrid.pk_fusion_learned(table, self._use_rte)
+        ):
+            return None
+
+        pinned = table._pin_current_snapshot()
+        # An RTE search must run on the live handle. A pin is a time-travel
+        # handle, and IDs synthesized by PK fusion cannot be used for a take.
+        if self._use_rte is None and pinned._table._inner._has_rte_spec_sync():
+            return None
+
+        schema = pinned.schema
+        columns = self._columns or schema.names
+        if (
+            set(columns)
+            & {
+                "_rowid",
+                "_rowaddr",
+                "_rowoffset",
+                "_distance",
+                "_score",
+                "_relevance_score",
+                "query_index",
+            }
+            or len(set(columns)) != len(columns)
+            or any(column not in schema.names for column in columns)
+        ):
+            return None
+
+        vector_input = self._query if self._vector is None else self._vector
+        if isinstance(vector_input, str):
+            functions = table._get_embedding_functions(schema)
+            metadata = (schema.metadata or {}).get(b"embedding_functions")
+            pinned._embedding_functions_cache = (metadata, functions)
+
+        builder = copy(self)
+        builder._table = pinned
+        return builder, schema
+
+    def _execute_hybrid_page(
+        self,
+        *,
+        timeout: Optional[timedelta],
+        blob_mode: BlobMode,
+        schema: Optional[pa.Schema] = None,
+        for_batches: bool = False,
+    ) -> tuple[LanceHybridQueryBuilder, pa.Table, dict[str, str], Optional[pa.Schema]]:
+        validate_blob_mode(blob_mode)
+        snapshot = self._late_materialization_snapshot()
+        if snapshot is not None:
+            pinned, pinned_schema = snapshot
+            sources, _ = pinned._prepare_blob_execution(blob_mode, schema=pinned_schema)
+            try:
+                results = pinned._run_hybrid(
+                    timeout=timeout, schema=pinned_schema, late_materialize=True
+                )
+            except Exception as error:
+                if not _wal_hybrid._is_wal_row_id_refusal(error):
+                    raise
+                # The original eager path handles the refusal and any PK retry.
+            else:
+                return pinned, results, sources, pinned_schema
+
+        if for_batches:
+            builder, sources, schema = self._prepare_ranked_batch_execution(blob_mode)
+        else:
+            builder = self
+            sources, schema = self._prepare_blob_execution(blob_mode, schema=schema)
+        results = builder._rank_hybrid(timeout=timeout, schema=schema)
+        return builder, results, sources, schema
 
     def _rank_hybrid(
         self, *, timeout: Optional[timedelta], schema: Optional[pa.Schema]
@@ -5264,18 +5382,43 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             caller_requested_row_id=self._caller_requested_row_id,
         )
 
+    def _prepare_hybrid_legs(
+        self,
+        *,
+        schema: Optional[pa.Schema],
+        late_materialize: bool,
+    ) -> tuple[bool, bool]:
+        self._create_query_builders(schema=schema)
+        fts_query, vector_query = self._fts_query, self._vector_query
+        batched_vector_query = (
+            _multivector_batch_dim(vector_query._execution_query_object().vector)
+            is not None
+        )
+        late_materialize = (
+            late_materialize and self._pk_fusion is None and not batched_vector_query
+        )
+        if late_materialize:
+            fts_query.select(["_score"]).with_row_id(True)
+            vector_query.select(["_distance"]).with_row_id(True)
+        return late_materialize, batched_vector_query
+
     def _run_hybrid(
         self,
         *,
         timeout: Optional[timedelta] = None,
         schema: Optional[pa.Schema],
+        late_materialize: bool = False,
     ) -> pa.Table:
-        self._create_query_builders(schema=schema)
+        late_materialize, batched_vector_query = self._prepare_hybrid_legs(
+            schema=schema, late_materialize=late_materialize
+        )
         fts_query, vector_query = self._fts_query, self._vector_query
-        # WAL-PK-FUSION: without the fallback, both legs always ask for row ids.
-        if self._pk_fusion is None:
-            fts_query = fts_query.with_row_id(True)
-            vector_query = vector_query.with_row_id(True)
+        # Eager execution still needs the fusion key even when its plan does
+        # not request row IDs. PK fusion provides its own keys on RTE tables.
+        if self._pk_fusion is None and not late_materialize:
+            fts_query.with_row_id(True)
+            vector_query.with_row_id(True)
+        start = monotonic() if late_materialize and timeout is not None else None
         if (
             isinstance(self._where, str)
             and _uses_sql_subquery_filter(self._where)
@@ -5307,10 +5450,6 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
                 vector_results, fts_results
             )
 
-        batched_vector_query = (
-            _multivector_batch_dim(vector_query._execution_query_object().vector)
-            is not None
-        )
         results = self._combine_hybrid_results(
             fts_results=fts_results,
             vector_results=vector_results,
@@ -5322,7 +5461,34 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             offset=self._offset,
             batched_vector_query=batched_vector_query,
         )
+        if late_materialize:
+            if start is not None and timeout is not None:
+                timeout = max(
+                    timedelta(0), timeout - timedelta(seconds=monotonic() - start)
+                )
+            results = self._materialize_hybrid_page(results, timeout)
         return _merge_query_snapshot(results, fts_results, vector_results)
+
+    def _materialize_hybrid_page(
+        self, ranked: pa.Table, timeout: Optional[timedelta]
+    ) -> pa.Table:
+        row_ids = ranked["_rowid"].to_pylist()
+        take = self._table.take_row_ids(row_ids, with_row_id=True)
+        if self._columns:
+            take.select(self._columns)
+        if self._use_rte is False:
+            take.use_rte(False)
+        if row_ids:
+            payload = take.to_arrow(timeout=timeout)
+            if payload["_rowid"].to_pylist() != row_ids:
+                raise RuntimeError("Hybrid search could not fetch the ranked rows")
+        else:
+            payload = take.output_schema().empty_table()
+
+        result = payload.drop(["_rowid"])
+        for field, column in zip(ranked.schema, ranked.columns):
+            result = result.append_column(field, column)
+        return result
 
     def _finish_hybrid_results(
         self,
@@ -5506,8 +5672,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         """
         batch_size = _normalize_ranked_batch_size(batch_size)
         self._reject_paginated_terminal()
-        builder, sources, schema = self._prepare_ranked_batch_execution(blob_mode)
-        results = builder._rank_hybrid(timeout=timeout, schema=schema)
+        builder, results, sources, schema = self._execute_hybrid_page(
+            timeout=timeout, blob_mode=blob_mode, for_batches=True
+        )
         if builder._pk_fusion is not None:
             results = builder._pk_fusion.strip(results)
         elif (
@@ -5794,7 +5961,16 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         -------
         LanceVectorQueryBuilder
             The LanceQueryBuilder object.
+
+        Raises
+        ------
+        TypeError
+            If distance_type is not a string.
         """
+        if not isinstance(distance_type, str):
+            raise TypeError(
+                f"distance_type must be a str, got {type(distance_type).__name__}"
+            )
         self._distance_type = distance_type.lower()
         return self
 
@@ -5911,24 +6087,27 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             raise PaginationUnsupportedError(
                 "explain_plan() does not support cursor pagination"
             )
-        self._create_query_builders()
+        builder, late_materialize = self._hybrid_plan_builder()
 
-        reranker_label = str(self._reranker) if self._reranker else "No reranker"
-        vector_plan = self._table._explain_plan(
-            self._vector_query._execution_query_object(), verbose=verbose
+        reranker_label = str(builder._reranker) if builder._reranker else "No reranker"
+        vector_plan = builder._table._explain_plan(
+            builder._vector_query._execution_query_object(), verbose=verbose
         )
-        fts_plan = self._table._explain_plan(
-            self._fts_query.to_query_object(), verbose=verbose
+        fts_plan = builder._table._explain_plan(
+            builder._fts_query.to_query_object(), verbose=verbose
         )
         # Indent sub-plans under the reranker
         indented_vector = "\n".join("  " + line for line in vector_plan.splitlines())
         indented_fts = "\n".join("  " + line for line in fts_plan.splitlines())
-        return f"{reranker_label}\n  {indented_vector}\n  {indented_fts}"
+        plan = f"{reranker_label}\n  {indented_vector}\n  {indented_fts}"
+        if late_materialize:
+            plan += "\n  Final ordered take after RRF offset and limit"
+        return plan
 
     def analyze_plan(
         self, distributed_metrics: AnalyzePlanDistributedMetrics = "aggregate"
     ) -> str:
-        """Execute the query and display with runtime metrics.
+        """Execute the candidate searches and display their runtime metrics.
 
         Parameters
         ----------
@@ -5944,23 +6123,33 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             raise PaginationUnsupportedError(
                 "analyze_plan() does not support cursor pagination"
             )
-        self._create_query_builders()
+        builder, late_materialize = self._hybrid_plan_builder()
 
         results = ["Vector Search Plan:"]
         results.append(
-            self._table._analyze_plan(
-                self._vector_query._execution_query_object(),
+            builder._table._analyze_plan(
+                builder._vector_query._execution_query_object(),
                 distributed_metrics=distributed_metrics,
             )
         )
         results.append("FTS Search Plan:")
         results.append(
-            self._table._analyze_plan(
-                self._fts_query.to_query_object(),
+            builder._table._analyze_plan(
+                builder._fts_query.to_query_object(),
                 distributed_metrics=distributed_metrics,
             )
         )
+        if late_materialize:
+            results.append("Final ordered take after RRF offset and limit (unprofiled)")
         return "\n".join(results)
+
+    def _hybrid_plan_builder(self) -> tuple[LanceHybridQueryBuilder, bool]:
+        snapshot = self._late_materialization_snapshot()
+        builder, schema = snapshot if snapshot is not None else (self, None)
+        late_materialize, _ = builder._prepare_hybrid_legs(
+            schema=schema, late_materialize=snapshot is not None
+        )
+        return builder, late_materialize
 
     def _blob_output_schema(self) -> pa.Schema:
         self._create_query_builders()

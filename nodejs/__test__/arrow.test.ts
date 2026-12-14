@@ -877,6 +877,161 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       }
     });
 
+    // Arrow's list builder reads any value by length and index: it would
+    // store "abc" as ["a", "b", "c"] and a number or boolean as [].
+    it("rejects a string, number or boolean given for a list", async function () {
+      const item = (type: unknown) => new Field("item", type, true);
+      const schema = new Schema([
+        new Field("tags", new List(item(new Utf8())), true),
+        new Field("ids", new List(item(new Int32())), true),
+        new Field("pair", new FixedSizeList(2, item(new Int32())), true),
+        new Field("nested", new List(item(new List(item(new Int32())))), true),
+        new Field("times", new List(item(new TimestampMillisecond())), true),
+        new Field(
+          "info",
+          new Struct([new Field("ids", new List(item(new Int32())), true)]),
+          true,
+        ),
+      ]);
+
+      const valid = makeArrowTable(
+        [
+          {
+            tags: ["a", "bc"],
+            ids: new Int32Array([1, 2]),
+            pair: [1, 2],
+            nested: [[1], null, []],
+            times: [new Date(0)],
+            info: { ids: [3] },
+          },
+          { tags: null, ids: undefined, pair: null, nested: null, info: null },
+        ],
+        { schema },
+      );
+      expect(valid.getChild("tags")?.get(0)?.toArray()).toEqual(["a", "bc"]);
+      expect(Array.from(valid.getChild("ids")?.get(0) ?? [])).toEqual([1, 2]);
+      expect(valid.getChild("nested")?.get(0)?.get(1)).toBeNull();
+      expect(valid.getChild("tags")?.get(1)).toBeNull();
+
+      for (const [row, message] of [
+        [
+          { tags: "abc" },
+          `Expected a list for column 'tags' but found string "abc" at row 0`,
+        ],
+        [
+          { ids: 5 },
+          "Expected a list for column 'ids' but found number 5 at row 0",
+        ],
+        [
+          { ids: true },
+          "Expected a list for column 'ids' but found boolean true at row 0",
+        ],
+        [
+          { ids: BigInt(5) },
+          "Expected a list for column 'ids' but found bigint 5n at row 0",
+        ],
+        [
+          { pair: "ab" },
+          `Expected a list for column 'pair' but found string "ab" at row 0`,
+        ],
+        [
+          { nested: [[1], 5] },
+          "Expected a list for column 'nested' but found number 5 at row 0",
+        ],
+        [
+          { nested: new Int32Array([1, 2]) },
+          "Expected a list for column 'nested' but found number 1 at row 0",
+        ],
+        [
+          { times: "abc" },
+          `Expected a list for column 'times' but found string "abc" at row 0`,
+        ],
+        [
+          { info: { ids: "abc" } },
+          `Expected a list for column 'info.ids' but found string "abc" at row 0`,
+        ],
+      ] as const) {
+        expect(() => makeArrowTable([row], { schema })).toThrow(message);
+      }
+    });
+
+    // Arrow's Bool builder stores every string, "true" included, as false.
+    it("rejects a string given for a boolean", async function () {
+      const item = (type: unknown) => new Field("item", type, true);
+      const schema = new Schema([
+        new Field("flag", new Bool(), true),
+        new Field("flags", new List(item(new Bool())), true),
+        new Field(
+          "info",
+          new Struct([new Field("flag", new Bool(), true)]),
+          true,
+        ),
+        new Field(
+          "byName",
+          new Map_(
+            new Field(
+              "entries",
+              new Struct([
+                new Field("key", new Utf8(), false),
+                new Field("value", new Bool(), true),
+              ]),
+              false,
+            ),
+            true,
+          ),
+          true,
+        ),
+      ]);
+
+      const valid = makeArrowTable(
+        [
+          {
+            flag: true,
+            flags: [false, null, true],
+            info: { flag: false },
+            byName: new Map([["a", true]]),
+          },
+          { flag: null, flags: null, info: null, byName: null },
+        ],
+        { schema },
+      );
+      expect(valid.getChild("flag")?.toArray()).toEqual([true, null]);
+      expect(valid.getChild("flags")?.get(0)?.toArray()).toEqual([
+        false,
+        null,
+        true,
+      ]);
+      expect(valid.getChild("info")?.get(0)?.toJSON()).toEqual({
+        flag: false,
+      });
+      expect(valid.getChild("byName")?.get(0)?.toJSON()).toEqual({ a: true });
+
+      for (const [row, message] of [
+        [
+          { flag: "true" },
+          `Expected a boolean for column 'flag' but found string "true" at row 0`,
+        ],
+        [
+          { flag: "false" },
+          `Expected a boolean for column 'flag' but found string "false" at row 0`,
+        ],
+        [
+          { flags: [true, "true"] },
+          `Expected a boolean for column 'flags' but found string "true" at row 0`,
+        ],
+        [
+          { info: { flag: "yes" } },
+          `Expected a boolean for column 'info.flag' but found string "yes" at row 0`,
+        ],
+        [
+          { byName: new Map([["a", "no"]]) },
+          `Expected a boolean for column 'byName' but found string "no" at row 0`,
+        ],
+      ] as const) {
+        expect(() => makeArrowTable([row], { schema })).toThrow(message);
+      }
+    });
+
     it("will infer FixedSizeList<Uint8> from Uint8Array values", async function () {
       const table = makeArrowTable([
         { id: "a", vector: new Uint8Array([1, 2, 3]) },

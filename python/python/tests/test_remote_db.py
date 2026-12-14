@@ -2393,6 +2393,41 @@ def test_remote_fts_tokenizer_filter_defaults(
     assert (params["stem"], params["remove_stop_words"]) == expected_filters
 
 
+def test_remote_create_fts_index_single_column_list():
+    received_requests = []
+
+    def handler(request):
+        if request.path == "/v1/table/test/create_index/":
+            received_requests.append(read_json_body(request))
+            request.send_response(200)
+            request.end_headers()
+        elif request.path == "/v1/table/test/describe/":
+            request.send_response(200)
+            request.send_header("Content-Type", "application/json")
+            request.end_headers()
+            fields = [
+                {"name": name, "type": {"type": "string"}, "nullable": False}
+                for name in ("text", "title")
+            ]
+            request.wfile.write(
+                json.dumps({"version": 1, "schema": {"fields": fields}}).encode()
+            )
+        else:
+            request.send_response(404)
+            request.end_headers()
+
+    with mock_lancedb_connection(handler) as db:
+        table = db.open_table("test")
+        with pytest.warns(DeprecationWarning, match="create_fts_index"):
+            table.create_fts_index(["text"])
+        with pytest.warns(DeprecationWarning, match="create_fts_index"):
+            with pytest.raises(ValueError):
+                table.create_fts_index(["text", "title"])
+
+    assert len(received_requests) == 1
+    assert received_requests[0]["column"] == "text"
+
+
 def test_remote_create_index_async_returns_job():
     from lancedb.index import BTree
 
@@ -4094,7 +4129,16 @@ def test_remote_embedding_config_does_not_warn_or_drop_metadata(caplog):
     )
 
 
-def test_table_wait_for_index_timeout():
+@pytest.mark.parametrize(
+    "index_names",
+    [["id_idx"], "id_idx", None],
+    ids=["list", "single_name", "generator"],
+)
+def test_table_wait_for_index_timeout(index_names):
+    def list_index_names():
+        for index in table.list_indices():
+            yield index.name
+
     def handler(request):
         index_stats = dict(
             index_type="BTREE", num_indexed_rows=1000, num_unindexed_rows=1
@@ -4148,13 +4192,15 @@ def test_table_wait_for_index_timeout():
 
     with mock_lancedb_connection(handler) as db:
         table = db.create_table("test", [{"id": 1}])
+        if index_names is None:
+            index_names = list_index_names()
         with pytest.raises(
             RuntimeError,
             match=re.escape(
                 'Timeout error: timed out waiting for indices: ["id_idx"] after 1s'
             ),
         ):
-            table.wait_for_index(["id_idx"], timedelta(seconds=1))
+            table.wait_for_index(index_names, timedelta(seconds=1))
 
 
 def _jieba_fts_handler(request):

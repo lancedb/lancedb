@@ -301,7 +301,6 @@ describe.each(arrowVersions)(
 
     it("should open historical versions and independent branches after main adds an external base", async () => {
       const dbDir = tmp.dirSync({ unsafeCleanup: true });
-      const mediaDir = tmp.dirSync({ unsafeCleanup: true });
       try {
         const db = await connect(dbDir.name);
         const main = await db.createTable("ext_base_snapshot", [{ id: 1 }]);
@@ -309,12 +308,12 @@ describe.each(arrowVersions)(
         const exp = await (await main.branches()).create("exp");
         await exp.add([{ id: 2 }]);
 
-        const mediaUri = pathToFileURL(mediaDir.name).href;
+        const mediaUri = "s3://external-bucket/media";
         await main.addBases(mediaUri);
 
-        // Latest main now references the external base and rejects without a grant.
+        // Latest main now references the cross-store base and rejects without a grant.
         await expect(db.openTable("ext_base_snapshot")).rejects.toThrow(
-          /authorize its prefix with base_store_params/,
+          /base_store_params/,
         );
 
         // Both the independent branch and the earlier main version do not reference
@@ -340,7 +339,6 @@ describe.each(arrowVersions)(
         expect(await openedMainV1.countRows()).toBe(1);
       } finally {
         dbDir.removeCallback();
-        mediaDir.removeCallback();
       }
     });
 
@@ -1188,6 +1186,21 @@ describe.each(arrowVersions)(
       await table.add([{ id: 1 }, { id: 2 }, { id: 3 }]);
       const res = await table.takeOffsets([1, 2]).toArrow();
       expect(res.getChild("id")?.toJSON()).toEqual([2, 3]);
+    });
+
+    it.each([1.7, -1, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53 + 2])(
+      "should reject invalid takeOffsets value %p",
+      (offset) => {
+        expect(() => table.takeOffsets([0, offset])).toThrow(
+          `Offset at index 1 must be a non-negative safe integer, got ${String(offset)}`,
+        );
+      },
+    );
+
+    it("should identify the invalid takeOffsets index", () => {
+      expect(() => table.takeOffsets([0, 1, -2])).toThrow(
+        "Offset at index 2 must be a non-negative safe integer, got -2",
+      );
     });
 
     it.each([

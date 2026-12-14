@@ -3285,6 +3285,11 @@ class AsyncConnection(object):
         -------
         CreateNamespaceResponse
             Response containing namespace properties
+
+        Raises
+        ------
+        TypeError
+            If mode is not a string or None.
         """
         from lance_namespace import CreateNamespaceResponse
 
@@ -3317,6 +3322,11 @@ class AsyncConnection(object):
         -------
         DropNamespaceResponse
             Response containing properties and transaction_id if applicable.
+
+        Raises
+        ------
+        TypeError
+            If mode or behavior is not a string or None.
         """
         from lance_namespace import DropNamespaceResponse
 

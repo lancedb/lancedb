@@ -26,6 +26,7 @@ import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -413,6 +414,51 @@ public class LanceDbTableRTETest {
   }
 
   @Test
+  public void testCheckpointUsesReplacementCursorWithTheOriginalTarget() throws Exception {
+    enqueue("flush_rte", 202, "");
+    enqueue(
+        "get_rte_stats",
+        200,
+        checkpointStats("{\"cursors\":{\"shard-0\":\"old\"}}", tableShard("shard-0", false, 7L)));
+    String pending = tableShard("shard-0", false, 7L, 9L);
+    enqueue(
+        "get_rte_stats",
+        200,
+        checkpointStats("{\"shard_id\":\"shard-0\",\"cursor\":\"new\"}", pending));
+    enqueue("get_rte_stats", 200, stats(pending));
+    enqueue("get_rte_stats", 200, stats(pending));
+    enqueue(
+        "get_rte_stats",
+        200,
+        checkpointStats(
+            "{\"shard_id\":\"shard-0\",\"failed_generation\":7,"
+                + "\"failure_kind\":\"compaction_job_failed\"}",
+            pending));
+    enqueue("compact_rte", 202, "");
+
+    IllegalStateException error =
+        assertTimeoutPreemptively(
+            Duration.ofSeconds(25),
+            () -> assertThrows(IllegalStateException.class, () -> rte.checkpointRTE()));
+    assertTrue(error.getMessage().contains("shard shard-0, SSTable generation 7"));
+    assertEquals(3, countCalls("compact_rte"));
+    List<JsonNode> statsRequests = new ArrayList<>();
+    for (int i = 0; i < requestPaths.size(); i++) {
+      if (operationOf(requestPaths.get(i)).equals("get_rte_stats")) {
+        statsRequests.add(MAPPER.readTree(requestBodies.get(i)).path("checkpoint"));
+      }
+    }
+    assertEquals(5, statsRequests.size());
+    assertTrue(statsRequests.get(0).isObject());
+    assertEquals(0, statsRequests.get(0).size());
+    for (int i = 1; i < statsRequests.size(); i++) {
+      assertEquals("shard-0", statsRequests.get(i).path("shard_id").textValue());
+      assertEquals(7L, statsRequests.get(i).path("target_generation").longValue());
+      assertEquals(i == 1 ? "old" : "new", statsRequests.get(i).path("cursor").textValue());
+    }
+  }
+
+  @Test
   public void testCheckpointDoesNotPileOnWhileEveryTargetBucketIsCompacting() {
     enqueue("flush_rte", 200, "");
     enqueue("get_rte_stats", 200, stats(tableShard("shard-0", true, 4L)));
@@ -557,6 +603,14 @@ public class LanceDbTableRTETest {
   /** Build a {@code rte_stats} response body from table shard fragments. */
   private static String stats(String... tableShards) {
     return "{\"rte_stats\":{\"table_shards\":[" + String.join(",", tableShards) + "]}}";
+  }
+
+  private static String checkpointStats(String diagnostic, String... tableShards) {
+    return "{\"rte_stats\":{\"table_shards\":["
+        + String.join(",", tableShards)
+        + "]},\"checkpoint\":"
+        + diagnostic
+        + "}";
   }
 
   private static String tableShard(String shardId, boolean compacting, Long... sstables) {

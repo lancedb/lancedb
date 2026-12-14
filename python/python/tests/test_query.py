@@ -2123,6 +2123,23 @@ def test_query_builder_with_metric(table):
     assert 0 <= df_cosine._distance[0] <= 1
 
 
+@pytest.mark.parametrize("method", ["distance_type", "metric"])
+@pytest.mark.parametrize("value", [None, 5])
+def test_sync_vector_distance_type_requires_string(table, method, value):
+    query = table.search([1, 2])
+
+    with pytest.raises(
+        TypeError, match=rf"distance_type must be a str, got {type(value).__name__}"
+    ):
+        getattr(query, method)(value)
+
+
+def test_sync_vector_distance_type_is_case_insensitive(table):
+    result = table.search([1, 2]).distance_type("COSINE").limit(1).to_list()
+
+    assert result[0]["id"] == 1
+
+
 def test_query_builder_with_different_vector_column():
     table = mock.MagicMock(spec=LanceTable)
     query = [4, 8]

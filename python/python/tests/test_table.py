@@ -114,6 +114,22 @@ def test_blob_thresholds_accept_integer_boundaries():
     }
 
 
+@pytest.mark.parametrize("nullable", ["false", "", 0, 1, None, object()])
+def test_blob_rejects_non_boolean_nullable(nullable):
+    with pytest.raises(
+        TypeError,
+        match=f"nullable must be a bool, got {type(nullable).__name__}",
+    ):
+        lancedb.blob("payload", nullable=nullable)
+
+
+@pytest.mark.parametrize(
+    "nullable,expected", [(True, True), (False, False), (np.bool_(True), True)]
+)
+def test_blob_accepts_boolean_nullable(nullable, expected):
+    assert lancedb.blob("payload", nullable=nullable).nullable is expected
+
+
 def test_blob_thresholds_control_writes_after_reopen(tmp_path):
     # Keep this in test_table.py: CI runs it without pylance or pandas installed.
     field = lancedb.blob(
@@ -3697,6 +3713,126 @@ def test_bad_vectors_preserve_declared_nullable_parent(
     assert reopened.to_arrow().to_pylist() == expected
 
 
+@pytest.mark.parametrize("operation", ["create", "append", "overwrite"])
+@pytest.mark.parametrize(
+    "policy, expected_ids, expected_vectors",
+    [
+        ("drop", [0, 2], [[1.0, 2.0], [5.0, 6.0]]),
+        ("fill", [0, 1, 2], [[1.0, 2.0], [-1.0, 4.0], [5.0, 6.0]]),
+        ("null", [0, 1, 2], [[1.0, 2.0], None, [5.0, 6.0]]),
+    ],
+)
+def test_bad_vectors_in_rank_one_tensor_column(
+    mem_db: DBConnection, operation, policy, expected_ids, expected_vectors
+):
+    vectors = pa.FixedShapeTensorArray.from_numpy_ndarray(
+        np.array([[1.0, 2.0], [np.nan, 4.0], [5.0, 6.0]], dtype=np.float32)
+    )
+    data = pa.table({"id": [0, 1, 2], "vector": vectors})
+    options = {"on_bad_vectors": policy, "fill_value": -1.0}
+
+    initial = pa.table(
+        {
+            "id": [-1],
+            "vector": pa.FixedShapeTensorArray.from_numpy_ndarray(
+                np.array([[9.0, 9.0]], dtype=np.float32)
+            ),
+        }
+    )
+    if operation == "create":
+        table = mem_db.create_table("test", data, **options)
+    else:
+        table = mem_db.create_table("test", initial)
+        table.add(data, mode=operation, **options)
+
+    if operation == "append":
+        expected_ids = [-1, *expected_ids]
+        expected_vectors = [[9.0, 9.0], *expected_vectors]
+    result = table.to_arrow()
+    assert result.schema.field("vector").type == vectors.type
+    assert result["id"].to_pylist() == expected_ids
+    assert result["vector"].to_pylist() == expected_vectors
+
+
+@pytest.mark.parametrize("tensor", [False, True])
+def test_null_bad_vectors_in_non_nullable_vector_input(mem_db: DBConnection, tensor):
+    vectors = pa.FixedShapeTensorArray.from_numpy_ndarray(
+        np.array([[1.0, 2.0], [np.nan, 4.0], [5.0, 6.0]], dtype=np.float32)
+    )
+    if not tensor:
+        vectors = vectors.storage
+    table = mem_db.create_table(
+        "test", schema=pa.schema([pa.field("vector", vectors.type, nullable=True)])
+    )
+    data = pa.Table.from_arrays(
+        [vectors], schema=pa.schema([pa.field("vector", vectors.type, nullable=False)])
+    )
+
+    table.add(data, on_bad_vectors="null")
+
+    assert table.to_arrow()["vector"].to_pylist() == [[1.0, 2.0], None, [5.0, 6.0]]
+
+
+@pytest.mark.parametrize("tensor", [False, True])
+def test_null_bad_vectors_keep_requested_non_nullable_schema(
+    mem_db: DBConnection, tensor
+):
+    vectors = pa.FixedShapeTensorArray.from_numpy_ndarray(
+        np.array([[1.0, 2.0]], dtype=np.float32)
+    )
+    if not tensor:
+        vectors = vectors.storage
+    schema = pa.schema([pa.field("vector", vectors.type, nullable=False)])
+    data = pa.Table.from_arrays([vectors], schema=schema)
+
+    table = mem_db.create_table("test", data, schema=schema, on_bad_vectors="null")
+
+    assert not table.schema.field("vector").nullable
+    null_vector = pa.array([None], type=pa.list_(pa.float32(), 2))
+    if tensor:
+        null_vector = pa.ExtensionArray.from_storage(vectors.type, null_vector)
+    with pytest.raises(Exception, match="null"):
+        table.add(pa.table({"vector": null_vector}))
+    assert table.count_rows() == 1
+
+
+@pytest.mark.parametrize("tensor", [False, True])
+@pytest.mark.parametrize("mode", ["create", "overwrite"])
+def test_null_bad_vectors_rejected_by_non_nullable_target(
+    mem_db: DBConnection, tensor, mode
+):
+    vectors = pa.FixedShapeTensorArray.from_numpy_ndarray(
+        np.array([[1.0, 2.0], [np.nan, 4.0], [5.0, 6.0]], dtype=np.float32)
+    )
+    if not tensor:
+        vectors = vectors.storage
+    # The input field is nullable (PyArrow's default), the requested one is not.
+    data = pa.table({"id": [0, 1, 2], "vector": vectors})
+    schema = data.schema.set(1, pa.field("vector", vectors.type, nullable=False))
+    if mode == "overwrite":
+        mem_db.create_table("test", data.slice(0, 1).cast(schema), schema=schema)
+
+    # The sanitizer's error surfaces through the native writer as RuntimeError.
+    with pytest.raises((ValueError, RuntimeError), match="is not nullable"):
+        mem_db.create_table(
+            "test", data, schema=schema, on_bad_vectors="null", mode=mode
+        )
+
+    if mode == "overwrite":
+        table = mem_db.open_table("test")
+        assert not table.schema.field("vector").nullable
+        assert table.to_arrow()["vector"].to_pylist() == [[1.0, 2.0]]
+    # Replacing the bad vector instead of nulling it still works.
+    table = mem_db.create_table(
+        "test", data, schema=schema, on_bad_vectors="fill", mode="overwrite"
+    )
+    assert table.to_arrow()["vector"].to_pylist() == [
+        [1.0, 2.0],
+        [0.0, 4.0],
+        [5.0, 6.0],
+    ]
+
+
 @pytest.mark.parametrize("bad_prefix", [[np.nan, 3.0], [np.nan, 3.0, 4.0]])
 def test_bad_vectors_inferred_reader_uses_surviving_rows(
     mem_db: DBConnection, bad_prefix
@@ -6615,6 +6751,51 @@ def test_create_scalar_index(mem_db: DBConnection):
     assert scalar_index.name == "custom_y_index"
 
 
+def test_wait_for_index_accepts_string(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("wait_for_index_string", data=[{"id": 1}])
+    table.create_index("id", config=BTree(), name="id_idx")
+
+    table.wait_for_index("id_idx", timeout=timedelta(seconds=1))
+
+
+def test_wait_for_index_consumes_generator_on_caller_thread(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("wait_for_index_generator", data=[{"id": 1}])
+    table.create_index("id", config=BTree(), name="id_idx")
+
+    def index_names():
+        for index in table.list_indices():
+            yield index.name
+
+    errors = []
+
+    def wait_for_index():
+        try:
+            table.wait_for_index(index_names(), timeout=timedelta(seconds=1))
+        except BaseException as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=wait_for_index, daemon=True)
+    thread.start()
+    thread.join(timeout=5)
+
+    assert not thread.is_alive(), "wait_for_index deadlocked"
+    if errors:
+        raise errors[0]
+
+
+@pytest.mark.asyncio
+async def test_async_wait_for_index_accepts_iterable(tmp_path):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("wait_for_index_iterable", data=[{"id": 1}])
+    await table.create_index("id", config=BTree(), name="id_idx")
+
+    await table.wait_for_index(
+        (name for name in ["id_idx"]), timeout=timedelta(seconds=1)
+    )
+
+
 def test_create_index_nested_field_paths(mem_db: DBConnection):
     schema = pa.schema(
         [
@@ -6847,6 +7028,23 @@ def test_search_with_schema_inf_multiple_vector(mem_db: DBConnection):
     q = np.random.randn(10)
     with pytest.raises(ValueError):
         table.search(q).limit(1).to_arrow()
+
+
+@pytest.mark.parametrize("with_other_vector", [False, True])
+def test_search_infers_rank_one_tensor_column(mem_db: DBConnection, with_other_vector):
+    data = {
+        "id": [0, 1],
+        "embedding": pa.FixedShapeTensorArray.from_numpy_ndarray(
+            np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+        ),
+    }
+    if with_other_vector:
+        data["other"] = pa.array([[1, 2, 3], [4, 5, 6]], type=pa.list_(pa.float32(), 3))
+    table = mem_db.create_table("tensor_vectors", pa.table(data))
+
+    result = table.search([3.0, 4.0]).limit(1).to_list()
+    assert result[0]["id"] == 1
+    assert result[0]["_distance"] == 0.0
 
 
 def test_search_infers_single_nested_vector(mem_db: DBConnection):

@@ -933,6 +933,7 @@ export abstract class Table {
    * Create a query that returns a subset of the rows in the table.
    * @param offsets The offsets of the rows to return.
    * @returns A builder that can be used to parameterize the query.
+   * @throws If an offset is not a non-negative safe integer.
    */
   abstract takeOffsets(offsets: number[]): TakeQuery;
 
@@ -2058,6 +2059,12 @@ export class LocalTable extends Table {
   }
 
   async createIndex(column: string, options?: Partial<IndexOptions>) {
+    if (options?.waitTimeoutSeconds !== undefined) {
+      validateNonNegativeInteger(
+        options.waitTimeoutSeconds,
+        "waitTimeoutSeconds",
+      );
+    }
     // Bit of a hack to get around the fact that TS has no package-scope.
     // biome-ignore lint/suspicious/noExplicitAny: skip
     const nativeIndex = (options?.config as any)?.inner;
@@ -2075,6 +2082,12 @@ export class LocalTable extends Table {
     column: string,
     options?: Partial<IndexOptions>,
   ): Promise<Job> {
+    if (options?.waitTimeoutSeconds !== undefined) {
+      validateNonNegativeInteger(
+        options.waitTimeoutSeconds,
+        "waitTimeoutSeconds",
+      );
+    }
     // biome-ignore lint/suspicious/noExplicitAny: skip
     const nativeIndex = (options?.config as any)?.inner;
     return new Job(
@@ -2134,10 +2147,18 @@ export class LocalTable extends Table {
     indexNames: string[],
     timeoutSeconds: number,
   ): Promise<void> {
+    validateNonNegativeInteger(timeoutSeconds, "timeoutSeconds");
     await this.inner.waitForIndex(indexNames, timeoutSeconds);
   }
 
   takeOffsets(offsets: number[]): TakeQuery {
+    offsets.forEach((offset, index) => {
+      if (!(Number.isSafeInteger(offset) && offset >= 0)) {
+        throw new Error(
+          `Offset at index ${index} must be a non-negative safe integer, got ${String(offset)}`,
+        );
+      }
+    });
     return new TakeQuery(this.inner.takeOffsets(offsets), {
       table: this.inner,
       withRowId: false,

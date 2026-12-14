@@ -672,6 +672,102 @@ function checkFixedSizeBinaryWidths(
   }
 }
 
+/** True for a list type, or one that holds a list at any depth. */
+function holdsList(type: DataType): boolean {
+  return (
+    isList(type) ||
+    isLargeList(type) ||
+    isFixedSizeList(type) ||
+    (type.children ?? []).some((child) => holdsList(child.type))
+  );
+}
+
+/** True for a type that holds a list or a Bool at any depth. */
+function holdsCheckedValues(type: DataType): boolean {
+  return (
+    holdsList(type) ||
+    DataType.isBool(type) ||
+    (type.children ?? []).some((child) => holdsCheckedValues(child.type))
+  );
+}
+
+/**
+ * Throws if a list value is a string, number, boolean or bigint, or a Bool
+ * value is a string, also inside lists, structs and maps.  Arrow's list
+ * builder reads any value by length and index, so it would store "abc" as
+ * ["a", "b", "c"] and a number or boolean as an empty list.  Its Bool builder
+ * stores every string, "true" included, as false.
+ */
+function checkListAndBoolValues(
+  value: unknown,
+  type: DataType,
+  column: string | undefined,
+  row: number,
+): void {
+  if (value === null || value === undefined) return;
+  if (DataType.isBool(type)) {
+    if (typeof value === "string" || value instanceof String) {
+      const name = column === undefined ? "" : ` for column '${column}'`;
+      throw new Error(
+        `Expected a boolean${name} but found string ${JSON.stringify(String(value))} at row ${row}`,
+      );
+    }
+    return;
+  }
+  if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
+    if (
+      (typeof value !== "object" && typeof value !== "function") ||
+      value instanceof String
+    ) {
+      const name = column === undefined ? "" : ` for column '${column}'`;
+      const shown =
+        typeof value === "string" || value instanceof String
+          ? JSON.stringify(String(value))
+          : typeof value === "bigint"
+            ? `${value}n`
+            : String(value);
+      throw new Error(
+        `Expected a list${name} but found ${typeof value === "object" ? "string" : typeof value} ${shown} at row ${row}`,
+      );
+    }
+    // The builder reads typed arrays by index too, so their elements are
+    // checked like array items.
+    if (
+      !Array.isArray(value) &&
+      !(ArrayBuffer.isView(value) && !(value instanceof DataView))
+    ) {
+      return;
+    }
+    const child = type.children[0].type;
+    if (!holdsCheckedValues(child)) return;
+    for (const item of value as ArrayLike<unknown> & Iterable<unknown>) {
+      checkListAndBoolValues(item, child, column, row);
+    }
+  } else if (DataType.isStruct(type)) {
+    if (typeof value !== "object") return;
+    // Read each field the way Arrow's StructBuilder does, like
+    // checkFixedSizeBinaryWidths.
+    for (const [index, child] of type.children.entries()) {
+      if (!holdsCheckedValues(child.type)) continue;
+      const field = Array.isArray(value)
+        ? value[index]
+        : value.constructor === Map
+          ? (value as Map<string, unknown>).get(child.name)
+          : (value as Record<string, unknown>)[child.name];
+      checkListAndBoolValues(field, child.type, column, row);
+    }
+  } else if (DataType.isMap(type)) {
+    if (typeof value !== "object") return;
+    const [key, item] = type.children[0].type.children;
+    const entries =
+      value instanceof Map ? Array.from(value) : Object.entries(value);
+    for (const [k, v] of entries) {
+      checkListAndBoolValues(k, key.type, column, row);
+      checkListAndBoolValues(v, item.type, column, row);
+    }
+  }
+}
+
 /** A valid value of the type, for a row that is only added to be dropped again. */
 function fillerValue(type: DataType): unknown {
   if (isFixedSizeList(type)) {
@@ -699,6 +795,17 @@ function vectorFromArray(
   if (type !== undefined && holdsFixedSizeBinary(type)) {
     for (const [row, value] of (data as unknown[]).entries()) {
       checkFixedSizeBinaryWidths(value, type, column, row);
+    }
+  }
+  // Float vectors are left to the vector fast path below, like in
+  // numberConverter.
+  if (
+    type !== undefined &&
+    holdsCheckedValues(type) &&
+    !(DataType.isFixedSizeList(type) && DataType.isFloat(type.valueType))
+  ) {
+    for (const [row, value] of (data as unknown[]).entries()) {
+      checkListAndBoolValues(value, type, column, row);
     }
   }
   // Workaround for: https://github.com/apache/arrow/issues/45862
@@ -837,6 +944,14 @@ export class MakeArrowTableOptions {
  *
  * A field that is not part of the provided schema is an error, at any depth.  A
  * field whose value is `undefined` is ignored.
+ *
+ * A list column takes an array or a typed array, also inside lists, maps and
+ * structs.  A string, number, boolean or `bigint` is rejected instead of being
+ * stored as a list of its characters or as an empty list (except in float vector
+ * (fixed-size list) columns).
+ *
+ * A boolean column rejects a string, also inside lists, maps and structs,
+ * instead of storing it as `false` (`"true"` included).
  *
  * If the input is empty then a schema must be provided to create an empty table.
  *
@@ -1811,7 +1926,8 @@ async function applyEmbeddingsFromMetadata(
     ]),
   );
 
-  for (const { name, model, sourceColumn, vectorColumn } of functions) {
+  for (const entry of functions) {
+    const { sourceColumn, vectorColumn } = entry;
     const existingColumn = columns[vectorColumn];
     if (
       table.numRows === 0 ||
@@ -1826,11 +1942,10 @@ async function applyEmbeddingsFromMetadata(
         `Cannot apply embedding function because the source column '${sourceColumn}' was not present in the data`,
       );
     }
-    const provider = registry.get(name);
-    if (!provider) {
-      throw new Error(`Function "${name}" not found in registry`);
-    }
-    const embedding = await provider.create(model);
+    const resolved = await registry.parseFunctions(
+      new Map([["embedding_functions", JSON.stringify([entry])]]),
+    );
+    const embedding = resolved.get(vectorColumn)!.function;
     const values = source.toArray();
     const vectors = await embedding.computeSourceEmbeddings(values);
     if (vectors.length !== values.length) {

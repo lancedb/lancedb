@@ -1873,6 +1873,11 @@ impl VectorQueryRequest {
                 .ok_or_else(|| Error::InvalidInput {
                     message: "VectorQuery vector must be of type Float32".into(),
                 })?;
+        if array.null_count() > 0 {
+            return Err(Error::InvalidInput {
+                message: "query vector must not contain null values".into(),
+            });
+        }
         if array.values().iter().any(|value| !value.is_finite()) {
             return Err(Error::InvalidInput {
                 message: "query vector must contain only finite values".into(),
@@ -3957,6 +3962,44 @@ mod tests {
             .unwrap()
             .add_query_vector(&[0.0, -0.0])
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_rejects_null_elements_in_query_vector() {
+        let batches = make_test_batches();
+        let conn = connect("memory://foo").execute().await.unwrap();
+        let table = conn
+            .create_table("my_table", batches)
+            .execute()
+            .await
+            .unwrap();
+
+        let assert_null_rejected = |res: Result<VectorQuery>| {
+            let err = res.expect_err("expected null query vector to fail");
+            assert!(
+                matches!(err, Error::InvalidInput { ref message } if message.contains("null")),
+                "expected InvalidInput mentioning null, got {err:?}"
+            );
+        };
+
+        let arrays: [Arc<dyn Array>; 3] = [
+            Arc::new(Float16Array::from(vec![Some(f16::from_f32(1.0)), None])),
+            Arc::new(Float32Array::from(vec![Some(1.0_f32), None])),
+            Arc::new(Float64Array::from(vec![Some(1.0_f64), None])),
+        ];
+        for array in arrays {
+            assert_null_rejected(table.vector_search(array.clone()));
+            assert_null_rejected(table.query().nearest_to(array.clone()));
+            assert_null_rejected(
+                table
+                    .vector_search(&[1.0_f32, 2.0])
+                    .unwrap()
+                    .add_query_vector(array),
+            );
+        }
+
+        let f32_with_null = Float32Array::from(vec![Some(1.0_f32), None]);
+        assert_null_rejected(table.vector_search(&f32_with_null as &dyn Array));
     }
 
     #[tokio::test]
