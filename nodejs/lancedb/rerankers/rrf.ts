@@ -81,11 +81,14 @@ export class RRFReranker {
     options: { deduplicate?: boolean } = {},
   ): Promise<RecordBatch> {
     const buffers = await Promise.all(
-      results.map((result) =>
-        "batches" in result
-          ? fromTableToBuffer(sanitizeTable(result))
-          : fromRecordBatchToBuffer(result),
-      ),
+      results.map((result) => {
+        // Materialize Arrow view columns the same way for both input shapes.
+        const table =
+          "batches" in result
+            ? result
+            : { schema: result.schema, batches: [result] };
+        return fromTableToBuffer(sanitizeTable(table));
+      }),
     );
     const buffer = await this.inner.rerankMultivector(
       buffers,

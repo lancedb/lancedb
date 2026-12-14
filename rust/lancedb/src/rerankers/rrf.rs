@@ -49,6 +49,33 @@ impl RRFReranker {
     /// Results are sorted by descending fused score, then ascending row ID.
     /// With `deduplicate`, the first occurrence supplies the output columns.
     /// Otherwise each occurrence is returned with the same fused score.
+    ///
+    /// Collect each search into one ordered batch so ranks continue across
+    /// stream batches and restart only for the next search.
+    ///
+    /// ```
+    /// use arrow::compute::concat_batches;
+    /// use futures::TryStreamExt;
+    /// use lancedb::query::{ExecutableQuery, QueryBase};
+    /// use lancedb::rerankers::rrf::RRFReranker;
+    ///
+    /// # async fn example(table: &lancedb::Table, vectors: Vec<Vec<f32>>) -> lancedb::Result<()> {
+    /// let mut lists = Vec::new();
+    /// for vector in vectors {
+    ///     let stream = table
+    ///         .vector_search(vector)?
+    ///         .with_row_id()
+    ///         .limit(10)
+    ///         .execute()
+    ///         .await?;
+    ///     let schema = stream.schema();
+    ///     let batches = stream.try_collect::<Vec<_>>().await?;
+    ///     lists.push(concat_batches(&schema, &batches)?);
+    /// }
+    /// let fused = RRFReranker::default().rerank_multivector(&lists, true)?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn rerank_multivector(
         &self,
         results: &[RecordBatch],

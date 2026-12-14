@@ -8,11 +8,14 @@ import {
   Float64,
   RecordBatch,
   Schema,
+  Type,
   tableFromArrays,
 } from "apache-arrow";
 import * as tmp from "tmp";
 import { Connection, Index, Table, connect, makeArrowTable } from "../lancedb";
 import { RRFReranker } from "../lancedb/rerankers";
+import { sanitizeTable } from "../lancedb/sanitize";
+import { latestArrow } from "./arrow_versions";
 
 it("reranks record batches created by an ESM Arrow import", () => {
   const script = `
@@ -46,6 +49,66 @@ assert.ok(Math.abs(oneSideScores[1] - 1 / 62) < 1e-8);
 describe("multi-vector RRF", () => {
   const ranking = (...ids: bigint[]) =>
     tableFromArrays({ _rowid: new BigUint64Array(ids) });
+
+  // View types were introduced in Arrow JS 21.
+  ("Utf8View" in Type ? it : it.skip)(
+    "materializes view columns consistently for tables and record batches",
+    async () => {
+      const views = (ids: bigint[]) =>
+        sanitizeTable(
+          new latestArrow.Table({
+            _rowid: latestArrow.vectorFromArray(ids, new latestArrow.Uint64()),
+            text: latestArrow.vectorFromArray(
+              ids.map(String),
+              new latestArrow.Utf8View(),
+            ),
+            bytes: latestArrow.vectorFromArray(
+              ids.map((id) => Uint8Array.of(Number(id))),
+              new latestArrow.BinaryView(),
+            ),
+          }),
+        );
+      const first = views([3n, 1n]);
+      const second = views([1n, 2n]);
+      const reranker = await RRFReranker.create();
+      for (const left of [first, first.batches[0]]) {
+        for (const right of [second, second.batches[0]]) {
+          const result = await reranker.rerankMultivector([left, right]);
+          expect(
+            result.schema.fields.map((f) => [f.name, f.type.toString()]),
+          ).toEqual([
+            ["_rowid", "Uint64"],
+            ["text", "Utf8"],
+            ["bytes", "Binary"],
+            ["_relevance_score", "Float32"],
+          ]);
+          expect(result.getChild("_rowid")?.toArray()).toEqual(
+            new BigUint64Array([1n, 3n, 2n]),
+          );
+          expect(result.getChild("text")?.toArray()).toEqual(["1", "3", "2"]);
+          expect(result.getChild("bytes")?.toArray()).toEqual([
+            Uint8Array.of(1),
+            Uint8Array.of(3),
+            Uint8Array.of(2),
+          ]);
+          expect(result.getChild("_relevance_score")?.toArray()).toEqual(
+            new Float32Array([1 / 62 + 1 / 61, 1 / 61, 1 / 62]),
+          );
+        }
+      }
+    },
+  );
+
+  it("rejects mismatched fields across tables and record batches", async () => {
+    const reranker = await RRFReranker.create();
+    const extra = tableFromArrays({
+      _rowid: new BigUint64Array([1n]),
+      value: [0],
+    });
+    await expect(
+      reranker.rerankMultivector([ranking(1n), extra.batches[0]]),
+    ).rejects.toThrow(/different fields/);
+  });
 
   it("keeps ranks across Arrow batches and counts only the first hit per list", async () => {
     const high = 9007199254740993n;
