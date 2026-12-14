@@ -500,6 +500,23 @@ pub fn parse_db_url(db_url: &str) -> Result<ParsedDbUrl> {
     Ok(ParsedDbUrl { db_name, db_prefix })
 }
 
+fn validate_host_override(host_override: &str) -> Result<()> {
+    let parsed = url::Url::parse(host_override).map_err(|err| Error::InvalidInput {
+        message: format!("Invalid host_override: {err}"),
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(Error::InvalidInput {
+            message: "host_override must be an http:// or https:// URL with a host and without query or fragment"
+                .into(),
+        });
+    }
+    Ok(())
+}
+
 fn validate_dns_hostname(hostname: &str) -> Result<()> {
     let ascii_hostname = match url::Host::parse(hostname) {
         Ok(url::Host::Domain(hostname)) => hostname,
@@ -700,7 +717,10 @@ impl RestfulLanceDbClient<Sender> {
             })?;
 
         let host = match host_override {
-            Some(host_override) => host_override,
+            Some(host_override) => {
+                validate_host_override(&host_override)?;
+                host_override
+            }
             None => {
                 let hostname = format!("{}.{}.api.lancedb.com", parsed_url.db_name, region);
                 validate_dns_hostname(&hostname)?;
@@ -1079,7 +1099,9 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
         resolved_headers: Option<HeaderMap>,
     ) -> Result<(String, Response)> {
         let (client, request) = req.build_split();
-        let mut request = request.unwrap();
+        let mut request = request.map_err(|e| Error::Runtime {
+            message: format!("Failed to build request: {}", e),
+        })?;
         let request_id = self.extract_request_id(&mut request);
 
         if let Some(headers) = resolved_headers {
@@ -3081,5 +3103,62 @@ mod tests {
         );
         assert!(suppressed_msg.contains("with body suppressed"));
         assert!(!suppressed_msg.contains(r#"{"k":1}"#));
+    }
+
+    #[tokio::test]
+    async fn test_connect_rejects_invalid_host_override() {
+        for bad in [
+            "not-a-url",
+            "http://[::1",
+            "ftp://example.com",
+            "https://",
+            "https://example.com?foo=bar",
+            "https://example.com#frag",
+        ] {
+            let err = crate::connect("db://test")
+                .api_key("test-key")
+                .region("us-east-1")
+                .host_override(bad)
+                .execute()
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("expected host_override={bad:?} to fail"));
+            assert!(
+                matches!(err, Error::InvalidInput { ref message } if message.contains("host_override")),
+                "expected InvalidInput mentioning host_override for host_override={bad:?}, got {err:?}"
+            );
+        }
+
+        for good in [
+            "http://127.0.0.1:8080",
+            "https://example.com:8443/prefix",
+            "http://[::1]:8080",
+        ] {
+            crate::connect("db://test")
+                .api_key("test-key")
+                .region("us-east-1")
+                .host_override(good)
+                .execute()
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("expected host_override={good:?} to succeed, got {e:?}")
+                });
+        }
+    }
+
+    #[tokio::test]
+    async fn test_send_returns_error_instead_of_panicking_on_invalid_request() {
+        let client = test_utils::client_with_handler(|_| {
+            http::Response::builder().status(200).body("").unwrap()
+        });
+        let bad_req = client.client.get("not-a-valid-url");
+        let err = client
+            .send(bad_req)
+            .await
+            .expect_err("expected invalid request builder to return Err instead of panicking");
+        assert!(
+            matches!(err, Error::Runtime { ref message } if message.contains("Failed to build request")),
+            "expected Runtime build error, got {err:?}"
+        );
     }
 }
