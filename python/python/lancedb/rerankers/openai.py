@@ -143,7 +143,7 @@ class OpenaiReranker(Reranker):
         )  # TODO: force version or handle versions < 1.0
         if os.environ.get("OPENAI_API_KEY") is None and self.api_key is None:
             raise ValueError(
-                "OPENAI_API_KEY not set. Either set it in your environment or \
-                pass it as `api_key` argument to the CohereReranker."
+                "OPENAI_API_KEY not set. Either set it in your environment or "
+                "pass it as `api_key` argument to the OpenaiReranker."
             )
         return openai.OpenAI(api_key=self.api_key or os.environ.get("OPENAI_API_KEY"))

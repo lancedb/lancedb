@@ -66,8 +66,8 @@ class CohereReranker(Reranker):
             )
         if os.environ.get("COHERE_API_KEY") is None and self.api_key is None:
             raise ValueError(
-                "COHERE_API_KEY not set. Either set it in your environment or \
-                pass it as `api_key` argument to the CohereReranker."
+                "COHERE_API_KEY not set. Either set it in your environment or "
+                "pass it as `api_key` argument to the CohereReranker."
             )
         return cohere.Client(self.api_key or os.environ.get("COHERE_API_KEY"))
 

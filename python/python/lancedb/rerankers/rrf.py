@@ -3,6 +3,7 @@
 
 
 from typing import Union, List, TYPE_CHECKING
+import math
 import pyarrow as pa
 
 from collections import defaultdict
@@ -34,7 +35,7 @@ class RRFReranker(Reranker):
     Raises
     ------
     ValueError
-        If `K` is not greater than 0.
+        If `K` is non-finite or not greater than 0.
 
     Examples
     --------
@@ -55,8 +56,8 @@ class RRFReranker(Reranker):
     """
 
     def __init__(self, K: int = 60, return_score="relevance"):
-        if not K > 0:
-            raise ValueError("K must be greater than 0")
+        if not math.isfinite(K) or not K > 0:
+            raise ValueError("K must be finite and greater than 0")
         super().__init__(return_score)
         self.K = K
 
@@ -141,9 +142,9 @@ class RRFReranker(Reranker):
         # _rowid is required for RRF reranking
         if not all("_rowid" in result.column_names for result in vector_results):
             raise ValueError(
-                "'_rowid' is required for deduplication. \
-                    add _rowid to search results like this: \
-                    `search().with_row_id(True)`"
+                "'_rowid' is required for deduplication. "
+                "add _rowid to search results like this: "
+                "`search().with_row_id(True)`"
             )
 
         # RRF ranks each result list on its own, so a document's rank is its

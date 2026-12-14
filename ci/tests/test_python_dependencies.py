@@ -48,6 +48,16 @@ class PythonDependenciesTest(unittest.TestCase):
             "PyLance 16.0.0b12 returns squared L2 distances for dense cosine PQ/SQ",
         )
 
+    def test_pylance_extra_requires_store_level_read_boundary(self):
+        self.assertFalse(
+            self.pylance.specifier.contains("16.0.0b16", prereleases=True),
+            "PyLance 16.0.0b16 still enforces single-table confinement on direct branch opens",
+        )
+        self.assertTrue(
+            self.pylance.specifier.contains("16.0.0b17", prereleases=True),
+            "PyLance 16.0.0b17+ uses the store-level read boundary",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

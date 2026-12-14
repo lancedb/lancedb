@@ -2185,6 +2185,23 @@ async def test_exact_cosine_extreme_float32(
     )
 
 
+@pytest.mark.parametrize("method", ["distance_type", "metric"])
+@pytest.mark.parametrize("value", [None, 5])
+def test_sync_vector_distance_type_requires_string(table, method, value):
+    query = table.search([1, 2])
+
+    with pytest.raises(
+        TypeError, match=rf"distance_type must be a str, got {type(value).__name__}"
+    ):
+        getattr(query, method)(value)
+
+
+def test_sync_vector_distance_type_is_case_insensitive(table):
+    result = table.search([1, 2]).distance_type("COSINE").limit(1).to_list()
+
+    assert result[0]["id"] == 1
+
+
 def test_query_builder_with_different_vector_column():
     table = mock.MagicMock(spec=LanceTable)
     query = [4, 8]
@@ -3393,9 +3410,15 @@ def test_query_schema(tmp_path):
     assert tbl.search([1, 2]).select(["a"]).output_schema() == pa.schema(
         {"a": pa.int64(), "_distance": pa.float32()}
     )
-    assert tbl.search("blah").select(["a"]).output_schema() == pa.schema(
-        {"a": pa.int64()}
+    with pytest.raises(ValueError, match="INVERTED index"):
+        tbl.search("blah").select(["a"]).output_schema()
+
+    tbl.create_index("text", config=FTS())
+    fts_query = tbl.search("a", query_type="fts").select(["a"])
+    assert fts_query.output_schema() == pa.schema(
+        {"a": pa.int64(), "_score": pa.float32()}
     )
+    assert fts_query.output_schema() == fts_query.to_arrow().schema
     assert tbl.take_offsets([0]).select(["text"]).output_schema() == pa.schema(
         {"text": pa.string()}
     )
@@ -3494,9 +3517,15 @@ async def test_query_schema_async(tmp_path):
     assert await tbl.vector_search([1, 2]).select(["a"]).output_schema() == pa.schema(
         {"a": pa.int64(), "_distance": pa.float32()}
     )
-    assert await (await tbl.search("blah")).select(["a"]).output_schema() == pa.schema(
-        {"a": pa.int64()}
+    with pytest.raises(ValueError, match="INVERTED index"):
+        await (await tbl.search("blah")).select(["a"]).output_schema()
+
+    await tbl.create_index("text", config=FTS())
+    fts_query = (await tbl.search("a", query_type="fts")).select(["a"])
+    assert await fts_query.output_schema() == pa.schema(
+        {"a": pa.int64(), "_score": pa.float32()}
     )
+    assert await fts_query.output_schema() == (await fts_query.to_arrow()).schema
     assert await tbl.take_offsets([0]).select(["text"]).output_schema() == pa.schema(
         {"text": pa.string()}
     )

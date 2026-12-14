@@ -12,7 +12,7 @@ from .base import (
 )
 from .bedrock import BedrockImage, BedRockText
 from .cohere import CohereEmbeddingFunction
-from .gemini_text import GeminiText
+from .gemini_text import GeminiMultimodal, GeminiText
 from .instructor import InstructorEmbeddingFunction
 from .oci_genai import OCIGenAIEmbeddings
 from .ollama import OllamaEmbeddings
@@ -53,6 +53,7 @@ __all__ = [
     "BedrockImage",
     "CohereEmbeddingFunction",
     "GeminiText",
+    "GeminiMultimodal",
     "GteEmbeddings",
     "InstructorEmbeddingFunction",
     "JinaEmbeddings",

@@ -77,11 +77,17 @@ application after retrieval, including when the table is in Enterprise.
 | `LinearCombinationReranker` (deprecated) | Blend normalized scores | Python |
 | `CrossEncoderReranker` | Score query-document pairs with a local cross encoder | Python |
 | `ColbertReranker`, `AnswerdotaiRerankers` | Local model reranking | Python |
-| Provider rerankers | Call a hosted model, such as Cohere, Jina or Voyage AI | Python |
+| Provider rerankers | Call a hosted model, such as Cohere, Jina, Voyage AI or AWS Bedrock | Python |
 
 Local model rerankers need their model runtime packages. Hosted rerankers need
 provider credentials and make API calls. See [reranking integrations](/integrations/reranking)
 for provider setup and model selection; specify a model supported by your provider.
+
+For AWS Bedrock, use Python's `BedrockReranker` and install `litellm`.
+Pass a Bedrock reranking model ARN prefixed with `bedrock/` as `model_name`,
+and configure AWS credentials through LiteLLM. Set `region_name` on the reranker
+or `AWS_REGION_NAME` in the environment. Amazon Rerank and Cohere Rerank models
+hosted on Bedrock use this integration; they do not require a Cohere API key.
 
 Rerankers add `_relevance_score` and return rows ordered by descending relevance. Python rerankers
 accept a `return_score` option; use `"all"` where supported to keep the
@@ -143,6 +149,27 @@ input result sets is missing the `_rowid` column. Therefore, it's recommended to
 `table.search(...)` call before reranking, or omit `deduplicate=True` if you don't need it.
 - `RRFReranker.rerank_multivector(...)` always requires `_rowid` on its inputs, regardless of
 the `deduplicate` flag.
+
+{/*
+Draft for the Rust and TypeScript multi-vector RRF release.
+
+### Fuse independent vector searches with RRF {#fuse-vector-searches}
+
+Use `RRFReranker.rerankMultivector()` in TypeScript or
+`RRFReranker::rerank_multivector` in Rust to combine ranked lists from
+the same table snapshot. Request row IDs in each search and select the same
+fields. Pass each search as one Arrow table or record batch in TypeScript,
+or one record batch in Rust.
+
+For example, a title search returns A then C, and a body search returns B
+then C. With the default `k = 60`, C ranks first because its two second-place
+hits contribute `2 / 62`, while A and B each receive `1 / 61`.
+
+Each row ID contributes only its first rank in each list. Ties are ordered by
+ascending row ID. With deduplication enabled, the first occurrence supplies
+the original columns, including any distance. Disable deduplication to keep
+all occurrences with their shared `_relevance_score`.
+*/}
 
 ## Implement a custom ranking policy {#creating-custom-rerankers}
 

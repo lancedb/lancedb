@@ -168,6 +168,27 @@ test("complete filter_search", async () => {
     // --8<-- [end:filter_search_body]
     expect(rows.map((row) => row.id).sort()).toEqual([1, 2]);
     expect(rows.every((row) => row.category === "animals")).toBe(true);
+
+    // --8<-- [start:compare_vector_filter_modes]
+    const queryVector = [0.0, 1.0];
+    const filterSql = "category = 'animals'";
+
+    const bestEligible = await table
+      .vectorSearch(queryVector)
+      .where(filterSql)
+      .bypassVectorIndex()
+      .limit(1)
+      .toArray();
+    const filteredTopHit = await table
+      .vectorSearch(queryVector)
+      .where(filterSql)
+      .postfilter()
+      .bypassVectorIndex()
+      .limit(1)
+      .toArray();
+    // --8<-- [end:compare_vector_filter_modes]
+    expect(bestEligible.map((row) => row.id)).toEqual([2]);
+    expect(filteredTopHit).toEqual([]);
     // --8<-- [start:filter_search_tail]
   } finally {
     await rm(uri, { recursive: true, force: true });
