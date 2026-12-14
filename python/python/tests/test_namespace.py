@@ -234,6 +234,81 @@ def test_namespace_to_lance_preserves_storage_options_and_refresh(tmp_path, entr
     assert dataset.to_table()["id"].to_pylist() == [1]
 
 
+@pytest.mark.asyncio
+async def test_managed_namespace_branch_to_lance_preserves_root_and_snapshot(tmp_path):
+    """Managed-versioning branch to_lance() resolves snapshots from table root."""
+    pytest.importorskip("lance")
+    from lance.namespace import DescribeTableRequest
+
+    props = {
+        "root": str(tmp_path),
+        "manifest_enabled": "true",
+        "table_version_tracking_enabled": "true",
+    }
+    db = lancedb.connect_namespace("dir", props)
+    main = db.create_table("items", [{"id": 1}])
+
+    # Diverge main and two branches so all share version 2 with distinct rows,
+    # and advance `exp` to version 3 (which does not exist on main).
+    exp = main.branches.create("exp")
+    exp.add([{"id": 20}, {"id": 21}])  # exp v2: 3 rows
+    nested = main.branches.create("team/exp")
+    nested.add([{"id": 30}, {"id": 31}, {"id": 32}])  # team/exp v2: 4 rows
+    main.add([{"id": 10}])  # main v2: 2 rows
+    exp.add([{"id": 22}])  # exp v3: 4 rows (ahead of main v2)
+
+    resp = db.namespace_client().describe_table(
+        DescribeTableRequest(id=["items"], version=None)
+    )
+    assert resp.managed_versioning is True
+
+    # Sync: main v2 vs exp v2 (same version, different rows) vs exp v3 vs nested v2
+    main_ds = main.to_lance()
+    assert main_ds.version == 2
+    assert not main_ds.uri.endswith("/tree/exp")
+    assert sorted(main_ds.to_table()["id"].to_pylist()) == [1, 10]
+
+    exp_v2 = db.open_table("items", branch="exp", version=2)
+    exp_v2_ds = exp_v2.to_lance()
+    assert exp_v2_ds.version == 2
+    assert exp_v2_ds.uri.rstrip("/").endswith("/tree/exp")
+    assert exp_v2_ds.count_rows() == 3
+    assert sorted(exp_v2_ds.to_table()["id"].to_pylist()) == [1, 20, 21]
+
+    exp_v3_ds = exp.to_lance()
+    assert exp_v3_ds.version == 3
+    assert exp_v3_ds.uri.rstrip("/").endswith("/tree/exp")
+    assert exp_v3_ds.count_rows() == 4
+    assert sorted(exp_v3_ds.to_table()["id"].to_pylist()) == [1, 20, 21, 22]
+
+    nested_ds = nested.to_lance()
+    assert nested_ds.version == 2
+    assert nested_ds.uri.rstrip("/").endswith("/tree/team/exp")
+    assert nested_ds.count_rows() == 4
+    assert sorted(nested_ds.to_table()["id"].to_pylist()) == [1, 30, 31, 32]
+
+    # Async: same assertions via AsyncTable.to_lance()
+    async_db = lancedb.connect_namespace_async("dir", props)
+    async_main = await async_db.open_table("items")
+    async_main_ds = await async_main.to_lance()
+    assert async_main_ds.version == 2
+    assert sorted(async_main_ds.to_table()["id"].to_pylist()) == [1, 10]
+
+    async_exp_v2 = await async_db.open_table("items", branch="exp", version=2)
+    async_exp_v2_ds = await async_exp_v2.to_lance()
+    assert async_exp_v2_ds.version == 2
+    assert async_exp_v2_ds.uri.rstrip("/").endswith("/tree/exp")
+    assert async_exp_v2_ds.count_rows() == 3
+    assert sorted(async_exp_v2_ds.to_table()["id"].to_pylist()) == [1, 20, 21]
+
+    async_exp_v3 = await async_db.open_table("items", branch="exp")
+    async_exp_v3_ds = await async_exp_v3.to_lance()
+    assert async_exp_v3_ds.version == 3
+    assert async_exp_v3_ds.uri.rstrip("/").endswith("/tree/exp")
+    assert async_exp_v3_ds.count_rows() == 4
+    assert sorted(async_exp_v3_ds.to_table()["id"].to_pylist()) == [1, 20, 21, 22]
+
+
 def test_table_pickle_allows_declared_namespace_without_properties(tmp_path):
     pytest.importorskip("lance")
 

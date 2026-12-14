@@ -6258,6 +6258,22 @@ def _open_lance_dataset_from_namespace(
 
     if branch is not None and branch != "main":
         _validate_branch_name(branch)
+        if managed_versioning:
+            # Under managed namespace versioning, PyLance constructs its managed
+            # commit store relative to the table root URI. Open the root at its
+            # latest version (never passing the branch version to main, which may
+            # not have that version or may hold different rows at the same version)
+            # and perform a branch-aware checkout from the root.
+            root_ds = lance_mod.LanceDataset(
+                root_uri,
+                version=None,
+                storage_options=storage_options,
+                namespace_client=namespace_client,
+                table_id=table_id,
+                namespace_client_managed_versioning=True,
+                **kwargs,
+            )
+            return root_ds.checkout_version((branch, version))
         root_uri = root_uri.rstrip("/")
         uri = f"{root_uri}/tree/{branch}"
     else:
