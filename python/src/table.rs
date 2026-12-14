@@ -2203,6 +2203,45 @@ impl Table {
         })
     }
 
+    /// Check mutability against the authoritative native handle state.
+    pub fn _ensure_mutable(&self) -> PyResult<()> {
+        let inner = self.inner_ref()?;
+        if let Some(dataset) = inner.dataset() {
+            dataset.ensure_mutable().infer_error()?;
+        }
+        Ok(())
+    }
+
+    /// Verify mutability and immutable branch identity before exporting a
+    /// writable dataset to PyLance.
+    pub fn _prepare_pylance_write(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let Some(dataset) = inner.dataset() else {
+                return Ok(());
+            };
+            dataset.ensure_mutable().infer_error()?;
+            dataset.reload().await.infer_error()?;
+            dataset.ensure_mutable().infer_error()?;
+            Ok(())
+        })
+    }
+
+    /// Refresh the native handle after an external PyLance write only if it is
+    /// still tracking latest, preserving any concurrent checkout pin.
+    pub fn _refresh_if_latest(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let Some(dataset) = inner.dataset() else {
+                return Ok(());
+            };
+            if dataset.ensure_mutable().is_ok() {
+                dataset.reload().await.infer_error()?;
+            }
+            Ok(())
+        })
+    }
+
     /// Read the commit UUID from the visible native manifest without reopening it.
     pub fn _manifest_transaction_id(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();

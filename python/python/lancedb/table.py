@@ -255,9 +255,89 @@ def _validate_index_accelerator(accelerator: Any) -> None:
         raise RuntimeError(_CUDA_UNAVAILABLE_MESSAGE) from err
 
 
+def _resolve_vector_column_dim(schema: pa.Schema, column: str) -> Optional[int]:
+    parts = _parse_field_path(column)
+    field: Optional[pa.Field] = None
+    container: Any = schema
+    for part in parts:
+        if isinstance(container, pa.Schema):
+            idx = container.get_field_index(part)
+            if idx < 0:
+                return None
+            field = container.field(idx)
+        elif pa.types.is_struct(container):
+            idx = container.get_field_index(part)
+            if idx < 0:
+                return None
+            field = container.field(idx)
+        else:
+            return None
+        container = field.type
+    if field is None:
+        return None
+    dtype = field.type
+    if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+        dtype = dtype.value_type
+    if pa.types.is_fixed_size_list(dtype):
+        return dtype.list_size
+    return None
+
+
+def _suggested_num_sub_vectors(dim: int) -> int:
+    if dim % 16 == 0:
+        return dim // 16
+    if dim % 8 == 0:
+        return dim // 8
+    logging.warning(
+        "The dimension of the vector is not divisible by 8 or 16, "
+        "which may cause performance degradation in PQ"
+    )
+    return 1
+
+
+def _check_accelerator_session_store_provider(
+    uri: Optional[str], session: Optional[Any]
+) -> None:
+    if session is None or not uri:
+        return
+    scheme = urlparse(uri).scheme.lower()
+    if len(scheme) <= 1:
+        # No scheme is a local path, and one letter is a Windows drive.
+        scheme = "file"
+    if scheme in session.store_registry.registered_schemes:
+        raise NotImplementedError(
+            "GPU-accelerated index creation is not supported for tables using a "
+            f"custom Session ObjectStoreProvider for scheme {scheme!r}; "
+            "use accelerator=None instead"
+        )
+
+
 def _create_accelerated_index(
     dataset, *, exist_ok=False, name=None, progress=None, **options
 ):
+    acc = options.get("accelerator")
+    index_type = str(options.get("index_type", "")).upper()
+    is_cuvs = isinstance(acc, str) and acc.lower() == "cuvs"
+    if (
+        index_type == "IVF_PQ"
+        and acc is not None
+        and not is_cuvs
+        and options.get("num_bits", 8) != 8
+    ):
+        raise NotImplementedError(
+            f"GPU-accelerated IVF_PQ index creation with accelerator={acc!r} "
+            f"only supports num_bits=8 (got num_bits={options.get('num_bits')}); "
+            "use accelerator=None for CPU training or accelerator='cuvs'"
+        )
+    if (
+        index_type in ("IVF_PQ", "IVF_HNSW_PQ")
+        and options.get("num_sub_vectors") is None
+        and isinstance(getattr(dataset, "schema", None), pa.Schema)
+    ):
+        dim = _resolve_vector_column_dim(dataset.schema, options["column"])
+        if dim is not None and dim > 0:
+            options["num_sub_vectors"] = _suggested_num_sub_vectors(dim)
+
     if progress is not None:
         if not callable(progress):
             raise TypeError("progress must be a callable")
@@ -3622,6 +3702,12 @@ class Table(ABC):
         complete and does not wait for the background build; use
         ``wait_for_index`` and account for the replacement caveat described in
         [create_index][lancedb.table.Table.create_index].
+
+        ``config.accelerator`` is not supported by ``create_index_async`` on
+        LanceDB Embedded tables and raises ``NotImplementedError``; use
+        [create_index][lancedb.table.Table.create_index] instead. On LanceDB
+        Enterprise tables, ``config.accelerator`` logs a warning and is
+        ignored.
         """
         raise NotImplementedError(
             "create_index_async is not supported for this table type"
@@ -7150,6 +7236,9 @@ class LanceTable(Table):
                 "Invalid input, table cannot be modified when a specific version "
                 "is checked out"
             )
+        inner = getattr(self._table, "_inner", None)
+        if inner is not None and hasattr(inner, "_ensure_mutable"):
+            inner._ensure_mutable()
 
     def restore(self, version: Optional[Union[int, str]] = None):
         """Restore a version of the table. This is an in-place operation.
@@ -7425,6 +7514,13 @@ class LanceTable(Table):
             [Table.create_index][lancedb.table.Table.create_index] for the event
             fields and callback behavior.
 
+        Notes
+        -----
+        On LanceDB Embedded tables, setting ``accelerator`` on a supported
+        vector index config (such as ``IvfPq(accelerator="cuda")``) dispatches
+        training to PyLance. On LanceDB Enterprise tables, ``accelerator`` is
+        not supported; a warning is logged and the option is ignored.
+
         Examples
         --------
         New API (recommended):
@@ -7508,6 +7604,10 @@ class LanceTable(Table):
             # Handle accelerator through pylance
             if accelerator is not None:
                 self._ensure_mutable()
+                LOOP.run(self._table._prepare_pylance_write())
+                _check_accelerator_session_store_provider(
+                    self.uri, getattr(self._conn, "session", None)
+                )
                 dataset = self.to_lance()
                 _create_accelerated_index(
                     dataset,
@@ -7527,7 +7627,7 @@ class LanceTable(Table):
                     ef_construction=ef_construction,
                     target_partition_size=target_partition_size,
                 )
-                self.checkout_latest()
+                LOOP.run(self._table._refresh_if_latest())
                 return
         else:
             # New API: metric is the column name
@@ -7539,6 +7639,10 @@ class LanceTable(Table):
                 if acc is not None:
                     # Dispatch to pylance for GPU acceleration
                     self._ensure_mutable()
+                    LOOP.run(self._table._prepare_pylance_write())
+                    _check_accelerator_session_store_provider(
+                        self.uri, getattr(self._conn, "session", None)
+                    )
                     dataset = self.to_lance()
                     _create_accelerated_index(
                         dataset,
@@ -7551,7 +7655,7 @@ class LanceTable(Table):
                             progress=progress,
                         ),
                     )
-                    self.checkout_latest()
+                    LOOP.run(self._table._refresh_if_latest())
                     return
 
         return LOOP.run(
@@ -7588,6 +7692,12 @@ class LanceTable(Table):
         complete and does not wait for the background build; use
         ``wait_for_index`` and account for the replacement caveat described in
         [create_index][lancedb.table.Table.create_index].
+
+        ``config.accelerator`` is not supported by ``create_index_async`` on
+        LanceDB Embedded tables and raises ``NotImplementedError``; use
+        [create_index][lancedb.table.Table.create_index] instead. On LanceDB
+        Enterprise tables, ``config.accelerator`` logs a warning and is
+        ignored.
         """
         if (
             "CreateTableIndex" in self._pushdown_operations
@@ -9684,7 +9794,7 @@ class AsyncTable:
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         allow_external_blob_outside_bases: bool = False,
         storage_options: Optional[Dict[str, str]] = None,
-        checkout_version: Optional[Union[int, str, datetime]] = None,
+        session: Optional[Any] = None,
     ):
         """Create a new AsyncTable object.
 
@@ -9704,16 +9814,19 @@ class AsyncTable:
         self._base_store_params = _normalize_base_store_params(base_store_params)
         self._allow_external_blob_outside_bases = allow_external_blob_outside_bases
         self._storage_options = dict(storage_options) if storage_options else None
-        self._checkout_version = checkout_version
+        self._session = session
 
     def _ensure_mutable(self):
-        # Writes routed through pylance bypass the native pinned-version check,
-        # so reject them here with the same error the Rust write paths raise.
-        if self._checkout_version is not None:
-            raise ValueError(
-                "Invalid input, table cannot be modified when a specific version "
-                "is checked out"
-            )
+        if hasattr(self._inner, "_ensure_mutable"):
+            self._inner._ensure_mutable()
+
+    async def _prepare_pylance_write(self):
+        if hasattr(self._inner, "_prepare_pylance_write"):
+            await self._inner._prepare_pylance_write()
+
+    async def _refresh_if_latest(self):
+        if hasattr(self._inner, "_refresh_if_latest"):
+            await self._inner._refresh_if_latest()
 
     def _set_namespace_context(
         self,
@@ -10288,6 +10401,12 @@ class AsyncTable:
         ``create_index_async`` can track a specific build only when the server
         returned a job ID; otherwise it returns an already-complete job and
         callers must use ``wait_for_index`` for that build.
+
+        On LanceDB Embedded tables, setting ``config.accelerator`` on a
+        supported vector index config (such as ``IvfPq(accelerator="cuda")``)
+        dispatches training to PyLance in a worker thread. On LanceDB
+        Enterprise tables, ``config.accelerator`` is not supported; a warning
+        is logged and the option is ignored.
         """
         if config is not None:
             if not isinstance(
@@ -10330,9 +10449,13 @@ class AsyncTable:
                     "and will be ignored."
                 )
             else:
-                self._ensure_mutable()
+                await self._prepare_pylance_write()
                 if wait_timeout is not None and not isinstance(wait_timeout, timedelta):
                     raise TypeError("wait_timeout must be a timedelta")
+                if self._session is not None:
+                    _check_accelerator_session_store_provider(
+                        await self.uri(), self._session
+                    )
                 dataset = await self.to_lance()
                 await asyncio.to_thread(
                     _create_accelerated_index,
@@ -10346,7 +10469,7 @@ class AsyncTable:
                         progress=progress,
                     ),
                 )
-                await self.checkout_latest()
+                await self._refresh_if_latest()
                 return
         try:
             await self._inner.create_index(
@@ -10409,6 +10532,12 @@ class AsyncTable:
         complete and does not wait for the background build; use
         ``wait_for_index`` and account for the replacement caveat described in
         [create_index][lancedb.table.AsyncTable.create_index].
+
+        ``config.accelerator`` is not supported by ``create_index_async`` on
+        LanceDB Embedded tables and raises ``NotImplementedError``; use
+        [create_index][lancedb.table.AsyncTable.create_index] instead. On
+        LanceDB Enterprise tables, ``config.accelerator`` logs a warning and is
+        ignored.
         """
         acc = getattr(config, "accelerator", None)
         if "CreateTableIndex" in self._pushdown_operations and acc is not None:
@@ -12418,13 +12547,11 @@ class AsyncTable:
 
     async def _checkout_current(self) -> "AsyncTable":
         """Return an independent handle pinned to the currently selected snapshot."""
-        inner = await self._inner._checkout_current()
-        return AsyncTable(inner, checkout_version=await inner.version())
+        return AsyncTable(await self._inner._checkout_current(), session=self._session)
 
     async def _checkout_snapshot(self, branch: Optional[str], version: int) -> None:
         """Reopen a snapshot while retaining the handle's original branch."""
         await self._inner._checkout_snapshot(branch, version)
-        self._checkout_version = version
 
     async def _tracking_branch_identifier(self) -> Optional[str]:
         """Serialize the original branch identity for reopening."""
@@ -12503,7 +12630,6 @@ class AsyncTable:
                 await self._inner.checkout_as_of(version.astimezone(timezone.utc))
             else:
                 await self._inner.checkout(version)
-            self._checkout_version = version
         except RuntimeError as e:
             if "not found" in str(e):
                 raise ValueError(
@@ -12521,7 +12647,6 @@ class AsyncTable:
         It can also be used to undo a `[Self::checkout]` operation
         """
         await self._inner.checkout_latest()
-        self._checkout_version = None
 
     async def restore(self, version: Optional[int | str] = None):
         """
@@ -12541,7 +12666,6 @@ class AsyncTable:
         out state and the read_consistency_interval, if any, will apply.
         """
         await self._inner.restore(version)
-        self._checkout_version = None
 
     def take_offsets(
         self,
@@ -12793,6 +12917,7 @@ class AsyncTable:
             base_store_params=self._base_store_params,
             allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
             storage_options=self._storage_options,
+            session=self._session,
         )
 
     def current_branch(self) -> Optional[str]:
@@ -13736,6 +13861,7 @@ class AsyncBranches:
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         allow_external_blob_outside_bases: bool = False,
         storage_options: Optional[Dict[str, str]] = None,
+        session: Optional[Any] = None,
     ):
         self._table = table
         self._namespace_path = namespace_path or []
@@ -13746,6 +13872,7 @@ class AsyncBranches:
         self._base_store_params = _normalize_base_store_params(base_store_params)
         self._allow_external_blob_outside_bases = allow_external_blob_outside_bases
         self._storage_options = dict(storage_options) if storage_options else None
+        self._session = session
 
     async def list(self) -> Dict[str, Any]:
         """List all branches, mapping name to branch metadata."""
@@ -13792,6 +13919,7 @@ class AsyncBranches:
             base_store_params=self._base_store_params,
             allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
             storage_options=self._storage_options,
+            session=self._session,
         )
 
     async def checkout(self, name: str, version: Optional[int] = None) -> "AsyncTable":
@@ -13816,7 +13944,7 @@ class AsyncBranches:
             base_store_params=self._base_store_params,
             allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
             storage_options=self._storage_options,
-            checkout_version=version,
+            session=self._session,
         )
 
     async def delete(self, name: str) -> None:
