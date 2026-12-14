@@ -51,8 +51,8 @@ repository = "https://github.com/lancedb/lancedb"
 
 [project.optional-dependencies]
 pylance = [
-    # Dense PQ/SQ cosine distances match the bundled Lance scanner from b13.
-    "pylance>=16.0.0b13",
+    # Store-level read boundary for direct branch/clone reads landed in b17.
+    "pylance>=16.0.0b17",
 ]
 # A library only needs the OpenTelemetry API; the application supplies and
 # configures the SDK (the actual exporter/reader). See

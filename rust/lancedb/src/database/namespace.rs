@@ -2920,5 +2920,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(retried.count_rows(None).await.unwrap(), 1);
+
+        // An unrelated cross-authority base not requested by the retry stays rejected.
+        let err = db
+            .create_table(crate::database::CreateTableRequest {
+                name: "items".into(),
+                namespace_path: vec![],
+                data: Box::new(make_batch()),
+                mode: crate::database::CreateTableMode::exist_ok(|req| req),
+                write_options: crate::table::WriteOptions {
+                    lance_write_params: Some(lance::dataset::WriteParams {
+                        initial_bases: Some(vec![lance_table::format::BasePath::new(
+                            0,
+                            "s3://unrelated-authority/media".to_string(),
+                            None,
+                            false,
+                        )]),
+                        ..Default::default()
+                    }),
+                },
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("base_store_params"),
+            "expected cross-authority rejection for unrelated base, got: {err}"
+        );
     }
 }

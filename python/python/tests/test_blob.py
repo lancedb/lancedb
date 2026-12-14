@@ -4727,3 +4727,93 @@ async def test_async_hybrid_blob_overlapping_descriptions_and_lazy_preserve_row_
     assert "_lance_row_id" in next_tbl.schema.field("image").type.names
     assert "_rowid" not in next_tbl.column_names
     assert proxy.to_query_request_calls == 0
+
+
+class _VendedBaseOptionsNamespace:
+    """Module-level namespace fixture whose describe_table vends base_<id>.* options."""
+
+    _registry: dict[str, dict[str, str]] = {}
+
+    def __init__(self, location: str):
+        self.location = location
+
+    def namespace_id(self) -> str:
+        return f"vending:{self.location}"
+
+    def declare_table(self, request):
+        from lance_namespace import DeclareTableResponse
+
+        return DeclareTableResponse(location=self.location)
+
+    def describe_table(self, request):
+        from lance_namespace import DescribeTableResponse
+
+        return DescribeTableResponse(
+            location=self.location,
+            storage_options=dict(self._registry[self.location]),
+        )
+
+
+def test_namespace_to_lance_omits_vended_base_options_from_pickle(tmp_path):
+    """Namespace-vended base_<id>.* options stay out of LanceDataset pickle state."""
+    import pickle
+    from lance_namespace import LanceNamespace
+    from lancedb.namespace import LanceNamespaceDBConnection
+
+    class _PickleableVendingNamespace(_VendedBaseOptionsNamespace, LanceNamespace):
+        pass
+
+    _PickleableVendingNamespace.__name__ = "_PickleableVendingNamespace"
+    _PickleableVendingNamespace.__qualname__ = "_PickleableVendingNamespace"
+    globals()["_PickleableVendingNamespace"] = _PickleableVendingNamespace
+
+    location = (tmp_path / "t.lance").as_uri()
+    media = (tmp_path / "media").as_uri()
+    _VendedBaseOptionsNamespace._registry[location] = {
+        "base_1.region": "vended-base-marker",
+        "region": "main",
+    }
+    try:
+        ns = _PickleableVendingNamespace(location)
+        db = LanceNamespaceDBConnection(ns)
+        table = db.create_table(
+            "t", [{"id": 1}], initial_bases=[lancedb.BasePath(media)]
+        )
+        exp = table.branches.create("exp")
+        exp.add([{"id": 2}])
+
+        for current, expected in [(table, [1]), (exp, [1, 2])]:
+            ds = current.to_lance()
+            assert ds.to_table()["id"].to_pylist() == expected
+            state_opts = ds.__getstate__()[1] or {}
+            assert "base_1.region" not in state_opts
+            assert state_opts.get("region") == "main"
+            payload = pickle.dumps(ds)
+            assert b"vended-base-marker" not in payload
+            restored = pickle.loads(payload)
+            assert restored.to_table()["id"].to_pylist() == expected
+    finally:
+        _VendedBaseOptionsNamespace._registry.pop(location, None)
+        globals().pop("_PickleableVendingNamespace", None)
+
+
+def test_direct_branch_open_rejects_malformed_branch_names(tmp_path):
+    """Direct branch dataset helpers reject path traversal and invalid names."""
+    lance = pytest.importorskip("lance")
+    from lancedb.table import _open_lance_dataset_at_branch
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("target", [{"id": 1}])
+    db.create_table("sibling", [{"id": 99}])
+
+    for bad_branch in [
+        "../../sibling.lance",
+        "/leading",
+        "trailing/",
+        "a//b",
+        "a/./b",
+        "x.lock",
+        "",
+    ]:
+        with pytest.raises(ValueError):
+            _open_lance_dataset_at_branch(lance, table.uri, bad_branch, 1)

@@ -3943,6 +3943,18 @@ impl std::fmt::Display for NativeTable {
     }
 }
 
+/// Validates a branch name using Lance's `check_valid_branch` before constructing a
+/// direct `{uri}/tree/{branch}` URI. Returns `Ok(true)` for a valid non-main branch
+/// (including nested branches such as `"team/exp"`), `Ok(false)` for `"main"`, and
+/// `Err(...)` for malformed branch names.
+fn validate_direct_branch_name(branch: &str) -> Result<bool> {
+    if branch == "main" {
+        return Ok(false);
+    }
+    lance::dataset::refs::check_valid_branch(branch)?;
+    Ok(true)
+}
+
 impl NativeTable {
     /// Opens an existing Table
     ///
@@ -4275,7 +4287,11 @@ impl NativeTable {
             Ok(builder)
         };
 
-        let load_result = if let Some(branch) = branch
+        let direct_branch = match branch {
+            Some(branch) if validate_direct_branch_name(branch)? => Some(branch),
+            _ => None,
+        };
+        let load_result = if let Some(branch) = direct_branch
             && params.commit_handler.is_none()
             && !uri.contains('?')
         {
@@ -4731,7 +4747,11 @@ impl NativeTable {
                 Ok(builder.with_read_params(params.clone()))
             };
 
-        let load_result = if let Some(branch) = branch
+        let direct_branch = match branch {
+            Some(branch) if validate_direct_branch_name(branch)? => Some(branch),
+            _ => None,
+        };
+        let load_result = if let Some(branch) = direct_branch
             && !managed_store_active
             && !table_uri.contains('?')
         {
@@ -6686,6 +6706,78 @@ mod tests {
             .unwrap();
         let snapshot_rows: usize = snapshot_batches.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(snapshot_rows, expected_rows);
+    }
+
+    #[rstest::rstest]
+    #[case::native(false)]
+    #[case::namespace(true)]
+    #[tokio::test]
+    async fn open_table_validates_branch_names_and_preserves_nested_branches(
+        #[case] use_namespace: bool,
+    ) {
+        let dir = tempdir().unwrap();
+        let db = if use_namespace {
+            let mut props = HashMap::new();
+            props.insert("root".to_string(), dir.path().to_str().unwrap().to_string());
+            crate::connect_namespace("dir", props)
+                .execute()
+                .await
+                .unwrap()
+        } else {
+            connect(dir.path().to_str().unwrap())
+                .execute()
+                .await
+                .unwrap()
+        };
+        let target = db
+            .create_table("target", make_test_batches())
+            .execute()
+            .await
+            .unwrap();
+        let expected_rows = target.count_rows(None).await.unwrap();
+        let v1 = target.version().await.unwrap();
+        target.create_branch("team/exp", v1).await.unwrap();
+        target
+            .add_bases(vec![lance_table::format::BasePath::new(
+                0,
+                "s3://other-authority/media".to_string(),
+                None,
+                false,
+            )])
+            .await
+            .unwrap();
+        db.create_table("sibling", make_test_batches())
+            .execute()
+            .await
+            .unwrap();
+
+        // Valid nested branch opens directly even after main adds a cross-authority base.
+        let nested = db
+            .open_table("target")
+            .branch("team/exp")
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(nested.count_rows(None).await.unwrap(), expected_rows);
+
+        // Malformed / traversal branch names are rejected before opening any path.
+        for bad_branch in ["../../sibling.lance", "/leading", "a//b", "a/./b", "x.lock"] {
+            let err = db
+                .open_table("target")
+                .branch(bad_branch)
+                .execute()
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Error::Lance {
+                        source: lance::Error::InvalidRef { .. }
+                    }
+                ),
+                "expected InvalidRef for branch {bad_branch:?}, got: {err:?}"
+            );
+        }
     }
 
     #[rstest::rstest]

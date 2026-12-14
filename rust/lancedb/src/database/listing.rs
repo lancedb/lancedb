@@ -4767,5 +4767,23 @@ mod tests {
             .unwrap();
         assert!(callback_ran.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(retried.count_rows(None).await.unwrap(), 1);
+
+        // An unrelated cross-authority base not requested by the retry stays rejected.
+        let err = db
+            .create_table("items", make_batch())
+            .initial_bases(vec![lance_table::format::BasePath::new(
+                0,
+                "s3://unrelated-authority/media".to_string(),
+                None,
+                false,
+            )])
+            .mode(CreateTableMode::exist_ok(|req| req))
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("base_store_params"),
+            "expected cross-authority rejection for unrelated base, got: {err}"
+        );
     }
 }

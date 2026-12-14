@@ -6188,6 +6188,41 @@ def _normalize_base_store_params(
     return {prefix: dict(opts) for prefix, opts in base_store_params.items()}
 
 
+def _is_base_scoped_option_key(key: str) -> bool:
+    """Return True for Lance per-base storage option keys (`base_<id>.<key>`)."""
+    prefix, sep, suffix = key.partition(".")
+    return (
+        bool(sep)
+        and bool(suffix)
+        and prefix.startswith("base_")
+        and prefix[5:].isdigit()
+    )
+
+
+def _validate_branch_name(branch: str) -> None:
+    """Validate a non-main branch name before constructing a `/tree/<branch>` URI."""
+    if not branch:
+        raise ValueError("Branch name cannot be empty")
+    if branch.startswith("/") or branch.endswith("/"):
+        raise ValueError("Branch name cannot start or end with a '/'")
+    if "//" in branch:
+        raise ValueError("Branch name cannot contain consecutive '/'")
+    if ".." in branch or "\\" in branch:
+        raise ValueError("Branch name cannot contain '..' or '\\'")
+    for segment in branch.split("/"):
+        if not segment:
+            raise ValueError("Branch name cannot have empty segments between '/'")
+        if segment == ".":
+            raise ValueError(f"Branch name '{branch}' cannot contain a '.' segment")
+        if not all(c.isalnum() or c in ".-_" for c in segment):
+            raise ValueError(
+                f"Branch segment '{segment}' contains invalid characters. "
+                "Only alphanumeric, '.', '-', '_' are allowed."
+            )
+    if branch.endswith(".lock"):
+        raise ValueError("Branch name cannot end with '.lock'")
+
+
 def _open_lance_dataset_from_namespace(
     lance_mod: Any,
     namespace_client: Any,
@@ -6208,10 +6243,21 @@ def _open_lance_dataset_from_namespace(
     if root_uri is None:
         raise ValueError("Namespace did not return a 'location' for the table")
     if resp.storage_options is not None:
-        storage_options = {**(storage_options or {}), **resp.storage_options}
+        # Exclude namespace-vended per-base credentials (`base_<id>.*`) from
+        # initial storage_options so PyLance does not serialize them into
+        # `LanceDataset.__getstate__()`; LanceNamespaceStorageOptionsProvider
+        # still refreshes them dynamically on live reads. Keep `{}` (not None)
+        # when all keys were filtered so the refresh provider remains attached.
+        primary_vended = {
+            key: value
+            for key, value in resp.storage_options.items()
+            if not _is_base_scoped_option_key(key)
+        }
+        storage_options = {**(storage_options or {}), **primary_vended}
     managed_versioning = bool(resp.managed_versioning)
 
-    if branch is not None:
+    if branch is not None and branch != "main":
+        _validate_branch_name(branch)
         root_uri = root_uri.rstrip("/")
         uri = f"{root_uri}/tree/{branch}"
     else:
@@ -6240,8 +6286,12 @@ def _open_lance_dataset_at_branch(
     """Open a named branch at ``version`` directly on initial load."""
     if root_uri is None:
         raise ValueError("Table URI is required to open a branch as a Lance dataset")
-    root_uri = root_uri.rstrip("/")
-    branch_uri = f"{root_uri}/tree/{branch}"
+    if branch == "main":
+        branch_uri = root_uri
+    else:
+        _validate_branch_name(branch)
+        root_uri = root_uri.rstrip("/")
+        branch_uri = f"{root_uri}/tree/{branch}"
     return lance_mod.LanceDataset(
         branch_uri,
         version=version,
@@ -6679,13 +6729,14 @@ class LanceTable(Table):
     def to_lance(self, **kwargs) -> lance.LanceDataset:
         """Return the LanceDataset backing this table.
 
-        Use PyLance 16.0.0b13 or later for cosine distances from dense PQ/SQ
-        indexes in the same units as LanceDB search.
+        Use PyLance 16.0.0b17 or later for the store-level read boundary on
+        direct branch opens.
 
-        When working with namespace-vended credentials that should be refreshed
-        rather than serialized, pickle the ``LanceTable`` handle instead of the
-        returned ``LanceDataset`` (whose ``__getstate__`` serializes resolved
-        storage options).
+        Namespace-vended per-base options (``base_<id>.*``) are excluded from
+        the ``LanceDataset`` storage options so they are not copied into pickle
+        state. When primary vended credentials should also be refreshed rather
+        than serialized, pickle the ``LanceTable`` handle instead of the
+        returned ``LanceDataset``.
         """
         try:
             import lance
@@ -6718,21 +6769,13 @@ class LanceTable(Table):
 
         if namespace_client is not None:
             table_id = self._namespace_path + [self.name]
-            if branch is not None:
-                return _open_lance_dataset_from_namespace(
-                    lance,
-                    namespace_client,
-                    table_id,
-                    table_version,
-                    branch=branch,
-                    storage_options=storage_options,
-                    **kwargs,
-                )
-            return lance.dataset(
-                version=table_version,
+            return _open_lance_dataset_from_namespace(
+                lance,
+                namespace_client,
+                table_id,
+                table_version,
+                branch=branch,
                 storage_options=storage_options,
-                namespace_client=namespace_client,
-                table_id=table_id,
                 **kwargs,
             )
 
@@ -9942,13 +9985,14 @@ class AsyncTable:
         [to_arrow][lancedb.table.AsyncTable.to_arrow] or
         [query][lancedb.table.AsyncTable.query] to read them through the server.
 
-        Use PyLance 16.0.0b13 or later for cosine distances from dense PQ/SQ
-        indexes in the same units as LanceDB search.
+        Use PyLance 16.0.0b17 or later for the store-level read boundary on
+        direct branch opens.
 
-        When working with namespace-vended credentials that should be refreshed
-        rather than serialized, transfer the table handle rather than pickling
-        the returned ``LanceDataset`` (whose ``__getstate__`` serializes
-        resolved storage options).
+        Namespace-vended per-base options (``base_<id>.*``) are excluded from
+        the ``LanceDataset`` storage options so they are not copied into pickle
+        state. When primary vended credentials should also be refreshed rather
+        than serialized, transfer the table handle rather than pickling the
+        returned ``LanceDataset``.
 
         Parameters
         ----------
@@ -9996,21 +10040,13 @@ class AsyncTable:
 
         if namespace_client is not None:
             table_id = self._namespace_path + [self.name]
-            if branch is not None:
-                return _open_lance_dataset_from_namespace(
-                    lance,
-                    namespace_client,
-                    table_id,
-                    table_version,
-                    branch=branch,
-                    storage_options=self._storage_options,
-                    **kwargs,
-                )
-            return lance.dataset(
-                version=table_version,
+            return _open_lance_dataset_from_namespace(
+                lance,
+                namespace_client,
+                table_id,
+                table_version,
+                branch=branch,
                 storage_options=self._storage_options,
-                namespace_client=namespace_client,
-                table_id=table_id,
                 **kwargs,
             )
 
