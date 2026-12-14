@@ -3754,6 +3754,25 @@ def test_bad_vectors_in_rank_one_tensor_column(
     assert result["vector"].to_pylist() == expected_vectors
 
 
+@pytest.mark.parametrize("tensor", [False, True])
+def test_null_bad_vectors_in_non_nullable_vector_input(mem_db: DBConnection, tensor):
+    vectors = pa.FixedShapeTensorArray.from_numpy_ndarray(
+        np.array([[1.0, 2.0], [np.nan, 4.0], [5.0, 6.0]], dtype=np.float32)
+    )
+    if not tensor:
+        vectors = vectors.storage
+    table = mem_db.create_table(
+        "test", schema=pa.schema([pa.field("vector", vectors.type, nullable=True)])
+    )
+    data = pa.Table.from_arrays(
+        [vectors], schema=pa.schema([pa.field("vector", vectors.type, nullable=False)])
+    )
+
+    table.add(data, on_bad_vectors="null")
+
+    assert table.to_arrow()["vector"].to_pylist() == [[1.0, 2.0], None, [5.0, 6.0]]
+
+
 @pytest.mark.parametrize("bad_prefix", [[np.nan, 3.0], [np.nan, 3.0, 4.0]])
 def test_bad_vectors_inferred_reader_uses_surviving_rows(
     mem_db: DBConnection, bad_prefix

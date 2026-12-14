@@ -9088,7 +9088,7 @@ def _handle_bad_vectors(
     if not vector_columns:
         return reader
 
-    output_schema = _vector_output_schema(reader.schema, vector_columns)
+    output_schema = _vector_output_schema(reader.schema, vector_columns, on_bad_vectors)
 
     def gen():
         for batch in reader:
@@ -9234,16 +9234,20 @@ def _find_vector_columns(
 def _vector_output_schema(
     reader_schema: pa.Schema,
     vector_columns: List[dict],
+    on_bad_vectors: str = "error",
 ) -> pa.Schema:
     columns_by_name = {column["name"]: column for column in vector_columns}
     fields = []
     for field in reader_schema:
         column = columns_by_name.get(field.name)
+        nullable = field.nullable
         if column is None:
             output_type = field.type
         else:
             output_type = _vector_output_type(field, column)
-        fields.append(pa.field(field.name, output_type, field.nullable, field.metadata))
+            # on_bad_vectors="null" can add nulls to a non-nullable input column.
+            nullable = nullable or on_bad_vectors == "null"
+        fields.append(pa.field(field.name, output_type, nullable, field.metadata))
     return pa.schema(fields, metadata=reader_schema.metadata)
 
 
@@ -9312,6 +9316,9 @@ def _handle_bad_vector_column(
     storage = data[vector_column_name]
     if storage.type != tensor_type.storage_type:
         return data
+    # on_bad_vectors="null" can add nulls to a column declared non-nullable.
+    if storage.null_count:
+        tensor_field = tensor_field.with_nullable(True)
     return data.set_column(
         position,
         tensor_field,
