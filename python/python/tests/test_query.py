@@ -4,8 +4,11 @@
 from typing import List, Union
 import unittest.mock as mock
 from datetime import timedelta
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 import random
+import warnings
 
 import lancedb
 from lancedb.arrow import AsyncRecordBatchReader
@@ -13,7 +16,7 @@ from lancedb.db import AsyncConnection
 from lancedb.embeddings.base import TextEmbeddingFunction
 from lancedb.embeddings.registry import get_registry, register
 from lancedb.expr import col
-from lancedb.index import BTree, FTS, IvfPq
+from lancedb.index import BTree, FTS, IvfFlat, IvfPq
 from lancedb.rerankers import RRFReranker, Reranker
 import lancedb.pydantic
 import numpy as np
@@ -32,6 +35,7 @@ from lancedb.query import (
     ColumnOrdering,
     LanceEmptyQueryBuilder,
     LanceFtsQueryBuilder,
+    LanceHybridQueryBuilder,
     LanceVectorQueryBuilder,
     MatchQuery,
     PhraseQuery,
@@ -971,6 +975,30 @@ async def test_async_vector_query_to_pandas_blob_v2_modes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "blob_mode",
+    [None, "descriptions", "bytes"],
+    ids=["arrow-lazy", "batches-descriptions", "batches-bytes"],
+)
+async def test_async_blob_query_preserves_row_id_after_nearest_to(
+    tmp_db_async, blob_mode
+):
+    table = await _create_blob_v2_query_table_async(tmp_db_async, "blob_row_id")
+    query = table.query().with_row_id().nearest_to([1.0, 0.0]).limit(1)
+
+    if blob_mode is None:
+        result = await query.to_arrow()
+    else:
+        reader = await query.to_batches(blob_mode=blob_mode)
+        result = pa.Table.from_batches(await reader.read_all(), schema=reader.schema)
+
+    assert "_rowid" in result.column_names
+    assert result.select(["id", "_rowid"]).to_pylist() == [{"id": 1, "_rowid": 0}]
+    if blob_mode == "bytes":
+        assert result["blob"].to_pylist() == [b"one"]
+
+
+@pytest.mark.asyncio
 async def test_async_take_query_to_pandas_blob_v2_bytes(tmp_db_async):
     pytest.importorskip("lance")
     table = await _create_blob_v2_query_table_async(
@@ -1588,6 +1616,36 @@ def test_select_arithmetic_with_distance(table, expression):
     )
 
 
+def test_select_rejects_non_string_list_members(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "items",
+        pa.table(
+            {
+                "id": [1, 2],
+                "vector": pa.array(
+                    [[1.0, 0.0], [0.0, 1.0]],
+                    type=pa.list_(pa.float32(), list_size=2),
+                ),
+            }
+        ),
+    )
+
+    for query in (table.search(), table.search([1.0, 0.0])):
+        for columns in (["id", 7], [None]):
+            with pytest.raises(ValueError, match="column names \\(str\\)"):
+                query.select(columns)
+
+        # A rejected selection must not modify the query's existing projection.
+        assert {"id", "vector"}.issubset(query.to_arrow().column_names)
+
+    assert table.search().select(["id"]).to_arrow().column_names == ["id"]
+    assert table.search([1.0, 0.0]).select(["id"]).to_arrow().column_names == [
+        "id",
+        "_distance",
+    ]
+
+
 @pytest.mark.asyncio
 async def test_distance_range_async(table_async: AsyncTable):
     q = [0, 0]
@@ -1997,6 +2055,50 @@ def test_query_builder_with_prefilter(table):
     assert all(df["vector"].values[0] == [3, 4])
 
 
+def test_vector_search_metric_mismatch_falls_back_unless_fast_search(tmp_path):
+    db = lancedb.connect(tmp_path)
+    # Query [1, 0, 0, 0]. Id 0 is nearest by L2, id 1 by cosine.
+    rows = [
+        {"id": 0, "vector": [1.0, 0.1, 0.0, 0.0]},
+        {"id": 1, "vector": [0.2, 0.0, 0.0, 0.0]},
+        {"id": 2, "vector": [3.0, 1.5, 0.0, 0.0]},
+        {"id": 3, "vector": [0.0, 0.0, 10.0, 0.0]},
+        {"id": 4, "vector": [0.0, 0.0, 10.0, 0.0]},
+        {"id": 5, "vector": [0.0, 0.0, 10.0, 0.0]},
+        {"id": 6, "vector": [0.0, 0.0, 10.0, 0.0]},
+        {"id": 7, "vector": [0.0, 0.0, 10.0, 0.0]},
+    ]
+    table = db.create_table("metric_mismatch", rows)
+    query = [1.0, 0.0, 0.0, 0.0]
+
+    # No index: an explicit metric is a flat search.
+    assert table.search(query).distance_type("cosine").limit(1).to_list()[0]["id"] == 1
+
+    table.create_index("vector", config=IvfFlat(distance_type="l2", num_partitions=1))
+
+    # The L2 index would return id 0. An ordinary cosine query stays exact.
+    assert table.search(query).distance_type("cosine").limit(1).to_list()[0]["id"] == 1
+    assert (
+        table.search(query)
+        .distance_type("cosine")
+        .bypass_vector_index()
+        .limit(1)
+        .to_list()[0]["id"]
+        == 1
+    )
+
+    with pytest.raises(ValueError, match="fast_search") as exc_info:
+        table.search(query).distance_type("cosine").fast_search().limit(1).to_list()
+    message = str(exc_info.value)
+    assert "l2" in message
+    assert "cosine" in message
+    assert "exact scan" in message
+    assert "bypass" not in message
+
+    assert table.search(query).distance_type("l2").limit(1).to_list()[0]["id"] == 0
+    assert table.search(query).limit(1).to_list()[0]["id"] == 0
+
+
 def test_query_builder_with_metric(table):
     query = [4, 8]
     vector_column_name = "vector"
@@ -2019,6 +2121,23 @@ def test_query_builder_with_metric(table):
         abs=1e-6,
     )
     assert 0 <= df_cosine._distance[0] <= 1
+
+
+@pytest.mark.parametrize("method", ["distance_type", "metric"])
+@pytest.mark.parametrize("value", [None, 5])
+def test_sync_vector_distance_type_requires_string(table, method, value):
+    query = table.search([1, 2])
+
+    with pytest.raises(
+        TypeError, match=rf"distance_type must be a str, got {type(value).__name__}"
+    ):
+        getattr(query, method)(value)
+
+
+def test_sync_vector_distance_type_is_case_insensitive(table):
+    result = table.search([1, 2]).distance_type("COSINE").limit(1).to_list()
+
+    assert result[0]["id"] == 1
 
 
 def test_query_builder_with_different_vector_column():
@@ -2062,6 +2181,193 @@ async def check_query(
         num_rows += batch.num_rows
     if expected_num_rows is not None:
         assert num_rows == expected_num_rows
+
+
+@pytest.mark.parametrize("method", ["limit", "offset"])
+@pytest.mark.parametrize(
+    ("value", "error", "message"),
+    [
+        (True, ValueError, "{} must be an integer, not a boolean"),
+        (False, ValueError, "{} must be an integer, not a boolean"),
+        (np.bool_(True), ValueError, "{} must be an integer, not a boolean"),
+        (np.array(True), ValueError, "{} must be an integer, not a boolean"),
+        (2.5, ValueError, "{} must be a whole number, got 2.5"),
+        (float("nan"), ValueError, "{} must be a whole number, got nan"),
+        (
+            float("inf"),
+            OverflowError,
+            "{} exceeds maximum supported value (4294967295)",
+        ),
+        (1e20, OverflowError, "{} exceeds maximum supported value (4294967295)"),
+        (1e30, OverflowError, "{} exceeds maximum supported value (4294967295)"),
+        ("3", TypeError, "{} must be an integer, got str"),
+        (Decimal("2.5"), ValueError, "{} must be a whole number, got Decimal('2.5')"),
+        (2**32, OverflowError, "{} exceeds maximum supported value (4294967295)"),
+        (
+            float(2**32),
+            OverflowError,
+            "{} exceeds maximum supported value (4294967295)",
+        ),
+    ],
+)
+def test_sync_query_limit_offset_validation(method, value, error, message):
+    query = LanceEmptyQueryBuilder(mock.Mock())
+    with pytest.raises(error) as exc_info:
+        getattr(query, method)(value)
+    assert str(exc_info.value) == message.format(method)
+
+    assert query.limit(1)._limit == 1
+
+
+@pytest.mark.parametrize("method", ["limit", "offset"])
+def test_sync_query_limit_offset_rejects_float32_above_u32(method):
+    query = LanceEmptyQueryBuilder(mock.Mock())
+
+    with pytest.raises(
+        OverflowError, match=f"{method} exceeds maximum supported value"
+    ):
+        getattr(query, method)(np.float32(2**32))
+
+
+@pytest.mark.parametrize("method", ["limit", "offset"])
+def test_sync_query_limit_offset_accepts_float16_without_warning(method):
+    query = LanceEmptyQueryBuilder(mock.Mock())
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert getattr(query, method)(np.float16(3)) is query
+
+    stored = getattr(query, f"_{method}")
+    assert type(stored) is int
+    assert stored == 3
+
+
+@pytest.mark.parametrize("method", ["limit", "offset"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        np.int64(3),
+        2**32 - 1,
+        3.0,
+        np.float32(3.0),
+        np.float64(3.0),
+        np.array(3.0),
+        Decimal("3"),
+        Fraction(3, 1),
+    ],
+)
+def test_sync_query_limit_offset_accepts_integer_like_u32_values(method, value):
+    query = LanceEmptyQueryBuilder(mock.Mock())
+    assert getattr(query, method)(value) is query
+
+    stored = getattr(query, f"_{method}")
+    assert type(stored) is int
+    assert stored == int(value)
+
+
+@pytest.mark.parametrize(
+    ("method", "value", "expected_stored", "expected_num_rows"),
+    [
+        ("limit", 0, 0, 0),
+        ("limit", -1, None, 2),
+        ("limit", None, None, 2),
+        ("offset", 0, 0, 2),
+        ("offset", -1, 0, 2),
+        ("offset", None, 0, 2),
+        ("limit", 1.0, 1, 1),
+        ("offset", 1.0, 1, 1),
+        ("limit", -2.5, None, 2),
+        ("offset", -2.5, 0, 2),
+    ],
+)
+def test_sync_query_limit_offset_preserves_legacy_values(
+    table, method, value, expected_stored, expected_num_rows
+):
+    query = getattr(table.search(), method)(value)
+
+    assert getattr(query, f"_{method}") == expected_stored
+    assert query.to_arrow().num_rows == expected_num_rows
+
+
+def test_sync_query_limit_validates_subclass_overrides():
+    table = mock.Mock()
+    fts_query = LanceFtsQueryBuilder(table, "a")
+    with pytest.raises(ValueError, match="limit must be an integer"):
+        fts_query.limit(True)
+    assert not fts_query._explicit_zero_limit
+
+    assert fts_query.limit(np.int64(0)) is fts_query
+    assert fts_query._explicit_zero_limit
+
+    hybrid_query = LanceHybridQueryBuilder(table, "a")
+    with pytest.raises(ValueError, match="offset must be an integer"):
+        hybrid_query.offset(True)
+    with pytest.raises(OverflowError, match="limit exceeds maximum"):
+        hybrid_query.limit(2**32)
+
+    vector_query = LanceVectorQueryBuilder(table, [0, 0], "vector")
+    with pytest.raises(ValueError, match="limit must be a whole number"):
+        vector_query.limit(2.5)
+    with pytest.raises(ValueError, match="Limit is required for ANN/KNN queries"):
+        vector_query.limit(-1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "value", "error", "message"),
+    [
+        ("limit", True, ValueError, "limit must be a non-negative integer"),
+        ("limit", 1.5, ValueError, "limit must be a non-negative integer"),
+        ("limit", -1, ValueError, "limit must be a non-negative integer"),
+        (
+            "limit",
+            2**32,
+            OverflowError,
+            "limit exceeds maximum supported value (4294967295)",
+        ),
+        ("offset", True, ValueError, "offset must be a non-negative integer"),
+        ("offset", 1.5, ValueError, "offset must be a non-negative integer"),
+        ("offset", -1, ValueError, "offset must be a non-negative integer"),
+        (
+            "offset",
+            2**32,
+            OverflowError,
+            "offset exceeds maximum supported value (4294967295)",
+        ),
+    ],
+)
+async def test_async_query_limit_offset_validation(
+    table_async: AsyncTable, method, value, error, message
+):
+    query = table_async.query()
+    with pytest.raises(error) as exc_info:
+        getattr(query, method)(value)
+    assert str(exc_info.value) == message
+
+    result = await query.limit(1).to_arrow()
+    assert result.num_rows == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "value"),
+    [
+        ("limit", 0),
+        ("limit", 2**32 - 1),
+        ("limit", np.int64(3)),
+        ("offset", 0),
+        ("offset", 2**32 - 1),
+        ("offset", np.int64(3)),
+    ],
+)
+async def test_async_query_limit_offset_accepts_u32_values(table_async, method, value):
+    query = table_async.query()
+    assert getattr(query, method)(value) is query
+
+    if value == np.int64(3):
+        result = await query.to_arrow()
+        expected_num_rows = 2 if method == "limit" else 0
+        assert result.num_rows == expected_num_rows
 
 
 @pytest.mark.asyncio
@@ -3042,9 +3348,15 @@ def test_query_schema(tmp_path):
     assert tbl.search([1, 2]).select(["a"]).output_schema() == pa.schema(
         {"a": pa.int64(), "_distance": pa.float32()}
     )
-    assert tbl.search("blah").select(["a"]).output_schema() == pa.schema(
-        {"a": pa.int64()}
+    with pytest.raises(ValueError, match="INVERTED index"):
+        tbl.search("blah").select(["a"]).output_schema()
+
+    tbl.create_index("text", config=FTS())
+    fts_query = tbl.search("a", query_type="fts").select(["a"])
+    assert fts_query.output_schema() == pa.schema(
+        {"a": pa.int64(), "_score": pa.float32()}
     )
+    assert fts_query.output_schema() == fts_query.to_arrow().schema
     assert tbl.take_offsets([0]).select(["text"]).output_schema() == pa.schema(
         {"text": pa.string()}
     )
@@ -3143,9 +3455,15 @@ async def test_query_schema_async(tmp_path):
     assert await tbl.vector_search([1, 2]).select(["a"]).output_schema() == pa.schema(
         {"a": pa.int64(), "_distance": pa.float32()}
     )
-    assert await (await tbl.search("blah")).select(["a"]).output_schema() == pa.schema(
-        {"a": pa.int64()}
+    with pytest.raises(ValueError, match="INVERTED index"):
+        await (await tbl.search("blah")).select(["a"]).output_schema()
+
+    await tbl.create_index("text", config=FTS())
+    fts_query = (await tbl.search("a", query_type="fts")).select(["a"])
+    assert await fts_query.output_schema() == pa.schema(
+        {"a": pa.int64(), "_score": pa.float32()}
     )
+    assert await fts_query.output_schema() == (await fts_query.to_arrow()).schema
     assert await tbl.take_offsets([0]).select(["text"]).output_schema() == pa.schema(
         {"text": pa.string()}
     )
@@ -3741,6 +4059,36 @@ async def test_async_query_result_metadata(tmp_db_async):
         assert empty.metadata().total_hits == TotalHits(4, "eq")
     with pytest.raises(UnsupportedMetadata):
         await table.query().nearest_to([0.0, 0.0]).to_result(track_total_hits=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search_type", ["vector", "fts"])
+async def test_async_ranked_query_preserves_row_id(table_async, search_type):
+    query = table_async.query().with_row_id()
+    if search_type == "vector":
+        ranked = query.nearest_to([0.0, 0.0])
+    else:
+        ranked = query.nearest_to_text("dog", columns="text")
+
+    assert ranked.to_query_object().with_row_id is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search_type", ["vector", "fts"])
+async def test_async_ranked_query_result_rejects_inherited_row_address(
+    table_async, search_type
+):
+    from lancedb.exceptions import UnsupportedMetadata
+
+    query = table_async.query().with_row_address()
+    if search_type == "vector":
+        ranked = query.nearest_to([0.0, 0.0])
+    else:
+        await table_async.create_index("text", config=FTS())
+        ranked = query.nearest_to_text("dog", columns="text")
+
+    with pytest.raises(UnsupportedMetadata, match="row addresses"):
+        await ranked.to_result()
 
 
 def test_query_result_sync_fts_empty_page(tmp_db):
@@ -6022,3 +6370,492 @@ async def test_masked_array_query_vectors_rejected_and_unmasked_snapshotted(tmp_
         _query_vector_to_arrow(
             np.ma.array([1.0 + 2.0j, 0.0 + 0.0j], mask=[True, False])
         )
+
+
+@pytest.mark.asyncio
+async def test_scan_memory_bounds_validation_and_query_roundtrip(tmp_path):
+    from pydantic import ValidationError
+
+    db = lancedb.connect(tmp_path / "sync")
+    tbl = db.create_table(
+        "items",
+        [
+            {"id": 0, "vector": [1.0, 0.0], "text": "alpha dog"},
+            {"id": 1, "vector": [0.0, 1.0], "text": "beta cat"},
+        ],
+    )
+    adb = await lancedb.connect_async(tmp_path / "async")
+    atbl = await adb.create_table(
+        "items",
+        [
+            {"id": 0, "vector": [1.0, 0.0], "text": "alpha dog"},
+            {"id": 1, "vector": [0.0, 1.0], "text": "beta cat"},
+        ],
+    )
+
+    setters = (
+        "io_buffer_size",
+        "batch_readahead",
+        "fragment_readahead",
+        "batch_size_bytes",
+    )
+    builders = [
+        tbl.search(),
+        tbl.search([1.0, 0.0]),
+        tbl.search("alpha", query_type="fts"),
+        tbl.search(query_type="hybrid").vector([1.0, 0.0]).text("alpha"),
+        tbl.take_offsets([0]),
+        atbl.query(),
+        atbl.query().nearest_to([1.0, 0.0]),
+        atbl.query().nearest_to_text("alpha"),
+        atbl.query().nearest_to([1.0, 0.0]).nearest_to_text("alpha"),
+        atbl.take_offsets([0]),
+    ]
+
+    for builder in builders:
+        for setter in setters:
+            fn = getattr(builder, setter)
+            for bad_type in (True, False, 1.5, "1024"):
+                with pytest.raises(TypeError):
+                    fn(bad_type)
+            for non_pos in (0, -1):
+                with pytest.raises(ValueError):
+                    fn(non_pos)
+            with pytest.raises(OverflowError):
+                fn(1 << 64)
+            # Positive value and None reset both succeed and return self.
+            assert fn(4) is builder
+            assert fn(None) is builder
+
+    # Pydantic Query model enforces the same validation rules.
+    for field in setters:
+        with pytest.raises(ValidationError):
+            Query(**{field: 0})
+        with pytest.raises(ValidationError):
+            Query(**{field: -1})
+        with pytest.raises(ValidationError):
+            Query(**{field: True})
+        with pytest.raises(ValidationError):
+            Query(**{field: 1 << 64})
+
+    # Round-trip to_query_object() and async builder transitions preserve bounds.
+    q_sync = (
+        tbl.search()
+        .io_buffer_size(1024 * 1024)
+        .batch_readahead(2)
+        .fragment_readahead(1)
+        .batch_size_bytes(8192)
+        .to_query_object()
+    )
+    assert q_sync.io_buffer_size == 1024 * 1024
+    assert q_sync.batch_readahead == 2
+    assert q_sync.fragment_readahead == 1
+    assert q_sync.batch_size_bytes == 8192
+
+    q_async_vec = (
+        atbl.query()
+        .io_buffer_size(2 * 1024 * 1024)
+        .batch_readahead(3)
+        .fragment_readahead(2)
+        .batch_size_bytes(16384)
+        .nearest_to([1.0, 0.0])
+        .to_query_object()
+    )
+    assert q_async_vec.io_buffer_size == 2 * 1024 * 1024
+    assert q_async_vec.batch_readahead == 3
+    assert q_async_vec.fragment_readahead == 2
+    assert q_async_vec.batch_size_bytes == 16384
+
+    q_take = (
+        tbl.take_offsets([0])
+        .io_buffer_size(512 * 1024)
+        .batch_readahead(1)
+        .fragment_readahead(1)
+        .batch_size_bytes(4096)
+        .to_query_object()
+    )
+    assert q_take.io_buffer_size == 512 * 1024
+    assert q_take.batch_readahead == 1
+    assert q_take.fragment_readahead == 1
+    assert q_take.batch_size_bytes == 4096
+
+
+@pytest.mark.asyncio
+async def test_scan_memory_bounds_terminals_and_parity_oracle(tmp_path):
+    db = lancedb.connect(tmp_path / "db")
+    # Distinct distances & FTS scores across 3 fragments for deterministic ranking.
+    rows = [
+        {
+            "id": i,
+            "vector": [float(i), 0.0],
+            "text": ("robot " * ((i % 5) + 1)) + f"doc_{i}",
+            "payload": b"x" * 256,
+        }
+        for i in range(60)
+    ]
+    tbl = db.create_table("main", rows[:20])
+    tbl.add(rows[20:40])
+    tbl.create_fts_index("text")
+    # Add an unindexed third fragment so FTS scans unindexed data too.
+    tbl.add(rows[40:60])
+
+    ref = db.create_table("ref", [{"id": i} for i in range(0, 60, 2)])
+    assert ref.count_rows() == 30
+
+    adb = await lancedb.connect_async(tmp_path / "db")
+    atbl = await adb.open_table("main")
+
+    def apply_bounds(q):
+        return (
+            q.io_buffer_size(1024 * 1024)
+            .batch_readahead(1)
+            .fragment_readahead(1)
+            .batch_size_bytes(4096)
+        )
+
+    # 1. Plain scan: exact order for scan_in_order=True, multiset for False.
+    expected_ordered = (
+        tbl.search().scan_in_order(True).select(["id", "text"]).to_arrow().to_pylist()
+    )
+    bounded_ordered = (
+        apply_bounds(tbl.search().scan_in_order(True).select(["id", "text"]))
+        .to_arrow()
+        .to_pylist()
+    )
+    assert bounded_ordered == expected_ordered
+
+    bounded_unordered = (
+        apply_bounds(tbl.search().scan_in_order(False).select(["id", "text"]))
+        .to_batches(batch_size=0)
+        .read_all()
+        .to_pylist()
+    )
+    assert sorted(bounded_unordered, key=lambda r: r["id"]) == sorted(
+        expected_ordered, key=lambda r: r["id"]
+    )
+
+    # Default batch_size (1024-row cap) still honored on to_batches() when unspecified.
+    batches_default = list(apply_bounds(tbl.search().select(["id"])).to_batches())
+    assert sum(b.num_rows for b in batches_default) == 60
+    assert all(b.num_rows <= 1024 for b in batches_default)
+
+    # to_pandas, to_result, explain_plan, analyze_plan all succeed.
+    df = apply_bounds(tbl.search().scan_in_order(True).select(["id"])).to_pandas()
+    assert df["id"].tolist() == list(range(60))
+    with apply_bounds(tbl.search().limit(10).select(["id"])).to_result(
+        track_total_hits=True
+    ) as res:
+        res_rows = sum(b.num_rows for b in res.batches)
+        assert res_rows == 10
+        assert res.metadata().total_hits.value == 60
+    assert apply_bounds(tbl.search().select(["id"])).explain_plan()
+    assert apply_bounds(tbl.search().select(["id"])).analyze_plan()
+
+    # 2. Vector search: exact order for ordered_results=True, multiset for False.
+    vec_expected = (
+        tbl.search([0.1, 0.0]).limit(10).select(["id"]).to_arrow()["id"].to_pylist()
+    )
+    vec_bounded = (
+        apply_bounds(tbl.search([0.1, 0.0]).limit(10).select(["id"]))
+        .to_arrow()["id"]
+        .to_pylist()
+    )
+    assert vec_bounded == vec_expected
+    vec_unordered = (
+        apply_bounds(
+            tbl.search([0.1, 0.0]).ordered_results(False).limit(10).select(["id"])
+        )
+        .to_arrow()["id"]
+        .to_pylist()
+    )
+    assert sorted(vec_unordered) == sorted(vec_expected)
+
+    # 3. FTS search + count_rows (covering unindexed fragment too).
+    fts_expected = (
+        tbl.search("robot", query_type="fts")
+        .limit(10)
+        .select(["id"])
+        .to_arrow()["id"]
+        .to_pylist()
+    )
+    fts_bounded = (
+        apply_bounds(tbl.search("robot", query_type="fts").limit(10).select(["id"]))
+        .to_arrow()["id"]
+        .to_pylist()
+    )
+    assert fts_bounded == fts_expected
+    assert (
+        apply_bounds(tbl.search("robot", query_type="fts")).count_rows()
+        == tbl.search("robot", query_type="fts").count_rows()
+        == 60
+    )
+
+    # 4. Hybrid search (sync + async).
+    hyb_expected = (
+        tbl.search(query_type="hybrid")
+        .vector([0.1, 0.0])
+        .text("robot")
+        .limit(10)
+        .select(["id"])
+        .to_arrow()["id"]
+        .to_pylist()
+    )
+    hyb_bounded = (
+        apply_bounds(
+            tbl.search(query_type="hybrid")
+            .vector([0.1, 0.0])
+            .text("robot")
+            .limit(10)
+            .select(["id"])
+        )
+        .to_arrow()["id"]
+        .to_pylist()
+    )
+    assert hyb_bounded == hyb_expected
+    assert apply_bounds(
+        tbl.search(query_type="hybrid").vector([0.1, 0.0]).text("robot").limit(5)
+    ).explain_plan()
+    assert apply_bounds(
+        tbl.search(query_type="hybrid").vector([0.1, 0.0]).text("robot").limit(5)
+    ).analyze_plan()
+
+    ahyb_bounded = (
+        await apply_bounds(
+            atbl.query()
+            .nearest_to([0.1, 0.0])
+            .nearest_to_text("robot")
+            .limit(10)
+            .select(["id"])
+        ).to_arrow()
+    )["id"].to_pylist()
+    assert ahyb_bounded == hyb_expected
+
+    # 5. Take queries: preserve_order=True exact element order (with duplicate offset).
+    take_offsets = [45, 2, 45, 19]
+    take_expected = (
+        tbl.take_offsets(take_offsets, preserve_order=True)
+        .select(["id"])
+        .to_arrow()["id"]
+        .to_pylist()
+    )
+    take_bounded = (
+        apply_bounds(tbl.take_offsets(take_offsets, preserve_order=True).select(["id"]))
+        .to_arrow()["id"]
+        .to_pylist()
+    )
+    assert take_bounded == take_expected == [45, 2, 45, 19]
+
+    atake_bounded = (
+        await apply_bounds(
+            atbl.take_offsets(take_offsets, preserve_order=True).select(["id"])
+        ).to_arrow()
+    )["id"].to_pylist()
+    assert atake_bounded == [45, 2, 45, 19]
+
+    # 6. SQL cross-table subquery filter (sync + async).
+    subq_expected = sorted(
+        tbl.search()
+        .where("id IN (SELECT id FROM ref)")
+        .select(["id"])
+        .to_arrow()["id"]
+        .to_pylist()
+    )
+    subq_bounded = sorted(
+        apply_bounds(tbl.search().where("id IN (SELECT id FROM ref)").select(["id"]))
+        .to_arrow()["id"]
+        .to_pylist()
+    )
+    assert subq_bounded == subq_expected == list(range(0, 60, 2))
+    asubq_bounded = sorted(
+        (
+            await apply_bounds(
+                atbl.query().where("id IN (SELECT id FROM ref)").select(["id"])
+            ).to_arrow()
+        )["id"].to_pylist()
+    )
+    assert asubq_bounded == subq_expected
+
+
+@pytest.mark.asyncio
+async def test_scan_memory_bounds_pandas_scanner_path_and_rte_guard(
+    tmp_path, monkeypatch
+):
+    from lancedb._lancedb import RTEWriteSpec
+
+    pytest.importorskip("lance")
+    db = lancedb.connect(tmp_path / "blob_db")
+    data = _blob_query_data()
+    table = db.create_table(
+        "blob_bounds",
+        data.slice(0, 2),
+        storage_options=LEGACY_BLOB_STORAGE_OPTIONS,
+    )
+    table.add(data.slice(2, 2))
+
+    query = (
+        table.search()
+        .select(["id", "blob"])
+        .io_buffer_size(1024 * 1024)
+        .batch_readahead(1)
+        .fragment_readahead(1)
+        .batch_size_bytes(4096)
+    )
+
+    dataset = table.to_lance()
+    dataset_cls = type(dataset)
+    real_scanner = dataset_cls.scanner
+    captured = {}
+
+    def capture_scanner(self, **kwargs):
+        captured.update(kwargs)
+        return real_scanner(self, **kwargs)
+
+    monkeypatch.setattr(dataset_cls, "scanner", capture_scanner)
+    df = query.to_pandas(blob_mode="descriptions", flatten=True)
+    assert sorted(df["id"].tolist()) == [1, 2, 3, 4]
+    assert captured["io_buffer_size"] == 1024 * 1024
+    assert captured["batch_readahead"] == 1
+    assert captured["fragment_readahead"] == 1
+    assert captured["batch_size_bytes"] == 4096
+
+    # RTE rejection (auto-routed, explicit use_rte(True), and blob to_pandas fallback)
+    # plus use_rte(False) base-table escape hatch.
+    rte_schema = pa.schema(
+        [
+            pa.field("id", data.schema.field("id").type, nullable=False),
+            data.schema.field("blob"),
+        ]
+    )
+    rte_data = pa.table(
+        {"id": data.column("id").slice(0, 2), "blob": data.column("blob").slice(0, 2)},
+        schema=rte_schema,
+    )
+    rte_tbl = db.create_table(
+        "rte_bounds",
+        rte_data,
+        storage_options=LEGACY_BLOB_STORAGE_OPTIONS,
+    )
+    rte_tbl.set_unenforced_primary_key(["id"])
+    rte_tbl.enable_rte(RTEWriteSpec.unsharded())
+
+    with pytest.raises(NotImplementedError, match="use_rte"):
+        rte_tbl.search().io_buffer_size(1024 * 1024).to_arrow()
+    with pytest.raises(NotImplementedError, match="use_rte"):
+        rte_tbl.search().use_rte(True).batch_readahead(1).to_batches()
+    with pytest.raises(NotImplementedError, match="use_rte"):
+        rte_tbl.search().select(["id", "blob"]).fragment_readahead(1).to_pandas(
+            blob_mode="descriptions", flatten=True
+        )
+    # Opting into base-table scan via use_rte(False) succeeds.
+    assert sorted(
+        rte_tbl.search()
+        .use_rte(False)
+        .io_buffer_size(1024 * 1024)
+        .batch_readahead(1)
+        .fragment_readahead(1)
+        .batch_size_bytes(4096)
+        .select(["id"])
+        .to_arrow()["id"]
+        .to_pylist()
+    ) == [1, 2]
+
+    # Async RTE blob to_pandas fallback also enforces the same guard.
+    adb = await lancedb.connect_async(tmp_path / "blob_db")
+    arte_tbl = await adb.open_table("rte_bounds")
+    with pytest.raises(NotImplementedError, match="use_rte"):
+        await (
+            arte_tbl.query()
+            .select(["id", "blob"])
+            .io_buffer_size(1024 * 1024)
+            .to_pandas(blob_mode="descriptions", flatten=True)
+        )
+    assert sorted(
+        (
+            await arte_tbl.query()
+            .use_rte(False)
+            .io_buffer_size(1024 * 1024)
+            .select(["id"])
+            .to_arrow()
+        )["id"].to_pylist()
+    ) == [1, 2]
+
+    # Snapshot-consistency check: if another writer enables RTE right before
+    # to_lance() opens the newer snapshot, to_pandas() must reject based on the
+    # exact opened dataset.version instead of a stale pre-open check.
+    race_db = lancedb.connect(
+        tmp_path / "blob_db", read_consistency_interval=timedelta(0)
+    )
+    race_tbl = race_db.create_table(
+        "rte_race_bounds",
+        rte_data,
+        storage_options=LEGACY_BLOB_STORAGE_OPTIONS,
+    )
+    race_tbl.set_unenforced_primary_key(["id"])
+    orig_to_lance = race_tbl.to_lance
+
+    def enable_rte_then_open(**kwargs):
+        writer_handle = race_db.open_table("rte_race_bounds")
+        writer_handle.enable_rte(RTEWriteSpec.unsharded())
+        return orig_to_lance(**kwargs)
+
+    monkeypatch.setattr(race_tbl, "to_lance", enable_rte_then_open)
+    with pytest.raises(NotImplementedError, match="use_rte"):
+        race_tbl.search().select(["id", "blob"]).io_buffer_size(1024 * 1024).to_pandas(
+            blob_mode="descriptions", flatten=True
+        )
+
+
+def test_scan_memory_bounds_oversized_single_row_forward_progress(tmp_path):
+    db = lancedb.connect(tmp_path / "oversized_db")
+    schema = pa.schema(
+        [pa.field("id", pa.int64()), pa.field("payload", pa.large_binary())]
+    )
+    small = b"s" * 128
+    oversized = b"L" * (256 * 1024)
+    tbl = db.create_table(
+        "oversized",
+        pa.table(
+            {"id": [1, 2, 3], "payload": [small, oversized, small]}, schema=schema
+        ),
+    )
+    reader = (
+        tbl.search()
+        .scan_in_order(True)
+        .io_buffer_size(1024 * 1024)
+        .batch_readahead(1)
+        .fragment_readahead(1)
+        .batch_size_bytes(32 * 1024)
+        .to_batches(batch_size=0)
+    )
+    out = reader.read_all()
+    assert out["id"].to_pylist() == [1, 2, 3]
+    assert [len(v) for v in out["payload"].to_pylist()] == [128, 256 * 1024, 128]
+
+
+@pytest.mark.parametrize("storage_version", ["legacy", "2.0"])
+def test_scan_memory_bounds_v1_multifragment_and_v20_safe_degradation(
+    tmp_path, storage_version
+):
+    lance = pytest.importorskip("lance")
+    data = pa.table({"id": list(range(30)), "payload": [b"a" * 512] * 30})
+    ds_path = tmp_path / f"v_{storage_version}.lance"
+    lance.write_dataset(
+        data,
+        ds_path,
+        data_storage_version=storage_version,
+        max_rows_per_file=10,
+    )
+    db = lancedb.connect(tmp_path)
+    tbl = db.open_table(f"v_{storage_version}")
+
+    # Must complete cleanly to EOF without hanging on V1 or failing on V2.0.
+    reader = (
+        tbl.search()
+        .io_buffer_size(1024 * 1024)
+        .batch_readahead(1)
+        .fragment_readahead(1)
+        .batch_size_bytes(2048)
+        .to_batches(batch_size=0)
+    )
+    out = reader.read_all()
+    assert sorted(out["id"].to_pylist()) == list(range(30))

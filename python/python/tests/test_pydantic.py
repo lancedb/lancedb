@@ -2,11 +2,14 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import json
+import sys
 from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
-from typing import Dict, List, Literal, Optional, Tuple
+from typing import Dict, List, Literal, NewType, Optional, Tuple
 
+import numpy as np
 import pyarrow as pa
+from typing import FrozenSet, Set
 import pydantic
 import pytest
 import collections.abc
@@ -21,6 +24,7 @@ from lancedb.pydantic import (
 from packaging.version import Version
 from pydantic import BaseModel
 from pydantic import Field
+from typing_extensions import TypeAliasType
 
 
 def test_pydantic_to_arrow():
@@ -224,6 +228,166 @@ def test_homogeneous_tuples_map_to_lists():
     assert schema.field("many").type == pa.list_(pa.float64())
 
 
+UserId = NewType("UserId", int)
+Label = NewType("Label", str)
+SubLabel = NewType("SubLabel", Label)
+
+
+def test_new_types_map_to_their_supertype():
+    class TestModel(pydantic.BaseModel):
+        user: UserId
+        maybe_user: Optional[UserId]
+        labels: List[Label]
+        sub: SubLabel
+
+    schema = pydantic_to_schema(TestModel)
+
+    assert schema.field("user").type == pa.int64()
+    assert not schema.field("user").nullable
+    assert schema.field("maybe_user").type == pa.int64()
+    assert schema.field("maybe_user").nullable
+    assert schema.field("labels").type == pa.list_(pa.utf8())
+    assert schema.field("sub").type == pa.utf8()
+
+
+UserIdAlias = TypeAliasType("UserIdAlias", int)
+MaybeLabel = TypeAliasType("MaybeLabel", Optional[str])
+Scores = TypeAliasType("Scores", List[float])
+NewTypeAlias = TypeAliasType("NewTypeAlias", UserId)
+VectorAlias = TypeAliasType("VectorAlias", Vector(2))
+StrictVectorAlias = TypeAliasType("StrictVectorAlias", Vector(2, nullable=False))
+MultiVectorAlias = TypeAliasType("MultiVectorAlias", MultiVector(2))
+MaybeLiteral = TypeAliasType("MaybeLiteral", Literal["a", None])
+
+
+class FrozenPoint(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(frozen=True)
+    x: int
+
+
+PointAlias = TypeAliasType("PointAlias", FrozenPoint)
+
+
+def test_type_aliases_map_to_their_value():
+    class TestModel(pydantic.BaseModel):
+        user: UserIdAlias
+        maybe_user: Optional[UserIdAlias]
+        label: MaybeLabel
+        labels: List[MaybeLabel]
+        by_name: Dict[str, MaybeLabel]
+        scores: Scores
+        new_type: NewTypeAlias
+
+    schema = pydantic_to_schema(TestModel)
+
+    assert schema == pa.schema(
+        [
+            pa.field("user", pa.int64(), False),
+            pa.field("maybe_user", pa.int64(), True),
+            pa.field("label", pa.utf8(), True),
+            pa.field("labels", pa.list_(pa.utf8()), False),
+            pa.field("by_name", pa.map_(pa.utf8(), pa.utf8()), False),
+            pa.field("scores", pa.list_(pa.float64()), False),
+            pa.field("new_type", pa.int64(), False),
+        ]
+    )
+
+
+def test_vector_aliases_keep_their_nullability():
+    class Direct(pydantic.BaseModel):
+        vector: Vector(2)
+        strict: Vector(2, nullable=False)
+        multi: MultiVector(2)
+
+    class Aliased(pydantic.BaseModel):
+        vector: VectorAlias
+        strict: StrictVectorAlias
+        multi: MultiVectorAlias
+
+    schema = pydantic_to_schema(Aliased)
+
+    assert schema == pydantic_to_schema(Direct)
+    assert [field.nullable for field in schema] == [True, False, True]
+
+
+def test_vector_alias_accepts_null_vectors(mem_db):
+    class TestModel(LanceModel):
+        id: int
+        vector: VectorAlias
+
+    table = mem_db.create_table("test_vector_alias", schema=TestModel)
+    table.add([{"id": 1, "vector": [1.0, 2.0]}, {"id": 2, "vector": None}])
+
+    assert table.to_arrow()["vector"].to_pylist() == [[1.0, 2.0], None]
+
+
+def test_optional_of_nullable_type_alias():
+    class TestModel(pydantic.BaseModel):
+        label: Optional[MaybeLabel]
+        literal: Optional[MaybeLiteral]
+        labels: List[Optional[MaybeLabel]]
+
+    assert pydantic_to_schema(TestModel) == pa.schema(
+        [
+            pa.field("label", pa.utf8(), True),
+            pa.field("literal", pa.utf8(), True),
+            pa.field("labels", pa.list_(pa.utf8()), False),
+        ]
+    )
+
+
+@pytest.mark.skipif(
+    Version(pydantic.VERSION) < Version("2.10"),
+    reason="older Pydantic versions cannot build a set of aliased models",
+)
+def test_set_of_aliased_models_is_rejected():
+    class TestModel(pydantic.BaseModel):
+        points: Set[PointAlias]
+
+    with pytest.raises(TypeError, match="cannot dump a set of models"):
+        pydantic_to_schema(TestModel)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="needs the type statement")
+@pytest.mark.skipif(
+    Version(pydantic.VERSION) < Version("2.10"),
+    reason="older Pydantic versions do not support the type statement",
+)
+@pytest.mark.parametrize("annotation", ["Tree", "frozenset[Tree]"])
+def test_recursive_type_alias_is_rejected(annotation):
+    # The type statement is a syntax error before Python 3.12.
+    namespace = {}
+    exec("type Tree = tuple[Tree, ...]", namespace)
+    model = pydantic.create_model("TestModel", tree=(eval(annotation, namespace), ...))
+
+    with pytest.raises(TypeError, match="unsupported type Tree"):
+        pydantic_to_schema(model)
+
+
+def test_type_alias_vector_field():
+    embedding = MockTextEmbeddingFunction.create()
+
+    class TestModel(LanceModel):
+        text: str = embedding.SourceField()
+        vector: Scores = embedding.VectorField()
+
+    field = TestModel.to_arrow_schema().field("vector")
+    assert field.type == pa.list_(pa.float32(), embedding.ndims())
+    assert field.nullable
+
+
+def test_type_alias_round_trip(mem_db):
+    class TestModel(LanceModel):
+        user: UserIdAlias
+        label: MaybeLabel = None
+
+    rows = [TestModel(user=1, label="a"), TestModel(user=2)]
+    table = mem_db.create_table("test_type_alias", schema=TestModel)
+    table.add(rows)
+
+    assert table.search().to_pydantic(TestModel) == rows
+
+
 def test_dicts_map_to_maps():
     class Point(pydantic.BaseModel):
         x: int
@@ -348,7 +512,7 @@ class _DictInputRow(LanceModel):
     labels: Optional[dict[str, list[str]]] = None
 
 
-@pytest.mark.parametrize("input_type", ["rows", "pandas"])
+@pytest.mark.parametrize("input_type", ["rows", "pandas", "iterator"])
 @pytest.mark.parametrize("operation", ["create", "add"])
 def test_dict_rows_write_to_map_columns(mem_db, operation, input_type):
     rows = [
@@ -365,6 +529,9 @@ def test_dict_rows_write_to_map_columns(mem_db, operation, input_type):
         pd = pytest.importorskip("pandas")
 
         data = pd.DataFrame(rows)
+    elif input_type == "iterator":
+        # One batch per row, so each batch is converted on its own.
+        data = iter([rows[:1], rows[1:]])
     else:
         data = rows
     if operation == "create":
@@ -799,6 +966,89 @@ def test_bare_vector_raises_clear_error():
         exec("class TestModel(LanceModel):\n    vector: Vector", namespace)
 
 
+def test_bare_multivector_raises_clear_error():
+    namespace = {
+        "__name__": "test_model_without_pyarrow",
+        "LanceModel": LanceModel,
+        "MultiVector": MultiVector,
+    }
+
+    with pytest.raises(
+        TypeError, match=r"MultiVector must be parameterized.*MultiVector\(128\)"
+    ):
+        exec("class TestModel(LanceModel):\n    vector: MultiVector", namespace)
+
+
+@pytest.mark.parametrize("factory", [Vector, MultiVector])
+def test_pydantic_vector_rejects_invalid_dimensions(factory):
+    for bad in (0, -1, -16):
+        with pytest.raises(ValueError, match="dim must be a positive integer"):
+            factory(bad)
+    for bad in (True, False, 1.5, "128"):
+        with pytest.raises(TypeError, match="dim must be an int"):
+            factory(bad)
+    with pytest.raises(OverflowError, match="32-bit signed integer"):
+        factory(2**31)
+
+
+@pytest.mark.parametrize("factory", [Vector, MultiVector])
+@pytest.mark.parametrize("nullable", ["false", "", 0, 1, None, object()])
+def test_pydantic_vector_rejects_non_boolean_nullable(factory, nullable):
+    with pytest.raises(
+        TypeError,
+        match=f"nullable must be a bool, got {type(nullable).__name__}",
+    ):
+        factory(2, nullable=nullable)
+
+
+@pytest.mark.parametrize("factory", [Vector, MultiVector])
+@pytest.mark.parametrize(
+    "nullable,expected", [(True, True), (False, False), (np.bool_(True), True)]
+)
+def test_pydantic_vector_accepts_boolean_nullable(factory, nullable, expected):
+    class TestModel(LanceModel):
+        vector: factory(2, nullable=nullable)
+
+    assert TestModel.to_arrow_schema().field("vector").nullable is expected
+
+
+def test_schema_vector_rejects_invalid_dimensions():
+    import lancedb
+
+    assert lancedb.vector(128) == pa.list_(pa.float32(), 128)
+    for bad in (0, -1, -16):
+        with pytest.raises(ValueError, match="dimension must be a positive integer"):
+            lancedb.vector(bad)
+    for bad in (True, False, 1.5, "128"):
+        with pytest.raises(TypeError, match="dimension must be an int"):
+            lancedb.vector(bad)
+    with pytest.raises(OverflowError, match="32-bit signed integer"):
+        lancedb.vector(2**31)
+
+
+@pytest.mark.parametrize("np_type", [np.int32, np.int64, np.uint16])
+def test_vector_accepts_numpy_integer_dimensions(np_type):
+    import lancedb
+
+    dim = np_type(4)
+    assert lancedb.vector(dim) == pa.list_(pa.float32(), 4)
+
+    class TestModel(LanceModel):
+        vec: Vector(dim)
+        multi: MultiVector(dim)
+
+    schema = TestModel.to_arrow_schema()
+    assert schema.field("vec").type == pa.list_(pa.float32(), 4)
+    assert schema.field("multi").type == pa.list_(pa.list_(pa.float32(), 4))
+    assert type(Vector(dim).dim()) is int
+    assert type(MultiVector(dim).dim()) is int
+
+    with pytest.raises(ValueError, match="dim must be a positive integer"):
+        Vector(np_type(0))
+    with pytest.raises(TypeError, match="dim must be an int"):
+        Vector(np.bool_(True))
+
+
 def test_embedding_vector_list_annotation():
     embedding = MockTextEmbeddingFunction.create()
 
@@ -1110,6 +1360,55 @@ def test_aliased_lance_model_reads_back_its_own_table(mem_db):
     assert item.user_id == 1
     [item] = tbl.search().to_pydantic(Item)
     assert item.user_id == 1
+
+
+@pytest.mark.skipif(
+    Version(pydantic.VERSION) < Version("2.11"),
+    reason="serialize_by_alias requires pydantic>=2.11",
+)
+@pytest.mark.parametrize("operation", ["create", "add"])
+def test_lance_model_writes_use_field_names_with_serialize_by_alias(mem_db, operation):
+    class Metadata(BaseModel):
+        model_config = pydantic.ConfigDict(serialize_by_alias=True)
+        source_id: Optional[int] = Field(serialization_alias="sourceId")
+
+    class Item(LanceModel):
+        model_config = pydantic.ConfigDict(serialize_by_alias=True)
+        vector: Vector(2) = Field(alias="embedding")
+        metadata: Metadata
+
+    item = Item(embedding=[1.0, 2.0], metadata=Metadata(source_id=42))
+    if operation == "create":
+        table = mem_db.create_table("items", data=[item])
+    else:
+        table = mem_db.create_table("items", schema=Item)
+        table.add([item])
+
+    assert table.to_arrow().to_pylist() == [
+        {"vector": [1.0, 2.0], "metadata": {"source_id": 42}}
+    ]
+    assert table.search([1.0, 2.0]).to_pydantic(Item) == [item]
+    from lancedb.arrow import to_arrow
+
+    assert to_arrow([item]).to_pylist() == [
+        {"vector": [1.0, 2.0], "metadata": {"source_id": 42}}
+    ]
+
+
+@pytest.mark.skipif(
+    Version(pydantic.VERSION) < Version("2.11"),
+    reason="serialize_by_alias requires pydantic>=2.11",
+)
+def test_update_struct_preserves_serialize_by_alias(mem_db):
+    class Meta(BaseModel):
+        model_config = pydantic.ConfigDict(serialize_by_alias=True)
+        keep: int
+        source_id: int = Field(serialization_alias="sourceId")
+
+    table = mem_db.create_table("items", data=[{"meta": {"keep": 0, "sourceId": 7}}])
+    table.update(values={"meta": Meta(keep=1, source_id=42)})
+
+    assert table.to_arrow().to_pylist() == [{"meta": {"keep": 1, "sourceId": 42}}]
 
 
 @pytest.mark.parametrize(
@@ -1804,6 +2103,107 @@ def test_literal_time_and_timedelta_round_trip(mem_db):
     tbl.add(rows)
 
     assert tbl.search().to_pydantic(TestModel) == rows
+
+
+def test_set_and_frozenset_types():
+    class TestModel(LanceModel):
+        ids: set[int]
+        names: FrozenSet[str]
+        optional_ids: Optional[Set[int]]
+        nullable_items: Set[Optional[int]]
+        groups: List[frozenset[int]]
+        days: set[date]
+
+    class Concrete(LanceModel):
+        ids: List[int]
+        names: List[str]
+        optional_ids: Optional[List[int]]
+        nullable_items: List[Optional[int]]
+        groups: List[List[int]]
+        days: List[date]
+
+    assert pydantic_to_schema(TestModel) == pydantic_to_schema(Concrete)
+
+
+def test_set_and_frozenset_round_trip(mem_db):
+    class Nested(LanceModel):
+        tags: Set[str]
+
+    class TestModel(LanceModel):
+        ids: set[int]
+        names: FrozenSet[str]
+        nullable_items: Set[Optional[int]]
+        groups: List[frozenset[int]]
+        nested: Nested
+        vector: Vector(2)
+
+    rows = [
+        TestModel(
+            ids={3, 1, 2},
+            names=frozenset({"x", "a"}),
+            nullable_items={None, 1},
+            groups=[frozenset({1}), frozenset({2, 3})],
+            nested=Nested(tags={"p", "q"}),
+            vector=[1.0, 2.0],
+        ),
+        TestModel(
+            ids=set(),
+            names=frozenset(),
+            nullable_items=set(),
+            groups=[],
+            nested=Nested(tags=set()),
+            vector=[3.0, 4.0],
+        ),
+    ]
+    tbl = mem_db.create_table("test", schema=TestModel)
+    tbl.add(rows)
+
+    assert tbl.search().to_pydantic(TestModel) == rows
+    # Elements that can be ordered are stored in order, not in hash order.
+    assert tbl.to_arrow().column("ids").to_pylist()[0] == [1, 2, 3]
+
+
+def test_bare_set_raises_type_error():
+    class TestModel(LanceModel):
+        value: Set
+
+    with pytest.raises(TypeError, match="Specify the element type"):
+        pydantic_to_schema(TestModel)
+
+
+class FrozenChild(LanceModel):
+    model_config = pydantic.ConfigDict(frozen=True)
+    value: int
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        Set[FrozenChild],
+        FrozenSet[FrozenChild],
+        Optional[Set[FrozenChild]],
+        Set[Optional[FrozenChild]],
+        List[FrozenSet[FrozenChild]],
+        Set[Tuple[FrozenChild, ...]],
+    ],
+)
+def test_set_of_models_raises_type_error(annotation):
+    class TestModel(LanceModel):
+        children: annotation
+
+    with pytest.raises(TypeError, match="cannot dump a set of models"):
+        pydantic_to_schema(TestModel)
+
+
+def test_set_of_models_in_nested_model_raises_type_error():
+    class Parent(LanceModel):
+        children: Set[FrozenChild]
+
+    class TestModel(LanceModel):
+        parent: Parent
+
+    with pytest.raises(TypeError, match="cannot dump a set of models"):
+        pydantic_to_schema(TestModel)
 
 
 def test_aware_and_naive_datetime_types():

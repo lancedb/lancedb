@@ -48,14 +48,6 @@ from lancedb.embeddings.registry import EmbeddingFunctionRegistry
 
 from lancedb.common import data_to_reader, sanitize_uri, validate_schema
 from lancedb.background_loop import LOOP
-from lance_namespace import (
-    LanceNamespace,
-    CreateNamespaceResponse,
-    DropNamespaceResponse,
-    DescribeNamespaceResponse,
-    connect as namespace_connect,
-)
-from lance_namespace.errors import NamespaceNotEmptyError, TableNotFoundError
 
 from . import __version__
 from .server_info import ServerInfo
@@ -103,6 +95,13 @@ import deprecation
 
 if TYPE_CHECKING:
     import pyarrow as pa
+    from lance_namespace import (
+        LanceNamespace,
+        CreateNamespaceResponse,
+        DropNamespaceResponse,
+        DescribeNamespaceResponse,
+    )
+
     from .arrow import AsyncRecordBatchReader
     from .pydantic import LanceModel
 
@@ -722,6 +721,8 @@ class DBConnection(EnforceOverrides):
         namespace_path: Optional[List[str]] = None,
         storage_options: Optional[Dict[str, str]] = None,
         index_cache_size: Optional[int] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        allow_external_blob_outside_bases: bool = False,
         branch: Optional[str] = None,
         version: Optional[int] = None,
     ) -> Table:
@@ -752,6 +753,17 @@ class DBConnection(EnforceOverrides):
             connection will be inherited by the table, but can be overridden here.
             See available options at
             <https://docs.lancedb.com/storage/>
+        base_store_params: dict of str to dict, optional
+            Explicit external storage prefix grants and independent storage
+            options for shallow clones or multi-base tables. Unlike
+            ``storage_options``, each entry applies only to its matching base
+            prefix and never inherits primary table credentials. Not supported
+            for LanceDB Enterprise connections.
+        allow_external_blob_outside_bases: bool, default False
+            Allow reading unregistered external blob references (``base_id = 0``)
+            and ungranted storage bases from trusted legacy tables. Prefer
+            ``base_store_params`` for tables with registered storage bases.
+            Not supported for LanceDB Enterprise connections.
         branch: str, optional
             If provided, open a handle scoped to this branch instead of the
             default branch. Reads and writes operate in the branch's context.
@@ -1025,7 +1037,7 @@ class DBConnection(EnforceOverrides):
         if cur_namespace_path is None:
             cur_namespace_path = []
         if new_namespace_path is None:
-            new_namespace_path = []
+            new_namespace_path = cur_namespace_path
         raise NotImplementedError(
             "rename_table is not supported for this connection type"
         )
@@ -1990,7 +2002,7 @@ class LanceDBConnection(DBConnection):
         # work because some paths like LanceDBConnection.from_inner will lose the
         # storage_options.  Also, this class really shouldn't be holding any state
         # beyond _conn.
-        self._conn = AsyncConnection(LOOP.run(do_connect()))
+        self._conn = AsyncConnection(LOOP.run(do_connect()), session=session)
         # Keep property access synchronous so debugger introspection cannot wait on
         # the background loop while that thread is suspended at a breakpoint.
         self._read_consistency_interval = read_consistency_interval
@@ -2146,6 +2158,8 @@ class LanceDBConnection(DBConnection):
         mode: Optional[str] = None,
         behavior: Optional[str] = None,
     ) -> DropNamespaceResponse:
+        from lance_namespace.errors import NamespaceNotEmptyError
+
         try:
             return LOOP.run(
                 self._conn.drop_namespace(
@@ -2164,6 +2178,10 @@ class LanceDBConnection(DBConnection):
         self, namespace_path: List[str]
     ) -> DescribeNamespaceResponse:
         return LOOP.run(self._conn.describe_namespace(namespace_path=namespace_path))
+
+    @override
+    def namespace_exists(self, namespace_id: List[str]) -> bool:
+        return LOOP.run(self._conn.namespace_exists(namespace_id))
 
     @override
     def table_exists(self, table_id: List[str]) -> bool:
@@ -2315,6 +2333,8 @@ class LanceDBConnection(DBConnection):
         storage_options: Optional[Dict[str, str]] = None,
         index_cache_size: Optional[int] = None,
         location: Optional[str] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        allow_external_blob_outside_bases: bool = False,
         branch: Optional[str] = None,
         version: Optional[int] = None,
     ) -> LanceTable:
@@ -2331,6 +2351,12 @@ class LanceDBConnection(DBConnection):
             The explicit location (URI) of the table. If provided, the table will be
             opened from this location instead of deriving it from the database URI
             and table name.
+        base_store_params: dict of str to dict, optional
+            Explicit external storage prefix grants and independent storage
+            options for shallow clones or multi-base tables.
+        allow_external_blob_outside_bases: bool, default False
+            Allow reading unregistered external blob references (``base_id = 0``)
+            and ungranted storage bases from trusted legacy tables.
         branch: str, optional
             If provided, open a handle scoped to this branch instead of the
             default branch. Reads and writes operate in the branch's context.
@@ -2365,21 +2391,23 @@ class LanceDBConnection(DBConnection):
                 storage_options=storage_options,
                 index_cache_size=index_cache_size,
                 location=location,
+                base_store_params=base_store_params,
+                allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+                branch=branch,
+                version=version,
             )
         except (RuntimeError, ValueError) as e:
             if namespace_path and (
                 "Table not found" in str(e) or "was not found" in str(e)
             ):
+                from lance_namespace.errors import TableNotFoundError
+
                 table_id = namespace_path + [name]
                 raise TableNotFoundError(
                     f"Table not found: {'$'.join(table_id)}"
                 ) from e
             raise
 
-        if branch is not None:
-            tbl = tbl.branches.checkout(branch, version)
-        elif version is not None:
-            tbl.checkout(version)
         return tbl
 
     @override
@@ -2589,7 +2617,7 @@ class LanceDBConnection(DBConnection):
         """
         if target_namespace_path is None:
             target_namespace_path = []
-        LOOP.run(
+        async_table = LOOP.run(
             self._conn.clone_table(
                 target_table_name,
                 source_uri,
@@ -2600,10 +2628,11 @@ class LanceDBConnection(DBConnection):
                 exist_ok=exist_ok,
             )
         )
-        return LanceTable.open(
+        return LanceTable(
             self,
             target_table_name,
             namespace_path=target_namespace_path,
+            _async=async_table,
         )
 
     @override
@@ -2676,7 +2705,7 @@ class LanceDBConnection(DBConnection):
         if cur_namespace_path is None:
             cur_namespace_path = []
         if new_namespace_path is None:
-            new_namespace_path = []
+            new_namespace_path = cur_namespace_path
         LOOP.run(
             self._conn.rename_table(
                 cur_name,
@@ -3167,8 +3196,19 @@ class AsyncConnection(object):
     ...   # conn is closed here
     """
 
-    def __init__(self, connection: LanceDbConnection):
+    def __init__(
+        self,
+        connection: LanceDbConnection,
+        *,
+        session: Optional[Session] = None,
+    ):
         self._inner = connection
+        self._session = session
+
+    @property
+    def session(self) -> Optional[Session]:
+        """Return the session supplied when this connection was opened."""
+        return self._session
 
     def __repr__(self):
         return self._inner.__repr__()
@@ -3256,7 +3296,14 @@ class AsyncConnection(object):
         -------
         CreateNamespaceResponse
             Response containing namespace properties
+
+        Raises
+        ------
+        TypeError
+            If mode is not a string or None.
         """
+        from lance_namespace import CreateNamespaceResponse
+
         result = await self._inner.create_namespace(
             namespace_path,
             mode=_normalize_create_namespace_mode(mode),
@@ -3286,7 +3333,14 @@ class AsyncConnection(object):
         -------
         DropNamespaceResponse
             Response containing properties and transaction_id if applicable.
+
+        Raises
+        ------
+        TypeError
+            If mode or behavior is not a string or None.
         """
+        from lance_namespace import DropNamespaceResponse
+
         result = await self._inner.drop_namespace(
             namespace_path,
             mode=_normalize_drop_namespace_mode(mode),
@@ -3309,6 +3363,8 @@ class AsyncConnection(object):
         DescribeNamespaceResponse
             Response containing the namespace properties.
         """
+        from lance_namespace import DescribeNamespaceResponse
+
         result = await self._inner.describe_namespace(namespace_path)
         return DescribeNamespaceResponse(**result)
 
@@ -3727,7 +3783,7 @@ class AsyncConnection(object):
                 allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             )
 
-        return AsyncTable(new_table)
+        return AsyncTable(new_table, session=self._session)
 
     async def open_table(
         self,
@@ -3739,6 +3795,8 @@ class AsyncConnection(object):
         location: Optional[str] = None,
         namespace_client: Optional[Any] = None,
         managed_versioning: Optional[bool] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        allow_external_blob_outside_bases: bool = False,
         branch: Optional[str] = None,
         version: Optional[int] = None,
     ) -> AsyncTable:
@@ -3776,6 +3834,14 @@ class AsyncConnection(object):
         managed_versioning: bool, optional
             Whether managed versioning is enabled for this table. If provided,
             avoids a redundant describe_table call when namespace_client is set.
+        base_store_params: dict of str to dict, optional
+            Explicit external storage prefix grants and independent storage
+            options for shallow clones or multi-base tables. Not supported for
+            LanceDB Enterprise connections.
+        allow_external_blob_outside_bases: bool, default False
+            Allow reading unregistered external blob references (``base_id = 0``)
+            and ungranted storage bases from trusted legacy tables. Not
+            supported for LanceDB Enterprise connections.
         branch: str, optional
             If provided, open a handle scoped to this branch instead of the
             default branch. Reads and writes operate in the branch's context.
@@ -3791,6 +3857,9 @@ class AsyncConnection(object):
         """
         if namespace_path is None:
             namespace_path = []
+        # "main" is the default branch, so treat it as no branch: remote rejects
+        # every branch checkout (even "main"), and the version still applies.
+        target_branch = branch if (branch is not None and branch != "main") else None
         table = await self._inner.open_table(
             name,
             namespace_path=namespace_path,
@@ -3799,15 +3868,17 @@ class AsyncConnection(object):
             location=location,
             namespace_client=namespace_client,
             managed_versioning=managed_versioning,
+            base_store_params=base_store_params,
+            allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+            branch=target_branch,
+            version=version,
         )
-        tbl = AsyncTable(table)
-        # "main" is the default branch, so treat it as no branch: remote rejects
-        # every branch checkout (even "main"), and the version still applies.
-        if branch is not None and branch != "main":
-            tbl = await tbl.branches.checkout(branch, version)
-        elif version is not None:
-            await tbl.checkout(version)
-        return tbl
+        return AsyncTable(
+            table,
+            base_store_params=base_store_params,
+            allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+            session=self._session,
+        )
 
     async def _materialized_view_source(
         self,
@@ -4061,7 +4132,7 @@ class AsyncConnection(object):
             is_shallow=is_shallow,
             exist_ok=exist_ok,
         )
-        return AsyncTable(table)
+        return AsyncTable(table, session=self._session)
 
     async def rename_table(
         self,
@@ -4088,7 +4159,7 @@ class AsyncConnection(object):
         if cur_namespace_path is None:
             cur_namespace_path = []
         if new_namespace_path is None:
-            new_namespace_path = []
+            new_namespace_path = cur_namespace_path
         await self._inner.rename_table(
             cur_name,
             new_name,
@@ -4916,6 +4987,8 @@ class AsyncConnection(object):
         LanceNamespace
             The namespace client for this connection.
         """
+        from lance_namespace import connect as namespace_connect
+
         config = await self._inner.namespace_client_config()
         return namespace_connect(config["impl"], config["properties"])
 

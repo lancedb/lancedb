@@ -404,6 +404,8 @@ pub struct RestfulLanceDbClient<S: HttpSend = Sender> {
     pub(crate) blob_presign_threshold_bytes: u64,
     pub(crate) sender: S,
     pub(crate) header_provider: Option<Arc<dyn HeaderProvider>>,
+    /// Shorter of the resolved overall and response-read timeouts.
+    pub(crate) request_timeout: Duration,
     /// Connection-level read consistency interval. Drives the
     /// `x-lancedb-min-timestamp` freshness header sent on read requests.
     pub(crate) read_consistency_interval: Option<Duration>,
@@ -496,6 +498,23 @@ pub fn parse_db_url(db_url: &str) -> Result<ParsedDbUrl> {
     };
 
     Ok(ParsedDbUrl { db_name, db_prefix })
+}
+
+fn validate_host_override(host_override: &str) -> Result<()> {
+    let parsed = url::Url::parse(host_override).map_err(|err| Error::InvalidInput {
+        message: format!("Invalid host_override: {err}"),
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(Error::InvalidInput {
+            message: "host_override must be an http:// or https:// URL with a host and without query or fragment"
+                .into(),
+        });
+    }
+    Ok(())
 }
 
 fn validate_dns_hostname(hostname: &str) -> Result<()> {
@@ -698,7 +717,10 @@ impl RestfulLanceDbClient<Sender> {
             })?;
 
         let host = match host_override {
-            Some(host_override) => host_override,
+            Some(host_override) => {
+                validate_host_override(&host_override)?;
+                host_override
+            }
             None => {
                 let hostname = format!("{}.{}.api.lancedb.com", parsed_url.db_name, region);
                 validate_dns_hostname(&hostname)?;
@@ -744,6 +766,7 @@ impl RestfulLanceDbClient<Sender> {
             blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
             sender: Sender,
             header_provider: client_config.header_provider,
+            request_timeout: timeout.map_or(read_timeout, |timeout| timeout.min(read_timeout)),
             read_consistency_interval,
             max_bytes_per_request,
             max_request_duration,
@@ -1076,7 +1099,9 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
         resolved_headers: Option<HeaderMap>,
     ) -> Result<(String, Response)> {
         let (client, request) = req.build_split();
-        let mut request = request.unwrap();
+        let mut request = request.map_err(|e| Error::Runtime {
+            message: format!("Failed to build request: {}", e),
+        })?;
         let request_id = self.extract_request_id(&mut request);
 
         if let Some(headers) = resolved_headers {
@@ -1179,9 +1204,10 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
                         .check_response(&retry_counter.request_id, response)
                         .await
                         .unwrap_err();
-                    // A structured resource error is a domain result, not a
+                    // A structured resource or pagination error is a domain result, not a
                     // transient failure. Retrying it would hide the typed error.
-                    if source.http_error_details().is_some() {
+                    if source.http_error_details().is_some() || source.pagination_error().is_some()
+                    {
                         return Err(source);
                     }
                     retry_counter.increment_request_failures(source)?;
@@ -1215,27 +1241,39 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
         }
     }
 
-    fn log_request(&self, request: &Request, request_id: &String, body_logging: BodyLogging) {
+    fn format_request_log(
+        request: &Request,
+        request_id: &str,
+        body_logging: BodyLogging,
+    ) -> String {
+        let content_type = request
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok());
+        if body_logging == BodyLogging::Suppressed {
+            format!(
+                "Sending request_id={}: {:?} with body suppressed",
+                request_id, request
+            )
+        } else if content_type == Some("application/json")
+            && let Some(body) = request.body().and_then(|b| b.as_bytes())
+        {
+            let body = String::from_utf8_lossy(body);
+            format!(
+                "Sending request_id={}: {:?} with body {}",
+                request_id, request, body
+            )
+        } else {
+            format!("Sending request_id={}: {:?}", request_id, request)
+        }
+    }
+
+    fn log_request(&self, request: &Request, request_id: &str, body_logging: BodyLogging) {
         if log::log_enabled!(log::Level::Debug) {
-            let content_type = request
-                .headers()
-                .get("content-type")
-                .map(|v| v.to_str().unwrap());
-            if body_logging == BodyLogging::Suppressed {
-                debug!(
-                    "Sending request_id={}: {:?} with body suppressed",
-                    request_id, request
-                );
-            } else if content_type == Some("application/json") {
-                let body = request.body().as_ref().unwrap().as_bytes().unwrap();
-                let body = String::from_utf8_lossy(body);
-                debug!(
-                    "Sending request_id={}: {:?} with body {}",
-                    request_id, request, body
-                );
-            } else {
-                debug!("Sending request_id={}: {:?}", request_id, request);
-            }
+            debug!(
+                "{}",
+                Self::format_request_log(request, request_id, body_logging)
+            );
         }
     }
 
@@ -1266,8 +1304,14 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
         if status.is_success() {
             Ok(response)
         } else {
-            let metadata = RemoteErrorMetadata::from_headers(response.headers());
+            let headers = response.headers().clone();
+            let metadata = RemoteErrorMetadata::from_headers(&headers);
             let response_text = response.text().await.ok();
+            if let Some(pagination_error) =
+                decode_structured_pagination_error(&headers, &metadata, response_text.as_deref())
+            {
+                return Err(Error::pagination(pagination_error));
+            }
             let source = match response_text {
                 Some(response_text) => HttpErrorSource::new(
                     format!("{}: {}", status, response_text),
@@ -1282,6 +1326,51 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
                 status_code: Some(status),
             })
         }
+    }
+}
+
+fn decode_structured_pagination_error(
+    headers: &reqwest::header::HeaderMap,
+    metadata: &RemoteErrorMetadata,
+    response_text: Option<&str>,
+) -> Option<crate::query::PaginationError> {
+    use crate::query::PaginationError;
+
+    let code = metadata.error_code.as_deref()?;
+    let trimmed_body = response_text.map(str::trim).filter(|text| !text.is_empty());
+    let parsed_json =
+        trimmed_body.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+    let message = parsed_json
+        .as_ref()
+        .and_then(|value| {
+            value
+                .get("message")
+                .or_else(|| value.get("error"))
+                .and_then(|field| field.as_str())
+        })
+        .or(trimmed_body)
+        .unwrap_or(code)
+        .to_string();
+
+    match code {
+        "pagination_invalid_token" => Some(PaginationError::InvalidPageToken { message }),
+        "pagination_query_mismatch" => Some(PaginationError::QueryMismatch { message }),
+        "pagination_unsupported" => Some(PaginationError::Unsupported { reason: message }),
+        "pagination_snapshot_mismatch" => Some(PaginationError::SnapshotMismatch { message }),
+        "pagination_snapshot_expired" => {
+            let version = headers
+                .get("x-lancedb-pagination-snapshot-version")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .or_else(|| {
+                    parsed_json
+                        .as_ref()
+                        .and_then(|value| value.get("version").and_then(|v| v.as_u64()))
+                })
+                .unwrap_or(0);
+            Some(PaginationError::SnapshotExpired { version, message })
+        }
+        _ => None,
     }
 }
 
@@ -1414,6 +1503,7 @@ pub mod test_utils {
                 f: Arc::new(wrapper),
             },
             header_provider: None,
+            request_timeout: Duration::from_secs(300),
             read_consistency_interval,
             max_bytes_per_request: None,
             max_request_duration: None,
@@ -1452,6 +1542,7 @@ pub mod test_utils {
                 f: Arc::new(wrapper),
             },
             header_provider: config.header_provider,
+            request_timeout: Duration::from_secs(300),
             read_consistency_interval: None,
             max_bytes_per_request: config
                 .max_bytes_per_request
@@ -2520,6 +2611,7 @@ mod tests {
             blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
             sender: Sender,
             header_provider: Some(Arc::new(provider) as Arc<dyn HeaderProvider>),
+            request_timeout: Duration::from_secs(300),
             read_consistency_interval: None,
             max_bytes_per_request: None,
             max_request_duration: None,
@@ -2564,6 +2656,7 @@ mod tests {
             blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
             sender: Sender,
             header_provider: Some(Arc::new(provider) as Arc<dyn HeaderProvider>),
+            request_timeout: Duration::from_secs(300),
             read_consistency_interval: None,
             max_bytes_per_request: None,
             max_request_duration: None,
@@ -2634,6 +2727,7 @@ mod tests {
             blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
             sender: Sender,
             header_provider: Some(Arc::new(provider) as Arc<dyn HeaderProvider>),
+            request_timeout: Duration::from_secs(300),
             read_consistency_interval: None,
             max_bytes_per_request: None,
             max_request_duration: None,
@@ -2936,5 +3030,135 @@ mod tests {
             std::env::remove_var("LANCE_CLIENT_MAX_REQUEST_DURATION");
         }
         assert!(matches!(err, Error::InvalidInput { .. }), "got: {err:?}");
+    }
+
+    #[test]
+    fn test_log_request_does_not_panic_on_bodyless_streaming_or_non_utf8_content_type() {
+        let client = test_utils::client_with_handler(|_| {
+            http::Response::builder().status(200).body("").unwrap()
+        });
+
+        // Bodyless GET with content-type: application/json (e.g. injected via HeaderProvider)
+        let bodyless_req = client
+            .get("/v1/table/")
+            .header("content-type", "application/json")
+            .build()
+            .unwrap();
+        let bodyless_msg = RestfulLanceDbClient::<Sender>::format_request_log(
+            &bodyless_req,
+            "req-bodyless",
+            BodyLogging::Allowed,
+        );
+        assert!(bodyless_msg.contains("Sending request_id=req-bodyless:"));
+        assert!(!bodyless_msg.contains("with body"));
+
+        // Streaming POST body with content-type: application/json
+        let stream = futures::stream::iter(vec![Ok::<_, std::io::Error>(
+            bytes::Bytes::from_static(b"{}"),
+        )]);
+        let streaming_req = client
+            .post("/v1/table/t1/insert/")
+            .header("content-type", "application/json")
+            .body(reqwest::Body::wrap_stream(stream))
+            .build()
+            .unwrap();
+        let streaming_msg = RestfulLanceDbClient::<Sender>::format_request_log(
+            &streaming_req,
+            "req-streaming",
+            BodyLogging::Allowed,
+        );
+        assert!(streaming_msg.contains("Sending request_id=req-streaming:"));
+        assert!(!streaming_msg.contains("with body"));
+
+        // Non-UTF-8 content-type header
+        let mut non_utf8_req = client.get("/v1/table/").build().unwrap();
+        non_utf8_req.headers_mut().insert(
+            "content-type",
+            HeaderValue::from_bytes(b"application/json;\xff").unwrap(),
+        );
+        let non_utf8_msg = RestfulLanceDbClient::<Sender>::format_request_log(
+            &non_utf8_req,
+            "req-non-utf8",
+            BodyLogging::Allowed,
+        );
+        assert!(non_utf8_msg.contains("Sending request_id=req-non-utf8:"));
+
+        // Buffered JSON request still logs body when allowed and suppresses it when requested.
+        let json_req = client
+            .post("/v1/table/t1/query/")
+            .header("content-type", "application/json")
+            .body(r#"{"k":1}"#)
+            .build()
+            .unwrap();
+        let allowed_msg = RestfulLanceDbClient::<Sender>::format_request_log(
+            &json_req,
+            "req-json",
+            BodyLogging::Allowed,
+        );
+        assert!(allowed_msg.contains(r#"with body {"k":1}"#));
+        let suppressed_msg = RestfulLanceDbClient::<Sender>::format_request_log(
+            &json_req,
+            "req-json",
+            BodyLogging::Suppressed,
+        );
+        assert!(suppressed_msg.contains("with body suppressed"));
+        assert!(!suppressed_msg.contains(r#"{"k":1}"#));
+    }
+
+    #[tokio::test]
+    async fn test_connect_rejects_invalid_host_override() {
+        for bad in [
+            "not-a-url",
+            "http://[::1",
+            "ftp://example.com",
+            "https://",
+            "https://example.com?foo=bar",
+            "https://example.com#frag",
+        ] {
+            let err = crate::connect("db://test")
+                .api_key("test-key")
+                .region("us-east-1")
+                .host_override(bad)
+                .execute()
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("expected host_override={bad:?} to fail"));
+            assert!(
+                matches!(err, Error::InvalidInput { ref message } if message.contains("host_override")),
+                "expected InvalidInput mentioning host_override for host_override={bad:?}, got {err:?}"
+            );
+        }
+
+        for good in [
+            "http://127.0.0.1:8080",
+            "https://example.com:8443/prefix",
+            "http://[::1]:8080",
+        ] {
+            crate::connect("db://test")
+                .api_key("test-key")
+                .region("us-east-1")
+                .host_override(good)
+                .execute()
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("expected host_override={good:?} to succeed, got {e:?}")
+                });
+        }
+    }
+
+    #[tokio::test]
+    async fn test_send_returns_error_instead_of_panicking_on_invalid_request() {
+        let client = test_utils::client_with_handler(|_| {
+            http::Response::builder().status(200).body("").unwrap()
+        });
+        let bad_req = client.client.get("not-a-valid-url");
+        let err = client
+            .send(bad_req)
+            .await
+            .expect_err("expected invalid request builder to return Err instead of panicking");
+        assert!(
+            matches!(err, Error::Runtime { ref message } if message.contains("Failed to build request")),
+            "expected Runtime build error, got {err:?}"
+        );
     }
 }

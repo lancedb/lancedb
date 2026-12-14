@@ -25,6 +25,7 @@ from lancedb.expr import col
 from lancedb.index import FTS
 from lancedb.query import AsyncQuery, Query
 from lancedb.rerankers import Reranker
+from lancedb.rerankers.rrf import RRFReranker
 from lancedb.schema import blob_column_paths, blob_v2_column_paths
 from test_eager_collector import _CountingInnerProxy
 
@@ -1254,6 +1255,79 @@ def test_merge_insert_writes_python_bytes():
     assert blobs.to_pylist() == [b"updated", b"inserted"]
 
 
+@pytest.mark.parametrize("with_ranges", [False, True], ids=["two-field", "four-field"])
+@pytest.mark.parametrize(
+    "source_type",
+    [
+        pytest.param(None, id="python-bytes"),
+        pa.binary(),
+        pa.large_binary(),
+        pa.binary_view(),
+        pa.string(),
+        pa.large_string(),
+        pa.string_view(),
+        pytest.param(pa.struct([("data", pa.large_binary())]), id="data-struct"),
+        pa.null(),
+    ],
+    ids=str,
+)
+def test_partial_merge_insert_coerces_blob_v2(tmp_path, source_type, with_ranges):
+    base_dir, clip, payload = _initial_base_payloads(tmp_path)
+    expected = payload
+    value = payload
+    if source_type in (pa.string(), pa.large_string(), pa.string_view()):
+        value = clip.as_uri()
+    elif source_type is not None and pa.types.is_struct(source_type):
+        value = {"data": payload}
+    elif source_type == pa.null():
+        expected = value = None
+
+    if source_type is None:
+        updates = [{"id": 1, "image": value}, {"id": 2, "image": value}]
+    else:
+        images = pa.array([value, value], type=source_type)
+        view_storage_types = {
+            pa.binary_view(): pa.large_binary(),
+            pa.string_view(): pa.string(),
+        }
+        if source_type in view_storage_types:
+            try:
+                images.cast(view_storage_types[source_type])
+            except pa.ArrowNotImplementedError:
+                pytest.skip(f"PyArrow does not support casting {source_type}")
+        updates = pa.table({"id": [1, 2], "image": images})
+
+    initial = _blob_layout_data([{"id": 1, "image": {"data": b"before"}}], with_ranges)
+    initial = initial.append_column("label", pa.array(["preserved"]))
+    db = lancedb.connect(tmp_path / "db")
+    table = db.create_table(
+        "partial_blob_merge",
+        data=initial,
+        initial_bases=[lancedb.BasePath(path=base_dir.as_uri(), name="source")],
+    )
+    original_schema = table.schema
+    assert isinstance(original_schema.field("image").type, pa.ExtensionType)
+    result = (
+        table.merge_insert("id")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(updates)
+    )
+
+    assert result.num_updated_rows == 1
+    assert result.num_inserted_rows == 1
+    assert table.schema.equals(original_schema, check_metadata=True)
+    rows = (
+        table.search()
+        .select(["id", "label"])
+        .with_row_id(True)
+        .to_arrow()
+        .sort_by("id")
+    )
+    assert rows["label"].to_pylist() == ["preserved", None]
+    assert table.fetch_blobs("image", rows["_rowid"]).to_pylist() == [expected] * 2
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize("input_type", ["extension", "struct", "reader"])
@@ -1345,7 +1419,8 @@ async def test_add_overwrite_adopts_explicit_blob_layout(
     data = _blob_layout_data(
         [{"id": 1, "image": {"data": b"before"}}], not source_with_ranges
     )
-    table = lancedb.connect("memory:///").create_table("overwrite_layouts", data=data)
+    db = lancedb.connect(tmp_path / "db" if source_with_ranges else "memory:///")
+    table = db.create_table("overwrite_layouts", data=data)
     payload = b"0123456789abcdef"
     path = tmp_path / "payload.bin"
     path.write_bytes(payload)
@@ -1375,10 +1450,21 @@ async def test_add_overwrite_adopts_explicit_blob_layout(
     assert table.blob_columns() == ["image"]
     assert table.count_rows() == 2
     by_id = _row_ids_by_id(table)
-    assert table.fetch_blobs("image", [by_id[2], by_id[3]]).to_pylist() == [
-        payload[4:10] if source_with_ranges else b"updated",
-        None,
-    ]
+    if source_with_ranges:
+        with pytest.raises(ValueError, match="allow_external_blob_outside_bases"):
+            table.fetch_blobs("image", [by_id[2], by_id[3]])
+        readable = db.open_table(
+            "overwrite_layouts", allow_external_blob_outside_bases=True
+        )
+        assert readable.fetch_blobs("image", [by_id[2], by_id[3]]).to_pylist() == [
+            payload[4:10],
+            None,
+        ]
+    else:
+        assert table.fetch_blobs("image", [by_id[2], by_id[3]]).to_pylist() == [
+            b"updated",
+            None,
+        ]
 
 
 @pytest.mark.parametrize("write", ["merge_insert", "create_table"])
@@ -2350,6 +2436,46 @@ def test_blob_v2_hybrid_fetch_blobs():
     assert {blobs[i].as_py() for i in range(len(blobs))} == {b"alpha", b"beta"}
 
 
+@pytest.mark.parametrize("blob_mode", ["lazy", "descriptions", "bytes"])
+def test_hybrid_late_materialization_preserves_blob_modes(
+    tmp_path, monkeypatch, blob_mode
+):
+    table = _hybrid_blob_table(lancedb.connect(tmp_path))
+    query = (
+        table.search(query_type="hybrid")
+        .vector([1.0, 0.0])
+        .text("hello")
+        .select(["image", "id"])
+        .limit(2)
+    )
+    with monkeypatch.context() as eager:
+        eager.setattr(query, "_late_materialization_snapshot", lambda: None)
+        expected = query.to_arrow(blob_mode=blob_mode)
+        expected_batches = query.to_batches(1, blob_mode=blob_mode).read_all()
+
+    assert query.to_arrow(blob_mode=blob_mode).equals(expected, check_metadata=True)
+    result_batches = query.to_batches(1, blob_mode=blob_mode).read_all()
+    assert result_batches.equals(expected_batches, check_metadata=True)
+
+
+@pytest.mark.parametrize("blob_mode", ["lazy", "descriptions", "bytes"])
+def test_hybrid_to_pandas_preserves_blob_modes(tmp_path, monkeypatch, blob_mode):
+    pandas = pytest.importorskip("pandas")
+    table = _hybrid_blob_table(lancedb.connect(tmp_path))
+    query = (
+        table.search(query_type="hybrid")
+        .vector([1.0, 0.0])
+        .text("hello")
+        .select(["image", "id"])
+        .limit(2)
+    )
+    with monkeypatch.context() as eager:
+        eager.setattr(query, "_late_materialization_snapshot", lambda: None)
+        expected = query.to_pandas(blob_mode=blob_mode)
+
+    pandas.testing.assert_frame_equal(query.to_pandas(blob_mode=blob_mode), expected)
+
+
 def _blob_query_shape(table, shape):
     if shape == "scan":
         return table.search().where("id < 3")
@@ -2358,6 +2484,61 @@ def _blob_query_shape(table, shape):
     if shape == "fts":
         return table.search("hello", query_type="fts")
     return table.search(query_type="hybrid").vector([1.0, 0.0]).text("hello")
+
+
+@pytest.mark.parametrize("kind", ["fts", "reranked_fts", "hybrid"])
+def test_sync_ranked_blob_batches_fetch_at_query_snapshot(tmp_path, monkeypatch, kind):
+    db = lancedb.connect(
+        tmp_path, storage_options={"new_table_enable_stable_row_ids": "true"}
+    )
+    table = _hybrid_blob_table(db)
+    old_version = table.version
+    row_id = _row_ids_by_id(table)[1]
+    table.merge_insert("id").when_matched_update_all().execute(
+        [{**_HYBRID_BLOB_ROWS[0], "image": b"new alpha"}]
+    )
+    row_ids = _row_ids_by_id(table)
+    assert row_ids[1] == row_id
+    table.create_index("text", config=FTS(with_position=False), replace=True)
+    query_version = table.version
+    query = _blob_query_shape(table, "hybrid" if kind == "hybrid" else "fts")
+    if kind == "reranked_fts":
+        query = query.rerank(RRFReranker())
+    query = query.where("id < 3").select(["id", "image"]).limit(2)
+    lazy = query.to_batches(1).read_all()
+    assert "_rowid" in lazy.column_names
+    assert dict(
+        zip(lazy["id"].to_pylist(), table.fetch_blobs("image", lazy).to_pylist())
+    ) == {
+        1: b"new alpha",
+        2: b"beta",
+    }
+
+    fetch = type(table).fetch_blobs
+    calls = []
+
+    def record_fetch(handle, column, row_ids):
+        calls.append((handle.version, row_ids))
+        return fetch(handle, column, row_ids)
+
+    monkeypatch.setattr(type(table), "fetch_blobs", record_fetch)
+    reader = query.to_batches(1, blob_mode="bytes")
+    assert calls == []
+    table.checkout(old_version)
+    assert fetch(table, "image", [row_id]).to_pylist() == [b"alpha"]
+    first = next(reader)
+    assert calls == [(query_version, [row_ids[first["id"][0].as_py()]])]
+    batches = [first, *reader]
+
+    assert len(calls) == 2
+    assert calls[1] == (query_version, [row_ids[batches[1]["id"][0].as_py()]])
+    assert "_rowid" not in reader.schema.names
+    assert {
+        row["id"]: row["image"] for batch in batches for row in batch.to_pylist()
+    } == {
+        1: b"new alpha",
+        2: b"beta",
+    }
 
 
 @pytest.mark.parametrize("with_row_id", [None, True, False])
@@ -2381,10 +2562,9 @@ def test_blob_mode_for_every_query_shape(shape, blob_mode, with_row_id):
         assert all("_lance_row_id" not in image for image in images.values())
     df = query.to_pandas(blob_mode=blob_mode)
     assert dict(zip(df["id"], df["image"])) == images
-    if shape in ("scan", "vector"):
-        reader = query.to_batches(batch_size=1, blob_mode=blob_mode)
-        assert reader.schema == hits.schema
-        assert reader.read_all().equals(hits)
+    reader = query.to_batches(batch_size=1, blob_mode=blob_mode)
+    assert reader.schema == hits.schema
+    assert reader.read_all().equals(hits)
 
 
 @pytest.mark.asyncio
@@ -2693,6 +2873,7 @@ def test_blob_file_matches_file_error_and_range_contract():
     assert handle.tell() == 2
 
     handle.close()
+    assert repr(handle) == f"<BlobFile size={len(payload)}>"
     with pytest.raises(ValueError, match="read of closed file"):
         handle.read(1)
     with pytest.raises(ValueError, match="read of closed file"):
@@ -2703,10 +2884,24 @@ def test_blob_file_matches_file_error_and_range_contract():
         handle.readall()
     with pytest.raises(ValueError, match="readinto of closed file"):
         handle.readinto(bytearray(1))
+    with pytest.raises(ValueError, match="seek of closed file"):
+        handle.seek(0)
+    with pytest.raises(ValueError, match="seek of closed file"):
+        handle.seek(0, io.SEEK_CUR)
+    with pytest.raises(ValueError, match="seek of closed file"):
+        handle.seek(0, io.SEEK_END)
+    with pytest.raises(ValueError, match="tell of closed file"):
+        handle.tell()
+    with pytest.raises(ValueError, match="closed"):
+        handle.readable()
+    with pytest.raises(ValueError, match="closed"):
+        handle.seekable()
     with pytest.raises(ValueError):
         handle.read_range(0, 1)
     with pytest.raises(ValueError):
         handle.read_ranges([])
+    with pytest.raises(RuntimeError, match="blob file is already closed"):
+        handle._inner.read_ranges([(0, 1)])
 
 
 def test_fetch_blob_files_from_query_partial_read():
@@ -2732,6 +2927,64 @@ def test_blob_file_buffered_reader():
     assert reader.read(8) == payload[:8]
     assert reader.read(8) == payload[8:16]
     assert reader.read() == payload[16:]
+    reader.close()
+    with pytest.raises(ValueError, match="closed"):
+        reader.tell()
+    with pytest.raises(ValueError, match="closed"):
+        reader.seek(0)
+
+
+def test_blob_file_large_read_does_not_overallocate():
+    import tracemalloc
+
+    payload = b"hello world"
+    table = _blob_table("large_read", [{"id": 1, "image": payload}])
+    handle = table.take_blob_files("image", [0])[0]
+
+    # Reading with a requested size far larger than the blob must not pre-allocate
+    # a bytearray of the requested size or overflow usize.
+    tracemalloc.start()
+    try:
+        assert handle.read(50_000_000) == payload
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 1_000_000
+
+    handle.seek(0)
+    assert handle.read(10**15) == payload
+    handle.seek(0)
+    assert handle.read(10**30) == payload
+    handle.seek(0)
+    assert handle.read1(10**30) == payload
+    handle.seek(0)
+    assert handle.read(0) == b""
+    assert handle.tell() == 0
+
+    with pytest.raises(TypeError):
+        handle.read(1.5)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        handle.read1(1.5)  # type: ignore[arg-type]
+
+    # readinto must release its memoryview even if the underlying read fails.
+    from lancedb._blob import BlobFile
+
+    class _FailingInner:
+        def is_closed(self) -> bool:
+            return False
+
+        def read_up_to(self, _n: int) -> bytes:
+            raise RuntimeError("boom")
+
+        def close(self) -> None:
+            pass
+
+    failing = BlobFile(_FailingInner())
+    buf = bytearray(8)
+    with pytest.raises(RuntimeError, match="boom"):
+        failing.readinto(buf)
+    buf.clear()
+    assert buf == bytearray()
 
 
 def test_fetch_blob_files_cross_fragment_nulls_and_dups():
@@ -2922,8 +3175,8 @@ def _external_uri_blob_array(uris):
     return pa.ExtensionArray.from_storage(blob_type, storage)
 
 
-def _external_uri_table_and_rows(name, uris):
-    db = lancedb.connect("memory:///")
+def _external_uri_table_and_rows(name, uris, db_uri="memory:///"):
+    db = lancedb.connect(db_uri)
     schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
     table = db.create_table(name, schema=schema)
     rows = pa.Table.from_arrays(
@@ -2933,7 +3186,7 @@ def _external_uri_table_and_rows(name, uris):
         ],
         schema=schema,
     )
-    return table, rows
+    return db, table, rows
 
 
 def test_add_external_uri_struct_round_trips_with_flag(tmp_path):
@@ -2941,11 +3194,17 @@ def test_add_external_uri_struct_round_trips_with_flag(tmp_path):
     blob_path = tmp_path / "payload.bin"
     blob_path.write_bytes(payload)
 
-    table, rows = _external_uri_table_and_rows("external_struct", [blob_path.as_uri()])
+    db, table, rows = _external_uri_table_and_rows(
+        "external_struct", [blob_path.as_uri()], db_uri=tmp_path / "db"
+    )
     table.add(rows, allow_external_blob_outside_bases=True)
 
-    hits = table.search().to_arrow()
-    blobs = table.fetch_blobs("image", hits)
+    hits = table.search().with_row_id(True).to_arrow()
+    with pytest.raises(ValueError, match="allow_external_blob_outside_bases"):
+        table.fetch_blobs("image", hits)
+
+    readable = db.open_table("external_struct", allow_external_blob_outside_bases=True)
+    blobs = readable.fetch_blobs("image", hits)
     assert blobs[0].as_py() == payload
 
 
@@ -2953,7 +3212,9 @@ def test_add_external_uri_without_flag_raises(tmp_path):
     blob_path = tmp_path / "payload.bin"
     blob_path.write_bytes(b"unreachable")
 
-    table, rows = _external_uri_table_and_rows("external_no_flag", [blob_path.as_uri()])
+    _, table, rows = _external_uri_table_and_rows(
+        "external_no_flag", [blob_path.as_uri()]
+    )
     with pytest.raises(ValueError, match="allow_external_blob_outside_bases"):
         table.add(rows)
     assert table.count_rows() == 0
@@ -2964,7 +3225,7 @@ def test_add_external_uri_string_round_trips_with_flag(tmp_path):
     blob_path = tmp_path / "payload.bin"
     blob_path.write_bytes(payload)
 
-    db = lancedb.connect("memory:///")
+    db = lancedb.connect(tmp_path / "db")
     schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
     table = db.create_table("external_string", schema=schema)
     table.add(
@@ -2972,8 +3233,12 @@ def test_add_external_uri_string_round_trips_with_flag(tmp_path):
         allow_external_blob_outside_bases=True,
     )
 
-    hits = table.search().to_arrow()
-    blobs = table.fetch_blobs("image", hits)
+    hits = table.search().with_row_id(True).to_arrow()
+    with pytest.raises(ValueError, match="allow_external_blob_outside_bases"):
+        table.fetch_blobs("image", hits)
+
+    readable = db.open_table("external_string", allow_external_blob_outside_bases=True)
+    blobs = readable.fetch_blobs("image", hits)
     assert blobs[0].as_py() == payload
 
 
@@ -3012,8 +3277,9 @@ def test_add_external_blob_range_matches_storage_schema(
         assert table.count_rows() == 0
     else:
         table.add(data, allow_external_blob_outside_bases=True)
-        by_id = _row_ids_by_id(table)
-        assert table.fetch_blobs("image", [by_id[1], by_id[2]]).to_pylist() == [
+        readable = db.open_table("ranges", allow_external_blob_outside_bases=True)
+        by_id = _row_ids_by_id(readable)
+        assert readable.fetch_blobs("image", [by_id[1], by_id[2]]).to_pylist() == [
             b"inline",
             payload[position : position + 6],
         ]
@@ -3036,7 +3302,8 @@ def test_add_minimal_blob_schema_preserves_whole_file_and_inline_values(
             ),
         ]
     )
-    table = lancedb.connect(tmp_path / "db").create_table("minimal", schema=schema)
+    db = lancedb.connect(tmp_path / "db")
+    table = db.create_table("minimal", schema=schema)
     values = [
         None,
         b"inline",
@@ -3051,8 +3318,9 @@ def test_add_minimal_blob_schema_preserves_whole_file_and_inline_values(
         data = pytest.importorskip("pandas").DataFrame(rows)
     table.add(data, allow_external_blob_outside_bases=True)
 
-    by_id = _row_ids_by_id(table)
-    assert table.fetch_blobs(
+    readable = db.open_table("minimal", allow_external_blob_outside_bases=True)
+    by_id = _row_ids_by_id(readable)
+    assert readable.fetch_blobs(
         "image", [by_id[i] for i in range(len(values))]
     ).to_pylist() == [
         None,
@@ -3082,8 +3350,9 @@ def test_add_bytes_and_uri_in_one_batch_preserves_external_uri(tmp_path, as_pand
         data = pytest.importorskip("pandas").DataFrame(rows)
     table.add(data, allow_external_blob_outside_bases=True)
 
-    by_id = _row_ids_by_id(table)
-    assert table.fetch_blobs("image", [by_id[1], by_id[2]]).to_pylist() == [
+    readable = db.open_table("mixed", allow_external_blob_outside_bases=True)
+    by_id = _row_ids_by_id(readable)
+    assert readable.fetch_blobs("image", [by_id[1], by_id[2]]).to_pylist() == [
         b"inline",
         payload,
     ]
@@ -3114,8 +3383,11 @@ def test_add_mixed_python_blob_values_preserves_external_uris(tmp_path, as_panda
         data = pytest.importorskip("pandas").DataFrame(rows)
     table.add(data, allow_external_blob_outside_bases=True)
 
-    by_id = _row_ids_by_id(table)
-    assert table.fetch_blobs("image", [by_id[i] for i in range(1, 8)]).to_pylist() == [
+    readable = db.open_table("mixed", allow_external_blob_outside_bases=True)
+    by_id = _row_ids_by_id(readable)
+    assert readable.fetch_blobs(
+        "image", [by_id[i] for i in range(1, 8)]
+    ).to_pylist() == [
         b"inline",
         payload,
         b"from-dict",
@@ -3147,6 +3419,63 @@ def test_merge_insert_mixed_python_blobs_validates_external_uri(tmp_path, as_pan
             .execute(data)
         )
     assert table.count_rows() == 1
+
+
+def test_merge_insert_external_uri_round_trips_with_flag(tmp_path):
+    uris = []
+    for name in ["updated", "inserted"]:
+        blob_path = tmp_path / f"{name}.bin"
+        blob_path.write_bytes(name.encode())
+        uris.append(blob_path.as_uri())
+    db, table, rows = _external_uri_table_and_rows(
+        "merge_external", uris, db_uri=tmp_path / "db"
+    )
+    table.add([{"id": 0, "image": b"before"}])
+    merge = (
+        table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all()
+    )
+
+    with pytest.raises(ValueError, match="outside registered external bases"):
+        merge.execute(rows)
+    assert table.count_rows() == 1
+
+    result = merge.execute(rows, allow_external_blob_outside_bases=True)
+    assert result.num_updated_rows == 1
+    assert result.num_inserted_rows == 1
+
+    readable = db.open_table("merge_external", allow_external_blob_outside_bases=True)
+    hits = readable.search().with_row_id(True).to_arrow().sort_by("id")
+    blobs = readable.fetch_blobs("image", hits)
+    assert blobs.to_pylist() == [b"updated", b"inserted"]
+
+    # The opt-in covers one execution, even when the builder is reused.
+    with pytest.raises(ValueError, match="outside registered external bases"):
+        merge.execute(rows)
+
+
+@pytest.mark.asyncio
+async def test_merge_insert_external_uri_round_trips_with_flag_async(tmp_path):
+    blob_path = tmp_path / "payload.bin"
+    blob_path.write_bytes(b"external-uri-bytes")
+    _, _, rows = _external_uri_table_and_rows(
+        "merge_external", [blob_path.as_uri()], db_uri=tmp_path / "db"
+    )
+    db = await lancedb.connect_async(tmp_path / "db")
+    table = await db.open_table("merge_external")
+    merge = table.merge_insert("id").when_not_matched_insert_all()
+
+    with pytest.raises(ValueError, match="outside registered external bases"):
+        await merge.execute(rows)
+    assert await table.count_rows() == 0
+
+    await merge.execute(rows, allow_external_blob_outside_bases=True)
+
+    readable = await db.open_table(
+        "merge_external", allow_external_blob_outside_bases=True
+    )
+    hits = await readable.query().with_row_id().to_arrow()
+    blobs = await readable.fetch_blobs("image", hits)
+    assert blobs.to_pylist() == [b"external-uri-bytes"]
 
 
 @pytest.mark.parametrize("as_pandas", [False, True])
@@ -3474,7 +3803,12 @@ def test_create_table_allow_external_blob_outside_bases_is_atomic(tmp_path):
         "videos", data=rows, schema=schema, allow_external_blob_outside_bases=True
     )
     assert table.version == 1
-    reopened = db.open_table("videos")
+    default_reopened = db.open_table("videos")
+    hits = default_reopened.search().with_row_id(True).to_arrow()
+    with pytest.raises(ValueError, match="allow_external_blob_outside_bases"):
+        default_reopened.fetch_blobs("video", hits)
+
+    reopened = db.open_table("videos", allow_external_blob_outside_bases=True)
     hits = reopened.search().with_row_id(True).to_arrow()
     assert reopened.fetch_blobs("video", hits).to_pylist() == [payload[:6]]
     row_id = hits["_rowid"][0].as_py()
@@ -3519,7 +3853,21 @@ def test_create_table_initial_bases_keep_scoped_options_on_reopen(tmp_path):
     assert table.version == 1
     assert {base.id for base in table.to_lance().base_paths().values()} == {1, 2}
 
-    reopened = db.open_table("videos", storage_options=storage_options)
+    reopened_scoped = db.open_table("videos", storage_options=storage_options)
+    by_id = _row_ids_by_id(reopened_scoped)
+    assert reopened_scoped.fetch_blobs("video", [by_id[1], by_id[2]]).to_pylist() == [
+        payload,
+        payload,
+    ]
+
+    reopened = db.open_table(
+        "videos",
+        storage_options={"timeout": "7s"},
+        base_store_params={
+            dir_a.as_uri(): {"region": "base-one"},
+            dir_b.as_uri(): {"region": "base-two"},
+        },
+    )
     by_id = _row_ids_by_id(reopened)
     assert reopened.fetch_blobs("video", [by_id[1], by_id[2]]).to_pylist() == [
         payload,
@@ -3615,8 +3963,18 @@ def test_namespace_reopen_applies_scoped_options_per_base(tmp_path):
     )
     assert table.version == 1
 
+    reopened_default = db.open_table("videos")
+    default_by_id = _row_ids_by_id(reopened_default)
+    assert reopened_default.fetch_blobs(
+        "video", [default_by_id[1], default_by_id[2]]
+    ).to_pylist() == [payload_a, payload_b]
+
     reopened = db.open_table(
-        "videos", storage_options={"base_1.scheduler_error_mode": "invalid"}
+        "videos",
+        base_store_params={
+            dir_a.as_uri(): {"scheduler_error_mode": "invalid"},
+            dir_b.as_uri(): {},
+        },
     )
     by_id = _row_ids_by_id(reopened)
     with pytest.raises(ValueError, match="scheduler_error_mode"):
@@ -3712,7 +4070,9 @@ def test_namespace_refresh_layers_caller_scoped_options(tmp_path):
     assert table.version == 1
 
     reopened = db.open_table(
-        "videos", storage_options={"base_1.caller_scoped": "keep-me"}
+        "videos",
+        storage_options={"base_1.caller_scoped": "keep-me"},
+        base_store_params={base_dir.as_uri(): {}},
     )
     assert reopened.latest_storage_options()["base_1.caller_scoped"] == "keep-me"
     hits = reopened.search().with_row_id(True).to_arrow()
@@ -3721,6 +4081,262 @@ def test_namespace_refresh_layers_caller_scoped_options(tmp_path):
     assert reopened.fetch_blob_ranges("video", [(row_id, 4, 6)]).to_pylist() == [
         payload[4:10]
     ]
+
+
+@pytest.mark.parametrize("use_namespace", [False, True])
+def test_create_table_initial_bases_exist_ok_reuses_authority(tmp_path, use_namespace):
+    base_dir, clip, payload = _initial_base_payloads(tmp_path)
+    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("video")])
+    videos = lancedb.blob_uri_array([clip.as_uri()], positions=[0], sizes=[6])
+    rows = pa.RecordBatch.from_arrays(
+        [pa.array([1], pa.int64()), videos], schema=schema
+    )
+    other_rows = pa.RecordBatch.from_arrays(
+        [pa.array([2], pa.int64()), videos], schema=schema
+    )
+    bases = [lancedb.BasePath(path=base_dir.as_uri(), name="source", id=1)]
+    if use_namespace:
+        db = lancedb.connect_namespace("dir", {"root": str(tmp_path / "ns")})
+    else:
+        db = lancedb.connect(tmp_path / "db")
+
+    first = db.create_table("videos", data=rows, schema=schema, initial_bases=bases)
+    assert first.version == 1
+
+    retried = db.create_table(
+        "videos",
+        data=other_rows,
+        schema=schema,
+        initial_bases=bases,
+        exist_ok=True,
+    )
+    assert retried.version == 1
+    hits = retried.search().with_row_id(True).to_arrow()
+    assert hits["id"].to_pylist() == [1]
+    assert retried.fetch_blobs("video", hits).to_pylist() == [payload[:6]]
+
+    bad_schema = pa.schema([pa.field("different", pa.int64())])
+    with pytest.raises(ValueError, match="schema"):
+        db.create_table(
+            "videos",
+            data=pa.RecordBatch.from_arrays(
+                [pa.array([3], pa.int64())], schema=bad_schema
+            ),
+            schema=bad_schema,
+            initial_bases=bases,
+            exist_ok=True,
+        )
+
+
+def test_initial_bases_auto_id_and_nested_keep_independent_options(tmp_path):
+    parent = tmp_path / "parent"
+    child = parent / "child"
+    child.mkdir(parents=True)
+    clip_p = parent / "p.mp4"
+    clip_c = child / "c.mp4"
+    clip_p.write_bytes(b"parent-bytes")
+    clip_c.write_bytes(b"child-bytes")
+    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("video")])
+    db = lancedb.connect(tmp_path / "db")
+
+    # Auto-assigned base ID gets ID 1; base_1.* must still be honored by Lance.
+    auto_rows = pa.RecordBatch.from_arrays(
+        [pa.array([1], pa.int64()), lancedb.blob_uri_array([clip_p.as_uri()])],
+        schema=schema,
+    )
+    with pytest.raises(ValueError, match="scheduler_error_mode"):
+        db.create_table(
+            "auto_id",
+            data=auto_rows,
+            schema=schema,
+            initial_bases=[lancedb.BasePath(path=parent.as_uri(), name="p")],
+            storage_options={"base_1.scheduler_error_mode": "invalid"},
+        )
+
+    # Nested [parent(id=1), child(id=2)] in one create must keep base_2.*
+    # independent of parent's generated binding.
+    nested_rows = pa.RecordBatch.from_arrays(
+        [
+            pa.array([1, 2], pa.int64()),
+            lancedb.blob_uri_array([clip_p.as_uri(), clip_c.as_uri()]),
+        ],
+        schema=schema,
+    )
+    with pytest.raises(ValueError, match="scheduler_error_mode"):
+        db.create_table(
+            "nested",
+            data=nested_rows,
+            schema=schema,
+            initial_bases=[
+                lancedb.BasePath(path=parent.as_uri(), name="p", id=1),
+                lancedb.BasePath(path=child.as_uri(), name="c", id=2),
+            ],
+            storage_options={
+                "base_1.region": "parent-region",
+                "base_2.scheduler_error_mode": "invalid",
+            },
+        )
+
+
+@pytest.mark.asyncio
+async def test_branch_to_lance_and_pickle_ignore_later_main_external_base(tmp_path):
+    import pickle
+
+    pytest.importorskip("lance")
+    later_base = "s3://later-external-bucket/base"
+
+    db = lancedb.connect(tmp_path / "db")
+    main_tbl = db.create_table("items", data=[{"id": 1}])
+    branch_tbl = main_tbl.branches.create("exp")
+    branch_tbl.add([{"id": 2}])
+
+    # Adding a cross-authority external base to `main` after `exp` forked must
+    # block ungranted opens of `main` without breaking `to_lance()` or `pickle`
+    # reopen of `exp`.
+    main_tbl.add_bases(later_base)
+    with pytest.raises(ValueError, match="base_store_params"):
+        db.open_table("items")
+
+    assert branch_tbl.to_lance().to_table()["id"].to_pylist() == [1, 2]
+    restored = pickle.loads(pickle.dumps(branch_tbl))
+    assert restored.current_branch() == "exp"
+    assert restored.to_arrow()["id"].to_pylist() == [1, 2]
+
+    async_db = await lancedb.connect_async(tmp_path / "db")
+    async_branch = await async_db.open_table("items", branch="exp")
+    assert (await async_branch.to_lance()).to_table()["id"].to_pylist() == [1, 2]
+
+    # Async namespace connection must also open named branches via the
+    # catalog-resolved table root and preserve namespace_client/table_id
+    # instead of double-appending `/tree/<branch>`.
+    ns_root = str(tmp_path / "ns")
+    async_ns_db = lancedb.connect_namespace_async("dir", {"root": ns_root})
+    ns_main = await async_ns_db.create_table("ns_items", data=[{"id": 1}])
+    ns_branch = await ns_main.branches.create("exp")
+    await ns_branch.add([{"id": 2}])
+    # Mutate `main` with a cross-authority external base after `exp` forked.
+    sync_ns_db = lancedb.connect_namespace("dir", {"root": ns_root})
+    sync_ns_db.open_table("ns_items").add_bases(later_base)
+    with pytest.raises(ValueError, match="base_store_params"):
+        sync_ns_db.open_table("ns_items")
+
+    # Convert both the handle returned by branches.create() and a handle opened
+    # directly at branch="exp" through the async namespace connection.
+    for handle in (
+        ns_branch,
+        await async_ns_db.open_table("ns_items", branch="exp"),
+    ):
+        ds = await handle.to_lance()
+        assert ds.to_table()["id"].to_pylist() == [1, 2]
+        assert ds._namespace_client is not None
+        assert ds._table_id == ["ns_items"]
+        assert "/tree/exp/tree/exp" not in ds.uri
+
+
+def test_namespace_reopen_state_omits_vended_base_credentials(tmp_path):
+    from lance_namespace import (
+        DeclareTableResponse,
+        DescribeTableResponse,
+        LanceNamespace,
+    )
+    from lancedb.namespace import LanceNamespaceDBConnection
+
+    pytest.importorskip("lance")
+
+    class BaseVendingNamespace(LanceNamespace):
+        def __init__(self, location):
+            self.location = location
+
+        def namespace_id(self):
+            return self.location
+
+        def declare_table(self, request):
+            return DeclareTableResponse(
+                location=self.location,
+                storage_options={
+                    "base_1.vended_opt": "ephemeral-b1-v1",
+                    "base_2.vended_opt": "ephemeral-b2-v1",
+                },
+            )
+
+        def describe_table(self, request):
+            opts = (
+                None
+                if getattr(request, "vend_credentials", None) is False
+                else {
+                    "base_1.vended_opt": "ephemeral-b1-v2",
+                    "base_2.vended_opt": "ephemeral-b2-v2",
+                }
+            )
+            return DescribeTableResponse(
+                location=self.location,
+                storage_options=opts,
+            )
+
+    base1 = tmp_path / "base1"
+    base2 = tmp_path / "base2"
+    base1.mkdir()
+    base2.mkdir()
+    clip1 = base1 / "clip1.bin"
+    clip2 = base2 / "clip2.bin"
+    clip1.write_bytes(b"first-payload")
+    clip2.write_bytes(b"second-payload")
+    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("video")])
+    rows = pa.RecordBatch.from_arrays(
+        [
+            pa.array([1, 2], pa.int64()),
+            lancedb.blob_uri_array([clip1.as_uri(), clip2.as_uri()]),
+        ],
+        schema=schema,
+    )
+    ns = BaseVendingNamespace((tmp_path / "table.lance").as_uri())
+    db = LanceNamespaceDBConnection(ns)
+
+    table = db.create_table(
+        "videos",
+        data=rows,
+        schema=schema,
+        initial_bases=[
+            lancedb.BasePath(base1.as_uri(), name="b1"),
+            lancedb.BasePath(base2.as_uri(), name="b2"),
+        ],
+        storage_options={"base_1.caller_only": "keep-caller"},
+    )
+    reopen_state = table._reopen_state()
+    assert reopen_state["base_store_params"] is None
+    assert reopen_state["storage_options"] == {"base_1.caller_only": "keep-caller"}
+    assert "ephemeral-b1" not in repr(reopen_state)
+    assert "ephemeral-b2" not in repr(reopen_state)
+
+    # Explicit caller parent-prefix grant must remain authoritative and travel
+    # through pickle state and to_lance() without leaking vended credentials.
+    parent_open = db.open_table(
+        "videos",
+        base_store_params={tmp_path.as_uri(): {"custom_parent_opt": "from-parent"}},
+    )
+    assert parent_open._reopen_state()["base_store_params"] == {
+        tmp_path.as_uri(): {"custom_parent_opt": "from-parent"}
+    }
+    parent_ds = parent_open.to_lance()
+    assert parent_ds._base_store_params == {
+        tmp_path.as_uri(): {"custom_parent_opt": "from-parent"}
+    }
+    assert [
+        blob.readall() for blob in parent_ds.take_blobs("video", indices=[0, 1])
+    ] == [
+        b"first-payload",
+        b"second-payload",
+    ]
+    # Prove the parent grant is actually applied to child base reads.
+    hits = parent_open.search().with_row_id(True).to_arrow()
+    bad_parent_open = db.open_table(
+        "videos",
+        base_store_params={tmp_path.as_uri(): {"scheduler_error_mode": "invalid"}},
+    )
+    with pytest.raises(ValueError, match="scheduler_error_mode"):
+        bad_parent_open.fetch_blobs("video", hits)
+    with pytest.raises(ValueError, match="scheduler_error_mode"):
+        bad_parent_open.to_lance().take_blobs("video", indices=[0, 1])
 
 
 @pytest.mark.asyncio
@@ -4151,3 +4767,94 @@ async def test_async_hybrid_blob_overlapping_descriptions_and_lazy_preserve_row_
     assert "_lance_row_id" in next_tbl.schema.field("image").type.names
     assert "_rowid" not in next_tbl.column_names
     assert proxy.to_query_request_calls == 0
+
+
+class _VendedBaseOptionsNamespace:
+    """Module-level namespace fixture whose describe_table vends base_<id>.* options."""
+
+    _registry: dict[str, dict[str, str]] = {}
+
+    def __init__(self, location: str):
+        self.location = location
+
+    def namespace_id(self) -> str:
+        return f"vending:{self.location}"
+
+    def declare_table(self, request):
+        from lance_namespace import DeclareTableResponse
+
+        return DeclareTableResponse(location=self.location)
+
+    def describe_table(self, request):
+        from lance_namespace import DescribeTableResponse
+
+        return DescribeTableResponse(
+            location=self.location,
+            storage_options=dict(self._registry[self.location]),
+        )
+
+
+def test_namespace_to_lance_omits_vended_base_options_from_pickle(tmp_path):
+    """Namespace-vended base_<id>.* options stay out of LanceDataset pickle state."""
+    pytest.importorskip("lance")
+    import pickle
+    from lance_namespace import LanceNamespace
+    from lancedb.namespace import LanceNamespaceDBConnection
+
+    class _PickleableVendingNamespace(_VendedBaseOptionsNamespace, LanceNamespace):
+        pass
+
+    _PickleableVendingNamespace.__name__ = "_PickleableVendingNamespace"
+    _PickleableVendingNamespace.__qualname__ = "_PickleableVendingNamespace"
+    globals()["_PickleableVendingNamespace"] = _PickleableVendingNamespace
+
+    location = (tmp_path / "t.lance").as_uri()
+    media = (tmp_path / "media").as_uri()
+    _VendedBaseOptionsNamespace._registry[location] = {
+        "base_1.region": "vended-base-marker",
+        "region": "main",
+    }
+    try:
+        ns = _PickleableVendingNamespace(location)
+        db = LanceNamespaceDBConnection(ns)
+        table = db.create_table(
+            "t", [{"id": 1}], initial_bases=[lancedb.BasePath(media)]
+        )
+        exp = table.branches.create("exp")
+        exp.add([{"id": 2}])
+
+        for current, expected in [(table, [1]), (exp, [1, 2])]:
+            ds = current.to_lance()
+            assert ds.to_table()["id"].to_pylist() == expected
+            state_opts = ds.__getstate__()[1] or {}
+            assert "base_1.region" not in state_opts
+            assert state_opts.get("region") == "main"
+            payload = pickle.dumps(ds)
+            assert b"vended-base-marker" not in payload
+            restored = pickle.loads(payload)
+            assert restored.to_table()["id"].to_pylist() == expected
+    finally:
+        _VendedBaseOptionsNamespace._registry.pop(location, None)
+        globals().pop("_PickleableVendingNamespace", None)
+
+
+def test_direct_branch_open_rejects_malformed_branch_names(tmp_path):
+    """Direct branch dataset helpers reject path traversal and invalid names."""
+    lance = pytest.importorskip("lance")
+    from lancedb.table import _open_lance_dataset_at_branch
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("target", [{"id": 1}])
+    db.create_table("sibling", [{"id": 99}])
+
+    for bad_branch in [
+        "../../sibling.lance",
+        "/leading",
+        "trailing/",
+        "a//b",
+        "a/./b",
+        "x.lock",
+        "",
+    ]:
+        with pytest.raises(ValueError):
+            _open_lance_dataset_at_branch(lance, table.uri, bad_branch, 1)

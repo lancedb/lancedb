@@ -269,6 +269,21 @@ default), so membership checks against it can miss existing tables. TypeScript
 has no `tableExists`.
 */}
 
+## Read a table into pandas or Arrow {#read-pandas-arrow}
+
+The synchronous Python methods `table.to_pandas()` and `table.to_arrow()` work
+on LanceDB Embedded tables. On LanceDB Enterprise tables, use
+`table.search().limit(100).to_pandas()` instead of `table.to_pandas()`, and
+`table.search().limit(100).to_arrow()` instead of `table.to_arrow()`.
+
+Pass `filter` to select rows and `columns` to read only the listed columns.
+LanceDB applies both before converting the result to Arrow or pandas.
+Use `columns=None` to read all columns. An empty column list raises `ValueError`.
+
+```python
+filtered = table.to_arrow(filter="price > 15", columns=["item", "price"])
+```
+
 ## Rename and clone tables {#rename-clone}
 
 <CodeGroup>
@@ -304,6 +319,66 @@ A **shallow** clone (the default) references the source's data files rather
 than copying them, so it is fast and cheap regardless of table size. It is the
 practical way to branch an experiment off a known version, or to pin a training
 set to the exact version a model saw.
+
+Cross-store base reads are **default-deny**. If a shallow clone's source table
+lives within the same storage authority (for example, the same bucket or local
+filesystem), reopening it works automatically. If the source lives in a
+different storage authority (for example, another bucket or scheme), grant that
+external prefix explicitly with independent storage options when reopening —
+primary table credentials are never inherited across storage authorities, and
+tables in object storage cannot read the local filesystem:
+
+<CodeGroup>
+```python Python icon="python"
+# Authorize the external source prefix with its own storage options.
+reopened = db.open_table(
+    "docs_snapshot",
+    base_store_params={"s3://source-bucket/db": {"region": "us-west-2"}},
+)
+
+# Legacy read opt-in (trusted tables only, when ungranted bases or
+# unregistered base_id = 0 external blobs must be read). Separate from
+# the write-time allow_external_blob_outside_bases opt-in on create/add.
+legacy = db.open_table("docs_snapshot", allow_external_blob_outside_bases=True)
+```
+
+```typescript TypeScript icon="square-js"
+// Authorize the external source prefix with its own storage options.
+const reopened = await db.openTable("docs_snapshot", undefined, {
+  baseStoreParams: {
+    "s3://source-bucket/db": { region: "us-west-2" },
+  },
+});
+
+// Legacy read opt-in (trusted tables only; separate from the write-time
+// allowExternalBlobOutsideBases opt-in on createTable/add).
+const legacy = await db.openTable("docs_snapshot", undefined, {
+  allowExternalBlobOutsideBases: true,
+});
+```
+
+```rust Rust icon="rust"
+use std::collections::HashMap;
+
+// Authorize the external source prefix with its own storage options.
+let reopened = db
+    .open_table("docs_snapshot")
+    .with_base_storage_options(
+        "s3://source-bucket/db",
+        HashMap::from([("region".to_string(), "us-west-2".to_string())]),
+    )
+    .execute()
+    .await?;
+
+// Legacy read opt-in (trusted tables only; separate from the write-time
+// WriteParams::allow_external_blob_outside_bases opt-in).
+let legacy = db
+    .open_table("docs_snapshot")
+    .allow_external_blob_outside_bases(true)
+    .execute()
+    .await?;
+```
+</CodeGroup>
 
 <Warning>
 A shallow clone depends on the source's files continuing to exist. If the source
@@ -720,8 +795,9 @@ payloads at once.
 For sync queries, call `query.to_batches(batch_size=64, blob_mode="bytes")`
 and iterate with `for`. For async queries, call
 `await query.to_batches(max_batch_length=64, blob_mode="bytes")` and iterate
-with `async for`. Sync full-text and hybrid queries do not support
-`to_batches()`.
+with `async for`. Synchronous full-text searches without a reranker stream
+result batches. Reranked full-text and hybrid searches collect candidates and
+finish ranking before returning the reader.
 
 The default `"lazy"` mode returns blob v2 descriptors and keeps their automatic
 `_rowid` columns visible for manual fetches. `"descriptions"` returns the
@@ -730,12 +806,13 @@ IDs; explicitly requested row IDs remain visible.
 
 Bytes mode has the same restrictions as `to_arrow(blob_mode="bytes")`,
 including no blobs inside lists, in-memory tables, namespace `QueryTable`
-pushdown, or query shapes that cannot preserve their row results. Each Enterprise
-batch reads blob bytes from the snapshot that produced the rows. Legacy v1
-bytes are limited to eligible local plain scans. For
-local queries, if concurrent writers can overwrite the table, use a separate
-reader checked out to a fixed version before querying. Otherwise, an overwrite
-can invalidate the row IDs used to fetch bytes and raise `ValueError`.
+pushdown, or query shapes that cannot preserve their row results. Enterprise
+batches and Embedded synchronous full-text and hybrid batches read blob bytes
+from the snapshot that produced the rows. Legacy v1 bytes are limited to
+eligible Embedded plain scans. For other Embedded queries, if concurrent
+writers can overwrite the table, use a separate reader checked out to a fixed
+version before querying. Otherwise, an overwrite can invalidate the row IDs
+used to fetch bytes and raise `ValueError`.
 
 ###### Optional pandas examples {#multimodal-blob-pandas}
 

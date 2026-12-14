@@ -397,8 +397,12 @@ impl Table {
             builder = builder.replace(replace);
         }
         if let Some(timeout) = wait_timeout_s {
-            builder =
-                builder.wait_timeout(std::time::Duration::from_secs(timeout.try_into().unwrap()));
+            let timeout = u64::try_from(timeout).map_err(|_| {
+                convert_error(&lancedb::Error::InvalidInput {
+                    message: "waitTimeoutSeconds must be a non-negative integer".into(),
+                })
+            })?;
+            builder = builder.wait_timeout(std::time::Duration::from_secs(timeout));
         }
         if let Some(name) = name {
             builder = builder.name(name);
@@ -429,8 +433,12 @@ impl Table {
             builder = builder.replace(replace);
         }
         if let Some(timeout) = wait_timeout_s {
-            builder =
-                builder.wait_timeout(std::time::Duration::from_secs(timeout.try_into().unwrap()));
+            let timeout = u64::try_from(timeout).map_err(|_| {
+                convert_error(&lancedb::Error::InvalidInput {
+                    message: "waitTimeoutSeconds must be a non-negative integer".into(),
+                })
+            })?;
+            builder = builder.wait_timeout(std::time::Duration::from_secs(timeout));
         }
         if let Some(name) = name {
             builder = builder.name(name);
@@ -502,7 +510,13 @@ impl Table {
 
     #[napi(catch_unwind)]
     pub async fn wait_for_index(&self, index_names: Vec<String>, timeout_s: i64) -> Result<()> {
-        let timeout = std::time::Duration::from_secs(timeout_s.try_into().unwrap());
+        let timeout = u64::try_from(timeout_s)
+            .map(std::time::Duration::from_secs)
+            .map_err(|_| {
+                convert_error(&lancedb::Error::InvalidInput {
+                    message: "timeoutSeconds must be a non-negative integer".into(),
+                })
+            })?;
         let index_names: Vec<&str> = index_names.iter().map(|s| s.as_str()).collect();
         let slice: &[&str] = &index_names;
 
@@ -635,6 +649,42 @@ impl Table {
     }
 
     #[napi(catch_unwind)]
+    pub async fn add_bases(&self, bases: Vec<BasePath>) -> napi::Result<()> {
+        let bases = bases
+            .into_iter()
+            .map(|base| {
+                if base.id == Some(0) {
+                    return Err(napi::Error::new(
+                        napi::Status::InvalidArg,
+                        "Base ID zero is reserved. Omit id to let Lance assign one.",
+                    ));
+                }
+                Ok(lancedb::BasePath::new(
+                    base.id.unwrap_or_default(),
+                    base.path,
+                    base.name,
+                    base.is_dataset_root.unwrap_or_default(),
+                ))
+            })
+            .collect::<napi::Result<Vec<_>>>()?;
+        self.inner_ref()?.add_bases(bases).await.default_error()
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn list_bases(&self) -> napi::Result<Vec<BasePath>> {
+        let bases = self.inner_ref()?.list_bases().await.default_error()?;
+        Ok(bases
+            .into_iter()
+            .map(|base| BasePath {
+                path: base.path,
+                name: base.name,
+                is_dataset_root: Some(base.is_dataset_root),
+                id: Some(base.id),
+            })
+            .collect())
+    }
+
+    #[napi(catch_unwind)]
     pub fn fetch_blobs<'env>(
         &self,
         env: &'env Env,
@@ -744,11 +794,15 @@ impl Table {
     pub async fn add_computed_columns(
         &self,
         columns: Vec<AddColumnsSql>,
+        output_group: Option<bool>,
     ) -> napi::Result<AddColumnsResult> {
         let table = self.inner_ref()?;
         let mut builder = table.add_columns();
         for column in columns {
             builder = builder.computed(column.name, column.value_sql);
+        }
+        if output_group.unwrap_or(false) {
+            builder = builder.output_group();
         }
         let res = builder.execute().await.default_error()?;
         Ok(res.into())
@@ -1448,6 +1502,19 @@ impl Table {
             .await
             .default_error()
     }
+}
+
+/// A storage base registered on a table.
+#[napi(object)]
+pub struct BasePath {
+    /// Full URI of the base.
+    pub path: String,
+    /// Optional alias.
+    pub name: Option<String>,
+    /// Whether the URI points to a dataset root. Defaults to false.
+    pub is_dataset_root: Option<bool>,
+    /// The base ID. Omit it when registering a base to let Lance assign one.
+    pub id: Option<u32>,
 }
 
 #[napi(object)]

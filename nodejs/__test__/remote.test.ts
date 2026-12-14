@@ -348,7 +348,12 @@ describe("remote connection", () => {
     expect(requests).toEqual([]);
   });
 
-  it.each([{ indexCacheSize: 5 }, { storageOptions: { x: "y" } }])(
+  it.each([
+    { indexCacheSize: 5 },
+    { storageOptions: { x: "y" } },
+    { baseStoreParams: { "s3://bucket/prefix": {} } },
+    { allowExternalBlobOutsideBases: true },
+  ])(
     "rejects local open options %j before sending a request",
     async (options) => {
       const requests: string[] = [];
@@ -732,6 +737,45 @@ describe("remote connection", () => {
     },
   );
 
+  it("rejects the external blob opt-in in mergeInsert before writing", async () => {
+    const otherRequests: string[] = [];
+    await withMockDatabase(
+      (req, res) => {
+        if (req.url?.endsWith("/describe/")) {
+          res.writeHead(200, { "Content-Type": "application/json" }).end(
+            JSON.stringify({
+              name: "items",
+              version: 1,
+              schema: {
+                fields: [
+                  { name: "id", type: { type: "int64" }, nullable: true },
+                ],
+              },
+            }),
+          );
+          return;
+        }
+        otherRequests.push(req.url ?? "");
+        req.resume();
+        req.on("end", () => res.writeHead(200).end('{"version":2}'));
+      },
+      async (db) => {
+        const table = await db.openTable("items");
+        const merge = table.mergeInsert("id").whenNotMatchedInsertAll();
+
+        await expect(
+          merge.execute([{ id: 1n }], { allowExternalBlobOutsideBases: true }),
+        ).rejects.toThrow("only supported in LanceDB Embedded");
+        expect(otherRequests).toEqual([]);
+
+        await expect(
+          merge.execute([{ id: 1n }], { allowExternalBlobOutsideBases: false }),
+        ).resolves.toMatchObject({ version: 2 });
+      },
+    );
+    expect(otherRequests).toHaveLength(1);
+  });
+
   it("rejects the external blob opt-in without blocking regular adds", async () => {
     let insertRequests = 0;
     const describeRequests: string[] = [];
@@ -933,6 +977,92 @@ describe("remote connection", () => {
       },
     );
     expect(attempts).toBe(succeeds ? 2 : 1);
+  });
+
+  it("does not reuse merge timeout overrides across executions", async () => {
+    const timeouts: Array<string | undefined> = [];
+    await withMockDatabase(
+      (req, res) => {
+        if (req.url?.endsWith("/describe/")) {
+          res.writeHead(200).end(
+            JSON.stringify({
+              version: 1,
+              schema: {
+                fields: [
+                  { name: "id", type: { type: "int64" }, nullable: true },
+                ],
+              },
+            }),
+          );
+          return;
+        }
+        req.resume();
+        req.on("end", () => {
+          expect(req.url).toContain("/merge_insert/");
+          timeouts.push(
+            req.headers["x-request-timeout-ms"] as string | undefined,
+          );
+          res.writeHead(200).end('{"version":2}');
+        });
+      },
+      async (db) => {
+        const table = await db.openTable("items");
+        const merge = table.mergeInsert("id").whenNotMatchedInsertAll();
+        await merge.execute([{ id: 1n }], { timeoutMs: 10_000 });
+        await merge.execute([{ id: 2n }]);
+      },
+    );
+    expect(timeouts).toEqual(["10000", undefined]);
+  });
+
+  it("isolates concurrent merge timeout overrides", async () => {
+    const timeouts = new Map<string, string | undefined>();
+    await withMockDatabase(
+      (req, res) => {
+        if (req.url?.endsWith("/describe/")) {
+          res.writeHead(200).end(
+            JSON.stringify({
+              version: 1,
+              schema: {
+                fields: [
+                  { name: "id", type: { type: "string" }, nullable: true },
+                ],
+              },
+            }),
+          );
+          return;
+        }
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk) => chunks.push(chunk));
+        req.on("end", () => {
+          const body = Buffer.concat(chunks);
+          const rowId = ["timeout-1000", "timeout-5000"].find((id) =>
+            body.includes(Buffer.from(id)),
+          );
+          expect(req.url).toContain("/merge_insert/");
+          expect(rowId).toBeDefined();
+          timeouts.set(
+            rowId as string,
+            req.headers["x-request-timeout-ms"] as string | undefined,
+          );
+          res.writeHead(200).end('{"version":2}');
+        });
+      },
+      async (db) => {
+        const table = await db.openTable("items");
+        const merge = table.mergeInsert("id").whenNotMatchedInsertAll();
+        await Promise.all([
+          merge.execute([{ id: "timeout-1000" }], { timeoutMs: 1_000 }),
+          merge.execute([{ id: "timeout-5000" }], { timeoutMs: 5_000 }),
+        ]);
+      },
+    );
+    expect(timeouts).toEqual(
+      new Map([
+        ["timeout-1000", "1000"],
+        ["timeout-5000", "5000"],
+      ]),
+    );
   });
 
   it("isolates merge retry overrides across reused builders and reads", async () => {
@@ -1393,7 +1523,7 @@ describe("remote connection", () => {
               );
           } else if (path === "/v1/table/docs/backfill_column") {
             res.writeHead(202).end('{"job_id":"refresh-1"}');
-          } else if (path === "/v1/jobs/describe") {
+          } else if (path === "/v1/jobs/wait") {
             res.writeHead(200).end(`{
               "job_id":"refresh-1", "job_type":"function_refresh", "job_state":"DONE",
               "result":{"rows_assigned":19, "rows_failed":1, "rows_remaining":0,
@@ -1498,7 +1628,7 @@ describe("remote connection", () => {
         "function_version":"2", "recompute":"failed", "max_failed_fraction":1
       }`),
       ],
-      ["/v1/jobs/describe", { ["job_id"]: "refresh-1" }],
+      ["/v1/jobs/wait", { ["job_id"]: "refresh-1", ["timeout_seconds"]: 20 }],
       probe,
       [
         "/v1/table/docs/backfill_column",
@@ -1543,7 +1673,7 @@ describe("remote connection", () => {
         { column: "embedding", version: 8, limit: 1 },
       ],
       ["/v1/table/docs/backfill_column", { column: "embedding" }],
-      ["/v1/jobs/describe", { ["job_id"]: "refresh-1" }],
+      ["/v1/jobs/wait", { ["job_id"]: "refresh-1", ["timeout_seconds"]: 20 }],
     ]);
   });
 
@@ -3067,6 +3197,22 @@ describe("remote connection", () => {
         new_table_name: "table2",
         // biome-ignore lint/style/useNamingConvention: snake_case mandated by the server wire format
         new_namespace: ["ns2"],
+      });
+    });
+
+    it("includes empty new_namespace when explicitly moving to root", async () => {
+      const { url, body } = await captureRenameRequest(async (db) => {
+        await db.renameTable("table1", "table2", {
+          namespacePath: ["ns1"],
+          newNamespacePath: [],
+        });
+      });
+      expect(url).toBe("/v1/table/ns1$table1/rename/");
+      expect(body).toEqual({
+        // biome-ignore lint/style/useNamingConvention: snake_case mandated by the server wire format
+        new_table_name: "table2",
+        // biome-ignore lint/style/useNamingConvention: snake_case mandated by the server wire format
+        new_namespace: [],
       });
     });
   });

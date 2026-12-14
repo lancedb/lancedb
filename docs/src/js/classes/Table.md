@@ -61,6 +61,31 @@ containing the new version number of the table
 
 ***
 
+### addBases()
+
+```ts
+addBases(_bases): Promise<void>
+```
+
+Register additional storage bases on the latest version of an Embedded table.
+A URI string registers a non-root base with no name.
+
+#### Parameters
+
+* **\_bases**: `string` \| [`BasePath`](../interfaces/BasePath.md) \| (`string` \| [`BasePath`](../interfaces/BasePath.md))[]
+
+#### Returns
+
+`Promise`&lt;`void`&gt;
+
+#### Example
+
+```typescript
+await table.addBases("s3://bucket/media/");
+```
+
+***
+
 ### addColumns()
 
 ```ts
@@ -100,7 +125,10 @@ server, and the refresh runs as a server job -- see
     - A single Arrow Field defining one column with its data type (column will be initialized with null values)
     - An array of Arrow Fields defining columns with their data types (columns will be initialized with null values)
     - An Arrow Schema defining columns with their data types (columns will be initialized with null values)
-    - `{ computed }`, declaring columns defined by a SQL expression whose type and inputs are derived from it
+    - `{ computed }`, declaring columns defined by a SQL expression whose type and inputs are derived from it;
+    with `outputGroup: true` they form one output group, such as the fields of one
+    struct-returning call, and refreshing any of them fills all of them in one commit
+    (LanceDB Embedded with `experimental-functions` only; Enterprise does not support it yet)
 
 #### Returns
 
@@ -1207,6 +1235,29 @@ The storage options, or undefined if no storage options were configured.
 
 ***
 
+### listBases()
+
+```ts
+listBases(): Promise<BasePath[]>
+```
+
+List registered bases with their IDs in the current Embedded checkout.
+Ordering is unspecified.
+
+#### Returns
+
+`Promise`&lt;[`BasePath`](../interfaces/BasePath.md)[]&gt;
+
+#### Example
+
+```typescript
+for (const base of await table.listBases()) {
+  console.log(base.id, base.path);
+}
+```
+
+***
+
 ### listIndices()
 
 ```ts
@@ -1927,6 +1978,10 @@ Create a query that returns a subset of the rows in the table.
 [`TakeQuery`](TakeQuery.md)
 
 A builder that can be used to parameterize the query.
+
+#### Throws
+
+If an offset is not a non-negative safe integer.
 
 ***
 

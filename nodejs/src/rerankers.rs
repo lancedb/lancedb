@@ -8,6 +8,7 @@ use napi::{bindgen_prelude::*, threadsafe_function::ThreadsafeFunction};
 use napi_derive::napi;
 
 use lancedb::Error;
+use lancedb::arrow::arrow_select::concat::concat_batches;
 use lancedb::ipc::{
     batches_to_ipc_file, ipc_file_to_batches, ipc_file_to_schema, schema_to_ipc_file,
 };
@@ -25,6 +26,7 @@ pub struct Reranker {
     rerank_hybrid: RerankFn<RerankHybridCallbackArgs>,
     rerank_vector: Option<RerankFn<RerankVectorCallbackArgs>>,
     output_schema: Option<RerankFn<Buffer>>,
+    rerank_fts: Option<RerankFn<RerankFtsCallbackArgs>>,
 }
 
 impl Reranker {
@@ -32,6 +34,7 @@ impl Reranker {
         rerank_hybrid: Function<RerankHybridCallbackArgs, Promise<Buffer>>,
         rerank_vector: Option<Function<RerankVectorCallbackArgs, Promise<Buffer>>>,
         output_schema: Option<Function<Buffer, Promise<Buffer>>>,
+        rerank_fts: Option<Function<RerankFtsCallbackArgs, Promise<Buffer>>>,
     ) -> napi::Result<Self> {
         let rerank_hybrid = rerank_hybrid
             .build_threadsafe_function()
@@ -43,10 +46,14 @@ impl Reranker {
         let output_schema = output_schema
             .map(|callback| callback.build_threadsafe_function().weak::<true>().build())
             .transpose()?;
+        let rerank_fts = rerank_fts
+            .map(|callback| callback.build_threadsafe_function().weak::<true>().build())
+            .transpose()?;
         Ok(Self {
             rerank_hybrid,
             rerank_vector,
             output_schema,
+            rerank_fts,
         })
     }
 }
@@ -76,6 +83,25 @@ impl LanceDBReranker for Reranker {
         let args = RerankVectorCallbackArgs {
             query: query.to_string(),
             vec_results: record_batch_to_buffer(vec_results)?,
+        };
+        let buffer = callback_buffer(callback.call_async(args).await).await?;
+        buffer_to_record_batch(buffer)
+    }
+
+    async fn rerank_fts(
+        &self,
+        query: &str,
+        fts_results: RecordBatch,
+    ) -> lancedb::Result<RecordBatch> {
+        let callback = self
+            .rerank_fts
+            .as_ref()
+            .ok_or_else(|| Error::NotSupported {
+                message: "the reranker does not implement rerankFts".into(),
+            })?;
+        let args = RerankFtsCallbackArgs {
+            query: query.to_string(),
+            fts_results: record_batch_to_buffer(fts_results)?,
         };
         let buffer = callback_buffer(callback.call_async(args).await).await?;
         buffer_to_record_batch(buffer)
@@ -114,6 +140,12 @@ pub struct RerankHybridCallbackArgs {
 pub struct RerankVectorCallbackArgs {
     pub query: String,
     pub vec_results: Buffer,
+}
+
+#[napi(object)]
+pub struct RerankFtsCallbackArgs {
+    pub query: String,
+    pub fts_results: Buffer,
 }
 
 async fn callback_buffer(result: napi::Result<Promise<Buffer>>) -> lancedb::Result<Buffer> {
@@ -157,6 +189,13 @@ impl RRFReranker {
             })
             .default_error()?;
 
+        if !k.is_finite() || k <= 0.0 {
+            return Err(Error::InvalidInput {
+                message: format!("RRF Reranker k must be a finite number greater than 0, got {k}"),
+            })
+            .default_error();
+        }
+
         Ok(Self {
             inner: lancedb::rerankers::rrf::RRFReranker::new(k),
         })
@@ -168,6 +207,42 @@ impl RRFReranker {
         let result = self
             .inner
             .rerank_vector(&query, vec_results)
+            .await
+            .default_error()?;
+        record_batch_to_buffer(result).default_error()
+    }
+
+    #[napi]
+    pub async fn rerank_multivector(
+        &self,
+        results: Vec<Buffer>,
+        deduplicate: bool,
+    ) -> Result<Buffer> {
+        // An Arrow table can span many IPC batches. Each table is one
+        // ranking, so a batch boundary must not restart its ranks.
+        let lists = results
+            .into_iter()
+            .map(|buffer| {
+                let reader = ipc_file_to_batches(buffer.to_vec())?;
+                let schema = reader.schema();
+                let batches = reader.collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(concat_batches(&schema, &batches)?)
+            })
+            .collect::<lancedb::Result<Vec<_>>>()
+            .default_error()?;
+        let result = self
+            .inner
+            .rerank_multivector(&lists, deduplicate)
+            .default_error()?;
+        record_batch_to_buffer(result).default_error()
+    }
+
+    #[napi]
+    pub async fn rerank_fts(&self, query: String, fts_results: Buffer) -> Result<Buffer> {
+        let fts_results = buffer_to_record_batch(fts_results).default_error()?;
+        let result = self
+            .inner
+            .rerank_fts(&query, fts_results)
             .await
             .default_error()?;
         record_batch_to_buffer(result).default_error()

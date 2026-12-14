@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use lance::dataset::ReadParams;
+use lance_io::object_store::ObjectStoreParams;
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
     CreateNamespaceRequest, CreateNamespaceResponse, DescribeNamespaceRequest,
@@ -928,6 +929,54 @@ pub trait Database:
     }
     /// Open a table in the database
     async fn open_table(&self, request: OpenTableRequest) -> Result<Arc<dyn BaseTable>>;
+    /// Open a table with explicit external base storage grants.
+    ///
+    /// Implementations that do not support explicit base grants reject
+    /// non-empty `base_store_params` with [`Error::NotSupported`] and delegate
+    /// empty grants to [`Self::open_table`].
+    async fn open_table_with_base_store_params(
+        &self,
+        request: OpenTableRequest,
+        base_store_params: HashMap<String, ObjectStoreParams>,
+    ) -> Result<Arc<dyn BaseTable>> {
+        if !base_store_params.is_empty() {
+            return Err(crate::Error::NotSupported {
+                message: "base_store_params is not supported by this database implementation"
+                    .to_string(),
+            });
+        }
+        self.open_table(request).await
+    }
+    /// Open a table directly at an optional `(branch, version)` snapshot with
+    /// explicit external base storage grants.
+    ///
+    /// The default implementation opens via [`Self::open_table`] or
+    /// [`Self::open_table_with_base_store_params`] and checks out the requested
+    /// branch/version. Local and namespace backends override this to resolve
+    /// the target snapshot on initial load without touching `main`.
+    async fn open_table_at_snapshot(
+        &self,
+        request: OpenTableRequest,
+        base_store_params: HashMap<String, ObjectStoreParams>,
+        branch: Option<String>,
+        version: Option<u64>,
+    ) -> Result<Arc<dyn BaseTable>> {
+        let table = if base_store_params.is_empty() {
+            self.open_table(request).await?
+        } else {
+            self.open_table_with_base_store_params(request, base_store_params)
+                .await?
+        };
+        match branch {
+            Some(branch) => table.checkout_branch_version(&branch, version).await,
+            None => {
+                if let Some(version) = version {
+                    table.checkout(version).await?;
+                }
+                Ok(table)
+            }
+        }
+    }
     /// Rename a table in the database
     async fn rename_table(
         &self,
@@ -968,4 +1017,49 @@ pub trait Database:
     /// This is useful for Python bindings where we want to return a Python
     /// namespace object rather than a Rust trait object.
     async fn namespace_client_config(&self) -> Result<(String, HashMap<String, String>)>;
+}
+
+/// Build base-store grants for idempotent `create_table(..., exist_ok=True)` retries.
+///
+/// Preserves explicit caller `base_store_params` (including parent-prefix grants) and
+/// authorizes any cross-authority `initial_bases` requested by the caller without adding
+/// empty bindings for same-authority bases (which use primary / `base_<id>.*` options).
+pub(crate) fn exist_ok_base_store_params(
+    table_uri: &str,
+    storage_options: Option<&HashMap<String, String>>,
+    write_params: Option<&lance::dataset::WriteParams>,
+) -> HashMap<String, ObjectStoreParams> {
+    let Some(write_params) = write_params else {
+        return HashMap::new();
+    };
+    let mut grants = write_params.base_store_params.clone().unwrap_or_default();
+    let Some(initial_bases) = write_params.initial_bases.as_ref() else {
+        return grants;
+    };
+    for base in initial_bases {
+        if base.path.is_empty() {
+            continue;
+        }
+        if grants.contains_key(&base.path)
+            || grants.keys().any(|prefix| {
+                lance_io::object_store::storage_prefix_match(prefix, &base.path)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })
+        {
+            continue;
+        }
+        if lance_io::object_store::is_same_registered_base_authority(
+            table_uri,
+            storage_options,
+            &base.path,
+        )
+        .unwrap_or(false)
+        {
+            continue;
+        }
+        grants.insert(base.path.clone(), ObjectStoreParams::default());
+    }
+    grants
 }

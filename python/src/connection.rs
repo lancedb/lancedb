@@ -73,36 +73,46 @@ fn parse_initial_bases(initial_bases: Option<Bound<'_, PyAny>>) -> PyResult<Opti
         return Ok(None);
     }
 
+    parse_base_paths(&value, "initial_bases").map(Some)
+}
+
+pub(crate) fn parse_base_paths(
+    value: &Bound<'_, PyAny>,
+    parameter: &str,
+) -> PyResult<Vec<BasePath>> {
     let mut bases = Vec::new();
     let mut explicit_ids: HashSet<u32> = HashSet::new();
     for (index, item) in value.try_iter()?.enumerate() {
-        let item = item?;
-        let base = parse_base_path(&item, index)?;
+        let location = format!("{parameter}[{index}]");
+        let base = parse_base_path(&item?, &location)?;
         if base.id != 0 && !explicit_ids.insert(base.id) {
             return Err(PyValueError::new_err(format!(
-                "initial_bases[{index}] reuses base id {}; explicit ids must be unique",
+                "{location} reuses base id {}; explicit ids must be unique",
                 base.id
             )));
         }
         bases.push(base);
     }
-    Ok(Some(bases))
+    Ok(bases)
 }
 
-fn parse_base_path(item: &Bound<'_, PyAny>, index: usize) -> PyResult<BasePath> {
+fn parse_base_path(item: &Bound<'_, PyAny>, location: &str) -> PyResult<BasePath> {
     let (path, name, is_dataset_root, id) = if let Ok(dict) = item.cast::<PyDict>() {
-        let path = required_string(dict.get_item("path")?, index, "path")?;
-        let name = optional_string(dict.get_item("name")?, index, "name")?;
-        let is_dataset_root =
-            optional_bool(dict.get_item("is_dataset_root")?, index, "is_dataset_root")?;
+        let path = required_string(dict.get_item("path")?, location, "path")?;
+        let name = optional_string(dict.get_item("name")?, location, "name")?;
+        let is_dataset_root = optional_bool(
+            dict.get_item("is_dataset_root")?,
+            location,
+            "is_dataset_root",
+        )?;
         let id = match dict.get_item("id")? {
             None => 0,
             Some(value) if value.is_none() => 0,
             Some(value) => {
-                let id = base_id(&value, index)?;
+                let id = base_id(&value, location)?;
                 if id == 0 {
                     return Err(PyValueError::new_err(format!(
-                        "initial_bases[{index}] sets id=0, which is reserved for unregistered \
+                        "{location} sets id=0, which is reserved for unregistered \
                          blob URIs; pass id=None to let Lance assign an ID"
                     )));
                 }
@@ -113,22 +123,20 @@ fn parse_base_path(item: &Bound<'_, PyAny>, index: usize) -> PyResult<BasePath> 
     } else {
         let path = item.getattr("path").map_err(|_| {
             PyTypeError::new_err(format!(
-                "initial_bases[{index}] must be a BasePath, dict, or DatasetBasePath"
+                "{location} must be a BasePath, dict, or DatasetBasePath"
             ))
         })?;
-        let path = required_string(Some(path), index, "path")?;
+        let path = required_string(Some(path), location, "path")?;
         let name = item.getattr("name").ok().filter(|value| !value.is_none());
-        let name = optional_string(name, index, "name")?;
+        let name = optional_string(name, location, "name")?;
         let is_dataset_root = match item.getattr("is_dataset_root") {
             Ok(value) if !value.is_none() => value.extract::<bool>().map_err(|_| {
-                PyTypeError::new_err(format!(
-                    "initial_bases[{index}].is_dataset_root must be a bool"
-                ))
+                PyTypeError::new_err(format!("{location}.is_dataset_root must be a bool"))
             })?,
             _ => false,
         };
         let id = match item.getattr("id") {
-            Ok(value) if !value.is_none() => base_id(&value, index)?,
+            Ok(value) if !value.is_none() => base_id(&value, location)?,
             _ => 0,
         };
         (path, name, is_dataset_root, id)
@@ -136,56 +144,61 @@ fn parse_base_path(item: &Bound<'_, PyAny>, index: usize) -> PyResult<BasePath> 
 
     if path.is_empty() {
         return Err(PyValueError::new_err(format!(
-            "initial_bases[{index}].path must not be empty"
+            "{location}.path must not be empty"
         )));
     }
     Ok(BasePath::new(id, path, name, is_dataset_root))
 }
 
-fn required_string(value: Option<Bound<'_, PyAny>>, index: usize, field: &str) -> PyResult<String> {
+fn required_string(
+    value: Option<Bound<'_, PyAny>>,
+    location: &str,
+    field: &str,
+) -> PyResult<String> {
     let Some(value) = value else {
         return Err(PyValueError::new_err(format!(
-            "initial_bases[{index}] is missing '{field}'"
+            "{location} is missing '{field}'"
         )));
     };
-    value.extract::<String>().map_err(|_| {
-        PyTypeError::new_err(format!("initial_bases[{index}].{field} must be a string"))
-    })
+    value
+        .extract::<String>()
+        .map_err(|_| PyTypeError::new_err(format!("{location}.{field} must be a string")))
 }
 
 fn optional_string(
     value: Option<Bound<'_, PyAny>>,
-    index: usize,
+    location: &str,
     field: &str,
 ) -> PyResult<Option<String>> {
     match value {
         None => Ok(None),
         Some(value) if value.is_none() => Ok(None),
-        Some(value) => value.extract::<String>().map(Some).map_err(|_| {
-            PyTypeError::new_err(format!("initial_bases[{index}].{field} must be a string"))
-        }),
+        Some(value) => value
+            .extract::<String>()
+            .map(Some)
+            .map_err(|_| PyTypeError::new_err(format!("{location}.{field} must be a string"))),
     }
 }
 
-fn optional_bool(value: Option<Bound<'_, PyAny>>, index: usize, field: &str) -> PyResult<bool> {
+fn optional_bool(value: Option<Bound<'_, PyAny>>, location: &str, field: &str) -> PyResult<bool> {
     match value {
         None => Ok(false),
         Some(value) if value.is_none() => Ok(false),
-        Some(value) => value.extract::<bool>().map_err(|_| {
-            PyTypeError::new_err(format!("initial_bases[{index}].{field} must be a bool"))
-        }),
+        Some(value) => value
+            .extract::<bool>()
+            .map_err(|_| PyTypeError::new_err(format!("{location}.{field} must be a bool"))),
     }
 }
 
-fn base_id(value: &Bound<'_, PyAny>, index: usize) -> PyResult<u32> {
+fn base_id(value: &Bound<'_, PyAny>, location: &str) -> PyResult<u32> {
     if value.is_instance_of::<PyBool>() {
         return Err(PyTypeError::new_err(format!(
-            "initial_bases[{index}].id must be a positive integer, not a bool"
+            "{location}.id must be a positive integer, not a bool"
         )));
     }
     value.extract::<u32>().map_err(|_| {
         PyValueError::new_err(format!(
-            "initial_bases[{index}].id must be a positive integer that fits in a u32"
+            "{location}.id must be a positive integer that fits in a u32"
         ))
     })
 }
@@ -280,20 +293,22 @@ fn parse_namespace_client_pushdown_operations(
 ) -> PyResult<HashSet<NamespaceClientPushdownOperation>> {
     let mut parsed = HashSet::new();
     for operation in operations.unwrap_or_default() {
-        match operation.as_str() {
-            "QueryTable" => {
-                parsed.insert(NamespaceClientPushdownOperation::QueryTable);
-            }
-            "CreateTable" => {
-                parsed.insert(NamespaceClientPushdownOperation::CreateTable);
-            }
+        use NamespaceClientPushdownOperation::*;
+        parsed.insert(match operation.as_str() {
+            "QueryTable" => QueryTable,
+            "CreateTable" => CreateTable,
+            "InsertIntoTable" => InsertIntoTable,
+            "DeleteFromTable" => DeleteFromTable,
+            "UpdateTable" => UpdateTable,
+            "MergeInsertIntoTable" => MergeInsertIntoTable,
+            "CreateTableIndex" => CreateTableIndex,
             _ => {
                 return Err(PyValueError::new_err(format!(
                     "Invalid pushdown operation: {}",
                     operation
                 )));
             }
-        }
+        });
     }
     Ok(parsed)
 }
@@ -566,7 +581,7 @@ impl Connection {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (name, namespace_path=None, storage_options=None, index_cache_size=None, location=None, namespace_client=None, managed_versioning=None))]
+    #[pyo3(signature = (name, namespace_path=None, storage_options=None, index_cache_size=None, location=None, namespace_client=None, managed_versioning=None, base_store_params=None, allow_external_blob_outside_bases=false, branch=None, version=None))]
     pub fn open_table(
         self_: PyRef<'_, Self>,
         name: String,
@@ -576,6 +591,10 @@ impl Connection {
         location: Option<String>,
         namespace_client: Option<Py<PyAny>>,
         managed_versioning: Option<bool>,
+        base_store_params: Option<HashMap<String, HashMap<String, String>>>,
+        allow_external_blob_outside_bases: bool,
+        branch: Option<String>,
+        version: Option<u64>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.get_inner()?.clone();
         let py = self_.py();
@@ -607,6 +626,20 @@ impl Connection {
         // Pass managed_versioning if provided to avoid redundant describe_table call
         if let Some(enabled) = managed_versioning {
             builder = builder.managed_versioning(enabled);
+        }
+        if let Some(base_store_params) = base_store_params {
+            for (base_path, options) in base_store_params {
+                builder = builder.with_base_storage_options(base_path, options);
+            }
+        }
+        if allow_external_blob_outside_bases {
+            builder = builder.allow_external_blob_outside_bases(true);
+        }
+        if let Some(branch) = branch {
+            builder = builder.branch(branch);
+        }
+        if let Some(version) = version {
+            builder = builder.version(version);
         }
 
         future_into_py(self_.py(), async move {
@@ -655,7 +688,7 @@ impl Connection {
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.get_inner()?.clone();
         let cur_ns_path = cur_namespace_path.unwrap_or_default();
-        let new_ns_path = new_namespace_path.unwrap_or_default();
+        let new_ns_path = new_namespace_path.unwrap_or_else(|| cur_ns_path.clone());
         future_into_py(self_.py(), async move {
             inner
                 .rename_table(cur_name, new_name, &cur_ns_path, &new_ns_path)

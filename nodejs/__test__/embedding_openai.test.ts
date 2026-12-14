@@ -37,4 +37,46 @@ describe("OpenAIEmbeddingFunction", () => {
       2048, 2048, 904,
     ]);
   });
+
+  it("splits at the request token limit while preserving null rows", async () => {
+    getRegistry().setVar("openai_api_key", "sk-test");
+    const func = new OpenAIEmbeddingFunction({
+      apiKey: "$var:openai_api_key",
+      model: "text-embedding-3-small",
+    });
+
+    // U+E000 takes three tokens in cl100k_base. 50 rows fill 300,000 tokens.
+    const rows = Array<string>(50).fill("\uE000".repeat(2000));
+    const texts = [...rows, null, "last"] as string[];
+    const embeddings = await func.computeSourceEmbeddings(texts);
+
+    expect(create.mock.calls.map(([args]) => args.input.length)).toEqual([
+      50, 1,
+    ]);
+    expect(create.mock.calls[1][0].input).toEqual(["last"]);
+    expect(embeddings.slice(-3)).toEqual([[49], null, [0]]);
+  });
+
+  it("returns null for null texts without sending them", async () => {
+    getRegistry().setVar("openai_api_key", "sk-test");
+    const func = new OpenAIEmbeddingFunction({
+      apiKey: "$var:openai_api_key",
+      model: "text-embedding-3-small",
+    });
+
+    const texts = [null, "a", null, "b"] as string[];
+    expect(await func.computeSourceEmbeddings(texts)).toEqual([
+      null,
+      [0],
+      null,
+      [1],
+    ]);
+    expect(create.mock.calls.map(([args]) => args.input)).toEqual([["a", "b"]]);
+
+    create.mockClear();
+    expect(
+      await func.computeSourceEmbeddings([null, null] as unknown as string[]),
+    ).toEqual([null, null]);
+    expect(create).not.toHaveBeenCalled();
+  });
 });

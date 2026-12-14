@@ -1,6 +1,20 @@
 # LanceDB Python SDK
 
-A Python library for [LanceDB](https://github.com/lancedb/lancedb).
+LanceDB is the multimodal lakehouse for AI, where teams store, generate features, search, and curate the data that trains their models. Built on the open [Lance format](https://lance.org).
+
+- **Transform**: add feature columns without rewriting the table.
+- **Search**: vector, full-text and hybrid search with SQL filters.
+- **Curate**: filter, sample, merge and delete rows; tag and time-travel versions.
+- **Train**: stream shuffled, split batches into your training loop.
+
+Every Lance dataset is already a LanceDB table:
+
+```python
+db = lancedb.connect("/data")
+tbl = db.open_table("frames")   # opens /data/frames.lance
+```
+
+Docs: https://docs.lancedb.com
 
 ## Installation
 
@@ -98,6 +112,53 @@ db = lancedb.connect('<PATH_TO_LANCEDB_DATASET>')
 table = db.open_table('my_table')
 results = table.search([0.1, 0.3]).limit(20).to_list()
 print(results)
+```
+
+### From search to training
+
+One table through feature engineering, search, curation and training. It writes only
+to its own `./lancedb-quickstart` folder, so it never touches your tables:
+
+```python
+import lancedb
+import torch
+from lancedb.streaming import StreamingDataset
+
+# A few images: a caption, the image size and an embedding for each
+data = [
+    {"caption": "cat on a sofa",        "width": 1024, "height": 768,  "vector": [0.9, 0.1, 0.0, 0.2]},
+    {"caption": "cat in a window",      "width": 800,  "height": 600,  "vector": [0.8, 0.2, 0.1, 0.1]},
+    {"caption": "dog at the beach",     "width": 1280, "height": 720,  "vector": [0.1, 0.9, 0.2, 0.0]},
+    {"caption": "portrait of a dog",    "width": 600,  "height": 900,  "vector": [0.2, 0.8, 0.1, 0.1]},
+    {"caption": None,                   "width": 1024, "height": 768,  "vector": [0.5, 0.5, 0.5, 0.5]},
+    {"caption": "city street at night", "width": 1920, "height": 1080, "vector": [0.0, 0.1, 0.9, 0.8]},
+]
+
+db = lancedb.connect("./lancedb-quickstart")    # or s3://bucket/path
+tbl = db.create_table("images", data)
+
+# Transform: add a feature column without rewriting the table
+tbl.add_columns({"aspect_ratio": "CAST(width AS FLOAT) / height"})
+
+# Search: find images like the cat on a sofa, landscape only (using the new feature)
+query_embedding = data[0]["vector"]
+hits = tbl.search(query_embedding).where("aspect_ratio >= 1").limit(2).to_pandas()
+
+# Curate: drop portrait images and rows with no caption
+tbl.delete("aspect_ratio < 1 OR caption IS NULL")
+
+# Train: pin this version, then stream shuffled batches into PyTorch
+tbl.tags.create("train-v1", tbl.version)
+loader = torch.utils.data.DataLoader(StreamingDataset(tbl, shuffle_seed=42), batch_size=64)
+```
+
+### Opening an existing Lance dataset
+
+`db.open_table("frames")` opens `<db folder>/frames.lance`. If a Lance dataset's folder
+doesn't end in `.lance`, open it by path:
+
+```python
+db.open_table("frames", location="s3://bucket/datasets/frames")
 ```
 
 ### Development

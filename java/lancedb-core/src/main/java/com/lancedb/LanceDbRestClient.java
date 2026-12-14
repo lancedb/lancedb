@@ -54,6 +54,7 @@ public class LanceDbRestClient implements Closeable {
     // silently double its explicit retry budget and would also retry compact_rte in
     // place, where the loop is designed to fall through to a fresh stats poll instead.
     // The checkpoint loop owns the 421/429/503 transitions; the transport must not.
+    // Namespace throttling is retried by RetryingRestNamespace instead.
     //
     // Redirects off too: HttpClient copies custom headers such as x-api-key onto the
     // redirected request, even when it goes to a different host.

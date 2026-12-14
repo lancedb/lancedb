@@ -72,7 +72,9 @@ class PermutationBuilder:
         By default, the permutation builder will create a single split that contains all
         rows in the same order as the base table.
 
-        Tables with an RTE write spec are rejected: unflushed rows have no row id.
+        For an RTE-enabled table, the permutation uses the published base snapshot
+        selected at build time. A new permutation can include pending WAL writes
+        once they reach the base table.
         """
         self._async = async_permutation_builder(table)
         self._persist_connection: Optional[Any] = None
@@ -610,7 +612,34 @@ def _is_persisted_plan(table: Table) -> bool:
     return isinstance(table, LanceTable) and not table._conn.uri.startswith("memory://")
 
 
-def _table_to_pickle_state(table: Table) -> dict[str, Any]:
+def _extract_plan_base_pin(
+    perm_table: Optional[Table],
+) -> tuple[Optional[int], Optional[str]]:
+    """Read ``base_version`` and ``base_branch`` pinned in a permutation table."""
+    if perm_table is None:
+        return None, None
+    metadata = dict(perm_table.schema.metadata or {})
+    raw_version = metadata.get(b"base_version")
+    base_version: Optional[int] = None
+    if raw_version is not None:
+        try:
+            base_version = int(raw_version.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            base_version = None
+    raw_branch = metadata.get(b"base_branch")
+    base_branch: Optional[str] = None
+    if raw_branch is not None:
+        try:
+            decoded = raw_branch.decode("utf-8")
+            base_branch = decoded or None
+        except UnicodeDecodeError:
+            base_branch = None
+    return base_version, base_branch
+
+
+def _table_to_pickle_state(
+    table: Table, *, permutation_table: Optional[Table] = None
+) -> dict[str, Any]:
     from .remote.table import RemoteTable
 
     if isinstance(table, RemoteTable):
@@ -623,6 +652,21 @@ def _table_to_pickle_state(table: Table) -> dict[str, Any]:
 
     if not isinstance(table, LanceTable):
         raise ValueError(f"Cannot pickle table of type {type(table)!r}")
+
+    if table._conn.uri.startswith("memory://") and permutation_table is not None:
+        version, branch = _extract_plan_base_pin(permutation_table)
+        if version is not None:
+            # Export the checked handle so a concurrent RTE enable or write
+            # cannot race the check. Arrow cannot preserve its source row IDs.
+            table = table._pin_current_snapshot()
+            plan_base = table
+            if (table.version, table.current_branch()) != (version, branch):
+                plan_base = table.branches.checkout(branch or "main", version)
+            if table.get_rte_spec() is not None or plan_base.get_rte_spec() is not None:
+                raise ValueError(
+                    "Cannot serialize a permutation over an in-memory RTE table "
+                    "for workers. Use a table in reopenable storage."
+                )
 
     state = table.__getstate__()
     if state.get("kind") == "memory":
@@ -944,7 +988,9 @@ class Permutation:
         base_table_state = (
             None
             if self.connection_factory is not None
-            else _table_to_pickle_state(self.base_table)
+            else _table_to_pickle_state(
+                self.base_table, permutation_table=self.permutation_table
+            )
         )
         base_is_memory = (
             base_table_state is not None and base_table_state["kind"] == "memory"

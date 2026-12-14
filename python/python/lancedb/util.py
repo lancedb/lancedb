@@ -9,6 +9,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import sys
 import warnings
 from datetime import date, datetime, time, timedelta
@@ -21,6 +22,7 @@ from urllib.parse import urlparse
 import numpy as np
 import pyarrow as pa
 import pyarrow.fs as pa_fs
+import pydantic
 
 from ._lancedb import validate_table_name as native_validate_table_name
 from .dependencies import _check_for_pandas, pandas as pd
@@ -281,6 +283,7 @@ def is_vector_column(data_type: pa.DataType) -> bool:
     -------
     bool: True if the column is a vector column.
     """
+    data_type = _unwrap_rank1_tensor_type(data_type)
     if pa.types.is_fixed_size_list(data_type) and (
         pa.types.is_floating(data_type.value_type)
         or pa.types.is_uint8(data_type.value_type)
@@ -292,6 +295,7 @@ def is_vector_column(data_type: pa.DataType) -> bool:
 
 
 def infer_vector_column_dim(data_type: pa.DataType) -> Optional[int]:
+    data_type = _unwrap_rank1_tensor_type(data_type)
     if pa.types.is_fixed_size_list(data_type):
         return data_type.list_size
     if pa.types.is_list(data_type):
@@ -540,10 +544,34 @@ def _(value: timedelta):
     return f"arrow_cast({microseconds}, 'Duration(Microsecond)')"
 
 
+# The SQL forms of str, bytes, int, finite float, bool and None values.
+_SQL_LITERAL = re.compile(
+    r"'(?:[^']|'')*'|X'[0-9a-f]*'|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?|TRUE|FALSE|NULL",
+    re.DOTALL,
+)
+
+
 @value_to_sql.register(list)
 @value_to_sql.register(tuple)
 def _(value: Union[list, tuple]):
-    return "[" + ", ".join(map(value_to_sql, value)) + "]"
+    elements = [value_to_sql(v) for v in value]
+    if all(_SQL_LITERAL.fullmatch(e) for e in elements):
+        return "[" + ", ".join(elements) + "]"
+    # Lance accepts only literal values inside [...], so build arrays of casts
+    # (NaN, infinity, times, durations), structs or nested lists with make_array.
+    return "make_array(" + ", ".join(elements) + ")"
+
+
+@value_to_sql.register(set)
+@value_to_sql.register(frozenset)
+def _(value: Union[set, frozenset]):
+    # Written as a list, sorted when the elements allow, as model_to_dict does
+    # for a LanceModel set field.
+    try:
+        elements = sorted(value)
+    except TypeError:
+        elements = list(value)
+    return value_to_sql(elements)
 
 
 @value_to_sql.register(dict)
@@ -562,9 +590,35 @@ def _(value: dict):
     )
 
 
+@value_to_sql.register(pydantic.BaseModel)
+def _(value: pydantic.BaseModel):
+    # A nested model is a struct, written the same way as in add().
+    from .pydantic import model_to_dict
+
+    return value_to_sql(model_to_dict(value))
+
+
 @value_to_sql.register(pa.Scalar)
 def _(value: pa.Scalar):
     return value_to_sql(value.as_py())
+
+
+@value_to_sql.register(pa.ListScalar)
+@value_to_sql.register(pa.LargeListScalar)
+@value_to_sql.register(pa.FixedSizeListScalar)
+def _(value: pa.ListScalar):
+    # Convert the typed children one by one: as_py() would round time64[ns]
+    # and duration[ns] children to Python time and timedelta first.
+    if not value.is_valid:
+        return value_to_sql(None)
+    return value_to_sql(list(value.values))
+
+
+@value_to_sql.register(pa.StructScalar)
+def _(value: pa.StructScalar):
+    if not value.is_valid:
+        return value_to_sql(None)
+    return value_to_sql({k: value[k] for k in value.keys()})
 
 
 _ARROW_TIME_UNITS = {
@@ -599,6 +653,10 @@ def _(value: pa.MapScalar):
 
 @value_to_sql.register(np.ndarray)
 def _(value: np.ndarray):
+    if value.dtype.type in (np.datetime64, np.timedelta64):
+        # Keep NumPy scalars for the unit-aware serializers. tolist() turns
+        # nanoseconds into bare integers and other timestamps into naive datetimes.
+        return value_to_sql(value[()] if value.ndim == 0 else list(value))
     return value_to_sql(value.tolist())
 
 

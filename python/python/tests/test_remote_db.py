@@ -315,6 +315,43 @@ async def test_add_retry_override(sync_api, retries, status):
 
 
 @pytest.mark.parametrize("sync_api", [False, True])
+@pytest.mark.asyncio
+async def test_merge_insert_rejects_external_blob_flag(sync_api):
+    def handler(request):
+        # Only the schema lookup may reach the server; the merge must not.
+        assert request.path == "/v1/table/test/describe/"
+        send_json(
+            request,
+            {
+                "version": 1,
+                "schema": {
+                    "fields": [
+                        {"name": "id", "type": {"type": "int64"}, "nullable": True}
+                    ]
+                },
+            },
+        )
+
+    def merge(table):
+        return (
+            table.merge_insert("id")
+            .when_not_matched_insert_all()
+            .execute([{"id": 1}], allow_external_blob_outside_bases=True)
+        )
+
+    match = "allow_external_blob_outside_bases is only supported in LanceDB Embedded"
+    if sync_api:
+        with mock_lancedb_connection(handler) as db:
+            with pytest.raises(NotImplementedError, match=match):
+                merge(db.open_table("test"))
+    else:
+        async with mock_lancedb_connection_async(handler) as db:
+            table = await db.open_table("test")
+            with pytest.raises(NotImplementedError, match=match):
+                await merge(table)
+
+
+@pytest.mark.parametrize("sync_api", [False, True])
 @pytest.mark.parametrize("namespace_path", [[], ["analytics", "features"]])
 @pytest.mark.parametrize("retries", [None, 0, 2])
 @pytest.mark.parametrize("status", [409, 429, 502, 503, 504])
@@ -2356,6 +2393,41 @@ def test_remote_fts_tokenizer_filter_defaults(
     assert (params["stem"], params["remove_stop_words"]) == expected_filters
 
 
+def test_remote_create_fts_index_single_column_list():
+    received_requests = []
+
+    def handler(request):
+        if request.path == "/v1/table/test/create_index/":
+            received_requests.append(read_json_body(request))
+            request.send_response(200)
+            request.end_headers()
+        elif request.path == "/v1/table/test/describe/":
+            request.send_response(200)
+            request.send_header("Content-Type", "application/json")
+            request.end_headers()
+            fields = [
+                {"name": name, "type": {"type": "string"}, "nullable": False}
+                for name in ("text", "title")
+            ]
+            request.wfile.write(
+                json.dumps({"version": 1, "schema": {"fields": fields}}).encode()
+            )
+        else:
+            request.send_response(404)
+            request.end_headers()
+
+    with mock_lancedb_connection(handler) as db:
+        table = db.open_table("test")
+        with pytest.warns(DeprecationWarning, match="create_fts_index"):
+            table.create_fts_index(["text"])
+        with pytest.warns(DeprecationWarning, match="create_fts_index"):
+            with pytest.raises(ValueError):
+                table.create_fts_index(["text", "title"])
+
+    assert len(received_requests) == 1
+    assert received_requests[0]["column"] == "text"
+
+
 def test_remote_create_index_async_returns_job():
     from lancedb.index import BTree
 
@@ -2534,8 +2606,8 @@ async def test_remote_refresh_async_returns_typed_terminal_result(
             request.send_header("Content-Type", "application/json")
             request.end_headers()
             request.wfile.write(b'{"job_id": "refresh-1"}')
-        elif request.path == "/v1/jobs/describe":
-            assert json.loads(body)["job_id"] == "refresh-1"
+        elif request.path == "/v1/jobs/wait":
+            assert json.loads(body) == {"job_id": "refresh-1", "timeout_seconds": 20}
             request.send_response(200)
             request.send_header("Content-Type", "application/json")
             request.end_headers()
@@ -2600,6 +2672,7 @@ async def test_remote_refresh_async_returns_typed_terminal_result(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_table", [True, False])
 async def test_resume_refresh_returns_typed_successor(async_table):
+    job_read_paths = []
     terminal = {
         "rows_assigned": 12,
         "rows_failed": 0,
@@ -2616,8 +2689,15 @@ async def test_resume_refresh_returns_typed_successor(async_table):
         elif request.path == "/v1/table/test/resume_refresh":
             assert body == {"job_id": "failed"}
             response = {"job_id": "successor"}
+        elif request.path == "/v1/jobs/wait":
+            assert body["job_id"] == "successor"
+            job_read_paths.append(request.path)
+            request.send_response(404)
+            request.end_headers()
+            return
         elif request.path == "/v1/jobs/describe":
             assert body["job_id"] == "successor"
+            job_read_paths.append(request.path)
             response = {
                 "job_id": "successor",
                 "job_type": "function_refresh",
@@ -2642,6 +2722,7 @@ async def test_resume_refresh_returns_typed_successor(async_table):
             job = table.resume_refresh("failed")
             result = job.wait(timeout=timedelta(seconds=30))
 
+    assert job_read_paths == ["/v1/jobs/wait", "/v1/jobs/describe"]
     assert job.id() == "successor"
     assert isinstance(result, lancedb.RefreshColumnResult)
     assert result.model_dump(exclude_defaults=True) == terminal
@@ -3236,15 +3317,16 @@ async def test_reopened_refresh_job_wait_returns_typed_result(
         "published_version": 8,
         "summary": {"future_field": True},
     }
-    polls = 0
+    paths = []
 
     def handler(request):
-        nonlocal polls
-        assert request.path == "/v1/jobs/describe"
+        paths.append(request.path)
         payload = json.loads(request.rfile.read(int(request.headers["Content-Length"])))
-        assert payload == {"job_id": "refresh-1"}
-        polls += 1
-        in_progress = running and polls <= 2
+        expected = {"job_id": "refresh-1"}
+        if request.path == "/v1/jobs/wait":
+            expected["timeout_seconds"] = 20
+        assert payload == expected
+        in_progress = running and len(paths) <= 2
         response = {
             "job_id": "refresh-1",
             "job_type": job_type,
@@ -3287,6 +3369,13 @@ async def test_reopened_refresh_job_wait_returns_typed_result(
     assert observed[-1]["state"] == "finished"
     if running:
         assert observed[0]["state"] == "running"
+    wait_path = (
+        "/v1/jobs/wait" if job_type == "function_refresh" else "/v1/jobs/describe"
+    )
+    assert paths == ["/v1/jobs/describe"] * (3 if running else 2) + [
+        wait_path,
+        "/v1/jobs/describe",
+    ]
 
 
 @pytest.mark.asyncio
@@ -3295,8 +3384,10 @@ async def test_reopened_refresh_job_wait_returns_typed_result(
 async def test_reopened_refresh_job_rejects_missing_or_invalid_result(
     sync, terminal_result
 ):
+    paths = []
+
     def handler(request):
-        assert request.path == "/v1/jobs/describe"
+        paths.append(request.path)
         request.rfile.read(int(request.headers["Content-Length"]))
         request.send_response(200)
         request.end_headers()
@@ -3321,6 +3412,7 @@ async def test_reopened_refresh_job_rejects_missing_or_invalid_result(
             job = await db.open_job("refresh-1")
             with pytest.raises(HttpError, match="typed job"):
                 await job.wait()
+    assert paths == ["/v1/jobs/describe", "/v1/jobs/wait"]
 
 
 @pytest.mark.asyncio
@@ -3720,6 +3812,20 @@ async def test_remote_scalar_plugin_nests_params(use_async):
     ]
 
 
+def test_remote_create_index_rejects_embedded_progress_callback():
+    requests = []
+
+    def handler(request):
+        requests.append(request.path)
+        send_json(request, {})
+
+    with mock_lancedb_connection(handler) as db:
+        table = db.open_table("test")
+        with pytest.raises(NotImplementedError, match="LanceDB Embedded"):
+            table.create_index("id", config=BTree(), progress=lambda event: None)
+    assert requests == ["/v1/table/test/describe/"]
+
+
 @pytest.mark.parametrize(
     "rq_kwargs", [{}, {"num_bits": None}, {"num_bits": 1}, {"num_bits": 4}]
 )
@@ -4023,7 +4129,16 @@ def test_remote_embedding_config_does_not_warn_or_drop_metadata(caplog):
     )
 
 
-def test_table_wait_for_index_timeout():
+@pytest.mark.parametrize(
+    "index_names",
+    [["id_idx"], "id_idx", None],
+    ids=["list", "single_name", "generator"],
+)
+def test_table_wait_for_index_timeout(index_names):
+    def list_index_names():
+        for index in table.list_indices():
+            yield index.name
+
     def handler(request):
         index_stats = dict(
             index_type="BTREE", num_indexed_rows=1000, num_unindexed_rows=1
@@ -4077,13 +4192,15 @@ def test_table_wait_for_index_timeout():
 
     with mock_lancedb_connection(handler) as db:
         table = db.create_table("test", [{"id": 1}])
+        if index_names is None:
+            index_names = list_index_names()
         with pytest.raises(
             RuntimeError,
             match=re.escape(
                 'Timeout error: timed out waiting for indices: ["id_idx"] after 1s'
             ),
         ):
-            table.wait_for_index(["id_idx"], timedelta(seconds=1))
+            table.wait_for_index(index_names, timedelta(seconds=1))
 
 
 def _jieba_fts_handler(request):
@@ -4548,6 +4665,23 @@ def test_remote_fragment_constraints_fail_before_query():
     assert query_calls == 0
 
 
+def test_remote_sync_query_limit_offset_fail_before_query():
+    query_calls = 0
+
+    def query_handler(body):
+        nonlocal query_calls
+        query_calls += 1
+        return pa.table({"id": [1]})
+
+    with query_test_table(query_handler) as table:
+        with pytest.raises(ValueError, match="limit must be an integer"):
+            table.search([1, 2, 3]).limit(True)
+        with pytest.raises(OverflowError, match="offset exceeds maximum"):
+            table.search([1, 2, 3]).offset(2**32)
+
+    assert query_calls == 0
+
+
 def test_remote_fts_count_rows_rejects_fragment_constraints():
     query_calls = 0
 
@@ -4808,7 +4942,10 @@ def streamed_query_table(write_body):
     ("batch_size", "use_result"),
     [(None, False), (0, False), (37, False), (1024, False), (None, True)],
 )
-def test_query_sync_batches_yield_before_the_body_is_complete(batch_size, use_result):
+@pytest.mark.parametrize("query_type", ["scan", "fts"])
+def test_query_sync_batches_yield_before_the_body_is_complete(
+    batch_size, use_result, query_type
+):
     server_batch_sizes = [1063, 81]
     values = list(range(sum(server_batch_sizes)))
     row_ids = [(1 << 32) + 2 * value for value in values]
@@ -4836,7 +4973,12 @@ def test_query_sync_batches_yield_before_the_body_is_complete(batch_size, use_re
         request.wfile.write(body[len(head) :])
 
     with streamed_query_table(write_body) as (table, queries):
-        query = table.search().select(["id"]).with_row_id(True)
+        query = (
+            table.search("puppy", query_type="fts")
+            if query_type == "fts"
+            else table.search()
+        )
+        query = query.select(["id"]).with_row_id(True)
         reader = (
             query.to_result() if use_result else query.to_batches(batch_size=batch_size)
         )
@@ -4862,7 +5004,8 @@ def test_query_sync_batches_yield_before_the_body_is_complete(batch_size, use_re
 
 
 @pytest.mark.parametrize("abort", [False, True], ids=["clean_end", "abort"])
-def test_query_sync_interrupted_response_raises(abort):
+@pytest.mark.parametrize("query_type", ["scan", "fts"])
+def test_query_sync_interrupted_response_raises(abort, query_type):
     values = list(range(45))
     batch = pa.record_batch({"id": pa.array(values, pa.int32())})
     head = _arrow_stream([batch])[:-8]
@@ -4876,7 +5019,12 @@ def test_query_sync_interrupted_response_raises(abort):
         request.wfile.write(head)
 
     with streamed_query_table(write_body) as (table, queries):
-        reader = table.search().to_batches(batch_size=37)
+        query = (
+            table.search("puppy", query_type="fts")
+            if query_type == "fts"
+            else table.search()
+        )
+        reader = query.to_batches(batch_size=37)
         received = []
         with pytest.raises(ResponseInterruptedError) as exc_info:
             for batch in reader:
@@ -7193,6 +7341,11 @@ async def test_remote_blob_bytes_search_queries(use_async, kind, rerank):
             result = await result
         assert result["image"].to_pylist() == [b"alpha", None, b"gamma"]
         assert "_rowid" not in result.column_names
+        if not use_async and kind != "vector":
+            reader = query.to_batches(batch_size=1, blob_mode="bytes")
+            batches = list(reader)
+            assert [batch.num_rows for batch in batches] == [1, 1, 1]
+            assert pa.Table.from_batches(batches, schema=reader.schema).equals(result)
 
 
 @pytest.mark.asyncio
@@ -10085,3 +10238,228 @@ def test_remote_sync_vector_rejects_invalid_before_http(bad_vec):
             table.search(bad_vec).limit(1).to_arrow()
 
     assert query_calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_api", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "setter,value",
+    [
+        ("io_buffer_size", 1024 * 1024),
+        ("batch_readahead", 1),
+        ("fragment_readahead", 1),
+        ("batch_size_bytes", 4096),
+    ],
+)
+async def test_remote_scan_memory_bounds_fail_fast_zero_http_requests(
+    sync_api, setter, value
+):
+    seen_paths = []
+    base_handler = query_test_handler(
+        lambda body: pa.table({"id": [1], "text": ["hello"]}),
+        server_version=Version("0.2.0"),
+    )
+
+    def counting_handler(request):
+        seen_paths.append(request.path)
+        return base_handler(request)
+
+    if sync_api:
+        with mock_lancedb_connection(counting_handler) as db:
+            table = db.open_table("test")
+            before = len(seen_paths)
+
+            with pytest.raises(NotImplementedError):
+                getattr(table.search(), setter)(value).to_batches()
+            with pytest.raises(NotImplementedError):
+                getattr(table.search(), setter)(value).to_arrow()
+            with pytest.raises(NotImplementedError):
+                getattr(table.search(), setter)(value).to_arrow(blob_mode="bytes")
+            with pytest.raises(NotImplementedError):
+                getattr(table.search(), setter)(value).to_list(blob_mode="bytes")
+            with pytest.raises(NotImplementedError):
+                getattr(table.search(), setter)(value).to_list(blob_mode="descriptions")
+            with pytest.raises(NotImplementedError):
+                getattr(table.search(), setter)(value).output_schema()
+            with pytest.raises(NotImplementedError):
+                getattr(table.search(), setter)(value).to_pandas()
+            with pytest.raises(NotImplementedError):
+                getattr(table.search(), setter)(value).to_pandas(blob_mode="bytes")
+            with pytest.raises(NotImplementedError):
+                getattr(table.search(), setter)(value).to_result()
+            with pytest.raises(NotImplementedError):
+                getattr(table.search(), setter)(value).explain_plan()
+            with pytest.raises(NotImplementedError):
+                getattr(table.search(), setter)(value).analyze_plan()
+            with pytest.raises(NotImplementedError):
+                getattr(table.search([1.0, 2.0]), setter)(value).to_arrow()
+            with pytest.raises(NotImplementedError):
+                getattr(table.search("hello", query_type="fts"), setter)(
+                    value
+                ).count_rows()
+            with pytest.raises(NotImplementedError):
+                getattr(
+                    table.search(query_type="hybrid").vector([1.0, 2.0]).text("hello"),
+                    setter,
+                )(value).to_arrow()
+            with pytest.raises(NotImplementedError):
+                getattr(
+                    table.search(query_type="hybrid").vector([1.0, 2.0]).text("hello"),
+                    setter,
+                )(value).explain_plan()
+            with pytest.raises(NotImplementedError):
+                getattr(
+                    table.search(query_type="hybrid").vector([1.0, 2.0]).text("hello"),
+                    setter,
+                )(value).analyze_plan()
+            with pytest.raises(NotImplementedError):
+                getattr(table.take_offsets([0]), setter)(value).to_arrow()
+            with pytest.raises(NotImplementedError):
+                getattr(table.take_offsets([0]), setter)(value).output_schema()
+            with pytest.raises(NotImplementedError):
+                getattr(table.take_offsets([0]), setter)(value).explain_plan()
+            with pytest.raises(NotImplementedError):
+                getattr(table.take_offsets([0]), setter)(value).analyze_plan()
+
+            assert seen_paths[before:] == []
+    else:
+        async with mock_lancedb_connection_async(counting_handler) as db:
+            table = await db.open_table("test")
+            before = len(seen_paths)
+
+            with pytest.raises(NotImplementedError):
+                await getattr(table.query(), setter)(value).to_batches()
+            with pytest.raises(NotImplementedError):
+                await getattr(table.query(), setter)(value).to_arrow()
+            with pytest.raises(NotImplementedError):
+                await getattr(table.query(), setter)(value).to_arrow(blob_mode="bytes")
+            with pytest.raises(NotImplementedError):
+                await getattr(table.query(), setter)(value).to_list(blob_mode="bytes")
+            with pytest.raises(NotImplementedError):
+                await getattr(table.query(), setter)(value).to_list(
+                    blob_mode="descriptions"
+                )
+            with pytest.raises(NotImplementedError):
+                await getattr(table.query(), setter)(value).output_schema()
+            with pytest.raises(NotImplementedError):
+                await getattr(table.query(), setter)(value).to_pandas()
+            with pytest.raises(NotImplementedError):
+                await getattr(table.query(), setter)(value).to_pandas(blob_mode="bytes")
+            with pytest.raises(NotImplementedError):
+                await getattr(table.query(), setter)(value).to_result()
+            with pytest.raises(NotImplementedError):
+                await getattr(table.query(), setter)(value).explain_plan()
+            with pytest.raises(NotImplementedError):
+                await getattr(table.query(), setter)(value).analyze_plan()
+            with pytest.raises(NotImplementedError):
+                await getattr(table.query().nearest_to([1.0, 2.0]), setter)(
+                    value
+                ).to_arrow()
+            with pytest.raises(NotImplementedError):
+                await getattr(table.query().nearest_to_text("hello"), setter)(
+                    value
+                ).count_rows()
+            with pytest.raises(NotImplementedError):
+                await getattr(
+                    table.query().nearest_to([1.0, 2.0]).nearest_to_text("hello"),
+                    setter,
+                )(value).to_arrow()
+            with pytest.raises(NotImplementedError):
+                await getattr(
+                    table.query().nearest_to([1.0, 2.0]).nearest_to_text("hello"),
+                    setter,
+                )(value).explain_plan()
+            with pytest.raises(NotImplementedError):
+                await getattr(
+                    table.query().nearest_to([1.0, 2.0]).nearest_to_text("hello"),
+                    setter,
+                )(value).analyze_plan()
+            with pytest.raises(NotImplementedError):
+                await getattr(table.take_offsets([0]), setter)(value).to_arrow()
+            with pytest.raises(NotImplementedError):
+                await getattr(table.take_offsets([0]), setter)(value).output_schema()
+            with pytest.raises(NotImplementedError):
+                await getattr(table.take_offsets([0]), setter)(value).explain_plan()
+            with pytest.raises(NotImplementedError):
+                await getattr(table.take_offsets([0]), setter)(value).analyze_plan()
+
+            assert seen_paths[before:] == []
+
+
+def test_remote_pyarrow_adapter_ignores_readahead_hints():
+    from lancedb.integrations.pyarrow import PyarrowDatasetAdapter
+
+    def query_handler(body):
+        return pa.table({"id": [1, 2], "text": ["a", "b"]})
+
+    with query_test_table(query_handler, server_version=Version("0.2.0")) as table:
+        adapter = PyarrowDatasetAdapter(table)
+        out = adapter.head(2, batch_readahead=1, fragment_readahead=1)
+        assert out["id"].to_pylist() == [1, 2]
+
+
+@pytest.mark.parametrize("use_scanner", [False, True])
+def test_expression_zero_head_bounds_enterprise_query(use_scanner):
+    from lancedb.integrations.pyarrow import PyarrowDatasetAdapter
+
+    rows = pa.table(
+        {
+            "text": ["x"] * 64,
+            "vector": pa.array([[1.0, 2.0, 3.0]] * 64, type=pa.list_(pa.float32(), 3)),
+        }
+    )
+    requests = []
+
+    def query_handler(body):
+        result = rows.slice(0, body["k"])
+        requests.append((body["k"], result.num_rows))
+        return result
+
+    with query_test_table(query_handler, server_version=Version("0.2.0")) as table:
+        dataset = PyarrowDatasetAdapter(table)
+        filt = pa.compute.field("text") == "absent"
+        result = (
+            dataset.scanner(columns=["text"], filter=filt).head(0)
+            if use_scanner
+            else dataset.head(0, columns=["text"], filter=filt)
+        )
+        assert result.num_rows == 0
+
+    assert requests and all(k <= 1 and num_rows <= 1 for k, num_rows in requests), (
+        requests
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_api", [True, False], ids=["sync", "async"])
+async def test_remote_output_schema_preserves_http_error_without_bounds(sync_api):
+    request_id_holder = {"request_id": None}
+    base_handler = query_test_handler(
+        lambda body: pa.table({"id": [1], "text": ["hello"]}),
+        server_version=Version("0.2.0"),
+    )
+
+    def forbidden_query_handler(request):
+        if "/query/" in request.path:
+            request_id_holder["request_id"] = request.headers["x-request-id"]
+            request.send_response(403)
+            request.send_header("Content-Type", "text/plain")
+            request.end_headers()
+            request.wfile.write(b"forbidden")
+            return
+        return base_handler(request)
+
+    if sync_api:
+        with mock_lancedb_connection(forbidden_query_handler) as db:
+            table = db.open_table("test")
+            with pytest.raises(HttpError) as exc_info:
+                table.search().output_schema()
+            assert exc_info.value.status_code == 403
+            assert exc_info.value.request_id == request_id_holder["request_id"]
+    else:
+        async with mock_lancedb_connection_async(forbidden_query_handler) as db:
+            table = await db.open_table("test")
+            with pytest.raises(HttpError) as exc_info:
+                await table.query().output_schema()
+            assert exc_info.value.status_code == 403
+            assert exc_info.value.request_id == request_id_holder["request_id"]

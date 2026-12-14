@@ -19,6 +19,12 @@ class SentenceTransformerEmbeddings(TextEmbeddingFunction):
 
     https://huggingface.co/sentence-transformers
 
+    Search queries are embedded with the model's ``query`` prompt and rows with
+    its ``document``, ``passage`` or ``corpus`` prompt when the model defines
+    them, through ``encode_query`` and ``encode_document`` (sentence-transformers
+    5.0 and later). Older sentence-transformers versions embed both with
+    ``encode`` and no prompt.
+
     Parameters
     ----------
     name : str, default "all-MiniLM-L6-v2"
@@ -78,7 +84,22 @@ class SentenceTransformerEmbeddings(TextEmbeddingFunction):
         texts: list[str] or np.ndarray (of str)
             The texts to embed
         """
-        return self.embedding_model.encode(
+        return self._encode(texts, query=False)
+
+    def compute_query_embeddings(self, query: str, *args, **kwargs) -> List[np.array]:
+        return self._encode(self.sanitize_input(query), query=True)
+
+    def _encode(
+        self, texts: Union[List[str], np.ndarray], query: bool
+    ) -> List[np.array]:
+        model = self.embedding_model
+        # sentence-transformers 5 adds the model's own query or document prompt,
+        # such as the query instruction of Qwen3-Embedding, in encode_query and
+        # encode_document. Older versions only have encode.
+        encode = getattr(
+            model, "encode_query" if query else "encode_document", model.encode
+        )
+        return encode(
             list(texts),
             convert_to_numpy=True,
             normalize_embeddings=self.normalize,

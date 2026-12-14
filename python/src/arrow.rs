@@ -8,8 +8,8 @@ use crate::error::PythonErrorExt;
 use crate::runtime::{block_on_interruptible, future_into_py};
 use arrow::{
     array::RecordBatch,
-    datatypes::SchemaRef,
-    pyarrow::{IntoPyArrow, ToPyArrow},
+    datatypes::{Schema, SchemaRef},
+    pyarrow::{IntoPyArrow, PyArrowType, ToPyArrow},
     record_batch::{RecordBatchIterator, RecordBatchReader as ArrowRecordBatchReader},
 };
 use futures::{TryStreamExt, stream::StreamExt};
@@ -20,8 +20,17 @@ use lancedb::{
 use pyo3::{
     Bound, Py, PyAny, PyRef, PyResult, Python,
     exceptions::{PyRuntimeError, PyStopAsyncIteration},
-    pyclass, pymethods,
+    pyclass, pyfunction, pymethods,
 };
+
+#[pyfunction]
+pub(crate) fn _validate_arrow_extensions(
+    source: PyArrowType<Schema>,
+    target: PyArrowType<Schema>,
+) -> PyResult<()> {
+    lancedb::table::datafusion::cast::validate_schema_cast_extensions(&source.0, &target.0)
+        .infer_error()
+}
 
 #[pyclass]
 pub struct RecordBatchStream {
@@ -89,17 +98,18 @@ impl RecordBatchStream {
 /// cancellation keep the same observable behavior as reading the stream from
 /// Python: errors surface from the awaited call and dropping the future drops
 /// the underlying stream.
-pub fn execute_to_reader<Q>(
+pub(crate) fn execute_to_reader<Q>(
     py: Python<'_>,
     query: Q,
     max_batch_length: Option<u32>,
     timeout: Option<Duration>,
+    scan_memory: crate::query::ScanMemoryOptions,
 ) -> PyResult<Bound<'_, PyAny>>
 where
     Q: ExecutableQuery + Send + 'static,
 {
     future_into_py(py, async move {
-        let reader = collect_to_reader(query, max_batch_length, timeout).await?;
+        let reader = collect_to_reader(query, max_batch_length, timeout, scan_memory).await?;
         Python::attach(|py| reader.into_pyarrow(py).map(|obj| obj.unbind()))
     })
 }
@@ -109,21 +119,28 @@ where
 /// The returned reader owns the collected batches; the caller converts it to
 /// Python after reattaching to the interpreter. The wait releases the GIL and
 /// keeps Python signal handlers on the calling thread.
-pub fn execute_to_reader_sync<Q>(
+pub(crate) fn execute_to_reader_sync<Q>(
     query: Q,
     max_batch_length: Option<u32>,
     timeout: Option<Duration>,
+    scan_memory: crate::query::ScanMemoryOptions,
 ) -> PyResult<Box<dyn ArrowRecordBatchReader + Send>>
 where
     Q: ExecutableQuery + Send + 'static,
 {
-    block_on_interruptible(collect_to_reader(query, max_batch_length, timeout))
+    block_on_interruptible(collect_to_reader(
+        query,
+        max_batch_length,
+        timeout,
+        scan_memory,
+    ))
 }
 
 async fn collect_to_reader<Q>(
     query: Q,
     max_batch_length: Option<u32>,
     timeout: Option<Duration>,
+    scan_memory: crate::query::ScanMemoryOptions,
 ) -> PyResult<Box<dyn ArrowRecordBatchReader + Send>>
 where
     Q: ExecutableQuery + Send + 'static,
@@ -133,6 +150,7 @@ where
     // default batch size. An explicit value is still honored.
     options.max_batch_length = max_batch_length.unwrap_or(0);
     options.timeout = timeout;
+    scan_memory.apply_to(&mut options);
     let stream = query.execute_with_options(options).await.infer_error()?;
     let schema = stream.schema();
     let batches = stream.try_collect::<Vec<_>>().await.infer_error()?;

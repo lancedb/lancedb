@@ -404,6 +404,24 @@ def test_function_literal_binding_preserves_null_and_rejects_duplicate_parameter
         FunctionBinding.from_json(json.dumps(value))
 
 
+def test_function_expression_binding_round_trips():
+    value = json.loads((FIXTURES / "remote_function_binding.json").read_text())
+    value["inputs"] = value["inputs"][:1]
+    expression = {
+        "parameter": "body",
+        "expression": "upper(body)",
+        "columns": ["body"],
+    }
+    value["expression_inputs"] = [expression]
+    binding = FunctionBinding.from_json(json.dumps(value))
+    encoded = binding.to_canonical_json()
+    assert json.loads(encoded)["expression_inputs"] == [expression]
+    assert FunctionBinding.from_json(encoded) == binding
+    value["expression_inputs"][0]["parameter"] = "title"
+    with pytest.raises(ValueError, match="input parameters must be unique"):
+        FunctionBinding.from_json(json.dumps(value))
+
+
 def test_function_version_keeps_named_struct_outputs_in_one_application():
     value = job_result("remote_function_job.json")
     value["name"] = "text_features"

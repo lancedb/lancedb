@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import math
+
 import pyarrow as pa
 
 from .base import Reranker
@@ -26,13 +28,20 @@ class LinearCombinationReranker(Reranker):
         The type of score to return. If "relevance", will return only the relevance
         score. If "all", will return all scores from the vector and FTS search along
         with the relevance score.
+
+    Raises
+    ------
+    ValueError
+        If `weight` is not between 0 and 1, inclusive, or if `fill` is not finite.
     """
 
     def __init__(
         self, weight: float = 0.7, fill: float = 1.0, return_score="relevance"
     ):
-        if weight < 0 or weight > 1:
+        if not 0 <= weight <= 1:
             raise ValueError("weight must be between 0 and 1.")
+        if not math.isfinite(fill):
+            raise ValueError("fill must be finite")
         super().__init__(return_score)
         self.weight = weight
         self.fill = fill
@@ -70,6 +79,7 @@ class LinearCombinationReranker(Reranker):
                     type=pa.float32(),
                 ),
             )
+            results = self._sort_by_relevance_score(results)
             if self.score == "relevance":
                 results = self._keep_relevance_score(results)
             elif self.score == "all":
@@ -85,7 +95,9 @@ class LinearCombinationReranker(Reranker):
                 "_relevance_score",
                 pa.array(
                     [
-                        self._combine_score(
+                        None
+                        if distance is None
+                        else self._combine_score(
                             self._invert_score(distance), missing_fts_score
                         )
                         for distance in vector_results["_distance"].to_pylist()
@@ -93,6 +105,7 @@ class LinearCombinationReranker(Reranker):
                     type=pa.float32(),
                 ),
             )
+            results = self._sort_by_relevance_score(results)
             if self.score == "relevance":
                 results = self._keep_relevance_score(results)
             elif self.score == "all":
@@ -101,6 +114,11 @@ class LinearCombinationReranker(Reranker):
                     pa.nulls(len(vector_results), type=pa.float32()),
                 )
             return results
+
+        # A null ID would merge unrelated hits under the same None key.
+        if vector_results["_rowid"].null_count or fts_results["_rowid"].null_count:
+            raise ValueError("'_rowid' must not contain nulls for linear combination")
+
         # Convert only the values used for scoring to Python. The payload stays
         # in Arrow so types such as time64[ns] keep their full precision.
         score_columns = ("_rowid", "_distance", "_score")
@@ -125,13 +143,18 @@ class LinearCombinationReranker(Reranker):
             # Convert vector distance to a relevance score in [0, 1] where
             # higher is better.  Missing vector entries are penalised with
             # `_invert_score(fill)` = 1 - fill (= 0.0 for the default fill=1).
-            vector_score = self._invert_score(result.get("_distance", fill))
+            distance = result.get("_distance", fill)
             # FTS scores (BM25) are already in a "higher = more relevant" space.
             # Missing FTS entries are penalised symmetrically: we use
             # `1 - fill` so that the same `fill` value drives both missing-vector
             # and missing-FTS penalties in the same direction.
             fts_score = result.get("_score", missing_fts_score)
-            relevance_scores.append(self._combine_score(vector_score, fts_score))
+            if distance is None or fts_score is None:
+                relevance_scores.append(None)
+                continue
+            relevance_scores.append(
+                self._combine_score(self._invert_score(distance), fts_score)
+            )
 
         tbl = pa.concat_tables(
             [vector_results, fts_results], **self._concat_tables_args
@@ -157,7 +180,7 @@ class LinearCombinationReranker(Reranker):
             )
         else:
             tbl = tbl.append_column("_relevance_score", relevance)
-        tbl = tbl.sort_by([("_relevance_score", "descending")])
+        tbl = self._sort_by_relevance_score(tbl)
         if self.score == "relevance":
             tbl = self._keep_relevance_score(tbl)
         return tbl

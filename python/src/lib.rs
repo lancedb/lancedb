@@ -34,6 +34,7 @@ pub mod job;
 mod listing;
 pub mod namespace;
 pub mod oauth;
+pub mod object_store;
 pub mod otel;
 pub mod permutation;
 pub mod query;
@@ -103,6 +104,18 @@ pub fn _lancedb(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<authz::AuthzPrivilege>()?;
     m.add_function(wrap_pyfunction!(catalog::connect_catalog, m)?)?;
     m.add_class::<Session>()?;
+    m.add_class::<object_store::PyObjectStoreProvider>()?;
+    m.add_class::<object_store::PyObjectStoreRegistry>()?;
+    #[cfg(debug_assertions)]
+    m.add_function(wrap_pyfunction!(
+        object_store::_test_object_store_provider_capsule,
+        m
+    )?)?;
+    #[cfg(all(debug_assertions, feature = "test-object-store-provider"))]
+    m.add_function(wrap_pyfunction!(
+        object_store::_test_versioned_object_store_provider_capsule,
+        m
+    )?)?;
     m.add_class::<Table>()?;
     m.add_class::<table::StagedWrite>()?;
     m.add_class::<table::TableDelta>()?;
@@ -118,6 +131,7 @@ pub fn _lancedb(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBlobFile>()?;
     m.add_class::<IndexConfig>()?;
     m.add_function(wrap_pyfunction!(_uses_sql_subquery_filter, m)?)?;
+    m.add_function(wrap_pyfunction!(arrow::_validate_arrow_extensions, m)?)?;
     m.add_function(wrap_pyfunction!(query::_share_hybrid_subquery_filter, m)?)?;
     m.add_class::<Query>()?;
     m.add_class::<query_result::NativeQueryResult>()?;

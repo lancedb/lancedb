@@ -34,8 +34,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, LargeBinaryArray, RecordBatch, RecordBatchOptions, StructArray,
-    new_null_array,
+    Array, ArrayRef, LargeBinaryArray, RecordBatch, RecordBatchOptions, StructArray, new_null_array,
 };
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use datafusion_expr::ColumnarValue;
@@ -664,16 +663,111 @@ async fn execute_refresh_column_with_source(
     table.dataset.ensure_mutable()?;
     ensure_no_rte_spec(table).await?;
     let dataset = table.dataset.get().await?;
-
-    let expression = declared_expression(&dataset, column)?;
+    declared_expression(&dataset, column)?;
     let schema = Arc::new(ArrowSchema::from(dataset.schema()));
+    let bases = freshness::Bases::of(&dataset)?;
+
+    // An output group publishes together: every member's files land in one
+    // commit. Members never read one another, so all read the same snapshot.
+    let mut fills = Vec::new();
+    for member in super::computed_columns::output_group_members(&schema, column) {
+        let fill = stage_fill(&dataset, &schema, &bases, &member).await?;
+        fills.push((member, fill));
+    }
+    let rows_filled = fills
+        .iter()
+        .find(|(member, _)| member == column)
+        .map_or(0, |(_, fill)| fill.rows_filled);
+    let replacements = fills
+        .iter_mut()
+        .flat_map(|(_, fill)| std::mem::take(&mut fill.replacements))
+        .collect::<Vec<_>>();
+
+    let source_version = dataset.version().version;
+    if replacements.is_empty() {
+        // Nothing to fill; the stamp may still have something to record -- a
+        // column not yet enrolled, or fragments a compaction carried.
+        let mut latest = (*dataset).clone();
+        let mut stamped = None;
+        for (member, fill) in fills {
+            stamped = record(&mut latest, &dataset, &member, fill)
+                .await
+                .or(stamped);
+        }
+        if stamped.is_some() {
+            table.dataset.update(latest);
+        }
+        return Ok(RefreshExecution {
+            result: RefreshColumnResult {
+                rows_filled: 0,
+                version: stamped.unwrap_or(source_version),
+            },
+            source_version,
+            published_version: stamped,
+        });
+    }
+
+    // The dataset's own session, so registrations and caches survive the
+    // commit being installed on the handle.
+    let session = dataset.session();
+    let mut new_dataset = Dataset::commit(
+        WriteDestination::Dataset(dataset.clone()),
+        Operation::DataReplacement {
+            replacements,
+            data_change: true,
+        },
+        Some(source_version),
+        None,
+        None,
+        session,
+        false,
+    )
+    .await?;
+
+    let mut version = new_dataset.version().version;
+    for (member, fill) in fills {
+        if let Some(stamped) = record(&mut new_dataset, &dataset, &member, fill).await {
+            version = stamped;
+        }
+    }
+    table.dataset.update(new_dataset);
+    Ok(RefreshExecution {
+        result: RefreshColumnResult {
+            rows_filled,
+            version,
+        },
+        source_version,
+        published_version: Some(version),
+    })
+}
+
+/// One computed column's share of a refresh: the files it writes, read from
+/// `dataset`, and the input state to stamp once they commit.
+struct StagedFill {
+    /// Rows that gained a value.
+    rows_filled: u64,
+    replacements: Vec<lance::dataset::transaction::DataReplacementGroup>,
+    definition: String,
+    inputs: freshness::InputFields,
+    staleness: StalenessPlan,
+    /// Fragments computed in full, signed at the version read.
+    computed: SignatureMap,
+}
+
+async fn stage_fill(
+    dataset: &Dataset,
+    schema: &Arc<ArrowSchema>,
+    bases: &freshness::Bases,
+    column: &str,
+) -> Result<StagedFill> {
+    let expression = declared_expression(dataset, column)?;
     let bound = Arc::new(super::computed_columns::bind(
         schema.clone(),
         column,
         &expression,
         dataset.session().datafusion_session(),
     )?);
-    ensure_inputs_filled(&dataset, &schema, column, &bound).await?;
+    ensure_inputs_filled(dataset, schema, column, &bound).await?;
     let field = dataset
         .schema()
         .field(column)
@@ -692,13 +786,11 @@ async fn execute_refresh_column_with_source(
     // since they were computed, or the definition did. Decided once, from
     // the manifest the values are read from.
     let inputs = freshness::fields_for_paths(dataset.schema(), &bound.inputs)?;
-    let bases = freshness::Bases::of(&dataset)?;
     let definition = freshness::definition_version(&expression);
-    let staleness = freshness::staleness_against(&dataset, column, &definition, &inputs).await?;
+    let staleness = freshness::staleness_against(dataset, column, &definition, &inputs).await?;
 
     let mut rows_filled = 0u64;
     let mut replacements = Vec::new();
-    // Fragments this refresh computed in full, signed at the version read.
     let mut computed = SignatureMap::new();
     for fragment in dataset.get_fragments() {
         let fragment_id = u32::try_from(fragment.id()).map_err(|_| Error::Runtime {
@@ -712,7 +804,7 @@ async fn execute_refresh_column_with_source(
         let recompute = staleness.needs_recompute(fragment_id);
         let whole = recompute || {
             let (gained, unfilled) =
-                count_fragment_gains(&dataset, &fragment, &bound, column).await?;
+                count_fragment_gains(dataset, &fragment, &bound, column).await?;
             if gained == 0 {
                 continue;
             }
@@ -722,12 +814,12 @@ async fn execute_refresh_column_with_source(
         if whole {
             computed.insert(
                 fragment_id,
-                freshness::fragment_input_signature(&bases, fragment.metadata(), &inputs)?,
+                freshness::fragment_input_signature(bases, fragment.metadata(), &inputs)?,
             );
         }
         let gained = Arc::new(AtomicU64::new(0));
         let values = fill_stream(
-            &dataset,
+            dataset,
             &fragment,
             bound.clone(),
             column,
@@ -741,70 +833,13 @@ async fn execute_refresh_column_with_source(
             rows_filled += gained.load(Ordering::Relaxed);
         }
     }
-
-    let source_version = dataset.version().version;
-    if replacements.is_empty() {
-        // Nothing to fill; the stamp may still have something to record -- a
-        // column not yet enrolled, or fragments a compaction carried.
-        let mut latest = (*dataset).clone();
-        let stamped = record(
-            &mut latest,
-            (&dataset, &staleness),
-            column,
-            &definition,
-            &inputs,
-            computed,
-        )
-        .await;
-        if stamped.is_some() {
-            table.dataset.update(latest);
-        }
-        return Ok(RefreshExecution {
-            result: RefreshColumnResult {
-                rows_filled: 0,
-                version: stamped.unwrap_or(source_version),
-            },
-            source_version,
-            published_version: stamped,
-        });
-    }
-
-    // The dataset's own session, so registrations and caches survive the
-    // commit being installed on the handle.
-    let session = dataset.session();
-    let new_dataset = Dataset::commit(
-        WriteDestination::Dataset(dataset.clone()),
-        Operation::DataReplacement {
-            replacements,
-            data_change: true,
-        },
-        Some(source_version),
-        None,
-        None,
-        session,
-        false,
-    )
-    .await?;
-
-    let mut new_dataset = new_dataset;
-    let version = record(
-        &mut new_dataset,
-        (&dataset, &staleness),
-        column,
-        &definition,
-        &inputs,
+    Ok(StagedFill {
+        rows_filled,
+        replacements,
+        definition,
+        inputs,
+        staleness,
         computed,
-    )
-    .await
-    .unwrap_or(new_dataset.version().version);
-    table.dataset.update(new_dataset);
-    Ok(RefreshExecution {
-        result: RefreshColumnResult {
-            rows_filled,
-            version,
-        },
-        source_version,
-        published_version: Some(version),
     })
 }
 
@@ -814,14 +849,19 @@ async fn execute_refresh_column_with_source(
 /// are committed, and a missing stamp only costs a recompute next time.
 async fn record(
     latest: &mut Dataset,
-    pinned: (&Dataset, &StalenessPlan),
+    pinned: &Dataset,
     column: &str,
-    definition: &str,
-    inputs: &freshness::InputFields,
-    computed: SignatureMap,
+    fill: StagedFill,
 ) -> Option<u64> {
-    match freshness::record_freshness(latest, Some(pinned), column, definition, inputs, computed)
-        .await
+    match freshness::record_freshness(
+        latest,
+        Some((pinned, &fill.staleness)),
+        column,
+        &fill.definition,
+        &fill.inputs,
+        fill.computed,
+    )
+    .await
     {
         Ok(record) => record.version,
         Err(error) => {
@@ -833,47 +873,116 @@ async fn record(
     }
 }
 
-/// Refuse while a computed input still has rows a refresh of it would fill:
-/// read now, its placeholder null would be evaluated as a value and kept.
+/// Refuse while any direct or transitive computed input still has rows a
+/// refresh of it would fill: read now, its placeholder null would be evaluated
+/// as a value and kept.
 async fn ensure_inputs_filled(
     dataset: &Dataset,
     schema: &Arc<ArrowSchema>,
     column: &str,
     bound: &BoundExpression,
 ) -> Result<()> {
-    for input in &bound.roots {
-        let Some(declaration) = schema
-            .field_with_name(input)
-            .ok()
-            .and_then(computed_column_from_field)
-        else {
-            continue;
-        };
-        let ComputedColumnKind::Sql { expression } = &declaration.kind else {
-            return Err(Error::NotSupported {
-                message: format!(
-                    "computed column '{column}' reads '{input}', whose fill state this \
-                     refresh cannot check; refresh '{input}' first"
-                ),
-            });
-        };
-        let input_bound = super::computed_columns::bind(
-            schema.clone(),
-            input,
-            expression,
-            dataset.session().datafusion_session(),
-        )?;
+    // Collect computed ancestors in upstream-first (post-order) order so an
+    // unfilled root (e.g. `a` in `a -> b -> c`) is checked before any
+    // intermediate column whose expression propagates `a`'s placeholder nulls.
+    enum Frame {
+        Enter(String),
+        Check {
+            name: String,
+            bound: Box<BoundExpression>,
+        },
+    }
+
+    let mut visited = HashSet::new();
+    let mut visiting = HashSet::from([column.to_string()]);
+    let mut stack: Vec<Frame> = bound
+        .roots
+        .iter()
+        .rev()
+        .cloned()
+        .map(Frame::Enter)
+        .collect();
+    let mut ordered = Vec::new();
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Enter(input) => {
+                if visited.contains(&input) {
+                    continue;
+                }
+                if visiting.contains(&input) {
+                    return Err(Error::InvalidInput {
+                        message: format!(
+                            "computed column '{column}' has a dependency cycle involving '{input}'"
+                        ),
+                    });
+                }
+                let Some(declaration) = schema
+                    .field_with_name(&input)
+                    .ok()
+                    .and_then(computed_column_from_field)
+                else {
+                    continue;
+                };
+                let ComputedColumnKind::Sql { expression } = &declaration.kind else {
+                    let relation = if bound.roots.iter().any(|root| root == &input) {
+                        "reads"
+                    } else {
+                        "depends on"
+                    };
+                    return Err(Error::NotSupported {
+                        message: format!(
+                            "computed column '{column}' {relation} '{input}', whose fill state \
+                             this refresh cannot check; refresh '{input}' first"
+                        ),
+                    });
+                };
+                let input_bound = super::computed_columns::bind(
+                    schema.clone(),
+                    &input,
+                    expression,
+                    dataset.session().datafusion_session(),
+                )?;
+                visiting.insert(input.clone());
+                let upstream_roots = input_bound.roots.clone();
+                stack.push(Frame::Check {
+                    name: input,
+                    bound: Box::new(input_bound),
+                });
+                for root in upstream_roots.into_iter().rev() {
+                    stack.push(Frame::Enter(root));
+                }
+            }
+            Frame::Check {
+                name,
+                bound: input_bound,
+            } => {
+                visiting.remove(&name);
+                if visited.insert(name.clone()) {
+                    ordered.push((name, *input_bound));
+                }
+            }
+        }
+    }
+
+    let fragments = dataset.get_fragments();
+    for (input, input_bound) in ordered {
         let mut unfilled = 0u64;
-        for fragment in dataset.get_fragments() {
-            unfilled += count_fragment_gains(dataset, &fragment, &input_bound, input)
+        for fragment in &fragments {
+            unfilled += count_fragment_gains(dataset, fragment, &input_bound, &input)
                 .await?
                 .0;
         }
         if unfilled > 0 {
+            let relation = if bound.roots.iter().any(|root| root == &input) {
+                "reads"
+            } else {
+                "depends on"
+            };
             return Err(Error::InvalidInput {
                 message: format!(
-                    "computed column '{column}' reads '{input}', which has {unfilled} unfilled \
-                     rows; refresh '{input}' first"
+                    "computed column '{column}' {relation} '{input}', which has {unfilled} \
+                     unfilled rows; refresh '{input}' first"
                 ),
             });
         }
@@ -981,7 +1090,6 @@ pub(crate) fn quote_identifier(name: &str) -> String {
 fn evaluation_batch(
     batch: &RecordBatch,
     bound: &BoundExpression,
-    mask_out: Option<&BooleanArray>,
 ) -> lance_core::Result<RecordBatch> {
     let mut columns = Vec::with_capacity(bound.roots.len());
     let mut fields = Vec::with_capacity(bound.roots.len());
@@ -991,14 +1099,8 @@ fn evaluation_batch(
                 "refreshing a computed column read no {name} column"
             ))
         })?;
-        let column = batch.column(index);
         fields.push(batch.schema_ref().field(index).clone());
-        // Rows outside the mask must not reach the expression: a value in a
-        // deleted or already-filled row can be one it would choke on.
-        columns.push(match mask_out {
-            Some(mask) => arrow::compute::nullif(column, mask)?,
-            None => column.clone(),
-        });
+        columns.push(batch.column(index).clone());
     }
     Ok(RecordBatch::try_new_with_options(
         Arc::new(ArrowSchema::new(fields)),
@@ -1140,7 +1242,7 @@ async fn count_fragment_gains(
     let mut considered = 0u64;
     let mut batches = scanner.try_into_stream().await?;
     while let Some(batch) = batches.try_next().await? {
-        let evaluated = evaluate(bound, &evaluation_batch(&batch, bound, None)?)?;
+        let evaluated = evaluate(bound, &evaluation_batch(&batch, bound)?)?;
         gained += (batch.num_rows() - evaluated.null_count()) as u64;
         considered += batch.num_rows() as u64;
     }
@@ -1219,12 +1321,45 @@ async fn fill_stream(
             let unfilled = arrow::compute::is_null(existing.as_ref())?;
             arrow::compute::and(&unfilled, &live)?
         };
-        let keep = arrow::compute::not(&fill)?;
 
-        let computed = evaluate(&bound, &evaluation_batch(&batch, &bound, Some(&keep))?)?;
-        let values = arrow::compute::and(&fill, &arrow::compute::is_not_null(&computed)?)?;
-        gained.fetch_add(values.true_count() as u64, Ordering::Relaxed);
-        let merged = arrow_select::zip::zip(&fill, &computed, existing)?;
+        let fill_count = fill.true_count();
+        let merged = if fill_count == 0 {
+            existing.clone()
+        } else if fill_count == batch.num_rows() {
+            let computed = evaluate(&bound, &evaluation_batch(&batch, &bound)?)?;
+            gained.fetch_add(
+                (computed.len() - computed.null_count()) as u64,
+                Ordering::Relaxed,
+            );
+            computed
+        } else {
+            // Rows outside `fill` must not reach the expression: filter to the
+            // rows being filled rather than null-masking them, so non-nullable
+            // columns, nested struct fields, and null-sensitive expressions all
+            // evaluate only over live unfilled rows.
+            let eval_batch = arrow_select::filter::filter_record_batch(
+                &evaluation_batch(&batch, &bound)?,
+                &fill,
+            )?;
+            let computed = evaluate(&bound, &eval_batch)?;
+            gained.fetch_add(
+                (computed.len() - computed.null_count()) as u64,
+                Ordering::Relaxed,
+            );
+            let mut next_computed = 0usize;
+            let indices: Vec<(usize, usize)> = (0..batch.num_rows())
+                .map(|row| {
+                    if fill.is_valid(row) && fill.value(row) {
+                        let idx = (1, next_computed);
+                        next_computed += 1;
+                        idx
+                    } else {
+                        (0, row)
+                    }
+                })
+                .collect();
+            arrow_select::interleave::interleave(&[existing.as_ref(), computed.as_ref()], &indices)?
+        };
         let merged = if output_is_blob {
             blob_array_from_binary(&merged, projected.field(0))?
         } else {
@@ -1355,6 +1490,112 @@ mod tests {
             table.count_rows(Some("b = 0".to_string())).await.unwrap(),
             0
         );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn test_dependent_refresh_refuses_transitive_unfilled_inputs() {
+        let table = table_with("transitive_dependent_refresh", vec![1, 2, 3]).await;
+        table
+            .add_columns()
+            .computed("a", "x + 1")
+            .computed("b", "a + 1")
+            .computed("c", "coalesce(b, 0)")
+            .execute()
+            .await
+            .unwrap();
+
+        // Refreshing `c` before `a` and `b` must fail and name `a` rather than
+        // evaluating `b = a + 1` against `a`'s placeholder nulls and baking 0s into `c`.
+        let err = table.refresh_column("c").await.unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("refresh 'a' first")),
+            "{err}"
+        );
+        assert_eq!(read(&table, "c").await, vec![None, None, None]);
+
+        // After filling `a`, `c` must still refuse until `b` is filled.
+        assert_eq!(table.refresh_column("a").await.unwrap().rows_filled, 3);
+        let err = table.refresh_column("c").await.unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("refresh 'b' first")),
+            "{err}"
+        );
+        assert_eq!(read(&table, "c").await, vec![None, None, None]);
+
+        // Once both upstream columns are filled, `c` computes real values.
+        assert_eq!(table.refresh_column("b").await.unwrap().rows_filled, 3);
+        assert_eq!(table.refresh_column("c").await.unwrap().rows_filled, 3);
+        assert_eq!(read(&table, "c").await, vec![Some(3), Some(4), Some(5)]);
+
+        // Same invariant holds after appending a new row.
+        append(&table, vec![10]).await;
+        let err = table.refresh_column("c").await.unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("refresh 'a' first")),
+            "{err}"
+        );
+        table.refresh_column("a").await.unwrap();
+        let err = table.refresh_column("c").await.unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("refresh 'b' first")),
+            "{err}"
+        );
+        table.refresh_column("b").await.unwrap();
+        assert_eq!(table.refresh_column("c").await.unwrap().rows_filled, 1);
+        assert_eq!(
+            read(&table, "c").await,
+            vec![Some(3), Some(4), Some(5), Some(12)]
+        );
+
+        // Diamond DAG (`a -> {b1, b2} -> d`) visits `a` once without false cycle errors.
+        table
+            .add_columns()
+            .computed("b1", "a + 1")
+            .computed("b2", "a * 2")
+            .computed("d", "coalesce(b1, 0) + coalesce(b2, 0)")
+            .execute()
+            .await
+            .unwrap();
+        table.refresh_column("b1").await.unwrap();
+        let err = table.refresh_column("d").await.unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("refresh 'b2' first")),
+            "{err}"
+        );
+        table.refresh_column("b2").await.unwrap();
+        assert_eq!(table.refresh_column("d").await.unwrap().rows_filled, 4);
+
+        // Transitive non-SQL computed upstream must also be rejected with NotSupported.
+        let foreign_table = table_with("transitive_foreign_refresh", vec![1, 2]).await;
+        super::super::computed_columns::add_foreign_kind(&foreign_table, "ext", "udf").await;
+        let planned = super::super::computed_columns::plan(
+            foreign_table.schema().await.unwrap(),
+            &[
+                ("mid".to_string(), "ext + 1".to_string()),
+                ("leaf".to_string(), "coalesce(mid, 0)".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+        super::super::schema_evolution::commit_add_columns(
+            foreign_table.as_native().unwrap(),
+            crate::table::NewColumnTransform::AllNulls(Arc::new(arrow_schema::Schema::new(
+                planned,
+            ))),
+            None,
+        )
+        .await
+        .unwrap();
+        let err = foreign_table.refresh_column("leaf").await.unwrap_err();
+        assert!(
+            matches!(&err, Error::NotSupported { message } if message.contains("refresh 'ext' first")),
+            "{err}"
+        );
+        assert_eq!(read(&foreign_table, "leaf").await, vec![None, None]);
     }
 
     /// Names that need quoting, and a nested input, survive the trip through
@@ -1631,6 +1872,47 @@ mod tests {
         let settled = table.refresh_column("doubled").await.unwrap();
         assert_eq!(settled.rows_filled, 0);
         assert_eq!(settled.version, again.version);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn test_an_output_group_refreshes_in_one_commit() {
+        let table = table_with("output_group_refresh", vec![1, 2]).await;
+        let call = "named_struct('a', x + 1, 'b', x * 10)";
+        table
+            .add_columns()
+            .computed("a", format!("{call}['a']"))
+            .computed("b", format!("{call}['b']"))
+            .output_group()
+            .execute()
+            .await
+            .unwrap();
+        let before = table.version().await.unwrap();
+
+        let filled = table.refresh_column("a").await.unwrap();
+        assert_eq!(filled.rows_filled, 2);
+        assert_eq!(read(&table, "a").await, vec![Some(2), Some(3)]);
+        assert_eq!(read(&table, "b").await, vec![Some(10), Some(20)]);
+        // Both outputs land in the first commit; the freshness stamps follow.
+        table.checkout(before + 1).await.unwrap();
+        assert_eq!(read(&table, "a").await, vec![Some(2), Some(3)]);
+        assert_eq!(read(&table, "b").await, vec![Some(10), Some(20)]);
+        table.checkout_latest().await.unwrap();
+
+        table
+            .update()
+            .column("x", "7")
+            .only_if("x = 2")
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(table.refresh_column("b").await.unwrap().rows_filled, 1);
+        assert_eq!(read(&table, "a").await, vec![Some(2), Some(8)]);
+        assert_eq!(read(&table, "b").await, vec![Some(10), Some(70)]);
+        assert_eq!(table.refresh_column("a").await.unwrap().rows_filled, 0);
     }
 
     /// Each stamp is a sidecar under `_computed/`; pruning old versions
@@ -2185,6 +2467,99 @@ mod tests {
         let result = table.refresh_column("quotient").await.unwrap();
         assert_eq!(result.rows_filled, 1);
         assert_eq!(read(&table, "quotient").await, vec![Some(10)]);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn test_refresh_masks_rows_on_non_nullable_input_columns() {
+        use arrow_array::{Int32Array, StructArray};
+        use arrow_schema::{DataType, Fields, Schema as ArrowSchema};
+
+        // 1. Non-nullable primitive column with a deleted trap row.
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "x",
+            DataType::Int32,
+            false,
+        )]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 0]))]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = db
+            .create_table("non_null_primitive", batch)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .add_columns()
+            .computed("quotient", "10 / x")
+            .execute()
+            .await
+            .unwrap();
+        table.delete("x = 0").await.unwrap();
+
+        let result = table.refresh_column("quotient").await.unwrap();
+        assert_eq!(result.rows_filled, 1);
+        assert_eq!(read(&table, "quotient").await, vec![Some(10)]);
+
+        // 2. Non-nullable struct column (with non-nullable child) and a deleted trap row.
+        let struct_fields = Fields::from(vec![ArrowField::new("a", DataType::Int32, false)]);
+        let struct_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "s",
+            DataType::Struct(struct_fields.clone()),
+            false,
+        )]));
+        let struct_array = StructArray::try_new(
+            struct_fields,
+            vec![Arc::new(Int32Array::from(vec![2, 0]))],
+            None,
+        )
+        .unwrap();
+        let struct_batch =
+            RecordBatch::try_new(struct_schema, vec![Arc::new(struct_array)]).unwrap();
+        let struct_table = db
+            .create_table("non_null_struct", struct_batch)
+            .execute()
+            .await
+            .unwrap();
+        struct_table
+            .add_columns()
+            .computed("quotient", "10 / s.a")
+            .execute()
+            .await
+            .unwrap();
+        struct_table.delete("s.a = 0").await.unwrap();
+
+        let result = struct_table.refresh_column("quotient").await.unwrap();
+        assert_eq!(result.rows_filled, 1);
+        assert_eq!(read(&struct_table, "quotient").await, vec![Some(5)]);
+
+        // 3. Null-sensitive expression and constant expression with a deleted row:
+        // deleted rows must not be turned into synthetic NULLs and 0-column
+        // filtered batches must still evaluate.
+        let ns_table = table_with("non_null_coalesce_and_const", vec![5, 2]).await;
+        ns_table
+            .add_columns()
+            .computed("ratio", "10 / coalesce(x, 0)")
+            .computed("tag", "42")
+            .execute()
+            .await
+            .unwrap();
+        ns_table.delete("x = 2").await.unwrap();
+
+        let result = ns_table.refresh_column("ratio").await.unwrap();
+        assert_eq!(result.rows_filled, 1);
+        assert_eq!(read(&ns_table, "ratio").await, vec![Some(2)]);
+
+        let result = ns_table.refresh_column("tag").await.unwrap();
+        assert_eq!(result.rows_filled, 1);
+        assert_eq!(read(&ns_table, "tag").await, vec![Some(42)]);
     }
 
     /// A filled row whose input moved is re-evaluated, and a row whose
@@ -2813,6 +3188,19 @@ mod tests {
             .await
             .unwrap();
 
+        let err = table.refresh_column("payload_copy").await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("allow_external_blob_outside_bases"),
+            "default read handle must reject unregistered external blob input during refresh, got: {err}"
+        );
+
+        let table = conn
+            .open_table("external")
+            .allow_external_blob_outside_bases(true)
+            .execute()
+            .await
+            .unwrap();
         assert_eq!(
             table
                 .refresh_column("payload_copy")

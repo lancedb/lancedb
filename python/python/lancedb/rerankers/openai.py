@@ -47,6 +47,9 @@ class OpenaiReranker(Reranker):
         return f"OpenaiReranker(model_name={self.model_name})"
 
     def _rerank(self, result_set: pa.Table, query: str):
+        if len(result_set) > 0 and result_set[self.column].null_count:
+            # Response indices refer to the documents sent to the model.
+            result_set = result_set.filter(result_set[self.column].is_valid())
         result_set = self._handle_empty_results(result_set)
         if len(result_set) == 0:
             return result_set
@@ -81,7 +84,13 @@ class OpenaiReranker(Reranker):
                 raise ValueError("The model returned an invalid document index")
             if index in scores_by_index:
                 raise ValueError("The model returned a duplicate document index")
-            scores_by_index[index] = result["relevance_score"]
+            score = result.get("relevance_score")
+            if type(score) not in (int, float) or not 0 <= score <= 1:
+                raise ValueError(
+                    f"Model returned an invalid relevance_score for document {index}. "
+                    "Expected a number between 0 and 1."
+                )
+            scores_by_index[index] = score
         missing = len(docs) - len(scores_by_index)
         if missing:
             raise ValueError(
@@ -109,9 +118,7 @@ class OpenaiReranker(Reranker):
         if self.score == "relevance":
             combined_results = self._keep_relevance_score(combined_results)
 
-        combined_results = combined_results.sort_by(
-            [("_relevance_score", "descending")]
-        )
+        combined_results = self._sort_by_relevance_score(combined_results)
 
         return combined_results
 
@@ -119,14 +126,14 @@ class OpenaiReranker(Reranker):
         vector_results = self._rerank(vector_results, query)
         if self.score == "relevance":
             vector_results = vector_results.drop_columns(["_distance"])
-        vector_results = vector_results.sort_by([("_relevance_score", "descending")])
+        vector_results = self._sort_by_relevance_score(vector_results)
         return vector_results
 
     def rerank_fts(self, query: str, fts_results: pa.Table):
         fts_results = self._rerank(fts_results, query)
         if self.score == "relevance":
             fts_results = fts_results.drop_columns(["_score"])
-        fts_results = fts_results.sort_by([("_relevance_score", "descending")])
+        fts_results = self._sort_by_relevance_score(fts_results)
         return fts_results
 
     @cached_property
@@ -136,7 +143,7 @@ class OpenaiReranker(Reranker):
         )  # TODO: force version or handle versions < 1.0
         if os.environ.get("OPENAI_API_KEY") is None and self.api_key is None:
             raise ValueError(
-                "OPENAI_API_KEY not set. Either set it in your environment or \
-                pass it as `api_key` argument to the CohereReranker."
+                "OPENAI_API_KEY not set. Either set it in your environment or "
+                "pass it as `api_key` argument to the OpenaiReranker."
             )
         return openai.OpenAI(api_key=self.api_key or os.environ.get("OPENAI_API_KEY"))

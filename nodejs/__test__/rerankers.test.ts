@@ -3,10 +3,19 @@
 
 import { execFileSync, spawn } from "node:child_process";
 import * as path from "node:path";
-import { Field, Float64, RecordBatch, Schema } from "apache-arrow";
+import {
+  Field,
+  Float64,
+  RecordBatch,
+  Schema,
+  Type,
+  tableFromArrays,
+} from "apache-arrow";
 import * as tmp from "tmp";
 import { Connection, Index, Table, connect, makeArrowTable } from "../lancedb";
 import { RRFReranker } from "../lancedb/rerankers";
+import { sanitizeTable } from "../lancedb/sanitize";
+import { latestArrow } from "./arrow_versions";
 
 it("reranks record batches created by an ESM Arrow import", () => {
   const script = `
@@ -37,6 +46,111 @@ assert.ok(Math.abs(oneSideScores[1] - 1 / 62) < 1e-8);
   });
 });
 
+describe("multi-vector RRF", () => {
+  const ranking = (...ids: bigint[]) =>
+    tableFromArrays({ _rowid: new BigUint64Array(ids) });
+
+  // View types were introduced in Arrow JS 21.
+  ("Utf8View" in Type ? it : it.skip)(
+    "materializes view columns consistently for tables and record batches",
+    async () => {
+      const views = (ids: bigint[]) =>
+        sanitizeTable(
+          new latestArrow.Table({
+            _rowid: latestArrow.vectorFromArray(ids, new latestArrow.Uint64()),
+            text: latestArrow.vectorFromArray(
+              ids.map(String),
+              new latestArrow.Utf8View(),
+            ),
+            bytes: latestArrow.vectorFromArray(
+              ids.map((id) => Uint8Array.of(Number(id))),
+              new latestArrow.BinaryView(),
+            ),
+          }),
+        );
+      const first = views([3n, 1n]);
+      const second = views([1n, 2n]);
+      const reranker = await RRFReranker.create();
+      for (const left of [first, first.batches[0]]) {
+        for (const right of [second, second.batches[0]]) {
+          const result = await reranker.rerankMultivector([left, right]);
+          expect(
+            result.schema.fields.map((f) => [f.name, f.type.toString()]),
+          ).toEqual([
+            ["_rowid", "Uint64"],
+            ["text", "Utf8"],
+            ["bytes", "Binary"],
+            ["_relevance_score", "Float32"],
+          ]);
+          expect(result.getChild("_rowid")?.toArray()).toEqual(
+            new BigUint64Array([1n, 3n, 2n]),
+          );
+          expect(result.getChild("text")?.toArray()).toEqual(["1", "3", "2"]);
+          expect(result.getChild("bytes")?.toArray()).toEqual([
+            Uint8Array.of(1),
+            Uint8Array.of(3),
+            Uint8Array.of(2),
+          ]);
+          expect(result.getChild("_relevance_score")?.toArray()).toEqual(
+            new Float32Array([1 / 62 + 1 / 61, 1 / 61, 1 / 62]),
+          );
+        }
+      }
+    },
+  );
+
+  it("rejects mismatched fields across tables and record batches", async () => {
+    const reranker = await RRFReranker.create();
+    const extra = tableFromArrays({
+      _rowid: new BigUint64Array([1n]),
+      value: [0],
+    });
+    await expect(
+      reranker.rerankMultivector([ranking(1n), extra.batches[0]]),
+    ).rejects.toThrow(/different fields/);
+  });
+
+  it("keeps ranks across Arrow batches and counts only the first hit per list", async () => {
+    const high = 9007199254740993n;
+    const first = ranking(high, high).concat(ranking(2n));
+    const second = ranking(2n, high).batches[0];
+    const third = ranking(2n);
+    const reranker = await RRFReranker.create(1);
+    const fused = await reranker.rerankMultivector([first, second, third]);
+    expect(Array.from(fused.getChild("_rowid")?.toArray() ?? [])).toEqual([
+      2n,
+      high,
+    ]);
+    expect(fused.getChild("_relevance_score")?.toArray()).toEqual(
+      new Float32Array([1 / 4 + 1 / 2 + 1 / 2, 1 / 2 + 1 / 3]),
+    );
+    const all = await reranker.rerankMultivector([first, second, third], {
+      deduplicate: false,
+    });
+    expect(Array.from(all.getChild("_rowid")?.toArray() ?? [])).toEqual([
+      2n,
+      2n,
+      2n,
+      high,
+      high,
+      high,
+    ]);
+  });
+
+  it("returns a scored empty batch and rejects missing inputs or row IDs", async () => {
+    const reranker = await RRFReranker.create();
+    const empty = await reranker.rerankMultivector([ranking()]);
+    expect(empty.numRows).toBe(0);
+    expect(empty.getChild("_relevance_score")).not.toBeNull();
+    await expect(reranker.rerankMultivector([])).rejects.toThrow(
+      /at least one/,
+    );
+    await expect(
+      reranker.rerankMultivector([tableFromArrays({ id: [1] })]),
+    ).rejects.toThrow(/_rowid/);
+  });
+});
+
 describe("rerankers", function () {
   let tmpDir: tmp.DirResult;
   let conn: Connection;
@@ -53,6 +167,36 @@ describe("rerankers", function () {
       config: Index.fts(),
       replace: true,
     });
+  });
+
+  it("fuses independent vector searches by row ID", async () => {
+    await table.add([{ vector: [0.15, 0.15], text: "both" }]);
+    const lists = await Promise.all(
+      [0.1, 0.2].map((v) =>
+        table.vectorSearch([v, v]).withRowId().limit(2).toArrow(),
+      ),
+    );
+    const reranker = await RRFReranker.create();
+    const result = await reranker.rerankMultivector(lists);
+    expect(result.getChild("text")?.toArray()).toEqual(["both", "dog", "cat"]);
+    expect(result.getChild("_relevance_score")?.toArray()).toEqual(
+      new Float32Array([2 / 62, 1 / 61, 1 / 61]),
+    );
+  });
+
+  it("accepts a filtered search with no hits alongside a nonempty search", async () => {
+    const empty = await table
+      .vectorSearch([0.2, 0.2])
+      .where("text = 'missing'")
+      .withRowId()
+      .toArrow();
+    const hits = await table.vectorSearch([0.1, 0.1]).withRowId().toArrow();
+    const reranker = await RRFReranker.create();
+    const result = await reranker.rerankMultivector([empty, hits]);
+    expect(result.getChild("text")?.toArray()).toEqual(["dog", "cat"]);
+    expect(result.getChild("_relevance_score")?.toArray()).toEqual(
+      new Float32Array([1 / 61, 1 / 62]),
+    );
   });
 
   it("will query with the custom reranker", async function () {
@@ -108,6 +252,19 @@ describe("rerankers", function () {
     expect(result).toHaveLength(2);
   });
 
+  it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY, 1e40, 1e-50])(
+    "rejects invalid RRF k %p",
+    async (k) => {
+      await expect(RRFReranker.create(k)).rejects.toThrow(
+        "RRF Reranker k must be a finite number greater than 0",
+      );
+    },
+  );
+
+  it.each([undefined, 1])("creates an RRF reranker with k %p", async (k) => {
+    await expect(RRFReranker.create(k)).resolves.toBeInstanceOf(RRFReranker);
+  });
+
   it("returns one-based RRF scores and the declared vector query schema", async function () {
     const query = table
       .vectorSearch([0.1, 0.1])
@@ -127,6 +284,85 @@ describe("rerankers", function () {
     const scores = result.getChild("_relevance_score")?.toArray();
     expect(scores?.[0]).toBeCloseTo(1 / 61, 8);
     expect(scores?.[1]).toBeCloseTo(1 / 62, 8);
+  });
+
+  it("reranks full-text results with the built-in RRF reranker", async () => {
+    const query = table
+      .query()
+      .fullTextSearch("dog")
+      .select(["text"])
+      .rerank(await RRFReranker.create());
+    const schema = await query.outputSchema();
+    const result = await query.toArrow();
+
+    expect(result.schema.fields).toEqual(schema.fields);
+    expect(schema.fields.map((field) => field.name)).toEqual([
+      "text",
+      "_score",
+      "_relevance_score",
+    ]);
+    expect(result.getChild("text")?.toArray()).toEqual(["dog"]);
+    expect(result.getChild("_relevance_score")?.get(0)).toBeCloseTo(1 / 61, 8);
+  });
+
+  it("dispatches only to the full-text callback with the original query and scores", async () => {
+    const declared = new Schema([
+      new Field("_relevance_score", new Float64(), false),
+    ]);
+    const rerankFts = jest.fn(async (query: string, results: RecordBatch) => {
+      expect(query).toBe("dog");
+      expect(results.getChild("text")?.toArray()).toEqual(["dog"]);
+      expect(results.getChild("_score")?.length).toBe(1);
+      return makeArrowTable(
+        // biome-ignore lint/style/useNamingConvention: this is the lance field name
+        [{ _relevance_score: 0.75 }],
+        { schema: declared },
+      ).batches[0];
+    });
+    const rerankHybrid = jest.fn(async () => {
+      throw new Error("unexpected hybrid callback");
+    });
+    const query = table
+      .query()
+      .fullTextSearch("dog")
+      .select(["text"])
+      .rerank({ rerankFts, rerankHybrid, outputSchema: () => declared });
+
+    expect((await query.outputSchema()).fields).toEqual(declared.fields);
+    expect(rerankFts).not.toHaveBeenCalled();
+    const result = await query.toArrow();
+    expect(result.getChild("_relevance_score")?.toArray()).toEqual(
+      new Float64Array([0.75]),
+    );
+    expect(rerankFts).toHaveBeenCalledTimes(1);
+    expect(rerankHybrid).not.toHaveBeenCalled();
+  });
+
+  it("preserves the reranked schema for an empty full-text result", async () => {
+    const query = table
+      .query()
+      .fullTextSearch("absent")
+      .rerank(await RRFReranker.create());
+    const schema = await query.outputSchema();
+    const result = await query.toArrow();
+    expect(result.numRows).toBe(0);
+    expect(result.schema.fields).toEqual(schema.fields);
+    expect(schema.fields.map((field) => field.name)).toContain(
+      "_relevance_score",
+    );
+  });
+
+  it("validates the full-text search and reranker before attaching callbacks", async () => {
+    const reranker = await RRFReranker.create();
+    expect(() => table.query().rerank(reranker)).toThrow(
+      "call fullTextSearch or nearestToText before rerank",
+    );
+    expect(() =>
+      table
+        .query()
+        .fullTextSearch("dog")
+        .rerank({ rerankHybrid: reranker.rerankHybrid.bind(reranker) }),
+    ).toThrow("The reranker must implement rerankFts for full-text search");
   });
 
   it("preserves the reranked schema for an empty vector result", async function () {

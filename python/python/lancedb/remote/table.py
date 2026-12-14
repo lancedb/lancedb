@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta
 import deprecation
 import logging
-from functools import cached_property, wraps
+from functools import wraps
 import os
 from typing import (
     TYPE_CHECKING,
@@ -64,21 +64,18 @@ from lancedb.table import (
     IndexConfigType,
     _legacy_create_index_params,
     _maybe_add_fts_error_note,
+    _normalize_index_names,
 )
 import pyarrow as pa
 
-from lancedb.common import DATA, VEC, VECTOR_COLUMN_NAME
+from lancedb.common import DATA, VECTOR_COLUMN_NAME
 from lancedb._blob import validate_blob_mode
 from lancedb.merge import LanceMergeInsertBuilder
-from lancedb.embeddings import EmbeddingFunctionRegistry
 from lancedb.table import _normalize_progress
 
 from ..query import (
-    FullTextOperator,
     AnalyzePlanDistributedMetrics,
     DocumentGranularity,
-    FullTextQuery,
-    LanceQueryBuilder,
     LanceTakeQueryBuilder,
 )
 from ..table import (
@@ -95,7 +92,6 @@ from ..table import (
     Tags,
 )
 from ..types import AddMode, BaseTokenizerType, ScalarIndexType
-from ..util import infer_vector_column_name
 
 if TYPE_CHECKING:
     import lance
@@ -276,7 +272,7 @@ class RemoteTable(Table):
         handle._checkout_version = version
         return handle
 
-    @cached_property
+    @property
     def embedding_functions(self) -> Dict[str, EmbeddingFunctionConfig]:
         """
         Get the embedding functions for the table
@@ -287,9 +283,7 @@ class RemoteTable(Table):
             A mapping of the vector column to the embedding function
             or empty dict if not configured.
         """
-        return EmbeddingFunctionRegistry.get_instance().parse_functions(
-            self.schema.metadata
-        )
+        return self._get_embedding_functions()
 
     def list_versions(self):
         """List all versions of the table"""
@@ -308,7 +302,13 @@ class RemoteTable(Table):
         async_delta = LOOP.run(self._table.delta(from_version, to_version))
         return TableDelta(async_delta._inner)
 
-    def to_arrow(self, *, blob_mode: BlobMode = "lazy") -> pa.Table:
+    def to_arrow(
+        self,
+        *,
+        blob_mode: BlobMode = "lazy",
+        filter: str | Expr | None = None,
+        columns: list[str] | None = None,
+    ) -> pa.Table:
         """to_arrow() is not supported in LanceDB Enterprise."""
         validate_blob_mode(blob_mode)
         raise NotImplementedError(
@@ -317,7 +317,14 @@ class RemoteTable(Table):
             "table.search().to_arrow() to materialize them."
         )
 
-    def to_pandas(self, blob_mode: BlobMode = "lazy", **kwargs):
+    def to_pandas(
+        self,
+        blob_mode: BlobMode = "lazy",
+        *,
+        filter: str | Expr | None = None,
+        columns: list[str] | None = None,
+        **kwargs,
+    ):
         """to_pandas() is not supported in LanceDB Enterprise."""
         validate_blob_mode(blob_mode)
         raise NotImplementedError(
@@ -496,7 +503,13 @@ class RemoteTable(Table):
                 "writer_heap_size was only supported by the removed "
                 "Tantivy-based FTS implementation."
             )
-        if not isinstance(field_names, str):
+        if (
+            isinstance(field_names, list)
+            and len(field_names) == 1
+            and isinstance(field_names[0], str)
+        ):
+            field_names = field_names[0]
+        elif not isinstance(field_names, str):
             raise ValueError(
                 "Native FTS indexes can only be created on a single field "
                 "at a time. To search over multiple text fields, create a "
@@ -560,6 +573,7 @@ class RemoteTable(Table):
         name: Optional[str] = ...,
         exist_ok: bool = ...,
         train: bool = ...,
+        progress: Optional[Callable[[dict[str, Any]], None]] = ...,
     ) -> None: ...
 
     # Legacy API overload (deprecated)
@@ -587,6 +601,7 @@ class RemoteTable(Table):
         exist_ok: bool = ...,
         train: bool = ...,
         target_partition_size: Optional[int] = ...,
+        progress: Optional[Callable[[dict[str, Any]], None]] = ...,
     ) -> None: ...
 
     def create_index(
@@ -619,6 +634,7 @@ class RemoteTable(Table):
         exist_ok: bool = False,
         train: bool = True,
         target_partition_size: Optional[int] = None,
+        progress: Optional[Callable[[dict[str, Any]], None]] = None,
     ):
         """Create an index on a column.
 
@@ -646,6 +662,9 @@ class RemoteTable(Table):
             Custom name for the index.
         train : bool, default True
             Whether to train the index with existing data.
+        progress : callable, optional
+            For LanceDB Embedded tables. On Enterprise, track a build through
+            ``create_index_async()`` and ``job.wait(progress=...)``.
 
         Examples
         --------
@@ -733,6 +752,7 @@ class RemoteTable(Table):
                 wait_timeout=wait_timeout,
                 name=name,
                 train=train,
+                progress=progress,
             )
         )
 
@@ -842,122 +862,6 @@ class RemoteTable(Table):
 
     def open_write(self, write_id: str) -> StagedWrite:
         return StagedWrite(LOOP.run(self._table.open_write(write_id)))
-
-    def search(
-        self,
-        query: Union[VEC, str, os.PathLike[str]] = None,
-        vector_column_name: Optional[str] = None,
-        query_type="auto",
-        ordering_field_name: Optional[str] = None,
-        fts_columns: Optional[Union[str, List[str]]] = None,
-        fast_search: Optional[bool] = None,
-        *,
-        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
-    ) -> LanceQueryBuilder:
-        """Create a search query to find the nearest neighbors
-        of the given query vector. We currently support
-        [vector search](https://lancedb.com/docs/search/vector-search/)
-
-        All query options are defined in
-        [LanceVectorQueryBuilder][lancedb.query.LanceVectorQueryBuilder].
-
-        Examples
-        --------
-        >>> import lancedb
-        >>> db = lancedb.connect("db://...", api_key="...", # doctest: +SKIP
-        ...                      region="...") # doctest: +SKIP
-        >>> data = [
-        ...    {"original_width": 100, "caption": "bar", "vector": [0.1, 2.3, 4.5]},
-        ...    {"original_width": 2000, "caption": "foo",  "vector": [0.5, 3.4, 1.3]},
-        ...    {"original_width": 3000, "caption": "test", "vector": [0.3, 6.2, 2.6]}
-        ... ]
-        >>> table = db.create_table("my_table", data) # doctest: +SKIP
-        >>> query = [0.4, 1.4, 2.4]
-        >>> (table.search(query) # doctest: +SKIP
-        ...     .where("original_width > 1000", prefilter=True) # doctest: +SKIP
-        ...     .select(["caption", "original_width"]) # doctest: +SKIP
-        ...     .limit(2) # doctest: +SKIP
-        ...     .to_pandas()) # doctest: +SKIP
-          caption  original_width           vector  _distance # doctest: +SKIP
-        0     foo            2000  [0.5, 3.4, 1.3]   5.220000 # doctest: +SKIP
-        1    test            3000  [0.3, 6.2, 2.6]  23.089996 # doctest: +SKIP
-
-        Parameters
-        ----------
-        query: list/np.ndarray/str/PIL.Image.Image, default None
-            The targeted vector to search for.
-
-            - *default None*.
-            Acceptable types are: list, np.ndarray, PIL.Image.Image
-            Use a path object with `query_type="vector"` when the embedding
-            function supports image files.
-
-        vector_column_name: str, optional
-            The name of the vector column to search.
-
-            - If not specified then the vector column is inferred from
-            the table schema
-
-            - If the table has multiple vector columns and the query needs a
-            vector column, specify *vector_column_name* to resolve ambiguity.
-
-        query_type: str, default "auto"
-            The type of search: "auto", "vector", "fts", or "hybrid".
-            With "auto", a string query uses full-text search if no vector
-            column has an embedding function. Otherwise, it uses the embedding
-            function for the inferred or specified vector column, when available.
-
-        fast_search: bool, optional
-            Skip a flat search of unindexed data. This may improve
-            search performance but search results will not include unindexed data.
-
-            Pass ``False`` to include unindexed data. The default, ``None``,
-            uses the server's fast search setting.
-
-        operator: "AND" or "OR", optional
-            Combine terms in a string full-text query; the default is OR.
-            Use ``query_type="fts"`` when the table also has embeddings.
-
-        Returns
-        -------
-        LanceQueryBuilder
-            A query builder object representing the query.
-            Once executed, the query returns
-
-            - selected columns
-
-            - the vector
-
-            - and also the "_distance" column which is the distance between the query
-            vector and the returned vector.
-        """
-        if isinstance(query, FullTextQuery):
-            query_type = "fts"
-        if (
-            vector_column_name is None
-            and query_type != "fts"
-            and not (query is None and query_type != "hybrid")
-        ):
-            schema = self.schema
-        else:
-            schema = None
-        vector_column_name = infer_vector_column_name(
-            schema=schema,
-            query_type=query_type,
-            query=query,
-            vector_column_name=vector_column_name,
-        )
-
-        return LanceQueryBuilder.create(
-            self,
-            query,
-            query_type,
-            vector_column_name=vector_column_name,
-            ordering_field_name=ordering_field_name,
-            fts_columns=fts_columns or [],
-            fast_search=fast_search,
-            operator=operator,
-        )
 
     def _execute_query(
         self,
@@ -1263,6 +1167,7 @@ class RemoteTable(Table):
         total_cpu_millis: Optional[int] = None,
         total_memory_bytes: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
+        output_group: bool = False,
     ) -> AddColumnsResult:
         return LOOP.run(
             self._table.add_columns(
@@ -1273,6 +1178,7 @@ class RemoteTable(Table):
                 total_cpu_millis=total_cpu_millis,
                 total_memory_bytes=total_memory_bytes,
                 total_gpu_count=total_gpu_count,
+                output_group=output_group,
             )
         )
 
@@ -1649,8 +1555,11 @@ class RemoteTable(Table):
         )
 
     def wait_for_index(
-        self, index_names: Iterable[str], timeout: timedelta = timedelta(seconds=300)
+        self,
+        index_names: Union[str, Iterable[str]],
+        timeout: timedelta = timedelta(seconds=300),
     ):
+        index_names = _normalize_index_names(index_names)
         return LOOP.run(self._table.wait_for_index(index_names, timeout))
 
     def stats(self):

@@ -3,7 +3,7 @@
 
 
 from functools import cached_property
-from typing import List, Union
+from typing import List, Optional, Union
 
 import numpy as np
 import pyarrow as pa
@@ -125,21 +125,27 @@ class ImageBindEmbeddings(EmbeddingFunction):
 
     def compute_source_embeddings(
         self, source: Union[IMAGES, AUDIO], *args, **kwargs
-    ) -> List[np.array]:
+    ) -> List[Optional[np.ndarray]]:
         """
         Get the embeddings for the given sourcefield column in the pydantic model.
+        Null rows get a null embedding.
         """
         source = self.sanitize_input(source)
-        embeddings = []
-        if source[0].endswith(self._audio_extensions):
-            embeddings.extend(self.generate_audio_embeddings(source))
-            return embeddings
-        elif source[0].endswith(self._image_extensions):
-            embeddings.extend(self.generate_image_embeddings(source))
-            return embeddings
+        valid = [value for value in source if value is not None]
+        if not valid:
+            return [None] * len(source)
+
+        if valid[0].endswith(self._audio_extensions):
+            embeddings = self.generate_audio_embeddings(valid)
+        elif valid[0].endswith(self._image_extensions):
+            embeddings = self.generate_image_embeddings(valid)
         else:
-            embeddings.extend(self.generate_text_embeddings(source))
-            return embeddings
+            embeddings = self.generate_text_embeddings(valid)
+
+        # The generate_* methods squeeze the result, so a single row comes back
+        # as one flat vector.
+        rows = iter(embeddings.reshape(len(valid), -1))
+        return [None if value is None else next(rows) for value in source]
 
     def sanitize_input(
         self, input: Union[IMAGES, AUDIO]

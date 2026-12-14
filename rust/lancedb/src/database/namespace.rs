@@ -366,12 +366,9 @@ impl Database for LanceNamespaceDatabase {
                     ..Default::default()
                 };
                 let describe_result = self.namespace.describe_table(describe_request).await;
-                // A table that was only declared has no data on storage yet, so
-                // fall through and create it instead of trying to open it.
-                let is_realized = describe_result
-                    .as_ref()
-                    .is_ok_and(|r| r.is_only_declared != Some(true));
-                if is_realized {
+                if let Ok(desc) = describe_result
+                    && desc.is_only_declared != Some(true)
+                {
                     let CreateTableMode::ExistOk(callback) =
                         std::mem::replace(&mut request.mode, CreateTableMode::Create)
                     else {
@@ -387,7 +384,22 @@ impl Database for LanceNamespaceDatabase {
                         managed_versioning: None,
                     };
                     let req = (callback)(req);
-                    let table = self.open_table(req).await?;
+                    let table_uri = desc.location.as_deref().unwrap_or("");
+                    let storage_options = desc
+                        .storage_options
+                        .as_ref()
+                        .or(Some(&self.storage_options));
+                    let exist_ok_grants = crate::database::exist_ok_base_store_params(
+                        table_uri,
+                        storage_options,
+                        request.write_options.lance_write_params.as_ref(),
+                    );
+                    let table = if exist_ok_grants.is_empty() {
+                        self.open_table(req).await?
+                    } else {
+                        self.open_table_with_base_store_params(req, exist_ok_grants)
+                            .await?
+                    };
                     let table_schema = table.schema().await?;
                     let table_lance_schema = lance_core::datatypes::Schema::try_from(
                         table_schema.as_ref(),
@@ -533,13 +545,22 @@ impl Database for LanceNamespaceDatabase {
             ));
         }
 
+        let location = NativeTable::canonicalize_namespace_table_uri(&location);
+
         // Set up commit handler when managed_versioning is enabled
         if managed_versioning == Some(true) {
-            let external_store = LanceNamespaceExternalManifestStore::for_table_uri(
+            let registry = self
+                .session
+                .as_ref()
+                .map(|s| s.store_registry())
+                .unwrap_or_default();
+            let table_root =
+                lance_io::object_store::ObjectStore::extract_path_from_uri(registry, &location)?;
+            let external_store = LanceNamespaceExternalManifestStore::new(
                 self.namespace.clone(),
                 table_id.clone(),
-                &location,
-            )?;
+                table_root,
+            );
             let commit_handler: Arc<dyn CommitHandler> = Arc::new(ExternalManifestCommitHandler {
                 external_manifest_store: Arc::new(external_store),
             });
@@ -567,7 +588,27 @@ impl Database for LanceNamespaceDatabase {
     }
 
     async fn open_table(&self, request: OpenTableRequest) -> Result<Arc<dyn BaseTable>> {
-        let native_table = NativeTable::open_from_namespace(
+        self.open_table_with_base_store_params(request, HashMap::new())
+            .await
+    }
+
+    async fn open_table_with_base_store_params(
+        &self,
+        request: OpenTableRequest,
+        base_store_params: HashMap<String, ObjectStoreParams>,
+    ) -> Result<Arc<dyn BaseTable>> {
+        self.open_table_at_snapshot(request, base_store_params, None, None)
+            .await
+    }
+
+    async fn open_table_at_snapshot(
+        &self,
+        request: OpenTableRequest,
+        base_store_params: HashMap<String, ObjectStoreParams>,
+        branch: Option<String>,
+        version: Option<u64>,
+    ) -> Result<Arc<dyn BaseTable>> {
+        let native_table = NativeTable::open_from_namespace_at_snapshot_with_base_store_params(
             self.namespace.clone(),
             &request.name,
             request.namespace_path.clone(),
@@ -576,6 +617,9 @@ impl Database for LanceNamespaceDatabase {
             self.read_consistency_interval,
             self.pushdown_operations.clone(),
             self.session.clone(),
+            branch.as_deref(),
+            version,
+            base_store_params,
         )
         .await?
         .with_freshness(self.table_freshness(&request.namespace_path, &request.name));
@@ -599,7 +643,10 @@ impl Database for LanceNamespaceDatabase {
         let mut cur_table_id = cur_namespace_path.to_vec();
         cur_table_id.push(cur_name.to_string());
 
-        let new_namespace_id = if new_namespace_path.is_empty() {
+        // An omitted `new_namespace_id` keeps the table in its current
+        // namespace per the Lance Namespace spec, whereas `Some(vec![])`
+        // explicitly moves it to the root namespace.
+        let new_namespace_id = if new_namespace_path == cur_namespace_path {
             None
         } else {
             Some(new_namespace_path.to_vec())
@@ -2149,6 +2196,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_namespace_rename_table_from_child_to_root() {
+        let tmp_dir = tempdir().unwrap();
+        let mut properties = HashMap::new();
+        properties.insert(
+            "root".to_string(),
+            tmp_dir.path().to_str().unwrap().to_string(),
+        );
+        properties.insert("manifest_enabled".to_string(), "true".to_string());
+        properties.insert("dir_listing_enabled".to_string(), "false".to_string());
+        let conn = connect_namespace("dir", properties)
+            .execute()
+            .await
+            .expect("Failed to connect to namespace");
+
+        conn.create_namespace(CreateNamespaceRequest {
+            id: Some(vec!["test_ns".into()]),
+            ..Default::default()
+        })
+        .await
+        .expect("Failed to create namespace");
+
+        conn.create_table("src", create_test_data())
+            .namespace(vec!["test_ns".into()])
+            .execute()
+            .await
+            .expect("Failed to create table");
+
+        // Move table from child namespace ["test_ns"] to root namespace [].
+        conn.rename_table("src", "dst", &["test_ns".into()], &[])
+            .await
+            .expect("Failed to rename table from child namespace to root");
+
+        let root_tables = conn.table_names().execute().await.unwrap();
+        assert_eq!(root_tables, vec!["dst".to_string()]);
+        let child_tables = conn
+            .table_names()
+            .namespace(vec!["test_ns".into()])
+            .execute()
+            .await
+            .unwrap();
+        assert!(
+            child_tables.is_empty(),
+            "expected table to leave child namespace, found: {child_tables:?}"
+        );
+        let root_table = conn
+            .open_table("dst")
+            .execute()
+            .await
+            .expect("moved table should open in root namespace");
+        assert_eq!(root_table.count_rows(None).await.unwrap(), 5);
+
+        // Moving back from root [] to child ["test_ns"] and renaming in place still work.
+        conn.rename_table("dst", "moved_back", &[], &["test_ns".into()])
+            .await
+            .expect("Failed to move table back to child namespace");
+        conn.rename_table(
+            "moved_back",
+            "final_name",
+            &["test_ns".into()],
+            &["test_ns".into()],
+        )
+        .await
+        .expect("Failed to rename table in place within child namespace");
+        assert!(conn.table_names().execute().await.unwrap().is_empty());
+        assert_eq!(
+            conn.table_names()
+                .namespace(vec!["test_ns".into()])
+                .execute()
+                .await
+                .unwrap(),
+            vec!["final_name".to_string()]
+        );
+    }
+
+    #[tokio::test]
     async fn test_namespace_create_table_exist_ok_after_declare_only() {
         let tmp_dir = tempdir().unwrap();
         let mut properties = HashMap::new();
@@ -2228,5 +2350,603 @@ mod tests {
         assert!(table_names.contains(&"table1".to_string()));
         assert!(table_names.contains(&"table2".to_string()));
         assert_eq!(table_names.len(), 2);
+    }
+
+    #[derive(Debug)]
+    struct StaticLocationNamespace {
+        location: String,
+        managed_version: Option<lance_namespace::models::TableVersion>,
+    }
+
+    #[async_trait]
+    impl LanceNamespace for StaticLocationNamespace {
+        fn namespace_id(&self) -> String {
+            "static-location".into()
+        }
+
+        async fn describe_table(
+            &self,
+            _request: DescribeTableRequest,
+        ) -> lance_core::Result<lance_namespace::models::DescribeTableResponse> {
+            Ok(lance_namespace::models::DescribeTableResponse {
+                location: Some(self.location.clone()),
+                managed_versioning: self.managed_version.is_some().then_some(true),
+                ..Default::default()
+            })
+        }
+
+        async fn declare_table(
+            &self,
+            _request: DeclareTableRequest,
+        ) -> lance_core::Result<lance_namespace::models::DeclareTableResponse> {
+            Ok(lance_namespace::models::DeclareTableResponse {
+                location: Some(self.location.clone()),
+                managed_versioning: self.managed_version.is_some().then_some(true),
+                ..Default::default()
+            })
+        }
+
+        async fn list_table_versions(
+            &self,
+            _request: lance_namespace::models::ListTableVersionsRequest,
+        ) -> lance_core::Result<lance_namespace::models::ListTableVersionsResponse> {
+            Ok(lance_namespace::models::ListTableVersionsResponse {
+                versions: self.managed_version.clone().into_iter().collect(),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_namespace_open_registered_local_branch_preserves_suffix() {
+        let tmp_dir = tempdir().unwrap();
+        let db = crate::connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![0, 1]))]).unwrap();
+        let table = db.create_table("t", batch).execute().await.unwrap();
+        table.create_branch("exp", 1u64).await.unwrap();
+
+        let branch_dir = tmp_dir.path().join("t.lance").join("tree").join("exp");
+        assert!(branch_dir.is_dir());
+        let plain_branch_path = branch_dir.to_str().unwrap().to_string();
+        let file_url_with_slash = format!(
+            "{}/",
+            url::Url::from_file_path(&branch_dir)
+                .unwrap()
+                .as_str()
+                .trim_end_matches('/')
+        );
+
+        let parent_table_uri = tmp_dir.path().join("t.lance").to_str().unwrap().to_string();
+        for location in [plain_branch_path, file_url_with_slash] {
+            let ns = Arc::new(StaticLocationNamespace {
+                location,
+                managed_version: None,
+            });
+            let db = LanceNamespaceDatabase::from_namespace_client(
+                ns,
+                "static-branch".into(),
+                HashMap::new(),
+                HashMap::new(),
+                None,
+                None,
+                HashSet::new(),
+            );
+            // Direct `<table>/tree/<branch>` opens in Lance v16 require granting
+            // the parent table prefix to read inherited base data.
+            let opened = db
+                .open_table_with_base_store_params(
+                    OpenTableRequest {
+                        name: "exp".into(),
+                        namespace_path: vec![],
+                        index_cache_size: None,
+                        lance_read_params: None,
+                        location: None,
+                        namespace_client: None,
+                        managed_versioning: None,
+                    },
+                    HashMap::from([(parent_table_uri.clone(), ObjectStoreParams::default())]),
+                )
+                .await
+                .expect("registered local branch should open without trailing-slash mismatch");
+            let req = crate::table::AnyQuery::Query(crate::query::QueryRequest::default());
+            let batches: Vec<RecordBatch> = opened
+                .query(&req, crate::query::QueryExecutionOptions::default())
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let ids: Vec<i32> = batches
+                .iter()
+                .flat_map(|b| {
+                    b.column_by_name("id")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            assert_eq!(ids, vec![0, 1]);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_namespace_open_managed_table_uses_session_store_registry() {
+        use lance_io::object_store::ObjectStoreRegistry;
+
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        let mem_provider = registry
+            .get_provider("memory")
+            .expect("default registry should have memory provider");
+        registry.insert("custom-managed", mem_provider);
+        let session = Arc::new(lance::session::Session::new(
+            1024 * 1024,
+            1024 * 1024,
+            registry,
+        ));
+
+        let table_uri = "custom-managed://bucket/events.lance";
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![10, 20]))],
+        )
+        .unwrap();
+        let write_params = lance::dataset::WriteParams {
+            session: Some(session.clone()),
+            ..Default::default()
+        };
+        let reader = arrow_array::RecordBatchIterator::new(vec![Ok(batch)], schema);
+        let written = lance::Dataset::write(reader, table_uri, Some(write_params))
+            .await
+            .unwrap();
+        let version = written.version().version;
+        let manifest_path = written.manifest_location().path.to_string();
+
+        let ns = Arc::new(StaticLocationNamespace {
+            location: table_uri.to_string(),
+            managed_version: Some(lance_namespace::models::TableVersion::new(
+                version as i64,
+                manifest_path,
+            )),
+        });
+        let db = LanceNamespaceDatabase::from_namespace_client(
+            ns,
+            "static-managed".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            Some(session),
+            HashSet::new(),
+        );
+        let opened = db
+            .open_table(OpenTableRequest {
+                name: "events".into(),
+                namespace_path: vec![],
+                index_cache_size: None,
+                lance_read_params: None,
+                location: None,
+                namespace_client: None,
+                managed_versioning: None,
+            })
+            .await
+            .expect("managed table with custom session scheme must open via session registry");
+        assert_eq!(opened.count_rows(None).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_namespace_open_managed_table_rejects_mismatched_branch() {
+        let tmp_dir = tempdir().unwrap();
+        let db = crate::connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch1 =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1]))])
+                .unwrap();
+        let table = db.create_table("items", batch1).execute().await.unwrap();
+        table.create_branch("exp", 1u64).await.unwrap();
+        let exp_table = table.checkout_branch("exp", None).await.unwrap();
+        let batch2 =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![2]))]).unwrap();
+        exp_table.add(batch2).execute().await.unwrap();
+
+        let exp_dataset = exp_table.as_native().unwrap().dataset.get().await.unwrap();
+        assert_eq!(exp_dataset.manifest().branch.as_deref(), Some("exp"));
+        let exp_version = exp_dataset.version().version;
+        let exp_manifest_path = exp_dataset.manifest_location().path.to_string();
+
+        let ns = Arc::new(StaticLocationNamespace {
+            location: tmp_dir
+                .path()
+                .join("items.lance")
+                .join("tree")
+                .join("exp")
+                .to_str()
+                .unwrap()
+                .to_string(),
+            managed_version: Some(lance_namespace::models::TableVersion::new(
+                exp_version as i64,
+                exp_manifest_path,
+            )),
+        });
+        let ns_db = LanceNamespaceDatabase::from_namespace_client(
+            ns,
+            "static-managed-branch-mismatch".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+        let parent_table_uri = tmp_dir
+            .path()
+            .join("items.lance")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let Err(err) = ns_db
+            .open_table_with_base_store_params(
+                OpenTableRequest {
+                    name: "items".into(),
+                    namespace_path: vec![],
+                    index_cache_size: None,
+                    lance_read_params: None,
+                    location: None,
+                    namespace_client: None,
+                    managed_versioning: None,
+                },
+                HashMap::from([(parent_table_uri, ObjectStoreParams::default())]),
+            )
+            .await
+        else {
+            panic!("managed table default open must reject manifest belonging to another branch")
+        };
+        assert!(
+            err.to_string()
+                .contains("open of branch 'main' resolved a manifest belonging to branch 'exp'"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_namespace_create_percent_encoded_query_path_enforces_atomic_initial_version() {
+        use crate::database::listing_staging::test_hooks;
+        use tokio::sync::Notify;
+
+        let tmp_dir = tempdir().unwrap();
+        let parent_dir = tmp_dir.path().join("data?set");
+        std::fs::create_dir_all(&parent_dir).unwrap();
+
+        // Pause a V2-named namespace create inside `AtomicInitialVersionCommitHandler`
+        // on a `%3F` file URL while a concurrent V1-named Lance writer commits
+        // `1.manifest`. If the atomic initial-version handler were skipped, the
+        // pause hook would never fire and V2 would publish a duplicate logical v1.
+        let conflict_dir = parent_dir.join("conflict.lance");
+        let conflict_file_url = url::Url::from_file_path(&conflict_dir).unwrap().to_string();
+        assert!(
+            conflict_file_url.contains("data%3Fset"),
+            "expected percent-encoded %3F in file URL: {conflict_file_url}"
+        );
+
+        let ns = Arc::new(StaticLocationNamespace {
+            location: conflict_file_url.clone(),
+            managed_version: None,
+        });
+        let ns_db = Arc::new(LanceNamespaceDatabase::from_namespace_client(
+            ns,
+            "static-percent-query".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        ));
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![10, 20]))],
+        )
+        .unwrap();
+        let v2_params = lance::dataset::WriteParams {
+            enable_v2_manifest_paths: true,
+            ..Default::default()
+        };
+
+        let v2_entered = Arc::new(Notify::new());
+        let v2_release = Arc::new(Notify::new());
+        let _hook = test_hooks::arm_before_atomic_v1_commit(
+            &conflict_dir,
+            test_hooks::StagePauseHook {
+                entered: v2_entered.clone(),
+                release: v2_release.clone(),
+            },
+        );
+
+        let ns_db_v2 = ns_db.clone();
+        let batch_v2 = batch.clone();
+        let v2_params_task = v2_params.clone();
+        let v2_task = tokio::spawn(async move {
+            ns_db_v2
+                .create_table(crate::database::CreateTableRequest {
+                    name: "conflict".into(),
+                    namespace_path: vec![],
+                    data: Box::new(batch_v2),
+                    mode: crate::database::CreateTableMode::Create,
+                    write_options: crate::table::WriteOptions {
+                        lance_write_params: Some(v2_params_task),
+                    },
+                    location: None,
+                    namespace_client: None,
+                })
+                .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), v2_entered.notified())
+            .await
+            .expect("AtomicInitialVersionCommitHandler must be installed on %3F file URL");
+
+        // Concurrent V1-named Lance writer commits `1.manifest`.
+        let v1_params = lance::dataset::WriteParams {
+            enable_v2_manifest_paths: false,
+            ..Default::default()
+        };
+        let v1_reader =
+            arrow_array::RecordBatchIterator::new(vec![Ok(batch.clone())], schema.clone());
+        lance::Dataset::write(v1_reader, &conflict_file_url, Some(v1_params))
+            .await
+            .expect("concurrent V1 writer should succeed");
+
+        v2_release.notify_one();
+        let Err(err) = v2_task.await.unwrap() else {
+            panic!("V2 create over concurrent V1 1.manifest must fail atomically on %3F path")
+        };
+        assert!(
+            matches!(err, crate::Error::TableAlreadyExists { .. }),
+            "expected TableAlreadyExists from atomic initial-version guard, got {err:?}"
+        );
+        let versions_dir = conflict_dir.join("_versions");
+        let manifest_files: Vec<String> = std::fs::read_dir(&versions_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".manifest"))
+            .collect();
+        assert_eq!(
+            manifest_files,
+            vec!["1.manifest".to_string()],
+            "atomic initial-version guard must prevent publishing a duplicate V2 manifest"
+        );
+
+        // Fresh create on a `%3F` file URL must still succeed and read back cleanly.
+        let fresh_dir = parent_dir.join("fresh.lance");
+        let fresh_file_url = url::Url::from_file_path(&fresh_dir).unwrap().to_string();
+        assert!(fresh_file_url.contains("data%3Fset"));
+        let fresh_ns = Arc::new(StaticLocationNamespace {
+            location: fresh_file_url,
+            managed_version: None,
+        });
+        let fresh_db = LanceNamespaceDatabase::from_namespace_client(
+            fresh_ns,
+            "static-percent-query-fresh".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+        let created = fresh_db
+            .create_table(crate::database::CreateTableRequest {
+                name: "fresh".into(),
+                namespace_path: vec![],
+                data: Box::new(batch),
+                mode: crate::database::CreateTableMode::Create,
+                write_options: crate::table::WriteOptions {
+                    lance_write_params: Some(v2_params),
+                },
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .expect("fresh create on %3F path must succeed");
+        assert_eq!(created.count_rows(None).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn namespace_create_table_exist_ok_reuses_initial_base_authority() {
+        let ns_dir = tempfile::tempdir().unwrap();
+        let base_dir = tempfile::tempdir().unwrap();
+        let base_uri = url::Url::from_directory_path(base_dir.path())
+            .unwrap()
+            .to_string();
+
+        let ns = Arc::new(
+            lance_namespace_impls::DirectoryNamespaceBuilder::new(ns_dir.path().to_str().unwrap())
+                .build()
+                .await
+                .unwrap(),
+        );
+        let db = LanceNamespaceDatabase::from_namespace_client(
+            ns,
+            "exist-ok-initial-base".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![10, 20]))],
+        )
+        .unwrap();
+        let batch2 =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![99]))]).unwrap();
+        let initial_bases = vec![lance_table::format::BasePath {
+            id: 1,
+            name: Some("media".to_string()),
+            path: base_uri,
+            is_dataset_root: false,
+        }];
+        let make_write_options = || crate::table::WriteOptions {
+            lance_write_params: Some(lance::dataset::WriteParams {
+                initial_bases: Some(initial_bases.clone()),
+                ..Default::default()
+            }),
+        };
+
+        let created = db
+            .create_table(crate::database::CreateTableRequest {
+                name: "items".into(),
+                namespace_path: vec![],
+                data: Box::new(batch1),
+                mode: crate::database::CreateTableMode::Create,
+                write_options: make_write_options(),
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        let created_version = created.version().await.unwrap();
+
+        let retried = db
+            .create_table(crate::database::CreateTableRequest {
+                name: "items".into(),
+                namespace_path: vec![],
+                data: Box::new(batch2),
+                mode: crate::database::CreateTableMode::exist_ok(|req| req),
+                write_options: make_write_options(),
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(retried.version().await.unwrap(), created_version);
+        assert_eq!(retried.count_rows(None).await.unwrap(), 2);
+
+        let mismatched_schema = Arc::new(Schema::new(vec![Field::new(
+            "other",
+            DataType::Int32,
+            false,
+        )]));
+        let mismatched_batch =
+            RecordBatch::try_new(mismatched_schema, vec![Arc::new(Int32Array::from(vec![1]))])
+                .unwrap();
+        let err = db
+            .create_table(crate::database::CreateTableRequest {
+                name: "items".into(),
+                namespace_path: vec![],
+                data: Box::new(mismatched_batch),
+                mode: crate::database::CreateTableMode::exist_ok(|req| req),
+                write_options: make_write_options(),
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::Error::Schema { .. }), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn namespace_create_table_exist_ok_authorizes_cross_authority_initial_bases() {
+        let dir = tempfile::tempdir().unwrap();
+        let namespace = Arc::new(
+            lance_namespace_impls::DirectoryNamespaceBuilder::new(dir.path().to_str().unwrap())
+                .build()
+                .await
+                .unwrap(),
+        );
+        let db = LanceNamespaceDatabase::from_namespace_client(
+            namespace,
+            "exist-ok-cross-authority".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+        let make_batch = || {
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1]))]).unwrap()
+        };
+        let make_write_options = || crate::table::WriteOptions {
+            lance_write_params: Some(lance::dataset::WriteParams {
+                initial_bases: Some(vec![lance_table::format::BasePath::new(
+                    0,
+                    "s3://other-authority/media".to_string(),
+                    None,
+                    false,
+                )]),
+                ..Default::default()
+            }),
+        };
+
+        let created = db
+            .create_table(crate::database::CreateTableRequest {
+                name: "items".into(),
+                namespace_path: vec![],
+                data: Box::new(make_batch()),
+                mode: crate::database::CreateTableMode::exist_ok(|req| req),
+                write_options: make_write_options(),
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.count_rows(None).await.unwrap(), 1);
+
+        let retried = db
+            .create_table(crate::database::CreateTableRequest {
+                name: "items".into(),
+                namespace_path: vec![],
+                data: Box::new(make_batch()),
+                mode: crate::database::CreateTableMode::exist_ok(|req| req),
+                write_options: make_write_options(),
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(retried.count_rows(None).await.unwrap(), 1);
+
+        // An unrelated cross-authority base not requested by the retry stays rejected.
+        let err = db
+            .create_table(crate::database::CreateTableRequest {
+                name: "items".into(),
+                namespace_path: vec![],
+                data: Box::new(make_batch()),
+                mode: crate::database::CreateTableMode::exist_ok(|req| req),
+                write_options: crate::table::WriteOptions {
+                    lance_write_params: Some(lance::dataset::WriteParams {
+                        initial_bases: Some(vec![lance_table::format::BasePath::new(
+                            0,
+                            "s3://unrelated-authority/media".to_string(),
+                            None,
+                            false,
+                        )]),
+                        ..Default::default()
+                    }),
+                },
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("base_store_params"),
+            "expected cross-authority rejection for unrelated base, got: {err}"
+        );
     }
 }

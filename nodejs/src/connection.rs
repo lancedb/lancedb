@@ -98,7 +98,7 @@ impl Connection {
 #[napi]
 impl Connection {
     /// Create a new Connection instance from the given URI.
-    #[napi(factory)]
+    #[napi(factory, catch_unwind)]
     pub async fn new(
         uri: String,
         options: ConnectionOptions,
@@ -106,8 +106,12 @@ impl Connection {
     ) -> napi::Result<Self> {
         let mut builder = ConnectBuilder::new(&uri);
         if let Some(interval) = options.read_consistency_interval {
-            builder =
-                builder.read_consistency_interval(std::time::Duration::from_secs_f64(interval));
+            let interval = std::time::Duration::try_from_secs_f64(interval).map_err(|err| {
+                crate::error::convert_error(&lancedb::Error::InvalidInput {
+                    message: format!("Invalid readConsistencyInterval: {err}"),
+                })
+            })?;
+            builder = builder.read_consistency_interval(interval);
         }
         if let Some(storage_options) = options.storage_options {
             for (key, value) in storage_options {
@@ -123,7 +127,7 @@ impl Connection {
 
         // Create client config, optionally with header provider
         let client_config = options.client_config.unwrap_or_default();
-        let mut rust_config: lancedb::remote::ClientConfig = client_config.into();
+        let mut rust_config: lancedb::remote::ClientConfig = client_config.try_into()?;
 
         if let Some(provider) = header_provider {
             rust_config.header_provider =
@@ -160,7 +164,7 @@ impl Connection {
     }
 
     /// Create a new Connection instance backed by a namespace implementation.
-    #[napi(factory)]
+    #[napi(factory, catch_unwind)]
     pub async fn new_with_namespace(
         impl_name: String,
         properties: HashMap<String, String>,
@@ -174,8 +178,12 @@ impl Connection {
 
         let mut builder = connect_namespace(&impl_name, properties);
         if let Some(interval) = options.read_consistency_interval {
-            builder =
-                builder.read_consistency_interval(std::time::Duration::from_secs_f64(interval));
+            let interval = std::time::Duration::try_from_secs_f64(interval).map_err(|err| {
+                crate::error::convert_error(&lancedb::Error::InvalidInput {
+                    message: format!("Invalid readConsistencyInterval: {err}"),
+                })
+            })?;
+            builder = builder.read_consistency_interval(interval);
         }
         if let Some(storage_options) = options.storage_options {
             for (key, value) in storage_options {
@@ -514,12 +522,17 @@ impl Connection {
     }
 
     #[napi(catch_unwind)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn open_table(
         &self,
         name: String,
         namespace_path: Option<Vec<String>>,
         storage_options: Option<HashMap<String, String>>,
         index_cache_size: Option<u32>,
+        base_store_params: Option<HashMap<String, HashMap<String, String>>>,
+        allow_external_blob_outside_bases: Option<bool>,
+        branch: Option<String>,
+        version: Option<i64>,
     ) -> napi::Result<Table> {
         let mut builder = self.get_inner()?.open_table(&name);
 
@@ -532,6 +545,22 @@ impl Connection {
         }
         if let Some(index_cache_size) = index_cache_size {
             builder = builder.index_cache_size(index_cache_size);
+        }
+        if let Some(base_store_params) = base_store_params {
+            for (base_path, options) in base_store_params {
+                builder = builder.with_base_storage_options(base_path, options);
+            }
+        }
+        if allow_external_blob_outside_bases == Some(true) {
+            builder = builder.allow_external_blob_outside_bases(true);
+        }
+        if let Some(branch) = branch {
+            builder = builder.branch(branch);
+        }
+        if let Some(version) = version {
+            let version = u64::try_from(version)
+                .map_err(|_| napi::Error::from_reason("version must be a non-negative integer"))?;
+            builder = builder.version(version);
         }
         let tbl = builder.execute().await.default_error()?;
         Ok(Table::new(tbl))
@@ -797,9 +826,10 @@ impl Connection {
         })
     }
 
-    /// Rename a table. `current_namespace_path` and `new_namespace_path` default to
-    /// the root namespace when omitted; the caller is expected to either pass both
-    /// or pass neither.
+    /// Rename a table. `current_namespace_path` defaults to the root namespace
+    /// (`[]`) when omitted; `new_namespace_path` defaults to
+    /// `current_namespace_path` when omitted, while an explicit empty array
+    /// (`Some(vec![])`) moves the table to the root namespace.
     #[napi(catch_unwind)]
     pub async fn rename_table(
         &self,
@@ -809,7 +839,7 @@ impl Connection {
         new_namespace_path: Option<Vec<String>>,
     ) -> napi::Result<()> {
         let cur_ns = current_namespace_path.unwrap_or_default();
-        let new_ns = new_namespace_path.unwrap_or_default();
+        let new_ns = new_namespace_path.unwrap_or_else(|| cur_ns.clone());
         self.get_inner()?
             .rename_table(&current_name, &new_name, &cur_ns, &new_ns)
             .await

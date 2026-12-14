@@ -91,6 +91,20 @@ impl NativeQueryResult {
         }))
     }
 
+    #[napi]
+    pub fn next_page_token(&self) -> napi::Result<Option<String>> {
+        let metadata = self
+            .reader
+            .metadata()
+            .map_err(|e| napi::Error::from_reason(e.to_string()))?;
+        Ok(metadata.next_page_token.clone())
+    }
+
+    #[napi]
+    pub fn schema(&self) -> napi::Result<Buffer> {
+        schema_to_buffer(&self.reader.schema())
+    }
+
     #[napi(catch_unwind)]
     pub async fn close(&self) -> napi::Result<()> {
         self.reader.close().await;

@@ -130,16 +130,18 @@ pub(crate) async fn execute_add_columns(
     commit_add_columns(table, transforms, read_columns).await
 }
 
-/// Declare validated computed columns. The only admission path for
-/// declaration metadata.
+/// Declare validated computed columns, as one output group when `group` is
+/// set. The only admission path for declaration metadata.
 pub(crate) async fn execute_declare(
     table: &NativeTable,
     columns: &[(String, String)],
     options: computed_columns::ComputedColumnOptions,
+    group: Option<&str>,
 ) -> Result<AddColumnsResult> {
     use lance::dataset::mem_wal::DatasetMemWalExt;
 
     crate::require_experimental_functions()?;
+    table.dataset.ensure_mutable()?;
 
     // An RTE write spec keeps visible rows in tiers refresh cannot reach;
     // checked against latest committed state, not this handle's snapshot.
@@ -172,8 +174,11 @@ pub(crate) async fn execute_declare(
     let NewColumnTransform::AllNulls(schema) = transform else {
         unreachable!("declarations are all-null")
     };
-    let transform = NewColumnTransform::AllNulls(Arc::new(options.apply_to_schema(&schema)?));
-    commit_add_columns(table, transform, None).await
+    let mut schema = options.apply_to_schema(&schema)?;
+    if let Some(group) = group {
+        schema = computed_columns::with_output_group(&schema, group)?;
+    }
+    commit_add_columns(table, NewColumnTransform::AllNulls(Arc::new(schema)), None).await
 }
 
 /// The top-level columns `transforms` adds.
@@ -389,13 +394,14 @@ fn ensure_only_computed_columns_of_a_view<'a>(
         return Ok(());
     }
     let computed = computed_columns::computed_columns(schema);
-    if paths
-        .into_iter()
-        .all(|path| computed.iter().any(|column| column.name == path))
-    {
-        return Ok(());
+    for path in paths {
+        let is_computed = computed_columns::whole_column(path)?
+            .is_some_and(|name| computed.iter().any(|column| column.name == name));
+        if !is_computed {
+            return crate::materialized_view::ensure_not_a_view(&table.name, metadata, operation);
+        }
     }
-    crate::materialized_view::ensure_not_a_view(&table.name, metadata, operation)
+    Ok(())
 }
 
 /// Retire the bindings a drop covers, in the commit before it.
@@ -1638,5 +1644,182 @@ mod tests {
         assert_eq!(md.get("unit").map(String::as_str), Some("label")); // preserved
         assert_eq!(md.get("source").map(String::as_str), Some("import")); // added
         assert!(!md.contains_key("pii")); // deleted
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn quoted_path_renames_computed_column() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let table = conn
+            .create_table(
+                "quoted_computed_rename",
+                record_batch!(("x", Int32, [1, 2])).unwrap(),
+            )
+            .execute()
+            .await
+            .unwrap();
+        table
+            .add_columns()
+            .computed("doubled", "x * 2")
+            .computed("my col", "x + 1")
+            .execute()
+            .await
+            .unwrap();
+
+        table
+            .alter_columns(&[
+                ColumnAlteration::new("`doubled`".into()).rename("twice".into()),
+                ColumnAlteration::new("`my col`".into()).rename("my_col".into()),
+            ])
+            .await
+            .unwrap();
+
+        let schema = table.schema().await.unwrap();
+        assert!(schema.field_with_name("twice").is_ok());
+        assert!(schema.field_with_name("my_col").is_ok());
+        assert!(schema.field_with_name("doubled").is_err());
+        assert!(schema.field_with_name("my col").is_err());
+
+        // Refreshing the renamed columns still works.
+        assert_eq!(table.refresh_column("twice").await.unwrap().rows_filled, 2);
+        assert_eq!(table.refresh_column("my_col").await.unwrap().rows_filled, 2);
+
+        // A quoted path into a nested child of a struct computed column is
+        // still refused, and renaming a column read by a downstream computed
+        // column via a quoted path is still refused.
+        table
+            .add_columns()
+            .computed("wrapped", "named_struct('v', x)")
+            .computed("downstream", "twice + 1")
+            .execute()
+            .await
+            .unwrap();
+        let nested_err = table
+            .alter_columns(&[ColumnAlteration::new("`wrapped`.v".into()).rename("w".into())])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&nested_err, Error::InvalidInput { message }
+                if message.contains("is part of computed column 'wrapped'")),
+            "{nested_err:?}"
+        );
+        let input_err = table
+            .alter_columns(&[ColumnAlteration::new("`twice`".into()).rename("thrice".into())])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&input_err, Error::InvalidInput { message }
+                if message.contains("is read by computed column 'downstream'")),
+            "{input_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn quoted_path_alters_and_drops_computed_column_of_a_view() {
+        let conn = connect("memory://").execute().await.unwrap();
+        conn.create_table("src", record_batch!(("x", Int32, [1, 2])).unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let view = conn
+            .create_materialized_view("v", "src")
+            .execute()
+            .await
+            .unwrap();
+        view.table()
+            .add_columns()
+            .computed("my col", "x * 2")
+            .computed("wrapped", "named_struct('v', x)")
+            .execute()
+            .await
+            .unwrap();
+
+        view.table()
+            .alter_columns(&[ColumnAlteration::new("`my col`".into()).rename("my_col".into())])
+            .await
+            .unwrap();
+        view.table().drop_columns(&["`my_col`"]).await.unwrap();
+
+        // A quoted stored view column and a quoted nested child of a computed
+        // column remain refused.
+        assert!(matches!(
+            view.table().drop_columns(&["`x`"]).await,
+            Err(Error::NotSupported { .. })
+        ));
+        assert!(matches!(
+            view.table()
+                .alter_columns(&[ColumnAlteration::new("`wrapped`.v".into()).rename("w".into())])
+                .await,
+            Err(Error::NotSupported { .. })
+        ));
+
+        let schema = view.table().schema().await.unwrap();
+        assert!(schema.field_with_name("my col").is_err());
+        assert!(schema.field_with_name("my_col").is_err());
+        assert!(schema.field_with_name("x").is_ok());
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn declare_computed_columns_rejects_checked_out_table_without_unpinning() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let table = conn
+            .create_table("t", record_batch!(("x", Int32, [1, 2])).unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let v1 = table.version().await.unwrap();
+        table
+            .add(record_batch!(("x", Int32, [3, 4])).unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let v2 = table.version().await.unwrap();
+        assert!(v2 > v1);
+
+        table.checkout(v1).await.unwrap();
+        assert_eq!(table.version().await.unwrap(), v1);
+
+        let err = table
+            .add_columns()
+            .computed("doubled", "x * 2")
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("specific version is checked out")),
+            "expected time-travel mutability error, got {err:?}"
+        );
+        // Handle must remain pinned at v1 and must not have committed a new version.
+        assert_eq!(table.version().await.unwrap(), v1);
+        assert!(
+            table
+                .schema()
+                .await
+                .unwrap()
+                .field_with_name("doubled")
+                .is_err()
+        );
+
+        table.checkout_latest().await.unwrap();
+        assert_eq!(table.version().await.unwrap(), v2);
+        assert!(
+            table
+                .schema()
+                .await
+                .unwrap()
+                .field_with_name("doubled")
+                .is_err()
+        );
     }
 }

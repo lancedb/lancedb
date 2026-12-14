@@ -106,11 +106,23 @@ impl AddDataBuilder {
         self
     }
 
+    /// Set the write mode for this `add` operation (defaults to [`AddDataMode::Append`]).
+    ///
+    /// If overwrite is requested via either this method (`AddDataMode::Overwrite`)
+    /// or [`WriteOptions::lance_write_params`] (`WriteMode::Overwrite`), the table
+    /// is overwritten; otherwise `add` appends, including when
+    /// `WriteParams::mode` is left at its default (`WriteMode::Create`).
     pub fn mode(mut self, mode: AddDataMode) -> Self {
         self.mode = mode;
         self
     }
 
+    /// Set advanced write options for this `add` operation.
+    ///
+    /// If overwrite is requested via either [`Self::mode`] (`AddDataMode::Overwrite`)
+    /// or `WriteParams::mode` (`WriteMode::Overwrite`), the table is overwritten;
+    /// otherwise `add` appends, including when `WriteParams::mode` is left at its
+    /// default (`WriteMode::Create`).
     pub fn write_options(mut self, options: WriteOptions) -> Self {
         self.write_options = options;
         self
@@ -178,6 +190,14 @@ impl AddDataBuilder {
         self.parent.clone().add(self).await
     }
 
+    pub(crate) fn is_overwrite(&self) -> bool {
+        self.write_options
+            .lance_write_params
+            .as_ref()
+            .is_some_and(|p| matches!(p.mode, WriteMode::Overwrite))
+            || matches!(self.mode, AddDataMode::Overwrite)
+    }
+
     /// Build a DataFusion execution plan that applies embeddings, casts data to
     /// the table schema, and optionally rejects NaN vectors.
     ///
@@ -188,12 +208,7 @@ impl AddDataBuilder {
         table_schema: &Schema,
         table_def: &TableDefinition,
     ) -> Result<PreprocessingOutput> {
-        let overwrite = self
-            .write_options
-            .lance_write_params
-            .as_ref()
-            .is_some_and(|p| matches!(p.mode, WriteMode::Overwrite))
-            || matches!(self.mode, AddDataMode::Overwrite);
+        let overwrite = self.is_overwrite();
 
         if !overwrite {
             validate_schema(&self.data.schema(), table_schema)?;
@@ -307,10 +322,11 @@ fn validate_field(input: &Field, table: &Field) -> Result<()> {
 mod tests {
     use std::sync::Arc;
 
-    use arrow::datatypes::Float64Type;
+    use arrow::datatypes::{Float32Type, Float64Type, Int32Type};
+    use arrow_array::cast::AsArray;
     use arrow_array::{
-        FixedSizeListArray, Float32Array, Int32Array, LargeStringArray, ListArray, RecordBatch,
-        RecordBatchIterator, record_batch,
+        Array, ArrayRef, FixedSizeListArray, Float32Array, Int32Array, LargeListArray,
+        LargeStringArray, ListArray, RecordBatch, RecordBatchIterator, StringArray, record_batch,
     };
     use arrow_schema::{ArrowError, DataType, Field, Schema};
     use futures::TryStreamExt;
@@ -581,6 +597,105 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.count_rows(None).await.unwrap(), new_batch.num_rows());
+    }
+
+    #[tokio::test]
+    async fn test_add_with_lance_write_params_reconciles_mode() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let initial = record_batch!(("x", Int32, [1, 2, 3])).unwrap();
+        let table = conn
+            .create_table("test", initial.clone())
+            .execute()
+            .await
+            .unwrap();
+
+        // WriteParams::default().mode is WriteMode::Create; passing custom
+        // WriteParams without setting mode must append rather than failing with
+        // DatasetAlreadyExists.
+        table
+            .add(record_batch!(("x", Int32, [4, 5])).unwrap())
+            .write_options(WriteOptions {
+                lance_write_params: Some(WriteParams {
+                    max_rows_per_file: 100,
+                    ..Default::default()
+                }),
+            })
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), 5);
+
+        // AddDataMode::Overwrite with WriteParams::default() (WriteMode::Create)
+        // must overwrite instead of failing with DatasetAlreadyExists.
+        let overwrite_batch = record_batch!(("x", Int32, [10, 20])).unwrap();
+        table
+            .add(overwrite_batch.clone())
+            .mode(AddDataMode::Overwrite)
+            .write_options(WriteOptions {
+                lance_write_params: Some(WriteParams {
+                    max_rows_per_file: 100,
+                    ..Default::default()
+                }),
+            })
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), 2);
+
+        // AddDataMode::Overwrite with WriteParams { mode: WriteMode::Append, .. }
+        // on a same-schema batch must replace prior rows instead of appending.
+        let same_schema_overwrite = record_batch!(("x", Int32, [99])).unwrap();
+        table
+            .add(same_schema_overwrite.clone())
+            .mode(AddDataMode::Overwrite)
+            .write_options(WriteOptions {
+                lance_write_params: Some(WriteParams {
+                    mode: WriteMode::Append,
+                    max_rows_per_file: 100,
+                    ..Default::default()
+                }),
+            })
+            .execute()
+            .await
+            .unwrap();
+        let batches: Vec<RecordBatch> = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0]
+                .column_by_name("x")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values(),
+            &[99]
+        );
+
+        // AddDataMode::Overwrite with WriteParams { mode: WriteMode::Append, .. }
+        // must also overwrite when replacing the schema.
+        let new_schema_batch = record_batch!(("y", Float32, [1.5])).unwrap();
+        table
+            .add(new_schema_batch.clone())
+            .mode(AddDataMode::Overwrite)
+            .write_options(WriteOptions {
+                lance_write_params: Some(WriteParams {
+                    mode: WriteMode::Append,
+                    max_rows_per_file: 100,
+                    ..Default::default()
+                }),
+            })
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), 1);
+        assert_eq!(table.schema().await.unwrap(), new_schema_batch.schema());
     }
 
     #[tokio::test]
@@ -922,6 +1037,113 @@ mod tests {
 
         let row_count = table.count_rows(None).await.unwrap();
         assert_eq!(row_count, 2);
+    }
+
+    #[rstest::rstest]
+    #[case::list(false)]
+    #[case::large_list(true)]
+    #[tokio::test]
+    async fn test_add_preserves_sliced_vector_alignment(
+        #[case] large: bool,
+        #[values(false, true)] with_null: bool,
+        #[values(false, true)] with_embeddings: bool,
+    ) {
+        let registry = Arc::new(MemoryRegistry::new());
+        registry
+            .register("mock", Arc::new(MockEmbed::new("mock", 4)))
+            .unwrap();
+        let db = connect("memory://")
+            .embedding_registry(registry)
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new_fixed_size_list(
+                "vector",
+                Field::new("item", DataType::Float32, true),
+                2,
+                true,
+            ),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let create = db.create_empty_table("vectors", schema);
+        let create = if with_embeddings {
+            create
+                .add_embedding(EmbeddingDefinition::new("text", "mock", Some("text_vec")))
+                .unwrap()
+        } else {
+            create
+        };
+        let table = create.execute().await.unwrap();
+
+        let vectors = [
+            Some([10.0, 11.0]),
+            Some([20.0, 21.0]),
+            (!with_null).then_some([30.0, 31.0]),
+            Some([40.0, 41.0]),
+            Some([50.0, 51.0]),
+        ];
+        let values = vectors.into_iter().map(|v| v.map(|v| v.map(Some)));
+        let lists: ArrayRef = if large {
+            let lists = LargeListArray::from_iter_primitive::<Float32Type, _, _>(values);
+            assert_eq!(lists.slice(1, 3).value_offsets()[0], 2);
+            Arc::new(lists)
+        } else {
+            let lists = ListArray::from_iter_primitive::<Float32Type, _, _>(values);
+            assert_eq!(lists.slice(1, 3).value_offsets()[0], 2);
+            Arc::new(lists)
+        };
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5])) as ArrayRef,
+            ),
+            ("vector", lists),
+            (
+                "text",
+                Arc::new(StringArray::from(vec![
+                    "one", "two", "three", "four", "five",
+                ])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+
+        // The first append starts at child offset zero. The second starts at offset two.
+        table.add(batch.slice(0, 1)).execute().await.unwrap();
+        table.add(batch.slice(1, 3)).execute().await.unwrap();
+
+        let batches: Vec<RecordBatch> = table
+            .query()
+            .select(Select::columns(&["id", "vector"]))
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let batch = arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap();
+        let ids = batch.column(0).as_primitive::<Int32Type>();
+        let vectors = batch.column(1).as_fixed_size_list();
+        let mut rows = (0..batch.num_rows())
+            .map(|i| {
+                let values = vectors.is_valid(i).then(|| {
+                    let vector = vectors.value(i);
+                    vector.as_primitive::<Float32Type>().values().to_vec()
+                });
+                (ids.value(i), values)
+            })
+            .collect::<Vec<_>>();
+        rows.sort_unstable_by_key(|(id, _)| *id);
+        assert_eq!(
+            rows,
+            vec![
+                (1, Some(vec![10.0, 11.0])),
+                (2, Some(vec![20.0, 21.0])),
+                (3, (!with_null).then_some(vec![30.0, 31.0])),
+                (4, Some(vec![40.0, 41.0])),
+            ]
+        );
     }
 
     #[tokio::test]

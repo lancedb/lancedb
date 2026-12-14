@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import {
-  type DataType,
+  DataType,
   Float32,
   Float64,
   Int8,
@@ -12,6 +12,15 @@ import {
   Uint16,
   Uint32,
 } from "apache-arrow";
+
+/** Arrow 15–20 do not expose the LargeList predicate. */
+export function isLargeList(type: DataType): boolean {
+  return (
+    "isLargeList" in DataType &&
+    typeof DataType.isLargeList === "function" &&
+    DataType.isLargeList(type)
+  );
+}
 
 /**
  * Map a JS TypedArray instance to the corresponding Arrow element type and

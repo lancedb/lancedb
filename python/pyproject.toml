@@ -12,7 +12,7 @@ dependencies = [
     "tqdm>=4.27.0",
     "lance-namespace>=0.13.0"
 ]
-description = "Embedded database for vector, full-text and hybrid search on Lance tables"
+description = "The multimodal lakehouse for AI. Store, search, curate and train on multimodal data in the open Lance format"
 authors = [{ name = "LanceDB Devs", email = "dev@lancedb.com" }]
 license = { file = "LICENSE" }
 readme = "README.md"
@@ -23,6 +23,13 @@ keywords = [
     "full-text-search",
     "dataset",
     "versioning",
+    "multimodal",
+    "training",
+    "data-curation",
+    "vector-database",
+    "feature-engineering",
+    "pytorch",
+    "lakehouse",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -44,13 +51,14 @@ repository = "https://github.com/lancedb/lancedb"
 
 [project.optional-dependencies]
 pylance = [
-    # Keep the minimum in the bundled Lance major and compatible with tests below.
-    "pylance>=16.0.0b2",
+    # Store-level read boundary for direct branch/clone reads landed in b17.
+    "pylance>=16.0.0b17",
 ]
 # A library only needs the OpenTelemetry API; the application supplies and
 # configures the SDK (the actual exporter/reader). See
 # https://opentelemetry.io/docs/languages/python/instrumentation/
 otel = ["opentelemetry-api"]
+wandb = ["wandb>=0.19.10"]
 tests = [
     "aiohttp>=3.9.0",
     "boto3>=1.28.57",
@@ -64,7 +72,7 @@ tests = [
     "polars>=0.19, <=1.32.3",
     "pyarrow>=16",
     "pyarrow-stubs>=16.0",
-    "pylance==16.0.0b11",
+    "pylance==16.0.0b18",
     "requests>=2.31.0",
     "datafusion>=55,<56",
     "opentelemetry-sdk>=1.30.0",
@@ -81,14 +89,13 @@ siglip = ["torch", "pillow>=13.0.0", "transformers>=4.41.0","sentencepiece"]
 embeddings = [
     "requests>=2.31.0",
     "openai>=1.6.1",
-    "sentence-transformers>=2.2.0",
+    "sentence-transformers>=2.4.0",
     "torch>=2.0.0",
     "pillow>=13.0.0",
     "open-clip-torch>=2.20.0",
     "cohere>=4.0",
     "colpali-engine>=0.3.10",
     "huggingface_hub>=0.19.0",
-    "InstructorEmbedding>=1.0.1",
     "google-genai>=1.0.0",
     "boto3>=1.28.57",
     "awscli>=1.44.38",
@@ -148,6 +155,8 @@ include = [
     "python/lancedb/embeddings/__init__.py",
     "python/lancedb/_lancedb.pyi",
     "python/type_tests/connect.py",
+    "python/type_tests/embeddings.py",
+    "python/type_tests/table_search.py",
 ]
 exclude = ["python/tests/"]
 pythonVersion = "3.13"

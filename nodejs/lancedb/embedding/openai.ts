@@ -4,11 +4,36 @@
 import type OpenAI from "openai";
 import type { EmbeddingCreateParams } from "openai/resources/index";
 import { Float, Float32 } from "../arrow";
-import { EmbeddingFunction } from "./embedding_function";
+import { EmbeddingFunction, embedNonNullTexts } from "./embedding_function";
 import { registerBuiltIn } from "./registry";
 
-// Maximum number of inputs the OpenAI embeddings API accepts per request.
+// https://developers.openai.com/api/reference/resources/embeddings/methods/create/
 const MAX_INPUTS_PER_REQUEST = 2048;
+const MAX_TOKENS_PER_REQUEST = 300_000;
+const MAX_TOKENS_PER_INPUT = 8192;
+
+function* embeddingBatches(texts: string[]) {
+  let batch: string[] = [];
+  let tokens = 0;
+  for (const text of texts) {
+    // Each token covers at least one UTF-8 byte. No valid input can exceed
+    // the per-input limit, even when its byte length is much larger.
+    const upperBound = Math.min(Buffer.byteLength(text), MAX_TOKENS_PER_INPUT);
+    if (
+      batch.length === MAX_INPUTS_PER_REQUEST ||
+      tokens + upperBound > MAX_TOKENS_PER_REQUEST
+    ) {
+      yield batch;
+      batch = [];
+      tokens = 0;
+    }
+    batch.push(text);
+    tokens += upperBound;
+  }
+  if (batch.length > 0) {
+    yield batch;
+  }
+}
 
 export type OpenAIOptions = {
   apiKey: string;
@@ -78,12 +103,15 @@ export class OpenAIEmbeddingFunction extends EmbeddingFunction<
   }
 
   async computeSourceEmbeddings(data: string[]): Promise<number[][]> {
+    return embedNonNullTexts(data, (texts) => this.#embed(texts));
+  }
+
+  async #embed(data: string[]): Promise<number[][]> {
     const embeddings: number[][] = [];
-    // The OpenAI embeddings endpoint accepts at most 2048 inputs per request.
-    for (let start = 0; start < data.length; start += MAX_INPUTS_PER_REQUEST) {
+    for (const input of embeddingBatches(data)) {
       const response = await this.#openai.embeddings.create({
         model: this.#modelName,
-        input: data.slice(start, start + MAX_INPUTS_PER_REQUEST),
+        input,
       });
       for (let i = 0; i < response.data.length; i++) {
         embeddings.push(response.data[i].embedding);

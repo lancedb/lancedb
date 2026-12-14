@@ -14,6 +14,7 @@
 package com.lancedb;
 
 import org.lance.namespace.LanceNamespace;
+import org.lance.namespace.RestNamespace;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -132,6 +133,18 @@ public class LanceDbNamespaceClientBuilder {
   /**
    * Build the LanceNamespace instance.
    *
+   * <p>The returned client retries typed namespace throttling (error code 21) on reads and writes.
+   * Reads also retry typed service unavailable (error code 17, including HTTP 503, connection
+   * failures, and timeouts) and internal errors whose messages report an unparsed HTTP 429. All
+   * other errors return after the first attempt. This includes an unparsed HTTP 429 on a write,
+   * since the exception message alone cannot establish whether a write was applied.
+   *
+   * <p>A call can make up to four attempts, with base waits of 250 ms, 500 ms, and 1000 ms plus up
+   * to 250 ms of jitter per wait. JNI passes the exception message without {@code Retry-After}, so
+   * namespace calls use these delays. Credential refresh and namespace commits through the native
+   * {@code Dataset.open} handle bypass this policy. The RTE client has its own 429/503 retry
+   * budget.
+   *
    * @return A configured LanceNamespace
    * @throws IllegalStateException if required parameters are missing
    */
@@ -144,7 +157,11 @@ public class LanceDbNamespaceClientBuilder {
     config.put("header.x-api-key", apiKey);
     config.put("uri", resolveUri());
 
-    return LanceNamespace.connect("rest", config, null);
+    LanceNamespace namespace = LanceNamespace.connect("rest", config, null);
+    if (namespace instanceof RestNamespace) {
+      return new RetryingRestNamespace((RestNamespace) namespace);
+    }
+    return namespace;
   }
 
   /**

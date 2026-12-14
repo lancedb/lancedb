@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 from .base import Reranker
+from .bedrock import BedrockReranker
 from .assetfeed import AssetFeedReranker
 from .cohere import CohereReranker
 from .colbert import ColbertReranker
@@ -21,6 +22,7 @@ from .watsonx import WatsonxReranker
 # list, or they will silently go undocumented.
 __all__ = [
     "Reranker",
+    "BedrockReranker",
     "CrossEncoderReranker",
     "CohereReranker",
     "LinearCombinationReranker",

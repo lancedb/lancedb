@@ -10,7 +10,7 @@ import pyarrow as pa
 import pytest
 from lancedb._wal_hybrid import WAL_ROW_ID_UNSUPPORTED, with_pk_fallback
 from lancedb.expr import col
-from lancedb.index import FTS
+from lancedb.index import FTS, IvfFlat
 from lancedb.query import AsyncQueryBase, LanceHybridQueryBuilder, LanceQueryBuilder
 from lancedb.rerankers import RRFReranker
 from lancedb.table import AsyncTable
@@ -259,6 +259,98 @@ def _install_learned_hooks(monkeypatch, table):
     return learned
 
 
+def test_sync_wal_hybrid_batches_omit_internal_ids(tmp_path, monkeypatch):
+    table = lancedb.connect(tmp_path).create_table("wal", _pk_hybrid_data())
+    table.create_index("text", config=FTS())
+    learned = _install_learned_hooks(monkeypatch, table)
+    execute_arrow = LanceQueryBuilder._execute_arrow_prepared
+
+    def refuse_row_id(self, query, *args, **kwargs):
+        if query.with_row_id:
+            raise _REFUSAL
+        return execute_arrow(self, query, *args, **kwargs)
+
+    monkeypatch.setattr(LanceQueryBuilder, "_execute_arrow_prepared", refuse_row_id)
+    query = (
+        table.search(query_type="hybrid", vector_column_name="vector")
+        .vector([1.0, 0.0])
+        .text("alpha")
+        .select(["text"])
+        .limit(2)
+    )
+
+    reader = query.to_batches(1)
+
+    assert learned[0]
+    assert reader.schema.names == ["text", "_relevance_score"]
+    assert reader.read_all().equals(query.to_arrow())
+
+
+def test_sync_native_wal_hybrid_uses_eager_path_unless_bypassed(tmp_path, monkeypatch):
+    table = lancedb.connect(tmp_path).create_table("native_wal", _pk_hybrid_data())
+    table.create_index("text", config=FTS())
+    table.enable_rte(lancedb.RTEWriteSpec.unsharded())
+    query = (
+        table.search(query_type="hybrid")
+        .vector([1.0, 0.0])
+        .text("alpha")
+        .select(["text"])
+        .limit(2)
+    )
+
+    handles = []
+    execute_arrow = LanceQueryBuilder._execute_arrow_prepared
+
+    def record_handle(builder, *args, **kwargs):
+        handles.append(builder._table)
+        return execute_arrow(builder, *args, **kwargs)
+
+    monkeypatch.setattr(LanceQueryBuilder, "_execute_arrow_prepared", record_handle)
+    with mock.patch.object(type(table), "take_row_ids") as take:
+        with pytest.raises(NotImplementedError, match="fresh tier"):
+            query.with_row_id(True).to_arrow()
+    assert handles and all(handle is table for handle in handles)
+    take.assert_not_called()
+
+    take_row_ids = type(table).take_row_ids
+    with mock.patch.object(type(table), "take_row_ids", autospec=True) as take:
+        take.side_effect = take_row_ids
+        result = query.use_rte(False).to_arrow()
+    assert take.call_args.args[0] is not table
+    assert result.num_rows > 0
+    assert result["_rowid"].to_pylist() == take.call_args.args[1]
+
+
+def _native_rte_hybrid_table(path):
+    table = lancedb.connect(path).create_table("native_wal", _pk_hybrid_data())
+    table.create_index("text", config=FTS(with_position=True), name="text_idx")
+    table.create_index("vector", config=IvfFlat(num_partitions=1), name="vector_idx")
+    table.enable_rte(
+        lancedb.RTEWriteSpec.unsharded().with_maintained_indexes(
+            ["text_idx", "vector_idx"]
+        )
+    )
+    return table
+
+
+@pytest.mark.parametrize("use_rte", [None, True, False])
+@pytest.mark.parametrize("terminal", ["explain_plan", "analyze_plan"])
+def test_sync_native_wal_hybrid_plans_keep_rte_routing(tmp_path, use_rte, terminal):
+    table = _native_rte_hybrid_table(tmp_path)
+    query = (
+        table.search(query_type="hybrid", fts_columns=["text"])
+        .vector([1.0, 0.0])
+        .text("alpha")
+        .select(["text"])
+        .limit(2)
+    )
+    if use_rte is not None:
+        query.use_rte(use_rte)
+
+    plan = getattr(query, terminal)()
+    assert ("Final ordered take" in plan) == (use_rte is False)
+
+
 @pytest.mark.asyncio
 async def test_async_wal_hybrid_to_arrow_schema_count_learned_and_retry(
     tmp_path, monkeypatch
@@ -321,9 +413,7 @@ async def test_wal_hybrid_to_pandas_schema_count_learned_and_retry(
     pytest.importorskip("pandas")
 
     # Sync LanceTable path
-    sync_db = lancedb.connect(tmp_path / "sync_wal")
-    sync_table = sync_db.create_table("wal_sync_pandas", _pk_hybrid_data())
-    sync_table.create_index("text", config=FTS(with_position=True))
+    sync_table = _native_rte_hybrid_table(tmp_path / "sync_wal")
     _install_learned_hooks(monkeypatch, sync_table)
 
     orig_exec_arrow = LanceQueryBuilder._execute_arrow_prepared
@@ -348,7 +438,9 @@ async def test_wal_hybrid_to_pandas_schema_count_learned_and_retry(
     monkeypatch.setattr(AsyncTable, "_schema_sync", counted_schema_sync)
 
     sync_first = (
-        sync_table.search(query_type="hybrid", vector_column_name="vector")
+        sync_table.search(
+            query_type="hybrid", vector_column_name="vector", fts_columns=["text"]
+        )
         .vector([1.0, 0.0])
         .text("alpha")
         .select(["text"])
@@ -363,7 +455,9 @@ async def test_wal_hybrid_to_pandas_schema_count_learned_and_retry(
 
     sync_schema_calls = 0
     sync_second = (
-        sync_table.search(query_type="hybrid", vector_column_name="vector")
+        sync_table.search(
+            query_type="hybrid", vector_column_name="vector", fts_columns=["text"]
+        )
         .vector([1.0, 0.0])
         .text("alpha")
         .select(["text"])

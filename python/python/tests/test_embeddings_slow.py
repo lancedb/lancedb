@@ -937,27 +937,31 @@ def test_colpali_models(tmp_path, model_name):
     reason="colpali_engine not installed",
 )
 def test_colpali_pooling(tmp_path):
+    from PIL import Image
+
     registry = get_registry()
     model_name = "vidore/colSmol-256M"
+    image = Image.linear_gradient("L").convert("RGB")
     test_sentence = "a test sentence for pooling"
 
     # 1. Get embeddings with no pooling
     func_no_pool = registry.get("colpali").create(
         model_name=model_name, pooling_strategy=None
     )
-    unpooled_embeddings = func_no_pool.generate_text_embeddings([test_sentence])[0]
+    unpooled_embeddings = func_no_pool.generate_image_embeddings([image])[0]
     original_length = len(unpooled_embeddings)
     assert original_length > 1
+    query_length = len(func_no_pool.generate_text_embeddings([test_sentence])[0])
 
     # 2. Test hierarchical pooling
     func_hierarchical = registry.get("colpali").create(
         model_name=model_name, pooling_strategy="hierarchical", pool_factor=2
     )
-    hierarchical_embeddings = func_hierarchical.generate_text_embeddings(
-        [test_sentence]
-    )[0]
-    expected_hierarchical_length = (original_length + 1) // 2
-    assert len(hierarchical_embeddings) == expected_hierarchical_length
+    hierarchical_embeddings = func_hierarchical.generate_image_embeddings([image])[0]
+    assert len(hierarchical_embeddings) == original_length // 2
+    # Queries are not pooled.
+    query_embeddings = func_hierarchical.generate_text_embeddings([test_sentence])
+    assert len(query_embeddings[0]) == query_length
 
     # 3. Test lambda pooling
     def simple_pool_func(tensor):
@@ -968,7 +972,7 @@ def test_colpali_pooling(tmp_path):
         pooling_strategy="lambda",
         pooling_func=simple_pool_func,
     )
-    lambda_embeddings = func_lambda.generate_text_embeddings([test_sentence])[0]
+    lambda_embeddings = func_lambda.generate_image_embeddings([image])[0]
     expected_lambda_length = (original_length + 1) // 2
     assert len(lambda_embeddings) == expected_lambda_length
 

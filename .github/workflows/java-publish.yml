@@ -84,11 +84,11 @@ jobs:
           if (parent_version, core_parent_version, core_version) != (expected,) * 3:
               raise SystemExit(f"Both Maven projects must match release version {expected}.")
           PY
-      - name: Set up Java 8
+      - name: Set up Java 11
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 8
+          java-version: 11
           cache: "maven"
           # Betas go to Fury and stable releases to Maven Central, which limits
           # how many releases an organization may publish each month.
