@@ -6180,6 +6180,29 @@ def test_checkpoint_provenance_rejects_recreation_without_pylance(tmp_path):
             source.load_state_dict(no_gen)
 
 
+@pytest.mark.parametrize("filter", [None, "id % 2 = 0"])
+def test_block_reads_fall_back_without_pylance(tmp_path, filter):
+    """Block reads on an Embedded table use the query path when pylance is missing."""
+    import builtins
+
+    original_import = builtins.__import__
+
+    def no_pylance(name, *args, **kwargs):
+        if name == "lance" or name.startswith("lance."):
+            raise ImportError("simulated missing optional pylance")
+        return original_import(name, *args, **kwargs)
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("items", pa.table({"id": list(range(10))}))
+    expected = [i for i in range(10) if filter is None or i % 2 == 0]
+    with patch("builtins.__import__", side_effect=no_pylance):
+        ds = StreamingDataset(
+            table, num_splits=1, shuffle=False, block_size=3, filter=filter
+        )
+        assert [row["id"] for row in ds] == expected
+        assert ds._pinned_lance_ds_cache is None
+
+
 def test_checkpoint_provenance_enterprise_databases_reject_each_other():
     """Enterprise tables in distinct databases with matching timestamps are rejected."""
     import contextlib

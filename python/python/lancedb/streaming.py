@@ -2288,8 +2288,10 @@ class StreamingDataset(IterableDataset):
     def _pinned_lance_dataset(self, pinned_table):
         """Native pylance handle for ``pinned_table``, if it's an on-disk table.
 
-        ``to_lance()`` raises ``NotImplementedError`` on ``RemoteTable``, and
-        -- for a different reason -- also fails on a reopened ``memory://``
+        ``to_lance()`` raises ``NotImplementedError`` on ``RemoteTable`` and
+        ``ImportError`` when the optional pylance package is not installed;
+        both fall back to the query builder. It also fails,
+        for a different reason, on a reopened ``memory://``
         table: ``_open_pinned_table`` rebuilds it as an isolated store (see
         its docstring), which pylance's raw ``lance.dataset()`` open (what
         ``to_lance()`` uses) cannot resolve; only the table's own connection
@@ -2312,7 +2314,7 @@ class StreamingDataset(IterableDataset):
             else:
                 try:
                     self._pinned_lance_ds_cache = pinned_table.to_lance()
-                except NotImplementedError:
+                except (NotImplementedError, ImportError):
                     self._pinned_lance_ds_cache = None
         return self._pinned_lance_ds_cache
 
