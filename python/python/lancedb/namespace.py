@@ -675,7 +675,8 @@ class LanceNamespaceDBConnection(DBConnection):
                     ),
                     namespace_client_impl=namespace_client_impl,
                     namespace_client_properties=namespace_client_properties,
-                )
+                ),
+                session=session,
             )
         self._uri = self._inner.uri
 
@@ -1421,7 +1422,8 @@ class AsyncLanceNamespaceDBConnection:
                     ),
                     namespace_client_impl=namespace_client_impl,
                     namespace_client_properties=namespace_client_properties,
-                )
+                ),
+                session=session,
             )
 
     async def table_names(
@@ -2076,7 +2078,8 @@ def connect_namespace(
                 storage_options=storage_options,
                 session=session,
                 namespace_client_pushdown_operations=namespace_client_pushdown_operations,
-            )
+            ),
+            session=session,
         )
         return LanceNamespaceDBConnection(
             namespace_client=None,
@@ -2202,7 +2205,8 @@ def connect_namespace_async(
                 storage_options=storage_options,
                 session=session,
                 namespace_client_pushdown_operations=namespace_client_pushdown_operations,
-            )
+            ),
+            session=session,
         )
         return AsyncLanceNamespaceDBConnection(
             namespace_client=None,
