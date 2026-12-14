@@ -1885,6 +1885,11 @@ impl<S: HttpSend> RemoteTable<S> {
         fn vector_to_json(vector: &arrow_array::ArrayRef) -> Result<serde_json::Value> {
             match vector.data_type() {
                 DataType::Float32 => {
+                    if vector.null_count() > 0 {
+                        return Err(Error::InvalidInput {
+                            message: "query vector must not contain null values".into(),
+                        });
+                    }
                     let array = vector
                         .as_any()
                         .downcast_ref::<arrow_array::Float32Array>()
@@ -23145,5 +23150,42 @@ mod tests {
                 .unwrap()
         });
         assert_eq!(table.stats().await.unwrap().num_deleted_rows, None);
+    }
+
+    #[tokio::test]
+    async fn test_remote_vector_query_rejects_null_elements() {
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_clone = called.clone();
+        let table = Table::new_with_handler("my_table", move |_| {
+            called_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            http::Response::builder()
+                .status(500)
+                .body(Vec::<u8>::new())
+                .unwrap()
+        });
+
+        let with_null: Arc<dyn arrow_array::Array> =
+            Arc::new(arrow_array::Float32Array::from(vec![Some(1.0_f32), None]));
+        let req = VectorQueryRequest {
+            query_vector: vec![with_null],
+            ..Default::default()
+        };
+        let err = table
+            .base_table()
+            .query(
+                &AnyQuery::VectorQuery(req),
+                QueryExecutionOptions::default(),
+            )
+            .await
+            .err()
+            .expect("expected remote query with null vector element to fail");
+        assert!(
+            matches!(err, Error::InvalidInput { ref message } if message.contains("null")),
+            "expected InvalidInput mentioning null, got {err:?}"
+        );
+        assert!(
+            !called.load(std::sync::atomic::Ordering::SeqCst),
+            "null query vector must be rejected before issuing HTTP request"
+        );
     }
 }

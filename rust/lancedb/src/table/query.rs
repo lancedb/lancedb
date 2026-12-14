@@ -563,9 +563,17 @@ async fn create_plan_canonical(
                 vectors.len(),
             );
             for vec in vectors {
-                fsl_builder
-                    .values()
-                    .append_slice(vec.as_primitive::<Float32Type>().values());
+                let array =
+                    vec.as_primitive_opt::<Float32Type>()
+                        .ok_or_else(|| Error::InvalidInput {
+                            message: "VectorQuery vector must be of type Float32".into(),
+                        })?;
+                if array.null_count() > 0 {
+                    return Err(Error::InvalidInput {
+                        message: "query vector must not contain null values".into(),
+                    });
+                }
+                fsl_builder.values().append_slice(array.values());
                 fsl_builder.append(true);
             }
             query_vector = Some(Arc::new(fsl_builder.finish()));
@@ -1846,12 +1854,22 @@ fn extract_query_vector(
 
 /// Convert an Arrow array to a Vec<f32>.
 fn array_to_f32_vec(arr: &Arc<dyn arrow_array::Array>) -> Result<Vec<f32>> {
+    if arr.null_count() > 0 {
+        return Err(Error::InvalidInput {
+            message: "query vector must not contain null values".to_string(),
+        });
+    }
     // Handle FixedSizeList (common for vectors)
     if let Some(fsl) = arr
         .as_any()
         .downcast_ref::<arrow_array::FixedSizeListArray>()
     {
         let values = fsl.values();
+        if values.null_count() > 0 {
+            return Err(Error::InvalidInput {
+                message: "query vector must not contain null values".to_string(),
+            });
+        }
         if let Some(f32_arr) = values.as_any().downcast_ref::<arrow_array::Float32Array>() {
             return Ok(f32_arr.values().to_vec());
         }
@@ -6033,5 +6051,77 @@ mod tests {
             }
         }
         assert_eq!(payload_lens, vec![128, 256 * 1024, 128]);
+    }
+
+    #[tokio::test]
+    async fn test_direct_vector_query_request_rejects_null_elements() {
+        use crate::connect;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                false,
+            ),
+        ]));
+        let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            vec![
+                Some(vec![Some(1.0_f32), Some(0.0)]),
+                Some(vec![Some(1.0_f32), Some(10.0)]),
+            ],
+            2,
+        );
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(vec![1, 2])), Arc::new(vectors)],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("null_vec_guard", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let valid: Arc<dyn arrow_array::Array> = Arc::new(Float32Array::from(vec![1.0_f32, 10.0]));
+        let with_null: Arc<dyn arrow_array::Array> =
+            Arc::new(Float32Array::from(vec![Some(1.0_f32), None]));
+
+        // Guard batch multi-vector planning even when VectorQueryRequest is constructed directly.
+        let req = VectorQueryRequest {
+            query_vector: vec![valid, with_null.clone()],
+            ..Default::default()
+        };
+        let err = table
+            .base_table()
+            .create_plan(
+                &AnyQuery::VectorQuery(req),
+                QueryExecutionOptions::default(),
+            )
+            .await
+            .expect_err("expected null element in batch VectorQueryRequest to fail");
+        assert!(
+            matches!(err, Error::InvalidInput { ref message } if message.contains("null")),
+            "expected InvalidInput mentioning null, got {err:?}"
+        );
+
+        // Guard namespace pushdown vector conversion for both Float32Array and FixedSizeListArray.
+        let err = array_to_f32_vec(&with_null).expect_err("expected null Float32Array to fail");
+        assert!(matches!(err, Error::InvalidInput { ref message } if message.contains("null")));
+
+        let fsl_with_null: Arc<dyn arrow_array::Array> = Arc::new(
+            FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                vec![Some(vec![Some(1.0_f32), None])],
+                2,
+            ),
+        );
+        let err = array_to_f32_vec(&fsl_with_null)
+            .expect_err("expected null FixedSizeListArray element to fail");
+        assert!(matches!(err, Error::InvalidInput { ref message } if message.contains("null")));
     }
 }
