@@ -432,6 +432,37 @@ def test_overwrite_fills_null_vectors_with_fractional_embeddings(
     assert table.schema.metadata == schema.metadata
 
 
+@pytest.mark.parametrize("write", ["add", "merge_insert"])
+def test_append_fills_null_vectors_next_to_provided_ones(
+    tmp_db, overwrite_embedder, write
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = tmp_db.create_table("docs", schema=schema)
+    rows = [{"text": "first", "vector": [6.0, 7.0]}, {"text": "second", "vector": None}]
+
+    if write == "add":
+        table.add(rows)
+    else:
+        table.merge_insert("text").when_not_matched_insert_all().execute(rows)
+
+    result = table.to_arrow().sort_by("text")
+    assert result["vector"].to_pylist() == [[6.0, 7.0], [1.0, 6.0]]
+
+
+@pytest.mark.asyncio
+async def test_async_append_fills_null_vectors_next_to_provided_ones(
+    tmp_db_async, overwrite_embedder
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = await tmp_db_async.create_table("docs", schema=schema)
+
+    await table.add(
+        [{"text": "first", "vector": [6.0, 7.0]}, {"text": "second", "vector": None}]
+    )
+
+    assert (await table.to_arrow())["vector"].to_pylist() == [[6.0, 7.0], [1.0, 6.0]]
+
+
 @pytest.mark.parametrize(
     "target_scalar,input_scalar",
     [

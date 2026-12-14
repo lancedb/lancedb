@@ -1872,7 +1872,7 @@ def _sanitize_data(
         reader,
         inherited_embeddings if inherited_embeddings is not None else target_schema,
         metadata=metadata,
-        fill_partial_vectors=overwrite_schema is not None,
+        infer_schema=overwrite_schema is not None,
     )
 
     # This happens before the cast so we can fix vector columns with
@@ -2822,7 +2822,7 @@ def _append_vector_columns(
     schema: Optional[pa.Schema] = None,
     *,
     metadata: Optional[dict] = None,
-    fill_partial_vectors: bool = False,
+    infer_schema: bool = False,
 ) -> pa.RecordBatchReader:
     """
     Use the embedding function to automatically embed the source columns and add the
@@ -2874,10 +2874,9 @@ def _append_vector_columns(
             else:
                 fields[col_idx] = target_field
         elif target_field is not None:
-            # Even when partially filled batches are left alone, an all-null
-            # batch gets generated embeddings that need a floating-point type.
+            # Embeddings generated for null rows need a floating-point type.
             promoted = _promote_integer_vector_type(
-                input_type, target_field.type, infer_schema=fill_partial_vectors
+                input_type, target_field.type, infer_schema=infer_schema
             )
             if promoted is not None:
                 fields[col_idx] = fields[col_idx].with_type(promoted)
@@ -2908,11 +2907,7 @@ def _append_vector_columns(
                                 batch.column_names.index(vector_column), field, array
                             )
                     continue
-                if (
-                    vectors is None
-                    or vectors.null_count == batch.num_rows
-                    or (fill_partial_vectors and vectors.null_count)
-                ):
+                if vectors is None or vectors.null_count:
                     func = embedding_function(vector_column)
                     source = batch[config["source_column"]]
                     missing_rows = None
