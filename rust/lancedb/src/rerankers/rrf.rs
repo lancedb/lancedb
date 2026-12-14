@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use arrow::{
     array::downcast_array,
     compute::{SortColumn, lexsort_to_indices, take},
 };
-use arrow_array::{Float32Array, RecordBatch, UInt64Array};
+use arrow_array::{Array, Float32Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SortOptions};
+use arrow_select::interleave::interleave_record_batch;
 use async_trait::async_trait;
 use lance::dataset::ROW_ID;
 use lance_arrow::RecordBatchExt;
@@ -38,6 +39,103 @@ impl RRFReranker {
     /// https://plg.uwaterloo.ca/~gvcormac/cormacksigir09-rrf.pdf
     pub fn new(k: f32) -> Self {
         Self { k }
+    }
+
+    /// Fuse independent vector rankings from the same table snapshot.
+    ///
+    /// Pass one batch per search, in retrieval order, with matching fields
+    /// and a non-null UInt64 `_rowid` column. Only the first occurrence of a
+    /// row in each list contributes `1 / (k + rank)`, starting at rank 1.
+    /// Results are sorted by descending fused score, then ascending row ID.
+    /// With `deduplicate`, the first occurrence supplies the output columns.
+    /// Otherwise each occurrence is returned with the same fused score.
+    ///
+    /// Collect each search into one ordered batch so ranks continue across
+    /// stream batches and restart only for the next search.
+    ///
+    /// ```
+    /// use arrow::compute::concat_batches;
+    /// use futures::TryStreamExt;
+    /// use lancedb::query::{ExecutableQuery, QueryBase};
+    /// use lancedb::rerankers::rrf::RRFReranker;
+    ///
+    /// # async fn example(table: &lancedb::Table, vectors: Vec<Vec<f32>>) -> lancedb::Result<()> {
+    /// let mut lists = Vec::new();
+    /// for vector in vectors {
+    ///     let stream = table
+    ///         .vector_search(vector)?
+    ///         .with_row_id()
+    ///         .limit(10)
+    ///         .execute()
+    ///         .await?;
+    ///     let schema = stream.schema();
+    ///     let batches = stream.try_collect::<Vec<_>>().await?;
+    ///     lists.push(concat_batches(&schema, &batches)?);
+    /// }
+    /// let fused = RRFReranker::default().rerank_multivector(&lists, true)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn rerank_multivector(
+        &self,
+        results: &[RecordBatch],
+        deduplicate: bool,
+    ) -> Result<RecordBatch> {
+        let first = results.first().ok_or_else(|| Error::InvalidInput {
+            message: "expected at least one vector result list".into(),
+        })?;
+        let schema = first.schema();
+        if schema.column_with_name(RELEVANCE_SCORE).is_some() {
+            return Err(Error::InvalidInput {
+                message: format!("input already contains {RELEVANCE_SCORE}"),
+            });
+        }
+
+        // Track the last contributing list alongside each score, so repeated
+        // hits cannot vote twice or change the rank of later candidates.
+        let mut scores = HashMap::new();
+        let mut rows = Vec::new();
+        for (list, batch) in results.iter().enumerate() {
+            if batch.schema().fields() != schema.fields() {
+                return Err(Error::InvalidInput {
+                    message: format!("vector result list {list} has different fields"),
+                });
+            }
+            let ids = batch
+                .column_by_name(ROW_ID)
+                .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
+                .ok_or_else(|| Error::InvalidInput {
+                    message: format!("vector results require a UInt64 {ROW_ID} column"),
+                })?;
+            if ids.null_count() != 0 {
+                return Err(Error::InvalidInput {
+                    message: format!("{ROW_ID} must not contain nulls for rank fusion"),
+                });
+            }
+            for (position, &id) in ids.values().iter().enumerate() {
+                let (score, last_list) = scores.entry(id).or_insert((0.0_f64, None));
+                if last_list.is_none() || !deduplicate {
+                    rows.push((id, (list, position)));
+                }
+                if *last_list != Some(list) {
+                    *score += 1.0 / (f64::from(self.k) + (position + 1) as f64);
+                    *last_list = Some(list);
+                }
+            }
+        }
+
+        // Match Python's accumulation precision and sort on the returned
+        // Float32 scores. Gather the payload only after ranking.
+        let mut ranked = rows
+            .into_iter()
+            .map(|(id, index)| (scores[&id].0 as f32, id, index))
+            .collect::<Vec<_>>();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let relevance = Float32Array::from_iter_values(ranked.iter().map(|row| row.0));
+        let indices = ranked.into_iter().map(|row| row.2).collect::<Vec<_>>();
+        let batches = results.iter().collect::<Vec<_>>();
+        let fused = interleave_record_batch(&batches, &indices)?;
+        Ok(fused.try_with_column(relevance_score_field(), Arc::new(relevance))?)
     }
 
     fn rerank_list(&self, results: RecordBatch) -> Result<RecordBatch> {
@@ -188,6 +286,67 @@ impl Reranker for RRFReranker {
 pub mod test {
     use super::*;
     use arrow_array::StringArray;
+
+    #[test]
+    fn test_multivector_fusion() {
+        let ranking = |ids: Vec<u64>, names: Vec<&str>| {
+            RecordBatch::try_from_iter([
+                (
+                    ROW_ID,
+                    Arc::new(UInt64Array::from(ids)) as arrow_array::ArrayRef,
+                ),
+                ("name", Arc::new(StringArray::from(names))),
+            ])
+            .unwrap()
+        };
+        let lists = [
+            ranking(vec![40, 40, 20], vec!["first", "repeat", "shared"]),
+            ranking(vec![10, 20], vec!["other", "second"]),
+            ranking(vec![], vec![]),
+        ];
+        let rrf = RRFReranker::new(1.0);
+        let fused = rrf.rerank_multivector(&lists, true).unwrap();
+        let names: StringArray = downcast_array(fused.column(1));
+        assert_eq!(names, StringArray::from(vec!["shared", "other", "first"]));
+        let scores: Float32Array = downcast_array(fused.column(2));
+        let shared = (1.0 / 4.0 + 1.0 / 3.0) as f32;
+        assert_eq!(scores.values().as_ref(), &[shared, 0.5, 0.5]);
+
+        let all = rrf.rerank_multivector(&lists, false).unwrap();
+        let names: StringArray = downcast_array(all.column(1));
+        assert_eq!(
+            names,
+            StringArray::from(vec!["shared", "second", "other", "first", "repeat"])
+        );
+        let scores: Float32Array = downcast_array(all.column(2));
+        assert_eq!(scores.values().as_ref(), &[shared, shared, 0.5, 0.5, 0.5]);
+    }
+
+    #[test]
+    fn test_multivector_validates_inputs() {
+        let rrf = RRFReranker::default();
+        let batch =
+            |name, ids: arrow_array::ArrayRef| RecordBatch::try_from_iter([(name, ids)]).unwrap();
+        let ids = Arc::new(UInt64Array::from(vec![42]));
+        let valid = batch(ROW_ID, ids.clone());
+        let missing = batch("id", ids);
+        let wrong_type = batch(ROW_ID, Arc::new(StringArray::from(vec!["42"])));
+        let null = batch(ROW_ID, Arc::new(UInt64Array::from(vec![None])));
+        let scored = rrf
+            .rerank_multivector(std::slice::from_ref(&valid), true)
+            .unwrap();
+        for (inputs, reason) in [
+            (vec![], "at least one"),
+            (vec![wrong_type], "UInt64"),
+            (vec![missing.clone()], ROW_ID),
+            (vec![null], "nulls"),
+            (vec![valid, missing], "different fields"),
+            (vec![scored], RELEVANCE_SCORE),
+        ] {
+            let err = rrf.rerank_multivector(&inputs, false).unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+        }
+    }
 
     #[tokio::test]
     async fn test_rrf_reranker() {
