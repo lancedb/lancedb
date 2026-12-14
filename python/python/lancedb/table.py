@@ -169,6 +169,14 @@ from .schema import (
 from .resources import _resource_options
 
 
+def _normalize_index_names(
+    index_names: Union[str, Iterable[str]],
+) -> List[str]:
+    if isinstance(index_names, str):
+        return [index_names]
+    return list(index_names)
+
+
 def _should_push_down_query_table(
     namespace_client: Optional[Any], pushdown_operations: set
 ) -> bool:
@@ -7791,6 +7799,7 @@ class LanceTable(Table):
         index_names: Union[str, Iterable[str]],
         timeout: timedelta = timedelta(seconds=300),
     ) -> None:
+        index_names = _normalize_index_names(index_names)
         return LOOP.run(self._table.wait_for_index(index_names, timeout))
 
     def stats(self) -> TableStatistics:
@@ -10638,9 +10647,7 @@ class AsyncTable:
         timeout: timedelta
             Timeout to wait for asynchronous indexing. The default is 5 minutes.
         """
-        if isinstance(index_names, str):
-            index_names = [index_names]
-        await self._inner.wait_for_index(list(index_names), timeout)
+        await self._inner.wait_for_index(_normalize_index_names(index_names), timeout)
 
     async def stats(self) -> TableStatistics:
         """

@@ -4095,9 +4095,15 @@ def test_remote_embedding_config_does_not_warn_or_drop_metadata(caplog):
 
 
 @pytest.mark.parametrize(
-    "index_names", [["id_idx"], "id_idx"], ids=["list", "single_name"]
+    "index_names",
+    [["id_idx"], "id_idx", None],
+    ids=["list", "single_name", "generator"],
 )
 def test_table_wait_for_index_timeout(index_names):
+    def list_index_names():
+        for index in table.list_indices():
+            yield index.name
+
     def handler(request):
         index_stats = dict(
             index_type="BTREE", num_indexed_rows=1000, num_unindexed_rows=1
@@ -4151,6 +4157,8 @@ def test_table_wait_for_index_timeout(index_names):
 
     with mock_lancedb_connection(handler) as db:
         table = db.create_table("test", [{"id": 1}])
+        if index_names is None:
+            index_names = list_index_names()
         with pytest.raises(
             RuntimeError,
             match=re.escape(
