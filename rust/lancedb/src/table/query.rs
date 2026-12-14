@@ -499,6 +499,14 @@ async fn create_plan_canonical(
         Some(enable) => enable,
         None => has_spec,
     };
+    if let Some(vq) = vector_query
+        && vq.query_vector.iter().any(|vec| vec.null_count() > 0)
+    {
+        return Err(Error::InvalidInput {
+            message: "query vector must not contain null values".into(),
+        });
+    }
+
     if use_rte {
         options.reject_scan_memory_bounds_for(
             "MemWAL LSM / RTE scans; set use_rte(false) to scan the base table with local scanner memory bounds",
@@ -6108,6 +6116,29 @@ mod tests {
         assert!(
             matches!(err, Error::InvalidInput { ref message } if message.contains("null")),
             "expected InvalidInput mentioning null, got {err:?}"
+        );
+
+        // Guard RTE early-return path too when VectorQueryRequest is constructed directly.
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table
+            .enable_rte(crate::table::RTEWriteSpec::unsharded())
+            .await
+            .unwrap();
+        let rte_req = VectorQueryRequest {
+            query_vector: vec![with_null.clone()],
+            ..Default::default()
+        };
+        let err = table
+            .base_table()
+            .create_plan(
+                &AnyQuery::VectorQuery(rte_req),
+                QueryExecutionOptions::default(),
+            )
+            .await
+            .expect_err("expected null element in RTE VectorQueryRequest to fail");
+        assert!(
+            matches!(err, Error::InvalidInput { ref message } if message.contains("null")),
+            "expected InvalidInput mentioning null on RTE path, got {err:?}"
         );
 
         // Guard namespace pushdown vector conversion for both Float32Array and FixedSizeListArray.
