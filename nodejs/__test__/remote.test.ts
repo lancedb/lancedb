@@ -3199,6 +3199,22 @@ describe("remote connection", () => {
         new_namespace: ["ns2"],
       });
     });
+
+    it("includes empty new_namespace when explicitly moving to root", async () => {
+      const { url, body } = await captureRenameRequest(async (db) => {
+        await db.renameTable("table1", "table2", {
+          namespacePath: ["ns1"],
+          newNamespacePath: [],
+        });
+      });
+      expect(url).toBe("/v1/table/ns1$table1/rename/");
+      expect(body).toEqual({
+        // biome-ignore lint/style/useNamingConvention: snake_case mandated by the server wire format
+        new_table_name: "table2",
+        // biome-ignore lint/style/useNamingConvention: snake_case mandated by the server wire format
+        new_namespace: [],
+      });
+    });
   });
 });
 

@@ -1037,7 +1037,7 @@ class DBConnection(EnforceOverrides):
         if cur_namespace_path is None:
             cur_namespace_path = []
         if new_namespace_path is None:
-            new_namespace_path = []
+            new_namespace_path = cur_namespace_path
         raise NotImplementedError(
             "rename_table is not supported for this connection type"
         )
@@ -2705,7 +2705,7 @@ class LanceDBConnection(DBConnection):
         if cur_namespace_path is None:
             cur_namespace_path = []
         if new_namespace_path is None:
-            new_namespace_path = []
+            new_namespace_path = cur_namespace_path
         LOOP.run(
             self._conn.rename_table(
                 cur_name,
@@ -3285,6 +3285,11 @@ class AsyncConnection(object):
         -------
         CreateNamespaceResponse
             Response containing namespace properties
+
+        Raises
+        ------
+        TypeError
+            If mode is not a string or None.
         """
         from lance_namespace import CreateNamespaceResponse
 
@@ -3317,6 +3322,11 @@ class AsyncConnection(object):
         -------
         DropNamespaceResponse
             Response containing properties and transaction_id if applicable.
+
+        Raises
+        ------
+        TypeError
+            If mode or behavior is not a string or None.
         """
         from lance_namespace import DropNamespaceResponse
 
@@ -4137,7 +4147,7 @@ class AsyncConnection(object):
         if cur_namespace_path is None:
             cur_namespace_path = []
         if new_namespace_path is None:
-            new_namespace_path = []
+            new_namespace_path = cur_namespace_path
         await self._inner.rename_table(
             cur_name,
             new_name,

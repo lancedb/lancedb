@@ -18,6 +18,15 @@ export class RRFReranker {
     this.inner = inner;
   }
 
+  /**
+   * Creates an RRF reranker.
+   *
+   * @param k The constant used in the RRF formula. Must be greater than 0 and
+   * finite as a 32-bit float (it is passed to the native reranker as an `f32`).
+   * `0`, and positive values that round to `0` as a 32-bit float (such as
+   * `1e-50`), are rejected; pass a positive `k` such as the default `60`.
+   * @throws If `k` is not greater than 0 or is not finite as a 32-bit float.
+   */
   public static async create(k: number = 60) {
     return new RRFReranker(
       await NativeRRFReranker.tryNew(new Float32Array([k])),

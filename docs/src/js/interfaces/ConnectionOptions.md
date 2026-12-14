@@ -131,4 +131,4 @@ optional storageOptions: Record<string, string>;
 
 (For LanceDB Embedded only): configuration for object storage.
 
-The available options are described at https://docs.lancedb.com/storage/
+The available options are described at <https://docs.lancedb.com/storage/>

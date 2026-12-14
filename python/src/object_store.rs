@@ -412,6 +412,9 @@ impl PyObjectStoreRegistry {
     ///     this package. Version 1 supports reads and listings only; writes
     ///     raise a not-supported error. Registration retains the provider even
     ///     after the Python object and capsule are collected.
+    ///     The provider's shared library must remain loaded until process exit,
+    ///     unless its loader can prove all callback, buffer, and background uses
+    ///     have ended. Retaining the provider or capsule alone is insufficient.
     fn register_provider(&self, scheme: &str, provider: &Bound<'_, PyAny>) -> PyResult<()> {
         let scheme = normalize_scheme(scheme)?;
         let provider = provider_from_py(provider)?;

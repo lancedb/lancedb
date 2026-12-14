@@ -688,7 +688,7 @@ impl Connection {
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.get_inner()?.clone();
         let cur_ns_path = cur_namespace_path.unwrap_or_default();
-        let new_ns_path = new_namespace_path.unwrap_or_default();
+        let new_ns_path = new_namespace_path.unwrap_or_else(|| cur_ns_path.clone());
         future_into_py(self_.py(), async move {
             inner
                 .rename_table(cur_name, new_name, &cur_ns_path, &new_ns_path)

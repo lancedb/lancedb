@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 import numpy as np
 import pyarrow as pa
 import pyarrow.fs as pa_fs
+import pydantic
 
 from ._lancedb import validate_table_name as native_validate_table_name
 from .dependencies import _check_for_pandas, pandas as pd
@@ -282,6 +283,7 @@ def is_vector_column(data_type: pa.DataType) -> bool:
     -------
     bool: True if the column is a vector column.
     """
+    data_type = _unwrap_rank1_tensor_type(data_type)
     if pa.types.is_fixed_size_list(data_type) and (
         pa.types.is_floating(data_type.value_type)
         or pa.types.is_uint8(data_type.value_type)
@@ -293,6 +295,7 @@ def is_vector_column(data_type: pa.DataType) -> bool:
 
 
 def infer_vector_column_dim(data_type: pa.DataType) -> Optional[int]:
+    data_type = _unwrap_rank1_tensor_type(data_type)
     if pa.types.is_fixed_size_list(data_type):
         return data_type.list_size
     if pa.types.is_list(data_type):
@@ -585,6 +588,14 @@ def _(value: dict):
         )
         + ")"
     )
+
+
+@value_to_sql.register(pydantic.BaseModel)
+def _(value: pydantic.BaseModel):
+    # A nested model is a struct, written the same way as in add().
+    from .pydantic import model_to_dict
+
+    return value_to_sql(model_to_dict(value))
 
 
 @value_to_sql.register(pa.Scalar)

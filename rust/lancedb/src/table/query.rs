@@ -192,6 +192,14 @@ async fn can_execute_namespace_query(table: &NativeTable, query: &AnyQuery) -> R
 
 fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
     let base = query.base();
+    // The directory namespace treats k = 0 as unbounded for plain scans.
+    if matches!(query, AnyQuery::Query(_))
+        && base.full_text_search.is_none()
+        && base.limit == Some(0)
+    {
+        return true;
+    }
+
     // QueryTable rejects dynamic projections and always auto-projects search scores.
     if matches!(&base.select, Select::Dynamic(_))
         || (base.disable_scoring_autoprojection
@@ -230,6 +238,16 @@ fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
         .as_ref()
         .and_then(|fts| fts.wand_factor)
         .is_some_and(|wf| wf != 1.0)
+    {
+        return true;
+    }
+
+    if query
+        .base()
+        .full_text_search
+        .as_ref()
+        .and_then(|fts| unsupported_namespace_fts_feature(&fts.query))
+        .is_some()
     {
         return true;
     }
@@ -481,6 +499,14 @@ async fn create_plan_canonical(
         Some(enable) => enable,
         None => has_spec,
     };
+    if let Some(vq) = vector_query
+        && vq.query_vector.iter().any(|vec| vec.null_count() > 0)
+    {
+        return Err(Error::InvalidInput {
+            message: "query vector must not contain null values".into(),
+        });
+    }
+
     if use_rte {
         options.reject_scan_memory_bounds_for(
             "MemWAL LSM / RTE scans; set use_rte(false) to scan the base table with local scanner memory bounds",
@@ -545,9 +571,17 @@ async fn create_plan_canonical(
                 vectors.len(),
             );
             for vec in vectors {
-                fsl_builder
-                    .values()
-                    .append_slice(vec.as_primitive::<Float32Type>().values());
+                let array =
+                    vec.as_primitive_opt::<Float32Type>()
+                        .ok_or_else(|| Error::InvalidInput {
+                            message: "VectorQuery vector must be of type Float32".into(),
+                        })?;
+                if array.null_count() > 0 {
+                    return Err(Error::InvalidInput {
+                        message: "query vector must not contain null values".into(),
+                    });
+                }
+                fsl_builder.values().append_slice(array.values());
                 fsl_builder.append(true);
             }
             query_vector = Some(Arc::new(fsl_builder.finish()));
@@ -1540,7 +1574,49 @@ async fn execute_namespace_query(
     parse_arrow_ipc_response(response_bytes).await
 }
 
+fn unsupported_namespace_fts_feature(query: &FtsQuery) -> Option<&'static str> {
+    match query {
+        FtsQuery::CombinedFields(_) => Some("CombinedFieldsQuery"),
+        FtsQuery::Match(match_query) => {
+            if match_query.document_granularity.is_some() {
+                Some("document_granularity")
+            } else if match_query.fuzziness.is_none() {
+                Some("automatic fuzziness")
+            } else {
+                None
+            }
+        }
+        FtsQuery::Phrase(phrase_query) => phrase_query
+            .document_granularity
+            .map(|_| "document_granularity"),
+        FtsQuery::MultiMatch(multi_match) => multi_match.match_queries.iter().find_map(|q| {
+            if q.document_granularity.is_some() {
+                Some("document_granularity")
+            } else if q.fuzziness.is_none() {
+                Some("automatic fuzziness")
+            } else {
+                None
+            }
+        }),
+        FtsQuery::Boost(boost) => unsupported_namespace_fts_feature(&boost.positive)
+            .or_else(|| unsupported_namespace_fts_feature(&boost.negative)),
+        FtsQuery::Boolean(boolean) => boolean
+            .must
+            .iter()
+            .chain(boolean.should.iter())
+            .chain(boolean.must_not.iter())
+            .find_map(unsupported_namespace_fts_feature),
+    }
+}
+
 fn namespace_fts_query(fts: &FullTextSearchQuery) -> Result<Box<QueryTableRequestFullTextQuery>> {
+    if let Some(feature) = unsupported_namespace_fts_feature(&fts.query) {
+        return Err(Error::NotSupported {
+            message: format!(
+                "namespace QueryTable does not support {feature}; execute the query locally"
+            ),
+        });
+    }
     if !matches!(&fts.query, FtsQuery::Match(query) if query.operator == FullTextOperator::Or) {
         let query = serde_json::to_value(&fts.query)
             .and_then(serde_json::from_value)
@@ -1786,12 +1862,22 @@ fn extract_query_vector(
 
 /// Convert an Arrow array to a Vec<f32>.
 fn array_to_f32_vec(arr: &Arc<dyn arrow_array::Array>) -> Result<Vec<f32>> {
+    if arr.null_count() > 0 {
+        return Err(Error::InvalidInput {
+            message: "query vector must not contain null values".to_string(),
+        });
+    }
     // Handle FixedSizeList (common for vectors)
     if let Some(fsl) = arr
         .as_any()
         .downcast_ref::<arrow_array::FixedSizeListArray>()
     {
         let values = fsl.values();
+        if values.null_count() > 0 {
+            return Err(Error::InvalidInput {
+                message: "query vector must not contain null values".to_string(),
+            });
+        }
         if let Some(f32_arr) = values.as_any().downcast_ref::<arrow_array::Float32Array>() {
             return Ok(f32_arr.values().to_vec());
         }
@@ -2260,6 +2346,60 @@ mod tests {
             convert_to_namespace_query(&wand_hybrid),
             Err(Error::NotSupported { message }) if message.contains("wand_factor")
         ));
+    }
+
+    #[test]
+    fn test_namespace_query_unsupported_fts_features_fall_back_locally() {
+        use lance_index::scalar::inverted::DocumentGranularity;
+        use lance_index::scalar::inverted::query::{
+            BooleanQuery, CombinedFieldsQuery, MatchQuery, Occur, PhraseQuery,
+        };
+
+        let combined = CombinedFieldsQuery::try_new(
+            "hello".to_string(),
+            vec!["title".to_string(), "body".to_string()],
+        )
+        .unwrap();
+        let nested_combined =
+            BooleanQuery::new([(Occur::Must, FtsQuery::CombinedFields(combined.clone()))]);
+        let match_auto_fuzz = MatchQuery::new("hellp".to_string())
+            .with_column(Some("title".to_string()))
+            .with_fuzziness(None);
+        let nested_auto_fuzz =
+            BooleanQuery::new([(Occur::Must, FtsQuery::Match(match_auto_fuzz.clone()))]);
+        let match_granularity = MatchQuery::new("hello".to_string())
+            .with_column(Some("title".to_string()))
+            .with_document_granularity(DocumentGranularity::Row);
+        let phrase_granularity = PhraseQuery::new("hello world".to_string())
+            .with_column(Some("title".to_string()))
+            .with_document_granularity(DocumentGranularity::Row);
+
+        for (fts_query, expected_feature) in [
+            (FtsQuery::CombinedFields(combined), "CombinedFieldsQuery"),
+            (FtsQuery::Boolean(nested_combined), "CombinedFieldsQuery"),
+            (FtsQuery::Match(match_auto_fuzz), "automatic fuzziness"),
+            (FtsQuery::Boolean(nested_auto_fuzz), "automatic fuzziness"),
+            (FtsQuery::Match(match_granularity), "document_granularity"),
+            (FtsQuery::Phrase(phrase_granularity), "document_granularity"),
+        ] {
+            let query = AnyQuery::Query(QueryRequest {
+                full_text_search: Some(lance_index::scalar::FullTextSearchQuery::new_query(
+                    fts_query,
+                )),
+                ..Default::default()
+            });
+            assert!(
+                requires_local_namespace_execution(&query),
+                "expected {expected_feature} to require local execution"
+            );
+            assert!(
+                matches!(
+                    convert_to_namespace_query(&query),
+                    Err(Error::NotSupported { message }) if message.contains(expected_feature)
+                ),
+                "expected NotSupported mentioning {expected_feature}"
+            );
+        }
     }
 
     #[test]
@@ -5919,5 +6059,100 @@ mod tests {
             }
         }
         assert_eq!(payload_lens, vec![128, 256 * 1024, 128]);
+    }
+
+    #[tokio::test]
+    async fn test_direct_vector_query_request_rejects_null_elements() {
+        use crate::connect;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                false,
+            ),
+        ]));
+        let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            vec![
+                Some(vec![Some(1.0_f32), Some(0.0)]),
+                Some(vec![Some(1.0_f32), Some(10.0)]),
+            ],
+            2,
+        );
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(vec![1, 2])), Arc::new(vectors)],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("null_vec_guard", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let valid: Arc<dyn arrow_array::Array> = Arc::new(Float32Array::from(vec![1.0_f32, 10.0]));
+        let with_null: Arc<dyn arrow_array::Array> =
+            Arc::new(Float32Array::from(vec![Some(1.0_f32), None]));
+
+        // Guard batch multi-vector planning even when VectorQueryRequest is constructed directly.
+        let req = VectorQueryRequest {
+            query_vector: vec![valid, with_null.clone()],
+            ..Default::default()
+        };
+        let err = table
+            .base_table()
+            .create_plan(
+                &AnyQuery::VectorQuery(req),
+                QueryExecutionOptions::default(),
+            )
+            .await
+            .expect_err("expected null element in batch VectorQueryRequest to fail");
+        assert!(
+            matches!(err, Error::InvalidInput { ref message } if message.contains("null")),
+            "expected InvalidInput mentioning null, got {err:?}"
+        );
+
+        // Guard RTE early-return path too when VectorQueryRequest is constructed directly.
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table
+            .enable_rte(crate::table::RTEWriteSpec::unsharded())
+            .await
+            .unwrap();
+        let rte_req = VectorQueryRequest {
+            query_vector: vec![with_null.clone()],
+            ..Default::default()
+        };
+        let err = table
+            .base_table()
+            .create_plan(
+                &AnyQuery::VectorQuery(rte_req),
+                QueryExecutionOptions::default(),
+            )
+            .await
+            .expect_err("expected null element in RTE VectorQueryRequest to fail");
+        assert!(
+            matches!(err, Error::InvalidInput { ref message } if message.contains("null")),
+            "expected InvalidInput mentioning null on RTE path, got {err:?}"
+        );
+
+        // Guard namespace pushdown vector conversion for both Float32Array and FixedSizeListArray.
+        let err = array_to_f32_vec(&with_null).expect_err("expected null Float32Array to fail");
+        assert!(matches!(err, Error::InvalidInput { ref message } if message.contains("null")));
+
+        let fsl_with_null: Arc<dyn arrow_array::Array> = Arc::new(
+            FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                vec![Some(vec![Some(1.0_f32), None])],
+                2,
+            ),
+        );
+        let err = array_to_f32_vec(&fsl_with_null)
+            .expect_err("expected null FixedSizeListArray element to fail");
+        assert!(matches!(err, Error::InvalidInput { ref message } if message.contains("null")));
     }
 }

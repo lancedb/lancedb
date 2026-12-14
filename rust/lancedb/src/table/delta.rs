@@ -14,7 +14,9 @@ use lance::Dataset;
 use lance::dataset::delta::{DatasetDelta, DatasetDeltaBuilder};
 use lance::dataset::scanner::DatasetRecordBatchStream;
 use lance::dataset::transaction::{Operation, Transaction};
-use lance_core::{ROW_CREATED_AT_VERSION_FIELD, ROW_ID_FIELD, ROW_LAST_UPDATED_AT_VERSION_FIELD};
+use lance_core::{
+    ROW_CREATED_AT_VERSION, ROW_ID, ROW_ID_FIELD, ROW_LAST_UPDATED_AT_VERSION, WILDCARD,
+};
 
 use crate::error::{Error, Result};
 
@@ -81,7 +83,6 @@ pub struct TableDelta {
     delta: DatasetDelta,
     transactions: Vec<Transaction>,
     row_change_error: Option<String>,
-    row_schema: SchemaRef,
     deleted_schema: SchemaRef,
 }
 
@@ -137,7 +138,6 @@ impl TableDelta {
         };
 
         Ok(Self {
-            row_schema: row_change_schema(&end),
             deleted_schema: deleted_row_ids_schema(),
             begin,
             end,
@@ -210,7 +210,16 @@ impl TableDelta {
 
     async fn scan_rows(&self, change: DeltaRowChange) -> Result<DatasetRecordBatchStream> {
         if self.begin_version == self.end_version {
-            return Ok(empty_stream(self.row_schema.clone()));
+            // Use the row-change scan projection so the empty stream exposes
+            // the same Blob descriptors and metadata as a nonempty range.
+            let mut scanner = self.end.scan();
+            scanner.with_fragments(Vec::new()).project(&[
+                WILDCARD,
+                ROW_ID,
+                ROW_CREATED_AT_VERSION,
+                ROW_LAST_UPDATED_AT_VERSION,
+            ])?;
+            return Ok(empty_stream(scanner.schema().await?));
         }
         self.ensure_row_changes_allowed()?;
         let rows = match change {
@@ -403,18 +412,6 @@ fn branch_label(branch: Option<&str>) -> &str {
     branch.unwrap_or("main")
 }
 
-fn row_change_schema(end: &Dataset) -> SchemaRef {
-    let base = ArrowSchema::from(end.schema());
-    let mut fields = base.fields().to_vec();
-    fields.push(Arc::new((*ROW_ID_FIELD).clone()));
-    fields.push(Arc::new((*ROW_CREATED_AT_VERSION_FIELD).clone()));
-    fields.push(Arc::new((*ROW_LAST_UPDATED_AT_VERSION_FIELD).clone()));
-    Arc::new(ArrowSchema::new_with_metadata(
-        fields,
-        base.metadata().clone(),
-    ))
-}
-
 fn deleted_row_ids_schema() -> SchemaRef {
     Arc::new(ArrowSchema::new(vec![Arc::new((*ROW_ID_FIELD).clone())]))
 }
@@ -428,7 +425,7 @@ fn empty_stream(schema: SchemaRef) -> DatasetRecordBatchStream {
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{Array, Int32Array, RecordBatch, UInt64Array};
+    use arrow_array::{Array, Int32Array, RecordBatch, UInt64Array, record_batch};
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use futures::TryStreamExt;
     use lance::dataset::WriteParams;
@@ -510,6 +507,40 @@ mod tests {
                 ..Default::default()
             }),
         }
+    }
+
+    #[tokio::test]
+    async fn test_empty_delta_matches_blob_scan_schema() -> Result<()> {
+        let tmp_dir = tempdir().unwrap();
+        let conn = connect(tmp_dir.path().to_str().unwrap()).execute().await?;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            crate::blob::blob("payload", true),
+        ]));
+        let table = conn
+            .create_empty_table("items", schema)
+            .storage_option("new_table_enable_stable_row_ids", "true")
+            .execute()
+            .await?;
+        let before = table.version().await?;
+        let batch = record_batch!(
+            ("id", Int32, [1]),
+            ("payload", Binary, [b"hello".as_slice()])
+        )?;
+        table.add(batch).execute().await?;
+        let after = table.version().await?;
+
+        let empty = table.delta(after, None).await?;
+        let changed = table.delta(before, None).await?;
+        for (empty, changed) in [
+            (empty.inserted_rows().await?, changed.inserted_rows().await?),
+            (empty.updated_rows().await?, changed.updated_rows().await?),
+            (empty.upserted_rows().await?, changed.upserted_rows().await?),
+        ] {
+            assert_eq!(empty.schema(), changed.schema());
+            assert!(empty.try_collect::<Vec<_>>().await?.is_empty());
+        }
+        Ok(())
     }
 
     #[tokio::test]
