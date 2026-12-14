@@ -676,15 +676,30 @@ fn resolve_single_index(
         .filter(|name| spec_maintains(details, name)))
 }
 
+fn selects_top_level(selected: &[String], name: &str) -> bool {
+    selected.iter().any(|c| {
+        c == name
+            || lance_core::datatypes::parse_field_path(c)
+                .is_ok_and(|parts| parts.as_slice() == [name])
+    })
+}
+
 /// Drop the primary-key columns Lance appends internally for dedup when the user's
-/// explicit projection did not request them, and drop auto-projected scoring columns
-/// (`_distance` / `_score`) when `disable_scoring_autoprojection` is set.
+/// explicit projection did not request them, and drop unrequested auto-projected
+/// scoring columns (`_distance` / `_score`) when `disable_scoring_autoprojection` is set.
 fn restore_projection(
     plan: Arc<dyn ExecutionPlan>,
     query: &VectorQueryRequest,
     pk_columns: &[String],
     table_schema: &lance_core::datatypes::Schema,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    let drop_distance = query.base.disable_scoring_autoprojection
+        && !query.query_vector.is_empty()
+        && table_schema.field("_distance").is_none();
+    let drop_score = query.base.disable_scoring_autoprojection
+        && query.base.full_text_search.is_some()
+        && table_schema.field("_score").is_none();
+
     let schema = plan.schema();
     let keep: Vec<(Arc<dyn PhysicalExpr>, String)> = match &query.base.select {
         Select::Columns(selected) => schema
@@ -692,9 +707,14 @@ fn restore_projection(
             .iter()
             .enumerate()
             .filter(|(_, f)| {
-                selected.iter().any(|c| c == f.name())
-                    || (!query.base.disable_scoring_autoprojection
-                        && !pk_columns.iter().any(|pk| pk == f.name()))
+                let name = f.name();
+                if selects_top_level(selected, name) {
+                    return true;
+                }
+                let is_leaked_pk = pk_columns.iter().any(|pk| pk == name);
+                let is_unrequested_scoring =
+                    (drop_distance && name == "_distance") || (drop_score && name == "_score");
+                !is_leaked_pk && !is_unrequested_scoring
             })
             .map(|(i, f)| {
                 (
@@ -703,30 +723,20 @@ fn restore_projection(
                 )
             })
             .collect(),
-        Select::All if query.base.disable_scoring_autoprojection => {
-            let drop_distance =
-                !query.query_vector.is_empty() && table_schema.field("_distance").is_none();
-            let drop_score =
-                query.base.full_text_search.is_some() && table_schema.field("_score").is_none();
-            if !drop_distance && !drop_score {
-                return Ok(plan);
-            }
-            schema
-                .fields()
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| {
-                    !(drop_distance && f.name() == "_distance")
-                        && !(drop_score && f.name() == "_score")
-                })
-                .map(|(i, f)| {
-                    (
-                        Arc::new(Column::new(f.name(), i)) as Arc<dyn PhysicalExpr>,
-                        f.name().clone(),
-                    )
-                })
-                .collect()
-        }
+        Select::All if drop_distance || drop_score => schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| {
+                !(drop_distance && f.name() == "_distance") && !(drop_score && f.name() == "_score")
+            })
+            .map(|(i, f)| {
+                (
+                    Arc::new(Column::new(f.name(), i)) as Arc<dyn PhysicalExpr>,
+                    f.name().clone(),
+                )
+            })
+            .collect(),
         _ => return Ok(plan),
     };
     if keep.len() == schema.fields().len() {
@@ -1244,5 +1254,82 @@ mod tests {
             .unwrap();
         let all_schema = all_batches[0].schema();
         assert!(all_schema.field_with_name("_distance").is_err());
+
+        // Backtick-quoted _score still survives when explicitly selected with opt-out.
+        let mut quoted_fts = table
+            .query()
+            .full_text_search(
+                FullTextSearchQuery::new("alpha".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
+            )
+            .select(Select::columns(&["text", "`_score`"]))
+            .limit(3);
+        quoted_fts.mut_query().disable_scoring_autoprojection = true;
+        let quoted_batches: Vec<RecordBatch> = quoted_fts
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let quoted_schema = quoted_batches[0].schema();
+        let quoted_cols: Vec<&str> = quoted_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(quoted_cols, vec!["text", "_score"]);
+    }
+
+    #[test]
+    fn nested_projection_and_doc_index_survive_scoring_suppression() {
+        use crate::query::QueryRequest;
+        use arrow_schema::Field;
+        use datafusion_physical_plan::empty::EmptyExec;
+        use lance_index::scalar::FullTextSearchQuery;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "meta",
+                DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into()),
+                true,
+            ),
+            Field::new("_doc_index", DataType::UInt32, true),
+            Field::new("_score", DataType::Float32, true),
+        ]));
+        let table_schema = lance_core::datatypes::Schema::try_from(&ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "meta",
+                DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into()),
+                true,
+            ),
+        ]))
+        .unwrap();
+        let query = VectorQueryRequest {
+            base: QueryRequest {
+                select: Select::columns(&["meta.a"]),
+                full_text_search: Some(FullTextSearchQuery::new("alpha".to_string())),
+                disable_scoring_autoprojection: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let plan = restore_projection(
+            Arc::new(EmptyExec::new(schema)),
+            &query,
+            &["id".into()],
+            &table_schema,
+        )
+        .unwrap();
+        let out_schema = plan.schema();
+        let cols: Vec<&str> = out_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(cols, vec!["meta", "_doc_index"]);
     }
 }
