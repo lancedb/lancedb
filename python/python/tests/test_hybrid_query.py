@@ -700,8 +700,11 @@ def test_hybrid_rrf_reuses_embedding_cache_for_pinned_metadata(tmp_path, monkeyp
             "text": ["alpha", "beta"],
             "vector": pa.array([[0.0, 0.0], [10.0, 0.0]], pa.list_(pa.float32(), 2)),
         }
-    ).replace_schema_metadata(embedding_metadata(0))
-    table = lancedb.connect(tmp_path).create_table("hybrid_model", data)
+    )
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "hybrid_model", data.replace_schema_metadata(embedding_metadata(0))
+    )
     table.create_index("text", config=FTS())
     query = table.search("unmatched", query_type="hybrid").limit(1)
     explicit = (
@@ -720,12 +723,16 @@ def test_hybrid_rrf_reuses_embedding_cache_for_pinned_metadata(tmp_path, monkeyp
     assert explicit.to_batches().read_all()["text"].to_pylist() == ["alpha"]
     assert loaded == [0]
 
-    next_metadata = embedding_metadata(10)["embedding_functions"].decode()
     pin = table._pin_current_snapshot
 
     def pin_before_metadata_change():
         pinned = pin()
-        table.to_lance().update_schema_metadata({"embedding_functions": next_metadata})
+        updated = db.create_table(
+            "hybrid_model",
+            data.replace_schema_metadata(embedding_metadata(10)),
+            mode="overwrite",
+        )
+        updated.create_index("text", config=FTS())
         table.checkout_latest()
         return pinned
 
