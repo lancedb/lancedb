@@ -2883,6 +2883,9 @@ async def test_async_accelerated_index_checkout_after_prepare_cannot_retarget_wr
 
 @pytest.mark.asyncio
 async def test_async_accelerated_index_branch_replaced_after_prepare_rejected(tmp_path):
+    from contextlib import nullcontext
+    import inspect
+
     import lance
     from lancedb.index import IvfFlat
 
@@ -2899,13 +2902,24 @@ async def test_async_accelerated_index_branch_replaced_after_prepare_rejected(tm
         await main.branches.create("exp")
         return snapshot
 
+    supports_branch_root = (
+        "_serialized_branch_root"
+        in inspect.signature(lance.LanceDataset.__init__).parameters
+    )
+
     async def open_replacement_branch():
         root_uri = await stale.uri()
         return lance.LanceDataset(f"{root_uri}/tree/exp", version=1)
 
+    to_lance_ctx = (
+        nullcontext()
+        if supports_branch_root
+        else patch.object(stale, "to_lance", open_replacement_branch)
+    )
+
     with (
         patch.object(stale, "_prepare_pylance_write", prepare_then_replace),
-        patch.object(stale, "to_lance", open_replacement_branch),
+        to_lance_ctx,
     ):
         with pytest.raises(RuntimeError, match="deleted and recreated"):
             await stale.create_index(
