@@ -6631,6 +6631,51 @@ def test_create_scalar_index(mem_db: DBConnection):
     assert scalar_index.name == "custom_y_index"
 
 
+def test_wait_for_index_accepts_string(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("wait_for_index_string", data=[{"id": 1}])
+    table.create_index("id", config=BTree(), name="id_idx")
+
+    table.wait_for_index("id_idx", timeout=timedelta(seconds=1))
+
+
+def test_wait_for_index_consumes_generator_on_caller_thread(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("wait_for_index_generator", data=[{"id": 1}])
+    table.create_index("id", config=BTree(), name="id_idx")
+
+    def index_names():
+        for index in table.list_indices():
+            yield index.name
+
+    errors = []
+
+    def wait_for_index():
+        try:
+            table.wait_for_index(index_names(), timeout=timedelta(seconds=1))
+        except BaseException as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=wait_for_index, daemon=True)
+    thread.start()
+    thread.join(timeout=5)
+
+    assert not thread.is_alive(), "wait_for_index deadlocked"
+    if errors:
+        raise errors[0]
+
+
+@pytest.mark.asyncio
+async def test_async_wait_for_index_accepts_iterable(tmp_path):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("wait_for_index_iterable", data=[{"id": 1}])
+    await table.create_index("id", config=BTree(), name="id_idx")
+
+    await table.wait_for_index(
+        (name for name in ["id_idx"]), timeout=timedelta(seconds=1)
+    )
+
+
 def test_create_index_nested_field_paths(mem_db: DBConnection):
     schema = pa.schema(
         [
