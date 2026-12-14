@@ -124,7 +124,7 @@ The example uses `block_size=512` and [DataLoader workers](#dataloader-workers).
 - The table needs at least `num_splits * block_size` live rows (after `filter`), so that each split gets at least one full block. The example below needs at least 32,768.
 - `block_size` cannot be combined with `shuffle_clump_size` or `split_strategy`; passing both raises `ValueError`.
 
-For block shuffle on LanceDB Embedded tables stored on disk or in object storage, install the `pylance` extra. The following example pins a compatible pair of pre-releases. The LanceDB index provides `lancedb`, and the Lance index provides `pylance`.
+For faster block shuffle on LanceDB Embedded tables stored on disk or in object storage, install the `pylance` extra. Without it, block reads still work but use the slower query path. The following example pins a compatible pair of pre-releases. The LanceDB index provides `lancedb`, and the Lance index provides `pylance`.
 
 ```bash
 pip install --pre \
