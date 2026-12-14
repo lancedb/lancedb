@@ -3773,6 +3773,29 @@ def test_null_bad_vectors_in_non_nullable_vector_input(mem_db: DBConnection, ten
     assert table.to_arrow()["vector"].to_pylist() == [[1.0, 2.0], None, [5.0, 6.0]]
 
 
+@pytest.mark.parametrize("tensor", [False, True])
+def test_null_bad_vectors_keep_requested_non_nullable_schema(
+    mem_db: DBConnection, tensor
+):
+    vectors = pa.FixedShapeTensorArray.from_numpy_ndarray(
+        np.array([[1.0, 2.0]], dtype=np.float32)
+    )
+    if not tensor:
+        vectors = vectors.storage
+    schema = pa.schema([pa.field("vector", vectors.type, nullable=False)])
+    data = pa.Table.from_arrays([vectors], schema=schema)
+
+    table = mem_db.create_table("test", data, schema=schema, on_bad_vectors="null")
+
+    assert not table.schema.field("vector").nullable
+    null_vector = pa.array([None], type=pa.list_(pa.float32(), 2))
+    if tensor:
+        null_vector = pa.ExtensionArray.from_storage(vectors.type, null_vector)
+    with pytest.raises(Exception, match="null"):
+        table.add(pa.table({"vector": null_vector}))
+    assert table.count_rows() == 1
+
+
 @pytest.mark.parametrize("bad_prefix", [[np.nan, 3.0], [np.nan, 3.0, 4.0]])
 def test_bad_vectors_inferred_reader_uses_surviving_rows(
     mem_db: DBConnection, bad_prefix

@@ -1713,6 +1713,7 @@ def _sanitize_data(
 
     # This happens before the cast so we can fix vector columns with
     # incorrect lengths before they are cast to FSL.
+    declared_schema = reader.schema
     reader = _handle_bad_vectors(
         reader,
         on_bad_vectors=on_bad_vectors,
@@ -1721,6 +1722,7 @@ def _sanitize_data(
         metadata=metadata,
         overwrite_schema=overwrite_schema,
     )
+    reader = _restore_declared_nullability(reader, declared_schema, target_schema)
 
     if target_schema is None:
         vector_columns = (
@@ -1746,6 +1748,45 @@ def _sanitize_data(
     reader = _cast_to_target_schema(reader, target_schema, allow_subschema)
 
     return reader
+
+
+def _restore_declared_nullability(
+    reader: pa.RecordBatchReader,
+    declared_schema: pa.Schema,
+    target_schema: Optional[pa.Schema],
+) -> pa.RecordBatchReader:
+    """Undo the nullable vector fields of on_bad_vectors="null" where nothing
+    allows nulls.
+
+    The sanitizer marks a non-nullable vector field nullable so that replaced
+    vectors can reach a nullable target field. A field stays non-nullable when
+    the input declared it so and the target field (if any) does too, so the
+    stored or cast schema keeps the requested constraint.
+    """
+    fields = []
+    changed = False
+    for field in reader.schema:
+        index = declared_schema.get_field_index(field.name)
+        if field.nullable and index >= 0 and not declared_schema.field(index).nullable:
+            target_field = (
+                None
+                if target_schema is None
+                or target_schema.get_field_index(field.name) < 0
+                else target_schema.field(field.name)
+            )
+            if target_field is None or not target_field.nullable:
+                field = field.with_nullable(False)
+                changed = True
+        fields.append(field)
+    if not changed:
+        return reader
+    schema = pa.schema(fields, metadata=reader.schema.metadata)
+
+    def gen():
+        for batch in reader:
+            yield pa.RecordBatch.from_arrays(batch.columns, schema=schema)
+
+    return pa.RecordBatchReader.from_batches(schema, gen())
 
 
 def _cast_to_target_schema(
