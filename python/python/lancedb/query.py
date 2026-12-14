@@ -2694,32 +2694,40 @@ class LanceQueryBuilder(ABC):
                 **kwargs,
             )
 
-        table_schema = self._table.schema
-        has_blob_columns = schema_has_blob_field(table_schema)
-        output_schema = getattr(self, "output_schema", None)
-        if (
-            has_blob_columns
-            and output_schema is not None
-            and schema_has_blob_field(output_schema())
-        ):
-            if (flatten is None or blob_mode != "lazy") and timeout is None:
-                df = self._plain_scan_to_pandas(
-                    blob_mode, flatten=flatten, _schema=table_schema, **kwargs
-                )
-                if df is not None:
-                    return df
-            if _query_needs_lance_scanner(self):
-                raise _unsupported_blob_pandas_error(
-                    "this query shape cannot use Lance native pandas conversion"
-                )
-
         arrow_mode: BlobMode = "descriptions" if blob_mode == "lazy" else blob_mode
-        tbl = self._to_arrow_in_mode(timeout, arrow_mode, schema=table_schema)
+        if type(self) is LanceHybridQueryBuilder and self._uses_builtin_to_arrow():
+            # Use the execution schema for conversion, including when the
+            # candidate searches and payload take run on a pinned handle.
+            tbl, table_schema = self._collect_hybrid_arrow(
+                timeout=timeout, blob_mode=arrow_mode
+            )
+        else:
+            table_schema = self._table.schema
+            output_schema = getattr(self, "output_schema", None)
+            if (
+                schema_has_blob_field(table_schema)
+                and output_schema is not None
+                and schema_has_blob_field(output_schema())
+            ):
+                if (flatten is None or blob_mode != "lazy") and timeout is None:
+                    df = self._plain_scan_to_pandas(
+                        blob_mode, flatten=flatten, _schema=table_schema, **kwargs
+                    )
+                    if df is not None:
+                        return df
+                if _query_needs_lance_scanner(self):
+                    raise _unsupported_blob_pandas_error(
+                        "this query shape cannot use Lance native pandas conversion"
+                    )
+            tbl = self._to_arrow_in_mode(timeout, arrow_mode, schema=table_schema)
+
         if (
             blob_mode == "lazy"
             and schema_has_blob_field(tbl.schema)
             and not blob_v2_projection_sources(
-                table_schema if has_blob_columns else self._table.schema,
+                table_schema
+                if schema_has_blob_field(table_schema)
+                else self._table.schema,
                 self._columns,
             )
         ):
@@ -5251,12 +5259,25 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
         self._reject_paginated_terminal()
+        table, _ = self._collect_hybrid_arrow(
+            timeout=timeout, blob_mode=blob_mode, schema=schema
+        )
+        return table
+
+    def _collect_hybrid_arrow(
+        self,
+        *,
+        timeout: Optional[timedelta],
+        blob_mode: BlobMode,
+        schema: Optional[pa.Schema] = None,
+    ) -> tuple[pa.Table, Optional[pa.Schema]]:
         builder, results, blob_sources, schema = self._execute_hybrid_page(
             timeout=timeout, blob_mode=blob_mode, schema=schema
         )
-        return builder._finish_hybrid_results(
+        table = builder._finish_hybrid_results(
             results, blob_mode=blob_mode, blob_sources=blob_sources, schema=schema
         )
+        return table, schema
 
     def _late_materialization_snapshot(
         self,
