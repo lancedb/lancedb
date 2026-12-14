@@ -25,7 +25,7 @@ use crate::database::namespace::LanceNamespaceDatabase;
 use crate::error::{BoxError, CreateDirSnafu, Error, Result, TableNotFoundHint};
 use crate::io::object_store::MirroringObjectStoreWrapper;
 use crate::table::NativeTable;
-use crate::utils::validate_table_name;
+use crate::utils::{PatchStoreParam, validate_table_name};
 
 use lance_namespace::models::{
     CreateNamespaceRequest, CreateNamespaceResponse, DescribeNamespaceRequest,
@@ -1205,6 +1205,57 @@ impl Database for ListingDatabase {
         };
 
         let data_schema = request.data.arrow_schema();
+
+        // When `ExistOk` is combined with `initial_bases`, check manifest existence via
+        // the commit handler before `NativeTable::create` would validate existing bases,
+        // so the caller's `ExistOk` callback can supply read configuration for an
+        // existing table (while keeping `TableAlreadyExists` fallback for concurrent creates).
+        if matches!(request.mode, CreateTableMode::ExistOk(_))
+            && write_params.initial_bases.is_some()
+        {
+            let probe_store_params = match self.store_wrapper.clone() {
+                Some(wrapper) => Some(write_params.store_params.clone().unwrap_or_default())
+                    .patch_with_store_wrapper(wrapper)?
+                    .expect("patching Some(ObjectStoreParams) returns Some"),
+                None => write_params.store_params.clone().unwrap_or_default(),
+            };
+            let (probe_store, probe_base_path) = ObjectStore::from_uri_and_params(
+                self.session.store_registry(),
+                &table_uri,
+                &probe_store_params,
+            )
+            .await?;
+            let commit_handler = match write_params.commit_handler.clone() {
+                Some(handler) => handler,
+                None => {
+                    lance_table::io::commit::commit_handler_from_url_and_store(
+                        &table_uri,
+                        &Some(probe_store_params),
+                        &probe_store,
+                    )
+                    .await?
+                }
+            };
+            match commit_handler
+                .resolve_latest_location(&probe_base_path, &probe_store)
+                .await
+            {
+                Ok(_) => {
+                    return self
+                        .handle_table_exists(
+                            &request.name,
+                            request.namespace_path.clone(),
+                            request.location,
+                            request.mode,
+                            &data_schema,
+                            exist_ok_base_store_params,
+                        )
+                        .await;
+                }
+                Err(lance::Error::NotFound { .. } | lance::Error::DatasetNotFound { .. }) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
 
         let create_result = if let Some(target) =
             super::listing_staging::resolve_stageable_local_target(
@@ -4785,5 +4836,93 @@ mod tests {
             err.to_string().contains("base_store_params"),
             "expected cross-authority rejection for unrelated base, got: {err}"
         );
+    }
+
+    #[rstest::rstest]
+    #[case::listing(false)]
+    #[case::namespace(true)]
+    #[tokio::test]
+    async fn create_table_exist_ok_callback_authorizes_later_added_cross_authority_base(
+        #[case] use_namespace: bool,
+    ) {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let db = if use_namespace {
+            let mut props = HashMap::new();
+            props.insert("root".to_string(), root.to_string());
+            crate::connect_namespace("dir", props)
+                .execute()
+                .await
+                .unwrap()
+        } else {
+            crate::connect(root).execute().await.unwrap()
+        };
+        let make_batch = || {
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1]))]).unwrap()
+        };
+        let initial_base = url::Url::from_directory_path(dir.path().join("media"))
+            .unwrap()
+            .to_string();
+        let make_bases = || {
+            vec![lance_table::format::BasePath::new(
+                0,
+                initial_base.clone(),
+                None,
+                false,
+            )]
+        };
+
+        let created = db
+            .create_table("items", make_batch())
+            .initial_bases(make_bases())
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(created.count_rows(None).await.unwrap(), 1);
+        created
+            .add_bases(vec![lance_table::format::BasePath::new(
+                0,
+                "s3://later-added-authority/media".to_string(),
+                None,
+                false,
+            )])
+            .await
+            .unwrap();
+        let expected_version = created.version().await.unwrap();
+
+        // Default retry without authorizing the later-added cross-authority base stays rejected.
+        let default_err = db
+            .create_table("items", make_batch())
+            .initial_bases(make_bases())
+            .mode(CreateTableMode::exist_ok(|req| req))
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            default_err.to_string().contains("base_store_params"),
+            "expected cross-authority rejection without callback grant, got: {default_err}"
+        );
+
+        // Custom ExistOk callback is invoked and can configure ReadParams to open the table
+        // without changing its version or row count.
+        let callback_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let callback_flag = callback_ran.clone();
+        let reopened = db
+            .create_table("items", make_batch())
+            .initial_bases(make_bases())
+            .mode(CreateTableMode::exist_ok(move |mut req| {
+                callback_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let mut params = req.lance_read_params.unwrap_or_default();
+                params.allow_external_blob_outside_bases = true;
+                req.lance_read_params = Some(params);
+                req
+            }))
+            .execute()
+            .await
+            .unwrap();
+        assert!(callback_ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(reopened.version().await.unwrap(), expected_version);
+        assert_eq!(reopened.count_rows(None).await.unwrap(), 1);
     }
 }
