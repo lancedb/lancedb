@@ -2059,6 +2059,12 @@ export class LocalTable extends Table {
   }
 
   async createIndex(column: string, options?: Partial<IndexOptions>) {
+    if (options?.waitTimeoutSeconds !== undefined) {
+      validateNonNegativeInteger(
+        options.waitTimeoutSeconds,
+        "waitTimeoutSeconds",
+      );
+    }
     // Bit of a hack to get around the fact that TS has no package-scope.
     // biome-ignore lint/suspicious/noExplicitAny: skip
     const nativeIndex = (options?.config as any)?.inner;
@@ -2076,6 +2082,12 @@ export class LocalTable extends Table {
     column: string,
     options?: Partial<IndexOptions>,
   ): Promise<Job> {
+    if (options?.waitTimeoutSeconds !== undefined) {
+      validateNonNegativeInteger(
+        options.waitTimeoutSeconds,
+        "waitTimeoutSeconds",
+      );
+    }
     // biome-ignore lint/suspicious/noExplicitAny: skip
     const nativeIndex = (options?.config as any)?.inner;
     return new Job(
@@ -2135,6 +2147,7 @@ export class LocalTable extends Table {
     indexNames: string[],
     timeoutSeconds: number,
   ): Promise<void> {
+    validateNonNegativeInteger(timeoutSeconds, "timeoutSeconds");
     await this.inner.waitForIndex(indexNames, timeoutSeconds);
   }
 

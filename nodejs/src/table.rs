@@ -397,8 +397,12 @@ impl Table {
             builder = builder.replace(replace);
         }
         if let Some(timeout) = wait_timeout_s {
-            builder =
-                builder.wait_timeout(std::time::Duration::from_secs(timeout.try_into().unwrap()));
+            let timeout = u64::try_from(timeout).map_err(|_| {
+                convert_error(&lancedb::Error::InvalidInput {
+                    message: "waitTimeoutSeconds must be a non-negative integer".into(),
+                })
+            })?;
+            builder = builder.wait_timeout(std::time::Duration::from_secs(timeout));
         }
         if let Some(name) = name {
             builder = builder.name(name);
@@ -429,8 +433,12 @@ impl Table {
             builder = builder.replace(replace);
         }
         if let Some(timeout) = wait_timeout_s {
-            builder =
-                builder.wait_timeout(std::time::Duration::from_secs(timeout.try_into().unwrap()));
+            let timeout = u64::try_from(timeout).map_err(|_| {
+                convert_error(&lancedb::Error::InvalidInput {
+                    message: "waitTimeoutSeconds must be a non-negative integer".into(),
+                })
+            })?;
+            builder = builder.wait_timeout(std::time::Duration::from_secs(timeout));
         }
         if let Some(name) = name {
             builder = builder.name(name);
@@ -502,7 +510,13 @@ impl Table {
 
     #[napi(catch_unwind)]
     pub async fn wait_for_index(&self, index_names: Vec<String>, timeout_s: i64) -> Result<()> {
-        let timeout = std::time::Duration::from_secs(timeout_s.try_into().unwrap());
+        let timeout = u64::try_from(timeout_s)
+            .map(std::time::Duration::from_secs)
+            .map_err(|_| {
+                convert_error(&lancedb::Error::InvalidInput {
+                    message: "timeoutSeconds must be a non-negative integer".into(),
+                })
+            })?;
         let index_names: Vec<&str> = index_names.iter().map(|s| s.as_str()).collect();
         let slice: &[&str] = &index_names;
 
