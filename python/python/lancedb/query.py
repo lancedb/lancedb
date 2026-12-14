@@ -4083,7 +4083,16 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         -------
         LanceVectorQueryBuilder
             The LanceQueryBuilder object.
+
+        Raises
+        ------
+        TypeError
+            If distance_type is not a string.
         """
+        if not isinstance(distance_type, str):
+            raise TypeError(
+                f"distance_type must be a str, got {type(distance_type).__name__}"
+            )
         self._distance_type = distance_type.lower()
         return self
 
@@ -5952,7 +5961,16 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         -------
         LanceVectorQueryBuilder
             The LanceQueryBuilder object.
+
+        Raises
+        ------
+        TypeError
+            If distance_type is not a string.
         """
+        if not isinstance(distance_type, str):
+            raise TypeError(
+                f"distance_type must be a str, got {type(distance_type).__name__}"
+            )
         self._distance_type = distance_type.lower()
         return self
 
