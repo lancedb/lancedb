@@ -9,6 +9,9 @@ extend-ignore-re = [
     'search\("nce"',
     # Garbled OCR output quoted verbatim in the VLM fine-tuning tutorial.
     "permission nstallation",
+    # `numpy.typing.NDArray` in the CocoIndex example
+    # (docs/web/snippets/cocoindex.mdx): typos splits it into "ND" + "Array".
+    "\\bNDArray\\b",
 ]
 
 [default.extend-identifiers]

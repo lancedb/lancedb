@@ -666,7 +666,8 @@
               "integrations/data/polars_arrow",
               "integrations/data/dlt",
               "integrations/data/voxel51",
-              "integrations/data/firecrawl"
+              "integrations/data/firecrawl",
+              "integrations/data/cocoindex"
             ]
           },
           {
