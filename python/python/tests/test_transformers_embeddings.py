@@ -85,6 +85,17 @@ def test_transformers_source_embeddings_all_null(fake_transformers):
     assert func.compute_source_embeddings([None, None]) == [None, None]
 
 
+def test_colbert_deprecated_alias_preserves_pooled_vectors(fake_transformers):
+    with pytest.warns(DeprecationWarning, match="mean-pooled.*pylate"):
+        legacy = get_registry().get("colbert").create()
+    generic = get_registry().get("huggingface").create()
+
+    assert legacy.ndims() == generic.ndims() == NDIMS
+    for compute in ["compute_source_embeddings", "compute_query_embeddings"]:
+        assert getattr(legacy, compute)("hello") == getattr(generic, compute)("hello")
+        assert getattr(legacy, compute)("hello") == [[5.0] * NDIMS]
+
+
 def test_transformers_add_with_null_text(tmp_path, fake_transformers):
     func = get_registry().get("huggingface").create(name="fake-model", max_retries=0)
     schema = pa.schema(

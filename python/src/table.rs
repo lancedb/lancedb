@@ -2094,6 +2094,20 @@ impl Table {
         })
     }
 
+    pub fn base_storage_options(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            inner.base_storage_options().await.infer_error()
+        })
+    }
+
+    pub fn _manifest_base_paths(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            inner.manifest_base_paths().await.infer_error()
+        })
+    }
+
     pub fn __repr__(&self) -> String {
         match &self.inner {
             None => format!("ClosedTable({})", self.name),
@@ -2230,6 +2244,21 @@ impl Table {
             } else {
                 Ok(None)
             }
+        })
+    }
+
+    /// Restore the original tracking branch after reopening a pinned snapshot.
+    #[pyo3(signature = (branch=None))]
+    pub fn _set_tracking_branch(
+        self_: PyRef<'_, Self>,
+        branch: Option<String>,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let dataset = inner.dataset().ok_or_else(|| {
+                PyValueError::new_err("branch identity is only available for Embedded tables")
+            })?;
+            dataset.set_tracking_branch(branch).infer_error()
         })
     }
 
@@ -2704,6 +2733,7 @@ impl Table {
         if let Some(validate_single_shard) = parameters.validate_single_shard {
             builder.validate_single_shard(validate_single_shard);
         }
+        builder.allow_external_blob_outside_bases(parameters.allow_external_blob_outside_bases);
 
         future_into_py(self_.py(), async move {
             let res = builder.execute(Box::new(batches)).await.infer_error()?;
@@ -3691,6 +3721,8 @@ pub struct MergeInsertParams {
     use_index: Option<bool>,
     use_rte: Option<bool>,
     validate_single_shard: Option<bool>,
+    #[pyo3(default)]
+    allow_external_blob_outside_bases: bool,
 }
 
 #[pyclass]

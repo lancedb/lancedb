@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import packageJson = require("../package.json");
 
 describe("package metadata", () => {
@@ -10,5 +12,24 @@ describe("package metadata", () => {
     expect(packageJson.peerDependenciesMeta["@types/node"]).toEqual({
       optional: true,
     });
+  });
+
+  it("whitelists files to include in the npm package", () => {
+    expect(packageJson.files).toEqual([
+      "dist",
+      "!dist/**/*.node",
+      "NODEJS_THIRD_PARTY_LICENSES.md",
+      "RUST_THIRD_PARTY_LICENSES.html",
+      "README.md",
+    ]);
+
+    const packageRoot = join(__dirname, "..");
+    for (const entry of packageJson.files) {
+      if (entry.startsWith("!") || entry === "dist") {
+        continue;
+      }
+      expect(existsSync(join(packageRoot, entry))).toBe(true);
+    }
+    expect(existsSync(join(packageRoot, ".npmignore"))).toBe(false);
   });
 });

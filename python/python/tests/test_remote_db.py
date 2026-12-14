@@ -315,6 +315,43 @@ async def test_add_retry_override(sync_api, retries, status):
 
 
 @pytest.mark.parametrize("sync_api", [False, True])
+@pytest.mark.asyncio
+async def test_merge_insert_rejects_external_blob_flag(sync_api):
+    def handler(request):
+        # Only the schema lookup may reach the server; the merge must not.
+        assert request.path == "/v1/table/test/describe/"
+        send_json(
+            request,
+            {
+                "version": 1,
+                "schema": {
+                    "fields": [
+                        {"name": "id", "type": {"type": "int64"}, "nullable": True}
+                    ]
+                },
+            },
+        )
+
+    def merge(table):
+        return (
+            table.merge_insert("id")
+            .when_not_matched_insert_all()
+            .execute([{"id": 1}], allow_external_blob_outside_bases=True)
+        )
+
+    match = "allow_external_blob_outside_bases is only supported in LanceDB Embedded"
+    if sync_api:
+        with mock_lancedb_connection(handler) as db:
+            with pytest.raises(NotImplementedError, match=match):
+                merge(db.open_table("test"))
+    else:
+        async with mock_lancedb_connection_async(handler) as db:
+            table = await db.open_table("test")
+            with pytest.raises(NotImplementedError, match=match):
+                await merge(table)
+
+
+@pytest.mark.parametrize("sync_api", [False, True])
 @pytest.mark.parametrize("namespace_path", [[], ["analytics", "features"]])
 @pytest.mark.parametrize("retries", [None, 0, 2])
 @pytest.mark.parametrize("status", [409, 429, 502, 503, 504])
@@ -4057,7 +4094,16 @@ def test_remote_embedding_config_does_not_warn_or_drop_metadata(caplog):
     )
 
 
-def test_table_wait_for_index_timeout():
+@pytest.mark.parametrize(
+    "index_names",
+    [["id_idx"], "id_idx", None],
+    ids=["list", "single_name", "generator"],
+)
+def test_table_wait_for_index_timeout(index_names):
+    def list_index_names():
+        for index in table.list_indices():
+            yield index.name
+
     def handler(request):
         index_stats = dict(
             index_type="BTREE", num_indexed_rows=1000, num_unindexed_rows=1
@@ -4111,13 +4157,15 @@ def test_table_wait_for_index_timeout():
 
     with mock_lancedb_connection(handler) as db:
         table = db.create_table("test", [{"id": 1}])
+        if index_names is None:
+            index_names = list_index_names()
         with pytest.raises(
             RuntimeError,
             match=re.escape(
                 'Timeout error: timed out waiting for indices: ["id_idx"] after 1s'
             ),
         ):
-            table.wait_for_index(["id_idx"], timedelta(seconds=1))
+            table.wait_for_index(index_names, timedelta(seconds=1))
 
 
 def _jieba_fts_handler(request):
@@ -4578,6 +4626,23 @@ def test_remote_fragment_constraints_fail_before_query():
     with query_test_table(query_handler) as table:
         with pytest.raises(NotImplementedError, match="fragment selection"):
             table.search().fragment_ids([0]).to_arrow()
+
+    assert query_calls == 0
+
+
+def test_remote_sync_query_limit_offset_fail_before_query():
+    query_calls = 0
+
+    def query_handler(body):
+        nonlocal query_calls
+        query_calls += 1
+        return pa.table({"id": [1]})
+
+    with query_test_table(query_handler) as table:
+        with pytest.raises(ValueError, match="limit must be an integer"):
+            table.search([1, 2, 3]).limit(True)
+        with pytest.raises(OverflowError, match="offset exceeds maximum"):
+            table.search([1, 2, 3]).offset(2**32)
 
     assert query_calls == 0
 
@@ -10296,6 +10361,38 @@ def test_remote_pyarrow_adapter_ignores_readahead_hints():
         adapter = PyarrowDatasetAdapter(table)
         out = adapter.head(2, batch_readahead=1, fragment_readahead=1)
         assert out["id"].to_pylist() == [1, 2]
+
+
+@pytest.mark.parametrize("use_scanner", [False, True])
+def test_expression_zero_head_bounds_enterprise_query(use_scanner):
+    from lancedb.integrations.pyarrow import PyarrowDatasetAdapter
+
+    rows = pa.table(
+        {
+            "text": ["x"] * 64,
+            "vector": pa.array([[1.0, 2.0, 3.0]] * 64, type=pa.list_(pa.float32(), 3)),
+        }
+    )
+    requests = []
+
+    def query_handler(body):
+        result = rows.slice(0, body["k"])
+        requests.append((body["k"], result.num_rows))
+        return result
+
+    with query_test_table(query_handler, server_version=Version("0.2.0")) as table:
+        dataset = PyarrowDatasetAdapter(table)
+        filt = pa.compute.field("text") == "absent"
+        result = (
+            dataset.scanner(columns=["text"], filter=filt).head(0)
+            if use_scanner
+            else dataset.head(0, columns=["text"], filter=filt)
+        )
+        assert result.num_rows == 0
+
+    assert requests and all(k <= 1 and num_rows <= 1 for k, num_rows in requests), (
+        requests
+    )
 
 
 @pytest.mark.asyncio

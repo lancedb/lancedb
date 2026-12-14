@@ -12,7 +12,7 @@ from .base import (
 )
 from .bedrock import BedrockImage, BedRockText
 from .cohere import CohereEmbeddingFunction
-from .gemini_text import GeminiText
+from .gemini_text import GeminiMultimodal, GeminiText
 from .instructor import InstructorEmbeddingFunction
 from .oci_genai import OCIGenAIEmbeddings
 from .ollama import OllamaEmbeddings
@@ -24,6 +24,7 @@ from .registry import EmbeddingFunctionRegistry, get_registry, register
 from .sentence_transformers import SentenceTransformerEmbeddings
 from .gte import GteEmbeddings
 from .transformers import TransformersEmbeddingFunction, ColbertEmbeddings
+from .pylate import PylateEmbeddings
 from .imagebind import ImageBindEmbeddings
 from .jinaai import JinaEmbeddings
 from .watsonx import WatsonxEmbeddings
@@ -52,6 +53,7 @@ __all__ = [
     "BedrockImage",
     "CohereEmbeddingFunction",
     "GeminiText",
+    "GeminiMultimodal",
     "GteEmbeddings",
     "InstructorEmbeddingFunction",
     "JinaEmbeddings",
@@ -59,6 +61,7 @@ __all__ = [
     "OllamaEmbeddings",
     "TransformersEmbeddingFunction",
     "ColbertEmbeddings",
+    "PylateEmbeddings",
     "VoyageAIEmbeddingFunction",
     "WatsonxEmbeddings",
     "ColPaliEmbeddings",

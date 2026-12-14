@@ -31,7 +31,13 @@ def test_add_bases_accepts_named_and_dataset_root(tmp_path):
         )
     )
 
-    reopened = db.open_table("photos")
+    with pytest.raises(ValueError, match="base_store_params"):
+        db.open_table("photos")
+
+    reopened = db.open_table(
+        "photos",
+        base_store_params={media.as_uri(): {}, parent.as_uri(): {}},
+    )
     hits = reopened.search().with_row_id(True).to_arrow()
     assert reopened.fetch_blobs("image", hits).to_pylist() == [payload]
 
@@ -87,3 +93,67 @@ def test_namespace_add_bases_accepts_file_uri(tmp_path):
     schema = pa.schema([pa.field("id", pa.int64())])
     table = db.create_table("photos", schema=schema)
     table.add_bases(media.as_uri())
+
+
+def test_add_bases_preserves_parent_grant_on_to_lance_and_pickle(tmp_path):
+    import pickle
+
+    pytest.importorskip("lance")
+    parent = tmp_path / "parent"
+    child = parent / "child"
+    child.mkdir(parents=True)
+    payload = b"child-payload"
+    photo = child / "photo.bin"
+    photo.write_bytes(payload)
+
+    db = lancedb.connect(tmp_path / "db")
+    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
+    db.create_table("photos", schema=schema)
+
+    # Open a handle with an explicit parent-prefix grant, add a child base
+    # under that parent, then write data through a normal handle so write-time
+    # store validation does not short-circuit before the read assertions.
+    table = db.open_table(
+        "photos",
+        base_store_params={parent.as_uri(): {"custom_parent_opt": "from-parent"}},
+    )
+    table.add_bases(child.as_uri())
+
+    normal_writer = db.open_table("photos", base_store_params={child.as_uri(): {}})
+    normal_writer.add(
+        pa.RecordBatch.from_arrays(
+            [pa.array([1], pa.int64()), lancedb.blob_uri_array([photo.as_uri()])],
+            schema=schema,
+        )
+    )
+    table.checkout_latest()
+    hits = table.search().with_row_id(True).to_arrow()
+    row_id = hits["_rowid"][0].as_py()
+
+    # The child base must inherit the parent's grant rather than shadowing it
+    # with empty options across live reads, to_lance(), and pickle round-trips.
+    assert table.fetch_blobs("image", hits).to_pylist() == [payload]
+    assert table._reopen_state()["base_store_params"] == {
+        parent.as_uri(): {"custom_parent_opt": "from-parent"}
+    }
+    ds = table.to_lance()
+    assert ds.take_blobs("image", ids=[row_id])[0].readall() == payload
+
+    restored = pickle.loads(pickle.dumps(table))
+    assert restored._reopen_state()["base_store_params"] == {
+        parent.as_uri(): {"custom_parent_opt": "from-parent"}
+    }
+    assert restored.fetch_blobs("image", hits).to_pylist() == [payload]
+
+    # Also prove the parent option is actually applied to reads (not ignored).
+    bad_parent = db.open_table(
+        "photos",
+        base_store_params={parent.as_uri(): {"scheduler_error_mode": "invalid"}},
+    )
+    with pytest.raises(ValueError, match="scheduler_error_mode"):
+        bad_parent.fetch_blobs("image", hits)
+    with pytest.raises(ValueError, match="scheduler_error_mode"):
+        bad_parent.to_lance().take_blobs("image", ids=[row_id])
+    restored_bad = pickle.loads(pickle.dumps(bad_parent))
+    with pytest.raises(ValueError, match="scheduler_error_mode"):
+        restored_bad.fetch_blobs("image", hits)

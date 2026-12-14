@@ -43,7 +43,7 @@ import {
   makeData,
 } from "apache-arrow";
 import { Buffers } from "apache-arrow/data";
-import { typedArrayToArrowType } from "./arrow_type";
+import { isLargeList, typedArrayToArrowType } from "./arrow_type";
 import {
   blobToRead,
   coerceBlobValue,
@@ -56,6 +56,7 @@ import {
   getRegistry,
   parseEmbeddingMetadata,
 } from "./embedding/registry";
+import { validateArrowExtensionSchemas } from "./native";
 import {
   sanitizeField,
   sanitizeSchema,
@@ -554,12 +555,265 @@ const isTrustedFloatVectorType = (type: DataType): boolean =>
 
 const hasDefaultVectorColumns = new WeakMap<MakeArrowTableOptions, boolean>();
 
-// biome-ignore lint/suspicious/noExplicitAny: skip
-function vectorFromArray(data: any, type?: DataType, recordColumn = false) {
+/** The number of values in a list value, or undefined if it has no length. */
+function listValueLength(value: object): number | undefined {
+  if (numericTypedTag(value) !== undefined) {
+    return TYPED_ARRAY_LENGTH.call(value);
+  }
+  const length = (value as { length?: unknown }).length;
+  return typeof length === "number" ? length : undefined;
+}
+
+/** True for a list, at any depth, of FixedSizeList. */
+function holdsFixedSizeList(type: DataType): type is List | FixedSizeList {
+  if (!isList(type) && !isLargeList(type) && !isFixedSizeList(type)) {
+    return false;
+  }
+  const child = type.children[0].type;
+  return isFixedSizeList(child) || holdsFixedSizeList(child);
+}
+
+/**
+ * Throws if a value does not have the length its FixedSizeList type declares.
+ * Arrow's builder cuts a longer value and pads a shorter one, which would
+ * silently store a different vector.
+ */
+function checkFixedSizeListLengths(
+  values: unknown[],
+  listSize: number,
+  column?: string,
+  row?: number,
+): void {
+  for (const [index, value] of values.entries()) {
+    if (typeof value !== "object" || value === null) continue;
+    const length = listValueLength(value);
+    if (length !== undefined && length !== listSize) {
+      const name = column === undefined ? "" : ` for column '${column}'`;
+      throw new Error(
+        `Expected a vector of length ${listSize}${name} but found length ${length} at row ${row ?? index}`,
+      );
+    }
+  }
+}
+
+/** `checkFixedSizeListLengths` for the FixedSizeLists inside list values. */
+function checkNestedFixedSizeLists(
+  values: unknown[],
+  type: List | FixedSizeList,
+  column?: string,
+  row?: number,
+): void {
+  const child = type.children[0].type;
+  for (const [index, value] of values.entries()) {
+    if (!Array.isArray(value)) continue;
+    if (isFixedSizeList(child)) {
+      checkFixedSizeListLengths(value, child.listSize, column, row ?? index);
+    }
+    if (holdsFixedSizeList(child)) {
+      checkNestedFixedSizeLists(value, child, column, row ?? index);
+    }
+  }
+}
+
+/** True for a FixedSizeBinary type, or one that holds it at any depth. */
+function holdsFixedSizeBinary(type: DataType): boolean {
+  return (
+    isFixedSizeBinary(type) ||
+    (type.children ?? []).some((child) => holdsFixedSizeBinary(child.type))
+  );
+}
+
+/**
+ * Throws if a binary value does not have the byte width its FixedSizeBinary
+ * type declares, also inside lists, structs and maps.  Like for vectors,
+ * Arrow's builder cuts a longer value and pads a shorter one with zeros.
+ */
+function checkFixedSizeBinaryWidths(
+  value: unknown,
+  type: DataType,
+  column: string | undefined,
+  row: number,
+): void {
+  if (typeof value !== "object" || value === null) return;
+  if (isFixedSizeBinary(type)) {
+    const length = listValueLength(value);
+    if (length !== undefined && length !== type.byteWidth) {
+      const name = column === undefined ? "" : ` for column '${column}'`;
+      throw new Error(
+        `Expected a binary value of ${type.byteWidth} bytes${name} but found ${length} bytes at row ${row}`,
+      );
+    }
+  } else if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
+    if (!Array.isArray(value)) return;
+    const child = type.children[0].type;
+    for (const item of value) {
+      checkFixedSizeBinaryWidths(item, child, column, row);
+    }
+  } else if (DataType.isStruct(type)) {
+    // Read each field the way Arrow's StructBuilder does: by position for an
+    // array, with get() only for a plain Map (a Map subclass is read by
+    // property, like any other object).
+    for (const [index, child] of type.children.entries()) {
+      const field = Array.isArray(value)
+        ? value[index]
+        : value.constructor === Map
+          ? (value as Map<string, unknown>).get(child.name)
+          : (value as Record<string, unknown>)[child.name];
+      checkFixedSizeBinaryWidths(field, child.type, column, row);
+    }
+  } else if (DataType.isMap(type)) {
+    const [key, item] = type.children[0].type.children;
+    const entries =
+      value instanceof Map ? Array.from(value) : Object.entries(value);
+    for (const [k, v] of entries) {
+      checkFixedSizeBinaryWidths(k, key.type, column, row);
+      checkFixedSizeBinaryWidths(v, item.type, column, row);
+    }
+  }
+}
+
+/** True for a list type, or one that holds a list at any depth. */
+function holdsList(type: DataType): boolean {
+  return (
+    isList(type) ||
+    isLargeList(type) ||
+    isFixedSizeList(type) ||
+    (type.children ?? []).some((child) => holdsList(child.type))
+  );
+}
+
+/** True for a type that holds a list or a Bool at any depth. */
+function holdsCheckedValues(type: DataType): boolean {
+  return (
+    holdsList(type) ||
+    DataType.isBool(type) ||
+    (type.children ?? []).some((child) => holdsCheckedValues(child.type))
+  );
+}
+
+/**
+ * Throws if a list value is a string, number, boolean or bigint, or a Bool
+ * value is a string, also inside lists, structs and maps.  Arrow's list
+ * builder reads any value by length and index, so it would store "abc" as
+ * ["a", "b", "c"] and a number or boolean as an empty list.  Its Bool builder
+ * stores every string, "true" included, as false.
+ */
+function checkListAndBoolValues(
+  value: unknown,
+  type: DataType,
+  column: string | undefined,
+  row: number,
+): void {
+  if (value === null || value === undefined) return;
+  if (DataType.isBool(type)) {
+    if (typeof value === "string" || value instanceof String) {
+      const name = column === undefined ? "" : ` for column '${column}'`;
+      throw new Error(
+        `Expected a boolean${name} but found string ${JSON.stringify(String(value))} at row ${row}`,
+      );
+    }
+    return;
+  }
+  if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
+    if (
+      (typeof value !== "object" && typeof value !== "function") ||
+      value instanceof String
+    ) {
+      const name = column === undefined ? "" : ` for column '${column}'`;
+      const shown =
+        typeof value === "string" || value instanceof String
+          ? JSON.stringify(String(value))
+          : typeof value === "bigint"
+            ? `${value}n`
+            : String(value);
+      throw new Error(
+        `Expected a list${name} but found ${typeof value === "object" ? "string" : typeof value} ${shown} at row ${row}`,
+      );
+    }
+    // The builder reads typed arrays by index too, so their elements are
+    // checked like array items.
+    if (
+      !Array.isArray(value) &&
+      !(ArrayBuffer.isView(value) && !(value instanceof DataView))
+    ) {
+      return;
+    }
+    const child = type.children[0].type;
+    if (!holdsCheckedValues(child)) return;
+    for (const item of value as ArrayLike<unknown> & Iterable<unknown>) {
+      checkListAndBoolValues(item, child, column, row);
+    }
+  } else if (DataType.isStruct(type)) {
+    if (typeof value !== "object") return;
+    // Read each field the way Arrow's StructBuilder does, like
+    // checkFixedSizeBinaryWidths.
+    for (const [index, child] of type.children.entries()) {
+      if (!holdsCheckedValues(child.type)) continue;
+      const field = Array.isArray(value)
+        ? value[index]
+        : value.constructor === Map
+          ? (value as Map<string, unknown>).get(child.name)
+          : (value as Record<string, unknown>)[child.name];
+      checkListAndBoolValues(field, child.type, column, row);
+    }
+  } else if (DataType.isMap(type)) {
+    if (typeof value !== "object") return;
+    const [key, item] = type.children[0].type.children;
+    const entries =
+      value instanceof Map ? Array.from(value) : Object.entries(value);
+    for (const [k, v] of entries) {
+      checkListAndBoolValues(k, key.type, column, row);
+      checkListAndBoolValues(v, item.type, column, row);
+    }
+  }
+}
+
+/** A valid value of the type, for a row that is only added to be dropped again. */
+function fillerValue(type: DataType): unknown {
+  if (isFixedSizeList(type)) {
+    return new Array(type.listSize).fill(fillerValue(type.children[0].type));
+  }
+  if (isInt(type)) {
+    return type.bitWidth === 64 ? BigInt(0) : 0;
+  }
+  if (isFloat(type)) {
+    return 0;
+  }
+  return isBool(type) ? false : null;
+}
+
+function vectorFromArray(
+  // biome-ignore lint/suspicious/noExplicitAny: skip
+  data: any,
+  type?: DataType,
+  recordColumn = false,
+  column?: string,
+) {
+  if (type !== undefined && holdsFixedSizeList(type)) {
+    checkNestedFixedSizeLists(data, type, column);
+  }
+  if (type !== undefined && holdsFixedSizeBinary(type)) {
+    for (const [row, value] of (data as unknown[]).entries()) {
+      checkFixedSizeBinaryWidths(value, type, column, row);
+    }
+  }
+  // Float vectors are left to the vector fast path below, like in
+  // numberConverter.
+  if (
+    type !== undefined &&
+    holdsCheckedValues(type) &&
+    !(DataType.isFixedSizeList(type) && DataType.isFloat(type.valueType))
+  ) {
+    for (const [row, value] of (data as unknown[]).entries()) {
+      checkListAndBoolValues(value, type, column, row);
+    }
+  }
   // Workaround for: https://github.com/apache/arrow/issues/45862
   // If FSL type with float
   if (DataType.isFixedSizeList(type) && DataType.isFloat(type.valueType)) {
-    const extendedData = [...data, new Array(type.listSize).fill(0.0)];
+    const listSize = type.listSize;
+    const extendedData = [...data, new Array(listSize).fill(0.0)];
+    checkFixedSizeListLengths(extendedData, listSize, column);
     const array =
       (recordColumn
         ? buildFloatFixedSizeList(extendedData, type)
@@ -568,6 +822,27 @@ function vectorFromArray(data: any, type?: DataType, recordColumn = false) {
   } else if (type === undefined) {
     return badVectorFromArray(data);
   } else {
+    if (isFixedSizeList(type)) {
+      checkFixedSizeListLengths(data, type.listSize, column);
+    }
+    if (isList(type) || isLargeList(type) || DataType.isMap(type)) {
+      // Arrow's own vectorFromArray only treats null as null.  For a field that
+      // a struct inside the list or map leaves out, it would store 0, "" or
+      // false.
+      const builder = makeBuilder({ type, nullValues: [null, undefined] });
+      for (const value of data) {
+        builder.append(value);
+      }
+      return builder.finish().toVector();
+    }
+    if (isFixedSizeList(type) && data.length > 0 && data.at(-1) == null) {
+      // The same issue as for the floats above: before version 20, Arrow leaves
+      // out the child values of null rows at the end.
+      return badVectorFromArray([...data, fillerValue(type)], type).slice(
+        0,
+        data.length,
+      );
+    }
     return badVectorFromArray(data, type);
   }
 }
@@ -643,12 +918,40 @@ export class MakeArrowTableOptions {
  * If a schema is provided then it will be used to determine the resulting array
  * types.  Fields will also be reordered to fit the order defined by the schema.
  *
+ * A `Date` is rounded down to the unit of its timestamp column, including dates
+ * before 1970.  For example, a column in seconds drops the milliseconds.
+ *
+ * A date column takes a `Date` or integer epoch milliseconds (a date64 column
+ * also a `bigint`); a date32 column keeps the UTC day of the value.  Other
+ * values, such as a string or an Invalid Date, are rejected instead of being
+ * stored as 1970-01-01.
+ *
+ * Integer, time and duration columns of any width accept both `number` and
+ * `bigint` values, also inside lists, maps and structs.  Float columns accept
+ * `bigint` values too (converted to `number`), except float vector
+ * (fixed-size list) columns.
+ *
  * If a schema is not provided then the types will be inferred and the field order
  * will be controlled by the order of properties in the first record.  If a type
  * is inferred it will always be nullable.
  *
  * If not all fields are found in the data, then a subset of the schema will be
  * returned.
+ *
+ * A value that only some records leave out is null.  Writing it to a column that
+ * is not nullable fails, like an explicit null.  The same applies to a field that a
+ * struct inside a list or map leaves out.
+ *
+ * A field that is not part of the provided schema is an error, at any depth.  A
+ * field whose value is `undefined` is ignored.
+ *
+ * A list column takes an array or a typed array, also inside lists, maps and
+ * structs.  A string, number, boolean or `bigint` is rejected instead of being
+ * stored as a list of its characters or as an empty list (except in float vector
+ * (fixed-size list) columns).
+ *
+ * A boolean column rejects a string, also inside lists, maps and structs,
+ * instead of storing it as `false` (`"true"` included).
  *
  * If the input is empty then a schema must be provided to create an empty table.
  *
@@ -1020,6 +1323,30 @@ function valueAtPath(datum: Record<string, unknown>, path: string[]): unknown {
   return current;
 }
 
+/**
+ * Replaces the values a record leaves out with null.  Arrow's builder would
+ * store 0, "" or false for them, so a non-nullable column would silently
+ * receive made-up data instead of being rejected.
+ *
+ * Not replaced are the children of a struct that is itself left out, and
+ * vectors, for which the builder already throws.
+ */
+function nullsForMissingValues(
+  values: unknown[],
+  data: Record<string, unknown>[],
+  field: Field,
+  path: string[],
+): unknown[] {
+  if (isFixedSizeList(field.type)) {
+    return values;
+  }
+  return values.map((value, row) =>
+    value === undefined && valueAtPath(data[row], path) !== undefined
+      ? null
+      : value,
+  );
+}
+
 function transposeData(
   data: Record<string, unknown>[],
   field: Field,
@@ -1073,11 +1400,12 @@ function transposeData(
     return arrowMakeVector(structData);
   } else {
     return makeVector(
-      values,
+      nullsForMissingValues(values, data, field, path),
       field.type,
       undefined,
       field.nullable,
       path.length === 0 && trusted?.has(field.type) === true,
+      valuesPath.join("."),
     );
   }
 }
@@ -1162,29 +1490,127 @@ function makeListVector(lists: unknown[][]): Vector<unknown> {
   return listBuilder.finish().toVector();
 }
 
-/** True for Timestamp(ms) and for a list, at any depth, of Timestamp(ms). */
-function holdsMillisecondTimestamps(type: DataType): boolean {
-  if (DataType.isTimestamp(type)) {
-    return type.unit === TimeUnit.MILLISECOND;
+/**
+ * True for a timestamp or date and for a list, at any depth, of timestamps
+ * or dates.
+ */
+function holdsTimestamps(type: DataType): type is Timestamp | Date_ | List {
+  return (
+    DataType.isTimestamp(type) ||
+    DataType.isDate(type) ||
+    (isList(type) && holdsTimestamps(type.children[0].type))
+  );
+}
+
+const MILLIS_PER_DAY = 86_400_000;
+
+/**
+ * Build a date vector by writing the days (date32) or milliseconds (date64)
+ * directly.
+ *
+ * A value must be a Date, integer epoch milliseconds or (for date64) a
+ * bigint of epoch milliseconds.  Arrow's own builder stores anything else
+ * in a date32 column as 1970-01-01 without an error: a string such as
+ * "2024-01-02", an Invalid Date, NaN or a fraction.  Arrow 15 also rounds
+ * dates before 1970 toward zero: a date32 is a day late unless the Date is
+ * at midnight, and a date64 comes back about 49.7 days late (like
+ * timestamps, see `makeSignedTimestampVector`).  A Date that is not at
+ * midnight UTC is stored as its UTC day, as in newer Arrow versions.
+ */
+function makeDateVector(values: unknown[], type: Date_): Vector {
+  const days = type.unit === DateUnit.DAY;
+  const data = days
+    ? new Int32Array(values.length)
+    : new BigInt64Array(values.length);
+  const validity: boolean[] = [];
+  for (const [i, value] of values.entries()) {
+    if (value === null || value === undefined) {
+      validity.push(false);
+      continue;
+    }
+    let millis: number | bigint;
+    if (value instanceof Date) {
+      millis = value.getTime();
+      if (Number.isNaN(millis)) {
+        throw new Error("Cannot store an Invalid Date in a date column");
+      }
+    } else if (typeof value === "number" && Number.isInteger(value)) {
+      millis = value;
+    } else if (typeof value === "bigint" && !days) {
+      millis = value;
+    } else {
+      const shown =
+        typeof value === "string" ? JSON.stringify(value) : String(value);
+      throw new Error(
+        `Cannot store ${shown} in a date column: expected a Date or ` +
+          "integer epoch milliseconds",
+      );
+    }
+    if (days) {
+      const day = Math.floor((millis as number) / MILLIS_PER_DAY);
+      if (day < -(2 ** 31) || day >= 2 ** 31) {
+        throw new Error(
+          `Date ${millis} ms is out of range for a date32 column`,
+        );
+      }
+      data[i] = day;
+    } else {
+      const ms = BigInt(millis);
+      if (ms !== BigInt.asIntN(64, ms)) {
+        throw new Error(`Date ${ms} ms is out of range for a date64 column`);
+      }
+      data[i] = ms;
+    }
+    validity.push(true);
   }
-  return isList(type) && holdsMillisecondTimestamps(type.children[0].type);
+  const nullCount = validity.filter((valid) => !valid).length;
+  return arrowMakeVector(
+    makeData({
+      type,
+      length: values.length,
+      nullCount,
+      nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
+      // Arrow 15 and 16 type the date64 buffer as Int32Array; same bytes.
+      data: data as unknown as Date_["TArray"],
+    }),
+  );
+}
+
+/** Convert integer epoch milliseconds to the unit of a timestamp column. */
+function millisToTimestampUnit(millis: number, unit: TimeUnit): bigint {
+  switch (unit) {
+    case TimeUnit.SECOND:
+      return BigInt(Math.floor(millis / 1000));
+    case TimeUnit.MILLISECOND:
+      return BigInt(millis);
+    case TimeUnit.MICROSECOND:
+      return BigInt(millis) * 1_000n;
+    case TimeUnit.NANOSECOND:
+      return BigInt(millis) * 1_000_000n;
+  }
 }
 
 /**
- * Build a Timestamp(ms) vector by writing the 64-bit values directly.
+ * Build a timestamp vector by writing the 64-bit values directly.
  *
- * Arrow 15 rounds the high 32 bits of a negative timestamp toward zero, so a
- * date before 1970 comes back 2^32 ms (about 49.7 days) late.  The bytes
- * written here are the same in every supported Arrow version.
+ * Arrow's own builder has three problems with Dates and epoch milliseconds:
+ *  - Arrow 15 rounds the high 32 bits of a negative timestamp toward zero, so
+ *    a date before 1970 comes back 2^32 units (about 49.7 days for ms) late.
+ *  - Nanoseconds are computed as a double, which is too imprecise for current
+ *    dates: the stored value is off by up to 128 ns.
+ *  - Arrow 17 and later throw for a second column unless the value is a whole
+ *    second.  Here it is rounded down, like in `Table.update`.
+ * The bytes written here are the same in every supported Arrow version.
  *
- * Returns undefined when a value is not a Date, an integer or a bigint, so
- * the caller can leave those inputs to Arrow as before.
+ * Returns undefined when a value is not a Date, an integer or (for
+ * milliseconds) a bigint, so the caller can leave those inputs to Arrow as
+ * before.
  */
 function makeSignedTimestampVector(
   values: unknown[],
-  type: DataType,
+  type: Timestamp,
 ): Vector | undefined {
-  const millis = new BigInt64Array(values.length);
+  const data = new BigInt64Array(values.length);
   const validity: boolean[] = [];
   for (const [i, value] of values.entries()) {
     if (value === null || value === undefined) {
@@ -1198,11 +1624,14 @@ function makeSignedTimestampVector(
         // conversion error that does not name the cause.
         throw new Error("Cannot store an Invalid Date in a timestamp column");
       }
-      millis[i] = BigInt(time);
-    } else if (typeof value === "bigint") {
-      millis[i] = value;
+      data[i] = millisToTimestampUnit(time, type.unit);
+    } else if (
+      typeof value === "bigint" &&
+      type.unit === TimeUnit.MILLISECOND
+    ) {
+      data[i] = value;
     } else if (typeof value === "number" && Number.isInteger(value)) {
-      millis[i] = BigInt(value);
+      data[i] = millisToTimestampUnit(value, type.unit);
     } else {
       return undefined;
     }
@@ -1211,19 +1640,20 @@ function makeSignedTimestampVector(
   const nullCount = validity.filter((valid) => !valid).length;
   return arrowMakeVector(
     makeData({
-      type: type as Timestamp,
+      type,
       length: values.length,
       nullCount,
       nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
       // Arrow 15 and 16 type this buffer as Int32Array; same bytes.
-      data: millis as unknown as Timestamp["TArray"],
+      data: data as unknown as Timestamp["TArray"],
     }),
   );
 }
 
 /**
- * Build a list of Timestamp(ms) so its items go through
- * `makeSignedTimestampVector`; Arrow's own list builder would skip it.
+ * Build a list of timestamps or dates so its items go through
+ * `makeSignedTimestampVector` or `makeDateVector`; Arrow's own list builder
+ * would skip them.
  *
  * Returns undefined when a list is neither an array nor a typed array, so
  * the caller can leave those inputs to Arrow as before.
@@ -1271,6 +1701,120 @@ function makeTimestampListVector(
   );
 }
 
+/**
+ * The bit width of the integers that store a value of `type`, for integer,
+ * time and duration types; undefined for other types.
+ */
+function integerBitWidth(type: DataType): number | undefined {
+  if (DataType.isInt(type) || DataType.isTime(type)) {
+    return type.bitWidth;
+  }
+  if (DataType.isDuration(type)) {
+    return 64;
+  }
+  return undefined;
+}
+
+/**
+ * Returns a function that converts the numbers in a value of type `type` to
+ * the JS type Arrow's builder needs: bigint for 64-bit integer columns and
+ * number for the others.  Time and duration columns are stored as integers,
+ * so they are converted the same way.  Float columns get numbers, so a bigint
+ * (for example an Int64 value read back from a table) can be written to them.
+ * Numbers inside lists, maps and structs are included, but not the items of
+ * float vectors (fixed-size lists of floats).
+ *
+ * Returns undefined when the type holds no numbers.
+ */
+function numberConverter(
+  type: DataType,
+): ((value: unknown) => unknown) | undefined {
+  if (DataType.isFloat(type)) {
+    return (value) => (typeof value === "bigint" ? Number(value) : value);
+  }
+  const bitWidth = integerBitWidth(type);
+  if (bitWidth !== undefined) {
+    return bitWidth === 64
+      ? // wrap in BigInt to avoid bug: https://github.com/apache/arrow/issues/40051
+        (value) => (typeof value === "number" ? BigInt(value) : value)
+      : // Similarly, bigint isn't supported for 16 or 32-bit ints.
+        (value) => (typeof value === "bigint" ? Number(value) : value);
+  }
+  if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
+    const childType = (type as List).children[0].type;
+    if (isFixedSizeList(type) && DataType.isFloat(childType)) {
+      // Float vectors are left to the vector fast path, which reads each
+      // element once and keeps Arrow's handling of bigint elements.
+      return undefined;
+    }
+    const convert = numberConverter(childType);
+    if (convert === undefined) {
+      return undefined;
+    }
+    return (value) => {
+      if (Array.isArray(value)) {
+        // Most arrays need no change: keep them instead of copying every one.
+        return value.some((item) => !Object.is(convert(item), item))
+          ? value.map((item) => convert(item))
+          : value;
+      }
+      if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
+        // All items of a typed array have the same JS type, so the first one
+        // shows whether they need converting.
+        const items = value as unknown as ArrayLike<unknown>;
+        return items.length === 0 || Object.is(convert(items[0]), items[0])
+          ? value
+          : Array.from(items, (item) => convert(item));
+      }
+      return value;
+    };
+  }
+  if (DataType.isStruct(type)) {
+    const children = type.children.map((child) => ({
+      name: child.name,
+      convert: numberConverter(child.type),
+    }));
+    if (children.every(({ convert }) => convert === undefined)) {
+      return undefined;
+    }
+    return (value) => {
+      if (!isObject(value)) {
+        return value;
+      }
+      // Read every field by name, like Arrow's builder.  Copying the object
+      // would lose inherited and non-enumerable properties.  fromEntries also
+      // keeps a field called __proto__, which an assignment would not.
+      return Object.fromEntries(
+        children.map(({ name, convert }) => [
+          name,
+          convert === undefined ? value[name] : convert(value[name]),
+        ]),
+      );
+    };
+  }
+  if (DataType.isMap(type)) {
+    const [key, item] = type.children[0].type.children;
+    const convertKey = numberConverter(key.type);
+    const convertItem = numberConverter(item.type);
+    if (convertKey === undefined && convertItem === undefined) {
+      return undefined;
+    }
+    return (value) => {
+      if (!(value instanceof Map) && !isObject(value)) {
+        return value;
+      }
+      const entries = value instanceof Map ? value : Object.entries(value);
+      return new Map(
+        Array.from(entries, ([k, v]) => [
+          convertKey === undefined ? k : convertKey(k),
+          convertItem === undefined ? v : convertItem(v),
+        ]),
+      );
+    };
+  }
+  return undefined;
+}
+
 /** Helper function to convert an Array of JS values to an Arrow Vector */
 function makeVector(
   values: unknown[],
@@ -1278,6 +1822,7 @@ function makeVector(
   stringAsDictionary?: boolean,
   nullable?: boolean,
   recordColumn = false,
+  column?: string,
   // biome-ignore lint/suspicious/noExplicitAny: skip
 ): Vector<any> {
   if (type !== undefined) {
@@ -1301,45 +1846,27 @@ function makeVector(
       }
     }
 
-    if (holdsMillisecondTimestamps(type)) {
+    if (holdsTimestamps(type)) {
       const vector = isList(type)
         ? makeTimestampListVector(values, type)
-        : makeSignedTimestampVector(values, type);
+        : DataType.isDate(type)
+          ? makeDateVector(values, type)
+          : makeSignedTimestampVector(values, type);
       if (vector !== undefined) {
         return vector;
       }
     }
 
     // No need for inference, let Arrow create it
-    if (type instanceof Int) {
-      if (DataType.isInt(type) && type.bitWidth === 64) {
-        // wrap in BigInt to avoid bug: https://github.com/apache/arrow/issues/40051
-        values = values.map((v) => {
-          if (v === null) {
-            return v;
-          } else if (typeof v === "bigint") {
-            return v;
-          } else if (typeof v === "number") {
-            return BigInt(v);
-          } else {
-            return v;
-          }
-        });
-      } else {
-        // Similarly, bigint isn't supported for 16 or 32-bit ints.
-        values = values.map((v) => {
-          if (typeof v == "bigint") {
-            return Number(v);
-          } else {
-            return v;
-          }
-        });
-      }
+    const convert = numberConverter(type);
+    if (convert !== undefined) {
+      values = values.map(convert);
     }
     return vectorFromArray(
       values,
       type,
       recordColumn && DataType.isFixedSizeList(type),
+      column,
     );
   }
   if (values.length === 0) {
@@ -1436,7 +1963,14 @@ async function applyEmbeddingsFromMetadata(
           dtype,
       );
     }
-    columns[vectorColumn] = makeVector(vectors, destType);
+    columns[vectorColumn] = makeVector(
+      vectors,
+      destType,
+      undefined,
+      undefined,
+      false,
+      vectorColumn,
+    );
   }
 
   // Add any missing columns from the schema as null vectors
@@ -1463,7 +1997,20 @@ async function applyEmbeddings<T>(
   schema?: SchemaLike,
 ): Promise<ArrowTable> {
   if (schema !== undefined && schema !== null) {
-    schema = sanitizeSchema(schema);
+    const target = sanitizeSchema(schema);
+    schema = target;
+    if (target.metadata.has("embedding_functions") || embeddings != null) {
+      const schemaBuffer = (value: Schema): Buffer =>
+        bufferView(
+          RecordBatchFileWriter.writeAll(new ArrowTable(value)).toUint8Array(
+            true,
+          ),
+        );
+      validateArrowExtensionSchemas(
+        schemaBuffer(table.schema),
+        schemaBuffer(target),
+      );
+    }
   }
   if (schema?.metadata.has("embedding_functions")) {
     return applyEmbeddingsFromMetadata(table, schema! as Schema);
@@ -1571,7 +2118,14 @@ async function applyEmbeddings<T>(
       );
     }
     const destType = newVectorType(dimensions, innerDestType);
-    newColumns[destColumn] = makeVector(vectors, destType);
+    newColumns[destColumn] = makeVector(
+      vectors,
+      destType,
+      undefined,
+      undefined,
+      false,
+      destColumn,
+    );
   }
 
   let newTable = new ArrowTable(newColumns);
@@ -1812,6 +2366,11 @@ export async function fromDataToBuffer(
     // before applying embeddings, since applyEmbeddingsFromMetadata expects all columns
     // to be present in the table
     if (schema && schema.metadata?.has("embedding_functions")) {
+      const names = new Set(schema.fields.map((field) => field.name));
+      const unknown = table.schema.fields.find(({ name }) => !names.has(name));
+      if (unknown !== undefined) {
+        throw new Error(`Found field not in schema: ${unknown.name}`);
+      }
       const alignedTable = alignTableToSchema(table, schema);
       return fromTableToBuffer(alignedTable, embeddings, schema);
     } else {
@@ -1888,7 +2447,24 @@ export async function fromTableToStreamBuffer(
 }
 
 /**
+ * `schema` with the column types that `source` really has.  Labeling a column's
+ * buffers with another type does not convert them, it makes readers
+ * misinterpret them.  LanceDB casts the columns to the table's types on write.
+ */
+function withSourceTypes(schema: Schema, source: Schema): Schema {
+  const types = new Map(source.fields.map((f) => [f.name, f.type]));
+  const fields = schema.fields.map((field) => {
+    const type = types.get(field.name);
+    return type === undefined || type === field.type
+      ? field
+      : new Field(field.name, type, field.nullable, field.metadata);
+  });
+  return new Schema(fields, schema.metadata);
+}
+
+/**
  * Build an Arrow table from named vectors without reordering their values.
+ * The columns keep their own types, see `withSourceTypes`.
  */
 function tableFromNamedColumns(
   schema: Schema,
@@ -1898,17 +2474,20 @@ function tableFromNamedColumns(
   // which moves integer-like names before other names. Only take that fast
   // path if it already agrees with the schema.
   const names = Object.keys(columns);
+  const table = new ArrowTable(columns);
   if (
     names.length === schema.fields.length &&
     names.every((name, index) => name === schema.fields[index].name)
   ) {
-    return new ArrowTable(schema, columns);
+    return new ArrowTable(withSourceTypes(schema, table.schema), columns);
   }
-  return alignTable(new ArrowTable(columns), schema);
+  return alignTable(table, schema);
 }
 
 /**
  * Reorder the columns in `batch` so that they agree with the field order in `schema`
+ *
+ * The types in `schema` must be those of the columns, see `withSourceTypes`.
  */
 function alignBatch(batch: RecordBatch, schema: Schema): RecordBatch {
   const alignedChildren = [];
@@ -1936,6 +2515,7 @@ function alignBatch(batch: RecordBatch, schema: Schema): RecordBatch {
  * Reorder the columns in `table` so that they agree with the field order in `schema`
  */
 function alignTable(table: ArrowTable, schema: Schema): ArrowTable {
+  schema = withSourceTypes(schema, table.schema);
   const alignedBatches = table.batches.map((batch) =>
     alignBatch(batch, schema),
   );
@@ -2017,14 +2597,15 @@ function validateSchemaEmbeddings(
 
 /**
  * Ensures that all nested fields defined in the schema exist in the data,
- * filling missing fields with null values.
+ * filling missing fields with null values.  Fields that the schema does not
+ * define are kept, so that schema inference rejects them.
  */
 export function ensureNestedFieldsExist(
   data: Array<Record<string, unknown>>,
   schema: Schema,
 ): Array<Record<string, unknown>> {
   return data.map((row) => {
-    const completeRow: Record<string, unknown> = {};
+    const completeRow: Record<string, unknown> = { ...row };
 
     for (const field of schema.fields) {
       if (field.name in row) {
@@ -2073,7 +2654,7 @@ function ensureStructFieldsExist(
   data: Record<string, unknown>,
   structType: Struct,
 ): Record<string, unknown> {
-  const completeStruct: Record<string, unknown> = {};
+  const completeStruct: Record<string, unknown> = { ...data };
 
   for (const childField of structType.children) {
     if (childField.name in data) {
@@ -2253,62 +2834,53 @@ function fieldToJson(field: Field): JsonField {
   };
 }
 
+/**
+ * Give `table` the columns of `targetSchema`, filling the missing ones with
+ * nulls.  Vector columns that an embedding function will fill are left out.
+ */
 function alignTableToSchema(
   table: ArrowTable,
   targetSchema: Schema,
 ): ArrowTable {
-  const existingColumns = new Map<string, Vector>();
-
-  // Map existing columns
-  for (const field of table.schema.fields) {
-    existingColumns.set(field.name, table.getChild(field.name)!);
-  }
-
-  // Create vectors for all fields in target schema
-  const alignedColumns: Record<string, Vector> = {};
+  const embedded = new Set(
+    parseEmbeddingMetadata(
+      targetSchema.metadata.get("embedding_functions")!,
+    ).map(({ vectorColumn }) => vectorColumn),
+  );
+  const fields: Field[] = [];
+  const columns: Record<string, Vector> = {};
+  const sourceFields = new Map(
+    table.schema.fields.map((field) => [field.name, field]),
+  );
 
   for (const field of targetSchema.fields) {
-    if (existingColumns.has(field.name)) {
-      // Column exists, use it
-      alignedColumns[field.name] = existingColumns.get(field.name)!;
-    } else {
-      // Column missing, create null vector
-      alignedColumns[field.name] = createNullVector(field, table.numRows);
+    const existing = table.getChild(field.name);
+    if (existing === null && embedded.has(field.name)) {
+      continue;
     }
+    const sourceField = sourceFields.get(field.name);
+    // Keep the input declaration until applyEmbeddings can validate it.
+    fields.push(
+      sourceField === undefined
+        ? field
+        : new Field(
+            field.name,
+            field.type,
+            field.nullable,
+            sourceField.metadata,
+          ),
+    );
+    columns[field.name] = existing ?? createNullVector(field, table.numRows);
   }
 
-  return tableFromNamedColumns(targetSchema, alignedColumns);
+  return tableFromNamedColumns(
+    new Schema(fields, targetSchema.metadata),
+    columns,
+  );
 }
 
+/** The column that `numRows` records without a value for `field` produce. */
 function createNullVector(field: Field, numRows: number): Vector {
-  if (field.type.constructor.name === "Struct") {
-    // For struct types, create a struct with null fields
-    const structType = field.type as Struct;
-    const childVectors = structType.children.map((childField) =>
-      createNullVector(childField, numRows),
-    );
-
-    // Create struct data
-    const structData = makeData({
-      type: structType,
-      length: numRows,
-      nullCount: 0,
-      children: childVectors.map((v) => v.data[0]),
-    });
-
-    return arrowMakeVector(structData);
-  } else {
-    // For other types, create a vector of nulls
-    const nullBitmap = new Uint8Array(Math.ceil(numRows / 8));
-    // All bits are 0, meaning all values are null
-
-    const data = makeData({
-      type: field.type,
-      length: numRows,
-      nullCount: numRows,
-      nullBitmap,
-    });
-
-    return arrowMakeVector(data);
-  }
+  const [row] = ensureNestedFieldsExist([{}], new Schema([field]));
+  return transposeData(new Array(numRows).fill(row), field);
 }

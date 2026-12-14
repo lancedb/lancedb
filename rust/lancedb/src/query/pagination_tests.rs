@@ -168,7 +168,10 @@ async fn test_d1_explicit_limit_offset_and_terminal_guards() {
         .execute()
         .await
         .unwrap();
-    let batch = make_batch(&[1, 2, 3, 4], &["a", "b", "c", "d"]);
+    let batch = make_batch(
+        &[1, 2, 3, 4],
+        &["alpha one", "alpha two", "alpha three", "beta four"],
+    );
     let table = db.create_table("items", batch).execute().await.unwrap();
 
     // Explicit limit(0), limit(10), offset(0) rejected in both call orders.
@@ -208,26 +211,6 @@ async fn test_d1_explicit_limit_offset_and_terminal_guards() {
         .unwrap();
     assert!(matches!(err, Error::InvalidInput { .. }));
 
-    // full_text_search() sets implicit DEFAULT_TOP_K = 10, which must NOT trigger D1 InvalidInput.
-    let fts_err = table
-        .query()
-        .full_text_search(FullTextSearchQuery::new("a".into()))
-        .paginate(2)
-        .execute_page()
-        .await
-        .unwrap_err();
-    assert!(
-        !matches!(fts_err, Error::InvalidInput { .. }),
-        "implicit FTS default limit must not trip D1 InvalidInput, got {fts_err:?}"
-    );
-    assert!(
-        matches!(
-            fts_err.pagination_error(),
-            Some(PaginationError::Unsupported { .. })
-        ),
-        "expected PaginationError::Unsupported on beta.12 before FTS PR 2A-2 bump, got {fts_err:?}"
-    );
-
     // Oversized page token > 4096 bytes returns typed InvalidPageToken.
     let huge_token = format!("lpt1.{}", "a".repeat(5000));
     let err = table
@@ -241,6 +224,54 @@ async fn test_d1_explicit_limit_offset_and_terminal_guards() {
         err.pagination_error(),
         Some(PaginationError::InvalidPageToken { .. })
     ));
+
+    // full_text_search() sets implicit DEFAULT_TOP_K = 10, which must NOT trigger D1
+    // InvalidInput; with an FTS index on beta.14, paginated FTS executes end-to-end
+    // across pages while an explicit limit() on FTS still triggers D1 InvalidInput.
+    table
+        .create_index(&["label"], crate::index::Index::FTS(Default::default()))
+        .execute()
+        .await
+        .unwrap();
+    let explicit_fts_err = table
+        .query()
+        .full_text_search(FullTextSearchQuery::new("alpha".into()))
+        .limit(5)
+        .paginate(2)
+        .execute_page()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(explicit_fts_err, Error::InvalidInput { .. }),
+        "explicit limit on paginated FTS must trip D1 InvalidInput, got {explicit_fts_err:?}"
+    );
+    let page1 = table
+        .query()
+        .full_text_search(FullTextSearchQuery::new("alpha".into()))
+        .paginate(2)
+        .execute_page()
+        .await
+        .expect("implicit FTS default limit must not trip D1 InvalidInput");
+    let page1_token = page1
+        .next_page_token
+        .clone()
+        .expect("3 matching rows with page_size=2 must produce a continuation token");
+    let mut fts_ids = collect_ids(&page1.batches);
+    assert_eq!(fts_ids.len(), 2);
+    let page2 = table
+        .query()
+        .full_text_search(FullTextSearchQuery::new("alpha".into()))
+        .paginate(2)
+        .page_token(page1_token)
+        .execute_page()
+        .await
+        .unwrap();
+    assert!(page2.next_page_token.is_none());
+    let page2_ids = collect_ids(&page2.batches);
+    assert_eq!(page2_ids.len(), 1);
+    fts_ids.extend(page2_ids);
+    fts_ids.sort();
+    assert_eq!(fts_ids, vec![1, 2, 3]);
 }
 
 #[tokio::test]

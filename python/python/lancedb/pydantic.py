@@ -29,7 +29,7 @@ import pyarrow as pa
 import pydantic
 from pydantic_core import CoreSchema, core_schema
 
-from .schema import _validate_vector_dimension
+from .schema import _validate_nullable, _validate_vector_dimension
 
 if TYPE_CHECKING:
     from pydantic.fields import FieldInfo
@@ -78,6 +78,16 @@ def Vector(
     nullable : bool, optional
         Whether the vector is nullable, by default it is True.
 
+    Raises
+    ------
+    TypeError
+        If ``dim`` is a boolean or cannot be interpreted as an integer, or if
+        ``nullable`` is neither ``bool`` nor ``numpy.bool_``.
+    ValueError
+        If ``dim`` is not positive.
+    OverflowError
+        If ``dim`` does not fit in a 32-bit signed integer.
+
     Examples
     --------
 
@@ -105,10 +115,12 @@ def Vector(
         class MyModel(LanceModel):
             text: str = embeddings.SourceField()
             vector: list[float] = embeddings.VectorField()
+
     """
 
     # TODO: make a public parameterized type.
     dim = _validate_vector_dimension(dim, "dim")
+    nullable = _validate_nullable(nullable)
 
     class FixedSizeList(list, FixedSizeListMixin):
         def __repr__(self):
@@ -172,6 +184,16 @@ def MultiVector(
     nullable : bool, optional
         Whether the multi-vector is nullable, by default it is True.
 
+    Raises
+    ------
+    TypeError
+        If ``dim`` is a boolean or cannot be interpreted as an integer, or if
+        ``nullable`` is neither ``bool`` nor ``numpy.bool_``.
+    ValueError
+        If ``dim`` is not positive.
+    OverflowError
+        If ``dim`` does not fit in a 32-bit signed integer.
+
     Examples
     --------
 
@@ -188,9 +210,11 @@ def MultiVector(
     ...     pa.field("text", pa.utf8(), False),
     ...     pa.field("embeddings", pa.list_(pa.list_(pa.float32(), 128)))
     ... ])
+
     """
 
     dim = _validate_vector_dimension(dim, "dim")
+    nullable = _validate_nullable(nullable)
 
     class MultiVectorList(list, FixedSizeListMixin):
         def __repr__(self):
@@ -727,8 +751,19 @@ def get_extras(field_info: FieldInfo, key: str) -> Any:
     return extras.get(key) if isinstance(extras, Mapping) else None
 
 
-def model_to_dict(model: pydantic.BaseModel) -> dict[str, Any]:
+def model_to_dict(
+    model: pydantic.BaseModel, *, by_alias: bool | None = None
+) -> dict[str, Any]:
     """Convert a Pydantic model to a dictionary.
+
+    Parameters
+    ----------
+    model : pydantic.BaseModel
+        The model instance to convert.
+    by_alias : bool, optional
+        Passed through to ``model.model_dump(by_alias=...)`` when explicitly
+        provided; defaults to ``model.model_dump()`` (respecting the model's
+        configured ``serialize_by_alias`` setting).
 
     Raises
     ------
@@ -736,7 +771,10 @@ def model_to_dict(model: pydantic.BaseModel) -> dict[str, Any]:
         If a ``datetime.time`` value has a non-null ``tzinfo``. LanceDB stores
         times as timezone-naive wall-clock values and cannot preserve the offset.
     """
-    return _model_value_to_arrow_compatible(model.model_dump())
+    dumped = (
+        model.model_dump() if by_alias is None else model.model_dump(by_alias=by_alias)
+    )
+    return _model_value_to_arrow_compatible(dumped)
 
 
 def _model_value_to_arrow_compatible(value: Any) -> Any:

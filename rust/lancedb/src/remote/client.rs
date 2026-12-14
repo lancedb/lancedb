@@ -1219,27 +1219,39 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
         }
     }
 
-    fn log_request(&self, request: &Request, request_id: &String, body_logging: BodyLogging) {
+    fn format_request_log(
+        request: &Request,
+        request_id: &str,
+        body_logging: BodyLogging,
+    ) -> String {
+        let content_type = request
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok());
+        if body_logging == BodyLogging::Suppressed {
+            format!(
+                "Sending request_id={}: {:?} with body suppressed",
+                request_id, request
+            )
+        } else if content_type == Some("application/json")
+            && let Some(body) = request.body().and_then(|b| b.as_bytes())
+        {
+            let body = String::from_utf8_lossy(body);
+            format!(
+                "Sending request_id={}: {:?} with body {}",
+                request_id, request, body
+            )
+        } else {
+            format!("Sending request_id={}: {:?}", request_id, request)
+        }
+    }
+
+    fn log_request(&self, request: &Request, request_id: &str, body_logging: BodyLogging) {
         if log::log_enabled!(log::Level::Debug) {
-            let content_type = request
-                .headers()
-                .get("content-type")
-                .map(|v| v.to_str().unwrap());
-            if body_logging == BodyLogging::Suppressed {
-                debug!(
-                    "Sending request_id={}: {:?} with body suppressed",
-                    request_id, request
-                );
-            } else if content_type == Some("application/json") {
-                let body = request.body().as_ref().unwrap().as_bytes().unwrap();
-                let body = String::from_utf8_lossy(body);
-                debug!(
-                    "Sending request_id={}: {:?} with body {}",
-                    request_id, request, body
-                );
-            } else {
-                debug!("Sending request_id={}: {:?}", request_id, request);
-            }
+            debug!(
+                "{}",
+                Self::format_request_log(request, request_id, body_logging)
+            );
         }
     }
 
@@ -2996,5 +3008,78 @@ mod tests {
             std::env::remove_var("LANCE_CLIENT_MAX_REQUEST_DURATION");
         }
         assert!(matches!(err, Error::InvalidInput { .. }), "got: {err:?}");
+    }
+
+    #[test]
+    fn test_log_request_does_not_panic_on_bodyless_streaming_or_non_utf8_content_type() {
+        let client = test_utils::client_with_handler(|_| {
+            http::Response::builder().status(200).body("").unwrap()
+        });
+
+        // Bodyless GET with content-type: application/json (e.g. injected via HeaderProvider)
+        let bodyless_req = client
+            .get("/v1/table/")
+            .header("content-type", "application/json")
+            .build()
+            .unwrap();
+        let bodyless_msg = RestfulLanceDbClient::<Sender>::format_request_log(
+            &bodyless_req,
+            "req-bodyless",
+            BodyLogging::Allowed,
+        );
+        assert!(bodyless_msg.contains("Sending request_id=req-bodyless:"));
+        assert!(!bodyless_msg.contains("with body"));
+
+        // Streaming POST body with content-type: application/json
+        let stream = futures::stream::iter(vec![Ok::<_, std::io::Error>(
+            bytes::Bytes::from_static(b"{}"),
+        )]);
+        let streaming_req = client
+            .post("/v1/table/t1/insert/")
+            .header("content-type", "application/json")
+            .body(reqwest::Body::wrap_stream(stream))
+            .build()
+            .unwrap();
+        let streaming_msg = RestfulLanceDbClient::<Sender>::format_request_log(
+            &streaming_req,
+            "req-streaming",
+            BodyLogging::Allowed,
+        );
+        assert!(streaming_msg.contains("Sending request_id=req-streaming:"));
+        assert!(!streaming_msg.contains("with body"));
+
+        // Non-UTF-8 content-type header
+        let mut non_utf8_req = client.get("/v1/table/").build().unwrap();
+        non_utf8_req.headers_mut().insert(
+            "content-type",
+            HeaderValue::from_bytes(b"application/json;\xff").unwrap(),
+        );
+        let non_utf8_msg = RestfulLanceDbClient::<Sender>::format_request_log(
+            &non_utf8_req,
+            "req-non-utf8",
+            BodyLogging::Allowed,
+        );
+        assert!(non_utf8_msg.contains("Sending request_id=req-non-utf8:"));
+
+        // Buffered JSON request still logs body when allowed and suppresses it when requested.
+        let json_req = client
+            .post("/v1/table/t1/query/")
+            .header("content-type", "application/json")
+            .body(r#"{"k":1}"#)
+            .build()
+            .unwrap();
+        let allowed_msg = RestfulLanceDbClient::<Sender>::format_request_log(
+            &json_req,
+            "req-json",
+            BodyLogging::Allowed,
+        );
+        assert!(allowed_msg.contains(r#"with body {"k":1}"#));
+        let suppressed_msg = RestfulLanceDbClient::<Sender>::format_request_log(
+            &json_req,
+            "req-json",
+            BodyLogging::Suppressed,
+        );
+        assert!(suppressed_msg.contains("with body suppressed"));
+        assert!(!suppressed_msg.contains(r#"{"k":1}"#));
     }
 }

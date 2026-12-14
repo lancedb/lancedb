@@ -16,7 +16,7 @@
     "ann"
   ],
   "private": false,
-  "version": "0.43.0-beta.9",
+  "version": "0.43.0-beta.10",
   "main": "dist/index.js",
   "exports": {
     ".": "./dist/index.js",
@@ -25,6 +25,13 @@
     "./embedding/transformers": "./dist/embedding/transformers.js"
   },
   "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    "!dist/**/*.node",
+    "NODEJS_THIRD_PARTY_LICENSES.md",
+    "RUST_THIRD_PARTY_LICENSES.html",
+    "README.md"
+  ],
   "napi": {
     "binaryName": "lancedb",
     "targets": [

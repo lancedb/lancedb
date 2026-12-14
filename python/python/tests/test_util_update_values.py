@@ -41,9 +41,35 @@ async def test_update_array_values_async(tmp_path, value, expected):
 
 
 @pytest.mark.parametrize(
+    "value,dtype",
+    [
+        (
+            np.array([3_000_000, "NaT", -1_000_000], dtype="timedelta64[ns]"),
+            pa.duration("ms"),
+        ),
+        (
+            np.array([3_000_000, "NaT", -1_000_000], dtype="datetime64[ns]"),
+            pa.timestamp("ms"),
+        ),
+        (
+            np.array([3, "NaT", -1], dtype="datetime64[ms]"),
+            pa.timestamp("ms", tz="America/New_York"),
+        ),
+    ],
+)
+def test_update_numpy_temporal_array(mem_db, value, dtype):
+    data = pa.table({"times": pa.array([[0]], type=pa.list_(dtype))})
+    table = mem_db.create_table("measurements", data)
+    table.update(values={"times": value})
+    times = table.to_arrow()["times"][0].values
+    assert times.cast(pa.int64()).to_pylist() == [3, None, -1]
+
+
+@pytest.mark.parametrize(
     "value,unit,expected",
     [
         (np.timedelta64(3_000_000, "ns"), "ms", 3),
+        (np.array(3_000_000, dtype="timedelta64[ns]"), "ms", 3),
         (np.timedelta64(1001, "ns"), "ns", 1001),
         (np.timedelta64(-3, "2ms"), "us", -6000),
         (np.timedelta64(2, "D"), "s", 172800),

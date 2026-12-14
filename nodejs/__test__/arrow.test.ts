@@ -182,7 +182,11 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
     Float32,
     FixedSizeList,
     Precision,
+    Timestamp,
     TimestampMillisecond,
+    TimeUnit,
+    DateDay,
+    DateMillisecond,
     tableFromIPC,
     DataType,
     Dictionary,
@@ -743,6 +747,289 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
         });
       expect(numbers("at")).toEqual([-1, -3, -4, null]);
       expect(numbers("stamps")).toEqual([[0, -1, -2, null], [5, -6], null, []]);
+    });
+
+    it("stores dates exactly in every timestamp unit", async function () {
+      const iso = [
+        "2026-12-11T10:00:00.123Z",
+        "2024-01-02T03:04:05.000Z",
+        "1969-12-31T23:59:59.999Z",
+        "1890-06-15T12:00:00.500Z",
+      ];
+      const dates = iso.map((text) => new Date(text));
+      const millis = dates.map((date) => BigInt(date.getTime()));
+      const expected = {
+        // Rounded down, also before 1970
+        [TimeUnit.SECOND]: [1796983200n, 1704164645n, -1n, -2510222400n],
+        [TimeUnit.MILLISECOND]: millis,
+        [TimeUnit.MICROSECOND]: millis.map((value) => value * 1_000n),
+        [TimeUnit.NANOSECOND]: millis.map((value) => value * 1_000_000n),
+      };
+      // The 64-bit values as written, since reading a row converts them back
+      // to (imprecise) milliseconds. Arrow 15 and 16 expose them as Int32Array.
+      // biome-ignore lint/suspicious/noExplicitAny: Arrow Data
+      const stored = (data: any) => {
+        const { buffer, byteOffset, byteLength } = data.values;
+        const bytes = new Uint8Array(buffer, byteOffset, byteLength).slice();
+        return [...new BigInt64Array(bytes.buffer)].slice(0, data.length);
+      };
+
+      for (const [unit, values] of Object.entries(expected)) {
+        for (const timezone of [null, "UTC"]) {
+          const type = new Timestamp(Number(unit), timezone);
+          const schema = new Schema([
+            new Field("at", type, true),
+            new Field("list", new List(new Field("item", type, true)), true),
+            new Field(
+              "info",
+              new Struct([new Field("number", type, true)]),
+              true,
+            ),
+          ]);
+          const rows = dates.map((at) => ({
+            at,
+            list: [at],
+            info: { number: at.getTime() },
+          }));
+          const result = currentTableFromIPC(
+            await fromDataToBuffer(rows, undefined, schema),
+          );
+          const [at, list, info] = result.batches[0].data.children;
+          expect(stored(at)).toEqual(values);
+          expect(stored(list.children[0])).toEqual(values);
+          expect(stored(info.children[0])).toEqual(values);
+          expect(() =>
+            makeArrowTable([{ at: new Date("not a date") }], { schema }),
+          ).toThrow("Cannot store an Invalid Date in a timestamp column");
+        }
+      }
+    });
+
+    // Arrow's builder stores these in a date32 column as 1970-01-01, and
+    // Arrow 15 rounds dates before 1970 toward zero (a date32 one day late,
+    // a date64 2^32 ms late).  CI resolves `apache-arrow` to 19 and later;
+    // swap in 15 to see the date64 values fail without the fix.
+    it("stores dates exactly in date32 and date64 columns", async function () {
+      const dates = [
+        new Date("2024-01-02T03:04:05.678Z"),
+        new Date("1969-12-31T23:59:59.999Z"),
+        new Date("1890-06-15T12:00:00.500Z"),
+        new Date("1960-03-04T00:00:00.000Z"),
+      ];
+      const expected = {
+        days: [19724, -1, -29054, -3590],
+        millis: dates.map((date) => BigInt(date.getTime())),
+      };
+      // biome-ignore lint/suspicious/noExplicitAny: Arrow Data
+      const stored = (data: any, bigints: boolean) => {
+        const { buffer, byteOffset, byteLength } = data.values;
+        const bytes = new Uint8Array(buffer, byteOffset, byteLength).slice();
+        const values = bigints
+          ? new BigInt64Array(bytes.buffer)
+          : new Int32Array(bytes.buffer);
+        return [...values].slice(0, data.length);
+      };
+
+      for (const [type, values] of [
+        [new DateDay(), expected.days],
+        [new DateMillisecond(), expected.millis],
+      ] as const) {
+        const schema = new Schema([
+          new Field("at", type, true),
+          new Field("list", new List(new Field("item", type, true)), true),
+          new Field(
+            "info",
+            new Struct([new Field("number", type, true)]),
+            true,
+          ),
+        ]);
+        const rows = dates.map((at) => ({
+          at,
+          list: [at],
+          info: { number: at.getTime() },
+        }));
+        const result = currentTableFromIPC(
+          await fromDataToBuffer(rows, undefined, schema),
+        );
+        const [at, list, info] = result.batches[0].data.children;
+        const bigints = type instanceof DateMillisecond;
+        expect(stored(at, bigints)).toEqual(values);
+        expect(stored(list.children[0], bigints)).toEqual(values);
+        expect(stored(info.children[0], bigints)).toEqual(values);
+
+        for (const [value, message] of [
+          [
+            new Date("not a date"),
+            "Cannot store an Invalid Date in a date column",
+          ],
+          ["2024-01-02", 'Cannot store "2024-01-02" in a date column'],
+          [Number.NaN, "Cannot store NaN in a date column"],
+          [1.5, "Cannot store 1.5 in a date column"],
+        ] as const) {
+          for (const row of [
+            { at: value },
+            { list: [value] },
+            { info: { number: value } },
+          ]) {
+            expect(() => makeArrowTable([row], { schema })).toThrow(message);
+          }
+        }
+      }
+    });
+
+    // Arrow's list builder reads any value by length and index: it would
+    // store "abc" as ["a", "b", "c"] and a number or boolean as [].
+    it("rejects a string, number or boolean given for a list", async function () {
+      const item = (type: unknown) => new Field("item", type, true);
+      const schema = new Schema([
+        new Field("tags", new List(item(new Utf8())), true),
+        new Field("ids", new List(item(new Int32())), true),
+        new Field("pair", new FixedSizeList(2, item(new Int32())), true),
+        new Field("nested", new List(item(new List(item(new Int32())))), true),
+        new Field("times", new List(item(new TimestampMillisecond())), true),
+        new Field(
+          "info",
+          new Struct([new Field("ids", new List(item(new Int32())), true)]),
+          true,
+        ),
+      ]);
+
+      const valid = makeArrowTable(
+        [
+          {
+            tags: ["a", "bc"],
+            ids: new Int32Array([1, 2]),
+            pair: [1, 2],
+            nested: [[1], null, []],
+            times: [new Date(0)],
+            info: { ids: [3] },
+          },
+          { tags: null, ids: undefined, pair: null, nested: null, info: null },
+        ],
+        { schema },
+      );
+      expect(valid.getChild("tags")?.get(0)?.toArray()).toEqual(["a", "bc"]);
+      expect(Array.from(valid.getChild("ids")?.get(0) ?? [])).toEqual([1, 2]);
+      expect(valid.getChild("nested")?.get(0)?.get(1)).toBeNull();
+      expect(valid.getChild("tags")?.get(1)).toBeNull();
+
+      for (const [row, message] of [
+        [
+          { tags: "abc" },
+          `Expected a list for column 'tags' but found string "abc" at row 0`,
+        ],
+        [
+          { ids: 5 },
+          "Expected a list for column 'ids' but found number 5 at row 0",
+        ],
+        [
+          { ids: true },
+          "Expected a list for column 'ids' but found boolean true at row 0",
+        ],
+        [
+          { ids: BigInt(5) },
+          "Expected a list for column 'ids' but found bigint 5n at row 0",
+        ],
+        [
+          { pair: "ab" },
+          `Expected a list for column 'pair' but found string "ab" at row 0`,
+        ],
+        [
+          { nested: [[1], 5] },
+          "Expected a list for column 'nested' but found number 5 at row 0",
+        ],
+        [
+          { nested: new Int32Array([1, 2]) },
+          "Expected a list for column 'nested' but found number 1 at row 0",
+        ],
+        [
+          { times: "abc" },
+          `Expected a list for column 'times' but found string "abc" at row 0`,
+        ],
+        [
+          { info: { ids: "abc" } },
+          `Expected a list for column 'info.ids' but found string "abc" at row 0`,
+        ],
+      ] as const) {
+        expect(() => makeArrowTable([row], { schema })).toThrow(message);
+      }
+    });
+
+    // Arrow's Bool builder stores every string, "true" included, as false.
+    it("rejects a string given for a boolean", async function () {
+      const item = (type: unknown) => new Field("item", type, true);
+      const schema = new Schema([
+        new Field("flag", new Bool(), true),
+        new Field("flags", new List(item(new Bool())), true),
+        new Field(
+          "info",
+          new Struct([new Field("flag", new Bool(), true)]),
+          true,
+        ),
+        new Field(
+          "byName",
+          new Map_(
+            new Field(
+              "entries",
+              new Struct([
+                new Field("key", new Utf8(), false),
+                new Field("value", new Bool(), true),
+              ]),
+              false,
+            ),
+            true,
+          ),
+          true,
+        ),
+      ]);
+
+      const valid = makeArrowTable(
+        [
+          {
+            flag: true,
+            flags: [false, null, true],
+            info: { flag: false },
+            byName: new Map([["a", true]]),
+          },
+          { flag: null, flags: null, info: null, byName: null },
+        ],
+        { schema },
+      );
+      expect(valid.getChild("flag")?.toArray()).toEqual([true, null]);
+      expect(valid.getChild("flags")?.get(0)?.toArray()).toEqual([
+        false,
+        null,
+        true,
+      ]);
+      expect(valid.getChild("info")?.get(0)?.toJSON()).toEqual({
+        flag: false,
+      });
+      expect(valid.getChild("byName")?.get(0)?.toJSON()).toEqual({ a: true });
+
+      for (const [row, message] of [
+        [
+          { flag: "true" },
+          `Expected a boolean for column 'flag' but found string "true" at row 0`,
+        ],
+        [
+          { flag: "false" },
+          `Expected a boolean for column 'flag' but found string "false" at row 0`,
+        ],
+        [
+          { flags: [true, "true"] },
+          `Expected a boolean for column 'flags' but found string "true" at row 0`,
+        ],
+        [
+          { info: { flag: "yes" } },
+          `Expected a boolean for column 'info.flag' but found string "yes" at row 0`,
+        ],
+        [
+          { byName: new Map([["a", "no"]]) },
+          `Expected a boolean for column 'byName' but found string "no" at row 0`,
+        ],
+      ] as const) {
+        expect(() => makeArrowTable([row], { schema })).toThrow(message);
+      }
     });
 
     it("will infer FixedSizeList<Uint8> from Uint8Array values", async function () {

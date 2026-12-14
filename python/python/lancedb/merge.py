@@ -40,6 +40,7 @@ class LanceMergeInsertBuilder(object):
         self._use_index = True
         self._use_rte = None
         self._validate_single_shard = None
+        self._allow_external_blob_outside_bases = False
 
     def when_matched_update_all(
         self, *, where: Optional[str] = None
@@ -182,6 +183,7 @@ class LanceMergeInsertBuilder(object):
         timeout: Optional[timedelta] = None,
         *,
         retries: Optional[int] = None,
+        allow_external_blob_outside_bases: bool = False,
     ) -> MergeInsertResult:
         """
         Executes the merge insert operation
@@ -226,6 +228,13 @@ class LanceMergeInsertBuilder(object):
             In particular, 502, ordinary 503, and 504 are never replayed, even if
             configured. Reconcile table contents before manually repeating a merge
             whose commit outcome is unknown.
+        allow_external_blob_outside_bases: bool, default False
+            Store blob URIs that sit outside registered blob bases. The row
+            keeps a reference, so the object has to stay readable. Applies to
+            this execution only. LanceDB Embedded only.
+
+            Has no effect on writes routed through an RTE write spec, which
+            already store these URIs without it.
 
         Returns
         -------
@@ -234,6 +243,7 @@ class LanceMergeInsertBuilder(object):
         """
         merge = copy.copy(self)
         merge._timeout = timeout
+        merge._allow_external_blob_outside_bases = allow_external_blob_outside_bases
         return self._table._do_merge(
             merge, new_data, on_bad_vectors, fill_value, retries=retries
         )

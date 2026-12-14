@@ -18,6 +18,11 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 from lance_namespace.errors import NamespaceNotEmptyError, TableNotFoundError
+from lancedb.namespace_utils import (
+    _normalize_create_namespace_mode,
+    _normalize_drop_namespace_behavior,
+    _normalize_drop_namespace_mode,
+)
 from lancedb.pydantic import LanceModel, Vector
 
 
@@ -1376,6 +1381,69 @@ def test_drop_namespace_invalid_behavior_raises(tmp_path):
         db.drop_namespace(["child"], behavior="frobnicate")
 
 
+@pytest.mark.parametrize(
+    ("normalizer", "value", "expected"),
+    [
+        (_normalize_create_namespace_mode, "CrEaTe", "create"),
+        (_normalize_drop_namespace_mode, "sKiP", "SKIP"),
+        (_normalize_drop_namespace_behavior, "cAsCaDe", "CASCADE"),
+    ],
+)
+def test_namespace_normalizers_are_case_insensitive(normalizer, value, expected):
+    assert normalizer(value) == expected
+
+
+@pytest.mark.parametrize(
+    "normalizer",
+    [
+        _normalize_create_namespace_mode,
+        _normalize_drop_namespace_mode,
+        _normalize_drop_namespace_behavior,
+    ],
+)
+def test_namespace_normalizers_allow_none(normalizer):
+    assert normalizer(None) is None
+
+
+@pytest.mark.parametrize(
+    ("normalizer", "message"),
+    [
+        (_normalize_create_namespace_mode, "Invalid create namespace mode"),
+        (_normalize_drop_namespace_mode, "Invalid drop namespace mode"),
+        (_normalize_drop_namespace_behavior, "Invalid drop namespace behavior"),
+    ],
+)
+def test_namespace_normalizers_reject_invalid_strings(normalizer, message):
+    with pytest.raises(ValueError, match=message):
+        normalizer("frobnicate")
+
+
+@pytest.mark.parametrize(
+    ("normalizer", "parameter"),
+    [
+        (_normalize_create_namespace_mode, "mode"),
+        (_normalize_drop_namespace_mode, "mode"),
+        (_normalize_drop_namespace_behavior, "behavior"),
+    ],
+)
+def test_namespace_normalizers_reject_non_strings(normalizer, parameter):
+    with pytest.raises(TypeError, match=rf"{parameter} must be a str or None, got int"):
+        normalizer(1)
+
+
+def test_embedded_namespace_modes_reject_non_strings(tmp_path):
+    db = lancedb.connect(tmp_path)
+
+    with pytest.raises(TypeError, match="mode must be a str or None, got int"):
+        db.create_namespace(["child"], mode=1)
+
+    db.create_namespace(["child"])
+    with pytest.raises(TypeError, match="mode must be a str or None, got int"):
+        db.drop_namespace(["child"], mode=1)
+    with pytest.raises(TypeError, match="behavior must be a str or None, got int"):
+        db.drop_namespace(["child"], behavior=1)
+
+
 def test_clone_table_latest_version(tmp_path):
     """Test cloning a table with the latest version (default behavior)"""
     import os
@@ -1494,6 +1562,50 @@ def test_clone_table_deep_clone_fails(tmp_path):
     source_uri = os.path.join(tmp_path, "source.lance")
     with pytest.raises(Exception, match="Deep clone is not yet implemented"):
         db.clone_table("cloned", source_uri, is_shallow=False)
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.asyncio
+async def test_clone_table_external_source_requires_base_store_params_on_reopen(
+    tmp_path, use_async
+):
+    """Cross-store shallow clones keep bound handles and fail closed on reopen."""
+    lance = pytest.importorskip("lance")
+    assert lance is not None
+    source_db = lancedb.connect(tmp_path / "source_db")
+    source_db.create_table(
+        "source",
+        data=[
+            {"id": 1, "text": "hello", "vector": [1.0, 2.0]},
+            {"id": 2, "text": "world", "vector": [3.0, 4.0]},
+        ],
+    )
+    source_uri = str(tmp_path / "source_db" / "source.lance")
+
+    if use_async:
+        target_db = await lancedb.connect_async(tmp_path / "target_db")
+        cloned = await target_db.clone_table("cloned", source_uri)
+        assert set((await cloned.to_arrow())["id"].to_pylist()) == {1, 2}
+        assert set((await cloned.to_lance()).to_table()["id"].to_pylist()) == {1, 2}
+
+        with pytest.raises(ValueError, match="base_store_params"):
+            await target_db.open_table("cloned")
+
+        reopened = await target_db.open_table(
+            "cloned", base_store_params={source_uri: {}}
+        )
+        assert set((await reopened.to_arrow())["id"].to_pylist()) == {1, 2}
+    else:
+        target_db = lancedb.connect(tmp_path / "target_db")
+        cloned = target_db.clone_table("cloned", source_uri)
+        assert set(cloned.to_arrow()["id"].to_pylist()) == {1, 2}
+        assert set(cloned.to_lance().to_table()["id"].to_pylist()) == {1, 2}
+
+        with pytest.raises(ValueError, match="base_store_params"):
+            target_db.open_table("cloned")
+
+        reopened = target_db.open_table("cloned", base_store_params={source_uri: {}})
+        assert set(reopened.to_arrow()["id"].to_pylist()) == {1, 2}
 
 
 def test_namespace_client_native_storage(tmp_path):

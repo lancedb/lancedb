@@ -99,8 +99,11 @@ impl NativeTable {
         }
         let suggested = suggested_num_sub_vectors(dim);
         if num_bits.is_some_and(|num_bits| num_bits == 4) && !suggested.is_multiple_of(2) {
-            // num_sub_vectors must be even when 4 bits are used
-            suggested + 1
+            // 4-bit PQ packs two codes per byte, so num_sub_vectors must be
+            // even while still dividing `dim`. Doubling an odd suggestion turns
+            // dim/16 -> dim/8, dim/8 -> dim/4, and 1 -> 2, all of which are
+            // even divisors of any positive even `dim`.
+            suggested * 2
         } else {
             suggested
         }
@@ -3180,5 +3183,137 @@ mod tests {
         }
 
         assert!(table.list_indices().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_get_num_sub_vectors_4bit_always_divides_even_dimensions() {
+        use super::NativeTable;
+
+        for dim in (2..=1024).step_by(2) {
+            let m = NativeTable::get_num_sub_vectors(None, dim, Some(4));
+            assert!(m > 0, "dim={dim}: num_sub_vectors must be positive");
+            assert_eq!(
+                m % 2,
+                0,
+                "dim={dim}: 4-bit PQ num_sub_vectors ({m}) must be even"
+            );
+            assert_eq!(
+                dim % m,
+                0,
+                "dim={dim}: 4-bit PQ num_sub_vectors ({m}) must divide dim"
+            );
+        }
+
+        // Specific dimensions that previously produced non-divisors (e.g. 5+1=6 for dim=80, 40)
+        assert_eq!(NativeTable::get_num_sub_vectors(None, 80, Some(4)), 10);
+        assert_eq!(NativeTable::get_num_sub_vectors(None, 40, Some(4)), 10);
+        assert_eq!(NativeTable::get_num_sub_vectors(None, 144, Some(4)), 18);
+        assert_eq!(NativeTable::get_num_sub_vectors(None, 400, Some(4)), 50);
+        // Even suggested counts stay unchanged
+        assert_eq!(NativeTable::get_num_sub_vectors(None, 128, Some(4)), 8);
+        assert_eq!(NativeTable::get_num_sub_vectors(None, 32, Some(4)), 2);
+        // 8-bit / default behavior stays unchanged
+        assert_eq!(NativeTable::get_num_sub_vectors(None, 80, None), 5);
+        assert_eq!(NativeTable::get_num_sub_vectors(None, 80, Some(8)), 5);
+        // Explicit user value is always preserved
+        assert_eq!(NativeTable::get_num_sub_vectors(Some(4), 80, Some(4)), 4);
+    }
+
+    #[tokio::test]
+    async fn test_create_4bit_pq_indices_with_default_num_sub_vectors() {
+        use crate::index::vector::{IvfHnswPqIndexBuilder, IvfPqIndexBuilder};
+        use crate::query::ExecutableQuery;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let num_rows = 256;
+
+        for dims in [6_i32, 40_i32, 80_i32] {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new(
+                    "vector",
+                    DataType::FixedSizeList(
+                        Arc::new(Field::new("item", DataType::Float32, true)),
+                        dims,
+                    ),
+                    false,
+                ),
+            ]));
+            let ids = Int32Array::from_iter_values(0..num_rows);
+            let values = Float32Array::from_iter_values(
+                (0..(num_rows * dims)).map(|i| ((i % 97) as f32) * 0.01),
+            );
+            let vectors = FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                dims,
+                Arc::new(values),
+                None,
+            )
+            .unwrap();
+            let batch =
+                RecordBatch::try_new(schema, vec![Arc::new(ids), Arc::new(vectors)]).unwrap();
+
+            let table = conn
+                .create_table(format!("test_pq4_dim_{dims}"), batch)
+                .execute()
+                .await
+                .unwrap();
+
+            table
+                .create_index(
+                    &["vector"],
+                    Index::IvfPq(IvfPqIndexBuilder::default().num_partitions(2).num_bits(4)),
+                )
+                .execute()
+                .await
+                .unwrap();
+
+            let results = table
+                .query()
+                .nearest_to(vec![0.1_f32; dims as usize])
+                .unwrap()
+                .limit(5)
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(results.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
+
+            // Also verify IVF_HNSW_PQ with 4-bit quantization and default num_sub_vectors
+            table
+                .create_index(
+                    &["vector"],
+                    Index::IvfHnswPq(
+                        IvfHnswPqIndexBuilder::default()
+                            .num_partitions(2)
+                            .num_bits(4),
+                    ),
+                )
+                .replace(true)
+                .execute()
+                .await
+                .unwrap();
+
+            let hnsw_results = table
+                .query()
+                .nearest_to(vec![0.1_f32; dims as usize])
+                .unwrap()
+                .limit(5)
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(
+                hnsw_results
+                    .iter()
+                    .map(RecordBatch::num_rows)
+                    .sum::<usize>(),
+                5
+            );
+        }
     }
 }

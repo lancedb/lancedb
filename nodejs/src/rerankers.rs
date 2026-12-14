@@ -188,6 +188,13 @@ impl RRFReranker {
             })
             .default_error()?;
 
+        if !k.is_finite() || k <= 0.0 {
+            return Err(Error::InvalidInput {
+                message: format!("RRF Reranker k must be a finite number greater than 0, got {k}"),
+            })
+            .default_error();
+        }
+
         Ok(Self {
             inner: lancedb::rerankers::rrf::RRFReranker::new(k),
         })

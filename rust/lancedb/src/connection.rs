@@ -183,6 +183,86 @@ impl StorageOptionsProvider for LayeredStorageOptionsProvider {
     }
 }
 
+/// Filter a table-level [`StorageOptionsProvider`] down to base-scoped keys
+/// (`base_<id>.<key>`) only, layering caller static base-scoped options
+/// underneath so primary-store credentials never enter external base scopes.
+#[derive(Debug)]
+pub(crate) struct BaseScopedOnlyStorageOptionsProvider {
+    caller_base_scoped_options: HashMap<String, String>,
+    inner: Arc<dyn StorageOptionsProvider>,
+}
+
+impl BaseScopedOnlyStorageOptionsProvider {
+    pub(crate) fn new(
+        caller_base_scoped_options: HashMap<String, String>,
+        inner: Arc<dyn StorageOptionsProvider>,
+    ) -> Self {
+        Self {
+            caller_base_scoped_options: Self::filter_base_scoped(&caller_base_scoped_options),
+            inner,
+        }
+    }
+
+    pub(crate) fn filter_base_scoped(options: &HashMap<String, String>) -> HashMap<String, String> {
+        options
+            .iter()
+            .filter(|(key, _)| lance_io::object_store::parse_base_scoped_key(key).is_some())
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    }
+
+    pub(crate) fn parent_accessor(
+        caller_base_scoped_options: HashMap<String, String>,
+        initial_namespace_options: &HashMap<String, String>,
+        inner: Arc<dyn StorageOptionsProvider>,
+    ) -> Arc<StorageOptionsAccessor> {
+        let provider = Self::new(caller_base_scoped_options, inner);
+        let mut initial = provider.caller_base_scoped_options.clone();
+        initial.extend(Self::filter_base_scoped(initial_namespace_options));
+        Arc::new(StorageOptionsAccessor::with_initial_and_provider(
+            initial,
+            Arc::new(provider),
+        ))
+    }
+
+    fn layer(&self, options: Option<HashMap<String, String>>) -> Option<HashMap<String, String>> {
+        let options = options?;
+        let mut merged = self.caller_base_scoped_options.clone();
+        merged.extend(Self::filter_base_scoped(&options));
+        Some(merged)
+    }
+}
+
+#[async_trait::async_trait]
+impl StorageOptionsProvider for BaseScopedOnlyStorageOptionsProvider {
+    async fn fetch_storage_options(&self) -> lance_core::Result<Option<HashMap<String, String>>> {
+        Ok(self.layer(self.inner.fetch_storage_options().await?))
+    }
+
+    async fn force_fetch_storage_options(
+        &self,
+    ) -> lance_core::Result<Option<HashMap<String, String>>> {
+        Ok(self.layer(self.inner.force_fetch_storage_options().await?))
+    }
+
+    fn provider_id(&self) -> String {
+        use std::hash::{Hash, Hasher};
+
+        let mut entries: Vec<_> = self.caller_base_scoped_options.iter().collect();
+        entries.sort_by_key(|(key, _)| *key);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for (key, value) in entries {
+            key.hash(&mut hasher);
+            value.hash(&mut hasher);
+        }
+        format!(
+            "base-scoped-only(caller_options={:x},{})",
+            hasher.finish(),
+            self.inner.provider_id()
+        )
+    }
+}
+
 /// A builder for configuring a [`Connection::table_names`] operation
 pub struct TableNamesBuilder {
     parent: Arc<dyn Database>,
@@ -228,14 +308,35 @@ impl TableNamesBuilder {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OpenTableBuilder {
     parent: Arc<dyn Database>,
     request: OpenTableRequest,
+    base_store_params: HashMap<String, ObjectStoreParams>,
     embedding_registry: Arc<dyn EmbeddingRegistry>,
     source_collect_threshold_bytes: usize,
     branch: Option<String>,
     version: Option<u64>,
+}
+
+impl std::fmt::Debug for OpenTableBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenTableBuilder")
+            .field("parent", &self.parent)
+            .field("request", &self.request)
+            .field(
+                "base_store_params",
+                &self.base_store_params.keys().collect::<Vec<_>>(),
+            )
+            .field("embedding_registry", &self.embedding_registry)
+            .field(
+                "source_collect_threshold_bytes",
+                &self.source_collect_threshold_bytes,
+            )
+            .field("branch", &self.branch)
+            .field("version", &self.version)
+            .finish()
+    }
 }
 
 impl OpenTableBuilder {
@@ -255,6 +356,7 @@ impl OpenTableBuilder {
                 namespace_client: None,
                 managed_versioning: None,
             },
+            base_store_params: HashMap::new(),
             embedding_registry,
             source_collect_threshold_bytes:
                 crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
@@ -291,6 +393,73 @@ impl OpenTableBuilder {
     /// If set, these will take precedence over any overlapping `OpenTableOptions` options
     pub fn lance_read_params(mut self, params: ReadParams) -> Self {
         self.request.lance_read_params = Some(params);
+        self
+    }
+
+    /// Authorize an external storage prefix and its independent store parameters
+    /// when opening a shallow clone or multi-base table.
+    ///
+    /// LanceDB Enterprise connections reject this parameter with [`Error::NotSupported`].
+    pub fn with_base_store_params(
+        mut self,
+        base_path: impl Into<String>,
+        store_params: ObjectStoreParams,
+    ) -> Self {
+        self.base_store_params
+            .insert(base_path.into(), store_params);
+        self
+    }
+
+    /// Authorize an external storage prefix with independent static storage
+    /// options when opening a shallow clone or multi-base table.
+    ///
+    /// Unlike [`Self::storage_options`], these options apply only to the
+    /// matching external base and never inherit primary table credentials.
+    /// LanceDB Enterprise connections reject this parameter with [`Error::NotSupported`].
+    pub fn with_base_storage_options(
+        self,
+        base_path: impl Into<String>,
+        storage_options: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+    ) -> Self {
+        let options: HashMap<String, String> = storage_options
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        let store_params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                options,
+            ))),
+            ..Default::default()
+        };
+        self.with_base_store_params(base_path, store_params)
+    }
+
+    /// Authorize multiple external storage prefixes and their independent store
+    /// parameters when opening a shallow clone or multi-base table.
+    ///
+    /// LanceDB Enterprise connections reject this parameter with [`Error::NotSupported`].
+    pub fn base_store_params(
+        mut self,
+        base_store_params: impl IntoIterator<Item = (impl Into<String>, ObjectStoreParams)>,
+    ) -> Self {
+        self.base_store_params.extend(
+            base_store_params
+                .into_iter()
+                .map(|(prefix, params)| (prefix.into(), params)),
+        );
+        self
+    }
+
+    /// Allow reading unregistered External Blob references (`base_id = 0`) and
+    /// ungranted storage bases from trusted legacy tables.
+    ///
+    /// Prefer [`Self::with_base_store_params`] for tables with registered storage bases.
+    /// LanceDB Enterprise connections reject this parameter with [`Error::NotSupported`].
+    pub fn allow_external_blob_outside_bases(mut self, allow: bool) -> Self {
+        self.request
+            .lance_read_params
+            .get_or_insert_with(Default::default)
+            .allow_external_blob_outside_bases = allow;
         self
     }
 
@@ -420,20 +589,23 @@ impl OpenTableBuilder {
 
     /// Open the table
     pub async fn execute(self) -> Result<Table> {
-        let table = self.parent.open_table(self.request).await?;
-        let table = Table::new_with_embedding_registry(table, self.parent, self.embedding_registry)
-            .with_source_collect_threshold_bytes(self.source_collect_threshold_bytes);
         // "main" is the default branch, so treat it as no branch.
         let branch = self.branch.filter(|b| b.as_str() != MAIN_BRANCH);
-        match branch {
-            Some(branch) => table.checkout_branch(&branch, self.version).await,
-            None => {
-                if let Some(version) = self.version {
-                    table.checkout(version).await?;
-                }
-                Ok(table)
-            }
-        }
+        let table = if branch.is_some() || self.version.is_some() {
+            self.parent
+                .open_table_at_snapshot(self.request, self.base_store_params, branch, self.version)
+                .await?
+        } else if self.base_store_params.is_empty() {
+            self.parent.open_table(self.request).await?
+        } else {
+            self.parent
+                .open_table_with_base_store_params(self.request, self.base_store_params)
+                .await?
+        };
+        Ok(
+            Table::new_with_embedding_registry(table, self.parent, self.embedding_registry)
+                .with_source_collect_threshold_bytes(self.source_collect_threshold_bytes),
+        )
     }
 }
 
@@ -447,6 +619,7 @@ impl OpenTableBuilder {
 /// Use this builder to configure the clone operation before executing it.
 pub struct CloneTableBuilder {
     parent: Arc<dyn Database>,
+    embedding_registry: Arc<dyn EmbeddingRegistry>,
     request: CloneTableRequest,
     source_collect_threshold_bytes: usize,
 }
@@ -563,9 +736,15 @@ impl ExecuteQueryAsyncBuilder {
 }
 
 impl CloneTableBuilder {
-    fn new(parent: Arc<dyn Database>, target_table_name: String, source_uri: String) -> Self {
+    fn new(
+        parent: Arc<dyn Database>,
+        embedding_registry: Arc<dyn EmbeddingRegistry>,
+        target_table_name: String,
+        source_uri: String,
+    ) -> Self {
         Self {
             parent,
+            embedding_registry,
             request: CloneTableRequest::new(target_table_name, source_uri),
             source_collect_threshold_bytes:
                 crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
@@ -631,7 +810,10 @@ impl CloneTableBuilder {
         let parent = self.parent.clone();
         let threshold = self.source_collect_threshold_bytes;
         let table = parent.clone_table(self.request).await?;
-        Ok(Table::new(table, parent).with_source_collect_threshold_bytes(threshold))
+        Ok(
+            Table::new_with_embedding_registry(table, parent, self.embedding_registry)
+                .with_source_collect_threshold_bytes(threshold),
+        )
     }
 }
 
@@ -826,6 +1008,7 @@ impl Connection {
     ) -> CloneTableBuilder {
         CloneTableBuilder::new(
             self.internal.clone(),
+            self.embedding_registry.clone(),
             target_table_name.into(),
             source_uri.into(),
         )
@@ -2223,7 +2406,7 @@ impl ConnectBuilder {
 
     /// Establishes a connection to the database
     pub async fn execute(self) -> Result<Connection> {
-        if self.request.uri.starts_with("db") {
+        if self.request.uri.starts_with("db://") {
             self.execute_remote()
         } else if self.request.manifest_enabled {
             let internal = Arc::new(
@@ -2434,9 +2617,10 @@ impl ConnectNamespaceBuilder {
     /// the result. For example, `when_not_matched_by_source_delete` can delete
     /// a row whose match appears in another call.
     ///
-    /// Some query options cannot be represented in the namespace request. A query
-    /// with a nonempty `order_by` executes locally and requires client access to
-    /// the table storage.
+    /// Queries with a nonempty `order_by` or a dynamic projection
+    /// (`Select::dynamic`) run in Embedded. This also applies to vector and
+    /// full-text searches with `disable_scoring_autoprojection` set.
+    /// These queries require the client to have read access to the table storage.
     ///
     /// By default, no operations are pushed down (all executed locally).
     pub fn pushdown_operation(mut self, operation: NamespaceClientPushdownOperation) -> Self {
@@ -2556,6 +2740,25 @@ mod tests {
     async fn test_connect() {
         let tc = new_test_connection().await.unwrap();
         assert_eq!(tc.connection.uri(), tc.uri);
+    }
+
+    #[tokio::test]
+    async fn test_connect_relative_path_starting_with_db() {
+        struct DirCleanup(std::path::PathBuf);
+        impl Drop for DirCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir_name = format!("db_connect_test_{}", uuid::Uuid::new_v4());
+        let _cleanup = DirCleanup(std::path::PathBuf::from(&dir_name));
+
+        let conn = connect(&dir_name).execute().await.expect(
+            "relative local path starting with 'db' should not be treated as a remote db:// URI",
+        );
+        assert_eq!(conn.uri(), dir_name);
+        assert!(conn.table_names().execute().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -3355,5 +3558,204 @@ mod tests {
         let source_count = source_table.count_rows(None).await.unwrap();
         let cloned_count = cloned_table.count_rows(None).await.unwrap();
         assert_eq!(source_count, cloned_count);
+    }
+
+    #[tokio::test]
+    async fn test_clone_table_preserves_embedding_registry() {
+        use crate::embeddings::{EmbeddingDefinition, EmbeddingFunction};
+        use crate::test_utils::embeddings::MockEmbed;
+        use arrow_array::record_batch;
+
+        let registry = Arc::new(MemoryRegistry::new());
+        let mock_embed: Arc<dyn EmbeddingFunction> = Arc::new(MockEmbed::new("mock", 4));
+        registry.register("mock", mock_embed).unwrap();
+
+        let tmp_dir = tempdir().unwrap();
+        let uri = tmp_dir.path().to_str().unwrap();
+        let db = connect(uri)
+            .embedding_registry(registry)
+            .execute()
+            .await
+            .unwrap();
+
+        let initial = record_batch!(("text", Utf8, ["hello", "world"])).unwrap();
+        db.create_table("source_table", initial)
+            .add_embedding(EmbeddingDefinition::new("text", "mock", Some("vec")))
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+
+        let source_table_path = tmp_dir.path().join("source_table.lance");
+        let cloned_table = db
+            .clone_table("cloned_table", source_table_path.to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let extra = record_batch!(("text", Utf8, ["cloned"])).unwrap();
+        cloned_table.add(extra).execute().await.unwrap();
+        assert_eq!(cloned_table.count_rows(None).await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn base_scoped_only_provider_isolates_scopes_refreshes_expired_and_propagates_force() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct ControlledProvider {
+            next: Mutex<Option<HashMap<String, String>>>,
+            fetch_calls: AtomicUsize,
+            force_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageOptionsProvider for ControlledProvider {
+            async fn fetch_storage_options(
+                &self,
+            ) -> lance_core::Result<Option<HashMap<String, String>>> {
+                self.fetch_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.next.lock().unwrap().clone())
+            }
+
+            async fn force_fetch_storage_options(
+                &self,
+            ) -> lance_core::Result<Option<HashMap<String, String>>> {
+                self.force_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.next.lock().unwrap().clone())
+            }
+
+            fn provider_id(&self) -> String {
+                "controlled-base-scoped-spy".to_string()
+            }
+        }
+
+        let future_expiry = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 3_600_000)
+            .to_string();
+
+        let initial_ns = HashMap::from([
+            ("primary_marker".to_string(), "primary-only".to_string()),
+            ("expires_at_millis".to_string(), future_expiry.clone()),
+            ("base_1.marker".to_string(), "expired-b1".to_string()),
+            ("base_1.expires_at_millis".to_string(), "1".to_string()),
+            ("base_2.marker".to_string(), "valid-b2".to_string()),
+            (
+                "base_2.expires_at_millis".to_string(),
+                future_expiry.clone(),
+            ),
+        ]);
+        let caller_static = HashMap::from([
+            ("primary_caller".to_string(), "drop-me".to_string()),
+            ("base_1.caller_opt".to_string(), "keep-b1".to_string()),
+        ]);
+
+        let inner = Arc::new(ControlledProvider {
+            next: Mutex::new(Some(HashMap::from([
+                (
+                    "primary_marker".to_string(),
+                    "primary-refreshed".to_string(),
+                ),
+                ("base_1.marker".to_string(), "fresh-b1".to_string()),
+                (
+                    "base_1.expires_at_millis".to_string(),
+                    future_expiry.clone(),
+                ),
+                ("base_2.marker".to_string(), "fresh-b2".to_string()),
+                (
+                    "base_2.expires_at_millis".to_string(),
+                    future_expiry.clone(),
+                ),
+            ]))),
+            fetch_calls: AtomicUsize::new(0),
+            force_calls: AtomicUsize::new(0),
+        });
+
+        let parent = BaseScopedOnlyStorageOptionsProvider::parent_accessor(
+            caller_static,
+            &initial_ns,
+            inner.clone(),
+        );
+        let base1 = parent.scoped_to_base(Some(1));
+        let base2 = parent.scoped_to_base(Some(2));
+
+        // Initial options must be isolated per base and drop all primary keys.
+        let init1 = base1.initial_storage_options().unwrap();
+        assert_eq!(init1.get("marker").map(String::as_str), Some("expired-b1"));
+        assert_eq!(init1.get("caller_opt").map(String::as_str), Some("keep-b1"));
+        assert!(!init1.contains_key("primary_marker"));
+        assert!(!init1.contains_key("primary_caller"));
+
+        // Reading fresh base_2 must hit initial cache without refreshing.
+        let b2_opts = base2.get_storage_options().await.unwrap().0;
+        assert_eq!(b2_opts.get("marker").map(String::as_str), Some("valid-b2"));
+        assert!(!b2_opts.contains_key("primary_marker"));
+        assert!(!b2_opts.contains_key("caller_opt"));
+        assert_eq!(inner.fetch_calls.load(Ordering::SeqCst), 0);
+
+        // Reading expired base_1 triggers a single refresh and preserves caller_opt.
+        let b1_opts = base1.get_storage_options().await.unwrap().0;
+        assert_eq!(b1_opts.get("marker").map(String::as_str), Some("fresh-b1"));
+        assert_eq!(
+            b1_opts.get("caller_opt").map(String::as_str),
+            Some("keep-b1")
+        );
+        assert!(!b1_opts.contains_key("primary_marker"));
+        assert_eq!(inner.fetch_calls.load(Ordering::SeqCst), 1);
+
+        // Second read of now-fresh base_1 hits cache.
+        let b1_cached = base1.get_storage_options().await.unwrap().0;
+        assert_eq!(
+            b1_cached.get("marker").map(String::as_str),
+            Some("fresh-b1")
+        );
+        assert_eq!(inner.fetch_calls.load(Ordering::SeqCst), 1);
+
+        // Forced refresh propagates through scoped provider -> BaseScopedOnly -> inner,
+        // and omitting base_1.* in the response must never fall back to primary or base_2.
+        *inner.next.lock().unwrap() = Some(HashMap::from([
+            ("primary_marker".to_string(), "must-not-leak".to_string()),
+            ("base_2.marker".to_string(), "only-b2".to_string()),
+        ]));
+        let forced = base1
+            .provider()
+            .unwrap()
+            .force_fetch_storage_options()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inner.force_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            forced.get("caller_opt").map(String::as_str),
+            Some("keep-b1")
+        );
+        assert!(!forced.contains_key("marker"));
+        assert!(!forced.contains_key("primary_marker"));
+
+        // If the inner provider returns None while base_1's initial credentials are expired,
+        // a fresh accessor must reject instead of serving expired credentials.
+        let expired_inner = Arc::new(ControlledProvider {
+            next: Mutex::new(None),
+            fetch_calls: AtomicUsize::new(0),
+            force_calls: AtomicUsize::new(0),
+        });
+        let expired_parent = BaseScopedOnlyStorageOptionsProvider::parent_accessor(
+            HashMap::new(),
+            &initial_ns,
+            expired_inner,
+        );
+        let err = expired_parent
+            .scoped_to_base(Some(1))
+            .get_storage_options()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("expired"),
+            "expected expiration error when provider returns None, got: {err}"
+        );
     }
 }
