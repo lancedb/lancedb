@@ -265,9 +265,124 @@ def _validate_index_accelerator(accelerator: Any) -> None:
         raise RuntimeError(_CUDA_UNAVAILABLE_MESSAGE) from err
 
 
+def _resolve_vector_column_dim(schema: pa.Schema, column: str) -> Optional[int]:
+    parts = _parse_field_path(column)
+    field: Optional[pa.Field] = None
+    container: Any = schema
+    for part in parts:
+        if isinstance(container, pa.Schema):
+            idx = container.get_field_index(part)
+            if idx < 0:
+                return None
+            field = container.field(idx)
+        elif pa.types.is_struct(container):
+            idx = container.get_field_index(part)
+            if idx < 0:
+                return None
+            field = container.field(idx)
+        else:
+            return None
+        container = field.type
+    if field is None:
+        return None
+    dtype = field.type
+    if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+        dtype = dtype.value_type
+    if pa.types.is_fixed_size_list(dtype):
+        return dtype.list_size
+    return None
+
+
+def _suggested_num_sub_vectors(dim: int) -> int:
+    if dim % 16 == 0:
+        return dim // 16
+    if dim % 8 == 0:
+        return dim // 8
+    logging.warning(
+        "The dimension of the vector is not divisible by 8 or 16, "
+        "which may cause performance degradation in PQ"
+    )
+    return 1
+
+
+def _check_accelerator_session_store_provider(
+    uri: Optional[str], session: Optional[Any]
+) -> None:
+    if session is None or not uri:
+        return
+    scheme = urlparse(uri).scheme.lower()
+    if len(scheme) <= 1:
+        # No scheme is a local path, and one letter is a Windows drive.
+        scheme = "file"
+    if scheme in session.store_registry.registered_schemes:
+        raise NotImplementedError(
+            "GPU-accelerated index creation is not supported for tables using a "
+            f"custom Session ObjectStoreProvider for scheme {scheme!r}; "
+            "use accelerator=None instead"
+        )
+
+
+def _verify_pylance_branch_identity(
+    dataset: Any,
+    branch: Optional[str],
+    expected_branch_id_json: Optional[str],
+) -> None:
+    if branch is None or expected_branch_id_json is None:
+        return
+    try:
+        import lance
+    except ImportError:
+        return
+    if not isinstance(dataset, lance.LanceDataset):
+        return
+    expected_mapping = [
+        (int(v), str(u))
+        for v, u in json.loads(expected_branch_id_json).get("version_mapping", [])
+    ]
+    branch_info = dataset.branches.list().get(branch)
+    actual_mapping = (
+        [(int(v), str(u)) for v, u in branch_info.get("branch_identifier", [])]
+        if isinstance(branch_info, dict)
+        else None
+    )
+    if actual_mapping != expected_mapping:
+        raise RuntimeError(f"branch {branch} was deleted and recreated")
+
+
 def _create_accelerated_index(
-    dataset, *, exist_ok=False, name=None, progress=None, **options
+    dataset,
+    *,
+    exist_ok=False,
+    name=None,
+    progress=None,
+    expected_branch=None,
+    expected_branch_id=None,
+    **options,
 ):
+    _verify_pylance_branch_identity(dataset, expected_branch, expected_branch_id)
+    acc = options.get("accelerator")
+    index_type = str(options.get("index_type", "")).upper()
+    is_cuvs = isinstance(acc, str) and acc.lower() == "cuvs"
+    if (
+        index_type == "IVF_PQ"
+        and acc is not None
+        and not is_cuvs
+        and options.get("num_bits", 8) != 8
+    ):
+        raise NotImplementedError(
+            f"GPU-accelerated IVF_PQ index creation with accelerator={acc!r} "
+            f"only supports num_bits=8 (got num_bits={options.get('num_bits')}); "
+            "use accelerator=None for CPU training or accelerator='cuvs'"
+        )
+    if (
+        index_type in ("IVF_PQ", "IVF_HNSW_PQ")
+        and options.get("num_sub_vectors") is None
+        and isinstance(getattr(dataset, "schema", None), pa.Schema)
+    ):
+        dim = _resolve_vector_column_dim(dataset.schema, options["column"])
+        if dim is not None and dim > 0:
+            options["num_sub_vectors"] = _suggested_num_sub_vectors(dim)
+
     if progress is not None:
         if not callable(progress):
             raise TypeError("progress must be a callable")
@@ -319,6 +434,47 @@ def _create_accelerated_index(
             if any(index["name"] == name for index in dataset.list_indices()):
                 return
         raise
+
+
+def _accelerated_index_kwargs_from_config(
+    column: str,
+    config: Any,
+    *,
+    replace: Optional[bool],
+    exist_ok: bool,
+    name: Optional[str],
+    progress: Any,
+) -> Dict[str, Any]:
+    index_type_map = {
+        "IvfFlat": "IVF_FLAT",
+        "IvfSq": "IVF_SQ",
+        "IvfPq": "IVF_PQ",
+        "IvfRq": "IVF_RQ",
+        "HnswPq": "IVF_HNSW_PQ",
+        "HnswSq": "IVF_HNSW_SQ",
+    }
+    cfg_type = type(config).__name__
+    lance_index_type = index_type_map.get(cfg_type, "IVF_PQ")
+
+    options: Dict[str, Any] = {
+        "progress": progress,
+        "exist_ok": exist_ok,
+        "name": name,
+        "column": column,
+        "index_type": lance_index_type,
+        "metric": getattr(config, "distance_type", "l2"),
+        "num_partitions": getattr(config, "num_partitions", None),
+        "num_sub_vectors": getattr(config, "num_sub_vectors", None),
+        "replace": (not exist_ok) if replace is None else replace,
+        "accelerator": getattr(config, "accelerator", None),
+        "m": getattr(config, "m", 20),
+        "ef_construction": getattr(config, "ef_construction", 300),
+        "target_partition_size": getattr(config, "target_partition_size", None),
+    }
+    num_bits = getattr(config, "num_bits", 8)
+    if num_bits is not None:
+        options["num_bits"] = num_bits
+    return options
 
 
 def _polars_predicate_pushdown_barrier(frame: Any) -> Any:
@@ -3724,6 +3880,12 @@ class Table(ABC):
         complete and does not wait for the background build; use
         ``wait_for_index`` and account for the replacement caveat described in
         [create_index][lancedb.table.Table.create_index].
+
+        ``config.accelerator`` is not supported by ``create_index_async`` on
+        LanceDB Embedded tables and raises ``NotImplementedError``; use
+        [create_index][lancedb.table.Table.create_index] instead. On LanceDB
+        Enterprise tables, ``config.accelerator`` logs a warning and is
+        ignored.
         """
         raise NotImplementedError(
             "create_index_async is not supported for this table type"
@@ -6846,6 +7008,11 @@ class LanceTable(Table):
         than serialized, pickle the ``LanceTable`` handle instead of the
         returned ``LanceDataset``.
         """
+        return self._to_lance_at_snapshot(self.current_branch(), self.version, **kwargs)
+
+    def _to_lance_at_snapshot(
+        self, branch: Optional[str], table_version: int, **kwargs
+    ) -> lance.LanceDataset:
         try:
             import lance
         except ImportError:
@@ -6854,8 +7021,6 @@ class LanceTable(Table):
                 "Please install with `pip install pylance`."
             )
 
-        branch = self.current_branch()
-        table_version = self.version
         # Pass caller options and let Lance resolve and refresh namespace credentials.
         storage_options = self._caller_storage_options()
 
@@ -7169,6 +7334,9 @@ class LanceTable(Table):
                 "Invalid input, table cannot be modified when a specific version "
                 "is checked out"
             )
+        inner = getattr(self._table, "_inner", None)
+        if inner is not None and hasattr(inner, "_ensure_mutable"):
+            inner._ensure_mutable()
 
     def restore(self, version: Optional[Union[int, str]] = None):
         """Restore a version of the table. This is an in-place operation.
@@ -7473,6 +7641,13 @@ class LanceTable(Table):
             [Table.create_index][lancedb.table.Table.create_index] for the event
             fields and callback behavior.
 
+        Notes
+        -----
+        On LanceDB Embedded tables, setting ``accelerator`` on a supported
+        vector index config (such as ``IvfPq(accelerator="cuda")``) dispatches
+        training to PyLance. On LanceDB Enterprise tables, ``accelerator`` is
+        not supported; a warning is logged and the option is ignored.
+
         Examples
         --------
         New API (recommended):
@@ -7556,12 +7731,31 @@ class LanceTable(Table):
             # Handle accelerator through pylance
             if accelerator is not None:
                 self._ensure_mutable()
-                dataset = self.to_lance()
+                prepared = LOOP.run(self._table._prepare_pylance_write())
+                _check_accelerator_session_store_provider(
+                    self.uri, getattr(self._conn, "session", None)
+                )
+                if (
+                    prepared is not None
+                    and "to_lance" not in self.__dict__
+                    and type(self).to_lance is _ORIG_LANCE_TABLE_TO_LANCE
+                ):
+                    branch, version, branch_id = prepared
+                    dataset = self._to_lance_at_snapshot(branch, version)
+                else:
+                    branch, branch_id = (
+                        (prepared[0], prepared[2])
+                        if prepared is not None
+                        else (None, None)
+                    )
+                    dataset = self.to_lance()
                 _create_accelerated_index(
                     dataset,
                     progress=progress,
                     exist_ok=exist_ok,
                     name=name,
+                    expected_branch=branch,
+                    expected_branch_id=branch_id,
                     column=column,
                     index_type=index_type,
                     metric=metric,
@@ -7575,7 +7769,7 @@ class LanceTable(Table):
                     ef_construction=ef_construction,
                     target_partition_size=target_partition_size,
                 )
-                self.checkout_latest()
+                LOOP.run(self._table._refresh_if_latest())
                 return
         else:
             # New API: metric is the column name
@@ -7587,43 +7781,38 @@ class LanceTable(Table):
                 if acc is not None:
                     # Dispatch to pylance for GPU acceleration
                     self._ensure_mutable()
-                    dataset = self.to_lance()
-                    index_type_map = {
-                        "IvfFlat": "IVF_FLAT",
-                        "IvfSq": "IVF_SQ",
-                        "IvfPq": "IVF_PQ",
-                        "IvfRq": "IVF_RQ",
-                        "HnswPq": "IVF_HNSW_PQ",
-                        "HnswSq": "IVF_HNSW_SQ",
-                    }
-                    cfg_type = type(config).__name__
-                    lance_index_type = index_type_map.get(cfg_type, "IVF_PQ")
-
-                    quantization_kwargs = {}
-                    num_bits = getattr(config, "num_bits", 8)
-                    if num_bits is not None:
-                        quantization_kwargs["num_bits"] = num_bits
-
+                    prepared = LOOP.run(self._table._prepare_pylance_write())
+                    _check_accelerator_session_store_provider(
+                        self.uri, getattr(self._conn, "session", None)
+                    )
+                    if (
+                        prepared is not None
+                        and "to_lance" not in self.__dict__
+                        and type(self).to_lance is _ORIG_LANCE_TABLE_TO_LANCE
+                    ):
+                        branch, version, branch_id = prepared
+                        dataset = self._to_lance_at_snapshot(branch, version)
+                    else:
+                        branch, branch_id = (
+                            (prepared[0], prepared[2])
+                            if prepared is not None
+                            else (None, None)
+                        )
+                        dataset = self.to_lance()
                     _create_accelerated_index(
                         dataset,
-                        progress=progress,
-                        exist_ok=exist_ok,
-                        name=name,
-                        column=column,
-                        index_type=lance_index_type,
-                        metric=getattr(config, "distance_type", "l2"),
-                        num_partitions=getattr(config, "num_partitions", None),
-                        num_sub_vectors=getattr(config, "num_sub_vectors", None),
-                        replace=replace,
-                        accelerator=acc,
-                        m=getattr(config, "m", 20),
-                        ef_construction=getattr(config, "ef_construction", 300),
-                        target_partition_size=getattr(
-                            config, "target_partition_size", None
+                        expected_branch=branch,
+                        expected_branch_id=branch_id,
+                        **_accelerated_index_kwargs_from_config(
+                            column,
+                            config,
+                            replace=replace,
+                            exist_ok=exist_ok,
+                            name=name,
+                            progress=progress,
                         ),
-                        **quantization_kwargs,
                     )
-                    self.checkout_latest()
+                    LOOP.run(self._table._refresh_if_latest())
                     return
 
         return LOOP.run(
@@ -7660,6 +7849,12 @@ class LanceTable(Table):
         complete and does not wait for the background build; use
         ``wait_for_index`` and account for the replacement caveat described in
         [create_index][lancedb.table.Table.create_index].
+
+        ``config.accelerator`` is not supported by ``create_index_async`` on
+        LanceDB Embedded tables and raises ``NotImplementedError``; use
+        [create_index][lancedb.table.Table.create_index] instead. On LanceDB
+        Enterprise tables, ``config.accelerator`` logs a warning and is
+        ignored.
         """
         if (
             "CreateTableIndex" in self._pushdown_operations
@@ -9832,6 +10027,7 @@ class AsyncTable:
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         allow_external_blob_outside_bases: bool = False,
         storage_options: Optional[Dict[str, str]] = None,
+        session: Optional[Any] = None,
     ):
         """Create a new AsyncTable object.
 
@@ -9851,6 +10047,20 @@ class AsyncTable:
         self._base_store_params = _normalize_base_store_params(base_store_params)
         self._allow_external_blob_outside_bases = allow_external_blob_outside_bases
         self._storage_options = dict(storage_options) if storage_options else None
+        self._session = session
+
+    def _ensure_mutable(self):
+        if hasattr(self._inner, "_ensure_mutable"):
+            self._inner._ensure_mutable()
+
+    async def _prepare_pylance_write(self):
+        if hasattr(self._inner, "_prepare_pylance_write"):
+            return await self._inner._prepare_pylance_write()
+        return None
+
+    async def _refresh_if_latest(self):
+        if hasattr(self._inner, "_refresh_if_latest"):
+            await self._inner._refresh_if_latest()
 
     def _set_namespace_context(
         self,
@@ -10195,6 +10405,18 @@ class AsyncTable:
                 "to_lance() is not supported in LanceDB Enterprise; "
                 "query the server instead"
             )
+        return await self._to_lance_at_snapshot(
+            self.current_branch(), await self.version(), **kwargs
+        )
+
+    async def _to_lance_at_snapshot(
+        self, branch: Optional[str], table_version: int, **kwargs
+    ) -> lance.LanceDataset:
+        if not self._inner._is_native():
+            raise NotImplementedError(
+                "to_lance() is not supported in LanceDB Enterprise; "
+                "query the server instead"
+            )
 
         try:
             import lance
@@ -10204,8 +10426,6 @@ class AsyncTable:
                 "Please install with `pip install pylance`."
             )
 
-        branch = self.current_branch()
-        table_version = await self.version()
         namespace_client = self._namespace_client
         if namespace_client is None and self._namespace_conn is not None:
             namespace_client = await self._namespace_conn.namespace_client()
@@ -10437,6 +10657,12 @@ class AsyncTable:
         ``create_index_async`` can track a specific build only when the server
         returned a job ID; otherwise it returns an already-complete job and
         callers must use ``wait_for_index`` for that build.
+
+        On LanceDB Embedded tables, setting ``config.accelerator`` on a
+        supported vector index config (such as ``IvfPq(accelerator="cuda")``)
+        dispatches training to PyLance in a worker thread. On LanceDB
+        Enterprise tables, ``config.accelerator`` is not supported; a warning
+        is logged and the option is ignored.
         """
         if config is not None:
             if not isinstance(
@@ -10466,13 +10692,56 @@ class AsyncTable:
                     " BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree,"
                     " ScalarPlugin, BloomFilter, or FTS, but got " + str(type(config))
                 )
-        if (
-            "CreateTableIndex" in self._pushdown_operations
-            and getattr(config, "accelerator", None) is not None
-        ):
+        acc = getattr(config, "accelerator", None)
+        if "CreateTableIndex" in self._pushdown_operations and acc is not None:
+            self._ensure_mutable()
             raise NotImplementedError(
                 "CreateTableIndex namespace pushdown does not support accelerator"
             )
+        if acc is not None:
+            if not self._inner._is_native():
+                logging.warning(
+                    "GPU accelerator is not supported in LanceDB Enterprise "
+                    "and will be ignored."
+                )
+            else:
+                prepared = await self._prepare_pylance_write()
+                if wait_timeout is not None and not isinstance(wait_timeout, timedelta):
+                    raise TypeError("wait_timeout must be a timedelta")
+                if self._session is not None:
+                    _check_accelerator_session_store_provider(
+                        await self.uri(), self._session
+                    )
+                if (
+                    prepared is not None
+                    and "to_lance" not in self.__dict__
+                    and type(self).to_lance is _ORIG_ASYNC_TABLE_TO_LANCE
+                ):
+                    branch, version, branch_id = prepared
+                    dataset = await self._to_lance_at_snapshot(branch, version)
+                else:
+                    branch, branch_id = (
+                        (prepared[0], prepared[2])
+                        if prepared is not None
+                        else (None, None)
+                    )
+                    dataset = await self.to_lance()
+                await asyncio.to_thread(
+                    _create_accelerated_index,
+                    dataset,
+                    expected_branch=branch,
+                    expected_branch_id=branch_id,
+                    **_accelerated_index_kwargs_from_config(
+                        column,
+                        config,
+                        replace=replace,
+                        exist_ok=exist_ok,
+                        name=name,
+                        progress=progress,
+                    ),
+                )
+                await self._refresh_if_latest()
+                return
         try:
             await self._inner.create_index(
                 column,
@@ -10534,14 +10803,31 @@ class AsyncTable:
         complete and does not wait for the background build; use
         ``wait_for_index`` and account for the replacement caveat described in
         [create_index][lancedb.table.AsyncTable.create_index].
+
+        ``config.accelerator`` is not supported by ``create_index_async`` on
+        LanceDB Embedded tables and raises ``NotImplementedError``; use
+        [create_index][lancedb.table.AsyncTable.create_index] instead. On
+        LanceDB Enterprise tables, ``config.accelerator`` logs a warning and is
+        ignored.
         """
-        if (
-            "CreateTableIndex" in self._pushdown_operations
-            and getattr(config, "accelerator", None) is not None
-        ):
+        acc = getattr(config, "accelerator", None)
+        if "CreateTableIndex" in self._pushdown_operations and acc is not None:
+            self._ensure_mutable()
             raise NotImplementedError(
                 "CreateTableIndex namespace pushdown does not support accelerator"
             )
+        if acc is not None:
+            if not self._inner._is_native():
+                logging.warning(
+                    "GPU accelerator is not supported in LanceDB Enterprise "
+                    "and will be ignored."
+                )
+            else:
+                self._ensure_mutable()
+                raise NotImplementedError(
+                    "create_index_async does not support accelerator; "
+                    "use create_index() instead"
+                )
         job = await self._inner.create_index_async(
             column,
             index=config,
@@ -12534,7 +12820,7 @@ class AsyncTable:
 
     async def _checkout_current(self) -> "AsyncTable":
         """Return an independent handle pinned to the currently selected snapshot."""
-        return AsyncTable(await self._inner._checkout_current())
+        return AsyncTable(await self._inner._checkout_current(), session=self._session)
 
     async def _checkout_snapshot(self, branch: Optional[str], version: int) -> None:
         """Reopen a snapshot while retaining the handle's original branch."""
@@ -12904,6 +13190,7 @@ class AsyncTable:
             base_store_params=self._base_store_params,
             allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
             storage_options=self._storage_options,
+            session=self._session,
         )
 
     def current_branch(self) -> Optional[str]:
@@ -13847,6 +14134,7 @@ class AsyncBranches:
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         allow_external_blob_outside_bases: bool = False,
         storage_options: Optional[Dict[str, str]] = None,
+        session: Optional[Any] = None,
     ):
         self._table = table
         self._namespace_path = namespace_path or []
@@ -13857,6 +14145,7 @@ class AsyncBranches:
         self._base_store_params = _normalize_base_store_params(base_store_params)
         self._allow_external_blob_outside_bases = allow_external_blob_outside_bases
         self._storage_options = dict(storage_options) if storage_options else None
+        self._session = session
 
     async def list(self) -> Dict[str, Any]:
         """List all branches, mapping name to branch metadata."""
@@ -13903,6 +14192,7 @@ class AsyncBranches:
             base_store_params=self._base_store_params,
             allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
             storage_options=self._storage_options,
+            session=self._session,
         )
 
     async def checkout(self, name: str, version: Optional[int] = None) -> "AsyncTable":
@@ -13927,6 +14217,7 @@ class AsyncBranches:
             base_store_params=self._base_store_params,
             allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
             storage_options=self._storage_options,
+            session=self._session,
         )
 
     async def delete(self, name: str) -> None:
@@ -13945,3 +14236,7 @@ class AsyncBranches:
         A failed cherry-pick returns ``status="failed"`` instead of raising.
         """
         return await self._table.branches.cherry_pick(from_branch, dry_run)
+
+
+_ORIG_LANCE_TABLE_TO_LANCE = LanceTable.to_lance
+_ORIG_ASYNC_TABLE_TO_LANCE = AsyncTable.to_lance
