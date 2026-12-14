@@ -54,6 +54,7 @@ from .permutation import (
     _table_from_pickle_state,
     _table_to_pickle_state,
 )
+from .query import _U32_MAX
 from .table import LanceTable, Table
 
 logger = logging.getLogger(__name__)
@@ -2288,6 +2289,10 @@ class StreamingDataset(IterableDataset):
     def _pinned_lance_dataset(self, pinned_table):
         """Native pylance handle for ``pinned_table``, if it's an on-disk table.
 
+        Only filtered block reads use it, for pylance's ordered ``take()``;
+        unfiltered blocks of an Embedded table read through the table's own
+        ordered scan instead (see ``_read_block``).
+
         ``to_lance()`` raises ``NotImplementedError`` on ``RemoteTable`` and
         ``ImportError`` when the optional pylance package is not installed;
         both fall back to the query builder. It also fails,
@@ -2348,23 +2353,35 @@ class StreamingDataset(IterableDataset):
         columns: Optional[list[str] | dict[str, str]],
     ) -> pa.Table:
         """Read one 2-phase block slice's live rows, in natural (ascending) order."""
-        lance_ds = self._pinned_lance_dataset(pinned_table)
         block_start = block.block_id * self._block_size
         row_start = block_start + block.start
         row_end = block_start + block.stop
         if self._filter is None:
-            if lance_ds is not None:
-                # Local table: pylance's positional range scan returns rows in
-                # storage order and is much faster than a take.
-                return lance_ds.scanner(
-                    offset=row_start, limit=row_end - row_start, columns=columns
-                ).to_table()
-            # Remote offset/limit pages don't guarantee a consistent row order
-            # across requests, so independent pages can overlap or skip rows;
-            # explicit offsets name exactly this block's rows.
+            if isinstance(pinned_table, LanceTable) and row_start <= _U32_MAX:
+                # Embedded table: an ordered offset/limit scan of the pinned
+                # version. Lance pushes the range down to a metadata-pruned scan
+                # of only this block's rows, in storage order, which is the
+                # _rowoffset order the block plan counts in. use_rte(False) reads
+                # the base table, which is all a version pin can see (block mode
+                # rejects RTE tables up front anyway).
+                query = (
+                    pinned_table.search()
+                    .offset(row_start)
+                    .limit(row_end - row_start)
+                    .scan_in_order(True)
+                    .use_rte(False)
+                )
+                if columns is not None:
+                    query = query.select(columns)
+                return query.to_arrow()
+            # Enterprise offset/limit pages don't guarantee a consistent row
+            # order across requests, so independent pages can overlap or skip
+            # rows; explicit offsets name exactly this block's rows. Embedded
+            # offsets beyond the query builder's u32 bound take this path too.
             offsets = np.arange(row_start, row_end, dtype=np.int64)
         else:
             offsets = self._live_offsets[row_start:row_end]
+            lance_ds = self._pinned_lance_dataset(pinned_table)
             if lance_ds is not None:
                 # Local table: pylance's native take() preserves the requested
                 # offset order already, so no sort-and-rebuild pass is needed.

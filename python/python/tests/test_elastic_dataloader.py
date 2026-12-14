@@ -6200,7 +6200,104 @@ def test_block_reads_fall_back_without_pylance(tmp_path, filter):
             table, num_splits=1, shuffle=False, block_size=3, filter=filter
         )
         assert [row["id"] for row in ds] == expected
-        assert ds._pinned_lance_ds_cache is None
+        assert getattr(ds, "_pinned_lance_ds_cache", None) is None
+
+
+def _table_with_fragments_and_deletions(db):
+    """Three fragments with deletes in two, so _rowoffset != physical row."""
+
+    def rows(ids):
+        return pa.table({"id": ids, "x": [f"r{i}" for i in ids]})
+
+    table = db.create_table("items", rows(list(range(0, 10))))
+    table.add(rows(list(range(10, 20))))
+    table.add(rows(list(range(20, 30))))
+    table.delete("id IN (3, 4, 12, 25)")
+    return table
+
+
+@pytest.mark.parametrize("storage", ["disk", "memory"])
+@pytest.mark.parametrize(
+    "columns",
+    [None, ["x", "id"], {"label": "x", "double": "id * 2"}],
+    ids=["all", "list", "sql"],
+)
+def test_unfiltered_block_reads_use_ordered_scan(
+    tmp_path, monkeypatch, storage, columns
+):
+    """Unfiltered blocks of an Embedded table come from an ordered offset/limit
+    scan, with the same rows, order and schema as reading explicit offsets."""
+    db = lancedb.connect(tmp_path if storage == "disk" else "memory://")
+    table = _table_with_fragments_and_deletions(db)
+    live_ids = [i for i in range(30) if i not in (3, 4, 12, 25)]
+    block_size = 4
+    ds = StreamingDataset(
+        table, num_splits=1, shuffle=False, block_size=block_size, columns=columns
+    )
+    pinned = ds._open_pinned_table()
+    blocks = [
+        streaming._BlockSlice(
+            block_id=b, start=0, stop=min(block_size, ds._num_rows - b * block_size)
+        )
+        for b in range(ds._num_blocks)
+    ]
+    projection = ds._all_columns if columns is None else columns
+    # Reference: the take_offsets path Enterprise tables use.
+    expected = [
+        pinned.take_offsets(
+            list(range(b.block_id * block_size, b.block_id * block_size + b.stop)),
+            preserve_order=True,
+        )
+        .select(projection)
+        .to_arrow()
+        for b in blocks
+    ]
+    if storage == "disk":
+        # The pylance range scan this path replaces returns the same rows.
+        lance_ds = pinned.to_lance()
+        for b, want in zip(blocks, expected):
+            old = lance_ds.scanner(
+                offset=b.block_id * block_size, limit=b.stop, columns=columns
+            ).to_table()
+            assert old.to_pylist() == want.to_pylist()
+
+    def must_not_run(*_args, **_kwargs):
+        raise AssertionError("unfiltered Embedded blocks must use the ordered scan")
+
+    monkeypatch.setattr(StreamingDataset, "_pinned_lance_dataset", must_not_run)
+    monkeypatch.setattr(lancedb.table.LanceTable, "take_offsets", must_not_run)
+
+    got = [ds._read_block(pinned, b, ds._columns) for b in blocks]
+    for g, want in zip(got, expected):
+        assert g.schema.names == want.schema.names
+        assert g.to_pylist() == want.to_pylist()
+    if columns is None:
+        assert pa.concat_tables(got)["id"].to_pylist() == live_ids
+
+    samples = list(ds)
+    assert len(samples) == len(live_ids)
+    if columns is None:
+        assert [s["id"] for s in samples] == live_ids
+
+
+def test_unfiltered_block_reads_beyond_u32_offset_take_offsets(tmp_path, monkeypatch):
+    """Blocks starting past the query builder's u32 offset bound fall back to
+    take_offsets; earlier blocks still use the ordered scan."""
+    table = lancedb.connect(tmp_path).create_table(
+        "items", pa.table({"id": list(range(10))})
+    )
+    ds = StreamingDataset(table, num_splits=1, shuffle=False, block_size=4)
+    monkeypatch.setattr(streaming, "_U32_MAX", 3)
+    calls = []
+    original = lancedb.table.LanceTable.take_offsets
+
+    def spy(self, offsets, *args, **kwargs):
+        calls.append(list(offsets))
+        return original(self, offsets, *args, **kwargs)
+
+    monkeypatch.setattr(lancedb.table.LanceTable, "take_offsets", spy)
+    assert [row["id"] for row in ds] == list(range(10))
+    assert sorted(calls) == [[4, 5, 6, 7], [8, 9]]
 
 
 def test_checkpoint_provenance_enterprise_databases_reject_each_other():
