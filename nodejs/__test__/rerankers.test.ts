@@ -3,7 +3,13 @@
 
 import { execFileSync, spawn } from "node:child_process";
 import * as path from "node:path";
-import { Field, Float64, RecordBatch, Schema } from "apache-arrow";
+import {
+  Field,
+  Float64,
+  RecordBatch,
+  Schema,
+  tableFromArrays,
+} from "apache-arrow";
 import * as tmp from "tmp";
 import { Connection, Index, Table, connect, makeArrowTable } from "../lancedb";
 import { RRFReranker } from "../lancedb/rerankers";
@@ -37,6 +43,51 @@ assert.ok(Math.abs(oneSideScores[1] - 1 / 62) < 1e-8);
   });
 });
 
+describe("multi-vector RRF", () => {
+  const ranking = (...ids: bigint[]) =>
+    tableFromArrays({ _rowid: new BigUint64Array(ids) });
+
+  it("keeps ranks across Arrow batches and counts only the first hit per list", async () => {
+    const high = 9007199254740993n;
+    const first = ranking(high, high).concat(ranking(2n));
+    const second = ranking(2n, high).batches[0];
+    const third = ranking(2n);
+    const reranker = await RRFReranker.create(1);
+    const fused = await reranker.rerankMultivector([first, second, third]);
+    expect(Array.from(fused.getChild("_rowid")?.toArray() ?? [])).toEqual([
+      2n,
+      high,
+    ]);
+    expect(fused.getChild("_relevance_score")?.toArray()).toEqual(
+      new Float32Array([1 / 4 + 1 / 2 + 1 / 2, 1 / 2 + 1 / 3]),
+    );
+    const all = await reranker.rerankMultivector([first, second, third], {
+      deduplicate: false,
+    });
+    expect(Array.from(all.getChild("_rowid")?.toArray() ?? [])).toEqual([
+      2n,
+      2n,
+      2n,
+      high,
+      high,
+      high,
+    ]);
+  });
+
+  it("returns a scored empty batch and rejects missing inputs or row IDs", async () => {
+    const reranker = await RRFReranker.create();
+    const empty = await reranker.rerankMultivector([ranking()]);
+    expect(empty.numRows).toBe(0);
+    expect(empty.getChild("_relevance_score")).not.toBeNull();
+    await expect(reranker.rerankMultivector([])).rejects.toThrow(
+      /at least one/,
+    );
+    await expect(
+      reranker.rerankMultivector([tableFromArrays({ id: [1] })]),
+    ).rejects.toThrow(/_rowid/);
+  });
+});
+
 describe("rerankers", function () {
   let tmpDir: tmp.DirResult;
   let conn: Connection;
@@ -53,6 +104,36 @@ describe("rerankers", function () {
       config: Index.fts(),
       replace: true,
     });
+  });
+
+  it("fuses independent vector searches by row ID", async () => {
+    await table.add([{ vector: [0.15, 0.15], text: "both" }]);
+    const lists = await Promise.all(
+      [0.1, 0.2].map((v) =>
+        table.vectorSearch([v, v]).withRowId().limit(2).toArrow(),
+      ),
+    );
+    const reranker = await RRFReranker.create();
+    const result = await reranker.rerankMultivector(lists);
+    expect(result.getChild("text")?.toArray()).toEqual(["both", "dog", "cat"]);
+    expect(result.getChild("_relevance_score")?.toArray()).toEqual(
+      new Float32Array([2 / 62, 1 / 61, 1 / 61]),
+    );
+  });
+
+  it("accepts a filtered search with no hits alongside a nonempty search", async () => {
+    const empty = await table
+      .vectorSearch([0.2, 0.2])
+      .where("text = 'missing'")
+      .withRowId()
+      .toArrow();
+    const hits = await table.vectorSearch([0.1, 0.1]).withRowId().toArrow();
+    const reranker = await RRFReranker.create();
+    const result = await reranker.rerankMultivector([empty, hits]);
+    expect(result.getChild("text")?.toArray()).toEqual(["dog", "cat"]);
+    expect(result.getChild("_relevance_score")?.toArray()).toEqual(
+      new Float32Array([1 / 61, 1 / 62]),
+    );
   });
 
   it("will query with the custom reranker", async function () {
