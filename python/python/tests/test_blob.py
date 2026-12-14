@@ -2436,6 +2436,46 @@ def test_blob_v2_hybrid_fetch_blobs():
     assert {blobs[i].as_py() for i in range(len(blobs))} == {b"alpha", b"beta"}
 
 
+@pytest.mark.parametrize("blob_mode", ["lazy", "descriptions", "bytes"])
+def test_hybrid_late_materialization_preserves_blob_modes(
+    tmp_path, monkeypatch, blob_mode
+):
+    table = _hybrid_blob_table(lancedb.connect(tmp_path))
+    query = (
+        table.search(query_type="hybrid")
+        .vector([1.0, 0.0])
+        .text("hello")
+        .select(["image", "id"])
+        .limit(2)
+    )
+    with monkeypatch.context() as eager:
+        eager.setattr(query, "_late_materialization_snapshot", lambda: None)
+        expected = query.to_arrow(blob_mode=blob_mode)
+        expected_batches = query.to_batches(1, blob_mode=blob_mode).read_all()
+
+    assert query.to_arrow(blob_mode=blob_mode).equals(expected, check_metadata=True)
+    result_batches = query.to_batches(1, blob_mode=blob_mode).read_all()
+    assert result_batches.equals(expected_batches, check_metadata=True)
+
+
+@pytest.mark.parametrize("blob_mode", ["lazy", "descriptions", "bytes"])
+def test_hybrid_to_pandas_preserves_blob_modes(tmp_path, monkeypatch, blob_mode):
+    pandas = pytest.importorskip("pandas")
+    table = _hybrid_blob_table(lancedb.connect(tmp_path))
+    query = (
+        table.search(query_type="hybrid")
+        .vector([1.0, 0.0])
+        .text("hello")
+        .select(["image", "id"])
+        .limit(2)
+    )
+    with monkeypatch.context() as eager:
+        eager.setattr(query, "_late_materialization_snapshot", lambda: None)
+        expected = query.to_pandas(blob_mode=blob_mode)
+
+    pandas.testing.assert_frame_equal(query.to_pandas(blob_mode=blob_mode), expected)
+
+
 def _blob_query_shape(table, shape):
     if shape == "scan":
         return table.search().where("id < 3")

@@ -3012,8 +3012,10 @@ class Table(ABC):
         tuple[bytes | None, Dict[str, EmbeddingFunctionConfig]] | None
     ) = None
 
-    def _get_embedding_functions(self) -> Dict[str, EmbeddingFunctionConfig]:
-        metadata = self.schema.metadata
+    def _get_embedding_functions(
+        self, schema: Optional[pa.Schema] = None
+    ) -> Dict[str, EmbeddingFunctionConfig]:
+        metadata = (self.schema if schema is None else schema).metadata
         raw = (metadata or {}).get(b"embedding_functions")
         cached = self._embedding_functions_cache
         if cached is None or cached[0] != raw:
