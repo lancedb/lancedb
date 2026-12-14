@@ -6681,6 +6681,11 @@ class LanceTable(Table):
 
         Use PyLance 16.0.0b13 or later for cosine distances from dense PQ/SQ
         indexes in the same units as LanceDB search.
+
+        When working with namespace-vended credentials that should be refreshed
+        rather than serialized, pickle the ``LanceTable`` handle instead of the
+        returned ``LanceDataset`` (whose ``__getstate__`` serializes resolved
+        storage options).
         """
         try:
             import lance
@@ -9939,6 +9944,11 @@ class AsyncTable:
 
         Use PyLance 16.0.0b13 or later for cosine distances from dense PQ/SQ
         indexes in the same units as LanceDB search.
+
+        When working with namespace-vended credentials that should be refreshed
+        rather than serialized, transfer the table handle rather than pickling
+        the returned ``LanceDataset`` (whose ``__getstate__`` serializes
+        resolved storage options).
 
         Parameters
         ----------

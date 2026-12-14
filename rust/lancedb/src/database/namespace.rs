@@ -366,12 +366,9 @@ impl Database for LanceNamespaceDatabase {
                     ..Default::default()
                 };
                 let describe_result = self.namespace.describe_table(describe_request).await;
-                // A table that was only declared has no data on storage yet, so
-                // fall through and create it instead of trying to open it.
-                let is_realized = describe_result
-                    .as_ref()
-                    .is_ok_and(|r| r.is_only_declared != Some(true));
-                if is_realized {
+                if let Ok(desc) = describe_result
+                    && desc.is_only_declared != Some(true)
+                {
                     let CreateTableMode::ExistOk(callback) =
                         std::mem::replace(&mut request.mode, CreateTableMode::Create)
                     else {
@@ -387,12 +384,16 @@ impl Database for LanceNamespaceDatabase {
                         managed_versioning: None,
                     };
                     let req = (callback)(req);
-                    let exist_ok_grants = request
-                        .write_options
-                        .lance_write_params
+                    let table_uri = desc.location.as_deref().unwrap_or("");
+                    let storage_options = desc
+                        .storage_options
                         .as_ref()
-                        .and_then(|wp| wp.base_store_params.clone())
-                        .unwrap_or_default();
+                        .or(Some(&self.storage_options));
+                    let exist_ok_grants = crate::database::exist_ok_base_store_params(
+                        table_uri,
+                        storage_options,
+                        request.write_options.lance_write_params.as_ref(),
+                    );
                     let table = if exist_ok_grants.is_empty() {
                         self.open_table(req).await?
                     } else {
@@ -2856,5 +2857,68 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, crate::Error::Schema { .. }), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn namespace_create_table_exist_ok_authorizes_cross_authority_initial_bases() {
+        let dir = tempfile::tempdir().unwrap();
+        let namespace = Arc::new(
+            lance_namespace_impls::DirectoryNamespaceBuilder::new(dir.path().to_str().unwrap())
+                .build()
+                .await
+                .unwrap(),
+        );
+        let db = LanceNamespaceDatabase::from_namespace_client(
+            namespace,
+            "exist-ok-cross-authority".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+        let make_batch = || {
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1]))]).unwrap()
+        };
+        let make_write_options = || crate::table::WriteOptions {
+            lance_write_params: Some(lance::dataset::WriteParams {
+                initial_bases: Some(vec![lance_table::format::BasePath::new(
+                    0,
+                    "s3://other-authority/media".to_string(),
+                    None,
+                    false,
+                )]),
+                ..Default::default()
+            }),
+        };
+
+        let created = db
+            .create_table(crate::database::CreateTableRequest {
+                name: "items".into(),
+                namespace_path: vec![],
+                data: Box::new(make_batch()),
+                mode: crate::database::CreateTableMode::exist_ok(|req| req),
+                write_options: make_write_options(),
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.count_rows(None).await.unwrap(), 1);
+
+        let retried = db
+            .create_table(crate::database::CreateTableRequest {
+                name: "items".into(),
+                namespace_path: vec![],
+                data: Box::new(make_batch()),
+                mode: crate::database::CreateTableMode::exist_ok(|req| req),
+                write_options: make_write_options(),
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(retried.count_rows(None).await.unwrap(), 1);
     }
 }

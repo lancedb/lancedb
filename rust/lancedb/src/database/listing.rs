@@ -1184,9 +1184,22 @@ impl Database for ListingDatabase {
             .clone()
             .unwrap_or_default();
         let overrides = take_request_creation_overrides(&mut write_params)?;
-        let write_params = self.prepare_write_params(&request, write_params, overrides);
+        let mut write_params = self.prepare_write_params(&request, write_params, overrides);
+        let initial_storage_options = write_params
+            .store_params
+            .as_ref()
+            .and_then(|params| params.storage_options_accessor.as_ref())
+            .and_then(|accessor| accessor.initial_storage_options());
         let exist_ok_base_store_params = if matches!(request.mode, CreateTableMode::ExistOk(_)) {
-            write_params.base_store_params.clone().unwrap_or_default()
+            let grants = crate::database::exist_ok_base_store_params(
+                &table_uri,
+                initial_storage_options,
+                Some(&write_params),
+            );
+            if !grants.is_empty() {
+                write_params.base_store_params = Some(grants.clone());
+            }
+            grants
         } else {
             HashMap::new()
         };
@@ -4708,5 +4721,51 @@ mod tests {
                 .map(String::as_str),
             Some("custom_val")
         );
+    }
+
+    #[tokio::test]
+    async fn create_table_exist_ok_authorizes_cross_authority_initial_bases() {
+        let dir = tempdir().unwrap();
+        let db = crate::connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let make_batch = || {
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1]))]).unwrap()
+        };
+        let cross_base = "s3://other-authority/media".to_string();
+        let make_bases = || {
+            vec![lance_table::format::BasePath::new(
+                0,
+                cross_base.clone(),
+                None,
+                false,
+            )]
+        };
+
+        let created = db
+            .create_table("items", make_batch())
+            .initial_bases(make_bases())
+            .mode(CreateTableMode::exist_ok(|req| req))
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(created.count_rows(None).await.unwrap(), 1);
+
+        let callback_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let callback_flag = callback_ran.clone();
+        let retried = db
+            .create_table("items", make_batch())
+            .initial_bases(make_bases())
+            .mode(CreateTableMode::exist_ok(move |req| {
+                callback_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                req
+            }))
+            .execute()
+            .await
+            .unwrap();
+        assert!(callback_ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(retried.count_rows(None).await.unwrap(), 1);
     }
 }

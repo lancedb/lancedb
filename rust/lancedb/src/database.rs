@@ -1018,3 +1018,48 @@ pub trait Database:
     /// namespace object rather than a Rust trait object.
     async fn namespace_client_config(&self) -> Result<(String, HashMap<String, String>)>;
 }
+
+/// Build base-store grants for idempotent `create_table(..., exist_ok=True)` retries.
+///
+/// Preserves explicit caller `base_store_params` (including parent-prefix grants) and
+/// authorizes any cross-authority `initial_bases` requested by the caller without adding
+/// empty bindings for same-authority bases (which use primary / `base_<id>.*` options).
+pub(crate) fn exist_ok_base_store_params(
+    table_uri: &str,
+    storage_options: Option<&HashMap<String, String>>,
+    write_params: Option<&lance::dataset::WriteParams>,
+) -> HashMap<String, ObjectStoreParams> {
+    let Some(write_params) = write_params else {
+        return HashMap::new();
+    };
+    let mut grants = write_params.base_store_params.clone().unwrap_or_default();
+    let Some(initial_bases) = write_params.initial_bases.as_ref() else {
+        return grants;
+    };
+    for base in initial_bases {
+        if base.path.is_empty() {
+            continue;
+        }
+        if grants.contains_key(&base.path)
+            || grants.keys().any(|prefix| {
+                lance_io::object_store::storage_prefix_match(prefix, &base.path)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })
+        {
+            continue;
+        }
+        if lance_io::object_store::is_same_registered_base_authority(
+            table_uri,
+            storage_options,
+            &base.path,
+        )
+        .unwrap_or(false)
+        {
+            continue;
+        }
+        grants.insert(base.path.clone(), ObjectStoreParams::default());
+    }
+    grants
+}

@@ -326,7 +326,7 @@ filesystem), reopening it works automatically. If the source lives in a
 different storage authority (for example, another bucket or scheme), grant that
 external prefix explicitly with independent storage options when reopening —
 primary table credentials are never inherited across storage authorities, and
-remote tables cannot read local storage:
+tables in object storage cannot read the local filesystem:
 
 <CodeGroup>
 ```python Python icon="python"

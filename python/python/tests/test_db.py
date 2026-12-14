@@ -1628,6 +1628,23 @@ async def test_clone_table_same_authority_and_cross_authority_reopen(
         assert set(reopened_cross.to_arrow()["id"].to_pylist()) == {1, 2}
 
 
+@pytest.mark.parametrize("namespace", [False, True])
+def test_cross_authority_initial_bases_exist_ok(tmp_path, namespace):
+    """Idempotent create_table with cross-authority initial_bases reopens cleanly."""
+    root = tmp_path / "db"
+    db = (
+        lancedb.connect_namespace("dir", {"root": str(root)})
+        if namespace
+        else lancedb.connect(root)
+    )
+    kwargs = {
+        "initial_bases": [lancedb.BasePath("s3://other-authority/media")],
+        "exist_ok": True,
+    }
+    assert db.create_table("t", [{"id": 1}], **kwargs).count_rows() == 1
+    assert db.create_table("t", [{"id": 1}], **kwargs).count_rows() == 1
+
+
 def test_namespace_client_native_storage(tmp_path):
     """Test namespace_client() returns DirectoryNamespace for native storage."""
     from lance.namespace import DirectoryNamespace

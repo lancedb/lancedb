@@ -1233,8 +1233,8 @@ Cross-store base reads are **default-deny**: registered bases within the same
 storage authority reuse the primary store configuration by default, while
 registered bases in a different storage authority (such as another bucket or
 scheme) require explicit authorization with independent storage options (primary
-table credentials never inherit across storage authorities, and remote tables
-cannot read local storage):
+table credentials never inherit across storage authorities, and tables in object
+storage cannot read the local filesystem):
 
 - **Python**: `db.open_table("videos", base_store_params={"s3://bucket": {...}})`
 - **TypeScript**: `await db.openTable("videos", undefined, { baseStoreParams: { "s3://bucket": { ... } } })`
