@@ -4476,6 +4476,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         -------
         pa.RecordBatchReader
         """
+        batch_size = _normalize_ranked_batch_size(batch_size)
         self._reject_paginated_terminal()
         blob_sources, schema = self._prepare_blob_execution(blob_mode)
         return self._to_batches_prepared(

@@ -1172,6 +1172,31 @@ def test_reranked_vector_query_respects_batch_size(mem_db):
     assert result["_relevance_score"].to_pylist() == [1.0, 0.5, 0.0]
 
 
+@pytest.mark.parametrize("batch_size", [-1, 2**32])
+def test_reranked_vector_query_validates_batch_size_before_execution(
+    mem_db, monkeypatch, batch_size
+):
+    table = mem_db.create_table("docs", _query_text_table_data())
+    vector_results = table.search([0.1, 0.2]).to_arrow()
+    reranker = TypeSafeReranker()
+    reranker._client = _FakeTypeSafeClient()
+    query = table.search([0.1, 0.2]).rerank(reranker, query_string="goodbye world")
+
+    executed = False
+
+    def fake_execute_query(*args, **kwargs):
+        nonlocal executed
+        executed = True
+        return vector_results.to_reader()
+
+    monkeypatch.setattr(table, "_execute_query", fake_execute_query)
+
+    with pytest.raises(OverflowError, match="unsigned 32-bit"):
+        query.to_batches(batch_size=batch_size)
+
+    assert not executed
+
+
 def test_typesafe_reranker_scores_each_row():
     reranker = TypeSafeReranker(
         column="body",
