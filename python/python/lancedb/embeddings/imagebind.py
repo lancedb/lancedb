@@ -77,9 +77,9 @@ class ImageBindEmbeddings(EmbeddingFunction):
             The query to embed. A query can be either text, image paths or audio paths.
         """
         query = self.sanitize_input(query)
-        if query[0].endswith(self._audio_extensions):
+        if query[0].lower().endswith(self._audio_extensions):
             return [self.generate_audio_embeddings(query)]
-        elif query[0].endswith(self._image_extensions):
+        elif query[0].lower().endswith(self._image_extensions):
             return [self.generate_image_embeddings(query)]
         else:
             return [self.generate_text_embeddings(query)]
@@ -135,9 +135,9 @@ class ImageBindEmbeddings(EmbeddingFunction):
         if not valid:
             return [None] * len(source)
 
-        if valid[0].endswith(self._audio_extensions):
+        if valid[0].lower().endswith(self._audio_extensions):
             embeddings = self.generate_audio_embeddings(valid)
-        elif valid[0].endswith(self._image_extensions):
+        elif valid[0].lower().endswith(self._image_extensions):
             embeddings = self.generate_image_embeddings(valid)
         else:
             embeddings = self.generate_text_embeddings(valid)
