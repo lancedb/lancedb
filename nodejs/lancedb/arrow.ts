@@ -1926,7 +1926,8 @@ async function applyEmbeddingsFromMetadata(
     ]),
   );
 
-  for (const { name, model, sourceColumn, vectorColumn } of functions) {
+  for (const entry of functions) {
+    const { sourceColumn, vectorColumn } = entry;
     const existingColumn = columns[vectorColumn];
     if (
       table.numRows === 0 ||
@@ -1941,11 +1942,10 @@ async function applyEmbeddingsFromMetadata(
         `Cannot apply embedding function because the source column '${sourceColumn}' was not present in the data`,
       );
     }
-    const provider = registry.get(name);
-    if (!provider) {
-      throw new Error(`Function "${name}" not found in registry`);
-    }
-    const embedding = await provider.create(model);
+    const resolved = await registry.parseFunctions(
+      new Map([["embedding_functions", JSON.stringify([entry])]]),
+    );
+    const embedding = resolved.get(vectorColumn)!.function;
     const values = source.toArray();
     const vectors = await embedding.computeSourceEmbeddings(values);
     if (vectors.length !== values.length) {
