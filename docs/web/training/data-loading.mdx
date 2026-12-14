@@ -7,6 +7,7 @@ availability:
   embedded: available
   enterprise: available
 ---
+import { PyStreamingZeroCopy } from '/snippets/streaming.mdx';
 
 Advanced data loading scenarios can be handled by the `StreamingDataset`. This object allows you to apply preprocessing before training, pipelined reads, and more. Use this when the training data does not fit in memory, or when you need deterministic global batches across cluster sizes.
 
@@ -280,6 +281,35 @@ failure). `StreamingDataset` re-runs the failing batch one row at a time,
 drops only the rows that raise, and counts them in `dataset.rows_skipped`.
 When the bad rows match a SQL predicate, prefer `filter=` instead: it runs
 before the splits are built, so every split keeps the same length.
+
+### Share Arrow buffers with PyTorch {#zero-copy-tensors}
+
+If your model consumes one vector at a time, you can convert Arrow values to
+CPU tensors without copying the data. Store each vector in a fixed-size list
+of `float32` values with no nulls. This example uses PyArrow's DLPack support
+to share the values buffer with PyTorch.
+
+<CodeGroup>
+    <CodeBlock filename="Python" language="Python" icon="python">
+    {PyStreamingZeroCopy}
+    </CodeBlock>
+</CodeGroup>
+
+`read_batch_size=2` lets `StreamingDataset` read two rows at a time. The
+transform reshapes the shared values and returns one tensor view per row.
+Setting `batch_size=None` on the PyTorch `DataLoader` disables automatic
+batching, so it yields each view directly. With a batch size, default
+collation stacks the samples into a new tensor.
+
+This works because each vector's values are already adjacent in memory.
+If features come from separate Arrow columns, combining them into a single
+tensor usually requires a copy. Transposing a features-by-samples tensor
+can give you a samples-by-features view, but a model that requires contiguous
+rows will need a copy of that transposed view.
+
+Treat shared tensors as read-only. Clone a tensor before modifying it in
+place. The zero-copy step covers conversion from the Arrow batch to CPU
+tensors. Moving the data to a GPU also copies it.
 
 ### DataLoader Workers {#dataloader-workers}
 
