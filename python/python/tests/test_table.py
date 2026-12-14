@@ -2856,6 +2856,7 @@ async def test_async_accelerated_index_replaced_branch_not_modified(tmp_path):
 async def test_async_accelerated_index_checkout_after_prepare_cannot_retarget_write(
     tmp_path,
 ):
+    pytest.importorskip("lance")
     from lancedb.index import IvfFlat
 
     db = await lancedb.connect_async(tmp_path)
@@ -2886,7 +2887,7 @@ async def test_async_accelerated_index_branch_replaced_after_prepare_rejected(tm
     from contextlib import nullcontext
     import inspect
 
-    import lance
+    lance = pytest.importorskip("lance")
     from lancedb.index import IvfFlat
 
     db = await lancedb.connect_async(tmp_path)
