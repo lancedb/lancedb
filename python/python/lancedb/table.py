@@ -312,9 +312,44 @@ def _check_accelerator_session_store_provider(
         )
 
 
+def _verify_pylance_branch_identity(
+    dataset: Any,
+    branch: Optional[str],
+    expected_branch_id_json: Optional[str],
+) -> None:
+    if branch is None or expected_branch_id_json is None:
+        return
+    try:
+        import lance
+    except ImportError:
+        return
+    if not isinstance(dataset, lance.LanceDataset):
+        return
+    expected_mapping = [
+        (int(v), str(u))
+        for v, u in json.loads(expected_branch_id_json).get("version_mapping", [])
+    ]
+    branch_info = dataset.branches.list().get(branch)
+    actual_mapping = (
+        [(int(v), str(u)) for v, u in branch_info.get("branch_identifier", [])]
+        if isinstance(branch_info, dict)
+        else None
+    )
+    if actual_mapping != expected_mapping:
+        raise RuntimeError(f"branch {branch} was deleted and recreated")
+
+
 def _create_accelerated_index(
-    dataset, *, exist_ok=False, name=None, progress=None, **options
+    dataset,
+    *,
+    exist_ok=False,
+    name=None,
+    progress=None,
+    expected_branch=None,
+    expected_branch_id=None,
+    **options,
 ):
+    _verify_pylance_branch_identity(dataset, expected_branch, expected_branch_id)
     acc = options.get("accelerator")
     index_type = str(options.get("index_type", "")).upper()
     is_cuvs = isinstance(acc, str) and acc.lower() == "cuvs"
@@ -6906,6 +6941,11 @@ class LanceTable(Table):
         pickle the ``LanceTable`` handle instead when rotating primary
         credentials must not enter serialized state.
         """
+        return self._to_lance_at_snapshot(self.current_branch(), self.version, **kwargs)
+
+    def _to_lance_at_snapshot(
+        self, branch: Optional[str], table_version: int, **kwargs
+    ) -> lance.LanceDataset:
         try:
             import lance
         except ImportError:
@@ -6914,8 +6954,6 @@ class LanceTable(Table):
                 "Please install with `pip install pylance`."
             )
 
-        branch = self.current_branch()
-        table_version = self.version
         # Pass caller options and let Lance resolve and refresh namespace credentials.
         storage_options = self._caller_storage_options()
 
@@ -7604,16 +7642,31 @@ class LanceTable(Table):
             # Handle accelerator through pylance
             if accelerator is not None:
                 self._ensure_mutable()
-                LOOP.run(self._table._prepare_pylance_write())
+                prepared = LOOP.run(self._table._prepare_pylance_write())
                 _check_accelerator_session_store_provider(
                     self.uri, getattr(self._conn, "session", None)
                 )
-                dataset = self.to_lance()
+                if (
+                    prepared is not None
+                    and "to_lance" not in self.__dict__
+                    and type(self).to_lance is _ORIG_LANCE_TABLE_TO_LANCE
+                ):
+                    branch, version, branch_id = prepared
+                    dataset = self._to_lance_at_snapshot(branch, version)
+                else:
+                    branch, branch_id = (
+                        (prepared[0], prepared[2])
+                        if prepared is not None
+                        else (None, None)
+                    )
+                    dataset = self.to_lance()
                 _create_accelerated_index(
                     dataset,
                     progress=progress,
                     exist_ok=exist_ok,
                     name=name,
+                    expected_branch=branch,
+                    expected_branch_id=branch_id,
                     column=column,
                     index_type=index_type,
                     metric=metric,
@@ -7639,13 +7692,28 @@ class LanceTable(Table):
                 if acc is not None:
                     # Dispatch to pylance for GPU acceleration
                     self._ensure_mutable()
-                    LOOP.run(self._table._prepare_pylance_write())
+                    prepared = LOOP.run(self._table._prepare_pylance_write())
                     _check_accelerator_session_store_provider(
                         self.uri, getattr(self._conn, "session", None)
                     )
-                    dataset = self.to_lance()
+                    if (
+                        prepared is not None
+                        and "to_lance" not in self.__dict__
+                        and type(self).to_lance is _ORIG_LANCE_TABLE_TO_LANCE
+                    ):
+                        branch, version, branch_id = prepared
+                        dataset = self._to_lance_at_snapshot(branch, version)
+                    else:
+                        branch, branch_id = (
+                            (prepared[0], prepared[2])
+                            if prepared is not None
+                            else (None, None)
+                        )
+                        dataset = self.to_lance()
                     _create_accelerated_index(
                         dataset,
+                        expected_branch=branch,
+                        expected_branch_id=branch_id,
                         **_accelerated_index_kwargs_from_config(
                             column,
                             config,
@@ -9822,7 +9890,8 @@ class AsyncTable:
 
     async def _prepare_pylance_write(self):
         if hasattr(self._inner, "_prepare_pylance_write"):
-            await self._inner._prepare_pylance_write()
+            return await self._inner._prepare_pylance_write()
+        return None
 
     async def _refresh_if_latest(self):
         if hasattr(self._inner, "_refresh_if_latest"):
@@ -10169,6 +10238,18 @@ class AsyncTable:
                 "to_lance() is not supported in LanceDB Enterprise; "
                 "query the server instead"
             )
+        return await self._to_lance_at_snapshot(
+            self.current_branch(), await self.version(), **kwargs
+        )
+
+    async def _to_lance_at_snapshot(
+        self, branch: Optional[str], table_version: int, **kwargs
+    ) -> lance.LanceDataset:
+        if not self._inner._is_native():
+            raise NotImplementedError(
+                "to_lance() is not supported in LanceDB Enterprise; "
+                "query the server instead"
+            )
 
         try:
             import lance
@@ -10178,8 +10259,6 @@ class AsyncTable:
                 "Please install with `pip install pylance`."
             )
 
-        branch = self.current_branch()
-        table_version = await self.version()
         namespace_client = self._namespace_client
         if namespace_client is None and self._namespace_conn is not None:
             namespace_client = await self._namespace_conn.namespace_client()
@@ -10449,17 +10528,32 @@ class AsyncTable:
                     "and will be ignored."
                 )
             else:
-                await self._prepare_pylance_write()
+                prepared = await self._prepare_pylance_write()
                 if wait_timeout is not None and not isinstance(wait_timeout, timedelta):
                     raise TypeError("wait_timeout must be a timedelta")
                 if self._session is not None:
                     _check_accelerator_session_store_provider(
                         await self.uri(), self._session
                     )
-                dataset = await self.to_lance()
+                if (
+                    prepared is not None
+                    and "to_lance" not in self.__dict__
+                    and type(self).to_lance is _ORIG_ASYNC_TABLE_TO_LANCE
+                ):
+                    branch, version, branch_id = prepared
+                    dataset = await self._to_lance_at_snapshot(branch, version)
+                else:
+                    branch, branch_id = (
+                        (prepared[0], prepared[2])
+                        if prepared is not None
+                        else (None, None)
+                    )
+                    dataset = await self.to_lance()
                 await asyncio.to_thread(
                     _create_accelerated_index,
                     dataset,
+                    expected_branch=branch,
+                    expected_branch_id=branch_id,
                     **_accelerated_index_kwargs_from_config(
                         column,
                         config,
@@ -13963,3 +14057,7 @@ class AsyncBranches:
         A failed cherry-pick returns ``status="failed"`` instead of raising.
         """
         return await self._table.branches.cherry_pick(from_branch, dry_run)
+
+
+_ORIG_LANCE_TABLE_TO_LANCE = LanceTable.to_lance
+_ORIG_ASYNC_TABLE_TO_LANCE = AsyncTable.to_lance

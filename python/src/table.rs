@@ -2213,17 +2213,33 @@ impl Table {
     }
 
     /// Verify mutability and immutable branch identity before exporting a
-    /// writable dataset to PyLance.
+    /// writable dataset to PyLance, returning the atomically captured
+    /// `(branch, version, branch_identifier_json)` snapshot so export does not
+    /// re-read mutable handle state.
     pub fn _prepare_pylance_write(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();
         future_into_py(self_.py(), async move {
             let Some(dataset) = inner.dataset() else {
-                return Ok(());
+                return Ok(None);
             };
             dataset.ensure_mutable().infer_error()?;
             dataset.reload().await.infer_error()?;
-            dataset.ensure_mutable().infer_error()?;
-            Ok(())
+            let writable = dataset.writable_dataset().await.infer_error()?;
+            let branch = writable.manifest().branch.clone();
+            let version = writable.manifest().version;
+            let branch_identifier = if branch.is_some() {
+                let identifier = writable
+                    .branch_identifier()
+                    .await
+                    .map_err(lancedb::Error::from)
+                    .infer_error()?;
+                let json = serde_json::to_string(&identifier)
+                    .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
+                Some(json)
+            } else {
+                None
+            };
+            Ok(Some((branch, version, branch_identifier)))
         })
     }
 

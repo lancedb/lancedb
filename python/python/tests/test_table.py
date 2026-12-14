@@ -2853,6 +2853,70 @@ async def test_async_accelerated_index_replaced_branch_not_modified(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_async_accelerated_index_checkout_after_prepare_cannot_retarget_write(
+    tmp_path,
+):
+    from lancedb.index import IvfFlat
+
+    db = await lancedb.connect_async(tmp_path)
+    main = await db.create_table(
+        "t", [{"id": i, "vector": [float(i), 1.0]} for i in range(32)]
+    )
+    exp = await main.branches.create("exp")
+    await exp.tags.create("exp_v1", 1)
+    prepare = main._prepare_pylance_write
+
+    async def prepare_then_checkout():
+        snapshot = await prepare()
+        await main.checkout("exp_v1")
+        return snapshot
+
+    with patch.object(main, "_prepare_pylance_write", prepare_then_checkout):
+        await main.create_index(
+            "vector", config=IvfFlat(num_partitions=1, accelerator="mps")
+        )
+    fresh_exp = await db.open_table("t", branch="exp")
+    assert await fresh_exp.version() == 1
+    assert await fresh_exp.list_indices() == []
+    assert main.current_branch() == "exp"
+
+
+@pytest.mark.asyncio
+async def test_async_accelerated_index_branch_replaced_after_prepare_rejected(tmp_path):
+    import lance
+    from lancedb.index import IvfFlat
+
+    db = await lancedb.connect_async(tmp_path)
+    main = await db.create_table(
+        "t", [{"id": i, "vector": [float(i), 1.0]} for i in range(32)]
+    )
+    stale = await main.branches.create("exp")
+    prepare = stale._prepare_pylance_write
+
+    async def prepare_then_replace():
+        snapshot = await prepare()
+        await main.branches.delete("exp")
+        await main.branches.create("exp")
+        return snapshot
+
+    async def open_replacement_branch():
+        root_uri = await stale.uri()
+        return lance.LanceDataset(f"{root_uri}/tree/exp", version=1)
+
+    with (
+        patch.object(stale, "_prepare_pylance_write", prepare_then_replace),
+        patch.object(stale, "to_lance", open_replacement_branch),
+    ):
+        with pytest.raises(RuntimeError, match="deleted and recreated"):
+            await stale.create_index(
+                "vector", config=IvfFlat(num_partitions=1, accelerator="mps")
+            )
+    fresh = await db.open_table("t", branch="exp")
+    assert await fresh.version() == 1
+    assert await fresh.list_indices() == []
+
+
+@pytest.mark.asyncio
 async def test_async_accelerated_index_preserves_concurrent_checkout(tmp_path):
     import asyncio
     from threading import Event
