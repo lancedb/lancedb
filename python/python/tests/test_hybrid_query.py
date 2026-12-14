@@ -192,6 +192,17 @@ def test_hybrid_rerank_return_score_all_omits_unrequested_rowid(sync_table: Tabl
     assert "_relevance_score" in requested
 
 
+@pytest.mark.parametrize("method", ["distance_type", "metric"])
+@pytest.mark.parametrize("value", [None, 5])
+def test_sync_hybrid_distance_type_requires_string(sync_table: Table, method, value):
+    query = sync_table.search(query_type="hybrid")
+
+    with pytest.raises(
+        TypeError, match=rf"distance_type must be a str, got {type(value).__name__}"
+    ):
+        getattr(query, method)(value)
+
+
 @pytest.mark.asyncio
 async def test_async_hybrid_rerank_return_score_all_omits_unrequested_rowid(
     table: AsyncTable,
