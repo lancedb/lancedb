@@ -104,12 +104,14 @@ is safe to call from several threads and whose rate limits allow parallel reques
 a custom `base_url`, and Bedrock image models batch and retry on their own, so these two settings do not apply to
 them.
 
-When appending data to a table with an embedding definition, LanceDB only computes the vector column
-if that column is missing from the incoming batch or present but entirely null. If you provide any
-non-null values in the vector column on append, LanceDB treats the column as user-supplied and does
-not backfill the remaining rows in that batch. In Python, `table.add(..., mode="overwrite")` inherits
-compatible embedding definitions and backfills only the null rows when a vector column is partially
-supplied, preserving the provided non-null vectors.
+When appending data to a table with an embedding definition, the TypeScript SDK generates embeddings for
+rows that have a null vector or are missing the vector column. It preserves supplied vectors. If every
+row has a vector, the SDK skips the embedding call.
+
+In Python, append computes embeddings when the vector column is missing or entirely null for the batch.
+If any row has a supplied vector, append leaves the remaining rows unchanged. With
+`table.add(..., mode="overwrite")`, Python inherits compatible embedding definitions and generates
+embeddings for just the null rows, preserving the supplied vectors.
 
 Other nullable columns that the appended data leaves out are stored as null. In TypeScript this applies to
 arrays of records and to Arrow tables. A struct column that is left out is stored there as a struct whose fields

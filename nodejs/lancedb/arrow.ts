@@ -1915,13 +1915,23 @@ async function embedMissingRows<T>(
   existing: Vector | undefined,
   embedding: EmbeddingFunction<T>,
 ) {
-  const partial =
-    existing !== undefined && existing.nullCount < existing.length;
+  const supplied =
+    existing !== undefined && existing.nullCount < existing.length
+      ? existing
+      : undefined;
+  const suppliedType = supplied?.type;
+  if (suppliedType !== undefined && !isFixedSizeList(suppliedType)) {
+    throw new Error(
+      "Expected FixedSizeList as datatype for vector field, instead got: " +
+        suppliedType,
+    );
+  }
+
   let inputs: T[];
-  if (partial) {
+  if (supplied !== undefined) {
     inputs = [];
-    for (let i = 0; i < existing.length; i++) {
-      if (!existing.isValid(i)) {
+    for (let i = 0; i < supplied.length; i++) {
+      if (!supplied.isValid(i)) {
         inputs.push(source.get(i));
       }
     }
@@ -1935,14 +1945,17 @@ async function embedMissingRows<T>(
       "Embedding function did not return an embedding for each input element",
     );
   }
-  if (!partial) {
-    return vectors;
+  if (supplied === undefined) {
+    return { vectors, suppliedType };
   }
 
   let next = 0;
-  return Array.from(existing, (vector) =>
-    vector == null ? vectors[next++] : Array.from(vector as Iterable<number>),
-  );
+  return {
+    vectors: Array.from(supplied, (vector) =>
+      vector == null ? vectors[next++] : Array.from(vector as Iterable<number>),
+    ),
+    suppliedType,
+  };
 }
 
 /** Helper function to apply embeddings from metadata to an input table */
@@ -1979,15 +1992,17 @@ async function applyEmbeddingsFromMetadata(
       new Map([["embedding_functions", JSON.stringify([entry])]]),
     );
     const embedding = resolved.get(vectorColumn)!.function;
-    const vectors = await embedMissingRows(source, existingColumn, embedding);
-    let destType: DataType;
-    const dtype = schema.fields.find((f) => f.name === vectorColumn)!.type;
-    if (isFixedSizeList(dtype)) {
-      destType = sanitizeType(dtype);
-    } else {
+    const { vectors, suppliedType } = await embedMissingRows(
+      source,
+      existingColumn,
+      embedding,
+    );
+    const destType =
+      suppliedType ?? schema.fields.find((f) => f.name === vectorColumn)!.type;
+    if (!isFixedSizeList(destType)) {
       throw new Error(
         "Expected FixedSizeList as datatype for vector field, instead got: " +
-          dtype,
+          destType,
       );
     }
     columns[vectorColumn] = makeVector(
@@ -2115,22 +2130,24 @@ async function applyEmbeddings<T>(
       );
     }
 
-    const vectors = await embedMissingRows<T>(
+    const { vectors, suppliedType } = await embedMissingRows<T>(
       sourceColumn,
       existingColumn,
       embeddings.function,
     );
     // A function may return null for a row it has no embedding for.
     const dimensions =
+      suppliedType?.listSize ??
       (vectors as (ArrayLike<number> | null | undefined)[]).find(
         (vector) => vector != null,
-      )?.length ?? embeddings.function.ndims();
+      )?.length ??
+      embeddings.function.ndims();
     if (dimensions === undefined) {
       throw new Error(
         "Cannot infer the vector dimension because the embedding function returned no embeddings and does not implement `ndims`",
       );
     }
-    const destType = newVectorType(dimensions, innerDestType);
+    const destType = suppliedType ?? newVectorType(dimensions, innerDestType);
     newColumns[destColumn] = makeVector(
       vectors,
       destType,

@@ -226,7 +226,9 @@ describe("embedding functions", () => {
     const schema = LanceSchema({
       id: new Int32(),
       text: func.sourceField(new Utf8()),
-      vector: func.vectorField(),
+      vector: func.vectorField(
+        mode === "Float16 add" ? new Float16() : new Float32(),
+      ),
     });
     const records = [
       { id: 1, text: "cached", vector: [100.5, 1] },
@@ -276,6 +278,12 @@ describe("embedding functions", () => {
       } else if (mode !== "explicit Arrow create") {
         await table.add(records);
       }
+      const vectorType = (await table.schema()).fields.find(
+        ({ name }) => name === "vector",
+      )?.type as FixedSizeList;
+      expect(vectorType.valueType).toEqual(
+        mode === "Float16 add" ? new Float16() : new Float32(),
+      );
       const rows = await table.query().toArray();
       expect(
         rows
@@ -287,6 +295,72 @@ describe("embedding functions", () => {
     }
     expect(calls).toEqual([["embed-me", "also"]]);
   });
+
+  it.each(["explicit", "metadata"] as const)(
+    "preserves mixed Arrow Float64 vectors when creating with %s embeddings",
+    async (mode) => {
+      @register()
+      class Float32Embedding extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+
+        embeddingDataType() {
+          return new Float32();
+        }
+
+        async computeSourceEmbeddings(texts: string[]) {
+          return texts.map((text) => [text.length, 1]);
+        }
+      }
+
+      const func = new Float32Embedding();
+      const schema = LanceSchema({
+        text: func.sourceField(new Utf8()),
+        vector: func.vectorField(new Float32()),
+      });
+      const input = makeArrowTable(
+        [
+          { text: "cached precision", vector: [16777217, 1] },
+          { text: "missing", vector: null },
+          { text: "cached range", vector: [1e40, 1] },
+        ],
+        {
+          schema: new Schema([
+            new Field("text", new Utf8()),
+            new Field(
+              "vector",
+              new FixedSizeList(2, new Field("item", new Float64(), true)),
+              true,
+            ),
+          ]),
+        },
+      );
+
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable(
+        "mixed_float64",
+        input,
+        mode === "metadata"
+          ? { schema }
+          : {
+              schema: new Schema(schema.fields),
+              embeddingFunction: { function: func, sourceColumn: "text" },
+            },
+      );
+      const vectors = (await table.schema()).fields.find(
+        ({ name }) => name === "vector",
+      )?.type as FixedSizeList;
+      const rows = await table.query().toArray();
+      expect(rows.map(({ vector }) => Array.from(vector))).toEqual([
+        [16777217, 1],
+        [7, 1],
+        [1e40, 1],
+      ]);
+      expect(vectors.valueType).toEqual(new Float64());
+      expect(vectors.listSize).toBe(2);
+    },
+  );
 
   it.each(["embedding", "`alternate`"])(
     "searches the column %s bound to the query embedding function",
