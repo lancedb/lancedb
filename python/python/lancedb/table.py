@@ -147,6 +147,7 @@ from .query import (
     Query,
 )
 from .util import (
+    _unwrap_rank1_tensor_type,
     add_note,
     fs_from_uri,
     get_uri_scheme,
@@ -9150,30 +9151,37 @@ def _find_vector_columns(
         )
         vector_columns = []
         for field in reader_schema:
-            if not _is_floating_list_type(field.type):
+            # Rank-1 fixed-shape tensors are stored as fixed-size lists.
+            field_type = _unwrap_rank1_tensor_type(field.type)
+            if not _is_floating_list_type(field_type):
                 continue
 
-            fixed_size = pa.types.is_fixed_size_list(field.type)
+            fixed_size = pa.types.is_fixed_size_list(field_type)
             if (
                 field.name in embedding_function_columns
                 or _name_suggests_vector_column(field.name)
-                or (fixed_size and field.type.list_size >= 10)
+                or (fixed_size and field_type.list_size >= 10)
             ):
                 # Typed input declares its own nullability. For inferred list
                 # input on overwrite, carry forward the old null policy only.
                 declared_field = (
                     field if fixed_size else existing_fields.get(field.name)
                 )
+                declared_type = (
+                    None
+                    if declared_field is None
+                    else _unwrap_rank1_tensor_type(declared_field.type)
+                )
                 vector_columns.append(
                     {
                         "name": field.name,
-                        "expected_dim": field.type.list_size if fixed_size else None,
+                        "expected_dim": field_type.list_size if fixed_size else None,
                         "expected_value_type": None,
                         "preserve_parent_nulls": (
                             declared_field is not None
                             and declared_field.nullable
-                            and pa.types.is_fixed_size_list(declared_field.type)
-                            and pa.types.is_floating(declared_field.type.value_type)
+                            and pa.types.is_fixed_size_list(declared_type)
+                            and pa.types.is_floating(declared_type.value_type)
                         ),
                     }
                 )
@@ -9184,22 +9192,24 @@ def _find_vector_columns(
     for field in target_schema:
         if field.name not in reader_column_names:
             continue
-        if not _is_floating_list_type(field.type):
+        # Rank-1 fixed-shape tensors are stored as fixed-size lists.
+        field_type = _unwrap_rank1_tensor_type(field.type)
+        if not _is_floating_list_type(field_type):
             continue
 
-        reader_field = reader_schema.field(field.name)
+        reader_type = _unwrap_rank1_tensor_type(reader_schema.field(field.name).type)
         named_vector_col = (
             field.name in embedding_function_columns
             or field.name == VECTOR_COLUMN_NAME
             or (
-                pa.types.is_fixed_size_list(field.type)
+                pa.types.is_fixed_size_list(field_type)
                 and _name_suggests_vector_column(field.name)
             )
         )
         typed_fixed_vector_col = (
-            pa.types.is_fixed_size_list(reader_field.type)
-            and pa.types.is_floating(reader_field.type.value_type)
-            and reader_field.type.list_size >= 10
+            pa.types.is_fixed_size_list(reader_type)
+            and pa.types.is_floating(reader_type.value_type)
+            and reader_type.list_size >= 10
         )
 
         if named_vector_col or typed_fixed_vector_col:
@@ -9207,13 +9217,13 @@ def _find_vector_columns(
                 {
                     "name": field.name,
                     "expected_dim": (
-                        field.type.list_size
-                        if pa.types.is_fixed_size_list(field.type)
+                        field_type.list_size
+                        if pa.types.is_fixed_size_list(field_type)
                         else None
                     ),
-                    "expected_value_type": field.type.value_type,
+                    "expected_value_type": field_type.value_type,
                     "preserve_parent_nulls": (
-                        field.nullable and pa.types.is_fixed_size_list(field.type)
+                        field.nullable and pa.types.is_fixed_size_list(field_type)
                     ),
                 }
             )
@@ -9259,6 +9269,57 @@ def _vector_output_type(field: pa.Field, vector_column: dict) -> pa.DataType:
 
 
 def _handle_bad_vector_column(
+    data: pa.RecordBatch,
+    vector_column_name: str,
+    on_bad_vectors: str = "error",
+    fill_value: float = 0.0,
+    expected_dim: Optional[int] = None,
+    expected_value_type: Optional[pa.DataType] = None,
+    preserve_parent_nulls: bool = False,
+) -> pa.RecordBatch:
+    """
+    Ensure that the vector column exists and has type fixed_size_list(float)
+
+    A rank-1 fixed-shape tensor column is checked through its fixed-size list
+    storage and wrapped back into the tensor type afterwards.
+    """
+    tensor_field = data.schema.field(vector_column_name)
+    tensor_type = tensor_field.type
+    if _unwrap_rank1_tensor_type(tensor_type) is tensor_type:
+        return _handle_bad_list_vector_column(
+            data,
+            vector_column_name,
+            on_bad_vectors=on_bad_vectors,
+            fill_value=fill_value,
+            expected_dim=expected_dim,
+            expected_value_type=expected_value_type,
+            preserve_parent_nulls=preserve_parent_nulls,
+        )
+
+    position = data.column_names.index(vector_column_name)
+    data = data.set_column(
+        position, vector_column_name, data[vector_column_name].storage
+    )
+    data = _handle_bad_list_vector_column(
+        data,
+        vector_column_name,
+        on_bad_vectors=on_bad_vectors,
+        fill_value=fill_value,
+        expected_dim=expected_dim,
+        expected_value_type=expected_value_type,
+        preserve_parent_nulls=preserve_parent_nulls,
+    )
+    storage = data[vector_column_name]
+    if storage.type != tensor_type.storage_type:
+        return data
+    return data.set_column(
+        position,
+        tensor_field,
+        pa.ExtensionArray.from_storage(tensor_type, storage),
+    )
+
+
+def _handle_bad_list_vector_column(
     data: pa.RecordBatch,
     vector_column_name: str,
     on_bad_vectors: str = "error",

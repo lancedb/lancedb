@@ -3713,6 +3713,47 @@ def test_bad_vectors_preserve_declared_nullable_parent(
     assert reopened.to_arrow().to_pylist() == expected
 
 
+@pytest.mark.parametrize("operation", ["create", "append", "overwrite"])
+@pytest.mark.parametrize(
+    "policy, expected_ids, expected_vectors",
+    [
+        ("drop", [0, 2], [[1.0, 2.0], [5.0, 6.0]]),
+        ("fill", [0, 1, 2], [[1.0, 2.0], [-1.0, 4.0], [5.0, 6.0]]),
+        ("null", [0, 1, 2], [[1.0, 2.0], None, [5.0, 6.0]]),
+    ],
+)
+def test_bad_vectors_in_rank_one_tensor_column(
+    mem_db: DBConnection, operation, policy, expected_ids, expected_vectors
+):
+    vectors = pa.FixedShapeTensorArray.from_numpy_ndarray(
+        np.array([[1.0, 2.0], [np.nan, 4.0], [5.0, 6.0]], dtype=np.float32)
+    )
+    data = pa.table({"id": [0, 1, 2], "vector": vectors})
+    options = {"on_bad_vectors": policy, "fill_value": -1.0}
+
+    initial = pa.table(
+        {
+            "id": [-1],
+            "vector": pa.FixedShapeTensorArray.from_numpy_ndarray(
+                np.array([[9.0, 9.0]], dtype=np.float32)
+            ),
+        }
+    )
+    if operation == "create":
+        table = mem_db.create_table("test", data, **options)
+    else:
+        table = mem_db.create_table("test", initial)
+        table.add(data, mode=operation, **options)
+
+    if operation == "append":
+        expected_ids = [-1, *expected_ids]
+        expected_vectors = [[9.0, 9.0], *expected_vectors]
+    result = table.to_arrow()
+    assert result.schema.field("vector").type == vectors.type
+    assert result["id"].to_pylist() == expected_ids
+    assert result["vector"].to_pylist() == expected_vectors
+
+
 @pytest.mark.parametrize("bad_prefix", [[np.nan, 3.0], [np.nan, 3.0, 4.0]])
 def test_bad_vectors_inferred_reader_uses_surviving_rows(
     mem_db: DBConnection, bad_prefix
