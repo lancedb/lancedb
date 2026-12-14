@@ -2783,6 +2783,390 @@ def test_accelerated_index_rejected_on_checked_out_version(
     assert table.version == 1
 
 
+@pytest.mark.asyncio
+async def test_async_create_index_dispatches_accelerator(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from lancedb.index import IvfPq
+
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table(
+        "test", [{"vector": [float(i), float(i + 1)]} for i in range(4)]
+    )
+
+    # 1. Unavailable CUDA raises RuntimeError instead of silently training on CPU.
+    torch = MagicMock()
+    torch.cuda.is_available.return_value = False
+    dataset = MagicMock()
+    with (
+        patch.dict(sys.modules, {"torch": torch}),
+        patch.object(
+            table, "to_lance", new=AsyncMock(return_value=dataset)
+        ) as mock_to_lance,
+    ):
+        with pytest.raises(RuntimeError, match="accelerator=None.*CPU"):
+            await table.create_index(
+                "vector",
+                config=IvfPq(
+                    distance_type="dot",
+                    num_partitions=1,
+                    num_sub_vectors=1,
+                    accelerator="cuda",
+                ),
+            )
+    mock_to_lance.assert_awaited_once()
+    dataset.create_index.assert_not_called()
+
+    # 2. Available CUDA dispatches to pylance with accelerator and refreshes handle.
+    torch.cuda.is_available.return_value = True
+    dataset.reset_mock()
+    with (
+        patch.dict(sys.modules, {"torch": torch}),
+        patch.object(
+            table, "to_lance", new=AsyncMock(return_value=dataset)
+        ) as mock_to_lance,
+        patch.object(
+            table, "_refresh_if_latest", new=AsyncMock()
+        ) as mock_refresh_if_latest,
+    ):
+        await table.create_index(
+            "vector",
+            config=IvfPq(
+                distance_type="cosine",
+                num_partitions=2,
+                num_sub_vectors=1,
+                accelerator="cuda",
+            ),
+            name="custom_async_idx",
+        )
+    mock_to_lance.assert_awaited_once()
+    kwargs = dataset.create_index.call_args.kwargs
+    assert kwargs["column"] == "vector"
+    assert kwargs["index_type"] == "IVF_PQ"
+    assert kwargs["metric"] == "cosine"
+    assert kwargs["accelerator"] == "cuda"
+    assert kwargs["name"] == "custom_async_idx"
+    assert kwargs["replace"] is True
+    mock_refresh_if_latest.assert_awaited_once()
+
+    # 3. Checked-out async table rejects accelerated create_index before to_lance().
+    await table.add([{"vector": [9.0, 10.0]}])
+    await table.checkout(1)
+    dataset.reset_mock()
+    with (
+        patch.dict(sys.modules, {"torch": torch}),
+        patch.object(
+            table, "to_lance", new=AsyncMock(return_value=dataset)
+        ) as mock_to_lance,
+    ):
+        with pytest.raises(
+            ValueError,
+            match="table cannot be modified when a specific version is checked out",
+        ):
+            await table.create_index("vector", config=IvfPq(accelerator="cuda"))
+    mock_to_lance.assert_not_awaited()
+    dataset.create_index.assert_not_called()
+    assert await table.version() == 1
+
+    # 4. Async table opened pinned to a version also rejects accelerated create_index.
+    pinned = await db.open_table("test", version=1)
+    with (
+        patch.dict(sys.modules, {"torch": torch}),
+        patch.object(
+            pinned, "to_lance", new=AsyncMock(return_value=dataset)
+        ) as mock_pinned_to_lance,
+    ):
+        with pytest.raises(
+            ValueError,
+            match="table cannot be modified when a specific version is checked out",
+        ):
+            await pinned.create_index("vector", config=IvfPq(accelerator="cuda"))
+    mock_pinned_to_lance.assert_not_awaited()
+    dataset.create_index.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_async_accelerated_index_failed_restore_keeps_read_only(tmp_path):
+    from lancedb.index import IvfFlat
+
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("t", [{"vector": [float(i), 1.0]} for i in range(16)])
+    exp = await table.branches.create("exp")
+    await exp.tags.create("exp_v1", 1)
+    with pytest.raises(ValueError, match="cannot restore.*branch"):
+        await table.restore("exp_v1")
+
+    with pytest.raises(ValueError, match="specific version is checked out"):
+        await table.create_index(
+            "vector", config=IvfFlat(num_partitions=1, accelerator="mps")
+        )
+    fresh_exp = await db.open_table("t", branch="exp")
+    assert await fresh_exp.version() == 1
+    assert await fresh_exp.list_indices() == []
+
+
+@pytest.mark.asyncio
+async def test_async_accelerated_index_replaced_branch_not_modified(tmp_path):
+    from lancedb.index import IvfFlat
+
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("t", [{"vector": [float(i), 1.0]} for i in range(16)])
+    stale = await table.branches.create("exp")
+    await table.branches.delete("exp")
+    await table.branches.create("exp")
+
+    with pytest.raises(RuntimeError, match="deleted and recreated"):
+        await stale.create_index(
+            "vector", config=IvfFlat(num_partitions=1, accelerator="mps")
+        )
+    fresh = await db.open_table("t", branch="exp")
+    assert await fresh.version() == 1
+    assert await fresh.list_indices() == []
+
+
+@pytest.mark.asyncio
+async def test_async_accelerated_index_checkout_after_prepare_cannot_retarget_write(
+    tmp_path,
+):
+    pytest.importorskip("lance")
+    from lancedb.index import IvfFlat
+
+    db = await lancedb.connect_async(tmp_path)
+    main = await db.create_table(
+        "t", [{"id": i, "vector": [float(i), 1.0]} for i in range(32)]
+    )
+    exp = await main.branches.create("exp")
+    await exp.tags.create("exp_v1", 1)
+    prepare = main._prepare_pylance_write
+
+    async def prepare_then_checkout():
+        snapshot = await prepare()
+        await main.checkout("exp_v1")
+        return snapshot
+
+    with patch.object(main, "_prepare_pylance_write", prepare_then_checkout):
+        await main.create_index(
+            "vector", config=IvfFlat(num_partitions=1, accelerator="mps")
+        )
+    fresh_exp = await db.open_table("t", branch="exp")
+    assert await fresh_exp.version() == 1
+    assert await fresh_exp.list_indices() == []
+    assert main.current_branch() == "exp"
+
+
+@pytest.mark.asyncio
+async def test_async_accelerated_index_branch_replaced_after_prepare_rejected(tmp_path):
+    from contextlib import nullcontext
+    import inspect
+
+    lance = pytest.importorskip("lance")
+    from lancedb.index import IvfFlat
+
+    db = await lancedb.connect_async(tmp_path)
+    main = await db.create_table(
+        "t", [{"id": i, "vector": [float(i), 1.0]} for i in range(32)]
+    )
+    stale = await main.branches.create("exp")
+    prepare = stale._prepare_pylance_write
+
+    async def prepare_then_replace():
+        snapshot = await prepare()
+        await main.branches.delete("exp")
+        await main.branches.create("exp")
+        return snapshot
+
+    supports_branch_root = (
+        "_serialized_branch_root"
+        in inspect.signature(lance.LanceDataset.__init__).parameters
+    )
+
+    async def open_replacement_branch():
+        root_uri = await stale.uri()
+        return lance.LanceDataset(f"{root_uri}/tree/exp", version=1)
+
+    to_lance_ctx = (
+        nullcontext()
+        if supports_branch_root
+        else patch.object(stale, "to_lance", open_replacement_branch)
+    )
+
+    with (
+        patch.object(stale, "_prepare_pylance_write", prepare_then_replace),
+        to_lance_ctx,
+    ):
+        with pytest.raises(RuntimeError, match="deleted and recreated"):
+            await stale.create_index(
+                "vector", config=IvfFlat(num_partitions=1, accelerator="mps")
+            )
+    fresh = await db.open_table("t", branch="exp")
+    assert await fresh.version() == 1
+    assert await fresh.list_indices() == []
+
+
+@pytest.mark.asyncio
+async def test_async_accelerated_index_preserves_concurrent_checkout(tmp_path):
+    import asyncio
+    from threading import Event
+    from unittest.mock import AsyncMock
+
+    from lancedb.index import IvfPq
+
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("t", [{"vector": [1.0, 2.0]}])
+    await table.add([{"vector": [3.0, 4.0]}])
+    started, release = Event(), Event()
+
+    def build(**kwargs):
+        started.set()
+        assert release.wait(10)
+
+    dataset = MagicMock()
+    dataset.schema = await table.schema()
+    dataset.create_index.side_effect = build
+    with patch.object(table, "to_lance", AsyncMock(return_value=dataset)):
+        task = asyncio.create_task(
+            table.create_index("vector", config=IvfPq(accelerator="mps"))
+        )
+        assert await asyncio.to_thread(started.wait, 10)
+        await table.checkout(1)
+        release.set()
+        await task
+    assert await table.version() == 1
+
+
+@pytest.mark.asyncio
+async def test_accelerated_pq_resolves_default_subvectors_and_validates_num_bits(
+    tmp_path,
+):
+    from unittest.mock import AsyncMock
+
+    from lancedb.index import IvfPq
+
+    db = await lancedb.connect_async(tmp_path)
+    table16 = await db.create_table(
+        "t16",
+        pa.table(
+            {
+                "vector": pa.FixedSizeListArray.from_arrays(
+                    pa.array([float(i) for i in range(32)], type=pa.float32()), 16
+                )
+            }
+        ),
+    )
+    dataset = MagicMock()
+    dataset.schema = await table16.schema()
+
+    with patch.object(table16, "to_lance", AsyncMock(return_value=dataset)):
+        await table16.create_index(
+            "vector", config=IvfPq(num_partitions=1, accelerator="mps")
+        )
+    assert dataset.create_index.call_args.kwargs["num_sub_vectors"] == 1
+
+    # num_bits != 8 is rejected before Torch PQ training starts (but allowed for cuVS).
+    dataset.reset_mock()
+    with patch.object(table16, "to_lance", AsyncMock(return_value=dataset)):
+        with pytest.raises(NotImplementedError, match="only supports num_bits=8"):
+            await table16.create_index(
+                "vector",
+                config=IvfPq(
+                    num_partitions=1,
+                    num_sub_vectors=2,
+                    num_bits=4,
+                    accelerator="mps",
+                ),
+            )
+    dataset.create_index.assert_not_called()
+
+    dataset.reset_mock()
+    with patch.object(table16, "to_lance", AsyncMock(return_value=dataset)):
+        await table16.create_index(
+            "vector",
+            config=IvfPq(
+                num_partitions=1,
+                num_sub_vectors=2,
+                num_bits=4,
+                accelerator="cuvs",
+            ),
+        )
+    assert dataset.create_index.call_args.kwargs["num_bits"] == 4
+
+
+@pytest.mark.asyncio
+async def test_async_accelerated_index_rejects_custom_session_store_provider(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from lancedb import _lancedb
+    from lancedb.index import IvfPq
+
+    test_capsule = getattr(_lancedb, "_test_object_store_provider_capsule", None)
+    if test_capsule is None:
+        pytest.skip("test provider capsule is only compiled in debug builds")
+
+    registry = lancedb.ObjectStoreRegistry()
+    registry.register_provider(
+        "shared-memory", lancedb.ObjectStoreProvider.from_capsule(test_capsule())
+    )
+    session = lancedb.Session(store_registry=registry)
+    uri = "shared-memory" + tmp_path.as_uri()[len("file") :]
+    db = await lancedb.connect_async(uri, session=session)
+    table = await db.create_table("t", [{"vector": [1.0, 2.0]}])
+
+    with patch.object(table, "to_lance", AsyncMock()) as mock_to_lance:
+        with pytest.raises(
+            NotImplementedError, match="custom Session ObjectStoreProvider"
+        ):
+            await table.create_index("vector", config=IvfPq(accelerator="mps"))
+    mock_to_lance.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_async_create_index_enterprise_warns_and_ignores_accelerator(caplog):
+    import logging
+    from unittest.mock import AsyncMock
+
+    from lancedb.index import IvfPq
+    from lancedb.table import AsyncTable
+
+    inner_job = MagicMock()
+    inner = MagicMock()
+    inner._is_native.return_value = False
+    inner.create_index = AsyncMock()
+    inner.create_index_async = AsyncMock(return_value=inner_job)
+    table = AsyncTable(inner)
+    cfg = IvfPq(accelerator="cuda")
+
+    with caplog.at_level(logging.WARNING):
+        await table.create_index("vector", config=cfg)
+        job = await table.create_index_async("vector", config=cfg)
+
+    assert job._inner is inner_job
+    inner.create_index.assert_awaited_once()
+    inner.create_index_async.assert_awaited_once()
+    warnings_logged = [
+        rec.message
+        for rec in caplog.records
+        if "GPU accelerator is not supported in LanceDB Enterprise" in rec.message
+    ]
+    assert len(warnings_logged) == 2
+
+
+@pytest.mark.asyncio
+async def test_create_index_async_rejects_accelerator(tmp_path):
+    from lancedb.index import IvfPq
+
+    sync_db = lancedb.connect(tmp_path)
+    sync_table = sync_db.create_table(
+        "test_sync", [{"vector": [float(i), float(i + 1)]} for i in range(4)]
+    )
+    with pytest.raises(NotImplementedError, match="create_index_async.*accelerator"):
+        sync_table.create_index_async("vector", config=IvfPq(accelerator="cuda"))
+
+    async_db = await lancedb.connect_async(tmp_path)
+    async_table = await async_db.open_table("test_sync")
+    with pytest.raises(NotImplementedError, match="create_index_async.*accelerator"):
+        await async_table.create_index_async("vector", config=IvfPq(accelerator="cuda"))
+
+
 @pytest.mark.parametrize("method", ["create_index", "create_index_async"])
 @pytest.mark.parametrize("wait_timeout", ["invalid", 1, []])
 def test_create_index_invalid_wait_timeout(mem_db: DBConnection, method, wait_timeout):
