@@ -245,6 +245,9 @@ class ObjectStoreRegistry:
             this package. Version 1 supports reads and listings only; writes
             raise a not-supported error. Registration retains the provider even
             after the Python object and capsule are collected.
+            The provider's shared library must remain loaded until process exit,
+            unless its loader can prove all callback, buffer, and background uses
+            have ended. Retaining the provider or capsule alone is insufficient.
         """
         ...
     @property
@@ -273,8 +276,10 @@ class Session:
         """The object store registry this session resolves table URIs with.
 
         It is the registry passed as ``store_registry``, or the session's
-        default registry. See [ObjectStoreRegistry][lancedb.ObjectStoreRegistry]
-        for which operations use its providers.
+        default registry. Creating and writing tables require a provider that
+        supports writes; versioned interface v1 providers are read-only.
+        See [ObjectStoreRegistry][lancedb.ObjectStoreRegistry] for which operations
+        use its providers.
         """
         ...
 
