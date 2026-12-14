@@ -1566,10 +1566,10 @@ def test_clone_table_deep_clone_fails(tmp_path):
 
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.asyncio
-async def test_clone_table_external_source_requires_base_store_params_on_reopen(
+async def test_clone_table_same_authority_and_cross_authority_reopen(
     tmp_path, use_async
 ):
-    """Cross-store shallow clones keep bound handles and fail closed on reopen."""
+    """Same-authority clones reopen directly; cross-authority bases fail closed."""
     lance = pytest.importorskip("lance")
     assert lance is not None
     source_db = lancedb.connect(tmp_path / "source_db")
@@ -1581,6 +1581,7 @@ async def test_clone_table_external_source_requires_base_store_params_on_reopen(
         ],
     )
     source_uri = str(tmp_path / "source_db" / "source.lance")
+    cross_authority_base = "s3://external-bucket/media"
 
     if use_async:
         target_db = await lancedb.connect_async(tmp_path / "target_db")
@@ -1588,24 +1589,60 @@ async def test_clone_table_external_source_requires_base_store_params_on_reopen(
         assert set((await cloned.to_arrow())["id"].to_pylist()) == {1, 2}
         assert set((await cloned.to_lance()).to_table()["id"].to_pylist()) == {1, 2}
 
-        with pytest.raises(ValueError, match="base_store_params"):
-            await target_db.open_table("cloned")
+        # Both source_db and target_db use local file:// (same storage authority).
+        reopened = await target_db.open_table("cloned")
+        assert set((await reopened.to_arrow())["id"].to_pylist()) == {1, 2}
 
-        reopened = await target_db.open_table(
+        reopened_explicit = await target_db.open_table(
             "cloned", base_store_params={source_uri: {}}
         )
-        assert set((await reopened.to_arrow())["id"].to_pylist()) == {1, 2}
+        assert set((await reopened_explicit.to_arrow())["id"].to_pylist()) == {1, 2}
+
+        await cloned.add_bases(cross_authority_base)
+        with pytest.raises(ValueError, match="base_store_params"):
+            await target_db.open_table("cloned")
+        reopened_cross = await target_db.open_table(
+            "cloned", base_store_params={cross_authority_base: {}}
+        )
+        assert set((await reopened_cross.to_arrow())["id"].to_pylist()) == {1, 2}
     else:
         target_db = lancedb.connect(tmp_path / "target_db")
         cloned = target_db.clone_table("cloned", source_uri)
         assert set(cloned.to_arrow()["id"].to_pylist()) == {1, 2}
         assert set(cloned.to_lance().to_table()["id"].to_pylist()) == {1, 2}
 
+        reopened = target_db.open_table("cloned")
+        assert set(reopened.to_arrow()["id"].to_pylist()) == {1, 2}
+
+        reopened_explicit = target_db.open_table(
+            "cloned", base_store_params={source_uri: {}}
+        )
+        assert set(reopened_explicit.to_arrow()["id"].to_pylist()) == {1, 2}
+
+        cloned.add_bases(cross_authority_base)
         with pytest.raises(ValueError, match="base_store_params"):
             target_db.open_table("cloned")
+        reopened_cross = target_db.open_table(
+            "cloned", base_store_params={cross_authority_base: {}}
+        )
+        assert set(reopened_cross.to_arrow()["id"].to_pylist()) == {1, 2}
 
-        reopened = target_db.open_table("cloned", base_store_params={source_uri: {}})
-        assert set(reopened.to_arrow()["id"].to_pylist()) == {1, 2}
+
+@pytest.mark.parametrize("namespace", [False, True])
+def test_cross_authority_initial_bases_exist_ok(tmp_path, namespace):
+    """Idempotent create_table with cross-authority initial_bases reopens cleanly."""
+    root = tmp_path / "db"
+    db = (
+        lancedb.connect_namespace("dir", {"root": str(root)})
+        if namespace
+        else lancedb.connect(root)
+    )
+    kwargs = {
+        "initial_bases": [lancedb.BasePath("s3://other-authority/media")],
+        "exist_ok": True,
+    }
+    assert db.create_table("t", [{"id": 1}], **kwargs).count_rows() == 1
+    assert db.create_table("t", [{"id": 1}], **kwargs).count_rows() == 1
 
 
 def test_namespace_client_native_storage(tmp_path):

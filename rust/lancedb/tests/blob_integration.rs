@@ -1746,15 +1746,9 @@ async fn external_ranges_round_trip_with_registered_base_and_opt_in() -> Result<
             .execute()
             .await?;
         let reopened = if registered_base {
-            let err = db.open_table(name).execute().await.unwrap_err();
-            assert!(
-                err.to_string().contains("base_store_params"),
-                "reopening external base without grant must fail closed, got: {err}"
-            );
-            db.open_table(name)
-                .base_store_params([(base_uri.clone(), ObjectStoreParams::default())])
-                .execute()
-                .await?
+            // Local file:// registered bases share the table's storage authority
+            // and reopen directly without explicit base_store_params.
+            db.open_table(name).execute().await?
         } else {
             let default_reopened = db.open_table(name).execute().await?;
             let default_ids = collect_row_ids(&default_reopened).await?;
@@ -2291,16 +2285,7 @@ async fn create_table_with_data_registers_initial_base_atomically() -> Result<()
     assert_eq!(registered.path, base_uri);
     assert!(!registered.is_dataset_root);
 
-    let err = db.open_table("videos").execute().await.unwrap_err();
-    assert!(
-        err.to_string().contains("base_store_params"),
-        "reopening external base without grant must fail closed, got: {err}"
-    );
-    let reopened = db
-        .open_table("videos")
-        .base_store_params([(base_uri, ObjectStoreParams::default())])
-        .execute()
-        .await?;
+    let reopened = db.open_table("videos").execute().await?;
     let ids = collect_row_ids(&reopened).await?;
     let files = reopened.fetch_blob_files("image", &ids).await?;
     let file = files[0].as_ref().unwrap();
@@ -2394,16 +2379,7 @@ async fn create_empty_table_with_initial_bases_bootstraps_base_with_auto_id() ->
         ))
         .execute()
         .await?;
-    let err = db.open_table("videos").execute().await.unwrap_err();
-    assert!(
-        err.to_string().contains("base_store_params"),
-        "reopening external base without grant must fail closed, got: {err}"
-    );
-    let reopened = db
-        .open_table("videos")
-        .base_store_params([(base_uri, ObjectStoreParams::default())])
-        .execute()
-        .await?;
+    let reopened = db.open_table("videos").execute().await?;
     let ids = collect_row_ids(&reopened).await?;
     let files = reopened.fetch_blob_files("image", &ids).await?;
     assert_eq!(files[0].as_ref().unwrap().uri(), Some("clip.mp4"));
@@ -2508,10 +2484,6 @@ async fn scoped_storage_options_do_not_leak_between_bases_on_reopen() -> Result<
     let reopened = db
         .open_table("videos")
         .storage_options([("base_1.scheduler_error_mode", "invalid")])
-        .base_store_params([
-            (base_a, ObjectStoreParams::default()),
-            (base_b, ObjectStoreParams::default()),
-        ])
         .execute()
         .await?;
     let pairs = sorted_id_rowid(&reopened).await?;
@@ -2607,10 +2579,6 @@ async fn namespace_reopen_applies_scoped_options_to_their_own_base() -> Result<(
     let reopened = db
         .open_table("videos")
         .storage_options([("base_1.scheduler_error_mode", "invalid")])
-        .base_store_params([
-            (base_a, ObjectStoreParams::default()),
-            (base_b, ObjectStoreParams::default()),
-        ])
         .execute()
         .await?;
     let pairs = sorted_id_rowid(&reopened).await?;

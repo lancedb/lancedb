@@ -3012,8 +3012,10 @@ class Table(ABC):
         tuple[bytes | None, Dict[str, EmbeddingFunctionConfig]] | None
     ) = None
 
-    def _get_embedding_functions(self) -> Dict[str, EmbeddingFunctionConfig]:
-        metadata = self.schema.metadata
+    def _get_embedding_functions(
+        self, schema: Optional[pa.Schema] = None
+    ) -> Dict[str, EmbeddingFunctionConfig]:
+        metadata = (self.schema if schema is None else schema).metadata
         raw = (metadata or {}).get(b"embedding_functions")
         cached = self._embedding_functions_cache
         if cached is None or cached[0] != raw:
@@ -6189,61 +6191,38 @@ def _normalize_base_store_params(
 
 
 def _is_base_scoped_option_key(key: str) -> bool:
-    if not key.startswith("base_"):
-        return False
-    dot = key.find(".")
-    return dot > 5 and key[5:dot].isdigit()
+    """Return True for Lance per-base storage option keys (`base_<id>.<key>`)."""
+    prefix, sep, suffix = key.partition(".")
+    return (
+        bool(sep)
+        and bool(suffix)
+        and prefix.startswith("base_")
+        and prefix[5:].isdigit()
+    )
 
 
-def _prefix_covers_uri(prefix: str, target: str) -> bool:
-    if prefix == target:
-        return True
-    normalized = prefix.rstrip("/")
-    return target.startswith(normalized + "/")
-
-
-def _caller_base_store_params_for_namespace(
-    explicit_base_store_params: Optional[Dict[str, Dict[str, str]]],
-    resolved_prefixes: Iterable[str],
-    manifest_base_paths: Dict[int, str],
-    caller_storage_options: Optional[Dict[str, str]],
-    *,
-    include_caller_scoped: bool,
-) -> Optional[Dict[str, Dict[str, str]]]:
-    """Build caller-originated ``base_store_params`` for a namespace-backed table.
-
-    - Explicit caller ``base_store_params`` are preserved verbatim, and child
-      paths already covered by an explicit caller prefix grant never get a
-      narrower synthesized child binding that would shadow the parent grant.
-    - Non-explicit authorized prefixes never copy live namespace-vended options.
-      When ``include_caller_scoped`` is True (for ``to_lance()``), only caller
-      ``base_<id>.*`` keys matching the authoritative manifest ``base.id`` are
-      included. When False (for durable pickle state), bare ``{}`` path grants
-      are recorded so caller ``storage_options`` travel separately and are bound
-      by manifest ID on reopen alongside fresh namespace metadata.
-    """
-    result = _normalize_base_store_params(explicit_base_store_params) or {}
-    explicit_prefixes = tuple(result.keys())
-    path_to_id = {path: base_id for base_id, path in manifest_base_paths.items()}
-    caller_by_id: Dict[int, Dict[str, str]] = {}
-    if include_caller_scoped and caller_storage_options:
-        for key, value in caller_storage_options.items():
-            if _is_base_scoped_option_key(key):
-                dot = key.find(".")
-                base_id = int(key[5:dot])
-                caller_by_id.setdefault(base_id, {})[key[dot + 1 :]] = value
-
-    for prefix in resolved_prefixes:
-        if any(_prefix_covers_uri(explicit, prefix) for explicit in explicit_prefixes):
-            continue
-        if include_caller_scoped:
-            base_id = path_to_id.get(prefix)
-            result[prefix] = (
-                dict(caller_by_id.get(base_id, {})) if base_id is not None else {}
+def _validate_branch_name(branch: str) -> None:
+    """Validate a non-main branch name before constructing a `/tree/<branch>` URI."""
+    if not branch:
+        raise ValueError("Branch name cannot be empty")
+    if branch.startswith("/") or branch.endswith("/"):
+        raise ValueError("Branch name cannot start or end with a '/'")
+    if "//" in branch:
+        raise ValueError("Branch name cannot contain consecutive '/'")
+    if ".." in branch or "\\" in branch:
+        raise ValueError("Branch name cannot contain '..' or '\\'")
+    for segment in branch.split("/"):
+        if not segment:
+            raise ValueError("Branch name cannot have empty segments between '/'")
+        if segment == ".":
+            raise ValueError(f"Branch name '{branch}' cannot contain a '.' segment")
+        if not all(c.isalnum() or c in ".-_" for c in segment):
+            raise ValueError(
+                f"Branch segment '{segment}' contains invalid characters. "
+                "Only alphanumeric, '.', '-', '_' are allowed."
             )
-        else:
-            result[prefix] = {}
-    return result or None
+    if branch.endswith(".lock"):
+        raise ValueError("Branch name cannot end with '.lock'")
 
 
 def _open_lance_dataset_from_namespace(
@@ -6256,15 +6235,7 @@ def _open_lance_dataset_from_namespace(
     storage_options: Optional[Dict[str, str]] = None,
     **kwargs: Any,
 ) -> Any:
-    """Open a namespace-backed ``LanceDataset`` at ``(branch, version)``.
-
-    Matches PyLance ``lance.dataset(namespace_client=...)`` for primary-store
-    credential resolution and dynamic refresh (PyLance 16.0.0b14 only attaches
-    ``LanceNamespaceStorageOptionsProvider`` when initial ``storage_options``
-    are supplied), while stripping any namespace-returned ``base_<id>.*`` keys
-    so per-base vended credentials never enter ``LanceDataset._storage_options``
-    or ``LanceDataset.__getstate__()``.
-    """
+    """Open a namespace-backed ``LanceDataset`` directly at ``(branch, version)``."""
     from lance.namespace import DescribeTableRequest
 
     resp = namespace_client.describe_table(
@@ -6274,21 +6245,41 @@ def _open_lance_dataset_from_namespace(
     if root_uri is None:
         raise ValueError("Namespace did not return a 'location' for the table")
     if resp.storage_options is not None:
-        ns_primary_opts = {
-            k: v
-            for k, v in resp.storage_options.items()
-            if not _is_base_scoped_option_key(k)
+        # Exclude namespace-vended per-base credentials (`base_<id>.*`) from
+        # initial storage_options so PyLance does not serialize them into
+        # `LanceDataset.__getstate__()`; LanceNamespaceStorageOptionsProvider
+        # still refreshes them dynamically on live reads. Keep `{}` (not None)
+        # when all keys were filtered so the refresh provider remains attached.
+        primary_vended = {
+            key: value
+            for key, value in resp.storage_options.items()
+            if not _is_base_scoped_option_key(key)
         }
-        storage_options = {**(storage_options or {}), **ns_primary_opts}
+        storage_options = {**(storage_options or {}), **primary_vended}
     managed_versioning = bool(resp.managed_versioning)
 
-    if branch is not None:
+    if branch is not None and branch != "main":
+        _validate_branch_name(branch)
+        if managed_versioning:
+            # Under managed namespace versioning, PyLance constructs its managed
+            # commit store relative to the table root URI. Open the root at its
+            # latest version (never passing the branch version to main, which may
+            # not have that version or may hold different rows at the same version)
+            # and perform a branch-aware checkout from the root.
+            root_ds = lance_mod.LanceDataset(
+                root_uri,
+                version=None,
+                storage_options=storage_options,
+                namespace_client=namespace_client,
+                table_id=table_id,
+                namespace_client_managed_versioning=True,
+                **kwargs,
+            )
+            return root_ds.checkout_version((branch, version))
         root_uri = root_uri.rstrip("/")
         uri = f"{root_uri}/tree/{branch}"
-        serialized_branch_root = (root_uri, branch)
     else:
         uri = root_uri
-        serialized_branch_root = None
 
     return lance_mod.LanceDataset(
         uri,
@@ -6297,7 +6288,6 @@ def _open_lance_dataset_from_namespace(
         namespace_client=namespace_client,
         table_id=table_id,
         namespace_client_managed_versioning=managed_versioning,
-        _serialized_branch_root=serialized_branch_root,
         **kwargs,
     )
 
@@ -6311,17 +6301,19 @@ def _open_lance_dataset_at_branch(
     storage_options: Optional[Dict[str, str]] = None,
     **kwargs: Any,
 ) -> Any:
-    """Open a named branch at ``version`` directly on initial load while
-    retaining ``root_uri`` as primary table root authority."""
+    """Open a named branch at ``version`` directly on initial load."""
     if root_uri is None:
         raise ValueError("Table URI is required to open a branch as a Lance dataset")
-    root_uri = root_uri.rstrip("/")
-    branch_uri = f"{root_uri}/tree/{branch}"
+    if branch == "main":
+        branch_uri = root_uri
+    else:
+        _validate_branch_name(branch)
+        root_uri = root_uri.rstrip("/")
+        branch_uri = f"{root_uri}/tree/{branch}"
     return lance_mod.LanceDataset(
         branch_uri,
         version=version,
         storage_options=storage_options,
-        _serialized_branch_root=(root_uri, branch),
         **kwargs,
     )
 
@@ -6572,36 +6564,6 @@ class LanceTable(Table):
             **self._reopen_state(),
         }
 
-    def _is_namespace_backed(self) -> bool:
-        if self._namespace_client is not None:
-            return True
-        if getattr(self._conn, "_namespace_client", None) is not None:
-            return True
-        conn_uri = getattr(self._conn, "uri", "")
-        return get_uri_scheme(conn_uri) == "namespace"
-
-    def _effective_base_store_params(
-        self, *, include_connection_root: bool = True
-    ) -> Optional[Dict[str, Dict[str, str]]]:
-        """Resolve static per-base storage options carried by the live handle
-        for immediate local use (e.g. ``to_lance()``).
-
-        Non-exportable Rust object store wrappers and dynamic credential
-        providers on base bindings are not serialized into static dicts.
-        """
-        if not self._table._inner._is_native():
-            return _normalize_base_store_params(self._base_store_params)
-        resolved = LOOP.run(self._table._base_storage_options())
-        if not include_connection_root:
-            conn_uri = getattr(self._conn, "uri", None)
-            explicit_prefixes = self._base_store_params or {}
-            resolved = {
-                prefix: opts
-                for prefix, opts in resolved.items()
-                if prefix != conn_uri or prefix in explicit_prefixes
-            }
-        return _normalize_base_store_params(resolved)
-
     def _caller_storage_options(self) -> Optional[Dict[str, str]]:
         merged: Dict[str, str] = {}
         conn_opts = getattr(self._conn, "storage_options", None)
@@ -6610,37 +6572,6 @@ class LanceTable(Table):
         if self._storage_options:
             merged.update(self._storage_options)
         return merged or None
-
-    def _durable_base_store_params(
-        self, *, include_caller_scoped: bool = False
-    ) -> Optional[Dict[str, Dict[str, str]]]:
-        """Caller-originated per-base grants safe for durable state or ``to_lance()``.
-
-        For non-namespace tables this exports the live handle's resolved caller
-        grants (excluding the implicit connection DB root). For namespace-backed
-        tables, live namespace-vended ``base_<id>.*`` options are never copied;
-        explicit caller ``base_store_params`` are kept verbatim and non-explicit
-        manifest bases use either bare path grants (pickle) or caller-only
-        ``base_<id>.*`` matched by authoritative manifest ``base.id`` (``to_lance``).
-        """
-        if not self._is_namespace_backed():
-            return self._effective_base_store_params(include_connection_root=False)
-        if not self._table._inner._is_native():
-            return _normalize_base_store_params(self._base_store_params)
-
-        resolved = LOOP.run(self._table._base_storage_options())
-        manifest_base_paths = (
-            LOOP.run(self._table._manifest_base_paths())
-            if include_caller_scoped
-            else {}
-        )
-        return _caller_base_store_params_for_namespace(
-            self._base_store_params,
-            resolved.keys(),
-            manifest_base_paths,
-            self._caller_storage_options(),
-            include_caller_scoped=include_caller_scoped,
-        )
 
     def _reopen_state(self) -> dict[str, Any]:
         """Arguments for ``_open_from_pickle_state``, minus the connection."""
@@ -6659,7 +6590,7 @@ class LanceTable(Table):
             "managed_versioning": self._managed_versioning,
             "pushdown_operations": set(self._pushdown_operations),
             "route_pushdown_to_rust": self._route_pushdown_to_rust,
-            "base_store_params": self._durable_base_store_params(),
+            "base_store_params": _normalize_base_store_params(self._base_store_params),
             "allow_external_blob_outside_bases": (
                 self._allow_external_blob_outside_bases
             ),
@@ -6816,21 +6747,14 @@ class LanceTable(Table):
     def to_lance(self, **kwargs) -> lance.LanceDataset:
         """Return the LanceDataset backing this table.
 
-        Use PyLance 16.0.0b13 or later for cosine distances from dense PQ/SQ
-        indexes in the same units as LanceDB search.
+        Use PyLance 16.0.0b17 or later for the store-level read boundary on
+        direct branch opens.
 
-        For namespace-backed tables, caller-supplied ``base_store_params`` and
-        static caller ``base_<id>.*`` overrides are forwarded; namespace-vended
-        per-base ``base_<id>.*`` credentials are stripped and never exported
-        into PyLance's static ``base_store_params`` or ``_storage_options``
-        (pass explicit ``base_store_params`` in ``kwargs`` when local-only
-        static base credentials are required). Primary table storage options
-        returned by ``describe_table()`` are passed to PyLance so
-        credential-protected primary tables stay readable and refreshable via
-        ``LanceNamespaceStorageOptionsProvider``; because PyLance 16.0.0b14
-        serializes ``LanceDataset._storage_options`` in ``__getstate__``,
-        pickle the ``LanceTable`` handle instead when rotating primary
-        credentials must not enter serialized state.
+        Namespace-vended per-base options (``base_<id>.*``) are excluded from
+        the ``LanceDataset`` storage options so they are not copied into pickle
+        state. When primary vended credentials should also be refreshed rather
+        than serialized, pickle the ``LanceTable`` handle instead of the
+        returned ``LanceDataset``.
         """
         try:
             import lance
@@ -6852,17 +6776,10 @@ class LanceTable(Table):
                 namespace_client = self._conn.namespace_client()
                 self._namespace_client = namespace_client
 
-        if "base_store_params" not in kwargs:
-            if self._is_namespace_backed():
-                resolved_base_params = self._durable_base_store_params(
-                    include_caller_scoped=True
-                )
-            else:
-                resolved_base_params = self._effective_base_store_params(
-                    include_connection_root=True
-                )
-            if resolved_base_params:
-                kwargs["base_store_params"] = resolved_base_params
+        if "base_store_params" not in kwargs and self._base_store_params:
+            kwargs["base_store_params"] = _normalize_base_store_params(
+                self._base_store_params
+            )
         if self._allow_external_blob_outside_bases:
             read_params = dict(kwargs.get("read_params") or {})
             read_params.setdefault("allow_external_blob_outside_bases", True)
@@ -10086,8 +10003,14 @@ class AsyncTable:
         [to_arrow][lancedb.table.AsyncTable.to_arrow] or
         [query][lancedb.table.AsyncTable.query] to read them through the server.
 
-        Use PyLance 16.0.0b13 or later for cosine distances from dense PQ/SQ
-        indexes in the same units as LanceDB search.
+        Use PyLance 16.0.0b17 or later for the store-level read boundary on
+        direct branch opens.
+
+        Namespace-vended per-base options (``base_<id>.*``) are excluded from
+        the ``LanceDataset`` storage options so they are not copied into pickle
+        state. When primary vended credentials should also be refreshed rather
+        than serialized, transfer the table handle rather than pickling the
+        returned ``LanceDataset``.
 
         Parameters
         ----------
@@ -10124,23 +10047,10 @@ class AsyncTable:
         if namespace_client is None and self._namespace_conn is not None:
             namespace_client = await self._namespace_conn.namespace_client()
             self._namespace_client = namespace_client
-        if "base_store_params" not in kwargs:
-            if namespace_client is not None:
-                resolved = await self._base_storage_options()
-                manifest_base_paths = await self._manifest_base_paths()
-                resolved_base_params = _caller_base_store_params_for_namespace(
-                    self._base_store_params,
-                    resolved.keys(),
-                    manifest_base_paths,
-                    self._storage_options,
-                    include_caller_scoped=True,
-                )
-            else:
-                resolved_base_params = _normalize_base_store_params(
-                    await self._base_storage_options()
-                )
-            if resolved_base_params:
-                kwargs["base_store_params"] = resolved_base_params
+        if "base_store_params" not in kwargs and self._base_store_params:
+            kwargs["base_store_params"] = _normalize_base_store_params(
+                self._base_store_params
+            )
         if self._allow_external_blob_outside_bases:
             read_params = dict(kwargs.get("read_params") or {})
             read_params.setdefault("allow_external_blob_outside_bases", True)
@@ -10175,12 +10085,6 @@ class AsyncTable:
             storage_options=storage_options,
             **kwargs,
         )
-
-    async def _base_storage_options(self) -> Dict[str, Dict[str, str]]:
-        return await self._inner.base_storage_options()
-
-    async def _manifest_base_paths(self) -> Dict[int, str]:
-        return await self._inner._manifest_base_paths()
 
     async def _set_tracking_branch(self, branch: Optional[str] = None) -> None:
         await self._inner._set_tracking_branch(branch)
