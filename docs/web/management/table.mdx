@@ -320,15 +320,13 @@ than copying them, so it is fast and cheap regardless of table size. It is the
 practical way to branch an experiment off a known version, or to pin a training
 set to the exact version a model saw.
 
-Reads are **default-deny** for external storage prefixes. If a shallow clone's
-source table lives under the same database root, reopening it works
-automatically via the database root grant. If the source lives outside the
-database root (for example, another bucket or directory), grant that external
-prefix explicitly with independent storage options when reopening — primary
-table credentials are never inherited into external bases. Local table reads
-also stay confined beneath the table directory and reject symlinks pointing
-outside the table root (such as local Hugging Face blob-cache symlink
-snapshots; use `hf://` URIs or materialized local files instead):
+Cross-store base reads are **default-deny**. If a shallow clone's source table
+lives within the same storage authority (for example, the same bucket or local
+filesystem), reopening it works automatically. If the source lives in a
+different storage authority (for example, another bucket or scheme), grant that
+external prefix explicitly with independent storage options when reopening —
+primary table credentials are never inherited across storage authorities, and
+remote tables cannot read local storage:
 
 <CodeGroup>
 ```python Python icon="python"

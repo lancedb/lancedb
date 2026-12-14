@@ -301,7 +301,6 @@ describe.each(arrowVersions)(
 
     it("should open historical versions and independent branches after main adds an external base", async () => {
       const dbDir = tmp.dirSync({ unsafeCleanup: true });
-      const mediaDir = tmp.dirSync({ unsafeCleanup: true });
       try {
         const db = await connect(dbDir.name);
         const main = await db.createTable("ext_base_snapshot", [{ id: 1 }]);
@@ -309,12 +308,12 @@ describe.each(arrowVersions)(
         const exp = await (await main.branches()).create("exp");
         await exp.add([{ id: 2 }]);
 
-        const mediaUri = pathToFileURL(mediaDir.name).href;
+        const mediaUri = "s3://external-bucket/media";
         await main.addBases(mediaUri);
 
-        // Latest main now references the external base and rejects without a grant.
+        // Latest main now references the cross-store base and rejects without a grant.
         await expect(db.openTable("ext_base_snapshot")).rejects.toThrow(
-          /authorize its prefix with base_store_params/,
+          /base_store_params/,
         );
 
         // Both the independent branch and the earlier main version do not reference
@@ -340,7 +339,6 @@ describe.each(arrowVersions)(
         expect(await openedMainV1.countRows()).toBe(1);
       } finally {
         dbDir.removeCallback();
-        mediaDir.removeCallback();
       }
     });
 
