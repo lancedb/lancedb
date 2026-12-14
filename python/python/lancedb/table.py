@@ -3281,6 +3281,52 @@ class Table(ABC):
         """
         raise NotImplementedError("delta is not supported for this table type")
 
+    def version_transaction(self, version: int) -> Dict[str, Any]:
+        """Read the transaction that produced one version of this table.
+
+        Only that version's own manifest and transaction are read. Unlike
+        [delta][lancedb.table.Table.delta], no earlier version has to exist, so
+        this works for version 1 and after
+        [optimize][lancedb.table.Table.optimize] has cleaned up the versions
+        before ``version``. The lookup does not depend on,
+        or change, the version this table has checked out.
+
+        Version 0 and versions that do not exist on the current branch,
+        including cleaned-up versions, raise ``ValueError``. LanceDB Enterprise
+        tables raise ``NotImplementedError``.
+
+        Parameters
+        ----------
+        version: int
+            The version number to read, starting at 1.
+
+        Returns
+        -------
+        Dict[str, Any]
+            A dict with ``version``, ``timestamp`` (the commit time, as
+            [list_versions][lancedb.table.Table.list_versions] reports it) and
+            ``transaction``. ``transaction`` is ``None`` when the version
+            recorded no transaction; otherwise it is a dict with
+            ``read_version``, ``uuid``, ``operation``, ``tag`` and
+            ``transaction_properties``, the same keys as
+            [TableDelta.list_transactions][lancedb.table.TableDelta.list_transactions].
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> db = lancedb.connect("memory://")
+        >>> table = db.create_table("version_transaction_example", [{"id": 1}])
+        >>> _ = table.add([{"id": 2}])
+        >>> record = table.version_transaction(table.version)
+        >>> record["version"]
+        2
+        >>> record["transaction"]["operation"]
+        'Append'
+        """
+        raise NotImplementedError(
+            "version_transaction is not supported for this table type"
+        )
+
     def __len__(self) -> int:
         """The number of rows in this Table"""
         return self.count_rows(None)
@@ -7137,6 +7183,13 @@ class LanceTable(Table):
         """
         async_delta = LOOP.run(self._table.delta(from_version, to_version))
         return TableDelta(async_delta._inner)
+
+    def version_transaction(self, version: int) -> Dict[str, Any]:
+        """Read the transaction that produced one version.
+
+        See [Table.version_transaction][lancedb.table.Table.version_transaction].
+        """
+        return LOOP.run(self._table.version_transaction(version))
 
     @property
     def version(self) -> int:
@@ -12879,12 +12932,7 @@ class AsyncTable:
         """
         versions = await self._inner.list_versions()
         for v in versions:
-            # Use integer math: float division on ~1e18 nanosecond
-            # values loses sub-millisecond precision.
-            seconds, nanos = divmod(v["timestamp"], 1_000_000_000)
-            v["timestamp"] = datetime.fromtimestamp(seconds) + timedelta(
-                microseconds=nanos // 1000
-            )
+            v["timestamp"] = _version_timestamp(v["timestamp"])
 
         return versions
 
@@ -12901,6 +12949,16 @@ class AsyncTable:
         ``AsyncRecordBatchReader`` values.
         """
         return AsyncTableDelta(await self._inner.delta(from_version, to_version))
+
+    async def version_transaction(self, version: int) -> Dict[str, Any]:
+        """Read the transaction that produced one version.
+
+        See [Table.version_transaction][lancedb.table.Table.version_transaction]
+        for the returned keys and error behavior.
+        """
+        record = await self._inner.version_transaction(version)
+        record["timestamp"] = _version_timestamp(record["timestamp"])
+        return record
 
     async def checkout(self, version: int | str | datetime):
         """
@@ -13964,6 +14022,14 @@ class AsyncStagedWrite:
     async def abort(self) -> None:
         """Discard the staged write. Repeating an abort is safe."""
         await self._inner.abort()
+
+
+def _version_timestamp(nanos: int) -> datetime:
+    """Convert a version commit time in nanoseconds to the `list_versions` form."""
+    # Use integer math: float division on ~1e18 nanosecond values loses
+    # sub-millisecond precision.
+    seconds, nanos = divmod(nanos, 1_000_000_000)
+    return datetime.fromtimestamp(seconds) + timedelta(microseconds=nanos // 1000)
 
 
 class TableDelta:

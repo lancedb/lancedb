@@ -2008,6 +2008,77 @@ async def test_async_delta(tmp_path):
     assert await reader.read_all() == []
 
 
+def test_version_transaction_reads_version_one_and_survives_cleanup(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("version_transaction", [{"id": 1}])
+
+    # Version 1 has no earlier version, so delta() cannot describe it.
+    first = table.version_transaction(1)
+    assert first["version"] == 1
+    assert first["transaction"]["operation"] == "Overwrite"
+    assert set(first["transaction"]) == {
+        "read_version",
+        "uuid",
+        "operation",
+        "tag",
+        "transaction_properties",
+    }
+    assert first["timestamp"] == table.list_versions()[0]["timestamp"]
+
+    table.add([{"id": 2}])
+    append = table.version_transaction(2)
+    assert append["transaction"]["operation"] == "Append"
+    assert append["transaction"]["read_version"] == 1
+    assert append["transaction"] == table.delta(1, 2).list_transactions()[0]
+
+    table.optimize()
+    latest = table.version
+    by_version = {v: table.version_transaction(v) for v in range(3, latest + 1)}
+    assert "Rewrite" in [r["transaction"]["operation"] for r in by_version.values()]
+
+    with pytest.warns(UserWarning, match="concurrent"):
+        table.optimize(cleanup_older_than=timedelta(0), delete_unverified=True)
+    assert table.version == latest
+    assert [v["version"] for v in table.list_versions()] == [latest]
+
+    # The latest version's transaction is still readable even though delta()
+    # can no longer check out the version before it.
+    assert table.version_transaction(latest) == by_version[latest]
+    with pytest.raises(ValueError):
+        table.delta(latest - 1)
+    for missing in (0, 1, latest - 1, latest + 10):
+        with pytest.raises(ValueError, match=f"version {missing}"):
+            table.version_transaction(missing)
+
+
+def test_version_transaction_ignores_checked_out_version(mem_db: DBConnection):
+    table = mem_db.create_table("version_transaction_checkout", [{"id": 1}])
+    table.add([{"id": 2}])
+    latest = table.version_transaction(2)
+
+    table.checkout(1)
+    assert table.version_transaction(2) == latest
+    assert table.version == 1
+    assert table.version_transaction(1)["transaction"]["operation"] == "Overwrite"
+
+
+@pytest.mark.asyncio
+async def test_async_version_transaction(tmp_path):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("async_version_transaction", data=[{"id": 1}])
+    await table.add([{"id": 2}])
+
+    record = await table.version_transaction(2)
+    assert record["version"] == 2
+    assert isinstance(record["timestamp"], datetime)
+    assert record["timestamp"] == (await table.list_versions())[1]["timestamp"]
+    assert record["transaction"]["operation"] == "Append"
+    assert record["transaction"]["read_version"] == 1
+
+    with pytest.raises(ValueError, match="version 0"):
+        await table.version_transaction(0)
+
+
 def test_tags(mem_db: DBConnection):
     table = mem_db.create_table(
         "test",

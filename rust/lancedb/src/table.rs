@@ -18,12 +18,14 @@ pub use lance::dataset::ColumnAlteration;
 pub use lance::dataset::NewColumnTransform;
 pub use lance::dataset::ReadParams;
 pub use lance::dataset::Version;
+pub use lance::dataset::VersionTransaction;
 use lance::dataset::WriteMode;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::cleanup::RemovalStats;
 pub use lance::dataset::mem_wal::MemIndexRegistry;
 /// The traits a memtable index plugin implements; see [`MemIndexRegistry`].
 pub use lance::dataset::mem_wal::index as mem_index;
+pub use lance::dataset::transaction::Transaction;
 use lance::dataset::{InsertBuilder, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance::index::scalar::load_segment_params;
@@ -1234,6 +1236,18 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     ) -> Result<TableDelta> {
         Err(Error::NotSupported {
             message: "table.delta is only supported on LanceDB Embedded tables".into(),
+        })
+    }
+    /// Read the transaction that produced one persisted version on this
+    /// table's current branch.
+    ///
+    /// The default implementation returns [`Error::NotSupported`]; table types
+    /// without a local Lance dataset, such as remote tables, cannot read
+    /// transaction files.
+    async fn version_transaction(&self, _version: u64) -> Result<VersionTransaction> {
+        Err(Error::NotSupported {
+            message: "table.version_transaction is only supported on LanceDB Embedded tables"
+                .into(),
         })
     }
     /// Return a new table handle pinned to the exact revision currently visible.
@@ -3335,6 +3349,32 @@ impl Table {
         self.inner.delta(from_version.into(), to_version).await
     }
 
+    /// Read the transaction that produced `version` on this table's current
+    /// branch, together with that version's commit time.
+    ///
+    /// Only `version`'s own manifest and transaction are read. Unlike
+    /// [`Self::delta`], no earlier version has to exist, so this works for
+    /// version 1 and after [`OptimizeAction::Prune`] has removed the versions
+    /// before `version`. The lookup does not depend on, or change,
+    /// the version this handle has checked out.
+    ///
+    /// [`VersionTransaction::transaction`] is `None` when the version recorded
+    /// no transaction. Version 0 and versions that do not exist on the current
+    /// branch (including cleaned-up versions) return [`Error::InvalidInput`].
+    /// LanceDB Enterprise tables return [`Error::NotSupported`].
+    ///
+    /// ```no_run
+    /// # async fn example(table: &lancedb::Table) -> Result<(), Box<dyn std::error::Error>> {
+    /// let record = table.version_transaction(table.version().await?).await?;
+    /// let committed_at = record.timestamp;
+    /// let operation = record.transaction.as_ref().map(|t| t.operation.name());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn version_transaction(&self, version: u64) -> Result<VersionTransaction> {
+        self.inner.version_transaction(version).await
+    }
+
     /// Return a new table handle pinned to the exact revision currently visible.
     ///
     /// This is used when asynchronous preparation must remain consistent with
@@ -5300,6 +5340,11 @@ impl BaseTable for NativeTable {
     ) -> Result<TableDelta> {
         let visible = self.dataset.get().await?;
         TableDelta::from_visible_snapshot(&visible, from_version, to_version).await
+    }
+
+    async fn version_transaction(&self, version: u64) -> Result<VersionTransaction> {
+        let visible = self.dataset.get().await?;
+        delta::read_version_transaction(&visible, version).await
     }
 
     async fn checkout_current(&self) -> Result<Arc<dyn BaseTable>> {
