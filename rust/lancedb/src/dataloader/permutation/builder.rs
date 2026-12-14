@@ -238,6 +238,10 @@ impl PermutationBuilder {
     }
 
     /// Builds the permutation table and stores it in the given database.
+    ///
+    /// For an RTE-enabled table, the permutation describes the published base
+    /// version selected at build time. WAL writes that have yet to reach that
+    /// base version are outside the permutation.
     pub async fn build(self) -> Result<Table> {
         let memory_limit = std::env::var("LANCEDB_PERM_BUILDER_MEMORY_LIMIT")
             .unwrap_or_else(|_| DEFAULT_MEMORY_LIMIT.to_string())
@@ -269,22 +273,6 @@ impl PermutationBuilder {
             self.base_table = Table::from(snapshot);
         }
 
-        // Unflushed rows have no row id, so a permutation cannot address them.
-        match self.base_table.base_table().get_rte_spec().await {
-            Ok(Some(_)) => {
-                return Err(Error::NotSupported {
-                    message: "the data loader does not support tables with an RTE write \
-                              spec: rows that have not been flushed to the base table \
-                              have no row id, so a permutation cannot reference them"
-                        .to_string(),
-                });
-            }
-            Ok(None) => {}
-            // No RTE write path means no spec.
-            Err(Error::NotSupported { .. }) => {}
-            Err(err) => return Err(err),
-        }
-
         // The handle above is already pinned to one version.  Record which one, so a
         // reader -- in a DataLoader worker, against a table that has since moved --
         // resolves these row addresses against the same snapshot.
@@ -306,11 +294,11 @@ impl PermutationBuilder {
 
         // Might need to load additional columns to calculate splits (e.g. hash columns or calculated
         // split id)
-        rows = splitter.project(rows);
+        rows = splitter.project(rows).use_rte(false);
 
         let num_rows = self
             .base_table
-            .count_rows(self.config.filter.clone())
+            .count_base_rows(self.config.filter.clone())
             .await? as u64;
 
         self.config.split_strategy.validate(num_rows)?;
@@ -722,15 +710,12 @@ mod tests {
                         )
                         .unwrap()
                 }
-                "/v1/table/remote_base/get_rte_spec/" => http::Response::builder()
-                    .status(200)
-                    .body(br#"{"rte_spec":null}"#.to_vec())
-                    .unwrap(),
                 "/v1/table/remote_base/count_rows/" => {
                     let body = body.unwrap();
                     let version = body["version"].as_u64().unwrap();
                     assert_eq!(version, expected_snapshot_ref.load(Ordering::SeqCst));
                     assert_eq!(body["predicate"], "value > 0");
+                    assert_eq!(body["use_rte"], false);
                     planning_versions_ref.lock().unwrap().push(version);
 
                     // Simulate a concurrent append after count_rows. An unpinned
@@ -747,6 +732,7 @@ mod tests {
                     assert_eq!(version, expected_snapshot_ref.load(Ordering::SeqCst));
                     assert_eq!(body["filter"], "value > 0");
                     assert_eq!(body["columns"], serde_json::json!([ROW_ID]));
+                    assert_eq!(body["use_rte"], false);
                     planning_versions_ref.lock().unwrap().push(version);
                     http::Response::builder()
                         .status(200)
@@ -1059,45 +1045,121 @@ mod tests {
         );
     }
 
-    /// Rows that have not been flushed to the base table have no row id, so a
-    /// permutation cannot reference them.  Reading the base table alone would drop
-    /// them from training without saying so, so the table is refused instead.
+    #[rstest::rstest]
+    #[case::plain(SplitStrategy::NoSplit)]
+    #[case::hash(SplitStrategy::Hash {
+        columns: vec!["value".into()],
+        split_weights: vec![1],
+        discard_weight: 0,
+    })]
+    #[case::calculated(SplitStrategy::Calculated { calculation: "id % 1".into() })]
     #[tokio::test]
-    async fn test_permutation_rejects_rte_spec() {
+    async fn test_permutation_reads_published_rte_base_rows(#[case] strategy: SplitStrategy) {
+        use crate::dataloader::permutation::reader::PermutationReader;
+        use crate::query::QueryExecutionOptions;
         use crate::table::RTEWriteSpec;
         use arrow_array::{Int32Array, RecordBatchIterator};
         use arrow_schema::{DataType, Field, Schema};
 
-        // RTE needs a real dataset directory and a non-nullable primary key.
         let temp_dir = tempfile::tempdir().unwrap();
         let db = connect(temp_dir.path().to_str().unwrap())
             .execute()
             .await
             .unwrap();
-        let schema = Arc::new(Schema::new(vec![Field::new("idx", DataType::Int32, false)]));
-        let batch = arrow_array::RecordBatch::try_new(
-            schema.clone(),
-            vec![Arc::new(Int32Array::from(vec![0, 1, 2, 3]))],
-        )
-        .unwrap();
-        let reader: Box<dyn arrow_array::RecordBatchReader + Send> =
-            Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema.clone()));
-        let table = db.create_table("tbl", reader).execute().await.unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("value", DataType::Int32, false),
+        ]));
+        let data = |ids: Vec<i32>, values: Vec<i32>| {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(Int32Array::from(values)),
+                ],
+            )
+            .unwrap();
+            Box::new(RecordBatchIterator::new([Ok(batch)], schema.clone()))
+                as Box<dyn arrow_array::RecordBatchReader + Send>
+        };
+        let table = db
+            .create_table("tbl", data(vec![1, 2, 3], vec![10, 20, 30]))
+            .execute()
+            .await
+            .unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        merge.execute(data(vec![2, 4], vec![2, 40])).await.unwrap();
 
-        // Without a spec the build succeeds.
-        PermutationBuilder::new(table.clone())
+        let mut live = table
+            .query()
+            .only_if("value >= 20")
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .into_iter()
+            .flat_map(|batch| {
+                batch["value"]
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        live.sort_unstable();
+        assert_eq!(live, [30, 40]);
+
+        let plan = PermutationBuilder::new(table.clone())
+            .with_split_strategy(strategy, None)
+            .with_filter("value >= 20".into())
             .build()
             .await
             .unwrap();
-
-        table.set_unenforced_primary_key(["idx"]).await.unwrap();
-        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
-
-        let err = PermutationBuilder::new(table).build().await.unwrap_err();
-        assert!(
-            err.to_string().contains("RTE write spec"),
-            "expected the pre-check to refuse the table, got: {err}"
-        );
+        let reader = PermutationReader::try_from_tables(
+            table.base_table().clone(),
+            plan.base_table().clone(),
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reader.count_rows(), 2);
+        let selection = Select::columns(&["value"]);
+        let batches = reader
+            .read(selection.clone(), QueryExecutionOptions::default())
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+        let values = |batch: &RecordBatch| {
+            batch["value"]
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        };
+        let order = values(&batch);
+        let mut membership = order.clone();
+        membership.sort_unstable();
+        assert_eq!(membership, [20, 30]);
+        let repeated = reader
+            .take_offsets(&[1, 0, 1], selection.clone())
+            .await
+            .unwrap();
+        assert_eq!(values(&repeated), [order[1], order[0], order[1]]);
+        let empty = reader.take_offsets(&[], selection).await.unwrap();
+        assert_eq!(empty.schema(), repeated.schema());
+        assert_eq!(empty.num_rows(), 0);
     }
 
     /// Base table schema metadata (e.g. Hugging Face's `huggingface` key) describes the base

@@ -1690,6 +1690,33 @@ impl Table {
         self.inner.count_rows(filter).await
     }
 
+    /// Count published base rows for a reader that works against one snapshot.
+    pub(crate) async fn count_base_rows(&self, filter: Option<String>) -> Result<usize> {
+        // Embedded already counts base fragments. Enterprise must explicitly
+        // bypass the WAL on the count endpoint, as on the accompanying scan.
+        #[cfg(feature = "remote")]
+        {
+            use crate::remote::table::RemoteTable;
+
+            if let Some(table) = self.inner.as_any().downcast_ref::<RemoteTable>() {
+                return table
+                    .count_rows_with_rte(filter.map(Filter::Sql), Some(false))
+                    .await;
+            }
+            #[cfg(test)]
+            if let Some(table) = self
+                .inner
+                .as_any()
+                .downcast_ref::<RemoteTable<crate::remote::client::test_utils::MockSender>>()
+            {
+                return table
+                    .count_rows_with_rte(filter.map(Filter::Sql), Some(false))
+                    .await;
+            }
+        }
+        self.count_rows(filter).await
+    }
+
     /// Names of the row-addressable blob v1 and v2 columns, in declaration order.
     ///
     /// Blobs nested in structs use dotted paths (e.g. `info.blob`). Blobs

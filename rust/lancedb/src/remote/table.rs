@@ -1646,6 +1646,56 @@ impl<S: HttpSend> RemoteTable<S> {
         Ok(with_stream_metadata(stream, metadata))
     }
 
+    pub(crate) async fn count_rows_with_rte(
+        &self,
+        filter: Option<Filter>,
+        use_rte: Option<bool>,
+    ) -> Result<usize> {
+        let mut request = self
+            .client
+            .post(&format!("/v1/table/{}/count_rows/", self.identifier));
+
+        let read_snapshot = self.snapshot_read_state().await;
+
+        let mut body = if let Some(filter) = filter {
+            let filter_sql = match filter {
+                Filter::Sql(sql) => crate::expr::canonicalize_sql_predicate(&sql)?,
+                Filter::Datafusion(expr) => expr_to_sql_string(&expr)?,
+            };
+            serde_json::json!({ "predicate": filter_sql, "version": read_snapshot.version })
+        } else {
+            serde_json::json!({ "version": read_snapshot.version })
+        };
+        self.apply_branch_body(&mut body);
+        if let Some(use_rte) = use_rte {
+            body["use_rte"] = use_rte.into();
+        }
+        request = request.json(&body);
+
+        let (request_id, response) = match self
+            .send_with_freshness(request, true, read_snapshot.freshness)
+            .await
+        {
+            Ok((id, resp)) => {
+                // check_table_response now handles error-based invalidation
+                let response = self.check_table_response(&id, resp).await?;
+                (id, response)
+            }
+            Err(e) => {
+                self.handle_error_invalidation(&e);
+                return Err(e);
+            }
+        };
+
+        let body = response.text().await.err_to_http(request_id.clone())?;
+
+        serde_json::from_str(&body).map_err(|e| Error::Http {
+            source: format!("Failed to parse row count: {}", e).into(),
+            request_id,
+            status_code: None,
+        })
+    }
+
     fn apply_query_params(
         &self,
         body: &mut serde_json::Value,
@@ -4032,47 +4082,9 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     }
 
     async fn count_rows(&self, filter: Option<Filter>) -> Result<usize> {
-        let mut request = self
-            .client
-            .post(&format!("/v1/table/{}/count_rows/", self.identifier));
-
-        let read_snapshot = self.snapshot_read_state().await;
-
-        let mut body = if let Some(filter) = filter {
-            let filter_sql = match filter {
-                Filter::Sql(sql) => crate::expr::canonicalize_sql_predicate(&sql)?,
-                Filter::Datafusion(expr) => expr_to_sql_string(&expr)?,
-            };
-            serde_json::json!({ "predicate": filter_sql, "version": read_snapshot.version })
-        } else {
-            serde_json::json!({ "version": read_snapshot.version })
-        };
-        self.apply_branch_body(&mut body);
-        request = request.json(&body);
-
-        let (request_id, response) = match self
-            .send_with_freshness(request, true, read_snapshot.freshness)
-            .await
-        {
-            Ok((id, resp)) => {
-                // check_table_response now handles error-based invalidation
-                let response = self.check_table_response(&id, resp).await?;
-                (id, response)
-            }
-            Err(e) => {
-                self.handle_error_invalidation(&e);
-                return Err(e);
-            }
-        };
-
-        let body = response.text().await.err_to_http(request_id.clone())?;
-
-        serde_json::from_str(&body).map_err(|e| Error::Http {
-            source: format!("Failed to parse row count: {}", e).into(),
-            request_id,
-            status_code: None,
-        })
+        self.count_rows_with_rte(filter, None).await
     }
+
     async fn begin_staged_write(&self, mode: AddDataMode) -> Result<StagedWriteId> {
         self.check_staged_write_available().await?;
         let upload = self.create_multipart_write(None).await?;
