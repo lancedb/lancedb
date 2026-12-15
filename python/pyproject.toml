@@ -157,6 +157,7 @@ include = [
     "python/type_tests/connect.py",
     "python/type_tests/embeddings.py",
     "python/type_tests/table_search.py",
+    "python/type_tests/columnar_dict.py",
 ]
 exclude = ["python/tests/"]
 pythonVersion = "3.13"
