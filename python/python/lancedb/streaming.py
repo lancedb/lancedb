@@ -4111,7 +4111,9 @@ class StreamingDataset(IterableDataset):
         non-data-mutating maintenance versions (such as ``table.optimize()``
         compaction or index creation) are accepted while data mutations
         (``add``, ``delete``, ``update``, ``overwrite``, or older checkouts)
-        are rejected.
+        are rejected. Maintenance versions are also rejected when ``filter``
+        references ``_rowid`` or ``_rowaddr``, because compaction can
+        renumber them.
 
         Legacy v1 checkpoints (saved without ``checkpoint_version``) remain
         backward-compatible: fields present in the legacy dict are validated,
