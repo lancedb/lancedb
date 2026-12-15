@@ -32,7 +32,9 @@ use crate::connection::{
     LayeredStorageOptionsProvider, NamespaceClientPushdownOperation, merge_storage_options,
 };
 use crate::database::ReadConsistency;
-use crate::database::listing::{NewTableConfig, take_request_creation_overrides};
+use crate::database::listing::{
+    ListingDatabaseOptions, NewTableConfig, take_request_creation_overrides,
+};
 use crate::database::read_freshness::{
     FreshnessBaselines, ReadFreshnessContextProvider, TableFreshness,
 };
@@ -135,14 +137,15 @@ impl LanceNamespaceDatabase {
         session: Option<Arc<lance::session::Session>>,
         pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
     ) -> Result<Self> {
+        let options = ListingDatabaseOptions::parse_from_map(&storage_options)?;
         Self::connect_with_new_table_config(
             ns_impl,
             ns_properties,
-            storage_options,
+            options.storage_options,
             read_consistency_interval,
             session,
             pushdown_operations,
-            NewTableConfig::default(),
+            options.new_table_config,
         )
         .await
     }
@@ -1009,6 +1012,86 @@ mod tests {
                 .storage_options_accessor
                 .unwrap()
                 .has_provider()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_connect_namespace_parses_and_sanitizes_new_table_config() {
+        use crate::database::listing::{
+            OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS, OPT_NEW_TABLE_STORAGE_VERSION,
+            OPT_NEW_TABLE_V2_MANIFEST_PATHS,
+        };
+
+        let tmp_dir = tempdir().unwrap();
+        let root_path = tmp_dir.path().to_str().unwrap().to_string();
+        let properties = HashMap::from([("root".to_string(), root_path.clone())]);
+
+        // Public `connect_namespace` entrypoint must apply `new_table_*` options
+        // to created tables instead of dropping them.
+        let conn = connect_namespace("dir", properties.clone())
+            .storage_option(OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS, "true")
+            .storage_option(OPT_NEW_TABLE_V2_MANIFEST_PATHS, "false")
+            .storage_option(OPT_NEW_TABLE_STORAGE_VERSION, "2.0")
+            .storage_option("region", "us-west-2")
+            .execute()
+            .await
+            .unwrap();
+
+        let table = conn
+            .create_table("items", create_test_data())
+            .execute()
+            .await
+            .unwrap();
+        let native = table.as_native().unwrap();
+        let dataset = native.dataset.get().await.unwrap();
+        assert!(dataset.manifest.uses_stable_row_ids());
+        assert!(!native.uses_v2_manifest_paths().await.unwrap());
+        assert_eq!(
+            dataset.manifest.data_storage_format.version.to_string(),
+            "2.0"
+        );
+
+        // `LanceNamespaceDatabase::connect` must also strip `new_table_*` keys
+        // from `storage_options` while preserving genuine storage options.
+        let ns_db = LanceNamespaceDatabase::connect(
+            "dir",
+            properties.clone(),
+            HashMap::from([
+                (
+                    OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS.to_string(),
+                    "true".to_string(),
+                ),
+                ("region".to_string(), "us-west-2".to_string()),
+            ]),
+            None,
+            None,
+            HashSet::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ns_db.new_table_config.enable_stable_row_ids, Some(true));
+        assert!(
+            !ns_db
+                .storage_options
+                .contains_key(OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS)
+        );
+        assert_eq!(
+            ns_db.storage_options.get("region").map(String::as_str),
+            Some("us-west-2")
+        );
+
+        // Invalid `new_table_*` option values must fail fast at connect time.
+        let err = match connect_namespace("dir", properties)
+            .storage_option(OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS, "notabool")
+            .execute()
+            .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("expected invalid enable_stable_row_ids to fail"),
+        };
+        assert!(
+            matches!(err, Error::InvalidInput { ref message } if message.contains("enable_stable_row_ids")),
+            "expected InvalidInput for invalid enable_stable_row_ids, got: {err}"
         );
     }
 
