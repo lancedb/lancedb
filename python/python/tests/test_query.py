@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 from typing import List, Union
+import shutil
 import unittest.mock as mock
 from datetime import timedelta
 from decimal import Decimal
@@ -6994,3 +6995,40 @@ async def test_use_scalar_index_false_scans_filter_async(tmp_path):
 
     query = table.query().where(SCALAR_INDEX_FILTER).use_scalar_index(False)
     assert query.to_query_object().use_scalar_index is False
+
+
+def test_use_scalar_index_false_skips_index_in_subquery_filter(tmp_path):
+    # The SQL subquery path evaluates the outer filter in its own scan; it
+    # must honor the option too. Deleting the index files makes any index
+    # read fail, so a successful query proves the index was never opened.
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "items", pa.table({"id": pa.array(range(1000), pa.int32())})
+    )
+    db.create_table("allowed", pa.table({"id": pa.array(range(100, 150), pa.int32())}))
+    table.create_index("id", config=BTree())
+    shutil.rmtree(tmp_path / "items.lance" / "_indices")
+
+    fresh = lancedb.connect(tmp_path).open_table("items")
+    predicate = "id >= 100 AND id < 150 AND id IN (SELECT id FROM allowed)"
+    with pytest.raises(Exception):
+        fresh.search().where(predicate).to_arrow()
+    rows = fresh.search().where(predicate).use_scalar_index(False).to_arrow()
+    assert sorted(rows["id"].to_pylist()) == list(range(100, 150))
+
+
+def test_use_scalar_index_false_with_fast_search_includes_unindexed_rows():
+    # Documented exception to "same rows": fast_search limits a filter to
+    # indexed rows only through the scalar index, so turning the index off
+    # also returns matching rows that were added after the index was built.
+    db = lancedb.connect("memory://")
+    table = db.create_table("items", pa.table({"id": pa.array(range(100))}))
+    table.create_index("id", config=BTree())
+    table.add(pa.table({"id": pa.array(range(100, 200))}))
+
+    def query():
+        return table.search().where("id >= 50").fast_search()
+
+    assert query().to_arrow().num_rows == 50
+    assert query().use_scalar_index(False).to_arrow().num_rows == 150
+    assert table.search().where("id >= 50").to_arrow().num_rows == 150

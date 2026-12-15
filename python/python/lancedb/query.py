@@ -3621,7 +3621,11 @@ class LanceQueryBuilder(ABC):
         by scanning the column data instead, which can be faster for reads
         that select a large share of the table, such as training-data loaders.
         This matches PyLance's ``use_scalar_index=False`` scanner option. The
-        query returns the same rows either way. Vector and full-text search
+        query returns the same rows either way, with one exception: with
+        ``fast_search()`` on a table that is only partly indexed, the scalar index
+        also limits results to indexed rows, so turning it off makes matching
+        unindexed rows visible as well. Turn off ``fast_search()`` when comparing the
+        index with a scan. Vector and full-text search
         indexes are not affected; use ``bypass_vector_index()`` to skip a
         vector index.
 
@@ -7790,7 +7794,11 @@ class AsyncStandardQuery(AsyncQueryBase):
         by scanning the column data instead, which can be faster for reads
         that select a large share of the table, such as training-data loaders.
         This matches PyLance's ``use_scalar_index=False`` scanner option. The
-        query returns the same rows either way. Vector and full-text search
+        query returns the same rows either way, with one exception: with
+        ``fast_search()`` on a table that is only partly indexed, the scalar index
+        also limits results to indexed rows, so turning it off makes matching
+        unindexed rows visible as well. Turn off ``fast_search()`` when comparing the
+        index with a scan. Vector and full-text search
         indexes are not affected.
 
         LanceDB Enterprise tables do not support ``use_scalar_index(False)``

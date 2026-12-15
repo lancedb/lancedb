@@ -637,9 +637,13 @@ pub trait QueryBase {
     /// when one is available. `use_scalar_index(false)` evaluates the filter
     /// by scanning the column data instead, which can be faster for reads that
     /// select a large share of the table, such as training-data loaders. The
-    /// query returns the same rows either way. Vector and full-text search
-    /// indexes are not affected; see [`VectorQuery::bypass_vector_index`] for
-    /// the vector-index switch.
+    /// query returns the same rows either way, with one exception: with
+    /// `fast_search` on a table that is only partly indexed, the scalar index
+    /// also limits results to indexed rows, so turning it off makes matching
+    /// unindexed rows visible as well. Turn off `fast_search` when comparing
+    /// the index with a scan. Vector and full-text search indexes are not
+    /// affected; see [`VectorQuery::bypass_vector_index`] for the vector-index
+    /// switch.
     ///
     /// LanceDB Enterprise does not support this option yet, so queries against
     /// Enterprise tables that set `use_scalar_index(false)` return an error.
