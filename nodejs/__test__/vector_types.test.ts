@@ -107,4 +107,38 @@ describe("Vector query with different typed arrays", () => {
     expect(results.length).toBe(1);
     expect(Number(results[0].id)).toBe(1);
   });
+
+  it("should reject empty Float64Array query vectors without aborting", async () => {
+    const table = await createFloat32Table();
+
+    await expect(
+      table.vectorSearch(new Float64Array([])).toArray(),
+    ).rejects.toThrow();
+    await expect(
+      table.query().nearestTo(new Float64Array([])).toArray(),
+    ).rejects.toThrow();
+    await expect(
+      table
+        .vectorSearch(new Float64Array([1.0, 0.0]))
+        .addQueryVector(new Float64Array([]))
+        .toArray(),
+    ).rejects.toThrow();
+  });
+
+  f16it(
+    "should reject empty Float16Array query vectors without aborting",
+    async () => {
+      const table = await createFloat32Table();
+
+      await expect(
+        table.vectorSearch(new float16ArrayCtor!([]) as Float32Array).toArray(),
+      ).rejects.toThrow();
+      await expect(
+        table
+          .vectorSearch(new float16ArrayCtor!([1.0, 0.0]) as Float32Array)
+          .addQueryVector(new float16ArrayCtor!([]) as Float32Array)
+          .toArray(),
+      ).rejects.toThrow();
+    },
+  );
 });
