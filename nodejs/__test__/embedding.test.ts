@@ -1239,6 +1239,78 @@ describe("embedding functions", () => {
     expect(await table.countRows()).toBe(1);
   });
 
+  it("createTable with LanceSchema preserves omitted nested struct fields and rejects unknown Arrow columns", async () => {
+    @register()
+    class CreateTableLengthEmbedding extends EmbeddingFunction<string> {
+      ndims() {
+        return 1;
+      }
+      embeddingDataType() {
+        return new Float32();
+      }
+      async computeSourceEmbeddings(texts: string[]) {
+        return Array.from(texts, (text) => [text.length]);
+      }
+    }
+    const func = new CreateTableLengthEmbedding();
+    const db = await connect(tmpDir.name);
+    const metaType = new Struct([
+      new Field("a", new Int32(), true),
+      new Field("b", new Utf8(), true),
+    ]);
+    const schema = LanceSchema({
+      id: new Int32(),
+      text: func.sourceField(new Utf8()),
+      vector: func.vectorField(),
+      meta: metaType,
+    });
+
+    // Omitted nested struct fields in initial JS records must be preserved in schema
+    const table = await db.createTable(
+      "create_nested_struct",
+      [{ id: 1, text: "hello", meta: { a: 1 } }],
+      { schema },
+    );
+    const createdSchema = await table.schema();
+    const metaField = createdSchema.fields.find((f) => f.name === "meta");
+    expect(metaField).toBeDefined();
+    expect(
+      (metaField!.type as Struct).children.map((child) => child.name),
+    ).toEqual(["a", "b"]);
+    await table.add([{ id: 2, text: "hi", meta: { a: 2, b: "present" } }]);
+    const rows = (await table.query().toArray()).sort((x, y) => x.id - y.id);
+    expect(rows[0].meta.a).toBe(1);
+    expect(rows[0].meta.b).toBeNull();
+    expect(rows[1].meta.a).toBe(2);
+    expect(rows[1].meta.b).toBe("present");
+
+    // Arrow Table with an unknown column must be rejected rather than silently dropped
+    const arrowWithExtra = new Table({
+      id: pinnedVectorFromArray([1], new Int32()),
+      text: pinnedVectorFromArray(["hello"], new Utf8()),
+      subtitle: pinnedVectorFromArray(["extra"], new Utf8()),
+    });
+    await expect(
+      db.createTable("create_unknown_arrow", arrowWithExtra, { schema }),
+    ).rejects.toThrow("Found field not in schema: subtitle");
+
+    // JS records with unknown top-level or nested struct fields must also be rejected
+    await expect(
+      db.createTable(
+        "create_unknown_record",
+        [{ id: 1, text: "hello", subtitle: "extra" }],
+        { schema },
+      ),
+    ).rejects.toThrow("Found field not in schema: subtitle at row 0");
+    await expect(
+      db.createTable(
+        "create_unknown_nested",
+        [{ id: 1, text: "hello", meta: { a: 1, extra: 2 } }],
+        { schema },
+      ),
+    ).rejects.toThrow("Found field not in schema: meta.extra at row 0");
+  });
+
   it("should error when appending to a table with an unregistered embedding function", async () => {
     @register("mock")
     class MockEmbeddingFunction extends EmbeddingFunction<string> {

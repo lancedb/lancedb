@@ -5,6 +5,7 @@ import {
   Data,
   SchemaLike,
   TableLike,
+  ensureNestedFieldsExist,
   fromTableToStreamBuffer,
   isArrowTable,
   makeArrowTable,
@@ -38,7 +39,7 @@ export type {
   DescribeNamespaceResponse,
   DropNamespaceResponse,
 };
-import { sanitizeTable } from "./sanitize";
+import { sanitizeSchema, sanitizeTable } from "./sanitize";
 import { LocalTable, Table } from "./table";
 
 export interface CreateTableOptions {
@@ -1176,28 +1177,37 @@ async function parseTableData(
     mode = "exist_ok";
   }
 
+  const schema = options?.schema ? sanitizeSchema(options.schema) : undefined;
   let table: ArrowTable;
   if (isArrowTable(data)) {
     table = sanitizeTable(data);
+    if (schema?.metadata?.has("embedding_functions")) {
+      const names = new Set(schema.fields.map((field) => field.name));
+      const unknown = table.schema.fields.find(({ name }) => !names.has(name));
+      if (unknown !== undefined) {
+        throw new Error(`Found field not in schema: ${unknown.name}`);
+      }
+    }
   } else {
-    const records = await resolveBlobInputs(
-      data as Record<string, unknown>[],
-      options?.schema,
-    );
+    let records = data as Record<string, unknown>[];
+    if (schema?.metadata?.has("embedding_functions")) {
+      records = ensureNestedFieldsExist(records, schema);
+    }
+    records = await resolveBlobInputs(records, schema);
     table = makeArrowTable(records, options);
   }
   if (streaming) {
     const buf = await fromTableToStreamBuffer(
       table,
       options?.embeddingFunction,
-      options?.schema,
+      schema,
     );
     return { buf, mode };
   } else {
     const buf = await fromTableToBuffer(
       table,
       options?.embeddingFunction,
-      options?.schema,
+      schema,
     );
     return { buf, mode };
   }
