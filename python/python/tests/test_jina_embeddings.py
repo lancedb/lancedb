@@ -174,3 +174,19 @@ def test_jina_rejects_missing_embedding_before_returning_a_partial_batch():
     func = jina_with_response([{"index": 1, "embedding": [2.0]}])
     with pytest.raises(ValueError, match="returned 1 embeddings for 2 inputs"):
         func.generate_text_embeddings(["alpha", "beta"])
+
+
+def test_jina_preserves_http_error_before_parsing_json(monkeypatch):
+    import requests
+
+    func = jina_with_response([])
+    response = requests.Response()
+    response.status_code = 401
+    response._content = b"Unauthorized"
+    func._session.post.return_value = response
+    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", Mock())
+
+    with pytest.raises(requests.HTTPError) as exc:
+        func.compute_source_embeddings_with_retry(["hello"])
+    assert exc.value.response is response
+    func._session.post.assert_called_once()
