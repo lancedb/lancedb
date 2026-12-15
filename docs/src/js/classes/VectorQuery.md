@@ -570,6 +570,10 @@ This is useful for pagination.
 
 `this`
 
+#### Throws
+
+Error if `offset` is not an integer between 0 and 4294967295.
+
 #### Inherited from
 
 `StandardQueryBase.offset`

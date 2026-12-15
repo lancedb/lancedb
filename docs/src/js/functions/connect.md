@@ -70,6 +70,27 @@ const conn = await connectWithHeaderProvider(
 );
 ```
 
+## connect(uri, session, headerProvider)
+
+```ts
+function connect(
+   uri,
+   session,
+   headerProvider?): Promise<Connection>
+```
+
+### Parameters
+
+* **uri**: `string`
+
+* **session**: [`Session`](../classes/Session.md)
+
+* **headerProvider?**: [`HeaderProvider`](../classes/HeaderProvider.md) \| () => `Record`&lt;`string`, `string`&gt; \| () => `Promise`&lt;`Record`&lt;`string`, `string`&gt;&gt;
+
+### Returns
+
+`Promise`&lt;[`Connection`](../classes/Connection.md)&gt;
+
 ## connect(options)
 
 ```ts

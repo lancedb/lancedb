@@ -111,6 +111,11 @@ pub fn _lancedb(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
         object_store::_test_object_store_provider_capsule,
         m
     )?)?;
+    #[cfg(all(debug_assertions, feature = "test-object-store-provider"))]
+    m.add_function(wrap_pyfunction!(
+        object_store::_test_versioned_object_store_provider_capsule,
+        m
+    )?)?;
     m.add_class::<Table>()?;
     m.add_class::<table::StagedWrite>()?;
     m.add_class::<table::TableDelta>()?;

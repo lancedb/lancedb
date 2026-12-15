@@ -1423,7 +1423,10 @@ impl FTSQuery {
 
     #[pyo3(signature = ())]
     pub fn output_schema(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
-        let inner = self_.inner.clone();
+        let inner = self_
+            .inner
+            .clone()
+            .full_text_search(self_.fts_query_for_execution());
         let scan_memory = self_.scan_memory;
         future_into_py(self_.py(), async move {
             let mut opts = QueryExecutionOptions::default();

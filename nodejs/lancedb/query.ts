@@ -1308,8 +1308,13 @@ export class StandardQueryBase<
    * Set the number of rows to skip before returning results.
    *
    * This is useful for pagination.
+   *
+   * @throws Error if `offset` is not an integer between 0 and 4294967295.
    */
   offset(offset: number): this {
+    // The native side takes a u32; anything fractional or out of range would
+    // be silently truncated or wrapped by the N-API conversion.
+    validateU32Integer(offset, "offset");
     this.doCall((inner: NativeQueryType) => inner.offset(offset));
     return this;
   }

@@ -29,6 +29,11 @@ class JinaReranker(Reranker):
     api_key : str, default None
         The api key to access Jina API. If you pass None, you can set JINA_API_KEY
         environment variable
+
+    Raises
+    ------
+    requests.HTTPError
+        If the Jina API returns an unsuccessful HTTP response.
     """
 
     def __init__(
@@ -54,8 +59,8 @@ class JinaReranker(Reranker):
 
         if os.environ.get("JINA_API_KEY") is None and self.api_key is None:
             raise ValueError(
-                "JINA_API_KEY not set. Either set it in your environment or \
-                pass it as `api_key` argument to the JinaReranker."
+                "JINA_API_KEY not set. Either set it in your environment or "
+                "pass it as `api_key` argument to the JinaReranker."
             )
         self.api_key = self.api_key or os.environ.get("JINA_API_KEY")
         self._session = requests.Session()
@@ -72,7 +77,7 @@ class JinaReranker(Reranker):
         if len(result_set) == 0:
             return result_set
         docs = result_set[self.column].to_pylist()
-        response = self._client.post(  # type: ignore
+        http_response = self._client.post(  # type: ignore
             API_URL,
             json={
                 "query": query,
@@ -80,11 +85,15 @@ class JinaReranker(Reranker):
                 "model": self.model_name,
                 "top_n": self.top_n,
             },
-        ).json()
+        )
+        http_response.raise_for_status()
+        response = http_response.json()
         if "results" not in response:
             raise RuntimeError(response["detail"])
 
         results = response["results"]
+        if not results:
+            return self._handle_empty_results(result_set.slice(0, 0))
 
         indices, scores = list(
             zip(*[(result["index"], result["relevance_score"]) for result in results])

@@ -2002,7 +2002,7 @@ class LanceDBConnection(DBConnection):
         # work because some paths like LanceDBConnection.from_inner will lose the
         # storage_options.  Also, this class really shouldn't be holding any state
         # beyond _conn.
-        self._conn = AsyncConnection(LOOP.run(do_connect()))
+        self._conn = AsyncConnection(LOOP.run(do_connect()), session=session)
         # Keep property access synchronous so debugger introspection cannot wait on
         # the background loop while that thread is suspended at a breakpoint.
         self._read_consistency_interval = read_consistency_interval
@@ -3196,8 +3196,19 @@ class AsyncConnection(object):
     ...   # conn is closed here
     """
 
-    def __init__(self, connection: LanceDbConnection):
+    def __init__(
+        self,
+        connection: LanceDbConnection,
+        *,
+        session: Optional[Session] = None,
+    ):
         self._inner = connection
+        self._session = session
+
+    @property
+    def session(self) -> Optional[Session]:
+        """Return the session supplied when this connection was opened."""
+        return self._session
 
     def __repr__(self):
         return self._inner.__repr__()
@@ -3285,6 +3296,11 @@ class AsyncConnection(object):
         -------
         CreateNamespaceResponse
             Response containing namespace properties
+
+        Raises
+        ------
+        TypeError
+            If mode is not a string or None.
         """
         from lance_namespace import CreateNamespaceResponse
 
@@ -3317,6 +3333,11 @@ class AsyncConnection(object):
         -------
         DropNamespaceResponse
             Response containing properties and transaction_id if applicable.
+
+        Raises
+        ------
+        TypeError
+            If mode or behavior is not a string or None.
         """
         from lance_namespace import DropNamespaceResponse
 
@@ -3762,7 +3783,7 @@ class AsyncConnection(object):
                 allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             )
 
-        return AsyncTable(new_table)
+        return AsyncTable(new_table, session=self._session)
 
     async def open_table(
         self,
@@ -3856,6 +3877,7 @@ class AsyncConnection(object):
             table,
             base_store_params=base_store_params,
             allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+            session=self._session,
         )
 
     async def _materialized_view_source(
@@ -4110,7 +4132,7 @@ class AsyncConnection(object):
             is_shallow=is_shallow,
             exist_ok=exist_ok,
         )
-        return AsyncTable(table)
+        return AsyncTable(table, session=self._session)
 
     async def rename_table(
         self,

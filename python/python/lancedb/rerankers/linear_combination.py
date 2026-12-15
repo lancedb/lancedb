@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import math
+
 import pyarrow as pa
 
 from .base import Reranker
@@ -26,13 +28,20 @@ class LinearCombinationReranker(Reranker):
         The type of score to return. If "relevance", will return only the relevance
         score. If "all", will return all scores from the vector and FTS search along
         with the relevance score.
+
+    Raises
+    ------
+    ValueError
+        If `weight` is not between 0 and 1, inclusive, or if `fill` is not finite.
     """
 
     def __init__(
         self, weight: float = 0.7, fill: float = 1.0, return_score="relevance"
     ):
-        if weight < 0 or weight > 1:
+        if not 0 <= weight <= 1:
             raise ValueError("weight must be between 0 and 1.")
+        if not math.isfinite(fill):
+            raise ValueError("fill must be finite")
         super().__init__(return_score)
         self.weight = weight
         self.fill = fill
@@ -105,6 +114,11 @@ class LinearCombinationReranker(Reranker):
                     pa.nulls(len(vector_results), type=pa.float32()),
                 )
             return results
+
+        # A null ID would merge unrelated hits under the same None key.
+        if vector_results["_rowid"].null_count or fts_results["_rowid"].null_count:
+            raise ValueError("'_rowid' must not contain nulls for linear combination")
+
         # Convert only the values used for scoring to Python. The payload stays
         # in Arrow so types such as time64[ns] keep their full precision.
         score_columns = ("_rowid", "_distance", "_score")

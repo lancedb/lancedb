@@ -1979,6 +1979,10 @@ Create a query that returns a subset of the rows in the table.
 
 A builder that can be used to parameterize the query.
 
+#### Throws
+
+If an offset is not a non-negative safe integer.
+
 ***
 
 ### takeRowIds()

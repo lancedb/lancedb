@@ -785,6 +785,15 @@ def test_create_index_multiple_columns(tmp_path, table):
         table.create_fts_index(["text", "text2"])
 
 
+def test_create_index_single_column_list(tmp_path, table):
+    table.create_fts_index(["text"])
+
+    indices = table.list_indices()
+    assert len(indices) == 1
+    assert indices[0].index_type == "FTS"
+    assert indices[0].columns == ["text"]
+
+
 def test_nested_schema(tmp_path, table):
     table.create_fts_index("nested.text", with_position=True)
     indices = table.list_indices()

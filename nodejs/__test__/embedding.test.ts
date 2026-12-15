@@ -8,7 +8,7 @@ import {
 } from "apache-arrow";
 import * as tmp from "tmp";
 
-import { blob, connect } from "../lancedb";
+import { blob, connect, embedding } from "../lancedb";
 import {
   Binary,
   Bool,
@@ -379,11 +379,19 @@ describe("embedding functions", () => {
       vector: [11],
     });
 
+    await merge().execute([{ id: 1, title: "d", text: undefined }]);
+    expect((await rows())[0]).toEqual({
+      id: 1,
+      text: "hello again",
+      title: "d",
+      vector: [11],
+    });
+
     await merge().execute([{ id: 1, vector: [7] }]);
     expect((await rows())[0]).toEqual({
       id: 1,
       text: "hello again",
-      title: "c",
+      title: "d",
       vector: [7],
     });
 
@@ -936,7 +944,7 @@ describe("embedding functions", () => {
 
   testOpenAIInteg("propagates variables through all methods", async () => {
     delete process.env.OPENAI_API_KEY;
-    const registry = getRegistry();
+    const registry = embedding.getRegistry();
     registry.setVar("openai_api_key", "sk-...");
     const func = registry.get("openai")?.create({
       model: "text-embedding-ada-002",

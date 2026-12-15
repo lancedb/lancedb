@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+from unittest.mock import Mock
+
 import pyarrow as pa
 import pytest
 
@@ -132,3 +134,43 @@ def test_jina_source_embeddings_reject_incomplete_response(monkeypatch, texts):
 
     with pytest.raises(ValueError, match="returned 1 embeddings for 2 inputs"):
         func.compute_source_embeddings(texts)
+
+
+def jina_with_response(data):
+    func = get_registry().get("jina").create()
+    session = Mock()
+    session.post.return_value.json.return_value = {"data": data}
+    func.__dict__["_session"] = session
+    return func
+
+
+@pytest.mark.parametrize("index", [0, 2, -1, True, "1", None])
+def test_jina_rejects_invalid_response_indices(index):
+    func = jina_with_response(
+        [
+            {"index": 0, "embedding": [1.0]},
+            {"index": index, "embedding": [2.0]},
+        ]
+    )
+    with pytest.raises(ValueError, match="embedding index"):
+        func.compute_source_embeddings(["alpha", "beta"])
+
+
+def test_jina_reorders_embeddings_before_restoring_null_rows():
+    func = jina_with_response(
+        [
+            {"index": 1, "embedding": [2.0]},
+            {"index": 0, "embedding": [1.0]},
+        ]
+    )
+    assert func.compute_source_embeddings(["alpha", None, "beta"]) == [
+        [1.0],
+        None,
+        [2.0],
+    ]
+
+
+def test_jina_rejects_missing_embedding_before_returning_a_partial_batch():
+    func = jina_with_response([{"index": 1, "embedding": [2.0]}])
+    with pytest.raises(ValueError, match="returned 1 embeddings for 2 inputs"):
+        func.generate_text_embeddings(["alpha", "beta"])

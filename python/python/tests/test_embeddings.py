@@ -6,7 +6,9 @@ import json
 import os
 import pickle
 import threading
+from collections import UserDict, UserList
 from contextlib import nullcontext
+from functools import cached_property
 from types import SimpleNamespace
 from typing import List, Optional, Union
 from unittest.mock import MagicMock, patch
@@ -37,6 +39,254 @@ def isolated_embedding_registry(monkeypatch):
 
 def mock_embed_func(input_data):
     return [np.random.randn(128).tolist() for _ in range(len(input_data))]
+
+
+def test_embedding_function_hashes_nested_mutable_fields():
+    class NestedConfigEmbeddingFunction(TextEmbeddingFunction):
+        settings: dict
+        labels: list
+
+        def ndims(self):
+            return 1
+
+        def generate_embeddings(self, texts):
+            return [[0.0] for _ in texts]
+
+    first = NestedConfigEmbeddingFunction(
+        settings={"nested": [{"left": 1, "right": 2}]},
+        labels=["example", {"enabled": True}],
+    )
+    equal = NestedConfigEmbeddingFunction(
+        settings={"nested": [{"right": 2, "left": 1}]},
+        labels=["example", {"enabled": True}],
+    )
+    different = NestedConfigEmbeddingFunction(
+        settings={"nested": [{"right": 3, "left": 1}]},
+        labels=["example", {"enabled": True}],
+    )
+
+    assert first == equal
+    assert hash(first) == hash(equal)
+    assert equal in {first}
+    assert {first: "value"}[equal] == "value"
+    assert first != different
+
+
+def test_embedding_function_hash_ignores_cached_property_values():
+    class CachedClientEmbeddingFunction(TextEmbeddingFunction):
+        value: int = 1
+
+        @cached_property
+        def client(self):
+            return object()
+
+        def ndims(self):
+            return 1
+
+        def generate_embeddings(self, texts):
+            return [[0.0] for _ in texts]
+
+    function = CachedClientEmbeddingFunction()
+    functions = {function}
+    initial_hash = hash(function)
+
+    function.client
+
+    assert "client" in vars(function)
+    assert hash(function) == initial_hash
+    assert function in functions
+
+
+@pytest.mark.parametrize(
+    ("first_value", "second_value"),
+    [
+        (
+            UserDict({"items": UserList([bytearray(b"value")])}),
+            {"items": [b"value"]},
+        ),
+        (
+            UserList([UserDict({"keys": {"left": 1}.keys()})]),
+            [{"keys": {"left"}}],
+        ),
+    ],
+)
+def test_embedding_function_hashes_equal_collection_types_equally(
+    first_value, second_value
+):
+    class CollectionEmbeddingFunction(TextEmbeddingFunction):
+        value: object
+
+        def ndims(self):
+            return 1
+
+        def generate_embeddings(self, texts):
+            return [[0.0] for _ in texts]
+
+    first = CollectionEmbeddingFunction(value=first_value)
+    second = CollectionEmbeddingFunction(value=second_value)
+
+    assert first == second
+    assert hash(first) == hash(second)
+    assert second in {first}
+
+
+def test_embedding_function_hashes_equal_unhashable_types_equally():
+    class FirstEqualUnhashable:
+        __hash__ = None
+
+        def __eq__(self, other):
+            return isinstance(other, (FirstEqualUnhashable, SecondEqualUnhashable))
+
+    class SecondEqualUnhashable:
+        __hash__ = None
+
+        def __eq__(self, other):
+            return isinstance(other, (FirstEqualUnhashable, SecondEqualUnhashable))
+
+    class UnhashableEmbeddingFunction(TextEmbeddingFunction):
+        value: object
+
+        def ndims(self):
+            return 1
+
+        def generate_embeddings(self, texts):
+            return [[0.0] for _ in texts]
+
+    first = UnhashableEmbeddingFunction(value=FirstEqualUnhashable())
+    second = UnhashableEmbeddingFunction(value=SecondEqualUnhashable())
+
+    assert first == second
+    assert hash(first) == hash(second)
+
+
+def test_embedding_function_hashes_memoryview_like_bytes():
+    class BytesEmbeddingFunction(TextEmbeddingFunction):
+        value: object
+
+        def ndims(self):
+            return 1
+
+        def generate_embeddings(self, texts):
+            return [[0.0] for _ in texts]
+
+    writable_view = BytesEmbeddingFunction(value=memoryview(bytearray(b"value")))
+    read_only_view = BytesEmbeddingFunction(value=memoryview(b"value"))
+    raw = BytesEmbeddingFunction(value=b"value")
+
+    assert writable_view == read_only_view == raw
+    assert hash(writable_view) == hash(read_only_view) == hash(raw)
+
+
+def test_ollama_embedding_function_is_hashable():
+    ollama = get_registry().get("ollama").create()
+
+    hash(ollama)
+
+
+def test_ollama_embedding_function_hash_matches_equal_httpx_headers():
+    httpx = pytest.importorskip("httpx")
+    ollama = get_registry().get("ollama")
+    headers = {"X-Test": "value"}
+
+    first = ollama.create(ollama_client_kwargs={"headers": httpx.Headers(headers)})
+    second = ollama.create(ollama_client_kwargs={"headers": headers})
+
+    assert first == second
+    assert hash(first) == hash(second)
+    assert second in {first}
+
+
+def _open_table_with_embedding_metadata(tmp_path, metadata):
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("text", pa.string()),
+            ("vector", pa.list_(pa.float32(), 2)),
+        ],
+        metadata={b"embedding_functions": metadata},
+    )
+    rows = pa.Table.from_pylist([{"id": 1, "text": "one", "vector": [0, 1]}], schema)
+    lance.write_dataset(rows, tmp_path / "example.lance")
+    return lancedb.connect(tmp_path).open_table("example")
+
+
+@pytest.mark.parametrize(
+    ("metadata", "detail"),
+    [
+        (b"", "expected UTF-8 JSON"),
+        (b"null", "expected a list"),
+        (b'{"name":"example"}', "expected a list"),
+        (b"[null]", "entry 0 must be an object"),
+        (b"[{}]", "entry 0 requires 'name' to be a str"),
+        (
+            b'[{"name":"example","source_column":"text","vector_column":"vector","model":[]}]',
+            "entry 0 requires 'model' to be a dict",
+        ),
+    ],
+)
+def test_malformed_embedding_metadata(tmp_path, metadata, detail):
+    table = _open_table_with_embedding_metadata(tmp_path, metadata)
+    error = f"Invalid embedding_functions metadata: {detail}"
+
+    assert table.count_rows() == 1
+    with pytest.raises(ValueError, match=error):
+        table.add([{"id": 2, "text": "two", "vector": [1, 0]}])
+    with pytest.raises(ValueError, match=error):
+        table.merge_insert("id").when_matched_update_all().execute(
+            [{"id": 1, "text": "updated", "vector": [1, 0]}]
+        )
+    with pytest.raises(ValueError, match=error):
+        table.update(where="id = 1", values={"text": "updated"})
+    with pytest.raises(ValueError, match=error):
+        _ = table.embedding_functions
+    assert table.to_arrow()["text"].to_pylist() == ["one"]
+
+
+def test_empty_object_embedding_metadata_preserves_precomputed_writes(tmp_path):
+    table = _open_table_with_embedding_metadata(tmp_path, b"{}")
+
+    assert table.embedding_functions == {}
+    table.add([{"id": 2, "text": "two", "vector": [1, 0]}])
+    table.merge_insert("id").when_matched_update_all().execute(
+        [{"id": 1, "text": "merged", "vector": [1, 1]}]
+    )
+    table.update(where="id = 2", values={"text": "updated"})
+
+    rows = table.to_arrow().sort_by("id").to_pylist()
+    assert rows == [
+        {"id": 1, "text": "merged", "vector": [1, 1]},
+        {"id": 2, "text": "updated", "vector": [1, 0]},
+    ]
+
+
+def test_embedding_metadata_requires_utf8():
+    with pytest.raises(
+        ValueError, match="Invalid embedding_functions metadata: expected UTF-8 JSON"
+    ):
+        get_registry().parse_functions({b"embedding_functions": bytes([255])})
+
+
+def test_unregistered_embedding_metadata_preserves_precomputed_writes(tmp_path):
+    metadata = json.dumps(
+        [
+            {
+                "name": "example-unregistered",
+                "source_column": "text",
+                "vector_column": "vector",
+                "model": {},
+            }
+        ]
+    ).encode()
+    table = _open_table_with_embedding_metadata(tmp_path, metadata)
+
+    table.add([{"id": 2, "text": "two", "vector": [1, 0]}])
+    assert table.count_rows() == 2
+    with pytest.raises(ValueError, match="'example-unregistered' is not registered"):
+        _ = table.embedding_functions
+    # The native writer surfaces errors from the embedding stream as RuntimeError.
+    with pytest.raises(RuntimeError, match="'example-unregistered' is not registered"):
+        table.add([{"id": 3, "text": "needs an embedding"}])
+    assert table.count_rows() == 2
 
 
 @pytest.fixture
@@ -130,6 +380,21 @@ async def test_async_overwrite_reuses_embedding_function(
     query = await reopened.search("newer", query_type="vector")
     result = await query.limit(1).to_list()
     assert result[0]["text"] == "newer"
+
+
+@pytest.mark.parametrize("reopen", [False, True], ids=["original", "reopened"])
+def test_staged_overwrite_reuses_embedding_function(tmp_db, overwrite_embedder, reopen):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = tmp_db.create_table("docs", [{"text": "old"}], schema=schema)
+
+    write = table.begin_write("overwrite")
+    worker = tmp_db.open_table("docs").open_write(write.id) if reopen else write
+    worker.add([{"text": "new"}])
+    write.commit()
+
+    reopened = tmp_db.open_table("docs")
+    assert reopened.to_arrow().to_pylist() == [{"text": "new", "vector": [1, 3]}]
+    assert reopened.schema.metadata == schema.metadata
 
 
 @pytest.mark.parametrize(
@@ -649,12 +914,82 @@ def test_instructor_ndims_uses_instruction():
         assert instructor.ndims() == 384
 
     model.encode.assert_called_once_with(
-        [[instructor.source_instruction, "foo"]],
+        ["foo"],
+        prompt=instructor.source_instruction,
         batch_size=instructor.batch_size,
         show_progress_bar=instructor.show_progress_bar,
         normalize_embeddings=instructor.normalize_embeddings,
-        device=instructor.device,
     )
+
+
+def _fake_instructor(monkeypatch):
+    from lancedb.embeddings import instructor as instructor_module
+
+    class FakeSentenceTransformer:
+        def __init__(self, name, device):
+            self.name = name
+            self.device = device
+            self.include_prompt = True
+            self.calls = []
+
+        def set_pooling_include_prompt(self, include_prompt):
+            self.include_prompt = include_prompt
+
+        def encode(self, texts, prompt, **kwargs):
+            self.calls.append((texts, prompt))
+            return np.array([[len(text)] for text in texts], dtype=float)
+
+    modules = {
+        "sentence_transformers": SimpleNamespace(
+            SentenceTransformer=FakeSentenceTransformer
+        ),
+        "torch": None,
+    }
+    monkeypatch.setattr(
+        instructor_module, "attempt_import_or_raise", lambda name, *_: modules[name]
+    )
+    return (
+        get_registry()
+        .get("instructor")
+        .create(
+            name="org/instructor-model",
+            source_instruction="Represent the document: ",
+            query_instruction="Represent the question: ",
+        )
+    )
+
+
+def test_instructor_passes_instruction_as_prompt(monkeypatch):
+    instructor = _fake_instructor(monkeypatch)
+
+    instructor.compute_source_embeddings(pa.array([" first", "second "]))
+    instructor.compute_query_embeddings("third")
+
+    model = instructor.get_model()
+    assert (model.name, model.device) == ("org/instructor-model", "cpu")
+    assert model.include_prompt is False
+    assert model.calls == [
+        (["first", "second"], "Represent the document: "),
+        (["third"], "Represent the question: "),
+    ]
+
+
+def test_instructor_accepts_instruction_text_pairs(monkeypatch):
+    instructor = _fake_instructor(monkeypatch)
+
+    embeddings = instructor.generate_embeddings(
+        [
+            ["Represent the question: ", "a"],
+            ["Represent the document: ", " bb"],
+            ["Represent the question: ", "ccc "],
+        ]
+    )
+
+    assert instructor.get_model().calls == [
+        (["a", "ccc"], "Represent the question: "),
+        (["bb"], "Represent the document: "),
+    ]
+    assert embeddings == [[1.0], [2.0], [3.0]]
 
 
 def test_embedding_function_variables():

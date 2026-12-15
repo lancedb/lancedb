@@ -3,6 +3,7 @@
 
 
 from typing import Union, List, TYPE_CHECKING
+import math
 import pyarrow as pa
 
 from collections import defaultdict
@@ -16,7 +17,8 @@ class RRFReranker(Reranker):
     """
     Rerank vector, full-text, or hybrid search results using Reciprocal Rank
     Fusion (RRF). Each list contributes `1 / (K + rank)` per row, with ranks
-    starting at 1. A single list keeps its input order.
+    starting at 1. When fusing lists, a repeated row ID contributes only
+    its first rank within each list. A single list keeps its input order.
 
     For vector reranking, run independent searches one query vector at a time.
     Multiple query vectors against a multivector column form one ranked list.
@@ -29,6 +31,11 @@ class RRFReranker(Reranker):
     return_score : str, default "relevance"
         Whether to return only "_relevance_score" or "all" scores
         including "_distance" and "_score".
+
+    Raises
+    ------
+    ValueError
+        If `K` is non-finite or not greater than 0.
 
     Examples
     --------
@@ -49,8 +56,8 @@ class RRFReranker(Reranker):
     """
 
     def __init__(self, K: int = 60, return_score="relevance"):
-        if K <= 0:
-            raise ValueError("K must be greater than 0")
+        if not math.isfinite(K) or not K > 0:
+            raise ValueError("K must be finite and greater than 0")
         super().__init__(return_score)
         self.K = K
 
@@ -80,14 +87,10 @@ class RRFReranker(Reranker):
         vector_results: pa.Table,
         fts_results: pa.Table,
     ):
-        vector_ids = vector_results["_rowid"].to_pylist() if vector_results else []
-        fts_ids = fts_results["_rowid"].to_pylist() if fts_results else []
         rrf_score_map = defaultdict(float)
-
-        # Calculate RRF score of each result
-        for ids in [vector_ids, fts_ids]:
-            for i, result_id in enumerate(ids, 1):
-                rrf_score_map[result_id] += 1 / (i + self.K)
+        for results in (vector_results, fts_results):
+            for rank, result_id in self._rank_fusion_ranks(results):
+                rrf_score_map[result_id] += 1 / (rank + self.K)
 
         # Sort the results based on RRF score. With return_score="all", a row found
         # by both searches must keep its `_distance` and its `_score`.
@@ -139,19 +142,17 @@ class RRFReranker(Reranker):
         # _rowid is required for RRF reranking
         if not all("_rowid" in result.column_names for result in vector_results):
             raise ValueError(
-                "'_rowid' is required for deduplication. \
-                    add _rowid to search results like this: \
-                    `search().with_row_id(True)`"
+                "'_rowid' is required for deduplication. "
+                "add _rowid to search results like this: "
+                "`search().with_row_id(True)`"
             )
-        if any(result["_rowid"].null_count for result in vector_results):
-            raise ValueError("'_rowid' must not contain nulls for rank fusion")
 
         # RRF ranks each result list on its own, so a document's rank is its
         # position within the list it came from, not within the concatenation.
         rrf_score_map = defaultdict(float)
         for result in vector_results:
-            for i, result_id in enumerate(result["_rowid"].to_pylist(), 1):
-                rrf_score_map[result_id] += 1 / (i + self.K)
+            for rank, result_id in self._rank_fusion_ranks(result):
+                rrf_score_map[result_id] += 1 / (rank + self.K)
 
         combined = pa.concat_tables(vector_results, **self._concat_tables_args)
         if deduplicate:
