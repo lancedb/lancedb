@@ -2319,6 +2319,25 @@ def _check_module_annotations(annotations: Mapping[str, Any]) -> None:
             )
 
 
+def _check_decorated_inputs(function, parameters, annotations) -> None:
+    # A callable decorator can advertise its wrapped function's annotations
+    # while the worker resolves strings in the decorator's own module.
+    from ._function_adapter import _annotation_is, _resolved_annotations
+
+    resolved = _resolved_annotations(function, parameters)
+    for parameter, actual in zip(parameters, resolved):
+        expected = annotations.get(parameter.name)
+        if any(
+            _annotation_is(expected, kind) != _annotation_is(actual, kind)
+            for kind in (pa.Array, pa.RecordBatch)
+        ):
+            raise TypeError(
+                "The worker cannot resolve the decorated Arrow input "
+                f"{parameter.name!r} consistently. Use pyarrow.Array or "
+                "pyarrow.RecordBatch directly instead of an alias."
+            )
+
+
 def _infer_signature(
     function: Callable[..., Any],
     input_schema: Optional[pa.Schema],
@@ -2338,6 +2357,8 @@ def _infer_signature(
 
     if module_entry:
         _check_module_annotations(annotations)
+        if hasattr(function, "__wrapped__"):
+            _check_decorated_inputs(function, parameters, annotations)
 
     def input_parameter(field):
         annotation = annotations.get(field.name)
@@ -3777,7 +3798,9 @@ class FunctionDefinition:
         explicitly with ``code=`` or supply them through the worker environment.
         Include every import the module needs. Packaging skips hidden directories
         and caches. Symlinks and unimportable Python paths in submitted files
-        are errors. For ``BlobReader``, ``BlobWriter``
+        are errors. For decorated batch inputs, use ``pyarrow.Array`` or
+        ``pyarrow.RecordBatch`` directly if the worker cannot resolve a
+        deferred alias in the decorator's module. For ``BlobReader``, ``BlobWriter``
         or ``Table`` annotations, use a thin ``@lancedb.function`` entry with
         ``code=`` instead.
 

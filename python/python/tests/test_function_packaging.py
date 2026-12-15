@@ -1519,7 +1519,39 @@ def test_module_entry_keeps_callable_decorator_state_private(helper_package):
     assert result.values.to_pylist() == [5]
 
 
-def test_module_entry_resolves_array_alias_in_wrapped_module(helper_package):
+def test_decorated_class_keeps_explicit_batch_signature(helper_package):
+    helper_package("fx_signature", {"__init__.py": "from inspect import signature"})
+    package = helper_package(
+        "fx_batch",
+        {
+            "__init__.py": """
+        import fx_signature
+        import pyarrow as arrow
+        from lancedb import function
+
+        @function(
+            code=[fx_signature],
+            input_schema=arrow.schema([arrow.field("value", arrow.int64(), False)]),
+            output_schema=arrow.int64(),
+        )
+        class BatchSize:
+            def __init__(self):
+                self.__wrapped__ = len
+                self.__signature__ = fx_signature.signature(self.__call__)
+
+            def __call__(self, value: 'arrow.Array') -> arrow.Array:
+                if isinstance(value, arrow.Array):
+                    return arrow.array([len(value)] * len(value))
+                return 1
+        """
+        },
+    )
+    result = package.BatchSize.dry_run(module_batch([2, 7]))
+    assert result.values is not None, result
+    assert result.values.to_pylist() == [2, 2]
+
+
+def test_module_entry_checks_decorated_arrow_inputs_before_shipping(helper_package):
     package = helper_package(
         "fx_arrays",
         {
@@ -1535,22 +1567,25 @@ def test_module_entry_resolves_array_alias_in_wrapped_module(helper_package):
         """,
             "__init__.py": """
         from __future__ import annotations
+        import pyarrow as pa
         from pyarrow import Array as Values
         from .decorators import Forward
 
         @Forward
-        def score(value: Values) -> Values:
+        def aliased(value: Values) -> Values:
+            return value.slice(0)
+
+        @Forward
+        def score(value: pa.Array) -> pa.Array:
             return value.slice(0)
         """,
         },
     )
     batch = module_batch([2, 7])
-    fn = FunctionDefinition.from_module(
-        package.score,
-        code=[package],
-        input_schema=batch.schema,
-        output_schema=pa.int64(),
-    )
+    options = dict(code=[package], input_schema=batch.schema, output_schema=pa.int64())
+    with pytest.raises(TypeError, match="worker.*value.*pyarrow.Array"):
+        FunctionDefinition.from_module(package.aliased, **options)
+    fn = FunctionDefinition.from_module(package.score, **options)
     result = fn.dry_run(batch)
     assert result.values is not None, result
     assert result.values.to_pylist() == [2, 7]
