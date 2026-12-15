@@ -2230,7 +2230,7 @@ pub struct FunctionQuarantineOptions {
     pub after_attempts: Option<f64>,
 }
 
-/// Snapshot and record limit for a producing-version listing.
+/// Table snapshot and stable row IDs to look up.
 #[napi(object)]
 #[derive(Default)]
 pub struct FunctionProvenanceOptions {
