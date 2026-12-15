@@ -6110,6 +6110,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_version_transaction_not_supported() {
+        let table = Table::new_with_handler("my_table", |_| -> http::Response<String> {
+            panic!("table.version_transaction must not send a remote request")
+        });
+
+        let error = table.version_transaction(1).await.unwrap_err();
+        assert!(
+            matches!(error, Error::NotSupported { .. }),
+            "expected NotSupported, got {error:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_version() {
         let table = Table::new_with_handler("my_table", |request| {
             assert_eq!(request.method(), "POST");

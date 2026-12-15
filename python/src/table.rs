@@ -34,6 +34,7 @@ use lancedb::table::{
     FieldMetadataUpdate, FtsToken as LanceDbFtsToken, FunctionRefreshPlanningConfig,
     FunctionRefreshPodResources, IndexRemapMode, NewColumnTransform, Ref, RefreshColumnOptions,
     StagedWrite as LanceDbStagedWrite, Table as LanceDbTable, TableDelta as LanceDbTableDelta,
+    Transaction as LanceDbTransaction,
 };
 use lancedb::tokenize as lancedb_tokenize;
 use pyo3::{
@@ -2125,6 +2126,28 @@ impl Table {
         })
     }
 
+    pub fn version_transaction(self_: PyRef<'_, Self>, version: u64) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let record = inner.version_transaction(version).await.infer_error()?;
+            Python::attach(|py| {
+                let output = PyDict::new(py);
+                output.set_item("version", record.version)?;
+                output.set_item(
+                    "timestamp",
+                    record.timestamp.timestamp_nanos_opt().unwrap_or_default(),
+                )?;
+                match record.transaction {
+                    Some(transaction) => {
+                        output.set_item("transaction", transaction_to_dict(py, transaction)?)?
+                    }
+                    None => output.set_item("transaction", py.None())?,
+                }
+                Ok(output.unbind())
+            })
+        })
+    }
+
     pub fn list_versions(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();
         future_into_py(self_.py(), async move {
@@ -3725,27 +3748,36 @@ impl TableDelta {
             Python::attach(|py| {
                 let output = PyList::empty(py);
                 for transaction in transactions {
-                    let item = PyDict::new(py);
-                    item.set_item("read_version", transaction.read_version)?;
-                    item.set_item("uuid", transaction.uuid)?;
-                    item.set_item("operation", transaction.operation.name())?;
-                    item.set_item("tag", transaction.tag)?;
-                    match transaction.transaction_properties {
-                        Some(properties) => {
-                            let py_properties = PyDict::new(py);
-                            for (key, value) in properties.iter() {
-                                py_properties.set_item(key, value)?;
-                            }
-                            item.set_item("transaction_properties", py_properties)?;
-                        }
-                        None => item.set_item("transaction_properties", py.None())?,
-                    }
-                    output.append(item)?;
+                    output.append(transaction_to_dict(py, transaction)?)?;
                 }
                 Ok(output.unbind())
             })
         })
     }
+}
+
+/// The Python dict shape shared by `TableDelta.list_transactions` and
+/// `Table.version_transaction`.
+fn transaction_to_dict(
+    py: Python<'_>,
+    transaction: LanceDbTransaction,
+) -> PyResult<Bound<'_, PyDict>> {
+    let item = PyDict::new(py);
+    item.set_item("read_version", transaction.read_version)?;
+    item.set_item("uuid", transaction.uuid)?;
+    item.set_item("operation", transaction.operation.name())?;
+    item.set_item("tag", transaction.tag)?;
+    match transaction.transaction_properties {
+        Some(properties) => {
+            let py_properties = PyDict::new(py);
+            for (key, value) in properties.iter() {
+                py_properties.set_item(key, value)?;
+            }
+            item.set_item("transaction_properties", py_properties)?;
+        }
+        None => item.set_item("transaction_properties", py.None())?,
+    }
+    Ok(item)
 }
 
 #[derive(FromPyObject)]

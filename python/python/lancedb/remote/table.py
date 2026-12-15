@@ -302,6 +302,14 @@ class RemoteTable(Table):
         async_delta = LOOP.run(self._table.delta(from_version, to_version))
         return TableDelta(async_delta._inner)
 
+    def version_transaction(self, version: int) -> Dict[str, Any]:
+        """Read the transaction that produced one version.
+
+        Reading version transactions is not supported by LanceDB Enterprise
+        tables; this raises ``NotImplementedError``.
+        """
+        return LOOP.run(self._table.version_transaction(version))
+
     def to_arrow(
         self,
         *,
