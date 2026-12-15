@@ -4709,6 +4709,65 @@ def test_merge(tmp_db: DBConnection, tmp_path):
     table.merge(other_dataset, left_on="id")
 
 
+def test_merge_with_lancemodel_schema(tmp_path):
+    pytest.importorskip("lance")
+    from lancedb.pydantic import LanceModel, Vector
+
+    class ExtraCols(LanceModel):
+        id: int
+        extra_vec: Vector(2)
+        tag: str | None = None
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "merge_model_schema",
+        [{"id": 0, "name": "a"}, {"id": 1, "name": "b"}],
+    )
+
+    # 1. list[dict] with LanceModel schema applies Vector(2) fixed-size-list type.
+    table.merge(
+        [
+            {"id": 0, "extra_vec": [1.0, 2.0], "tag": "first"},
+            {"id": 1, "extra_vec": [3.0, 4.0], "tag": None},
+        ],
+        left_on="id",
+        schema=ExtraCols,
+    )
+    assert table.schema.field("extra_vec").type == pa.list_(pa.float32(), 2)
+    merged = table.to_arrow()
+    assert merged["tag"].to_pylist() == ["first", None]
+    assert merged["extra_vec"].to_pylist() == [[1.0, 2.0], [3.0, 4.0]]
+
+    # 2. Iterator[pa.RecordBatch] with LanceModel schema also works.
+    class MoreCols(LanceModel):
+        id: int
+        score: float
+
+    batches = iter(
+        [
+            pa.record_batch(
+                {"id": pa.array([0, 1], pa.int64()), "score": [0.5, 1.5]},
+                schema=MoreCols.to_arrow_schema(),
+            )
+        ]
+    )
+    table.merge(batches, left_on="id", schema=MoreCols)
+    assert table.to_arrow()["score"].to_pylist() == [0.5, 1.5]
+
+    # 3. Merging another LanceTable with a LanceModel schema also works.
+    class NoteCols(LanceModel):
+        id: int
+        note: str
+
+    other = db.create_table(
+        "other_notes",
+        [{"id": 0, "note": "n0"}, {"id": 1, "note": "n1"}],
+        schema=NoteCols,
+    )
+    table.merge(other, left_on="id", schema=NoteCols)
+    assert table.to_arrow()["note"].to_pylist() == ["n0", "n1"]
+
+
 @pytest.mark.parametrize("storage_version", ["legacy", "stable"])
 def test_search_after_merge(tmp_path, storage_version):
     pytest.importorskip("lance")
