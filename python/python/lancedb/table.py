@@ -8421,6 +8421,8 @@ class LanceTable(Table):
         2  3  c  f
         """
         self._ensure_mutable()
+        if inspect.isclass(schema) and issubclass(schema, LanceModel):
+            schema = schema.to_arrow_schema()
         if isinstance(other_table, LanceTable):
             other_table = other_table.to_lance()
         else:
