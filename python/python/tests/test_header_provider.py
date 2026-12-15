@@ -33,6 +33,38 @@ class TestStaticHeaderProvider:
 
 
 class TestOAuthProvider:
+    @pytest.mark.parametrize("clock_adjustment", [-3600, 3600])
+    def test_refresh_ignores_wall_clock_adjustments(self, mocker, clock_adjustment):
+        clock = mocker.patch("lancedb.remote.header.time", autospec=True)
+        clock.time.return_value = 10_000
+        clock.monotonic.return_value = 100
+        fetched = []
+
+        def fetcher():
+            token = f"token{len(fetched) + 1}"
+            fetched.append(token)
+            return {"access_token": token, "expires_in": 120}
+
+        provider = OAuthProvider(fetcher, refresh_buffer_seconds=20)
+        assert provider.get_headers()["Authorization"] == "Bearer token1"
+
+        clock.time.return_value = 10_090 + clock_adjustment
+        clock.monotonic.return_value = 190
+        assert provider.get_headers()["Authorization"] == "Bearer token1"
+        assert fetched == ["token1"]
+
+        clock.time.return_value += 10
+        clock.monotonic.return_value = 200
+        assert provider.get_headers()["Authorization"] == "Bearer token2"
+
+        clock.time.return_value += 99
+        clock.monotonic.return_value = 299
+        assert provider.get_headers()["Authorization"] == "Bearer token2"
+        clock.time.return_value += 1
+        clock.monotonic.return_value = 300
+        assert provider.get_headers()["Authorization"] == "Bearer token3"
+        assert fetched == ["token1", "token2", "token3"]
+
     def test_init(self):
         """Test OAuthProvider initialization."""
 

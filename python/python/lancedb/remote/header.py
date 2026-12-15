@@ -142,7 +142,7 @@ class OAuthProvider(HeaderProvider):
                 # Set expiration if provided
                 expires_in = token_data.get("expires_in")
                 if expires_in is not None:
-                    self._token_expires_at = time.time() + expires_in
+                    self._token_expires_at = time.monotonic() + expires_in
                 else:
                     # Token doesn't expire or expiration unknown
                     self._token_expires_at = None
@@ -157,7 +157,7 @@ class OAuthProvider(HeaderProvider):
             return False
 
         # Refresh if we're within the buffer time of expiration
-        return time.time() >= (self._token_expires_at - self._refresh_buffer)
+        return time.monotonic() >= (self._token_expires_at - self._refresh_buffer)
 
     def get_headers(self) -> Dict[str, str]:
         """Get OAuth headers, refreshing token if needed.
