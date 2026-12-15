@@ -251,14 +251,17 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
         """
         if self.base_url is not None:
             return self._embed_v2(texts, "search_document")
+        texts = list(texts)
+        if not texts:
+            return []
+
         self._init_client()
         client = CohereEmbeddingFunction.client
-        texts = list(texts)
         # Releases that batch on their own get the full input, which keeps their
         # concurrent requests. For the others, send one chunk per call.
         batch_size = MAX_BATCH_SIZE
         if _sdk_batches_embed(client):
-            batch_size = max(len(texts), 1)
+            batch_size = len(texts)
 
         embeddings = []
         for i in range(0, len(texts), batch_size):
