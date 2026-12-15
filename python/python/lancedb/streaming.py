@@ -438,14 +438,16 @@ def _is_compaction_only_version_advance(
     table, saved_version: int, current_version: int
 ) -> bool:
     """Return True if every version in (saved_version, current_version] on an
-    Embedded LanceTable is a non-data-mutating maintenance operation (compaction,
-    index creation, or fragment reservation).
+    Embedded, non-``memory://`` LanceTable is a non-data-mutating maintenance
+    operation (compaction, index creation, or fragment reservation).
 
     Each version's operation is read with ``Table.version_transaction``. A
     version with no recorded transaction, or one that cannot be read, counts
     as a data change.
     """
     if not isinstance(table, LanceTable) or current_version <= saved_version:
+        return False
+    if _is_memory_table(table):
         return False
     try:
         version_meta = {

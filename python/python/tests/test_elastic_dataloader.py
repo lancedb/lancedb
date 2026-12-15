@@ -6344,11 +6344,9 @@ def test_checkpoint_generation_is_stable_across_reopen(tmp_path):
         assert [row["id"] for row in target] == list(range(3, 16))
 
 
-@pytest.mark.parametrize("backend", ["local", "memory"])
-def test_checkpoint_resumes_after_compaction_without_pylance(tmp_path, backend):
+def test_checkpoint_resumes_after_compaction_without_pylance(tmp_path):
     """Compaction between save and resume is maintenance, not a data change."""
-    db = lancedb.connect(tmp_path if backend == "local" else "memory://")
-    table = _two_fragment_table(db)
+    table = _two_fragment_table(lancedb.connect(tmp_path))
     options = dict(num_splits=4, shuffle_seed=SHUFFLE_SEED)
     with _without_pylance():
         checkpoint = _checkpoint_after(StreamingDataset(table, **options), 4)
@@ -6366,6 +6364,18 @@ def test_checkpoint_resumes_after_compaction_without_pylance(tmp_path, backend):
         resumed = StreamingDataset(table, **options)
         assert resumed.state_dict()["table_version"] == table.version
         resumed.load_state_dict(checkpoint)  # must not raise
+
+
+def test_checkpoint_rejects_compaction_on_memory_table():
+    """Compaction on a memory:// table still counts as a data change."""
+    table = _two_fragment_table(lancedb.connect("memory://"))
+    options = dict(num_splits=1, shuffle=False)
+    checkpoint = _checkpoint_after(StreamingDataset(table, **options), 2)
+    table.optimize()
+    assert table.version > checkpoint["table_version"]
+    target = StreamingDataset(table, **options)
+    with pytest.raises(ValueError, match="table_version mismatch"):
+        target.load_state_dict(checkpoint)
 
 
 @pytest.mark.parametrize("backend", ["local", "memory"])
@@ -6452,10 +6462,9 @@ def test_checkpoint_with_timestamp_generation_still_resumes(tmp_path, compacted)
     options = dict(num_splits=1, shuffle=False)
     checkpoint = _checkpoint_after(StreamingDataset(table, **options), 2)
     assert checkpoint["table_generation"].startswith("tx:2:")
-    legacy = dict(
-        checkpoint,
-        table_generation=streaming._timestamp_generation_for_version(table, 2),
-    )
+    entry = next(v for v in table.list_versions() if v["version"] == 2)
+    legacy_ts = int(round(entry["timestamp"].timestamp() * 1_000_000))
+    legacy = dict(checkpoint, table_generation=f"ts:2:{legacy_ts}")
     assert legacy["table_generation"].startswith("ts:2:")
     if compacted:
         table.optimize()
