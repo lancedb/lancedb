@@ -50,7 +50,7 @@ from lancedb.query import (
     Query,
 )
 from lancedb.index import BTree
-from lancedb.remote import ClientConfig
+from lancedb.remote import ClientConfig, TimeoutConfig
 from lancedb.remote.errors import (
     AlreadyExistsError,
     ConflictError,
@@ -6098,6 +6098,73 @@ def test_create_client():
 
     with pytest.warns(DeprecationWarning):
         lancedb.connect(**mandatory_args, request_thread_pool=10)
+
+    none_timeout_config = ClientConfig(timeout_config=None)
+    with pytest.warns(DeprecationWarning):
+        db = lancedb.connect(
+            **mandatory_args,
+            client_config=none_timeout_config,
+            connection_timeout=5,
+            read_timeout=10,
+        )
+    assert db.client_config is not none_timeout_config
+    assert none_timeout_config.timeout_config is None
+    assert db.client_config.timeout_config is not None
+    assert db.client_config.timeout_config.connect_timeout == timedelta(seconds=5)
+    assert db.client_config.timeout_config.read_timeout == timedelta(seconds=10)
+
+    with pytest.warns(DeprecationWarning):
+        db = lancedb.connect(
+            **mandatory_args,
+            client_config={"timeout_config": None},
+            read_timeout=12,
+        )
+    assert db.client_config.timeout_config is not None
+    assert db.client_config.timeout_config.read_timeout == timedelta(seconds=12)
+
+    shared_config = ClientConfig(
+        timeout_config=TimeoutConfig(
+            timeout=timedelta(seconds=60),
+            connect_timeout=timedelta(seconds=30),
+        )
+    )
+    with pytest.warns(DeprecationWarning):
+        db = lancedb.connect(
+            **mandatory_args,
+            client_config=shared_config,
+            connection_timeout=7,
+        )
+    assert db.client_config is not shared_config
+    assert db.client_config.timeout_config is not shared_config.timeout_config
+    assert db.client_config.timeout_config.timeout == timedelta(seconds=60)
+    assert db.client_config.timeout_config.connect_timeout == timedelta(seconds=7)
+    assert shared_config.timeout_config.connect_timeout == timedelta(seconds=30)
+
+    catalog_args = {
+        "uri": "db://test",
+        "api_key": "sk_localtest",
+        "host_override": "http://127.0.0.1:1",
+    }
+    catalog_none_config = ClientConfig(timeout_config=None)
+    with pytest.warns(DeprecationWarning):
+        lancedb.connect_catalog(
+            **catalog_args,
+            client_config=catalog_none_config,
+            connection_timeout=5,
+            read_timeout=10,
+        )
+    assert catalog_none_config.timeout_config is None
+
+    catalog_shared_config = ClientConfig(
+        timeout_config=TimeoutConfig(connect_timeout=timedelta(seconds=30))
+    )
+    with pytest.warns(DeprecationWarning):
+        lancedb.connect_catalog(
+            **catalog_args,
+            client_config=catalog_shared_config,
+            connection_timeout=7,
+        )
+    assert catalog_shared_config.timeout_config.connect_timeout == timedelta(seconds=30)
 
 
 @pytest.mark.asyncio
