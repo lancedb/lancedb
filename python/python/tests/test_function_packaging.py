@@ -1440,6 +1440,194 @@ def test_vendored_package_resources_survive_an_isolated_import(
     )
 
 
+def module_batch(values, name="value"):
+    array = pa.array(values)
+    schema = pa.schema([pa.field(name, array.type, nullable=False)])
+    return pa.record_batch([array], schema=schema)
+
+
+def test_module_entry_runs_authored_decorator_and_preserves_traceback(helper_package):
+    source = textwrap.dedent("""\
+        from functools import wraps
+
+        def increment(fn):
+            @wraps(fn)
+            def wrapped(*args, **kwargs):
+                return fn(*args, **kwargs) + 1
+            return wrapped
+
+        # Keep this comment and blank line in the shipped source.
+
+        @increment
+        def score(value: int) -> int:
+            if value < 0:
+                raise ValueError("negative input")
+            return 2 * value
+    """)
+    package = helper_package(
+        "fx_scoring",
+        {
+            "__init__.py": "from . import scoring",
+            "scoring.py": source,
+        },
+    )
+    score = package.scoring.score
+    fn = FunctionDefinition.from_module(score, code=[package])
+    request = fn.registration_request
+    assert request.name == "score"
+    assert request.artifact.entrypoint == "entry"
+    assert bundle_files(fn)["user_function.py"] == (
+        "from fx_scoring.scoring import score as entry\n"
+    )
+    assert bundle_files(fn)["fx_scoring/scoring.py"] == source
+    assert fn(2) == 5
+    result = fn.dry_run(module_batch([2, -1]), error_policy="skip")
+    assert result.values is not None, result
+    assert result.values.to_pylist() == [5, None]
+    (error,) = result.row_errors
+    line = next(i for i, text in enumerate(source.splitlines(), 1) if "raise" in text)
+    assert f'scoring.py", line {line}, in score' in error.traceback
+    with pytest.raises(TypeError, match="decorated wrappers"):
+        function(score)
+
+
+def test_module_entry_requires_object_identity_or_explicit_export(helper_package):
+    module = helper_package(
+        "fx_exports",
+        {
+            "__init__.py": """
+        def build(offset):
+            def score(value: int) -> int:
+                return value + offset
+            return score
+
+        score = build(1)
+        other = build(10)
+    """
+        },
+    )
+    with pytest.raises(ValueError, match="from_module.*attr"):
+        FunctionDefinition.from_module(module.other, code=[module])
+    fn = FunctionDefinition.from_module(module, "other", code=[module])
+    assert fn.registration_request.name == "other"
+    result = fn.dry_run(module_batch([2]))
+    assert result.values is not None, result
+    assert result.values.to_pylist() == [12]
+    assert set(bundle_files(FunctionDefinition.from_module(module.score))) == {
+        "user_function.py"
+    }
+
+
+def test_module_entry_imports_installed_wheel_without_bundling_it():
+    from packaging.utils import is_normalized_name
+
+    fn = FunctionDefinition.from_module(is_normalized_name, pip=["packaging>=24"])
+    assert fn.registration_request.runtime.environment.packages == ("packaging>=24",)
+    assert bundle_files(fn) == {
+        "user_function.py": "from packaging.utils import is_normalized_name as entry\n"
+    }
+    result = fn.dry_run(module_batch(["my-package", "My_Package"], name="name"))
+    assert result.values is not None, result
+    assert result.values.to_pylist() == [True, False]
+
+
+def test_module_entry_class_and_cached_call(helper_package):
+    module = helper_package(
+        "fx_model",
+        {
+            "__init__.py": """
+        from functools import cache
+
+        class Scale:
+            def __init__(self, factor: int):
+                self.factor = factor
+
+            @cache
+            def __call__(self, value: int) -> int:
+                return self.factor * value
+    """
+        },
+    )
+    fn = FunctionDefinition.from_module(module.Scale, name="scale", code=[module])
+    assert fn.registration_request.name == "scale"
+    assert fn(3)(4) == 12
+    result = fn.dry_run(module_batch([4]), init={"factor": 3})
+    assert result.values is not None, result
+    assert result.values.to_pylist() == [12]
+
+
+@pytest.mark.parametrize("wrapper", ["async def wrapped(value)", "def wrapped()"])
+def test_module_entry_checks_actual_wrapper(helper_package, wrapper):
+    module = helper_package(
+        "fx_bad_wrapper",
+        {
+            "__init__.py": f"""
+        from functools import wraps
+        def score(value: int) -> int:
+            return value
+        @wraps(score)
+        {wrapper}:
+            return 1
+    """
+        },
+    )
+    with pytest.raises(TypeError, match="synchronous|declared parameters"):
+        FunctionDefinition.from_module(module, "wrapped", code=[module])
+
+
+@pytest.mark.parametrize("bad_name", ["not-valid.py", "bad-dir/helper.py", "class.py"])
+def test_module_entry_rejects_unshippable_source(helper_package, bad_name):
+    module = helper_package(
+        "fx_invalid",
+        {
+            "__init__.py": "def score(value: int) -> int: return value",
+            bad_name: "",
+        },
+    )
+    with pytest.raises(ValueError, match="cannot ship") as exc:
+        FunctionDefinition.from_module(module.score, code=[module])
+    assert bad_name in str(exc.value)
+
+
+def test_module_entry_rejects_symlink(helper_package, tmp_path):
+    module = helper_package(
+        "fx_link",
+        {
+            "__init__.py": "def score(value: int) -> int: return value",
+        },
+    )
+    (tmp_path / "fx_link/alias.py").symlink_to("__init__.py")
+    with pytest.raises(ValueError, match="symlink.*alias.py"):
+        FunctionDefinition.from_module(module.score, code=[module])
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        "def score(value: BlobReader | None) -> int: ...",
+        "def score(value: BlobWriter) -> int: ...",
+        "def score(value: Table[int]) -> int: ...",
+        "def score(value: int) -> BlobWriter: ...",
+        "def score(value: int) -> Table[int]: yield value",
+        "class score:\n    def __init__(self, data: BlobReader): ...\n"
+        "    def __call__(self, value: int) -> int: ...",
+    ],
+)
+def test_module_entry_rejects_worker_only_types(helper_package, definition):
+    module = helper_package(
+        "fx_runtime",
+        {
+            "__init__.py": (
+                "from __future__ import annotations\n"
+                "from lancedb.functions import BlobReader, BlobWriter, Table\n"
+                + definition
+            )
+        },
+    )
+    with pytest.raises(TypeError, match="@lancedb.function.*code="):
+        FunctionDefinition.from_module(module.score, code=[module])
+
+
 def test_code_packages_ship_as_a_bundle_and_version_with_their_source(
     tmp_path, helper_package
 ):
