@@ -41,6 +41,7 @@ import {
   vectorFromArray as badVectorFromArray,
   makeBuilder,
   makeData,
+  tableFromIPC,
 } from "apache-arrow";
 import { Buffers } from "apache-arrow/data";
 import { isLargeList, typedArrayToArrowType } from "./arrow_type";
@@ -56,7 +57,7 @@ import {
   getRegistry,
   parseEmbeddingMetadata,
 } from "./embedding/registry";
-import { validateArrowExtensionSchemas } from "./native";
+import { castEmbeddingColumn, validateArrowExtensionSchemas } from "./native";
 import {
   sanitizeField,
   sanitizeSchema,
@@ -1909,14 +1910,30 @@ function makeVector(
   }
 }
 
+/** Cast supplied vectors with Arrow's strict write semantics before merging. */
+function castSuppliedVectors(
+  supplied: Vector,
+  type: FixedSizeList,
+  column: string,
+): Vector {
+  checkFixedSizeListLengths(Array.from(supplied), type.listSize, column);
+  const input = new ArrowTable({ [column]: supplied });
+  const target = new ArrowTable(new Schema([new Field(column, type, true)]));
+  const ipc = (table: ArrowTable) =>
+    bufferView(RecordBatchFileWriter.writeAll(table).toUint8Array(true));
+  return tableFromIPC(castEmbeddingColumn(ipc(input), ipc(target))).getChild(
+    column,
+  )!;
+}
+
 /** Compute embeddings only for rows that lack a vector. */
 async function embedMissingRows<T>(
   source: Vector,
   existing: Vector | undefined,
   embedding: EmbeddingFunction<T>,
-  destinationType?: FixedSizeList,
+  destination?: { type: FixedSizeList; column: string },
 ) {
-  const supplied =
+  let supplied =
     existing !== undefined && existing.nullCount < existing.length
       ? existing
       : undefined;
@@ -1924,7 +1941,7 @@ async function embedMissingRows<T>(
   if (
     suppliedType !== undefined &&
     !isFixedSizeList(suppliedType) &&
-    !(destinationType && (isList(suppliedType) || isLargeList(suppliedType)))
+    !(destination && (isList(suppliedType) || isLargeList(suppliedType)))
   ) {
     throw new Error(
       "Expected FixedSizeList as datatype for vector field, instead got: " +
@@ -1932,8 +1949,19 @@ async function embedMissingRows<T>(
     );
   }
 
+  if (
+    supplied !== undefined &&
+    destination !== undefined &&
+    !arrowUtil.compareTypes(destination.type, supplied.type)
+  ) {
+    supplied = castSuppliedVectors(
+      supplied,
+      destination.type,
+      destination.column,
+    );
+  }
   const vectorType =
-    destinationType ??
+    destination?.type ??
     (isFixedSizeList(suppliedType) ? suppliedType : undefined);
   let inputs: T[];
   if (supplied !== undefined) {
@@ -2007,7 +2035,7 @@ async function applyEmbeddingsFromMetadata(
       existingColumn,
       embedding,
       useDestinationVectorType && isFixedSizeList(schemaType)
-        ? schemaType
+        ? { type: schemaType, column: vectorColumn }
         : undefined,
     );
     const destType = vectorType ?? schemaType;

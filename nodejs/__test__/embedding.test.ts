@@ -22,12 +22,14 @@ import {
   Float32,
   Float64,
   Int32,
+  Int64,
   LargeBinary,
   List,
   Schema,
   Struct,
   Table,
   TimestampMicrosecond,
+  Uint8,
   Utf8,
   convertToTable,
   fromDataToBuffer,
@@ -459,6 +461,83 @@ describe("embedding functions", () => {
           ),
         ).rejects.toThrow("Expected a vector of length 2 for column 'vector'");
         expect(await table.countRows()).toBe(3);
+      }
+    },
+  );
+
+  it.each([
+    { operation: "add", overflow: false },
+    { operation: "mergeInsert", overflow: false },
+    { operation: "add", overflow: true },
+    { operation: "mergeInsert", overflow: true },
+  ])(
+    "applies strict casts to cached Arrow vectors on $operation (overflow=$overflow)",
+    async ({ operation, overflow }) => {
+      @register()
+      class FixedEmbedding extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+
+        embeddingDataType() {
+          return new Float32();
+        }
+
+        async computeSourceEmbeddings(texts: string[]) {
+          return texts.map(() => [1, 2]);
+        }
+      }
+      const func = new FixedEmbedding();
+      const field = (type: DataType) => new Field("item", type, true);
+      const schema = LanceSchema({
+        id: new Int32(),
+        text: func.sourceField(new Utf8()),
+        vector: func.vectorField(
+          new FixedSizeList(2, field(overflow ? new Uint8() : new Float32())),
+        ),
+      });
+      const inputSchema = new Schema([
+        new Field("id", new Int32()),
+        new Field("text", new Utf8()),
+        new Field(
+          "vector",
+          new List(field(overflow ? new Int32() : new Int64())),
+          true,
+        ),
+      ]);
+      const input = makeArrowTable(
+        [
+          {
+            id: 0,
+            text: "outside the slice",
+            vector: overflow ? [9, 8] : [9n, 8n],
+          },
+          { id: 1, text: "cached", vector: overflow ? [256, -1] : [4n, 1n] },
+          { id: 2, text: "embed", vector: null },
+        ],
+        { schema: inputSchema },
+      ).slice(1);
+
+      const db = await connect(tmpDir.name);
+      const table = await db.createEmptyTable("strict_cast", schema);
+      const write =
+        operation === "mergeInsert"
+          ? table.mergeInsert("id").whenNotMatchedInsertAll().execute(input)
+          : table.add(input);
+      if (overflow) {
+        await expect(write).rejects.toThrow("Failed to cast supplied vectors");
+        expect(await table.countRows()).toBe(0);
+      } else {
+        await write;
+        const rows = await table.query().toArray();
+        expect(
+          rows
+            .sort((a, b) => a.id - b.id)
+            .map(({ vector }) => Array.from(vector)),
+        ).toEqual([
+          [4, 1],
+          [1, 2],
+        ]);
       }
     },
   );
