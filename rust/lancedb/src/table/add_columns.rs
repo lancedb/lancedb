@@ -68,9 +68,10 @@ impl AddColumnsBuilder {
     /// [`computed`](Self::computed) columns: LanceDB Embedded commits all of
     /// them in one version, or none. At most one transform may compute values;
     /// the rest must be [`NewColumnTransform::AllNulls`]. A `Stream` or
-    /// `Reader` transform cannot be combined with other columns. Every
-    /// expression is planned against the table as it is before the call, so it
-    /// cannot read a column the same call adds.
+    /// `Reader` transform cannot be combined with other columns. A transform's
+    /// expressions are planned against the table as it is before the call, so
+    /// they cannot read a column the same call adds. A second call does not
+    /// replace the first transform: start a new builder to change it.
     ///
     /// ```
     /// # use std::sync::Arc;
@@ -822,6 +823,53 @@ mod tests {
             .execute()
             .await
             .unwrap_err();
+        assert_eq!(table.version().await.unwrap(), version);
+        assert_eq!(table.schema().await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn a_failure_on_a_later_fragment_removes_staged_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let batch = record_batch!(("x", Int32, [1, 2, 3]), ("y", Int32, [10, 20, 30])).unwrap();
+        let table = conn.create_table("staged", batch).execute().await.unwrap();
+        let more = record_batch!(("x", Int32, [4]), ("y", Int32, [40])).unwrap();
+        table.add(more).execute().await.unwrap();
+        let data_files = || {
+            walkdir::WalkDir::new(dir.path())
+                .into_iter()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "lance"))
+                .count()
+        };
+        let (files, version) = (data_files(), table.version().await.unwrap());
+        let before = table.schema().await.unwrap();
+
+        let NewColumnTransform::BatchUDF(doubled) = doubled_udf() else {
+            unreachable!()
+        };
+        let fails_on_second_fragment = NewColumnTransform::BatchUDF(BatchUDF {
+            mapper: Box::new(move |batch: &RecordBatch| {
+                let x = batch["x"].as_any().downcast_ref::<Int32Array>().unwrap();
+                if x.iter().any(|v| v == Some(4)) {
+                    return Err(lance::Error::invalid_input("no value for 4"));
+                }
+                (doubled.mapper)(batch)
+            }),
+            output_schema: doubled.output_schema,
+            result_checkpoint: None,
+        });
+        table
+            .add_columns()
+            .transform(fails_on_second_fragment)
+            .transform(blank_column())
+            .execute()
+            .await
+            .unwrap_err();
+        assert_eq!(data_files(), files);
         assert_eq!(table.version().await.unwrap(), version);
         assert_eq!(table.schema().await.unwrap(), before);
     }
