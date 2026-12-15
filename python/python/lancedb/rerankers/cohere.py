@@ -11,6 +11,7 @@ import pyarrow as pa
 
 from ..util import attempt_import_or_raise
 from .base import Reranker
+from .util import validate_document_indices
 
 
 class CohereReranker(Reranker):
@@ -92,6 +93,7 @@ class CohereReranker(Reranker):
         indices, scores = list(
             zip(*[(result.index, result.relevance_score) for result in results])
         )  # tuples
+        validate_document_indices(indices, len(result_set))
         result_set = result_set.take(list(indices))
         # add the scores
         result_set = result_set.append_column(
