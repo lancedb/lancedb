@@ -792,6 +792,44 @@ class TestExtendedTypeIntegration:
         assert result.num_rows == 1
         assert result["binary"][0].as_py() == b"\x01"
 
+    @pytest.mark.parametrize(
+        "value",
+        [
+            -(2**63) - 1,
+            2**64,
+            10**400,
+            -(10**400),
+        ],
+    )
+    def test_out_of_range_int_literal_raises_overflow(self, value):
+        """Out-of-range ints must raise OverflowError instead of coercing to f64."""
+        with pytest.raises(OverflowError, match="64-bit integer range"):
+            lit(value)
+        with pytest.raises(OverflowError, match="64-bit integer range"):
+            _ = col("id") == value
+
+    def test_64bit_int_boundary_literals(self, tmp_path):
+        """Exact i64::MIN, i64::MAX, and u64::MAX boundaries remain accepted."""
+        db = lancedb.connect(str(tmp_path / "int_boundaries"))
+        signed = db.create_table(
+            "signed",
+            pa.table({"id": pa.array([-(2**63), 0, 2**63 - 1], type=pa.int64())}),
+        )
+        assert signed.search().where(col("id") == lit(-(2**63))).to_list() == [
+            {"id": -(2**63)}
+        ]
+        assert signed.search().where(col("id") == lit(2**63 - 1)).to_list() == [
+            {"id": 2**63 - 1}
+        ]
+
+        unsigned = db.create_table(
+            "unsigned",
+            pa.table({"id": pa.array([0, 2**63, 2**64 - 1], type=pa.uint64())}),
+        )
+        assert unsigned.search().where(col("id") == lit(2**64 - 1)).to_list() == [
+            {"id": 2**64 - 1}
+        ]
+
 
 # ── bytes / binary column integration tests ───────────────────────────────────
 
