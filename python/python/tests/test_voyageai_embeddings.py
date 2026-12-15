@@ -341,3 +341,32 @@ def test_multimodal_source_embeddings_accept_ndarray():
 
     with pytest.raises(ValueError, match="str, bytes, Path or Image"):
         func.compute_source_embeddings(np.array([["first"], ["second"]]))
+
+
+@pytest.mark.parametrize("count", [1, 3])
+@pytest.mark.parametrize("multimodal", [False, True])
+def test_voyageai_checks_each_response_before_combining_batches(
+    monkeypatch, count, multimodal
+):
+    from lancedb.embeddings import voyageai
+
+    monkeypatch.setattr(voyageai, "BATCH_SIZE", 2)
+    client = MagicMock()
+    monkeypatch.setattr(voyageai.VoyageAIEmbeddingFunction, "client", client)
+    if multimodal:
+        pytest.importorskip("PIL.Image")
+        model = "voyage-multimodal-3"
+        inputs = ["https://example.com/image.jpg"] * 3
+        request = client.multimodal_embed
+    else:
+        model = "voyage-3"
+        inputs = ["one", "two", "three"]
+        client.tokenize.return_value = [[1], [2], [3]]
+        request = client.embed
+    request.return_value.embeddings = [[0.5]] * count
+    func = get_registry().get("voyageai").create(name=model)
+    with pytest.raises(
+        ValueError, match=f"VoyageAI returned {count} embeddings for 2 inputs"
+    ):
+        func.compute_source_embeddings(inputs)
+    request.assert_called_once()
