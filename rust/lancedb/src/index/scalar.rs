@@ -321,6 +321,22 @@ pub use lance_index::scalar::inverted::query::*;
 /// or `CombinedFieldsQuery` (in the same order). An empty `columns` returns `query`
 /// unchanged.
 ///
+/// ```
+/// use lancedb::index::scalar::{FtsQuery, MatchQuery, apply_fts_query_columns};
+///
+/// // An unbound query is bound to the given column.
+/// let query: FtsQuery = MatchQuery::new("apple".to_string()).into();
+/// let bound = apply_fts_query_columns(query, &["title".to_string()])?;
+/// let expected: FtsQuery = MatchQuery::new("apple".to_string())
+///     .with_column(Some("title".to_string()))
+///     .into();
+/// assert_eq!(bound, expected);
+///
+/// // A query that already names another column is rejected.
+/// assert!(apply_fts_query_columns(bound, &["body".to_string()]).is_err());
+/// # Ok::<(), lancedb::Error>(())
+/// ```
+///
 /// # Errors
 ///
 /// Returns [`crate::Error::InvalidInput`] when `columns` conflict with the query's own columns,
