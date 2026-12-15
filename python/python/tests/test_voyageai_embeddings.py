@@ -324,3 +324,20 @@ def test_linked_media_source_embeddings_are_batched(url, expected_batch_sizes):
 
     assert _batch_sizes(client) == expected_batch_sizes
     assert len(embeddings) == 100
+
+
+def test_multimodal_source_embeddings_accept_ndarray():
+    pytest.importorskip("PIL.Image")
+    client = _multimodal_client()
+    client.tokenize.side_effect = lambda texts, model: [[1] for _ in texts]
+    func = get_registry().get("voyageai").create(name="voyage-multimodal-3")
+
+    text_embeddings = func.compute_source_embeddings(np.array(["first", "second"]))
+    assert text_embeddings == [[0.0], [1.0]]
+
+    image_bytes = np.array([_png(16, 16), _png(16, 16)])
+    image_embeddings = func.compute_source_embeddings(image_bytes)
+    assert image_embeddings == [[2.0], [3.0]]
+
+    with pytest.raises(ValueError, match="str, bytes, Path or Image"):
+        func.compute_source_embeddings(np.array([["first"], ["second"]]))
