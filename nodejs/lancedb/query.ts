@@ -1698,7 +1698,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
       // Observe the promise as soon as it is accepted. The existing native
       // query may still be pending, and delaying observation until it resolves
       // can otherwise surface a fast rejection as unhandled.
-      const settledVector = vector.then(
+      const settledVector = Promise.resolve(vector).then(
         (value) => ({ status: "fulfilled" as const, value }),
         (reason) => ({ status: "rejected" as const, reason }),
       );
@@ -2102,7 +2102,9 @@ export class Query extends StandardQueryBase<NativeQuery> {
       vectorQuery = new VectorQuery(nativeQuery, this.blobContext);
     } else if (utilTypes.isPromise(vector)) {
       vectorQuery = new VectorQuery(
-        vector.then((resolvedVector) => nearestToNative(inner, resolvedVector)),
+        Promise.resolve(vector).then((resolvedVector) =>
+          nearestToNative(inner, resolvedVector),
+        ),
         this.blobContext,
       );
     } else {

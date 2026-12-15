@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import * as vm from "node:vm";
 import * as tmp from "tmp";
 
 import {
@@ -309,6 +310,21 @@ describe("vectorSearch with promised additional vectors", () => {
     expect(firstPromised).toHaveLength(2);
     expect(
       firstPromised.map(({ query_index, label }) => [query_index, label]),
+    ).toEqual(
+      expect.arrayContaining([
+        [0, "first"],
+        [1, "second"],
+      ]),
+    );
+
+    const foreignPromise = vm.runInNewContext("Promise.resolve([1, 2])");
+    const foreignResults = await table
+      .vectorSearch([foreignPromise, [3, 4]])
+      .limit(1)
+      .toArray();
+    expect(foreignResults).toHaveLength(2);
+    expect(
+      foreignResults.map(({ query_index, label }) => [query_index, label]),
     ).toEqual(
       expect.arrayContaining([
         [0, "first"],
