@@ -1087,6 +1087,25 @@ def test_instructor_accepts_instruction_text_pairs(monkeypatch):
     assert embeddings == [[1.0], [2.0], [3.0]]
 
 
+def test_instructor_skips_null_source_texts(monkeypatch):
+    instructor = _fake_instructor(monkeypatch)
+
+    embeddings = instructor.compute_source_embeddings(
+        pa.array([" first", None, "second "])
+    )
+
+    assert instructor.get_model().calls == [
+        (["first", "second"], "Represent the document: "),
+    ]
+    assert embeddings == [[5.0], None, [6.0]]
+
+    all_null = instructor.compute_source_embeddings(
+        pa.array([None, None], type=pa.string())
+    )
+    assert all_null == [None, None]
+    assert len(instructor.get_model().calls) == 1
+
+
 def test_embedding_function_variables():
     @register("variable-testing")
     class VariableTestingFunction(TextEmbeddingFunction):
