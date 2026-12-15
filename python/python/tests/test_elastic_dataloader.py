@@ -6405,6 +6405,50 @@ def test_checkpoint_rejects_compaction_followed_by_append(tmp_path):
         target.load_state_dict(checkpoint)
 
 
+@pytest.mark.parametrize("pylance_installed", [True, False])
+@pytest.mark.parametrize("row_filter", ["_rowid % 2 = 0", "_rowaddr % 2 = 0"])
+def test_checkpoint_rejects_compaction_with_physical_row_id_filter(
+    tmp_path, row_filter, pylance_installed
+):
+    """A filter on physical row ids can select other rows after compaction.
+
+    Fragments [0, 1, 2] and [3, 4] select ids [0, 2, 3] (offsets restart per
+    fragment); compacted into one fragment the same filter selects [0, 2, 4],
+    so resuming after two rows would yield 4 and silently skip 3.
+    """
+    table = lancedb.connect(tmp_path).create_table("items", pa.table({"id": [0, 1, 2]}))
+    table.add(pa.table({"id": [3, 4]}))
+    options = dict(num_splits=1, shuffle=False, filter=row_filter)
+
+    def pylance():
+        return contextlib.nullcontext() if pylance_installed else _without_pylance()
+
+    with pylance():
+        assert [row["id"] for row in StreamingDataset(table, **options)] == [0, 2, 3]
+        checkpoint = _checkpoint_after(StreamingDataset(table, **options), 2)
+    table.optimize()
+    assert table.version > checkpoint["table_version"]
+    with pylance():
+        target = StreamingDataset(table, **options)
+        with pytest.raises(ValueError, match="table_version mismatch"):
+            target.load_state_dict(checkpoint)
+
+
+def test_checkpoint_resumes_after_compaction_with_column_filter(tmp_path):
+    """A filter on ordinary columns still resumes across compaction."""
+    table = lancedb.connect(tmp_path).create_table("items", pa.table({"id": [0, 1, 2]}))
+    table.add(pa.table({"id": [3, 4]}))
+    options = dict(num_splits=1, shuffle=False, filter="id % 2 = 0")
+    with _without_pylance():
+        checkpoint = _checkpoint_after(StreamingDataset(table, **options), 2)
+    table.optimize()
+    assert table.version > checkpoint["table_version"]
+    with _without_pylance():
+        target = StreamingDataset(table, **options)
+        target.load_state_dict(checkpoint)
+        assert [row["id"] for row in target] == [4]
+
+
 @pytest.mark.parametrize(
     "operation", ["Append", "UpdateConfig", "Unknown", "CompositeOperation", None]
 )

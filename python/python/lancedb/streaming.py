@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import random
+import re
 import threading
 import time
 import warnings
@@ -138,6 +139,10 @@ _ROW_PRESERVING_MAINTENANCE_OPERATIONS = frozenset({"Rewrite", "CreateIndex"})
 _SUMMARY_PRESERVING_MAINTENANCE_OPERATIONS = frozenset(
     {"ReserveFragments", "UpdateBases"}
 )
+# Physical row-identity columns. Compaction rewrites row addresses (and row
+# ids, unless the table uses stable row ids), so a filter on them can select
+# different rows after a Rewrite.
+_PHYSICAL_ROW_ID_COLUMN = re.compile(r"\b_row(?:id|addr)\b", re.IGNORECASE)
 _COMPACTION_NOOP_METADATA_KEYS = (
     "total_rows",
     "total_data_file_rows",
@@ -432,6 +437,15 @@ def _parse_checkpoint_version(state: dict, source: str) -> int:
             f"supported versions are {list(_SUPPORTED_CHECKPOINT_VERSIONS)}"
         )
     return version
+
+
+def _filter_uses_physical_row_ids(filter) -> bool:
+    """Whether a dataset filter references ``_rowid`` or ``_rowaddr``.
+
+    Such a filter may select different rows after compaction, so a saved
+    position would no longer point at the same samples.
+    """
+    return isinstance(filter, str) and bool(_PHYSICAL_ROW_ID_COLUMN.search(filter))
 
 
 def _is_compaction_only_version_advance(
@@ -3870,6 +3884,10 @@ class StreamingDataset(IterableDataset):
                     and self._plan_mode == "default"
                     and isinstance(saved_val, int)
                     and not isinstance(saved_val, bool)
+                    # Whether the table uses stable row ids is not readable
+                    # through the table API, so a filter on physical row ids
+                    # always blocks a resume across compaction.
+                    and not _filter_uses_physical_row_ids(self._filter)
                     and _is_compaction_only_version_advance(
                         self._table, saved_val, cur_val
                     )
