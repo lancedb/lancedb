@@ -34,6 +34,7 @@ use lancedb::table::{
     FieldMetadataUpdate, FtsToken as LanceDbFtsToken, FunctionRefreshPlanningConfig,
     FunctionRefreshPodResources, IndexRemapMode, NewColumnTransform, Ref, RefreshColumnOptions,
     StagedWrite as LanceDbStagedWrite, Table as LanceDbTable, TableDelta as LanceDbTableDelta,
+    Transaction as LanceDbTransaction,
 };
 use lancedb::tokenize as lancedb_tokenize;
 use pyo3::{
@@ -2094,20 +2095,6 @@ impl Table {
         })
     }
 
-    pub fn base_storage_options(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
-        let inner = self_.inner_ref()?.clone();
-        future_into_py(self_.py(), async move {
-            inner.base_storage_options().await.infer_error()
-        })
-    }
-
-    pub fn _manifest_base_paths(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
-        let inner = self_.inner_ref()?.clone();
-        future_into_py(self_.py(), async move {
-            inner.manifest_base_paths().await.infer_error()
-        })
-    }
-
     pub fn __repr__(&self) -> String {
         match &self.inner {
             None => format!("ClosedTable({})", self.name),
@@ -2136,6 +2123,28 @@ impl Table {
                 .await
                 .infer_error()?;
             Ok(TableDelta::new(delta))
+        })
+    }
+
+    pub fn version_transaction(self_: PyRef<'_, Self>, version: u64) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let record = inner.version_transaction(version).await.infer_error()?;
+            Python::attach(|py| {
+                let output = PyDict::new(py);
+                output.set_item("version", record.version)?;
+                output.set_item(
+                    "timestamp",
+                    record.timestamp.timestamp_nanos_opt().unwrap_or_default(),
+                )?;
+                match record.transaction {
+                    Some(transaction) => {
+                        output.set_item("transaction", transaction_to_dict(py, transaction)?)?
+                    }
+                    None => output.set_item("transaction", py.None())?,
+                }
+                Ok(output.unbind())
+            })
         })
     }
 
@@ -2200,6 +2209,61 @@ impl Table {
         future_into_py(self_.py(), async move {
             let current = inner.checkout_current().await.infer_error()?;
             Ok(Self::new(current))
+        })
+    }
+
+    /// Check mutability against the authoritative native handle state.
+    pub fn _ensure_mutable(&self) -> PyResult<()> {
+        let inner = self.inner_ref()?;
+        if let Some(dataset) = inner.dataset() {
+            dataset.ensure_mutable().infer_error()?;
+        }
+        Ok(())
+    }
+
+    /// Verify mutability and immutable branch identity before exporting a
+    /// writable dataset to PyLance, returning the atomically captured
+    /// `(branch, version, branch_identifier_json)` snapshot so export does not
+    /// re-read mutable handle state.
+    pub fn _prepare_pylance_write(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let Some(dataset) = inner.dataset() else {
+                return Ok(None);
+            };
+            dataset.ensure_mutable().infer_error()?;
+            dataset.reload().await.infer_error()?;
+            let writable = dataset.writable_dataset().await.infer_error()?;
+            let branch = writable.manifest().branch.clone();
+            let version = writable.manifest().version;
+            let branch_identifier = if branch.is_some() {
+                let identifier = writable
+                    .branch_identifier()
+                    .await
+                    .map_err(lancedb::Error::from)
+                    .infer_error()?;
+                let json = serde_json::to_string(&identifier)
+                    .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
+                Some(json)
+            } else {
+                None
+            };
+            Ok(Some((branch, version, branch_identifier)))
+        })
+    }
+
+    /// Refresh the native handle after an external PyLance write only if it is
+    /// still tracking latest, preserving any concurrent checkout pin.
+    pub fn _refresh_if_latest(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let Some(dataset) = inner.dataset() else {
+                return Ok(());
+            };
+            if dataset.ensure_mutable().is_ok() {
+                dataset.reload().await.infer_error()?;
+            }
+            Ok(())
         })
     }
 
@@ -3684,27 +3748,36 @@ impl TableDelta {
             Python::attach(|py| {
                 let output = PyList::empty(py);
                 for transaction in transactions {
-                    let item = PyDict::new(py);
-                    item.set_item("read_version", transaction.read_version)?;
-                    item.set_item("uuid", transaction.uuid)?;
-                    item.set_item("operation", transaction.operation.name())?;
-                    item.set_item("tag", transaction.tag)?;
-                    match transaction.transaction_properties {
-                        Some(properties) => {
-                            let py_properties = PyDict::new(py);
-                            for (key, value) in properties.iter() {
-                                py_properties.set_item(key, value)?;
-                            }
-                            item.set_item("transaction_properties", py_properties)?;
-                        }
-                        None => item.set_item("transaction_properties", py.None())?,
-                    }
-                    output.append(item)?;
+                    output.append(transaction_to_dict(py, transaction)?)?;
                 }
                 Ok(output.unbind())
             })
         })
     }
+}
+
+/// The Python dict shape shared by `TableDelta.list_transactions` and
+/// `Table.version_transaction`.
+fn transaction_to_dict(
+    py: Python<'_>,
+    transaction: LanceDbTransaction,
+) -> PyResult<Bound<'_, PyDict>> {
+    let item = PyDict::new(py);
+    item.set_item("read_version", transaction.read_version)?;
+    item.set_item("uuid", transaction.uuid)?;
+    item.set_item("operation", transaction.operation.name())?;
+    item.set_item("tag", transaction.tag)?;
+    match transaction.transaction_properties {
+        Some(properties) => {
+            let py_properties = PyDict::new(py);
+            for (key, value) in properties.iter() {
+                py_properties.set_item(key, value)?;
+            }
+            item.set_item("transaction_properties", py_properties)?;
+        }
+        None => item.set_item("transaction_properties", py.None())?,
+    }
+    Ok(item)
 }
 
 #[derive(FromPyObject)]

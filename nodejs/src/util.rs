@@ -42,3 +42,33 @@ pub fn schema_to_buffer(schema: &Schema) -> napi::Result<Buffer> {
         napi::Error::from_reason(format!("Failed to get IPC file: {}", e))
     })?))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use arrow_schema::{DataType, Field, Schema};
+
+    use super::{schema_to_buffer, validate_arrow_extension_schemas};
+
+    #[test]
+    fn validate_arrow_extension_schemas_checks_ipc_declarations() {
+        let schema = |extension: &str| {
+            let field = Field::new("payload", DataType::Binary, true).with_metadata(HashMap::from(
+                [("ARROW:extension:name".to_owned(), extension.to_owned())],
+            ));
+            schema_to_buffer(&Schema::new(vec![field])).unwrap()
+        };
+
+        validate_arrow_extension_schemas(schema("test.source"), schema("test.source")).unwrap();
+
+        let error = validate_arrow_extension_schemas(schema("test.source"), schema("test.target"))
+            .expect_err("conflicting extension declarations must be rejected");
+        assert!(
+            error
+                .reason
+                .contains("conflicting Arrow extension for field 'payload'"),
+            "{error}"
+        );
+    }
+}

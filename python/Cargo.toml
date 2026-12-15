@@ -29,6 +29,8 @@ lance-index.workspace = true
 lance-namespace.workspace = true
 lance-namespace-impls.workspace = true
 lance-io.workspace = true
+lance-io-ffi = { workspace = true, features = ["host"] }
+object_store = { workspace = true, optional = true }
 env_logger.workspace = true
 log.workspace = true
 # Maturin enables extension-module mode for Python builds. Keeping it out of
@@ -54,6 +56,8 @@ libc = "0.2"
 pyo3-build-config = "0.29"
 
 [features]
+# Enable the debug-only versioned provider fixture for Python tests.
+test-object-store-provider = ["lance-io-ffi/export", "dep:object_store"]
 default = ["stable-abi", "default-python"]
 # Keep stable ABI selection separate so the free-threaded wheel can use its
 # native CPython ABI without changing the default Python distribution.

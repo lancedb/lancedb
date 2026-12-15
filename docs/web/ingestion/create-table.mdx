@@ -155,6 +155,10 @@ nulls. Use `"drop"` to remove affected rows, or `"null"` to replace affected vec
 Use `"fill"` to replace NaN or null components with `fill_value` while preserving valid components.
 This also pads short vectors with `fill_value` and truncates long vectors to the expected dimension.
 
+Python's `on_bad_vectors` policies allow positive and negative infinity. Cosine search can omit rows
+whose vectors contain infinity, and vector search rejects query vectors with infinite components.
+Check that your embeddings contain only finite values before ingestion.
+
 TypeScript ingestion fails when a record's value for a fixed-size list column, such as a vector, has a
 different length than the column. The same applies to a fixed-size binary column and a value with a
 different number of bytes. If you want to shorten or pad a value, do it before writing. If you

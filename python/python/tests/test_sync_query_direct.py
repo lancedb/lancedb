@@ -14,7 +14,7 @@ import pytest
 import lancedb
 from lancedb import background_loop
 from lancedb.index import BTree, FTS, IvfFlat
-from lancedb.table import AsyncTable
+from lancedb.table import AsyncTable, LanceTable
 
 
 def _direct_query_table(tmp_path):
@@ -199,6 +199,16 @@ def test_sync_hybrid_to_pandas_fetches_schema_once(tmp_path, monkeypatch):
 
     monkeypatch.setattr(AsyncTable, "_schema_sync", counted_schema_sync)
 
+    requested_rows = []
+    original_take = LanceTable.take_row_ids
+
+    def record_take(pinned, row_ids, **kwargs):
+        assert pinned is not table
+        requested_rows.append(len(row_ids))
+        return original_take(pinned, row_ids, **kwargs)
+
+    monkeypatch.setattr(LanceTable, "take_row_ids", record_take)
+
     query = (
         table.search(query_type="hybrid")
         .vector([0.9, 0.1, 0.0, 0.0])
@@ -220,6 +230,7 @@ def test_sync_hybrid_to_pandas_fetches_schema_once(tmp_path, monkeypatch):
     )
     assert len(df_explicit) == 2
     assert schema_calls == 1
+    assert requested_rows == [2, 2]
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="needs sched_setaffinity")

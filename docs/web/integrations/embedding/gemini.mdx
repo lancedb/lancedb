@@ -24,3 +24,18 @@ Usage Example:
     {PyEmbeddingGeminiUsage}
   </CodeBlock>
 </CodeGroup>
+
+## Search text and media with Gemini Embedding 2 {#gemini-embedding-2}
+
+Use `get_registry().get("gemini-multimodal").create()` with the Python SDK to
+embed text and media in the same vector space. Install `google-genai` and set
+`GOOGLE_API_KEY`. Use a string source column for text or a binary source column
+for encoded media. Set `mime_type` to match the binary column, for example
+`image/jpeg` for JPEG images. You can then search an image table with a text
+query. See the [Python API reference](https://lancedb.github.io/lancedb/python/python/#lancedb.embeddings.GeminiMultimodal)
+for a complete example.
+
+`gemini-multimodal` uses the stable `gemini-embedding-2` model. Start with a
+new vector column or re-embed your rows when moving from `gemini-text`, since
+the two models use different embedding spaces. For supported MIME types and
+input limits, see the [Gemini API embedding guide](https://ai.google.dev/gemini-api/docs/embeddings#supported-modalities).

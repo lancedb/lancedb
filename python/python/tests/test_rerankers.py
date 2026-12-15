@@ -3,6 +3,7 @@
 
 import json
 import os
+import sys
 from unittest.mock import MagicMock
 import random
 
@@ -349,10 +350,27 @@ def test_linear_combination_accepts_boundary_weight(weight):
     assert LinearCombinationReranker(weight=weight).weight == weight
 
 
-@pytest.mark.parametrize("k", [float("nan"), 0, -1])
+@pytest.mark.parametrize("fill", [float("nan"), float("inf"), float("-inf")])
+def test_linear_combination_rejects_non_finite_fill(fill):
+    with pytest.raises(ValueError, match="fill must be finite"):
+        LinearCombinationReranker(fill=fill)
+
+
+@pytest.mark.parametrize("k", [float("nan"), float("inf"), float("-inf"), 0, -1])
 def test_rrf_rejects_invalid_k(k):
-    with pytest.raises(ValueError, match="K must be greater than 0"):
+    with pytest.raises(ValueError, match="K must be finite and greater than 0"):
         RRFReranker(K=k)
+
+
+def test_rrf_accepts_finite_k():
+    results = pa.table({"id": [1, 2, 3]})
+
+    reranked = RRFReranker(K=1).rerank_vector("query", results)
+
+    assert reranked["id"].to_pylist() == [1, 2, 3]
+    assert reranked["_relevance_score"].to_pylist() == pytest.approx(
+        [1 / 2, 1 / 3, 1 / 4]
+    )
 
 
 def test_rrf_reranker(tmp_path):
@@ -581,10 +599,40 @@ async def test_rrf_single_mode_query(
     )
     source_score = "_distance" if query_type == "vector" else "_score"
     assert (source_score in result.column_names) == (return_score == "all")
-    # The synchronous builder also requests row IDs for return_score="all".
-    assert ("_rowid" in result.column_names) == (
-        with_row_id or (not asynchronous and return_score == "all")
+    assert ("_rowid" in result.column_names) == with_row_id
+
+
+@pytest.mark.parametrize("query_type", ["vector", "fts"])
+@pytest.mark.parametrize("with_row_id", [None, False, True])
+def test_single_mode_return_score_all_keeps_rowid_only_when_requested(
+    mem_db, query_type, with_row_id
+):
+    table = mem_db.create_table(
+        "docs",
+        [
+            {"id": 1, "text": "dog dog", "vector": [0.0, 0.0]},
+            {"id": 2, "text": "cat", "vector": [1.0, 1.0]},
+            {"id": 3, "text": "dog in a garden", "vector": [2.0, 2.0]},
+        ],
     )
+    table.create_index("text", config=FTS())
+    if query_type == "vector":
+        query = table.search([0.0, 0.0])
+    else:
+        query = table.search("dog", query_type="fts")
+    if with_row_id is not None:
+        query = query.with_row_id(with_row_id)
+    reranker = RRFReranker(return_score="all")
+    if query_type == "vector":
+        query = query.rerank(reranker, query_string="dog")
+    else:
+        query = query.rerank(reranker)
+
+    score = "_distance" if query_type == "vector" else "_score"
+    expected = ["id", "text", "vector", score, "_relevance_score"]
+    if with_row_id:
+        expected.insert(4, "_rowid")
+    assert query.to_arrow().column_names == expected
 
 
 @pytest.mark.asyncio
@@ -757,12 +805,12 @@ def test_rank_fusion_multivector_can_keep_duplicate_rows(reranker_cls):
     ]
 
 
-@pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
+@pytest.mark.parametrize(
+    "reranker_cls", [RRFReranker, MRRReranker, LinearCombinationReranker]
+)
 @pytest.mark.parametrize("return_score", ["relevance", "all"])
 @pytest.mark.parametrize("vector_id, fts_id", [(None, None), (None, 1), (1, None)])
-def test_rank_fusion_hybrid_rejects_null_row_ids(
-    reranker_cls, return_score, vector_id, fts_id
-):
+def test_hybrid_rejects_null_row_ids(reranker_cls, return_score, vector_id, fts_id):
     vector = pa.table(
         {"_rowid": pa.array([vector_id], pa.uint64()), "_distance": [0.1]}
     )
@@ -979,6 +1027,68 @@ def test_openai_reranker_does_not_send_temperature():
     assert "temperature" not in create.call_args.kwargs
 
 
+@pytest.mark.parametrize(
+    ("environment_variable", "dependency", "make_reranker", "message"),
+    [
+        (
+            "OPENAI_API_KEY",
+            "openai",
+            lambda: OpenaiReranker(api_key=None),
+            "OPENAI_API_KEY not set. Either set it in your environment or "
+            "pass it as `api_key` argument to the OpenaiReranker.",
+        ),
+        (
+            "COHERE_API_KEY",
+            "cohere",
+            lambda: CohereReranker(api_key=None),
+            "COHERE_API_KEY not set. Either set it in your environment or "
+            "pass it as `api_key` argument to the CohereReranker.",
+        ),
+        (
+            "VOYAGE_API_KEY",
+            "voyageai",
+            lambda: VoyageAIReranker(model_name="rerank-2.5", api_key=None),
+            "VOYAGE_API_KEY not set. Either set it in your environment or "
+            "pass it as `api_key` argument to the VoyageAIReranker.",
+        ),
+        (
+            "JINA_API_KEY",
+            "requests",
+            lambda: JinaReranker(api_key=None),
+            "JINA_API_KEY not set. Either set it in your environment or "
+            "pass it as `api_key` argument to the JinaReranker.",
+        ),
+    ],
+    ids=["openai", "cohere", "voyageai", "jina"],
+)
+def test_reranker_missing_api_key_message(
+    monkeypatch, environment_variable, dependency, make_reranker, message
+):
+    monkeypatch.delenv(environment_variable, raising=False)
+    # The SDK is imported before the key check; a stub keeps the test offline.
+    monkeypatch.setitem(sys.modules, dependency, MagicMock(spec=[]))
+    reranker = make_reranker()
+
+    with pytest.raises(ValueError) as exc_info:
+        reranker._client
+
+    assert str(exc_info.value) == message
+
+
+@pytest.mark.parametrize("reranker", [MRRReranker(), RRFReranker()], ids=["mrr", "rrf"])
+def test_rerank_multivector_missing_rowid_message(reranker):
+    results = [pa.table({"id": [1]}), pa.table({"id": [2]})]
+
+    with pytest.raises(ValueError) as exc_info:
+        reranker.rerank_multivector(results)
+
+    assert str(exc_info.value) == (
+        "'_rowid' is required for deduplication. "
+        "add _rowid to search results like this: "
+        "`search().with_row_id(True)`"
+    )
+
+
 @pytest.mark.skipif(
     os.environ.get("JINA_API_KEY") is None, reason="JINA_API_KEY not set"
 )
@@ -1045,6 +1155,46 @@ def test_typesafe_reranker_with_fake_client(tmp_path, batch_size, return_score):
     else:
         assert set(state) == {"query"}
         assert 1 <= len(questions) <= batch_size
+
+
+def test_reranked_vector_query_respects_batch_size(mem_db):
+    table = mem_db.create_table("docs", _query_text_table_data())
+    reranker = TypeSafeReranker()
+    reranker._client = _FakeTypeSafeClient()
+    query = table.search([0.1, 0.2]).rerank(reranker, query_string="goodbye world")
+
+    # Sorting by relevance can combine the original batches into one Arrow chunk.
+    batches = list(query.to_batches(batch_size=2))
+
+    assert max(batch.num_rows for batch in batches) <= 2
+    result = pa.Table.from_batches(batches)
+    assert result["text"].to_pylist() == ["goodbye world", "hello world", "hello there"]
+    assert result["_relevance_score"].to_pylist() == [1.0, 0.5, 0.0]
+
+
+@pytest.mark.parametrize("batch_size", [-1, 2**32])
+def test_reranked_vector_query_validates_batch_size_before_execution(
+    mem_db, monkeypatch, batch_size
+):
+    table = mem_db.create_table("docs", _query_text_table_data())
+    vector_results = table.search([0.1, 0.2]).to_arrow()
+    reranker = TypeSafeReranker()
+    reranker._client = _FakeTypeSafeClient()
+    query = table.search([0.1, 0.2]).rerank(reranker, query_string="goodbye world")
+
+    executed = False
+
+    def fake_execute_query(*args, **kwargs):
+        nonlocal executed
+        executed = True
+        return vector_results.to_reader()
+
+    monkeypatch.setattr(table, "_execute_query", fake_execute_query)
+
+    with pytest.raises(OverflowError, match="unsigned 32-bit"):
+        query.to_batches(batch_size=batch_size)
+
+    assert not executed
 
 
 def test_typesafe_reranker_scores_each_row():
@@ -1143,6 +1293,31 @@ def test_empty_result_reranker():
             .rerank(reranker)
             .to_arrow()
         )
+
+
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_empty_hybrid_result_preserves_payload_schema(tmp_path, return_score):
+    schema = pa.schema(
+        [
+            pa.field("text", pa.string(), nullable=False, metadata={"lang": "en"}),
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+        ],
+        metadata={"source": "documents"},
+    )
+    data = pa.Table.from_pylist([{"text": "red fox", "vector": [1.0, 2.0]}], schema)
+    table = lancedb.connect(tmp_path).create_table("t", data)
+    table.create_index("text", config=FTS())
+
+    def search(where):
+        query = table.search(query_type="hybrid").vector([1.0, 2.0]).text("fox")
+        query = query.where(where, prefilter=True).rerank(
+            RRFReranker(return_score=return_score)
+        )
+        return query.to_arrow().select(["text", "vector"])
+
+    empty = search("text = 'none'")
+    assert empty.num_rows == 0
+    assert empty.schema.equals(search("text = 'red fox'").schema, check_metadata=True)
 
 
 def test_empty_hybrid_result_reranker():
@@ -2392,3 +2567,165 @@ def test_sync_vector_query_rerank_validation_is_atomic(tmp_path):
     plain = q.to_arrow()
     assert r.seen_queries == []
     assert "_relevance_score" not in plain.column_names
+
+
+@pytest.mark.asyncio
+async def test_async_hybrid_rerank_none_falls_back_to_default_rrf(tmp_path):
+    sync_db = lancedb.connect(tmp_path)
+    sync_table = sync_db.create_table(
+        "docs",
+        [
+            {"id": 1, "text": "alpha dog", "vector": [1.0, 0.0]},
+            {"id": 2, "text": "beta cat", "vector": [0.0, 1.0]},
+        ],
+    )
+    sync_table.create_index("text", config=lancedb.index.FTS())
+
+    async_db = await lancedb.connect_async(tmp_path)
+    async_table = await async_db.open_table("docs")
+
+    sync_res = (
+        sync_table.search(query_type="hybrid")
+        .vector([1.0, 0.0])
+        .text("alpha")
+        .rerank(reranker=None, normalize="rank")
+        .to_arrow()
+    )
+    async_query = (
+        async_table.query()
+        .nearest_to([1.0, 0.0])
+        .nearest_to_text("alpha")
+        .rerank(reranker=None, normalize="rank")
+    )
+    async_res = await async_query.to_arrow()
+    assert async_res["id"].to_pylist() == sync_res["id"].to_pylist()
+    assert "_relevance_score" in async_res.column_names
+    plan = await async_query.explain_plan()
+    assert plan.startswith("RRFReranker(")
+
+    # Replacing an earlier custom reranker with None also restores default RRF.
+    reset_query = (
+        async_table.query()
+        .nearest_to([1.0, 0.0])
+        .nearest_to_text("alpha")
+        .rerank(LinearCombinationReranker())
+        .rerank(None, normalize="rank")
+    )
+    reset_res = await reset_query.to_arrow()
+    assert reset_res["id"].to_pylist() == sync_res["id"].to_pylist()
+    assert (await reset_query.explain_plan()).startswith("RRFReranker(")
+
+    # Empty result path must also work cleanly with reranker=None.
+    empty_res = (
+        await async_table.query()
+        .nearest_to([1.0, 0.0])
+        .nearest_to_text("alpha")
+        .where("id < 0")
+        .rerank(reranker=None, normalize="score")
+        .to_arrow()
+    )
+    assert empty_res.num_rows == 0
+    assert "_relevance_score" in empty_res.column_names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_reranker", [False, 0, "", [], {}])
+async def test_rerank_rejects_falsy_non_reranker_values(tmp_path, bad_reranker):
+    sync_db = lancedb.connect(tmp_path)
+    sync_table = sync_db.create_table(
+        "docs",
+        [
+            {"id": 1, "text": "alpha dog", "vector": [1.0, 0.0]},
+            {"id": 2, "text": "beta cat", "vector": [0.0, 1.0]},
+        ],
+    )
+    sync_table.create_index("text", config=lancedb.index.FTS())
+
+    with pytest.raises(ValueError, match="instance of Reranker"):
+        sync_table.search(query_type="hybrid").vector([1.0, 0.0]).text("alpha").rerank(
+            bad_reranker
+        )
+
+    async_db = await lancedb.connect_async(tmp_path)
+    async_table = await async_db.open_table("docs")
+
+    with pytest.raises(ValueError, match="instance of Reranker"):
+        async_table.query().nearest_to([1.0, 0.0]).nearest_to_text("alpha").rerank(
+            bad_reranker
+        )
+
+    with pytest.raises(ValueError, match="instance of Reranker"):
+        async_table.query().nearest_to_text("alpha").rerank(bad_reranker)
+
+    with pytest.raises(ValueError, match="instance of Reranker"):
+        async_table.vector_search([1.0, 0.0]).rerank(bad_reranker, query_string="alpha")
+
+
+@pytest.mark.asyncio
+async def test_async_rerank_executes_falsy_reranker_subclass(tmp_path):
+    class _FalsyReranker(Reranker):
+        def __init__(self):
+            super().__init__()
+            self.calls = []
+
+        def __len__(self) -> int:
+            return 0
+
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            raise NotImplementedError
+
+        def rerank_fts(self, query: str, fts_results: pa.Table) -> pa.Table:
+            self.calls.append(("fts", query))
+            return fts_results.append_column(
+                "_relevance_score",
+                pa.array([1.0] * len(fts_results), type=pa.float32()),
+            )
+
+        def rerank_vector(self, query: str, vector_results: pa.Table) -> pa.Table:
+            self.calls.append(("vector", query))
+            return vector_results.append_column(
+                "_relevance_score",
+                pa.array([1.0] * len(vector_results), type=pa.float32()),
+            )
+
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table(
+        "docs",
+        [{"id": 1, "text": "alpha dog", "vector": [1.0, 0.0]}],
+    )
+    await table.create_index("text", config=lancedb.index.FTS())
+
+    fts_reranker = _FalsyReranker()
+    fts_res = (
+        await table.query().nearest_to_text("alpha").rerank(fts_reranker).to_arrow()
+    )
+    assert fts_reranker.calls == [("fts", "alpha")]
+    assert "_relevance_score" in fts_res.column_names
+
+    fts_batch_reranker = _FalsyReranker()
+    fts_batches = await (
+        await table.query()
+        .nearest_to_text("alpha")
+        .rerank(fts_batch_reranker)
+        .to_batches()
+    ).read_all()
+    assert fts_batch_reranker.calls == [("fts", "alpha")]
+    assert "_relevance_score" in pa.Table.from_batches(fts_batches).column_names
+
+    vec_reranker = _FalsyReranker()
+    vec_res = (
+        await table.vector_search([1.0, 0.0])
+        .rerank(vec_reranker, query_string="alpha")
+        .to_arrow()
+    )
+    assert vec_reranker.calls == [("vector", "alpha")]
+    assert "_relevance_score" in vec_res.column_names
+
+    vec_batch_reranker = _FalsyReranker()
+    vec_batches = await (
+        await table.vector_search([1.0, 0.0])
+        .rerank(vec_batch_reranker, query_string="alpha")
+        .to_batches()
+    ).read_all()
+    assert vec_batch_reranker.calls == [("vector", "alpha")]
+    assert "_relevance_score" in pa.Table.from_batches(vec_batches).column_names

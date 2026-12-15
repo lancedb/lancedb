@@ -4,8 +4,11 @@
 from typing import List, Union
 import unittest.mock as mock
 from datetime import timedelta
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 import random
+import warnings
 
 import lancedb
 from lancedb.arrow import AsyncRecordBatchReader
@@ -32,6 +35,7 @@ from lancedb.query import (
     ColumnOrdering,
     LanceEmptyQueryBuilder,
     LanceFtsQueryBuilder,
+    LanceHybridQueryBuilder,
     LanceVectorQueryBuilder,
     MatchQuery,
     PhraseQuery,
@@ -2119,6 +2123,23 @@ def test_query_builder_with_metric(table):
     assert 0 <= df_cosine._distance[0] <= 1
 
 
+@pytest.mark.parametrize("method", ["distance_type", "metric"])
+@pytest.mark.parametrize("value", [None, 5])
+def test_sync_vector_distance_type_requires_string(table, method, value):
+    query = table.search([1, 2])
+
+    with pytest.raises(
+        TypeError, match=rf"distance_type must be a str, got {type(value).__name__}"
+    ):
+        getattr(query, method)(value)
+
+
+def test_sync_vector_distance_type_is_case_insensitive(table):
+    result = table.search([1, 2]).distance_type("COSINE").limit(1).to_list()
+
+    assert result[0]["id"] == 1
+
+
 def test_query_builder_with_different_vector_column():
     table = mock.MagicMock(spec=LanceTable)
     query = [4, 8]
@@ -2160,6 +2181,135 @@ async def check_query(
         num_rows += batch.num_rows
     if expected_num_rows is not None:
         assert num_rows == expected_num_rows
+
+
+@pytest.mark.parametrize("method", ["limit", "offset"])
+@pytest.mark.parametrize(
+    ("value", "error", "message"),
+    [
+        (True, ValueError, "{} must be an integer, not a boolean"),
+        (False, ValueError, "{} must be an integer, not a boolean"),
+        (np.bool_(True), ValueError, "{} must be an integer, not a boolean"),
+        (np.array(True), ValueError, "{} must be an integer, not a boolean"),
+        (2.5, ValueError, "{} must be a whole number, got 2.5"),
+        (float("nan"), ValueError, "{} must be a whole number, got nan"),
+        (
+            float("inf"),
+            OverflowError,
+            "{} exceeds maximum supported value (4294967295)",
+        ),
+        (1e20, OverflowError, "{} exceeds maximum supported value (4294967295)"),
+        (1e30, OverflowError, "{} exceeds maximum supported value (4294967295)"),
+        ("3", TypeError, "{} must be an integer, got str"),
+        (Decimal("2.5"), ValueError, "{} must be a whole number, got Decimal('2.5')"),
+        (2**32, OverflowError, "{} exceeds maximum supported value (4294967295)"),
+        (
+            float(2**32),
+            OverflowError,
+            "{} exceeds maximum supported value (4294967295)",
+        ),
+    ],
+)
+def test_sync_query_limit_offset_validation(method, value, error, message):
+    query = LanceEmptyQueryBuilder(mock.Mock())
+    with pytest.raises(error) as exc_info:
+        getattr(query, method)(value)
+    assert str(exc_info.value) == message.format(method)
+
+    assert query.limit(1)._limit == 1
+
+
+@pytest.mark.parametrize("method", ["limit", "offset"])
+def test_sync_query_limit_offset_rejects_float32_above_u32(method):
+    query = LanceEmptyQueryBuilder(mock.Mock())
+
+    with pytest.raises(
+        OverflowError, match=f"{method} exceeds maximum supported value"
+    ):
+        getattr(query, method)(np.float32(2**32))
+
+
+@pytest.mark.parametrize("method", ["limit", "offset"])
+def test_sync_query_limit_offset_accepts_float16_without_warning(method):
+    query = LanceEmptyQueryBuilder(mock.Mock())
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert getattr(query, method)(np.float16(3)) is query
+
+    stored = getattr(query, f"_{method}")
+    assert type(stored) is int
+    assert stored == 3
+
+
+@pytest.mark.parametrize("method", ["limit", "offset"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        np.int64(3),
+        2**32 - 1,
+        3.0,
+        np.float32(3.0),
+        np.float64(3.0),
+        np.array(3.0),
+        Decimal("3"),
+        Fraction(3, 1),
+    ],
+)
+def test_sync_query_limit_offset_accepts_integer_like_u32_values(method, value):
+    query = LanceEmptyQueryBuilder(mock.Mock())
+    assert getattr(query, method)(value) is query
+
+    stored = getattr(query, f"_{method}")
+    assert type(stored) is int
+    assert stored == int(value)
+
+
+@pytest.mark.parametrize(
+    ("method", "value", "expected_stored", "expected_num_rows"),
+    [
+        ("limit", 0, 0, 0),
+        ("limit", -1, None, 2),
+        ("limit", None, None, 2),
+        ("offset", 0, 0, 2),
+        ("offset", -1, 0, 2),
+        ("offset", None, 0, 2),
+        ("limit", 1.0, 1, 1),
+        ("offset", 1.0, 1, 1),
+        ("limit", -2.5, None, 2),
+        ("offset", -2.5, 0, 2),
+    ],
+)
+def test_sync_query_limit_offset_preserves_legacy_values(
+    table, method, value, expected_stored, expected_num_rows
+):
+    query = getattr(table.search(), method)(value)
+
+    assert getattr(query, f"_{method}") == expected_stored
+    assert query.to_arrow().num_rows == expected_num_rows
+
+
+def test_sync_query_limit_validates_subclass_overrides():
+    table = mock.Mock()
+    fts_query = LanceFtsQueryBuilder(table, "a")
+    with pytest.raises(ValueError, match="limit must be an integer"):
+        fts_query.limit(True)
+    assert not fts_query._explicit_zero_limit
+
+    assert fts_query.limit(np.int64(0)) is fts_query
+    assert fts_query._explicit_zero_limit
+
+    hybrid_query = LanceHybridQueryBuilder(table, "a")
+    with pytest.raises(ValueError, match="offset must be an integer"):
+        hybrid_query.offset(True)
+    with pytest.raises(OverflowError, match="limit exceeds maximum"):
+        hybrid_query.limit(2**32)
+
+    vector_query = LanceVectorQueryBuilder(table, [0, 0], "vector")
+    with pytest.raises(ValueError, match="limit must be a whole number"):
+        vector_query.limit(2.5)
+    with pytest.raises(ValueError, match="Limit is required for ANN/KNN queries"):
+        vector_query.limit(-1)
 
 
 @pytest.mark.asyncio
@@ -3198,9 +3348,15 @@ def test_query_schema(tmp_path):
     assert tbl.search([1, 2]).select(["a"]).output_schema() == pa.schema(
         {"a": pa.int64(), "_distance": pa.float32()}
     )
-    assert tbl.search("blah").select(["a"]).output_schema() == pa.schema(
-        {"a": pa.int64()}
+    with pytest.raises(ValueError, match="INVERTED index"):
+        tbl.search("blah").select(["a"]).output_schema()
+
+    tbl.create_index("text", config=FTS())
+    fts_query = tbl.search("a", query_type="fts").select(["a"])
+    assert fts_query.output_schema() == pa.schema(
+        {"a": pa.int64(), "_score": pa.float32()}
     )
+    assert fts_query.output_schema() == fts_query.to_arrow().schema
     assert tbl.take_offsets([0]).select(["text"]).output_schema() == pa.schema(
         {"text": pa.string()}
     )
@@ -3299,9 +3455,15 @@ async def test_query_schema_async(tmp_path):
     assert await tbl.vector_search([1, 2]).select(["a"]).output_schema() == pa.schema(
         {"a": pa.int64(), "_distance": pa.float32()}
     )
-    assert await (await tbl.search("blah")).select(["a"]).output_schema() == pa.schema(
-        {"a": pa.int64()}
+    with pytest.raises(ValueError, match="INVERTED index"):
+        await (await tbl.search("blah")).select(["a"]).output_schema()
+
+    await tbl.create_index("text", config=FTS())
+    fts_query = (await tbl.search("a", query_type="fts")).select(["a"])
+    assert await fts_query.output_schema() == pa.schema(
+        {"a": pa.int64(), "_score": pa.float32()}
     )
+    assert await fts_query.output_schema() == (await fts_query.to_arrow()).schema
     assert await tbl.take_offsets([0]).select(["text"]).output_schema() == pa.schema(
         {"text": pa.string()}
     )

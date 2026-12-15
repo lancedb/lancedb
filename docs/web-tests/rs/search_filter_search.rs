@@ -86,6 +86,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .iter()
             .all(|v| v == Some("animals"))
     }));
+
+    // --8<-- [start:compare_vector_filter_modes]
+    let query_vector = [0.0_f32, 1.0];
+    let filter_sql = "category = 'animals'";
+
+    let best_eligible: Vec<RecordBatch> = table
+        .vector_search(&query_vector)?
+        .only_if(filter_sql)
+        .bypass_vector_index()
+        .limit(1)
+        .execute()
+        .await?
+        .try_collect()
+        .await?;
+    let filtered_top_hit: Vec<RecordBatch> = table
+        .vector_search(&query_vector)?
+        .only_if(filter_sql)
+        .postfilter()
+        .bypass_vector_index()
+        .limit(1)
+        .execute()
+        .await?
+        .try_collect()
+        .await?;
+    // --8<-- [end:compare_vector_filter_modes]
+    assert_eq!(
+        best_eligible
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>(),
+        1
+    );
+    let id = best_eligible
+        .iter()
+        .find(|batch| batch.num_rows() > 0)
+        .unwrap()
+        .column_by_name("id")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(id, 2);
+    assert!(filtered_top_hit.iter().all(|batch| batch.num_rows() == 0));
     assert_eq!(scan_batches(&table).await?, 3);
     // --8<-- [start:example_tail]
     Ok(())

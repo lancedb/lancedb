@@ -1666,6 +1666,13 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
     }
 
     async fn clone_table(&self, request: CloneTableRequest) -> Result<Arc<dyn BaseTable>> {
+        if request.namespace_client.is_some() {
+            return Err(Error::NotSupported {
+                message:
+                    "namespace_client is not supported for table cloning in LanceDB Enterprise"
+                        .to_string(),
+            });
+        }
         let table_identifier =
             build_table_identifier(&request.target_table_name, &request.target_namespace_path)?;
 
@@ -4081,6 +4088,30 @@ mod tests {
         } else {
             panic!("Expected HTTP error");
         }
+    }
+
+    #[tokio::test]
+    async fn test_clone_table_rejects_namespace_client() {
+        let conn = Connection::new_with_handler(|_| -> http::Response<&'static str> {
+            panic!("must not send a clone request")
+        });
+        let namespace_client = conn.namespace_client().await.unwrap();
+
+        let result = conn
+            .clone_table("cloned_table", "s3://bucket/source_table")
+            .namespace_client(namespace_client)
+            .execute()
+            .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(Error::NotSupported { ref message })
+                    if message.contains("namespace_client")
+                        && message.contains("LanceDB Enterprise")
+            ),
+            "expected NotSupported mentioning namespace_client and LanceDB Enterprise, got {result:?}"
+        );
     }
 
     #[tokio::test]

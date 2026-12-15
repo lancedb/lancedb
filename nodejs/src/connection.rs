@@ -98,7 +98,7 @@ impl Connection {
 #[napi]
 impl Connection {
     /// Create a new Connection instance from the given URI.
-    #[napi(factory)]
+    #[napi(factory, catch_unwind)]
     pub async fn new(
         uri: String,
         options: ConnectionOptions,
@@ -106,8 +106,12 @@ impl Connection {
     ) -> napi::Result<Self> {
         let mut builder = ConnectBuilder::new(&uri);
         if let Some(interval) = options.read_consistency_interval {
-            builder =
-                builder.read_consistency_interval(std::time::Duration::from_secs_f64(interval));
+            let interval = std::time::Duration::try_from_secs_f64(interval).map_err(|err| {
+                crate::error::convert_error(&lancedb::Error::InvalidInput {
+                    message: format!("Invalid readConsistencyInterval: {err}"),
+                })
+            })?;
+            builder = builder.read_consistency_interval(interval);
         }
         if let Some(storage_options) = options.storage_options {
             for (key, value) in storage_options {
@@ -123,7 +127,7 @@ impl Connection {
 
         // Create client config, optionally with header provider
         let client_config = options.client_config.unwrap_or_default();
-        let mut rust_config: lancedb::remote::ClientConfig = client_config.into();
+        let mut rust_config: lancedb::remote::ClientConfig = client_config.try_into()?;
 
         if let Some(provider) = header_provider {
             rust_config.header_provider =
@@ -160,7 +164,7 @@ impl Connection {
     }
 
     /// Create a new Connection instance backed by a namespace implementation.
-    #[napi(factory)]
+    #[napi(factory, catch_unwind)]
     pub async fn new_with_namespace(
         impl_name: String,
         properties: HashMap<String, String>,
@@ -174,8 +178,12 @@ impl Connection {
 
         let mut builder = connect_namespace(&impl_name, properties);
         if let Some(interval) = options.read_consistency_interval {
-            builder =
-                builder.read_consistency_interval(std::time::Duration::from_secs_f64(interval));
+            let interval = std::time::Duration::try_from_secs_f64(interval).map_err(|err| {
+                crate::error::convert_error(&lancedb::Error::InvalidInput {
+                    message: format!("Invalid readConsistencyInterval: {err}"),
+                })
+            })?;
+            builder = builder.read_consistency_interval(interval);
         }
         if let Some(storage_options) = options.storage_options {
             for (key, value) in storage_options {

@@ -837,6 +837,8 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.functions.RefreshColumnResult
 
+::: lancedb.functions.Table
+
 ::: lancedb.functions.FunctionErrorGroup
 
 ::: lancedb.functions.FunctionProvenance
@@ -1229,10 +1231,12 @@ db.create_table(
 )
 ```
 
-External base reads are **default-deny**: when reopening a table whose registered
-bases live outside the database root, explicitly authorize each external prefix
-with independent storage options (primary table credentials never inherit into
-external bases):
+Cross-store base reads are **default-deny**: registered bases within the same
+storage authority reuse the primary store configuration by default, while
+registered bases in a different storage authority (such as another bucket or
+scheme) require explicit authorization with independent storage options (primary
+table credentials never inherit across storage authorities, and tables in object
+storage cannot read the local filesystem):
 
 - **Python**: `db.open_table("videos", base_store_params={"s3://bucket": {...}})`
 - **TypeScript**: `await db.openTable("videos", undefined, { baseStoreParams: { "s3://bucket": { ... } } })`

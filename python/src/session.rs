@@ -57,13 +57,14 @@ impl Session {
     ///     The object store providers that resolve table URIs, by scheme.
     ///     Register a provider for another URI scheme on an
     ///     [ObjectStoreRegistry][lancedb.ObjectStoreRegistry] and pass it here,
-    ///     and connections that use this session can create, write, open and
-    ///     query tables at that scheme, including through ``Permutation``,
-    ///     ``permutation_builder`` and ``StreamingDataset`` reads. Operations
-    ///     that go through pylance do not see session providers and fail for
-    ///     such a scheme: ``to_lance()``, lazy blob reads in ``to_pandas()``,
-    ///     ``merge``, ``cleanup_old_versions``, ``compact_files`` and
-    ///     accelerated index builds. ``StreamingDataset`` checkpoints on such
+    ///     and connections that use this session can open and query tables at
+    ///     that scheme, including through ``Permutation``, ``permutation_builder``
+    ///     and ``StreamingDataset`` reads. Creating and writing tables require a
+    ///     provider that supports writes; versioned interface v1 providers are
+    ///     read-only. Operations that go through pylance do not see session
+    ///     providers and fail for such a scheme: ``to_lance()``, lazy blob reads
+    ///     in ``to_pandas()``, ``merge``, ``cleanup_old_versions``, ``compact_files``
+    ///     and accelerated index builds. ``StreamingDataset`` checkpoints on such
     ///     tables fall back to timestamp generations and treat a
     ///     compaction-only version advance as a data change. A session cannot
     ///     be pickled, so worker processes and block-mode ``StreamingDataset``
