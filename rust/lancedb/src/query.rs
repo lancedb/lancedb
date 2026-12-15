@@ -564,8 +564,11 @@ pub trait QueryBase {
     /// [`Reranker`] method. A vector query must produce one ranked list.
     /// Independent vector queries batched into one request are unsupported.
     /// Reranking a single list uses the requested projection, including row IDs
-    /// when selected. Use [`ExecutableQuery::execute`] to collect candidates
-    /// and apply the reranker.
+    /// when selected. When an `offset` is configured with a positive `limit`,
+    /// the candidate scan fetches `limit + offset` rows without an offset and
+    /// applies `offset` after reranking (with `limit == 0`, the zero-limit scan
+    /// behavior is preserved). Use [`ExecutableQuery::execute`] to collect
+    /// candidates and apply the reranker.
     ///
     /// ```
     /// use std::sync::Arc;
@@ -1624,7 +1627,7 @@ impl Query {
     fn candidate_request(&self) -> AnyQuery {
         let mut request = self.request.clone();
         if self.single_search_rerank().is_some() {
-            prepare_single_search_rerank_candidates(&mut request, None);
+            prepare_single_search_rerank_candidates(&mut request, None, true);
         }
         AnyQuery::Query(request)
     }
@@ -2625,11 +2628,14 @@ enum SingleSearch<'a> {
 fn prepare_single_search_rerank_candidates(
     request: &mut QueryRequest,
     default_limit: Option<usize>,
+    clear_reranker: bool,
 ) {
     // The SDK reranks these candidates after backend dispatch. Rerankers
     // can use input rank to compute relevance, so preserve it here.
     request.ordered_results = true;
-    request.reranker = None;
+    if clear_reranker {
+        request.reranker = None;
+    }
     let effective_limit = request.limit.or(default_limit);
     let offset = request.offset.unwrap_or(0);
     if effective_limit != Some(0) {
@@ -2793,6 +2799,7 @@ impl ExecutableQuery for VectorQuery {
             prepare_single_search_rerank_candidates(
                 &mut candidate_query.request.base,
                 Some(DEFAULT_TOP_K),
+                false,
             );
             let candidates = candidate_query
                 .inner_execute_with_options(options.without_output_batch_length_limit());
