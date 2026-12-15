@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use std::{collections::BTreeSet, str::FromStr};
+use std::{collections::BTreeSet, str::FromStr, sync::Arc};
 
 use arrow::compute::{concat_batches, filter_record_batch};
-use arrow_array::{Array, BooleanArray, RecordBatch, UInt64Array};
-use arrow_schema::{DataType, Field, SchemaRef};
+use arrow_array::{Array, BooleanArray, RecordBatch, UInt64Array, new_null_array};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use lance::dataset::ROW_ID;
 
@@ -146,7 +146,17 @@ pub trait Reranker: std::fmt::Debug + Sync + Send {
         extract_row_ids(&vector_results, "vector_results")?;
         extract_row_ids(&fts_results, "fts_results")?;
 
-        let combined = concat_batches(&fts_results.schema(), [vector_results, fts_results].iter())?;
+        // Line columns up by name: `_distance` only exists in the vector results and
+        // `_score` only in the FTS results, so each side gets nulls for the other's.
+        let schema = merged_schema(&vector_results.schema(), &fts_results.schema())?;
+        let combined = concat_batches(
+            &schema,
+            [
+                align_to_schema(&vector_results, &schema)?,
+                align_to_schema(&fts_results, &schema)?,
+            ]
+            .iter(),
+        )?;
 
         let mut mask = BooleanArray::builder(combined.num_rows());
         let mut unique_ids = BTreeSet::new();
@@ -159,6 +169,56 @@ pub trait Reranker: std::fmt::Debug + Sync + Send {
 
         Ok(combined)
     }
+}
+
+/// The vector fields followed by the FTS-only fields. A field missing from one
+/// side becomes nullable.
+fn merged_schema(vector: &Schema, fts: &Schema) -> Result<SchemaRef> {
+    let mut fields = Vec::with_capacity(vector.fields().len() + 1);
+    for field in vector.fields() {
+        match fts.field_with_name(field.name()) {
+            Ok(other) if other.data_type() != field.data_type() => {
+                return Err(Error::Schema {
+                    message: format!(
+                        "column {} has type {} in the vector results but {} in the FTS results",
+                        field.name(),
+                        field.data_type(),
+                        other.data_type()
+                    ),
+                });
+            }
+            Ok(other) => fields.push(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_nullable(field.is_nullable() || other.is_nullable()),
+            ),
+            Err(_) => fields.push(field.as_ref().clone().with_nullable(true)),
+        }
+    }
+    for field in fts.fields() {
+        if vector.field_with_name(field.name()).is_err() {
+            fields.push(field.as_ref().clone().with_nullable(true));
+        }
+    }
+    Ok(Arc::new(Schema::new_with_metadata(
+        fields,
+        fts.metadata().clone(),
+    )))
+}
+
+fn align_to_schema(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            batch
+                .column_by_name(field.name())
+                .cloned()
+                .unwrap_or_else(|| new_null_array(field.data_type(), batch.num_rows()))
+        })
+        .collect();
+    Ok(RecordBatch::try_new(schema.clone(), columns)?)
 }
 
 pub fn check_reranker_result(result: &RecordBatch) -> Result<()> {
@@ -178,11 +238,76 @@ pub fn check_reranker_result(result: &RecordBatch) -> Result<()> {
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::StringArray;
+    use arrow_array::{
+        Float32Array, StringArray,
+        cast::AsArray,
+        types::{Float32Type, UInt64Type},
+    };
     use arrow_schema::Schema;
 
     use super::*;
     use crate::rerankers::rrf::RRFReranker;
+
+    #[test]
+    fn test_merge_results_aligns_columns_by_name() {
+        let reranker = RRFReranker::default();
+        let vector = RecordBatch::try_from_iter([
+            (
+                "_distance",
+                Arc::new(Float32Array::from(vec![0.5, 2.0])) as arrow_array::ArrayRef,
+            ),
+            (ROW_ID, Arc::new(UInt64Array::from(vec![1, 2]))),
+        ])
+        .unwrap();
+        let fts = RecordBatch::try_from_iter([
+            (
+                "_score",
+                Arc::new(Float32Array::from(vec![7.0, 9.0])) as arrow_array::ArrayRef,
+            ),
+            (ROW_ID, Arc::new(UInt64Array::from(vec![2, 3]))),
+        ])
+        .unwrap();
+
+        let merged = reranker.merge_results(vector, fts).unwrap();
+
+        let names = merged
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["_distance", ROW_ID, "_score"]);
+        let row_ids = merged[ROW_ID].as_primitive::<UInt64Type>();
+        assert_eq!(row_ids.values().as_ref(), &[1, 2, 3]);
+        let distances = merged["_distance"].as_primitive::<Float32Type>();
+        assert_eq!(
+            distances.iter().collect::<Vec<_>>(),
+            [Some(0.5), Some(2.0), None]
+        );
+        let scores = merged["_score"].as_primitive::<Float32Type>();
+        assert_eq!(scores.iter().collect::<Vec<_>>(), [None, None, Some(9.0)]);
+
+        let mismatched = RecordBatch::try_from_iter([
+            (
+                "_distance",
+                Arc::new(StringArray::from(vec!["a"])) as arrow_array::ArrayRef,
+            ),
+            (ROW_ID, Arc::new(UInt64Array::from(vec![4]))),
+        ])
+        .unwrap();
+        let fts_with_distance = RecordBatch::try_from_iter([
+            (
+                "_distance",
+                Arc::new(Float32Array::from(vec![1.0])) as arrow_array::ArrayRef,
+            ),
+            (ROW_ID, Arc::new(UInt64Array::from(vec![5]))),
+        ])
+        .unwrap();
+        let err = reranker
+            .merge_results(mismatched, fts_with_distance)
+            .unwrap_err();
+        assert!(matches!(err, Error::Schema { .. }), "{err}");
+    }
 
     #[test]
     fn test_merge_results_validates_row_id() {

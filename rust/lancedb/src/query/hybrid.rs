@@ -5,13 +5,90 @@ use arrow::compute::{
     kernels::numeric::{div, sub},
     max, min,
 };
-use arrow_array::{Float32Array, RecordBatch, cast::downcast_array};
+use arrow_array::{
+    Float32Array, RecordBatch, cast::AsArray, cast::downcast_array, types::Float32Type,
+    types::UInt64Type,
+};
 use arrow_schema::{DataType, Field, Schema, SortOptions};
 use lance::dataset::ROW_ID;
 use lance_index::{scalar::inverted::SCORE_COL, vector::DIST_COL};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
+
+/// The `_distance` and `_score` of each row before normalization, keyed by `_rowid`.
+///
+/// Rerankers receive normalized scores, but the hybrid result reports the values the
+/// vector and FTS searches returned, with null where a search did not return the row.
+#[derive(Debug, Default)]
+pub struct OriginalScores {
+    distances: HashMap<u64, Option<f32>>,
+    scores: HashMap<u64, Option<f32>>,
+}
+
+impl OriginalScores {
+    pub fn capture(vec_results: &RecordBatch, fts_results: &RecordBatch) -> Self {
+        Self {
+            distances: scores_by_row_id(vec_results, DIST_COL),
+            scores: scores_by_row_id(fts_results, SCORE_COL),
+        }
+    }
+
+    /// Replace the `_distance` and `_score` columns of the reranked `results`, when
+    /// present, with the captured values.
+    pub fn restore(&self, results: RecordBatch) -> Result<RecordBatch> {
+        let Some(row_ids) = results
+            .column_by_name(ROW_ID)
+            .and_then(|column| column.as_primitive_opt::<UInt64Type>())
+        else {
+            return Ok(results);
+        };
+        let schema = results.schema();
+        let mut fields = schema.fields().to_vec();
+        let mut columns = results.columns().to_vec();
+        for (name, originals) in [(DIST_COL, &self.distances), (SCORE_COL, &self.scores)] {
+            let Some((idx, field)) = schema.column_with_name(name) else {
+                continue;
+            };
+            let values = row_ids
+                .iter()
+                .map(|row_id| row_id.and_then(|id| originals.get(&id).copied().flatten()))
+                .collect::<Float32Array>();
+            fields[idx] = Arc::new(
+                field
+                    .clone()
+                    .with_data_type(DataType::Float32)
+                    .with_nullable(true),
+            );
+            columns[idx] = Arc::new(values);
+        }
+        let schema = Schema::new_with_metadata(fields, schema.metadata().clone());
+        Ok(RecordBatch::try_new(Arc::new(schema), columns)?)
+    }
+}
+
+/// The first value of `column` for each `_rowid`, matching the occurrence that
+/// `Reranker::merge_results` keeps.
+fn scores_by_row_id(results: &RecordBatch, column: &str) -> HashMap<u64, Option<f32>> {
+    let mut values = HashMap::new();
+    let (Some(row_ids), Some(scores)) = (
+        results
+            .column_by_name(ROW_ID)
+            .and_then(|column| column.as_primitive_opt::<UInt64Type>()),
+        results
+            .column_by_name(column)
+            .and_then(|column| column.as_primitive_opt::<Float32Type>()),
+    ) else {
+        return values;
+    };
+    for (row_id, score) in row_ids.iter().zip(scores.iter()) {
+        if let Some(row_id) = row_id {
+            values.entry(row_id).or_insert(score);
+        }
+    }
+    values
+}
 
 /// Converts results's score column to a rank.
 ///

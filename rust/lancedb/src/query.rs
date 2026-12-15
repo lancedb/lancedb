@@ -2413,6 +2413,8 @@ impl VectorQuery {
             (vec_results, fts_results) = pk_fusion.stamp(vec_results, fts_results)?;
         }
 
+        let original_scores = hybrid::OriginalScores::capture(&vec_results, &fts_results);
+
         if matches!(self.request.base.norm, Some(NormalizeMethod::Rank)) {
             vec_results = hybrid::rank(vec_results, DIST_COL, None)?;
             fts_results = hybrid::rank(fts_results, SCORE_COL, None)?;
@@ -2442,6 +2444,7 @@ impl VectorQuery {
             .await?;
 
         check_reranker_result(&results)?;
+        results = original_scores.restore(results)?;
 
         if self.parent.as_native().is_none() {
             let metadata = results.schema_metadata_mut();
@@ -2575,6 +2578,7 @@ impl VectorQuery {
             .rerank_hybrid(&fts.query.query(), vec_results, fts_results)
             .await?;
         check_reranker_result(&results)?;
+        results = hybrid::OriginalScores::default().restore(results)?;
 
         if self.parent.as_native().is_none() {
             let snapshot = |schema: &SchemaRef| {
@@ -5517,6 +5521,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_hybrid_search_returns_original_distances_and_scores() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let dims = 2;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("text", DataType::Utf8, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    dims,
+                ),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                Arc::new(StringArray::from(vec![
+                    "apple apple apple",
+                    "apple banana",
+                    "apple cherry kiwi mango",
+                    "banana",
+                ])),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        vec![
+                            Some(vec![Some(1.0), Some(0.0)]),
+                            Some(vec![Some(0.9), Some(0.1)]),
+                            Some(vec![Some(0.0), Some(1.0)]),
+                            Some(vec![Some(0.5), Some(0.5)]),
+                        ],
+                        dims,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let by_id = |batches: Vec<RecordBatch>, column: &str| {
+            let mut values = HashMap::new();
+            for batch in batches {
+                let ids = batch["id"].as_primitive::<Int32Type>();
+                let column = batch[column].as_primitive::<Float32Type>();
+                for i in 0..batch.num_rows() {
+                    values.insert(ids.value(i), column.is_valid(i).then(|| column.value(i)));
+                }
+            }
+            values
+        };
+        let distances = by_id(
+            table
+                .query()
+                .nearest_to(&[1.0_f32, 0.0])
+                .unwrap()
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap(),
+            "_distance",
+        );
+        let scores = by_id(
+            table
+                .query()
+                .full_text_search(FullTextSearchQuery::new("apple".to_string()))
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap(),
+            "_score",
+        );
+        assert_eq!(distances.len(), 4);
+        assert_eq!(scores.len(), 3);
+
+        for norm in [NormalizeMethod::Score, NormalizeMethod::Rank] {
+            let query = table
+                .query()
+                .nearest_to(&[1.0_f32, 0.0])
+                .unwrap()
+                .full_text_search(FullTextSearchQuery::new("apple".to_string()))
+                .norm(norm);
+            let planned = query.output_schema().await.unwrap();
+            let results = query
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(planned.fields(), results[0].schema().fields());
+
+            let hybrid_distances = by_id(results.clone(), "_distance");
+            let hybrid_scores = by_id(results, "_score");
+            assert_eq!(hybrid_distances, distances);
+            for id in 1..=4 {
+                assert_eq!(
+                    hybrid_scores[&id],
+                    scores.get(&id).copied().flatten(),
+                    "id {id}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_hybrid_search_offset_matches_same_window_slice_and_handles_edges() {
         #[derive(Debug)]
         struct ExtraColReranker;
@@ -6397,7 +6517,13 @@ mod tests {
             .unwrap();
         let batch = &results[0];
         assert_eq!(0, batch.num_rows());
-        assert_eq!(2, batch.num_columns());
+        let columns = batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(columns, ["_distance", "_score", "_relevance_score"]);
     }
 
     #[tokio::test]
