@@ -119,10 +119,10 @@ The `table.add()` call automatically:
 - Generates embeddings using your chosen model
 - Stores both the original text and the vector embeddings
 
-On append, the TypeScript SDK keeps supplied vectors and generates embeddings for rows with missing or
-null vectors. Python append generates embeddings when the batch omits the vector column or all of its
-vectors are null. With `table.add(..., mode="overwrite")`, Python keeps supplied vectors and fills the
-null rows.
+On append, both the Python and TypeScript SDKs keep supplied vectors and generate embeddings for rows
+with missing or null vectors. Python `merge_insert` and TypeScript `mergeInsert` do the same when
+the input includes the embedding source column. Python `table.add(..., mode="overwrite")` also
+fills null rows when it inherits a compatible embedding definition.
 
 ## Step 6: Query with Automatic Embedding {#step-6-query-with-automatic-embedding}
 

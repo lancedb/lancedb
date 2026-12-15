@@ -60,6 +60,7 @@ import {
 import { castEmbeddingColumn, validateArrowExtensionSchemas } from "./native";
 import {
   sanitizeField,
+  sanitizeMetadata,
   sanitizeSchema,
   sanitizeTable,
   sanitizeType,
@@ -176,7 +177,9 @@ export function isIntoVector(value: unknown): value is IntoVector {
     value instanceof Float64Array ||
     value instanceof Uint8Array ||
     (float16ArrayCtor !== undefined && value instanceof float16ArrayCtor) ||
-    (Array.isArray(value) && !Array.isArray(value[0]))
+    utilTypes.isPromise(value) ||
+    (Array.isArray(value) &&
+      (value.length === 0 || typeof value[0] === "number"))
   );
 }
 
@@ -2782,7 +2785,7 @@ interface JsonField {
   name: string;
   type: JsonDataType;
   nullable: boolean;
-  metadata: Map<string, string>;
+  metadata: Record<string, string>;
 }
 
 // Lance spells time units as "s", "ms", "us" and "ns", not as arrow's
@@ -2914,11 +2917,12 @@ export function dataTypeToJson(dataType: DataType): JsonDataType {
 }
 
 function fieldToJson(field: Field): JsonField {
+  const metadata = sanitizeMetadata(field.metadata);
   return {
     name: field.name,
     type: dataTypeToJson(field.type),
     nullable: field.nullable,
-    metadata: field.metadata,
+    metadata: metadata ? Object.fromEntries(metadata) : {},
   };
 }
 

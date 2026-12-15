@@ -1016,7 +1016,11 @@ def _split_map_values(data: Any, schema: Optional[pa.Schema]) -> Tuple[Any, dict
 
 
 def _map_input_type(
-    target_type: pa.DataType, values: list, *, use_target_for_nulls: bool = False
+    target_type: pa.DataType,
+    values: list,
+    *,
+    use_target_for_nulls: bool = False,
+    partial_merge: bool = False,
 ) -> pa.DataType:
     """The type of `values` with the map and struct layout of `target_type`.
 
@@ -1057,6 +1061,11 @@ def _map_input_type(
             if use_target_for_nulls and present
             else [*types, *sorted(input_names - types.keys())]
         )
+        # A merge clears fields supplied as null, so omit absent children from
+        # the source schema. Recurse only through structs since a merge replaces
+        # lists and maps as a whole.
+        if partial_merge and input_names:
+            names = [name for name in names if name in input_names]
         return pa.struct(
             [
                 (
@@ -1065,6 +1074,7 @@ def _map_input_type(
                         types.get(name, pa.null()),
                         [value.get(name) for value in present],
                         use_target_for_nulls=use_target_for_nulls,
+                        partial_merge=partial_merge,
                     ),
                 )
                 for name in names
@@ -1086,6 +1096,7 @@ def _set_map_columns(
     *,
     allow_replacement: bool,
     use_target_for_nulls: Optional[bool] = None,
+    partial_merge: bool = False,
 ) -> pa.Table:
     if use_target_for_nulls is None:
         use_target_for_nulls = allow_replacement
@@ -1103,7 +1114,10 @@ def _set_map_columns(
         map_values = [_model_value_to_arrow_compatible(v) for v in column_values]
         try:
             input_type = _map_input_type(
-                target_type, map_values, use_target_for_nulls=use_target_for_nulls
+                target_type,
+                map_values,
+                use_target_for_nulls=use_target_for_nulls,
+                partial_merge=partial_merge,
             )
             column = pa.array(map_values, type=input_type)
         except (TypeError, ValueError, pa.ArrowTypeError, pa.ArrowNotImplementedError):
@@ -1120,6 +1134,7 @@ def _rows_to_arrow(
     *,
     allow_replacement: bool = False,
     use_target_for_nulls: Optional[bool] = None,
+    partial_merge: bool = False,
 ) -> Optional[pa.Table]:
     """Convert Python rows or a pandas DataFrame whose blob or map fields need the
     target schema.
@@ -1153,6 +1168,7 @@ def _rows_to_arrow(
         schema,
         allow_replacement=allow_replacement,
         use_target_for_nulls=use_target_for_nulls,
+        partial_merge=partial_merge,
     )
 
 
@@ -1162,6 +1178,7 @@ def _rows_to_reader(
     overwrite_schema: Optional[pa.Schema],
     *,
     resolve_null_hints: bool = True,
+    partial_merge: bool = False,
 ) -> pa.RecordBatchReader:
     input_hints = schema if overwrite_schema is None else overwrite_schema
     data = _serialize_json_values(data, input_hints)
@@ -1172,6 +1189,7 @@ def _rows_to_reader(
         use_target_for_nulls=resolve_null_hints
         if overwrite_schema is not None
         else False,
+        partial_merge=partial_merge,
     )
     if table is None:
         if isinstance(data, list):
@@ -1202,6 +1220,7 @@ def _into_pyarrow_reader(
     *,
     overwrite_schema: Optional[pa.Schema] = None,
     resolve_null_hints: bool = True,
+    partial_merge: bool = False,
 ) -> pa.RecordBatchReader:
     from lancedb.dependencies import datasets
 
@@ -1243,11 +1262,19 @@ def _into_pyarrow_reader(
             return _table_from_batches(data, schema).to_reader()
         else:
             return _rows_to_reader(
-                data, schema, overwrite_schema, resolve_null_hints=resolve_null_hints
+                data,
+                schema,
+                overwrite_schema,
+                resolve_null_hints=resolve_null_hints,
+                partial_merge=partial_merge,
             )
     elif _check_for_pandas(data) and isinstance(data, pd.DataFrame):
         return _rows_to_reader(
-            data, schema, overwrite_schema, resolve_null_hints=resolve_null_hints
+            data,
+            schema,
+            overwrite_schema,
+            resolve_null_hints=resolve_null_hints,
+            partial_merge=partial_merge,
         )
     elif isinstance(data, pa.Table):
         return data.to_reader()
@@ -1272,7 +1299,9 @@ def _into_pyarrow_reader(
     ):
         return data.collect().to_arrow().to_reader()
     elif isinstance(data, Iterable) and not isinstance(data, str):
-        return _iterator_to_reader(data, schema, overwrite_schema=overwrite_schema)
+        return _iterator_to_reader(
+            data, schema, overwrite_schema=overwrite_schema, partial_merge=partial_merge
+        )
     else:
         raise TypeError(
             f"Unknown data type {type(data)}. "
@@ -1575,6 +1604,7 @@ def _iterator_to_reader(
     schema: Optional[pa.Schema] = None,
     *,
     overwrite_schema: Optional[pa.Schema] = None,
+    partial_merge: bool = False,
 ) -> pa.RecordBatchReader:
     # Each batch is treated as it's own reader, mainly so we can
     # re-use the _into_pyarrow_reader logic.
@@ -1594,6 +1624,7 @@ def _iterator_to_reader(
         target_schema,
         overwrite_schema=overwrite_schema,
         resolve_null_hints=not defer_nulls,
+        partial_merge=partial_merge,
     )
     schema = first.schema
     buffered_tables: Optional[deque[pa.Table]] = None
@@ -1670,6 +1701,7 @@ def _iterator_to_reader(
                 target_schema,
                 overwrite_schema=overwrite_schema,
                 resolve_null_hints=not defer_nulls,
+                partial_merge=partial_merge,
             ).read_all()
             yield from _cast_batch_table(table).to_batches()
 
@@ -1816,6 +1848,7 @@ def _sanitize_data(
     fill_value: float = 0.0,
     *,
     allow_subschema: bool = False,
+    partial_merge: bool = False,
     overwrite_schema: Optional[pa.Schema] = None,
 ) -> pa.RecordBatchReader:
     """
@@ -1838,6 +1871,8 @@ def _sanitize_data(
         If True, the input table is allowed to omit columns from the target schema.
         The target schema will be filtered to only include columns that are present
         in the input table before casting.
+    partial_merge : bool, default False
+        Preserve omitted struct fields when preparing Python rows for merge_insert.
     overwrite_schema : Optional[pa.Schema], default None
         For an overwrite, inherit applicable embedding metadata and use its
         vector fields for generated columns. Use existing fixed-size vector
@@ -1857,7 +1892,10 @@ def _sanitize_data(
     #    in the add_embeddings step.
     # 2. If `allow_subschemas` is True, there might be columns missing.
     reader = _into_pyarrow_reader(
-        data, target_schema, overwrite_schema=overwrite_schema
+        data,
+        target_schema,
+        overwrite_schema=overwrite_schema,
+        partial_merge=partial_merge,
     )
 
     inherited_embeddings = None
@@ -1872,7 +1910,7 @@ def _sanitize_data(
         reader,
         inherited_embeddings if inherited_embeddings is not None else target_schema,
         metadata=metadata,
-        fill_partial_vectors=overwrite_schema is not None,
+        infer_schema=overwrite_schema is not None,
     )
 
     # This happens before the cast so we can fix vector columns with
@@ -2822,7 +2860,7 @@ def _append_vector_columns(
     schema: Optional[pa.Schema] = None,
     *,
     metadata: Optional[dict] = None,
-    fill_partial_vectors: bool = False,
+    infer_schema: bool = False,
 ) -> pa.RecordBatchReader:
     """
     Use the embedding function to automatically embed the source columns and add the
@@ -2873,14 +2911,34 @@ def _append_vector_columns(
                 fields.append(target_field)
             else:
                 fields[col_idx] = target_field
+        elif (
+            target_field is not None
+            and _is_list_like(input_type)
+            and pa.types.is_null(input_type.value_type)
+        ):
+            # Rows such as [] infer a null child type, which cannot hold the
+            # embeddings generated for null rows.
+            fields[col_idx] = fields[col_idx].with_type(
+                pa.list_(target_field.type.value_type)
+            )
         elif target_field is not None:
-            # Even when partially filled batches are left alone, an all-null
-            # batch gets generated embeddings that need a floating-point type.
+            # Embeddings generated for null rows need a floating-point type.
             promoted = _promote_integer_vector_type(
-                input_type, target_field.type, infer_schema=fill_partial_vectors
+                input_type, target_field.type, infer_schema=infer_schema
             )
             if promoted is not None:
                 fields[col_idx] = fields[col_idx].with_type(promoted)
+            input_type = fields[col_idx].type
+            if (
+                pa.types.is_fixed_size_list(input_type)
+                and pa.types.is_fixed_size_list(target_field.type)
+                and input_type.list_size != target_field.type.list_size
+            ):
+                # Generated rows have the target width. A variable-size list
+                # holds both widths until sanitization handles the wrong rows.
+                fields[col_idx] = fields[col_idx].with_type(
+                    pa.list_(input_type.value_type)
+                )
     output_schema = pa.schema(fields, metadata=reader.schema.metadata)
 
     def gen():
@@ -2908,11 +2966,7 @@ def _append_vector_columns(
                                 batch.column_names.index(vector_column), field, array
                             )
                     continue
-                if (
-                    vectors is None
-                    or vectors.null_count == batch.num_rows
-                    or (fill_partial_vectors and vectors.null_count)
-                ):
+                if vectors is None or vectors.null_count:
                     func = embedding_function(vector_column)
                     source = batch[config["source_column"]]
                     missing_rows = None
@@ -2958,7 +3012,12 @@ def _append_vector_columns(
                         ]
                     if _is_half_float_vector_type(vector_type):
                         col_data = [_to_half_float(v) for v in col_data]
-                    array = pa.array(col_data, type=vector_type)
+                    if _is_integer_vector_type(vector_type):
+                        # pa.array truncates fractional values into an integer
+                        # type. A safe cast rejects them instead.
+                        array = pa.array(col_data).cast(vector_type)
+                    else:
+                        array = pa.array(col_data, type=vector_type)
                     if vectors is not None and missing_rows is not None:
                         # Select generated vectors only for null vector rows.
                         indices = np.arange(batch.num_rows)
@@ -2981,6 +3040,12 @@ def _is_half_float_vector_type(data_type: pa.DataType) -> bool:
     while _is_list_like(data_type):
         data_type = data_type.value_type
     return pa.types.is_float16(data_type)
+
+
+def _is_integer_vector_type(data_type: pa.DataType) -> bool:
+    while _is_list_like(data_type):
+        data_type = data_type.value_type
+    return pa.types.is_integer(data_type)
 
 
 def _to_half_float(vector: Any) -> Any:
@@ -3242,6 +3307,52 @@ class Table(ABC):
         ['Append']
         """
         raise NotImplementedError("delta is not supported for this table type")
+
+    def version_transaction(self, version: int) -> Dict[str, Any]:
+        """Read the transaction that produced one version of this table.
+
+        Only that version's own manifest and transaction are read. Unlike
+        [delta][lancedb.table.Table.delta], no earlier version has to exist, so
+        this works for version 1 and after
+        [optimize][lancedb.table.Table.optimize] has cleaned up the versions
+        before ``version``. The lookup does not depend on,
+        or change, the version this table has checked out.
+
+        Version 0 and versions that do not exist on the current branch,
+        including cleaned-up versions, raise ``ValueError``. LanceDB Enterprise
+        tables raise ``NotImplementedError``.
+
+        Parameters
+        ----------
+        version: int
+            The version number to read, starting at 1.
+
+        Returns
+        -------
+        Dict[str, Any]
+            A dict with ``version``, ``timestamp`` (the commit time, as
+            [list_versions][lancedb.table.Table.list_versions] reports it) and
+            ``transaction``. ``transaction`` is ``None`` when the version
+            recorded no transaction; otherwise it is a dict with
+            ``read_version``, ``uuid``, ``operation``, ``tag`` and
+            ``transaction_properties``, the same keys as
+            [TableDelta.list_transactions][lancedb.table.TableDelta.list_transactions].
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> db = lancedb.connect("memory://")
+        >>> table = db.create_table("version_transaction_example", [{"id": 1}])
+        >>> _ = table.add([{"id": 2}])
+        >>> record = table.version_transaction(table.version)
+        >>> record["version"]
+        2
+        >>> record["transaction"]["operation"]
+        'Append'
+        """
+        raise NotImplementedError(
+            "version_transaction is not supported for this table type"
+        )
 
     def __len__(self) -> int:
         """The number of rows in this Table"""
@@ -7100,6 +7211,13 @@ class LanceTable(Table):
         async_delta = LOOP.run(self._table.delta(from_version, to_version))
         return TableDelta(async_delta._inner)
 
+    def version_transaction(self, version: int) -> Dict[str, Any]:
+        """Read the transaction that produced one version.
+
+        See [Table.version_transaction][lancedb.table.Table.version_transaction].
+        """
+        return LOOP.run(self._table.version_transaction(version))
+
     @property
     def version(self) -> int:
         """Get the current version of the table"""
@@ -8330,6 +8448,8 @@ class LanceTable(Table):
         2  3  c  f
         """
         self._ensure_mutable()
+        if inspect.isclass(schema) and issubclass(schema, LanceModel):
+            schema = schema.to_arrow_schema()
         if isinstance(other_table, LanceTable):
             other_table = other_table.to_lance()
         else:
@@ -11772,6 +11892,7 @@ class AsyncTable:
             on_bad_vectors=on_bad_vectors,
             fill_value=fill_value,
             allow_subschema=True,
+            partial_merge=True,
         )
         if isinstance(data, pa.Table):
             data = pa.RecordBatchReader.from_batches(data.schema, data.to_batches())
@@ -12840,12 +12961,7 @@ class AsyncTable:
         """
         versions = await self._inner.list_versions()
         for v in versions:
-            # Use integer math: float division on ~1e18 nanosecond
-            # values loses sub-millisecond precision.
-            seconds, nanos = divmod(v["timestamp"], 1_000_000_000)
-            v["timestamp"] = datetime.fromtimestamp(seconds) + timedelta(
-                microseconds=nanos // 1000
-            )
+            v["timestamp"] = _version_timestamp(v["timestamp"])
 
         return versions
 
@@ -12862,6 +12978,16 @@ class AsyncTable:
         ``AsyncRecordBatchReader`` values.
         """
         return AsyncTableDelta(await self._inner.delta(from_version, to_version))
+
+    async def version_transaction(self, version: int) -> Dict[str, Any]:
+        """Read the transaction that produced one version.
+
+        See [Table.version_transaction][lancedb.table.Table.version_transaction]
+        for the returned keys and error behavior.
+        """
+        record = await self._inner.version_transaction(version)
+        record["timestamp"] = _version_timestamp(record["timestamp"])
+        return record
 
     async def checkout(self, version: int | str | datetime):
         """
@@ -13925,6 +14051,14 @@ class AsyncStagedWrite:
     async def abort(self) -> None:
         """Discard the staged write. Repeating an abort is safe."""
         await self._inner.abort()
+
+
+def _version_timestamp(nanos: int) -> datetime:
+    """Convert a version commit time in nanoseconds to the `list_versions` form."""
+    # Use integer math: float division on ~1e18 nanosecond values loses
+    # sub-millisecond precision.
+    seconds, nanos = divmod(nanos, 1_000_000_000)
+    return datetime.fromtimestamp(seconds) + timedelta(microseconds=nanos // 1000)
 
 
 class TableDelta:

@@ -249,9 +249,11 @@ pub enum BlobWriterListItem {
     Item,
 }
 
-/// Scalar or named-struct Function output.
+/// Scalar, named-struct or table Function output.
 ///
 /// `kind` remains a string so unknown future result shapes can be decoded.
+/// A `table` output's `fields` are the columns of the rows the Function
+/// yields, zero or more per input row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionOutput {
     pub kind: String,

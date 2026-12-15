@@ -2052,6 +2052,20 @@ async def test_remote_drop_all_tables(method, kwargs, list_path, table_prefix):
     assert requests == expected_requests * 2
 
 
+def test_version_transaction_not_supported():
+    requests = []
+
+    def handler(request):
+        requests.append(request.path)
+        send_json(request, {})
+
+    with mock_lancedb_connection(handler) as db:
+        table = db.open_table("test")
+        with pytest.raises(NotImplementedError, match="LanceDB Embedded"):
+            table.version_transaction(1)
+    assert requests == ["/v1/table/test/describe/"]
+
+
 def test_table_to_pandas_not_supported():
     def handler(request):
         if request.path == "/v1/table/test/create/?mode=create":

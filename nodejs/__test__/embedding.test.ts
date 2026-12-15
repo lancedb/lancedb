@@ -8,7 +8,7 @@ import {
 } from "apache-arrow";
 import * as tmp from "tmp";
 
-import { blob, connect } from "../lancedb";
+import { blob, connect, embedding } from "../lancedb";
 import {
   Binary,
   Bool,
@@ -1289,7 +1289,7 @@ describe("embedding functions", () => {
 
   testOpenAIInteg("propagates variables through all methods", async () => {
     delete process.env.OPENAI_API_KEY;
-    const registry = getRegistry();
+    const registry = embedding.getRegistry();
     registry.setVar("openai_api_key", "sk-...");
     const func = registry.get("openai")?.create({
       model: "text-embedding-ada-002",
@@ -1521,6 +1521,101 @@ describe("embedding functions", () => {
       expect(stringSchema3).toEqual(stringExpectedSchema);
     },
   );
+  test("vectorField accepts partial FieldOptions without datatype", async () => {
+    class MockWithNdims extends EmbeddingFunction<string> {
+      ndims() {
+        return 3;
+      }
+      embeddingDataType(): Float {
+        return new Float32();
+      }
+      async computeSourceEmbeddings(data: string[]) {
+        return data.map(() => [1, 2, 3]);
+      }
+    }
+
+    class MockWithoutNdims extends EmbeddingFunction<string> {
+      embeddingDataType(): Float {
+        return new Float32();
+      }
+      async computeSourceEmbeddings(data: string[]) {
+        return data.map(() => [1, 2, 3]);
+      }
+    }
+
+    const withNdims = new MockWithNdims();
+    const withoutNdims = new MockWithoutNdims();
+    const expectedVectorType = new FixedSizeList(
+      3,
+      new Field("item", new Float32(), true),
+    );
+
+    const [dimsOnlyType] = withoutNdims.vectorField({ dims: 3 });
+    expect(dimsOnlyType).toEqual(expectedVectorType);
+
+    const [undefinedDatatypeType] = withoutNdims.vectorField({
+      datatype: undefined,
+      dims: 3,
+    });
+    expect(undefinedDatatypeType).toEqual(expectedVectorType);
+
+    const [emptyOptsType] = withNdims.vectorField({});
+    expect(emptyOptsType).toEqual(expectedVectorType);
+
+    // Structural Partial<FieldOptions> compatibility: extra keys and class instances.
+    const optsWithExtraKey = {
+      datatype: new Float32(),
+      dims: 3,
+      name: "embedding",
+    };
+    const [extraKeyType] = withoutNdims.vectorField(optsWithExtraKey);
+    expect(extraKeyType).toEqual(expectedVectorType);
+
+    const dimsWithExtraKey = { dims: 3, name: "embedding" };
+    const [dimsExtraKeyType] = withoutNdims.vectorField(dimsWithExtraKey);
+    expect(dimsExtraKeyType).toEqual(expectedVectorType);
+
+    class CustomFieldOptions {
+      datatype = new Float32();
+      dims = 3;
+    }
+    const [classOptsType] = withoutNdims.vectorField(new CustomFieldOptions());
+    expect(classOptsType).toEqual(expectedVectorType);
+
+    expect(() => withoutNdims.vectorField({})).toThrow(
+      "ndims is required for vector field",
+    );
+
+    // Non-FieldOptions objects and null are still rejected clearly instead of throwing
+    // an internal `in`-operator TypeError.
+    expect(() =>
+      // biome-ignore lint/suspicious/noExplicitAny: runtime validation test
+      withNdims.vectorField({ unexpected: true } as any),
+    ).toThrow("Expected a Type to have a typeId property");
+    expect(() =>
+      // biome-ignore lint/suspicious/noExplicitAny: runtime validation test
+      withNdims.vectorField([] as any),
+    ).toThrow("Expected a Type to have a typeId property");
+    expect(() =>
+      // biome-ignore lint/suspicious/noExplicitAny: runtime validation test
+      withNdims.vectorField(new Date() as any),
+    ).toThrow("Expected a Type to have a typeId property");
+    expect(() =>
+      // biome-ignore lint/suspicious/noExplicitAny: runtime validation test
+      withNdims.vectorField(null as any),
+    ).toThrow("Expected a Type but object was null/undefined");
+    expect(() =>
+      // biome-ignore lint/suspicious/noExplicitAny: runtime validation test
+      withNdims.sourceField(null as any),
+    ).toThrow("Datatype is required");
+
+    // End-to-end table creation via LanceSchema with `{ dims: 3 }`.
+    const schema = LanceSchema({
+      text: withoutNdims.sourceField(new Utf8()),
+      vector: withoutNdims.vectorField({ dims: 3 }),
+    });
+    expect(schema.fields[1].type).toEqual(expectedVectorType);
+  });
   test("parses one function writing several vector columns", async () => {
     class MockEmbeddingFunction extends EmbeddingFunction<string> {
       ndims() {

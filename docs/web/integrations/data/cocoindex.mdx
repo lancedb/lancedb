@@ -1,0 +1,106 @@
+---
+title: "CocoIndex"
+sidebarTitle: "CocoIndex"
+description: "Keep a LanceDB table in sync with source files using CocoIndex: chunk and embed Markdown files, store one row per chunk, and process only what changed on each run."
+keywords: ["cocoindex", "incremental", "etl", "embedding", "rag", "ingestion"]
+---
+
+import {
+  PyCocoindexApp,
+  PyCocoindexSearch,
+} from '/snippets/cocoindex.mdx';
+
+[CocoIndex](https://cocoindex.io) is an open-source framework for incremental data
+transformation. You write the transformation in Python, and CocoIndex's Rust engine keeps
+the target in sync with the source: each run processes only the source data and code that
+changed since the last run. Its LanceDB target writes rows to a LanceDB table and inserts,
+updates, and deletes them to match what your code declares.
+
+The example reads Markdown files from a folder, splits them into chunks, embeds each chunk
+with a local Sentence Transformers model, and stores one row per chunk in a LanceDB table.
+When a file changes, only that file is embedded again.
+
+## Install {#install}
+
+CocoIndex needs Python 3.11 or later. Install it with its LanceDB and Sentence Transformers
+extras:
+
+```bash
+pip install -U "cocoindex[lancedb,sentence_transformers]"
+```
+
+The examples use `cocoindex` 1.4.0. CocoIndex records what each run wrote, and caches
+function results, in a local LMDB database at the path in `COCOINDEX_DB`. The `cocoindex`
+command-line tool reads it from a `.env` file:
+
+```bash
+echo "COCOINDEX_DB=./cocoindex.db" > .env
+```
+
+Put the Markdown files to index in a `markdown_files` folder in the same directory. The
+embedding model, `all-MiniLM-L6-v2`, runs locally, so no API key is needed.
+
+## Define the pipeline {#define-the-pipeline}
+
+Save the pipeline as `main.py`:
+
+<CodeBlock filename="Python" language="Python" icon="python">
+  {PyCocoindexApp}
+</CodeBlock>
+
+- `DocEmbedding` defines the table's columns. `TableSchema.from_class()` maps its fields to
+  Arrow types, and the `embedding` field becomes a fixed-size vector column whose size
+  comes from the embedding model.
+- `mount_table_target()` declares the table with `id` as its primary key, and
+  `declare_row()` declares one row for each chunk. `IdGenerator` gives each chunk an ID that
+  stays the same between runs.
+- `@coco.fn(memo=True)` on `process_file` skips a file when neither its content nor the
+  code has changed since the last run.
+
+## Run the pipeline {#run-the-pipeline}
+
+```bash
+cocoindex update main.py
+```
+
+The first run creates the `doc_embeddings` table in `./lancedb_data` and adds a row for each
+chunk. Run the same command after you change the files: CocoIndex embeds only the new and
+edited files, replaces their rows, and deletes the rows of files you removed. To keep
+watching the folder instead, pass `live=True` to `localfs.walk_dir()` and run
+`cocoindex update -L main.py`.
+
+CocoIndex also runs LanceDB's `optimize()` on the table when its fragment and index
+statistics cross maintenance thresholds.
+
+<Warning>
+CocoIndex owns this table. Its first run creates the table and replaces any existing table
+with the same name, and it drops the table if the pipeline stops declaring it. Give it a
+table that only CocoIndex writes to; other connections can read it. To write rows into a
+table that you create and manage yourself, pass `managed_by="user"` to
+`mount_table_target()`.
+</Warning>
+
+## Search the table {#search-the-table}
+
+The result is an ordinary LanceDB table. Embed the query with the same model and search the
+vector column:
+
+<CodeBlock filename="Python" language="Python" icon="python">
+  {PyCocoindexSearch}
+</CodeBlock>
+
+## Declare indexes {#declare-indexes}
+
+A CocoIndex table target can also declare a vector index with `declare_vector_index()`
+(IVF-PQ or HNSW-PQ) and a full-text search index with `declare_fts_index()`. CocoIndex keeps
+the table's indexes in step with these declarations: changing one replaces the index, and
+removing one drops it. See the
+[LanceDB connector reference](https://cocoindex.io/docs/connectors/lancedb/) for the
+parameters.
+
+## Learn more {#learn-more}
+
+- [CocoIndex LanceDB connector reference](https://cocoindex.io/docs/connectors/lancedb/)
+- [Text embedding with LanceDB](https://cocoindex.io/docs/examples/text-embedding-lancedb/),
+  the CocoIndex example this page adapts
+- [CocoIndex on GitHub](https://github.com/cocoindex-io/cocoindex)
