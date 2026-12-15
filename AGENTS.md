@@ -1,4 +1,5 @@
-LanceDB is a database designed for retrieval, including vector, full-text, and hybrid search.
+LanceDB is the multimodal lakehouse for AI. Teams use it to store data, generate features,
+search (vector, full-text, and hybrid), curate, and stream data to training.
 It is a wrapper around Lance. There are two editions: LanceDB Embedded (in-process, like
 SQLite) and LanceDB Enterprise (a server cluster reached over HTTP).
 
