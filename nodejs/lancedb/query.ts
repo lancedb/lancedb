@@ -1172,14 +1172,10 @@ export class StandardQueryBase<
     }
 
     this.doCall((inner: NativeQueryType) => {
-      if (typeof query === "string") {
-        inner.fullTextSearch({
-          query: query,
-          columns: columns,
-        });
-      } else {
-        inner.fullTextSearch({ query: query.inner });
-      }
+      inner.fullTextSearch({
+        query: typeof query === "string" ? query : query.inner,
+        columns: columns,
+      });
     });
     return this;
   }
@@ -2118,14 +2114,10 @@ export class Query extends StandardQueryBase<NativeQuery> {
 
   nearestToText(query: string | FullTextQuery, columns?: string[]): Query {
     this.doCall((inner) => {
-      if (typeof query === "string") {
-        inner.fullTextSearch({
-          query: query,
-          columns: columns,
-        });
-      } else {
-        inner.fullTextSearch({ query: query.inner });
-      }
+      inner.fullTextSearch({
+        query: typeof query === "string" ? query : query.inner,
+        columns: columns,
+      });
     });
     return this;
   }
