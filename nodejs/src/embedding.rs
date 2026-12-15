@@ -49,3 +49,71 @@ fn cast_column(source: &[u8], target: &[u8]) -> Result<Vec<u8>, ArrowError> {
     }
     writer.into_inner()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{
+        Array, ArrayRef, ListArray,
+        cast::AsArray,
+        types::{Float32Type, Int32Type, Int64Type},
+    };
+    use arrow_schema::{Field, Schema};
+
+    use super::*;
+
+    fn input(vectors: ListArray) -> Buffer {
+        let batch =
+            RecordBatch::try_from_iter([("vector", Arc::new(vectors) as ArrayRef)]).unwrap();
+        let mut writer = FileWriter::try_new(Vec::new(), &batch.schema()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.into_inner().unwrap().into()
+    }
+
+    fn target(element_type: DataType) -> Buffer {
+        let schema = Schema::new(vec![Field::new(
+            "vector",
+            DataType::FixedSizeList(Arc::new(Field::new_list_field(element_type, true)), 2),
+            true,
+        )]);
+        FileWriter::try_new(Vec::new(), &schema)
+            .unwrap()
+            .into_inner()
+            .unwrap()
+            .into()
+    }
+
+    #[test]
+    fn casts_sliced_int64_vectors_and_preserves_null_rows() {
+        let vectors = ListArray::from_iter_primitive::<Int64Type, _, _>([
+            Some([Some(9), Some(8)]),
+            Some([Some(4), Some(1)]),
+            None,
+        ])
+        .slice(1, 2);
+        let bytes = cast_embedding_column(input(vectors), target(DataType::Float32)).unwrap();
+        let batch = FileReader::try_new(Cursor::new(bytes), None)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let vectors = batch.column(0).as_fixed_size_list();
+        let first = vectors.value(0);
+        assert_eq!(
+            first.as_primitive::<Float32Type>().values().as_ref(),
+            &[4.0, 1.0]
+        );
+        assert!(vectors.is_null(1));
+    }
+
+    #[test]
+    fn rejects_out_of_range_uint8_vectors() {
+        let vectors =
+            ListArray::from_iter_primitive::<Int32Type, _, _>([Some([Some(256), Some(-1)]), None]);
+        let Err(error) = cast_embedding_column(input(vectors), target(DataType::UInt8)) else {
+            panic!("out-of-range input must fail the strict cast");
+        };
+        assert!(error.reason.contains("Failed to cast supplied vectors"));
+    }
+}
