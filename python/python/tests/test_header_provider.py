@@ -36,6 +36,8 @@ class TestOAuthProvider:
     @pytest.mark.parametrize("clock_adjustment", [-3600, 3600])
     def test_refresh_ignores_wall_clock_adjustments(self, mocker, clock_adjustment):
         clock = mocker.patch("lancedb.remote.header.time", autospec=True)
+        clock.CLOCK_BOOTTIME = 7
+        clock.clock_gettime = mocker.Mock(return_value=100)
         clock.time.return_value = 10_000
         clock.monotonic.return_value = 100
         fetched = []
@@ -50,20 +52,62 @@ class TestOAuthProvider:
 
         clock.time.return_value = 10_090 + clock_adjustment
         clock.monotonic.return_value = 190
+        clock.clock_gettime.return_value = 190
         assert provider.get_headers()["Authorization"] == "Bearer token1"
         assert fetched == ["token1"]
 
         clock.time.return_value += 10
         clock.monotonic.return_value = 200
+        clock.clock_gettime.return_value = 200
         assert provider.get_headers()["Authorization"] == "Bearer token2"
 
         clock.time.return_value += 99
         clock.monotonic.return_value = 299
+        clock.clock_gettime.return_value = 299
         assert provider.get_headers()["Authorization"] == "Bearer token2"
         clock.time.return_value += 1
         clock.monotonic.return_value = 300
+        clock.clock_gettime.return_value = 300
         assert provider.get_headers()["Authorization"] == "Bearer token3"
         assert fetched == ["token1", "token2", "token3"]
+        clock.clock_gettime.assert_called_with(clock.CLOCK_BOOTTIME)
+
+    @pytest.mark.parametrize("has_boottime", [True, False])
+    def test_refresh_after_system_suspend(self, mocker, has_boottime):
+        clock = mocker.patch("lancedb.remote.header.time", autospec=True)
+        clock.CLOCK_BOOTTIME = 7
+        clock.clock_gettime = mocker.Mock(return_value=100)
+        if not has_boottime:
+            del clock.CLOCK_BOOTTIME
+        clock.time.return_value = 10_000
+        clock.monotonic.return_value = 100
+        fetcher = mocker.Mock(
+            side_effect=[
+                {"access_token": "token1", "expires_in": 120},
+                {"access_token": "token2", "expires_in": 120},
+            ]
+        )
+        provider = OAuthProvider(fetcher, refresh_buffer_seconds=20)
+        assert provider.get_headers()["Authorization"] == "Bearer token1"
+
+        # Ten seconds awake, then 180 seconds suspended. Linux's monotonic
+        # clock stops during suspend, while boottime and wall time advance.
+        clock.time.return_value = 10_010
+        clock.monotonic.return_value = 110
+        clock.clock_gettime.return_value = 110
+        assert provider.get_headers()["Authorization"] == "Bearer token1"
+        assert fetcher.call_count == 1
+
+        clock.time.return_value = 10_190
+        clock.clock_gettime.return_value = 290
+        assert provider.get_headers()["Authorization"] == "Bearer token2"
+        assert fetcher.call_count == 2
+        assert provider.get_headers()["Authorization"] == "Bearer token2"
+        if has_boottime:
+            clock.clock_gettime.assert_called_with(clock.CLOCK_BOOTTIME)
+            clock.time.assert_not_called()
+        else:
+            clock.clock_gettime.assert_not_called()
 
     def test_init(self):
         """Test OAuthProvider initialization."""
