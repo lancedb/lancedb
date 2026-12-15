@@ -2076,6 +2076,23 @@ def test_where_keeps_postfilter_when_prefilter_omitted(table):
         assert make().where("id > 0")._postfilter is None, make.__name__
 
 
+def test_fts_where_keeps_postfilter_results(tmp_path):
+    db = lancedb.connect(tmp_path)
+    # Longer texts score lower, so ids 0 to 4 are the top five matches for "dog".
+    table = db.create_table(
+        "docs", [{"id": i, "text": "dog " + "cat " * i} for i in range(20)]
+    )
+    table.create_index("text", config=FTS())
+
+    def search():
+        return table.search("dog", query_type="fts").limit(5)
+
+    filters = search().where("id >= 3", prefilter=False).where("id < 18")
+    assert sorted(row["id"] for row in filters.to_list()) == [3, 4]
+    filters = search().where("id >= 3").where("id < 18")
+    assert sorted(row["id"] for row in filters.to_list()) == [3, 4, 5, 6, 7]
+
+
 def test_hybrid_where_keeps_postfilter_for_vector_leg(table):
     query = (
         LanceHybridQueryBuilder(table, None, "vector")
