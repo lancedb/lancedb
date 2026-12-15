@@ -169,3 +169,25 @@ def test_table_search_with_empty_reranker_api_results(tmp_path, provider: str):
     assert hybrid_result.schema.field("_relevance_score").type == pa.float32()
     assert "_distance" in hybrid_result.column_names
     assert "_score" in hybrid_result.column_names
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize("indices", [[0, 0], [None], [True], [1.5], [-1], [2]])
+def test_rejects_invalid_document_indices(provider, indices):
+    reranker = _make_reranker(provider, return_score="all")
+    client = reranker._client
+    if provider == "jina":
+        client.post.return_value.json.return_value = {
+            "results": [{"index": i, "relevance_score": 0.8} for i in indices]
+        }
+    elif provider == "watsonx":
+        client.generate.return_value = {
+            "results": [{"index": i, "score": 0.8} for i in indices]
+        }
+    else:
+        client.rerank.return_value.results = [
+            SimpleNamespace(index=i, relevance_score=0.8) for i in indices
+        ]
+
+    with pytest.raises(ValueError, match="document index"):
+        reranker.rerank_vector("query", _vector_candidates())

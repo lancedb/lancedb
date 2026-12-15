@@ -10,6 +10,7 @@ import pyarrow as pa
 
 from ..util import attempt_import_or_raise
 from .base import Reranker
+from .util import validate_document_indices
 
 DEFAULT_WATSONX_URL = "https://us-south.ml.cloud.ibm.com"
 
@@ -161,6 +162,7 @@ class WatsonxReranker(Reranker):
         indices, scores = zip(
             *[(result["index"], result["score"]) for result in results]
         )
+        validate_document_indices(indices, len(result_set))
         result_set = result_set.take(list(indices))
         result_set = result_set.append_column(
             "_relevance_score", pa.array(scores, type=pa.float32())
