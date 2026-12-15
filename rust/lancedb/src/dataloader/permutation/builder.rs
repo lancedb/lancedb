@@ -575,6 +575,37 @@ mod tests {
         assert_eq!(row_ids(Some(true)).await, indexed);
     }
 
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn test_remote_permutation_builder_forwards_use_scalar_index() {
+        // Enterprise tables reject use_scalar_index(false) before sending the
+        // query, so the error proves the builder's filtered scan carries it.
+        let table = Table::new_with_handler("remote_base", |request| match request.url().path() {
+            "/v1/table/remote_base/describe/" => http::Response::builder()
+                .status(200)
+                .body(br#"{"version":1,"schema":{"fields":[]}}"#.to_vec())
+                .unwrap(),
+            "/v1/table/remote_base/count_rows/" => http::Response::builder()
+                .status(200)
+                .body(b"1".to_vec())
+                .unwrap(),
+            path => panic!("the filtered scan must not be sent: {path}"),
+        });
+
+        let err = PermutationBuilder::new(table)
+            .with_filter("value > 0".to_string())
+            .with_use_scalar_index(false)
+            .build()
+            .await
+            .err()
+            .expect("the builder's scan must carry use_scalar_index(false)");
+        assert!(
+            matches!(&err, Error::NotSupported { message }
+                if message.contains("use_scalar_index(false)")),
+            "unexpected error: {err}"
+        );
+    }
+
     #[tokio::test]
     async fn test_native_scan_order_is_deterministic() {
         let temp_dir = tempfile::tempdir().unwrap();

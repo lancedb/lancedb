@@ -5032,6 +5032,11 @@ mod tests {
                 .only_if(filter)
                 .limit(5)
         };
+        let vector_index_plan = vector_query().explain_plan(true).await.unwrap();
+        assert!(
+            uses_scalar_index(&vector_index_plan),
+            "the default prefiltered vector plan should use the scalar index, got:\n{vector_index_plan}"
+        );
         let vector_scan_plan = vector_query()
             .use_scalar_index(false)
             .explain_plan(true)

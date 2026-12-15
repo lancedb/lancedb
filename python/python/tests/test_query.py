@@ -6914,6 +6914,8 @@ def test_use_scalar_index_false_scans_filter(tmp_db):
     def vector_query():
         return table.search([120.0, 1.0]).where(SCALAR_INDEX_FILTER).limit(5)
 
+    default_vector_plan = vector_query().explain_plan(verbose=True)
+    assert _plan_uses_scalar_index(default_vector_plan), default_vector_plan
     vector_plan = vector_query().use_scalar_index(False).explain_plan(verbose=True)
     assert not _plan_uses_scalar_index(vector_plan), vector_plan
     assert ids(vector_query()) == [118, 119, 120, 121, 122]
@@ -6978,6 +6980,8 @@ async def test_use_scalar_index_false_scans_filter_async(tmp_path):
             table.query().nearest_to([120.0, 1.0]).where(SCALAR_INDEX_FILTER).limit(5)
         )
 
+    default_vector_plan = await vector_query().explain_plan(True)
+    assert _plan_uses_scalar_index(default_vector_plan), default_vector_plan
     vector_plan = await vector_query().use_scalar_index(False).explain_plan(True)
     assert not _plan_uses_scalar_index(vector_plan), vector_plan
     assert await ids(vector_query().use_scalar_index(False)) == [

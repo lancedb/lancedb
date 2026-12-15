@@ -2392,10 +2392,8 @@ class StreamingDataset(IterableDataset):
         rather than pylance, so this also works against a remote table.
         """
         query = pinned_table.search().where(self._filter).select(["_rowoffset"])
-        # Pickles from before the option existed have no attribute.
-        use_scalar_index = getattr(self, "_use_scalar_index", None)
-        if use_scalar_index is not None:
-            query = query.use_scalar_index(use_scalar_index)
+        if self._use_scalar_index is not None:
+            query = query.use_scalar_index(self._use_scalar_index)
         live_offsets = query.to_arrow().column("_rowoffset").to_numpy()
         # Block and row semantics assume ascending order, which scan
         # execution order doesn't guarantee.
@@ -3623,6 +3621,7 @@ class StreamingDataset(IterableDataset):
         self._plan_branch = getattr(self, "_plan_branch", None)
         self._plan_base_version = getattr(self, "_plan_base_version", None)
         self._plan_base_branch = getattr(self, "_plan_base_branch", None)
+        self._use_scalar_index = getattr(self, "_use_scalar_index", None)
         self._consumer_iterator_lock = threading.Lock()
         self._metrics_callback = getattr(self, "_metrics_callback", None)
         self._metrics_history_size = getattr(

@@ -2634,3 +2634,18 @@ def test_permutation_builder_use_scalar_index(mem_db):
     assert len(expected) == 750
     assert row_ids(permutation_builder(tbl).use_scalar_index(False)) == expected
     assert row_ids(permutation_builder(tbl).use_scalar_index(True)) == expected
+
+
+def test_permutation_builder_forwards_use_scalar_index_to_scan():
+    # Enterprise tables reject use_scalar_index(False) before sending the
+    # query, so the error proves the builder's filtered scan carries it.
+    server = MockPermutationServer(num_rows=8)
+    with mock_remote_table(server) as table:
+        with pytest.raises(NotImplementedError, match=r"use_scalar_index\(false\)"):
+            permutation_builder(table).filter("id >= 2").use_scalar_index(
+                False
+            ).execute()
+        assert server.scans == []
+
+        permutation_builder(table).filter("id >= 2").execute()
+        assert len(server.scans) == 1
