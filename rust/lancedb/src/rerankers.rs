@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use std::{collections::BTreeSet, str::FromStr, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    str::FromStr,
+    sync::Arc,
+};
 
-use arrow::compute::{concat_batches, filter_record_batch};
-use arrow_array::{Array, BooleanArray, RecordBatch, UInt64Array, new_null_array};
+use arrow::compute::{concat_batches, filter_record_batch, take};
+use arrow_array::{Array, BooleanArray, RecordBatch, UInt32Array, UInt64Array, new_null_array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use lance::dataset::ROW_ID;
@@ -147,7 +151,7 @@ pub trait Reranker: std::fmt::Debug + Sync + Send {
         extract_row_ids(&fts_results, "fts_results")?;
 
         // Line columns up by name: `_distance` only exists in the vector results and
-        // `_score` only in the FTS results, so each side gets nulls for the other's.
+        // `_score` only in the FTS results.
         let schema = merged_schema(&vector_results.schema(), &fts_results.schema())?;
         let combined = concat_batches(
             &schema,
@@ -167,8 +171,44 @@ pub trait Reranker: std::fmt::Debug + Sync + Send {
 
         let combined = filter_record_batch(&combined, &mask.finish())?;
 
-        Ok(combined)
+        // A row both searches returned keeps its vector copy, so take the columns
+        // only one side has from that side's row with the same `_rowid`.
+        let row_ids = extract_row_ids(&combined, "merged results")?;
+        let mut columns = combined.columns().to_vec();
+        for (side, other) in [
+            (&vector_results, &fts_results),
+            (&fts_results, &vector_results),
+        ] {
+            let positions = first_positions(side, row_ids)?;
+            for (idx, field) in schema.fields().iter().enumerate() {
+                if let (Some(column), None) = (
+                    side.column_by_name(field.name()),
+                    other.column_by_name(field.name()),
+                ) {
+                    columns[idx] = take(column, &positions, None)?;
+                }
+            }
+        }
+
+        Ok(RecordBatch::try_new(schema, columns)?)
     }
+}
+
+/// For each of `row_ids`, the position of its first row in `batch`, or null.
+fn first_positions(batch: &RecordBatch, row_ids: &UInt64Array) -> Result<UInt32Array> {
+    let mut positions = HashMap::new();
+    for (position, row_id) in extract_row_ids(batch, "rerank input")?
+        .values()
+        .iter()
+        .enumerate()
+    {
+        positions.entry(*row_id).or_insert(position as u32);
+    }
+    Ok(row_ids
+        .values()
+        .iter()
+        .map(|row_id| positions.get(row_id).copied())
+        .collect())
 }
 
 /// The vector fields followed by the FTS-only fields. A field missing from one
@@ -285,7 +325,10 @@ mod tests {
             [Some(0.5), Some(2.0), None]
         );
         let scores = merged["_score"].as_primitive::<Float32Type>();
-        assert_eq!(scores.iter().collect::<Vec<_>>(), [None, None, Some(9.0)]);
+        assert_eq!(
+            scores.iter().collect::<Vec<_>>(),
+            [None, Some(7.0), Some(9.0)]
+        );
 
         let mismatched = RecordBatch::try_from_iter([
             (

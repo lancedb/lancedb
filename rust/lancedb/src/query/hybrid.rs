@@ -6,8 +6,9 @@ use arrow::compute::{
     max, min,
 };
 use arrow_array::{
-    Float32Array, RecordBatch, cast::AsArray, cast::downcast_array, types::Float32Type,
-    types::UInt64Type,
+    Array, Float32Array, Int32Array, RecordBatch,
+    cast::{AsArray, downcast_array},
+    types::{Float32Type, Int32Type, UInt64Type},
 };
 use arrow_schema::{DataType, Field, Schema, SortOptions};
 use lance::dataset::ROW_ID;
@@ -17,26 +18,83 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 
-/// The `_distance` and `_score` of each row before normalization, keyed by `_rowid`.
+/// Column a vector search adds when it runs more than one query vector.
+const QUERY_INDEX: &str = "query_index";
+
+/// The `_distance` and `_score` of each row before and after normalization.
 ///
 /// Rerankers receive normalized scores, but the hybrid result reports the values the
 /// vector and FTS searches returned, with null where a search did not return the row.
+/// Only columns the reranker passed through unchanged are restored; a reranker that
+/// writes its own `_distance` or `_score` keeps its values. With several query vectors
+/// the same row can come back once per query vector with different distances, so
+/// distances are then keyed by `(_rowid, query_index)`.
 #[derive(Debug, Default)]
 pub struct OriginalScores {
-    distances: HashMap<u64, Option<f32>>,
-    scores: HashMap<u64, Option<f32>>,
+    batched: bool,
+    distances: HashMap<ScoreKey, ScorePair>,
+    scores: HashMap<ScoreKey, ScorePair>,
+}
+
+type ScoreKey = (u64, Option<i32>);
+
+#[derive(Debug, Clone, Copy)]
+struct ScorePair {
+    original: Option<f32>,
+    normalized: Option<f32>,
 }
 
 impl OriginalScores {
-    pub fn capture(vec_results: &RecordBatch, fts_results: &RecordBatch) -> Self {
+    /// Record the scores before normalization. `batched` says whether the vector
+    /// search ran more than one query vector, which is when it adds a `query_index`
+    /// column.
+    pub fn capture(vec_results: &RecordBatch, fts_results: &RecordBatch, batched: bool) -> Self {
+        let pairs = |scores: HashMap<ScoreKey, Option<f32>>| {
+            scores
+                .into_iter()
+                .map(|(key, original)| {
+                    let normalized = None;
+                    (
+                        key,
+                        ScorePair {
+                            original,
+                            normalized,
+                        },
+                    )
+                })
+                .collect()
+        };
         Self {
-            distances: scores_by_row_id(vec_results, DIST_COL),
-            scores: scores_by_row_id(fts_results, SCORE_COL),
+            batched,
+            distances: pairs(scores_by_key(vec_results, DIST_COL, batched)),
+            scores: pairs(scores_by_key(fts_results, SCORE_COL, false)),
         }
     }
 
-    /// Replace the `_distance` and `_score` columns of the reranked `results`, when
-    /// present, with the captured values.
+    /// Record the normalized scores handed to the reranker.
+    pub fn with_normalized(mut self, vec_results: &RecordBatch, fts_results: &RecordBatch) -> Self {
+        let normalized = [
+            (
+                &mut self.distances,
+                scores_by_key(vec_results, DIST_COL, self.batched),
+            ),
+            (
+                &mut self.scores,
+                scores_by_key(fts_results, SCORE_COL, false),
+            ),
+        ];
+        for (pairs, values) in normalized {
+            for (key, value) in values {
+                if let Some(pair) = pairs.get_mut(&key) {
+                    pair.normalized = value;
+                }
+            }
+        }
+        self
+    }
+
+    /// Put the original values back into the `_distance` and `_score` columns of the
+    /// reranked `results` that still hold the normalized values handed to the reranker.
     pub fn restore(&self, results: RecordBatch) -> Result<RecordBatch> {
         let Some(row_ids) = results
             .column_by_name(ROW_ID)
@@ -44,23 +102,41 @@ impl OriginalScores {
         else {
             return Ok(results);
         };
+        let query_indices = query_indices(&results, self.batched);
         let schema = results.schema();
         let mut fields = schema.fields().to_vec();
         let mut columns = results.columns().to_vec();
-        for (name, originals) in [(DIST_COL, &self.distances), (SCORE_COL, &self.scores)] {
+        for (name, pairs, query_indices) in [
+            (DIST_COL, &self.distances, query_indices),
+            (SCORE_COL, &self.scores, None),
+        ] {
             let Some((idx, field)) = schema.column_with_name(name) else {
                 continue;
             };
-            let values = row_ids
-                .iter()
-                .map(|row_id| row_id.and_then(|id| originals.get(&id).copied().flatten()))
+            let Some(current) = columns[idx].as_primitive_opt::<Float32Type>() else {
+                continue;
+            };
+            let pair_at = |i: usize| {
+                let row_id = row_ids.is_valid(i).then(|| row_ids.value(i))?;
+                let query_index = query_indices
+                    .filter(|indices| indices.is_valid(i))
+                    .map(|indices| indices.value(i));
+                pairs.get(&(row_id, query_index)).copied()
+            };
+            let passed_through = (0..results.num_rows()).all(|i| {
+                let current = current.is_valid(i).then(|| current.value(i));
+                let normalized = pair_at(i).and_then(|pair| pair.normalized);
+                current.map(f32::to_bits) == normalized.map(f32::to_bits)
+            });
+            if !passed_through {
+                continue;
+            }
+            let values = (0..results.num_rows())
+                .map(|i| pair_at(i).and_then(|pair| pair.original))
                 .collect::<Float32Array>();
-            fields[idx] = Arc::new(
-                field
-                    .clone()
-                    .with_data_type(DataType::Float32)
-                    .with_nullable(true),
-            );
+            if values.null_count() > 0 && !field.is_nullable() {
+                fields[idx] = Arc::new(field.clone().with_nullable(true));
+            }
             columns[idx] = Arc::new(values);
         }
         let schema = Schema::new_with_metadata(fields, schema.metadata().clone());
@@ -68,9 +144,22 @@ impl OriginalScores {
     }
 }
 
-/// The first value of `column` for each `_rowid`, matching the occurrence that
-/// `Reranker::merge_results` keeps.
-fn scores_by_row_id(results: &RecordBatch, column: &str) -> HashMap<u64, Option<f32>> {
+fn query_indices(results: &RecordBatch, batched: bool) -> Option<&Int32Array> {
+    if !batched {
+        return None;
+    }
+    results
+        .column_by_name(QUERY_INDEX)
+        .and_then(|column| column.as_primitive_opt::<Int32Type>())
+}
+
+/// The first value of `column` for each `_rowid` (and `query_index` when `batched`),
+/// matching the occurrence that `Reranker::merge_results` keeps.
+fn scores_by_key(
+    results: &RecordBatch,
+    column: &str,
+    batched: bool,
+) -> HashMap<(u64, Option<i32>), Option<f32>> {
     let mut values = HashMap::new();
     let (Some(row_ids), Some(scores)) = (
         results
@@ -82,10 +171,18 @@ fn scores_by_row_id(results: &RecordBatch, column: &str) -> HashMap<u64, Option<
     ) else {
         return values;
     };
-    for (row_id, score) in row_ids.iter().zip(scores.iter()) {
-        if let Some(row_id) = row_id {
-            values.entry(row_id).or_insert(score);
+    let query_indices = query_indices(results, batched);
+    for i in 0..results.num_rows() {
+        if row_ids.is_null(i) {
+            continue;
         }
+        let query_index = query_indices
+            .filter(|indices| indices.is_valid(i))
+            .map(|indices| indices.value(i));
+        let score = scores.is_valid(i).then(|| scores.value(i));
+        values
+            .entry((row_ids.value(i), query_index))
+            .or_insert(score);
     }
     values
 }
@@ -253,8 +350,65 @@ pub fn normalize_scores(
 #[cfg(test)]
 mod test {
     use super::*;
-    use arrow_array::StringArray;
+    use arrow_array::{ArrayRef, StringArray, UInt64Array};
     use arrow_schema::{DataType, Field, Schema};
+
+    fn vector_hits(query_indices: Vec<i32>, distances: Vec<f32>) -> RecordBatch {
+        RecordBatch::try_from_iter([
+            (
+                ROW_ID,
+                Arc::new(UInt64Array::from(vec![7; distances.len()])) as ArrayRef,
+            ),
+            (QUERY_INDEX, Arc::new(Int32Array::from(query_indices))),
+            (DIST_COL, Arc::new(Float32Array::from(distances))),
+        ])
+        .unwrap()
+    }
+
+    fn restored_distance(originals: &OriginalScores, results: RecordBatch) -> f32 {
+        originals.restore(results).unwrap()[DIST_COL]
+            .as_primitive::<Float32Type>()
+            .value(0)
+    }
+
+    #[test]
+    fn distance_restoration_tracks_query_index() {
+        let vector = vector_hits(vec![0, 1], vec![0.0, 4.0]);
+        let fts = RecordBatch::new_empty(Arc::new(empty_fts_schema()));
+        let normalized = vector_hits(vec![0, 1], vec![0.0, 1.0]);
+        let originals =
+            OriginalScores::capture(&vector, &fts, true).with_normalized(&normalized, &fts);
+
+        // A custom reranker can keep the hit produced by the second query vector.
+        assert_eq!(restored_distance(&originals, normalized.slice(1, 1)), 4.0);
+        assert_eq!(restored_distance(&originals, normalized.slice(0, 1)), 0.0);
+    }
+
+    #[test]
+    fn distance_restoration_ignores_query_index_column_for_single_vector() {
+        // A user column that happens to be named `query_index` is not a query id.
+        let vector = vector_hits(vec![5, 6], vec![2.0, 2.0]);
+        let normalized = vector_hits(vec![5, 6], vec![0.5, 0.5]);
+        let fts = RecordBatch::new_empty(Arc::new(empty_fts_schema()));
+        let originals =
+            OriginalScores::capture(&vector, &fts, false).with_normalized(&normalized, &fts);
+
+        let reranked = vector_hits(vec![9], vec![0.5]);
+        assert_eq!(restored_distance(&originals, reranked), 2.0);
+    }
+
+    #[test]
+    fn restoration_keeps_scores_written_by_the_reranker() {
+        let vector = vector_hits(vec![0], vec![2.0]);
+        let normalized = vector_hits(vec![0], vec![0.0]);
+        let fts = RecordBatch::new_empty(Arc::new(empty_fts_schema()));
+        let originals =
+            OriginalScores::capture(&vector, &fts, false).with_normalized(&normalized, &fts);
+
+        // A reranker that writes its own distance keeps it.
+        let rewritten = vector_hits(vec![0], vec![0.75]);
+        assert_eq!(restored_distance(&originals, rewritten), 0.75);
+    }
 
     #[test]
     fn test_rank() {
