@@ -1985,6 +1985,16 @@ impl Table {
     ///
     /// * `data` data to be added to the Table
     /// * `options` options to control how data is added
+    ///
+    /// # Cancellation
+    ///
+    /// If you drop the future returned by `execute()` before it completes,
+    /// the outcome of the write is unknown. An in-flight commit can still
+    /// succeed after you read an unchanged table version. `Table::add` has
+    /// no idempotency key, so retrying an append can duplicate rows.
+    ///
+    /// For staged writes, see [`Table::begin_write`] and the retry guidance
+    /// in [`StagedWrite::commit`].
     pub fn add<T: Scannable + 'static>(&self, data: T) -> AddDataBuilder {
         AddDataBuilder::new(
             self.inner.clone(),
