@@ -7412,3 +7412,41 @@ def test_cross_branch_checkpoint_after_reopen_failure(tmp_path):
     ):
         with pytest.raises(IOError, match="transient lazy schema failure"):
             ds.state_dict()
+
+
+@pytest.mark.parametrize("block_size", [None, 10])
+def test_use_scalar_index_reaches_filtered_reads(tmp_path, monkeypatch, block_size):
+    """use_scalar_index is passed to the read that evaluates the filter and
+    leaves the selected rows unchanged."""
+    from lancedb.permutation import PermutationBuilder
+    from lancedb.query import LanceQueryBuilder
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("data", pa.table({"id": list(range(NUM_ROWS))}))
+    table.create_scalar_index("id")
+
+    calls = []
+    for cls in (LanceQueryBuilder, PermutationBuilder):
+        original = cls.use_scalar_index
+
+        def spy(self, enabled=True, _original=original):
+            calls.append(enabled)
+            return _original(self, enabled)
+
+        monkeypatch.setattr(cls, "use_scalar_index", spy)
+
+    def ids(**kwargs):
+        ds = StreamingDataset(
+            table,
+            num_splits=NUM_SPLITS,
+            shuffle_seed=SHUFFLE_SEED,
+            block_size=block_size,
+            filter="id < 60",
+            **kwargs,
+        )
+        return sorted(item["id"] for item in ds)
+
+    assert ids() == list(range(60))
+    assert calls == []
+    assert ids(use_scalar_index=False) == list(range(60))
+    assert calls == [False]

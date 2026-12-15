@@ -81,6 +81,8 @@ pub struct PermutationConfig {
     shuffle_strategy: ShuffleStrategy,
     /// Optional filter to apply to the base table
     filter: Option<String>,
+    /// Whether the filtered scan may use scalar indexes; `None` keeps the default
+    use_scalar_index: Option<bool>,
     /// Directory to use for temporary files
     temp_dir: TemporaryDirectory,
     /// Destination
@@ -171,6 +173,18 @@ impl PermutationBuilder {
     /// Only rows matching the filter will be included in the permutation.
     pub fn with_filter(mut self, filter: String) -> Self {
         self.config.filter = Some(filter);
+        self
+    }
+
+    /// Controls whether the filtered scan that loads row ids may use scalar indexes.
+    ///
+    /// By default, a scalar index on a filtered column is used when available.
+    /// Passing `false` evaluates the filter by scanning the column data instead,
+    /// which can be faster for filters that select a large share of the table.
+    /// The permutation contains the same rows either way. See
+    /// [`QueryBase::use_scalar_index`] for the limits of this option.
+    pub fn with_use_scalar_index(mut self, enabled: bool) -> Self {
+        self.config.use_scalar_index = Some(enabled);
         self
     }
 
@@ -285,6 +299,9 @@ impl PermutationBuilder {
 
         if let Some(filter) = &self.config.filter {
             rows = rows.only_if(filter);
+        }
+        if let Some(use_scalar_index) = self.config.use_scalar_index {
+            rows = rows.use_scalar_index(use_scalar_index);
         }
 
         let splitter = Splitter::new(
@@ -505,6 +522,57 @@ mod tests {
             "Permutation table should only contain row_id and split_id columns, but found: {:?}",
             field_names,
         );
+    }
+
+    #[tokio::test]
+    async fn test_permutation_builder_use_scalar_index_keeps_rows() {
+        let db = connect("memory://").execute().await.unwrap();
+        let data = lance_datagen::gen_batch()
+            .col("col_a", lance_datagen::array::step::<Int32Type>())
+            .into_ldb_stream(RowCount::from(100), BatchCount::from(10));
+        let table = db.create_table("base_tbl", data).execute().await.unwrap();
+        table
+            .create_index(&["col_a"], crate::index::Index::BTree(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let row_ids = |use_scalar_index: Option<bool>| {
+            let table = table.clone();
+            async move {
+                let mut builder =
+                    PermutationBuilder::new(table).with_filter("col_a >= 250".to_string());
+                if let Some(enabled) = use_scalar_index {
+                    builder = builder.with_use_scalar_index(enabled);
+                }
+                let permutation = builder.build().await.unwrap();
+                let mut ids = permutation
+                    .query()
+                    .execute()
+                    .await
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .flat_map(|batch| {
+                        batch[SRC_ROW_ID_COL]
+                            .as_any()
+                            .downcast_ref::<arrow_array::UInt64Array>()
+                            .unwrap()
+                            .values()
+                            .to_vec()
+                    })
+                    .collect::<Vec<_>>();
+                ids.sort_unstable();
+                ids
+            }
+        };
+
+        let indexed = row_ids(None).await;
+        assert_eq!(indexed.len(), 750);
+        assert_eq!(row_ids(Some(false)).await, indexed);
+        assert_eq!(row_ids(Some(true)).await, indexed);
     }
 
     #[tokio::test]

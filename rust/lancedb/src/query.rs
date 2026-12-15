@@ -631,6 +631,43 @@ pub trait QueryBase {
     /// exclude un-compacted RTE data.
     fn use_rte(self, enable: bool) -> Self;
 
+    /// Control whether the filter may be evaluated with scalar indexes.
+    ///
+    /// By default, an Embedded query uses a scalar index on a filtered column
+    /// when one is available. `use_scalar_index(false)` evaluates the filter
+    /// by scanning the column data instead, which can be faster for reads that
+    /// select a large share of the table, such as training-data loaders. The
+    /// query returns the same rows either way. Vector and full-text search
+    /// indexes are not affected; see [`VectorQuery::bypass_vector_index`] for
+    /// the vector-index switch.
+    ///
+    /// LanceDB Enterprise does not support this option yet, so queries against
+    /// Enterprise tables that set `use_scalar_index(false)` return an error.
+    /// Queries routed through the RTE scanner (see [`QueryBase::use_rte`])
+    /// ignore it.
+    ///
+    /// ```
+    /// use lancedb::query::{ExecutableQuery, QueryBase};
+    ///
+    /// # use lancedb::Table;
+    /// # async fn query(table: &Table) -> Result<(), Box<dyn std::error::Error>> {
+    /// let results = table
+    ///     .query()
+    ///     .only_if("label = 'cat'")
+    ///     .use_scalar_index(false)
+    ///     .execute()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn use_scalar_index(mut self, enabled: bool) -> Self
+    where
+        Self: HasQuery + Sized,
+    {
+        self.mut_query().use_scalar_index = Some(enabled);
+        self
+    }
+
     /// Enable snapshot-bound cursor pagination returning at most `page_size` rows per page.
     ///
     /// Execute paginated queries with [`ExecutableQuery::execute_page`] or
@@ -1245,6 +1282,11 @@ pub struct QueryRequest {
     /// boundaries.
     pub scan_in_order: Option<bool>,
 
+    /// Allow (`Some(true)`), forbid (`Some(false)`), or leave to the
+    /// planner (`None`, the default) the use of scalar indexes when
+    /// evaluating the filter. See [`QueryBase::use_scalar_index`].
+    pub use_scalar_index: Option<bool>,
+
     /// Controls RTE read routing. When unset (the default), a query against a
     /// table that carries an RTE write spec (see
     /// [`crate::Table::enable_rte`]) is routed through the LSM scanner so
@@ -1307,6 +1349,7 @@ impl Default for QueryRequest {
             order_by: None,
             ordered_results: true,
             scan_in_order: None,
+            use_scalar_index: None,
             use_rte: None,
             pagination: None,
             explicit_limit: false,

@@ -2617,3 +2617,19 @@ def test_iter_skip_last_batch_does_not_build_the_tail(
     assert list(some_permutation.iter(1000, skip_last_batch=True)) == []
     assert built == []
     assert len(list(some_permutation.iter(1000, skip_last_batch=False))) == 1
+
+
+def test_permutation_builder_use_scalar_index(mem_db):
+    tbl = mem_db.create_table(
+        "test_table", pa.table({"x": range(1000), "y": range(1000)})
+    )
+    tbl.create_scalar_index("x")
+
+    def row_ids(builder):
+        plan = builder.filter("x >= 250").execute().to_arrow()
+        return sorted(plan["row_id"].to_pylist())
+
+    expected = row_ids(permutation_builder(tbl))
+    assert len(expected) == 750
+    assert row_ids(permutation_builder(tbl).use_scalar_index(False)) == expected
+    assert row_ids(permutation_builder(tbl).use_scalar_index(True)) == expected

@@ -6859,3 +6859,134 @@ def test_scan_memory_bounds_v1_multifragment_and_v20_safe_degradation(
     )
     out = reader.read_all()
     assert sorted(out["id"].to_pylist()) == list(range(30))
+
+
+def _plan_uses_scalar_index(plan: str) -> bool:
+    return "ScalarIndexQuery" in plan or "MaterializeIndex" in plan
+
+
+def _scalar_index_test_data() -> pa.Table:
+    return pa.table(
+        {
+            "id": pa.array(range(1000), pa.int32()),
+            "vector": pa.FixedSizeListArray.from_arrays(
+                pa.array(
+                    [value for i in range(1000) for value in (float(i), 1.0)],
+                    pa.float32(),
+                ),
+                2,
+            ),
+        }
+    )
+
+
+SCALAR_INDEX_FILTER = "id >= 100 AND id < 150"
+
+
+def test_use_scalar_index_false_scans_filter(tmp_db):
+    table = tmp_db.create_table("use_scalar_index", _scalar_index_test_data())
+    table.create_scalar_index("id")
+
+    default_plan = table.search().where(SCALAR_INDEX_FILTER).explain_plan(verbose=True)
+    assert _plan_uses_scalar_index(default_plan), default_plan
+    scan_plan = (
+        table.search()
+        .where(SCALAR_INDEX_FILTER)
+        .use_scalar_index(False)
+        .explain_plan(verbose=True)
+    )
+    assert not _plan_uses_scalar_index(scan_plan), scan_plan
+
+    def ids(query):
+        return sorted(query.select(["id"]).to_arrow()["id"].to_pylist())
+
+    expected = list(range(100, 150))
+    assert ids(table.search().where(SCALAR_INDEX_FILTER)) == expected
+    assert (
+        ids(table.search().where(SCALAR_INDEX_FILTER).use_scalar_index(False))
+        == expected
+    )
+    assert (
+        ids(table.search().where(SCALAR_INDEX_FILTER).use_scalar_index(True))
+        == expected
+    )
+
+    def vector_query():
+        return table.search([120.0, 1.0]).where(SCALAR_INDEX_FILTER).limit(5)
+
+    vector_plan = vector_query().use_scalar_index(False).explain_plan(verbose=True)
+    assert not _plan_uses_scalar_index(vector_plan), vector_plan
+    assert ids(vector_query()) == [118, 119, 120, 121, 122]
+    assert ids(vector_query().use_scalar_index(False)) == ids(vector_query())
+
+    query = table.search().where(SCALAR_INDEX_FILTER).use_scalar_index(False)
+    assert query.to_query_object().use_scalar_index is False
+    assert table.search().to_query_object().use_scalar_index is None
+
+
+def test_use_scalar_index_forces_local_namespace_execution():
+    from lancedb.query import Query
+    from lancedb.table import _requires_local_namespace_execution
+
+    assert _requires_local_namespace_execution(Query(use_scalar_index=False))
+    assert not _requires_local_namespace_execution(Query(use_scalar_index=True))
+
+
+def test_use_scalar_index_reaches_pylance_scanner_kwargs():
+    from lancedb.query import Query, _scanner_kwargs_for_query
+
+    assert "use_scalar_index" not in _scanner_kwargs_for_query(Query(), "bytes")
+    kwargs = _scanner_kwargs_for_query(Query(use_scalar_index=False), "bytes")
+    assert kwargs["use_scalar_index"] is False
+    kwargs = _scanner_kwargs_for_query(Query(use_scalar_index=True), "bytes")
+    assert kwargs["use_scalar_index"] is True
+    # An ordered scan still disables scalar indexes.
+    kwargs = _scanner_kwargs_for_query(
+        Query(use_scalar_index=True, scan_in_order=True), "bytes"
+    )
+    assert kwargs["use_scalar_index"] is False
+
+
+@pytest.mark.asyncio
+async def test_use_scalar_index_false_scans_filter_async(tmp_path):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("use_scalar_index", _scalar_index_test_data())
+    await table.create_index("id", config=BTree())
+
+    default_plan = await table.query().where(SCALAR_INDEX_FILTER).explain_plan(True)
+    assert _plan_uses_scalar_index(default_plan), default_plan
+    scan_plan = (
+        await table.query()
+        .where(SCALAR_INDEX_FILTER)
+        .use_scalar_index(False)
+        .explain_plan(True)
+    )
+    assert not _plan_uses_scalar_index(scan_plan), scan_plan
+
+    async def ids(query):
+        return sorted((await query.select(["id"]).to_arrow())["id"].to_pylist())
+
+    expected = list(range(100, 150))
+    assert await ids(table.query().where(SCALAR_INDEX_FILTER)) == expected
+    assert (
+        await ids(table.query().where(SCALAR_INDEX_FILTER).use_scalar_index(False))
+        == expected
+    )
+
+    def vector_query():
+        return (
+            table.query().nearest_to([120.0, 1.0]).where(SCALAR_INDEX_FILTER).limit(5)
+        )
+
+    vector_plan = await vector_query().use_scalar_index(False).explain_plan(True)
+    assert not _plan_uses_scalar_index(vector_plan), vector_plan
+    assert await ids(vector_query().use_scalar_index(False)) == [
+        118,
+        119,
+        120,
+        121,
+        122,
+    ]
+
+    query = table.query().where(SCALAR_INDEX_FILTER).use_scalar_index(False)
+    assert query.to_query_object().use_scalar_index is False
