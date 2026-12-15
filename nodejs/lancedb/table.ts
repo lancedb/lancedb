@@ -2006,14 +2006,32 @@ export class LocalTable extends Table {
         } & Partial<UpdateOptions>),
     options?: Partial<UpdateOptions>,
   ): Promise<UpdateResult> {
-    const isValues =
-      "values" in optsOrUpdates && typeof optsOrUpdates.values !== "string";
-    const isValuesSql =
-      "valuesSql" in optsOrUpdates &&
-      typeof optsOrUpdates.valuesSql !== "string";
     const isMap = (obj: unknown): obj is Map<string, string> => {
       return obj instanceof Map;
     };
+    const isValues =
+      !isMap(optsOrUpdates) &&
+      "values" in optsOrUpdates &&
+      optsOrUpdates.values != null &&
+      typeof optsOrUpdates.values !== "string";
+    const isValuesSql =
+      !isMap(optsOrUpdates) &&
+      "valuesSql" in optsOrUpdates &&
+      optsOrUpdates.valuesSql != null &&
+      typeof optsOrUpdates.valuesSql !== "string";
+
+    if (isValues && isValuesSql) {
+      throw new Error("Only one of 'values' or 'valuesSql' can be provided");
+    }
+    if (
+      !isMap(optsOrUpdates) &&
+      !isValues &&
+      !isValuesSql &&
+      (("values" in optsOrUpdates && optsOrUpdates.values == null) ||
+        ("valuesSql" in optsOrUpdates && optsOrUpdates.valuesSql == null))
+    ) {
+      throw new Error("Either 'values' or 'valuesSql' must be provided");
+    }
 
     let predicate;
     let columns: [string, string][];
