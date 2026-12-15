@@ -132,6 +132,10 @@ def sanitize_multimodal_input(inputs: Union[TEXT, IMAGES]) -> List[Any]:
         inputs = [inputs]
     elif isinstance(inputs, list):
         pass  # Already a list, use as-is
+    elif isinstance(inputs, np.ndarray):
+        if inputs.ndim != 1:
+            raise ValueError("Each input should be either str, bytes, Path or Image.")
+        inputs = inputs.tolist()
     elif isinstance(inputs, pa.Array):
         inputs = inputs.to_pylist()
     elif isinstance(inputs, pa.ChunkedArray):
