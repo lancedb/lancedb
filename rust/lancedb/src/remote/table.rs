@@ -1801,6 +1801,12 @@ impl<S: HttpSend> RemoteTable<S> {
                     message: "Wand factor is not supported in LanceDB Enterprise.".into(),
                 });
             }
+            if full_text_search.limit.is_some() {
+                return Err(Error::NotSupported {
+                    message: "FullTextSearchQuery.limit is not supported in LanceDB Enterprise; use Query.limit() instead."
+                        .into(),
+                });
+            }
 
             let requires_document_granularity_support =
                 fts_query_requires_document_granularity_support(&full_text_search.query);
@@ -10676,6 +10682,43 @@ mod tests {
             assert!(matches!(result, Err(Error::NotSupported { message })
                 if message.contains("CombinedFields") && message.contains("0.3.0")));
         }
+    }
+
+    #[tokio::test]
+    async fn test_query_fts_limit_rejected_on_enterprise() {
+        let table = Table::new_with_handler::<&str>("my_table", |request| {
+            panic!(
+                "unexpected Enterprise FTS request: {:?}",
+                request_body_json(&request)
+            )
+        });
+        let fts_with_limit = FullTextSearchQuery::new("hello world".into()).limit(Some(3));
+
+        let fts_err = table
+            .query()
+            .full_text_search(fts_with_limit.clone())
+            .execute()
+            .await
+            .err()
+            .expect("FullTextSearchQuery.limit must be rejected on Enterprise");
+        assert!(matches!(
+            fts_err,
+            Error::NotSupported { message } if message.contains("FullTextSearchQuery.limit")
+        ));
+
+        let hybrid_err = table
+            .query()
+            .full_text_search(fts_with_limit)
+            .nearest_to(&[1.0_f32, 2.0])
+            .unwrap()
+            .execute()
+            .await
+            .err()
+            .expect("FullTextSearchQuery.limit on hybrid query must be rejected on Enterprise");
+        assert!(matches!(
+            hybrid_err,
+            Error::NotSupported { message } if message.contains("FullTextSearchQuery.limit")
+        ));
     }
 
     #[tokio::test]
