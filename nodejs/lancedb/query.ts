@@ -45,7 +45,7 @@ import {
   QueryResult,
   normalizeTrackTotalHits,
 } from "./query_result";
-import { Reranker } from "./rerankers";
+import { RRFReranker, Reranker } from "./rerankers";
 
 export async function* RecordBatchIterator(
   promisedInner: Promise<NativeBatchIterator>,
@@ -1779,6 +1779,9 @@ function nativeRerankerCallbacks(
           return fromRecordBatchToBuffer(await rerankFts(args.query, results));
         }
       : undefined,
+    // The built-in RRF reranker passes `_distance` and `_score` through, so the
+    // hybrid query reports their original values. Other rerankers keep their output.
+    reranker instanceof RRFReranker,
   ];
 }
 
