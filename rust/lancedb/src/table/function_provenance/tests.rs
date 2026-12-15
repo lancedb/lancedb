@@ -35,13 +35,11 @@ fn producer(dataset: &Dataset, job: &str) -> Producer {
 
 async fn publish(dataset: &mut Dataset, job: &str, rows: &[u64]) -> Producer {
     let producer = producer(dataset, job);
-    let (key, value) = prepare(
-        dataset,
-        "value",
-        &[(producer.clone(), rows.iter().copied().collect())],
-    )
-    .await
-    .unwrap();
+    let updates = [(producer.clone(), rows.iter().copied().collect())];
+    let preparation = prepare(dataset, "value", &updates);
+    fn assert_send(_: &impl Send) {}
+    assert_send(&preparation);
+    let (key, value) = preparation.await.unwrap();
     dataset
         .update_field_metadata()
         .update("value", [(key, value.unwrap())])

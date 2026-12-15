@@ -210,7 +210,11 @@ impl Shard {
         (run.first <= offset).then(|| &self.producers[usize::from(run.producer)])
     }
 
-    fn replace(&self, updates: &[(RangeInclusive<u16>, &Producer)]) -> Result<Self> {
+    fn replace(
+        &self,
+        changes: &[(RangeInclusive<u16>, usize)],
+        updates: &[(Producer, RoaringTreemap)],
+    ) -> Result<Self> {
         // A slot per possible offset bounds scratch space independently of the
         // table size. Rebuild the dictionary to drop superseded producers.
         let mut slots = vec![None; usize::from(u16::MAX) + 1];
@@ -218,8 +222,9 @@ impl Shard {
             slots[usize::from(run.first)..=usize::from(run.last)]
                 .fill(Some(&self.producers[usize::from(run.producer)]));
         }
-        for (range, producer) in updates {
-            slots[usize::from(*range.start())..=usize::from(*range.end())].fill(Some(*producer));
+        for (range, index) in changes {
+            slots[usize::from(*range.start())..=usize::from(*range.end())]
+                .fill(Some(&updates[*index].0));
         }
         let mut result = Self::default();
         let mut indices = BTreeMap::new();
@@ -256,8 +261,10 @@ pub async fn prepare(
     updates: &[(Producer, RoaringTreemap)],
 ) -> Result<(String, Option<String>)> {
     let mut directory = Directory::load(dataset, column).await?;
-    let mut changes = BTreeMap::<u64, Vec<(RangeInclusive<u16>, &Producer)>>::new();
-    for (producer, ids) in updates {
+    // Keep borrowed producers out of the buffered stream's item type so the
+    // preparation future can be sent between executor threads.
+    let mut changes = BTreeMap::<u64, Vec<(RangeInclusive<u16>, usize)>>::new();
+    for (index, (producer, ids)) in updates.iter().enumerate() {
         if producer.published_version != dataset.version_id() + 1 {
             return Err(invalid(
                 "Function provenance publication must match the next table version",
@@ -267,12 +274,12 @@ pub async fn prepare(
             let offsets = changes.entry(id >> 16).or_default();
             let offset = id as u16;
             if let Some((range, previous)) = offsets.last_mut()
-                && std::ptr::eq(*previous, producer)
+                && *previous == index
                 && range.end().checked_add(1) == Some(offset)
             {
                 *range = *range.start()..=offset;
             } else {
-                offsets.push((offset..=offset, producer));
+                offsets.push((offset..=offset, index));
             }
         }
     }
@@ -285,7 +292,7 @@ pub async fn prepare(
     let changed: Vec<_> = stream::iter(changes)
         .map(|(key, rows)| async move {
             let prior = directory_ref.shard(dataset, key).await?;
-            let shard = prior.replace(&rows)?;
+            let shard = prior.replace(&rows, updates)?;
             Ok::<_, Error>((key, write(dataset, &shard).await?))
         })
         .buffer_unordered(SHARD_CONCURRENCY)
