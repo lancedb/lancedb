@@ -192,11 +192,9 @@ async fn can_execute_namespace_query(table: &NativeTable, query: &AnyQuery) -> R
 
 fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
     let base = query.base();
-    // The directory namespace treats k = 0 as unbounded for plain scans.
-    if matches!(query, AnyQuery::Query(_))
-        && base.full_text_search.is_none()
-        && base.limit == Some(0)
-    {
+    // DirectoryNamespace::query_table treats k = 0 as unbounded for non-vector scans
+    // (including FTS) and falls back to k = 10 for vector queries.
+    if base.limit == Some(0) {
         return true;
     }
 
@@ -238,6 +236,18 @@ fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
         .as_ref()
         .and_then(|fts| fts.wand_factor)
         .is_some_and(|wf| wf != 1.0)
+    {
+        return true;
+    }
+
+    // Namespace QueryTable has no field for FullTextSearchQuery.limit, so fall back
+    // to local execution when an explicit FTS limit is set.
+    if query
+        .base()
+        .full_text_search
+        .as_ref()
+        .and_then(|fts| fts.limit)
+        .is_some()
     {
         return true;
     }
@@ -1743,6 +1753,18 @@ fn convert_to_namespace_query(query: &AnyQuery) -> Result<NsQueryTableRequest> {
                 .to_string(),
         });
     }
+    if query
+        .base()
+        .full_text_search
+        .as_ref()
+        .and_then(|fts| fts.limit)
+        .is_some()
+    {
+        return Err(Error::NotSupported {
+            message: "namespace QueryTable does not support FullTextSearchQuery.limit; execute the query locally"
+                .to_string(),
+        });
+    }
     match query {
         AnyQuery::VectorQuery(vq) => {
             // Extract the query vector(s)
@@ -2455,6 +2477,59 @@ mod tests {
             convert_to_namespace_query(&wand_hybrid),
             Err(Error::NotSupported { message }) if message.contains("wand_factor")
         ));
+    }
+
+    #[test]
+    fn test_namespace_query_fts_limit_and_zero_limit_require_local_execution() {
+        let fts_with_limit =
+            lance_index::scalar::FullTextSearchQuery::new("test".into()).limit(Some(2));
+        let fts_limit_query = AnyQuery::Query(QueryRequest {
+            full_text_search: Some(fts_with_limit.clone()),
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&fts_limit_query));
+        assert!(matches!(
+            convert_to_namespace_query(&fts_limit_query),
+            Err(Error::NotSupported { message }) if message.contains("FullTextSearchQuery.limit")
+        ));
+
+        let fts_limit_hybrid = AnyQuery::VectorQuery(VectorQueryRequest {
+            query_vector: vec![Arc::new(Float32Array::from(vec![1.0, 2.0]))],
+            base: QueryRequest {
+                full_text_search: Some(fts_with_limit),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&fts_limit_hybrid));
+        assert!(matches!(
+            convert_to_namespace_query(&fts_limit_hybrid),
+            Err(Error::NotSupported { message }) if message.contains("FullTextSearchQuery.limit")
+        ));
+
+        // limit(0) must force local execution for plain, FTS, and vector queries alike
+        let plain_zero = AnyQuery::Query(QueryRequest {
+            limit: Some(0),
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&plain_zero));
+
+        let fts_zero = AnyQuery::Query(QueryRequest {
+            limit: Some(0),
+            full_text_search: Some(lance_index::scalar::FullTextSearchQuery::new("test".into())),
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&fts_zero));
+
+        let vector_zero = AnyQuery::VectorQuery(VectorQueryRequest {
+            query_vector: vec![Arc::new(Float32Array::from(vec![1.0, 2.0]))],
+            base: QueryRequest {
+                limit: Some(0),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&vector_zero));
     }
 
     #[test]
