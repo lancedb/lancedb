@@ -37,7 +37,7 @@ from lancedb.expr import col, lit
 from lancedb.pydantic import LanceModel, Vector
 from lancedb.query import _parse_json_value
 from lancedb.table import LanceTable
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 
 def _blob_test_data():
@@ -4867,6 +4867,50 @@ def test_update_model_inside_dict_beside_a_map(tmp_path):
     table.update(values={"info": {"labels": {"a": "b"}, "child": Child(x=8)}})
     assert table.to_arrow().to_pylist() == [
         {"id": 1, "info": {"labels": [("a", "b")], "child": {"x": 8}}}
+    ]
+
+
+def test_update_model_keeps_python_names_beside_a_map(tmp_path):
+    class Info(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+
+        tags: Dict[str, int]
+        source_id: Optional[int] = Field(serialization_alias="sourceId")
+
+    class Row(LanceModel):
+        id: int
+        info: Info
+
+    table = lancedb.connect(tmp_path).create_table("t", schema=Row)
+    table.add([Row(id=1, info=Info(tags={"a": 1}, source_id=7))])
+
+    result = table.update(values={"info": Info(tags={"b": 2}, source_id=42)})
+
+    assert result.rows_updated == 1
+    assert table.to_arrow().to_pylist() == [
+        {"id": 1, "info": {"tags": [("b", 2)], "source_id": 42}}
+    ]
+
+
+def test_update_model_keeps_aliases_of_the_table_beside_a_map(tmp_path):
+    class Info(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+
+        tags: Dict[str, int]
+        source_id: Optional[int] = Field(serialization_alias="sourceId")
+
+    info = pa.struct(
+        [("tags", pa.map_(pa.string(), pa.int64())), ("sourceId", pa.int64())]
+    )
+    data = pa.table(
+        {"info": pa.array([{"tags": [("a", 1)], "sourceId": 7}], type=info)}
+    )
+    table = lancedb.connect(tmp_path).create_table("t", data)
+
+    table.update(values={"info": Info(tags={"b": 2}, source_id=42)})
+
+    assert table.to_arrow().to_pylist() == [
+        {"info": {"tags": [("b", 2)], "sourceId": 42}}
     ]
 
 

@@ -647,15 +647,34 @@ def _mark_maps_by_annotation(annotation: Any, value: Any) -> Any:
     return value
 
 
+def _dump_model_for_struct(model: pydantic.BaseModel, data_type: pa.StructType):
+    """Dump a model with the field names that data_type uses.
+
+    A model with serialize_by_alias writes aliases, which match a table created
+    from plain dicts but not the Python field names of a LanceModel schema, so
+    the struct fields decide which of the two is written.
+    """
+    from .pydantic import model_to_dict
+
+    names = {field.name for field in data_type}
+    dumped = model_to_dict(model)
+    by_name = model_to_dict(model, by_alias=False)
+    if len(names.intersection(by_name)) > len(names.intersection(dumped)):
+        return by_name
+    return dumped
+
+
 def mark_maps_by_type(value: Any, data_type: pa.DataType) -> Any:
     """Wrap the dicts that sit at a map in data_type in _SqlMap.
 
     A plain dict does not say whether it is a struct or a map, so the type of the
     column it is written to does. Structs, lists and map values are followed to
-    any depth. Values that are not dicts or lists, such as models, are left alone.
+    any depth. Models are dumped to a dict first when they are written to a struct.
     """
     if value is None or not type_contains_map(data_type):
         return value
+    if isinstance(value, pydantic.BaseModel) and pa.types.is_struct(data_type):
+        value = _dump_model_for_struct(value, data_type)
     if pa.types.is_map(data_type):
         if isinstance(value, dict):
             return _SqlMap(
