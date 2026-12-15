@@ -70,6 +70,8 @@ enum MetaCommandResult {
     Handled,
     /// Replace the current input line with new content (for \e)
     ReplaceInput(String),
+    /// Stop reading input (for \q)
+    Quit,
 }
 
 /// The main client structure using the new architecture
@@ -966,6 +968,10 @@ where
                                         self.display_query_lines(&line);
                                         // Fall through to process the new input
                                     }
+                                    MetaCommandResult::Quit => {
+                                        self.editor.add_history_entry(&line)?;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -1111,6 +1117,20 @@ where
         Ok(())
     }
 
+    /// Run a script's statements in order. `\\q` stops the script.
+    async fn run_script_commands(&mut self, commands: Vec<&str>) -> Result<()> {
+        for command in commands {
+            if command.starts_with('\\') {
+                if let MetaCommandResult::Quit = self.handle_metacommand(command).await? {
+                    break;
+                }
+            } else {
+                self.execute_query(command).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn handle_metacommand(&mut self, command: &str) -> Result<MetaCommandResult> {
         let parts: Vec<&str> = command.split_whitespace().collect();
         if parts.is_empty() {
@@ -1243,9 +1263,7 @@ where
                     }
                 }
             }
-            "\\q" | "\\quit" => {
-                println!("Use Ctrl+D to exit");
-            }
+            "\\q" | "\\quit" => return Ok(MetaCommandResult::Quit),
             _ => {
                 eprintln!("Invalid command \\{}. Try \\? for help.", &cmd[1..]);
             }
@@ -1641,11 +1659,13 @@ where
 // Compatibility functions for tests that use writer
 pub async fn run_client_with_writer(
     conn: &ResolvedConnection,
+    format: String,
     writer: Option<Box<dyn std::io::Write + Send + 'static>>,
 ) -> anyhow::Result<()> {
     // If writer is provided, we need different behavior for tests
     // For now, just ignore the writer and use the new implementation
     let _ = writer;
+    let output_format = format.parse::<OutputFormat>()?;
 
     // Create concrete implementations
     let sql_executor = SdkSqlExecutor::from_connection(conn);
@@ -1653,7 +1673,7 @@ pub async fn run_client_with_writer(
     let mut client = LanceDBClient::new(
         Some(conn.database.clone()),
         true,
-        OutputFormat::Table,
+        output_format,
         conn.authentication.clone(),
         conn.profile_name.clone(),
         sql_executor,
@@ -1865,15 +1885,7 @@ pub async fn run_client_script_with_writer(
         client.connect(conn).await?;
     }
 
-    for command in commands {
-        if command.starts_with('\\') {
-            client.handle_metacommand(command).await?;
-        } else {
-            client.execute_query(command).await?;
-        }
-    }
-
-    Ok(())
+    client.run_script_commands(commands).await
 }
 
 #[cfg(test)]
@@ -2138,6 +2150,31 @@ mod tests {
 #[cfg(test)]
 mod watch_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn quit_stops_the_script() {
+        for quit in ["\\q", "\\quit"] {
+            let executor = crate::mocks::test_mocks::MockSqlExecutor::new();
+            let queries = executor.queries.clone();
+            let mut client = LanceDBClient::new(
+                Some("analytics".into()),
+                false,
+                OutputFormat::Table,
+                Authentication::ApiKey("test".into()),
+                "test".into(),
+                executor,
+            )
+            .await
+            .unwrap();
+            client.sql_connected = true;
+
+            let script = format!("SELECT 1;\n{quit}\nSELECT 2;");
+            let commands = split_sql_script(&script).unwrap();
+            client.run_script_commands(commands).await.unwrap();
+
+            assert_eq!(*queries.lock().unwrap(), ["SELECT 1"], "{quit}");
+        }
+    }
 
     #[test]
     fn d_family_is_watchable() {
