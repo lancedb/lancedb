@@ -3842,6 +3842,76 @@ describe("schema evolution", function () {
     expect(await table.schema()).toEqual(expectedSchema);
   });
 
+  it("can add columns from cross-copy apache-arrow Field, Field[], and Schema", async function () {
+    for (const [idx, arrowLib] of arrowVersions.entries()) {
+      const con = await connect(tmpDir.name);
+      const table = await con.createTable(`cross_copy_${idx}`, [
+        { id: 1n, vector: [0.1, 0.2] },
+      ]);
+
+      // Single Field from another copy/version of apache-arrow
+      const singleField = new arrowLib.Field(
+        "price",
+        new arrowLib.Float64(),
+        true,
+      );
+      await table.addColumns(singleField as unknown as Field);
+
+      // Field[] from another copy/version of apache-arrow
+      const fieldArray = [
+        new arrowLib.Field("category", new arrowLib.Utf8(), true),
+        new arrowLib.Field("rating", new arrowLib.Int32(), true),
+      ];
+      await table.addColumns(fieldArray as unknown as Field[]);
+
+      // Schema from another copy/version of apache-arrow
+      const foreignSchema = new arrowLib.Schema([
+        new arrowLib.Field("score", new arrowLib.Float32(), true),
+      ]);
+      await table.addColumns(foreignSchema as unknown as Schema);
+
+      const schema = await table.schema();
+      expect(schema.fields.map((f) => f.name)).toEqual([
+        "id",
+        "vector",
+        "price",
+        "category",
+        "rating",
+        "score",
+      ]);
+
+      const rows = await table.query().toArray();
+      expect(rows).toHaveLength(1);
+      expect(rows[0].price).toBeNull();
+      expect(rows[0].category).toBeNull();
+      expect(rows[0].rating).toBeNull();
+      expect(rows[0].score).toBeNull();
+    }
+
+    // Own Schema wrapping a foreign Field (Arrow 21 `instanceof Field` hazard)
+    const con = await connect(tmpDir.name);
+    const mixedTable = await con.createTable("cross_copy_mixed", [
+      { id: 1n, vector: [0.1, 0.2] },
+    ]);
+    const mixedSchema = new Schema([
+      new latestArrow.Field(
+        "mixed",
+        new latestArrow.Float64(),
+        true,
+      ) as unknown as Field,
+    ]);
+    await mixedTable.addColumns(mixedSchema);
+    expect((await mixedTable.schema()).fields.map((f) => f.name)).toEqual([
+      "id",
+      "vector",
+      "mixed",
+    ]);
+
+    await expect(
+      mixedTable.addColumns(null as unknown as Schema),
+    ).rejects.toThrow("Invalid input type for addColumns");
+  });
+
   it("can alter the columns in the schema", async function () {
     const con = await connect(tmpDir.name);
     const schema = new Schema([
