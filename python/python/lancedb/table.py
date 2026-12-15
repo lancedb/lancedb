@@ -2880,6 +2880,17 @@ def _append_vector_columns(
             )
             if promoted is not None:
                 fields[col_idx] = fields[col_idx].with_type(promoted)
+            input_type = fields[col_idx].type
+            if (
+                pa.types.is_fixed_size_list(input_type)
+                and pa.types.is_fixed_size_list(target_field.type)
+                and input_type.list_size != target_field.type.list_size
+            ):
+                # Generated rows have the target width. A variable-size list
+                # holds both widths until sanitization handles the wrong rows.
+                fields[col_idx] = fields[col_idx].with_type(
+                    pa.list_(input_type.value_type)
+                )
     output_schema = pa.schema(fields, metadata=reader.schema.metadata)
 
     def gen():
@@ -2953,7 +2964,12 @@ def _append_vector_columns(
                         ]
                     if _is_half_float_vector_type(vector_type):
                         col_data = [_to_half_float(v) for v in col_data]
-                    array = pa.array(col_data, type=vector_type)
+                    if _is_integer_vector_type(vector_type):
+                        # pa.array truncates fractional values into an integer
+                        # type. A safe cast rejects them instead.
+                        array = pa.array(col_data).cast(vector_type)
+                    else:
+                        array = pa.array(col_data, type=vector_type)
                     if vectors is not None and missing_rows is not None:
                         # Select generated vectors only for null vector rows.
                         indices = np.arange(batch.num_rows)
@@ -2976,6 +2992,12 @@ def _is_half_float_vector_type(data_type: pa.DataType) -> bool:
     while _is_list_like(data_type):
         data_type = data_type.value_type
     return pa.types.is_float16(data_type)
+
+
+def _is_integer_vector_type(data_type: pa.DataType) -> bool:
+    while _is_list_like(data_type):
+        data_type = data_type.value_type
+    return pa.types.is_integer(data_type)
 
 
 def _to_half_float(vector: Any) -> Any:

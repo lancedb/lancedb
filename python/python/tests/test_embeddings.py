@@ -464,6 +464,48 @@ async def test_async_append_fills_null_vectors_next_to_provided_ones(
 
 
 @pytest.mark.parametrize(
+    "on_bad_vectors,expected",
+    [
+        ("drop", [{"text": "second", "vector": [1.0, 6.0]}]),
+        (
+            "fill",
+            [
+                {"text": "first", "vector": [6.0, 7.0]},
+                {"text": "second", "vector": [1.0, 6.0]},
+            ],
+        ),
+    ],
+)
+def test_append_embeds_null_rows_next_to_wrong_width_vectors(
+    tmp_db, overwrite_embedder, on_bad_vectors, expected
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = tmp_db.create_table("docs", schema=schema)
+    vectors = pa.array([[6.0, 7.0, 8.0], None], type=pa.list_(pa.float32(), 3))
+
+    table.add(
+        pa.table({"text": ["first", "second"], "vector": vectors}),
+        on_bad_vectors=on_bad_vectors,
+    )
+
+    assert table.to_arrow().to_pylist() == expected
+
+
+def test_inferred_integer_vectors_reject_fractional_embeddings(
+    tmp_db, overwrite_embedder
+):
+    config = EmbeddingFunctionConfig(
+        source_column="text",
+        vector_column="vector",
+        function=overwrite_embedder.create(value=0.25),
+    )
+    rows = [{"text": "manual", "vector": [300, 400]}, {"text": "new", "vector": None}]
+
+    with pytest.raises(pa.ArrowInvalid, match="truncated"):
+        tmp_db.create_table("docs", rows, embedding_functions=[config])
+
+
+@pytest.mark.parametrize(
     "target_scalar,input_scalar",
     [
         (pa.float32(), pa.uint8()),
