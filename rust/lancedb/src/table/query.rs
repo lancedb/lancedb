@@ -6586,8 +6586,10 @@ mod tests {
             RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2, 3]))]).unwrap();
         let table = db.create_table("items", batch).execute().await.unwrap();
 
-        let mut options = QueryExecutionOptions::default();
-        options.timeout = Some(std::time::Duration::MAX);
+        let options = QueryExecutionOptions {
+            timeout: Some(std::time::Duration::MAX),
+            ..Default::default()
+        };
 
         let mut result = table
             .query()
