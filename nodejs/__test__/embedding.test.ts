@@ -1176,6 +1176,81 @@ describe("embedding functions", () => {
       expect(stringSchema3).toEqual(stringExpectedSchema);
     },
   );
+  test("vectorField accepts partial FieldOptions without datatype", async () => {
+    class MockWithNdims extends EmbeddingFunction<string> {
+      ndims() {
+        return 3;
+      }
+      embeddingDataType(): Float {
+        return new Float32();
+      }
+      async computeSourceEmbeddings(data: string[]) {
+        return data.map(() => [1, 2, 3]);
+      }
+    }
+
+    class MockWithoutNdims extends EmbeddingFunction<string> {
+      embeddingDataType(): Float {
+        return new Float32();
+      }
+      async computeSourceEmbeddings(data: string[]) {
+        return data.map(() => [1, 2, 3]);
+      }
+    }
+
+    const withNdims = new MockWithNdims();
+    const withoutNdims = new MockWithoutNdims();
+    const expectedVectorType = new FixedSizeList(
+      3,
+      new Field("item", new Float32(), true),
+    );
+
+    const [dimsOnlyType] = withoutNdims.vectorField({ dims: 3 });
+    expect(dimsOnlyType).toEqual(expectedVectorType);
+
+    const [undefinedDatatypeType] = withoutNdims.vectorField({
+      datatype: undefined,
+      dims: 3,
+    });
+    expect(undefinedDatatypeType).toEqual(expectedVectorType);
+
+    const [emptyOptsType] = withNdims.vectorField({});
+    expect(emptyOptsType).toEqual(expectedVectorType);
+
+    expect(() => withoutNdims.vectorField({})).toThrow(
+      "ndims is required for vector field",
+    );
+
+    // Non-FieldOptions objects and null are still rejected clearly instead of throwing
+    // an internal `in`-operator TypeError.
+    expect(() =>
+      // biome-ignore lint/suspicious/noExplicitAny: runtime validation test
+      withNdims.vectorField({ unexpected: true } as any),
+    ).toThrow("Expected a Type to have a typeId property");
+    expect(() =>
+      // biome-ignore lint/suspicious/noExplicitAny: runtime validation test
+      withNdims.vectorField([] as any),
+    ).toThrow("Expected a Type to have a typeId property");
+    expect(() =>
+      // biome-ignore lint/suspicious/noExplicitAny: runtime validation test
+      withNdims.vectorField(new Date() as any),
+    ).toThrow("Expected a Type to have a typeId property");
+    expect(() =>
+      // biome-ignore lint/suspicious/noExplicitAny: runtime validation test
+      withNdims.vectorField(null as any),
+    ).toThrow("Expected a Type but object was null/undefined");
+    expect(() =>
+      // biome-ignore lint/suspicious/noExplicitAny: runtime validation test
+      withNdims.sourceField(null as any),
+    ).toThrow("Datatype is required");
+
+    // End-to-end table creation via LanceSchema with `{ dims: 3 }`.
+    const schema = LanceSchema({
+      text: withoutNdims.sourceField(new Utf8()),
+      vector: withoutNdims.vectorField({ dims: 3 }),
+    });
+    expect(schema.fields[1].type).toEqual(expectedVectorType);
+  });
   test("parses one function writing several vector columns", async () => {
     class MockEmbeddingFunction extends EmbeddingFunction<string> {
       ndims() {
