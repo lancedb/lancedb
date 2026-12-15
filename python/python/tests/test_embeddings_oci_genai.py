@@ -255,6 +255,16 @@ def test_oci_genai_batches_at_service_limit(fake_oci):
     assert [e[0] for e in embeddings] == [float(len(t)) for t in texts]
 
 
+@pytest.mark.parametrize("count", [1, 3])
+def test_oci_genai_rejects_wrong_embedding_count(fake_oci, count):
+    response = SimpleNamespace(data=SimpleNamespace(embeddings=[[1.0] * DIMS] * count))
+    _client(fake_oci).embed_text.side_effect = [response]
+    with pytest.raises(
+        ValueError, match=f"OCI returned {count} embeddings for 2 inputs"
+    ):
+        _create().compute_source_embeddings(["first", "", "last"])
+
+
 def test_oci_genai_empty_inputs_are_skipped(fake_oci):
     func = _create()
     assert func.compute_source_embeddings([]) == []

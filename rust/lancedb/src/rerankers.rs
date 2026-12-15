@@ -3,11 +3,8 @@
 
 use std::{collections::BTreeSet, str::FromStr};
 
-use arrow::{
-    array::downcast_array,
-    compute::{concat_batches, filter_record_batch},
-};
-use arrow_array::{BooleanArray, RecordBatch, UInt64Array};
+use arrow::compute::{concat_batches, filter_record_batch};
+use arrow_array::{Array, BooleanArray, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, SchemaRef};
 use async_trait::async_trait;
 use lance::dataset::ROW_ID;
@@ -21,6 +18,44 @@ pub(crate) const RELEVANCE_SCORE: &str = "_relevance_score";
 
 pub(crate) fn relevance_score_field() -> Field {
     Field::new(RELEVANCE_SCORE, DataType::Float32, false)
+}
+
+pub(crate) fn extract_row_ids<'a>(
+    batch: &'a RecordBatch,
+    context: &str,
+) -> Result<&'a UInt64Array> {
+    let column = batch
+        .column_by_name(ROW_ID)
+        .ok_or_else(|| Error::InvalidInput {
+            message: format!(
+                "expected column {} not found in {}. found columns {:?}",
+                ROW_ID,
+                context,
+                batch
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|f| f.name())
+                    .collect::<Vec<_>>()
+            ),
+        })?;
+    let row_ids = column
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .ok_or_else(|| Error::InvalidInput {
+            message: format!(
+                "expected UInt64 column {} in {}, found {}",
+                ROW_ID,
+                context,
+                column.data_type()
+            ),
+        })?;
+    if row_ids.null_count() != 0 {
+        return Err(Error::InvalidInput {
+            message: format!("{ROW_ID} in {context} must not contain nulls"),
+        });
+    }
+    Ok(row_ids)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -108,23 +143,14 @@ pub trait Reranker: std::fmt::Debug + Sync + Send {
         vector_results: RecordBatch,
         fts_results: RecordBatch,
     ) -> Result<RecordBatch> {
+        extract_row_ids(&vector_results, "vector_results")?;
+        extract_row_ids(&fts_results, "fts_results")?;
+
         let combined = concat_batches(&fts_results.schema(), [vector_results, fts_results].iter())?;
 
         let mut mask = BooleanArray::builder(combined.num_rows());
         let mut unique_ids = BTreeSet::new();
-        let row_ids = combined.column_by_name(ROW_ID).ok_or(Error::InvalidInput {
-            message: format!(
-                "could not find expected column {} while merging results. found columns {:?}",
-                ROW_ID,
-                combined
-                    .schema()
-                    .fields()
-                    .iter()
-                    .map(|f| f.name())
-                    .collect::<Vec<_>>()
-            ),
-        })?;
-        let row_ids: UInt64Array = downcast_array(row_ids);
+        let row_ids = extract_row_ids(&combined, "merged results")?;
         row_ids.values().iter().for_each(|id| {
             mask.append_value(unique_ids.insert(id));
         });
@@ -146,4 +172,60 @@ pub fn check_reranker_result(result: &RecordBatch) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::StringArray;
+    use arrow_schema::Schema;
+
+    use super::*;
+    use crate::rerankers::rrf::RRFReranker;
+
+    #[test]
+    fn test_merge_results_validates_row_id() {
+        let reranker = RRFReranker::default();
+
+        let wrong_type = RecordBatch::try_from_iter([(
+            ROW_ID,
+            Arc::new(StringArray::from(vec!["1"])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let err = reranker
+            .merge_results(wrong_type.clone(), wrong_type)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { ref message } if message.contains("UInt64") && message.contains(ROW_ID)),
+            "unexpected error for non-UInt64 _rowid: {err}"
+        );
+
+        let null_ids = RecordBatch::try_from_iter([(
+            ROW_ID,
+            Arc::new(UInt64Array::from(vec![Some(1), None])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let valid_nullable = RecordBatch::try_from_iter([(
+            ROW_ID,
+            Arc::new(UInt64Array::from(vec![Some(2)])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let err = reranker
+            .merge_results(null_ids, valid_nullable)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { ref message } if message.contains("null") && message.contains(ROW_ID)),
+            "unexpected error for null _rowid: {err}"
+        );
+
+        let nullable_schema = Arc::new(Schema::new(vec![Field::new(
+            ROW_ID,
+            DataType::UInt64,
+            true,
+        )]));
+        let empty = RecordBatch::new_empty(nullable_schema);
+        let merged = reranker.merge_results(empty.clone(), empty).unwrap();
+        assert_eq!(merged.num_rows(), 0);
+    }
 }

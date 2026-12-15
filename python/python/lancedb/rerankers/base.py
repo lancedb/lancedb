@@ -4,7 +4,7 @@
 
 from abc import ABC, abstractmethod
 from packaging.version import Version
-from typing import Union, List, TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterator, List, Union
 
 import numpy as np
 import pyarrow as pa
@@ -227,11 +227,27 @@ class Reranker(ABC):
 
         return reranked
 
+    @staticmethod
+    def _rank_fusion_ranks(results: pa.Table) -> Iterator[tuple[int, int]]:
+        """Yield each row's first rank in this list, preserving other positions."""
+        if not results:
+            return
+        row_ids = results["_rowid"]
+        if row_ids.null_count:
+            raise ValueError("'_rowid' must not contain nulls for rank fusion")
+        seen = set()
+        for rank, row_id in enumerate(row_ids.to_pylist(), 1):
+            if row_id not in seen:
+                seen.add(row_id)
+                yield rank, row_id
+
     def _deduplicate(self, table: pa.Table):
         """
         Deduplicate the table based on the `_rowid` column.
         """
         row_id = table.column("_rowid")
+        if row_id.null_count:
+            raise ValueError("'_rowid' must not contain nulls for deduplication")
 
         # deduplicate
         mask = np.full((table.shape[0]), False)
@@ -253,6 +269,8 @@ class Reranker(ABC):
         if combined.num_rows == 0:
             return combined
 
+        if combined["_rowid"].null_count:
+            raise ValueError("'_rowid' must not contain nulls for deduplication")
         row_ids = combined["_rowid"].to_pylist()
         vector_indices = {
             row_id: i for i, row_id in enumerate(row_ids[: len(vector_results)])

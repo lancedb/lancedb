@@ -105,6 +105,8 @@ def test_pylate_configuration_and_metadata(fake_pylate):
             revision="abc123",
             batch_size=2,
             show_progress_bar=True,
+            query_length=64,
+            document_length=300,
         )
     )
     assert fake_pylate.loads == []
@@ -116,11 +118,32 @@ def test_pylate_configuration_and_metadata(fake_pylate):
             "device": "cpu",
             "trust_remote_code": False,
             "revision": "abc123",
+            "query_length": 64,
+            "document_length": 300,
         }
     ]
     assert fake_pylate.calls[0][1]["batch_size"] == 2
     assert fake_pylate.calls[0][1]["show_progress_bar"] is True
     assert func.safe_model_dump()["trust_remote_code"] is False
+
+
+def test_pylate_lengths_survive_table_reopen(tmp_path, fake_pylate):
+    func = get_registry().get("pylate").create(query_length=64, document_length=300)
+
+    class Document(LanceModel):
+        text: str = func.SourceField()
+        vector: MultiVector(func.ndims()) = func.VectorField()
+
+    lancedb.connect(tmp_path).create_table("docs", schema=Document)
+    fake_pylate.loads.clear()
+
+    table = lancedb.connect(tmp_path).open_table("docs")
+    table.add([{"text": "alpha"}])
+    table.search("alpha").metric("cosine").to_list()
+    assert fake_pylate.loads
+    for load in fake_pylate.loads:
+        assert load["query_length"] == 64
+        assert load["document_length"] == 300
 
 
 def test_pylate_multivector_add_reopen_and_search(tmp_path, fake_pylate):

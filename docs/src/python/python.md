@@ -837,6 +837,8 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.functions.RefreshColumnResult
 
+::: lancedb.functions.Table
+
 ::: lancedb.functions.FunctionErrorGroup
 
 ::: lancedb.functions.FunctionProvenance
@@ -1229,10 +1231,12 @@ db.create_table(
 )
 ```
 
-External base reads are **default-deny**: when reopening a table whose registered
-bases live outside the database root, explicitly authorize each external prefix
-with independent storage options (primary table credentials never inherit into
-external bases):
+Cross-store base reads are **default-deny**: registered bases within the same
+storage authority reuse the primary store configuration by default, while
+registered bases in a different storage authority (such as another bucket or
+scheme) require explicit authorization with independent storage options (primary
+table credentials never inherit across storage authorities, and tables in object
+storage cannot read the local filesystem):
 
 - **Python**: `db.open_table("videos", base_store_params={"s3://bucket": {...}})`
 - **TypeScript**: `await db.openTable("videos", undefined, { baseStoreParams: { "s3://bucket": { ... } } })`
@@ -1242,9 +1246,14 @@ The legacy `allow_external_blob_outside_bases` opt-in has two separate,
 independent surfaces — enabling one does not enable the other:
 
 - **Write opt-in** (`create_table(..., allow_external_blob_outside_bases=True)` /
-  `table.add(..., allow_external_blob_outside_bases=True)` in Python,
-  `allowExternalBlobOutsideBases: true` on `createTable`/`add` in TypeScript,
-  and `WriteParams { allow_external_blob_outside_bases: true, .. }` in Rust):
+  `table.add(..., allow_external_blob_outside_bases=True)` /
+  `table.merge_insert(...).execute(..., allow_external_blob_outside_bases=True)`
+  in Python,
+  `allowExternalBlobOutsideBases: true` on `createTable`/`add`/`mergeInsert` in
+  TypeScript,
+  and `WriteParams { allow_external_blob_outside_bases: true, .. }` or the
+  `allow_external_blob_outside_bases` setter on the add and merge-insert
+  builders in Rust):
   allows writing an unregistered external blob URI (`base_id = 0`) for that
   single write only.
 - **Read opt-in** (`db.open_table(..., allow_external_blob_outside_bases=True)`

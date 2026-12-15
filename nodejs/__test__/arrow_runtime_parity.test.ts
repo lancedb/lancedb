@@ -37,8 +37,12 @@ function loadRuntime(major: string): LoadedSdk {
   jest.resetModules();
   jest.doMock(
     "../lancedb/native",
-    // biome-ignore lint/style/useNamingConvention: native module export name
-    () => ({ BlobFile: class {} }),
+    () => ({
+      // biome-ignore lint/style/useNamingConvention: native module export name
+      BlobFile: class {},
+      // Native extension validation is covered in embedding.test.ts.
+      validateArrowExtensionSchemas: jest.fn(),
+    }),
     {
       virtual: true,
     },

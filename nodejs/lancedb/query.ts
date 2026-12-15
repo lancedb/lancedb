@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { types as utilTypes } from "node:util";
 import { type Data as ArrowData, tableToIPC } from "apache-arrow";
 import {
   Table as ArrowTable,
@@ -519,6 +520,11 @@ export interface FullTextSearchOptions {
    *
    * If not specified, all indexed columns will be searched.
    * For now, only one column can be searched.
+   *
+   * When the query is a {@link FullTextQuery}, the query already names its
+   * column(s), so these columns must match them (in the same order for a
+   * {@link MultiMatchQuery}); otherwise a "Conflicting columns" error is
+   * thrown. Omit this option to search the query's own columns.
    */
   columns?: string | string[];
 }
@@ -1171,14 +1177,10 @@ export class StandardQueryBase<
     }
 
     this.doCall((inner: NativeQueryType) => {
-      if (typeof query === "string") {
-        inner.fullTextSearch({
-          query: query,
-          columns: columns,
-        });
-      } else {
-        inner.fullTextSearch({ query: query.inner });
-      }
+      inner.fullTextSearch({
+        query: typeof query === "string" ? query : query.inner,
+        columns: columns,
+      });
     });
     return this;
   }
@@ -1308,8 +1310,13 @@ export class StandardQueryBase<
    * Set the number of rows to skip before returning results.
    *
    * This is useful for pagination.
+   *
+   * @throws Error if `offset` is not an integer between 0 and 4294967295.
    */
   offset(offset: number): this {
+    // The native side takes a u32; anything fractional or out of range would
+    // be silently truncated or wrapped by the N-API conversion.
+    validateU32Integer(offset, "offset");
     this.doCall((inner: NativeQueryType) => inner.offset(offset));
     return this;
   }
@@ -1688,11 +1695,11 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * index work.
    */
   addQueryVector(vector: IntoVector): VectorQuery {
-    if (vector instanceof Promise) {
+    if (utilTypes.isPromise(vector)) {
       // Observe the promise as soon as it is accepted. The existing native
       // query may still be pending, and delaying observation until it resolves
       // can otherwise surface a fast rejection as unhandled.
-      const settledVector = vector.then(
+      const settledVector = Promise.resolve(vector).then(
         (value) => ({ status: "fulfilled" as const, value }),
         (reason) => ({ status: "rejected" as const, reason }),
       );
@@ -2094,9 +2101,11 @@ export class Query extends StandardQueryBase<NativeQuery> {
         nearestToNative(resolvedInner, await vector),
       );
       vectorQuery = new VectorQuery(nativeQuery, this.blobContext);
-    } else if (vector instanceof Promise) {
+    } else if (utilTypes.isPromise(vector)) {
       vectorQuery = new VectorQuery(
-        vector.then((resolvedVector) => nearestToNative(inner, resolvedVector)),
+        Promise.resolve(vector).then((resolvedVector) =>
+          nearestToNative(inner, resolvedVector),
+        ),
         this.blobContext,
       );
     } else {
@@ -2108,16 +2117,21 @@ export class Query extends StandardQueryBase<NativeQuery> {
     return vectorQuery;
   }
 
+  /**
+   * Add a full text search to this query.
+   *
+   * @param query - the text to search for, or a structured {@link FullTextQuery}
+   * @param columns - the columns to search. For a {@link FullTextQuery} these
+   *   must match the query's own column(s), in the same order for a
+   *   {@link MultiMatchQuery}, or a "Conflicting columns" error is thrown.
+   *   Omit them to search the query's own columns.
+   */
   nearestToText(query: string | FullTextQuery, columns?: string[]): Query {
     this.doCall((inner) => {
-      if (typeof query === "string") {
-        inner.fullTextSearch({
-          query: query,
-          columns: columns,
-        });
-      } else {
-        inner.fullTextSearch({ query: query.inner });
-      }
+      inner.fullTextSearch({
+        query: typeof query === "string" ? query : query.inner,
+        columns: columns,
+      });
     });
     return this;
   }

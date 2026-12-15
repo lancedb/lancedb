@@ -25,6 +25,7 @@ use datafusion_physical_expr::expressions::{CastExpr, Literal};
 use datafusion_physical_plan::PhysicalExpr;
 use datafusion_physical_plan::expressions::Column;
 
+use super::cast::{has_explicit_extension, validate_cast_extensions};
 use crate::data::list_cast::cast_with_aligned_lists;
 use crate::error::{Error, Result};
 
@@ -49,9 +50,9 @@ pub(super) fn coerce_blob_expr(
 
     let input_shape = match input_field.data_type() {
         DataType::Null => {
-            let expr: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+            let expr: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new_with_target_field(
                 input_expr,
-                table_field.data_type().clone(),
+                table_field.clone(),
                 None,
             ));
             return Ok((expr, table_field.clone()));
@@ -83,16 +84,26 @@ pub(super) fn coerce_blob_expr(
                         ),
                     });
                 }
-                if !declared_fields
-                    .iter()
-                    .any(|field| field.name() == child.name())
-                    && !matches!(child.name().as_str(), "position" | "size")
-                {
+                if let Some((_, declared)) = declared_fields.find(child.name()) {
+                    validate_cast_extensions(
+                        child,
+                        declared,
+                        &format!("{}.{}", table_field.name(), child.name()),
+                    )?;
+                } else if !matches!(child.name().as_str(), "position" | "size") {
                     return Err(Error::InvalidInput {
                         message: format!(
                             "unknown blob child '{}' in column '{}'",
                             child.name(),
                             table_field.name()
+                        ),
+                    });
+                } else if has_explicit_extension(child) {
+                    return Err(Error::InvalidInput {
+                        message: format!(
+                            "conflicting Arrow extension for field '{}.{}': blob coercion would discard a declared extension",
+                            table_field.name(),
+                            child.name(),
                         ),
                     });
                 }

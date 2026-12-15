@@ -104,16 +104,24 @@ is safe to call from several threads and whose rate limits allow parallel reques
 a custom `base_url`, and Bedrock image models batch and retry on their own, so these two settings do not apply to
 them.
 
-When appending data to a table with an embedding definition, LanceDB only computes the vector column
-if that column is missing from the incoming batch or present but entirely null. If you provide any
-non-null values in the vector column on append, LanceDB treats the column as user-supplied and does
-not backfill the remaining rows in that batch. In Python, `table.add(..., mode="overwrite")` inherits
-compatible embedding definitions and backfills only the null rows when a vector column is partially
-supplied, preserving the provided non-null vectors.
+In Python and TypeScript, appending data to a table with an embedding definition keeps any supplied
+vectors and generates embeddings for rows with missing or null vectors. When every row has a vector,
+LanceDB skips the embedding call. The same behavior applies to Python `merge_insert` and TypeScript
+`mergeInsert` when the input includes the embedding source column.
+
+In Python, `table.add(..., mode="overwrite")` inherits compatible embedding definitions and also
+keeps supplied vectors while filling null rows.
+
+Other nullable columns that the appended data leaves out are stored as null. In TypeScript this applies to
+arrays of records and to Arrow tables. A struct column that is left out is stored there as a struct whose fields
+are null, not as a null struct.
 
 In TypeScript, the built-in `openai` and `huggingface` functions skip rows whose source text is null and store
 a null vector for them, so the vector column must be nullable if the source column can contain nulls. Custom
 embedding functions receive the null values and must handle them, for example by returning null for that row.
+
+In TypeScript, `add` and `mergeInsert` reject columns that are not in the table's schema, with or without an
+embedding definition. Remove extra columns such as `_distance` before you write search results back.
 
 For reusable runtime configuration, the registry also supports `$var:` placeholders in embedding-function config.
 This is useful for provider secrets and environment-specific settings in Python and TypeScript.

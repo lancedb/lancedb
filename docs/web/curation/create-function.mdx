@@ -293,6 +293,46 @@ The model loads once per worker instance, in `__init__`; `__call__` only
 encodes the batch it was handed. Registering the same logic as a plain
 function instead would reload the model on every single row.
 
+## Return a table: many rows per call {#table}
+
+A generator Function returns a table: each `yield` is one output row, zero or
+more per input row. Annotate its return as `Table`, with the row's columns in
+`output_schema`, or as `Table[<struct type>]`:
+
+<CodeGroup>
+```python Python icon="python"
+import pyarrow as pa
+from lancedb.functions import Table, function
+
+@function(
+    output_schema=pa.schema([
+        pa.field("chunk_index", pa.int64(), nullable=False),
+        pa.field("chunk_text", pa.utf8(), nullable=False),
+    ]),
+)
+def split_into_passages(text: str) -> Table:
+    size = 200
+    for index, start in enumerate(range(0, len(text), size)):
+        yield {"chunk_index": index, "chunk_text": text[start : start + size]}
+```
+
+```sql SQL icon="database"
+SELECT d.doc_id, p.chunk_index, p.chunk_text
+FROM documents AS d, split_into_passages(d.text) AS p
+```
+</CodeGroup>
+
+Rows are streamed as they are yielded, so one input row's output is never
+held in memory whole, unlike a Function that returns a `list`. A
+table-returning Function is called in `FROM`; it cannot be bound as a
+computed column. It runs once per row, is not retried after a failure, and
+does not support async generators, Blob inputs or `BlobWriter` rows.
+
+Table-returning Functions need a LanceDB Enterprise server and Function
+worker images that support them; an SDK upgrade alone does not enable them.
+On other deployments, return a `list` and expand it with
+[`UNNEST`](/curation/chunking#explode).
+
 ## Calling a remote service {#remote}
 
 A function that calls an external API needs a credential without putting it
@@ -526,7 +566,7 @@ as `bytes`; this feature does not add streamed outputs.
     Bind a credential by reference instead of putting it in the function's source.
   </Card>
   <Card title="Chunk records into multiple rows" icon="diagram-subtask" href="/curation/chunking">
-    A Function whose output is a list, exploded into one row per element.
+    A Function that returns a list or yields rows, expanded into one row each.
   </Card>
   <Card title="Refresh a computed column" icon="arrows-rotate" href="/feature-engineering/refresh-column">
     Filling the column a Function is bound to, and re-filling it as inputs change.

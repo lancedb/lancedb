@@ -260,6 +260,13 @@ async def test_namespace_mutations_reject_history_and_options(
         await call(table, "update", where=" ", **update_values(table, {"id": 7}))
     with pytest.raises(NotImplementedError, match="MergeInsertIntoTable.*timeout"):
         await call(merge, "execute", [{"id": 7}], timeout=timedelta(seconds=1))
+    with pytest.raises(
+        NotImplementedError,
+        match="MergeInsertIntoTable.*allow_external_blob_outside_bases",
+    ):
+        await call(
+            merge, "execute", [{"id": 7}], allow_external_blob_outside_bases=True
+        )
     with pytest.raises(NotImplementedError, match="CreateTableIndex.*train"):
         await call(table, "create_index", "id", config=BTree(), train=False)
     if recording_namespace is not None:

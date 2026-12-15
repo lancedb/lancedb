@@ -19,7 +19,7 @@ use half::f16;
 use lancedb::ApproxMode;
 use lancedb::index::scalar::{
     BooleanQuery, BoostQuery, FtsQuery, FullTextSearchQuery, MatchQuery, MultiMatchQuery, Occur,
-    Operator, PhraseQuery,
+    Operator, PhraseQuery, apply_fts_query_columns,
 };
 use lancedb::query::AnalyzePlanDistributedMetrics;
 use lancedb::query::ExecutableQuery;
@@ -93,29 +93,58 @@ fn analyze_plan_options(
 }
 
 fn bytes_to_arrow_array(data: Uint8Array, dtype: String) -> napi::Result<Arc<dyn Array>> {
-    let buf = arrow_buffer::Buffer::from(data.to_vec());
-    let num_bytes = buf.len();
-    match dtype.as_str() {
+    bytes_slice_to_arrow_array(data.as_ref(), &dtype)
+}
+
+fn bytes_slice_to_arrow_array(bytes: &[u8], dtype: &str) -> napi::Result<Arc<dyn Array>> {
+    let elem_size = match dtype {
+        "float16" => 2,
+        "float32" => 4,
+        "float64" => 8,
+        "uint8" => 1,
+        _ => {
+            return Err(napi::Error::from_reason(format!(
+                "Unsupported vector dtype: {}. Expected one of: float16, float32, float64, uint8",
+                dtype
+            )));
+        }
+    };
+
+    let num_bytes = bytes.len();
+    if num_bytes == 0 {
+        return Err(napi::Error::from_reason(
+            "Query vector must not be empty".to_string(),
+        ));
+    }
+    if !num_bytes.is_multiple_of(elem_size) {
+        return Err(napi::Error::from_reason(format!(
+            "Vector byte length {} is not a multiple of {} bytes for dtype '{}'",
+            num_bytes, elem_size, dtype
+        )));
+    }
+
+    // Copy into an Arrow-aligned buffer (64-byte aligned) rather than `Vec<u8>`
+    // (1-byte aligned), so `ScalarBuffer::new` never panics on unaligned pointers.
+    let buf = arrow_buffer::Buffer::from_slice_ref(bytes);
+    let len = num_bytes / elem_size;
+    match dtype {
         "float16" => {
-            let scalar_buf = ScalarBuffer::<f16>::new(buf, 0, num_bytes / 2);
+            let scalar_buf = ScalarBuffer::<f16>::new(buf, 0, len);
             Ok(Arc::new(ArrowFloat16Array::new(scalar_buf, None)))
         }
         "float32" => {
-            let scalar_buf = ScalarBuffer::<f32>::new(buf, 0, num_bytes / 4);
+            let scalar_buf = ScalarBuffer::<f32>::new(buf, 0, len);
             Ok(Arc::new(ArrowFloat32Array::new(scalar_buf, None)))
         }
         "float64" => {
-            let scalar_buf = ScalarBuffer::<f64>::new(buf, 0, num_bytes / 8);
+            let scalar_buf = ScalarBuffer::<f64>::new(buf, 0, len);
             Ok(Arc::new(ArrowFloat64Array::new(scalar_buf, None)))
         }
         "uint8" => {
-            let scalar_buf = ScalarBuffer::<u8>::new(buf, 0, num_bytes);
+            let scalar_buf = ScalarBuffer::<u8>::new(buf, 0, len);
             Ok(Arc::new(ArrowUInt8Array::new(scalar_buf, None)))
         }
-        _ => Err(napi::Error::from_reason(format!(
-            "Unsupported vector dtype: {}. Expected one of: float16, float32, float64, uint8",
-            dtype
-        ))),
+        _ => unreachable!(),
     }
 }
 
@@ -206,7 +235,7 @@ impl Query {
         Ok(VectorQuery { inner })
     }
 
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn nearest_to_raw(&mut self, data: Uint8Array, dtype: String) -> Result<VectorQuery> {
         let array = bytes_to_arrow_array(data, dtype)?;
         let inner = self.inner.clone().nearest_to(array).default_error()?;
@@ -352,7 +381,7 @@ impl VectorQuery {
         Ok(())
     }
 
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn add_query_vector_raw(&mut self, data: Uint8Array, dtype: String) -> Result<()> {
         let array = bytes_to_arrow_array(data, dtype)?;
         self.inner = self.inner.clone().add_query_vector(array).default_error()?;
@@ -843,8 +872,14 @@ fn parse_fts_query(query: Object) -> napi::Result<FullTextSearchQuery> {
     // path, which is only usable from generated `#[napi]` argument conversion. This is a
     // manual lookup on a nested `Object` property instead, so use `ClassInstance`, which
     // unwraps the class without requiring a borrow scope.
-    if let Ok(Some(query)) = query.get::<ClassInstance<JsFullTextQuery>>("query") {
-        Ok(FullTextSearchQuery::new_query(query.inner.clone()))
+    if let Ok(Some(fts_query)) = query.get::<ClassInstance<JsFullTextQuery>>("query") {
+        let columns = query
+            .get::<Option<Vec<String>>>("columns")?
+            .flatten()
+            .unwrap_or_default();
+        let fts_query = apply_fts_query_columns(fts_query.inner.clone(), &columns)
+            .map_err(|e| convert_error(&e))?;
+        Ok(FullTextSearchQuery::new_query(fts_query))
     } else if let Ok(Some(query_text)) = query.get::<String>("query") {
         let mut query_text = query_text;
         let columns = query.get::<Option<Vec<String>>>("columns")?.flatten();
@@ -880,5 +915,53 @@ fn parse_fts_query(query: Object) -> napi::Result<FullTextSearchQuery> {
         Err(napi::Error::from_reason(
             "Invalid full text search query object".to_string(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bytes_slice_to_arrow_array_rejects_empty_and_aligns_unaligned_slices() {
+        for dtype in ["float16", "float32", "float64", "uint8"] {
+            let err = bytes_slice_to_arrow_array(&[], dtype)
+                .expect_err(&format!("empty {dtype} slice must be rejected"));
+            assert!(err.reason.contains("must not be empty"), "{err}");
+        }
+
+        // Prefix with 1 padding byte so the input slice pointer is 1-byte aligned.
+        let mut padded_f64 = vec![0u8];
+        for v in [1.5_f64, -2.25_f64] {
+            padded_f64.extend_from_slice(&v.to_ne_bytes());
+        }
+        let arr = bytes_slice_to_arrow_array(&padded_f64[1..], "float64").unwrap();
+        let f64_arr = arr.as_any().downcast_ref::<ArrowFloat64Array>().unwrap();
+        assert_eq!(f64_arr.values().as_ref(), &[1.5_f64, -2.25_f64]);
+
+        let mut padded_f16 = vec![0u8];
+        for v in [f16::from_f32(1.0), f16::from_f32(-0.5)] {
+            padded_f16.extend_from_slice(&v.to_ne_bytes());
+        }
+        let arr = bytes_slice_to_arrow_array(&padded_f16[1..], "float16").unwrap();
+        let f16_arr = arr.as_any().downcast_ref::<ArrowFloat16Array>().unwrap();
+        assert_eq!(
+            f16_arr.values().as_ref(),
+            &[f16::from_f32(1.0), f16::from_f32(-0.5)]
+        );
+    }
+
+    #[test]
+    fn test_bytes_slice_to_arrow_array_rejects_unaligned_length() {
+        for (dtype, bad_len) in [("float16", 1), ("float32", 3), ("float64", 5)] {
+            let bytes = vec![0u8; bad_len];
+            let err = bytes_slice_to_arrow_array(&bytes, dtype).expect_err(&format!(
+                "non-multiple length {bad_len} for {dtype} must fail"
+            ));
+            assert!(err.reason.contains("not a multiple of"));
+        }
+
+        let err = bytes_slice_to_arrow_array(&[0u8; 4], "int32").unwrap_err();
+        assert!(err.reason.contains("Unsupported vector dtype"));
     }
 }

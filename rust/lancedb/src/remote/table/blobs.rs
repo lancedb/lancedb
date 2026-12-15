@@ -3191,9 +3191,10 @@ impl<S: HttpSend> RemoteTable<S> {
                 .ok_or_else(|| {
                     invalid_response(format!("blob descriptor take is missing UInt64 '{ROW_ID}'"))
                 })?;
-            let values = batch.column_by_name(column).ok_or_else(|| {
-                invalid_response(format!("blob descriptor take is missing '{column}'"))
-            })?;
+            let (_, values, parents) =
+                resolve_projected_column(&batch, column)?.ok_or_else(|| {
+                    invalid_response(format!("blob descriptor take is missing '{column}'"))
+                })?;
             // An uncached top-level list can reach the descriptor query. Explain
             // that unsupported path before the generic descriptor type check.
             if matches!(
@@ -3212,7 +3213,12 @@ impl<S: HttpSend> RemoteTable<S> {
                     message: format!("column '{column}' is not a blob column"),
                 })?;
             for (index, row_id) in taken_row_ids.values().iter().enumerate() {
-                sizes.insert(*row_id, descriptors.size(index)?);
+                let size = if parents.iter().any(|parent| parent.is_null(index)) {
+                    DescriptorSize::Null
+                } else {
+                    descriptors.size(index)?
+                };
+                sizes.insert(*row_id, size);
             }
         }
         Ok((sizes, response_version))
@@ -3450,6 +3456,51 @@ impl<'a> BlobDescriptorSizes<'a> {
     }
 }
 
+/// Resolve a flat or dotted nested column and its enclosing struct arrays from
+/// a projected batch. Returns `Ok(None)` when the path is missing from `batch`.
+fn resolve_projected_column<'a>(
+    batch: &'a RecordBatch,
+    column: &str,
+) -> Result<
+    Option<(
+        &'a arrow_schema::Field,
+        &'a arrow_array::ArrayRef,
+        Vec<&'a StructArray>,
+    )>,
+> {
+    let schema = batch.schema_ref();
+    // A named column can be returned flat or as a projected nested struct.
+    let path = if schema.index_of(column).is_ok() {
+        vec![column.to_owned()]
+    } else {
+        parse_field_path(column)?
+    };
+    let Some((root, children)) = path.split_first() else {
+        return Ok(None);
+    };
+    let Ok(index) = schema.index_of(root) else {
+        return Ok(None);
+    };
+    let mut field = schema.field(index);
+    let mut values = batch.column(index);
+    let mut parents = Vec::new();
+    for child in children {
+        let Some(parent) = values.as_any().downcast_ref::<StructArray>() else {
+            return Ok(None);
+        };
+        let DataType::Struct(fields) = field.data_type() else {
+            return Ok(None);
+        };
+        let Some((index, child_field)) = fields.find(child) else {
+            return Ok(None);
+        };
+        field = child_field.as_ref();
+        values = parent.column(index);
+        parents.push(parent);
+    }
+    Ok(Some((field, values, parents)))
+}
+
 /// Resolve a descriptor and its containing structs from a projected batch.
 fn offset_blob_descriptors<'a>(
     batch: &'a RecordBatch,
@@ -3458,31 +3509,7 @@ fn offset_blob_descriptors<'a>(
     let not_blob = || Error::InvalidInput {
         message: format!("column '{column}' is not a Blob v2 column"),
     };
-    let schema = batch.schema_ref();
-    // A named column can be returned flat or as a projected nested struct.
-    let path = if schema.index_of(column).is_ok() {
-        vec![column.to_owned()]
-    } else {
-        parse_field_path(column)?
-    };
-    let (root, children) = path.split_first().ok_or_else(not_blob)?;
-    let index = schema.index_of(root).map_err(|_| not_blob())?;
-    let mut field = schema.field(index);
-    let mut values = batch.column(index);
-    let mut parents = Vec::new();
-    for child in children {
-        let parent = values
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .ok_or_else(not_blob)?;
-        let DataType::Struct(fields) = field.data_type() else {
-            return Err(not_blob());
-        };
-        let (index, child_field) = fields.find(child).ok_or_else(not_blob)?;
-        field = child_field.as_ref();
-        values = parent.column(index);
-        parents.push(parent);
-    }
+    let (field, values, parents) = resolve_projected_column(batch, column)?.ok_or_else(not_blob)?;
     if !field.is_blob() {
         return Err(not_blob());
     }
@@ -4111,6 +4138,56 @@ mod tests {
         table.expected_query_snapshot = Some(SNAPSHOT_A.into());
         let files = table
             .take_blob_files("info.image", &[2, 0, 1])
+            .await
+            .unwrap();
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file.as_ref().map(BlobFile::size))
+                .collect::<Vec<_>>(),
+            [Some(3), None, Some(0)],
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_fetch_blob_files_supports_nested_struct_and_preserves_null_parents() {
+        let table =
+            crate::Table::new_with_handler_version("my_table", Version::new(1, 16, 0), |request| {
+                let path = request.url().path();
+                if path == "/v1/table/my_table/describe/" {
+                    return http::Response::builder()
+                        .status(200)
+                        .body(r#"{"version":7,"schema":{"fields":[]}}"#.as_bytes().to_vec())
+                        .unwrap();
+                }
+                assert_eq!(path, "/v1/table/my_table/query/");
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+                assert_eq!(body["columns"], serde_json::json!(["info.image"]));
+                // Arrow can retain a non-null child under a null struct row.
+                let child = descriptors(&[
+                    Some((BlobKind::Inline, 5)),
+                    Some((BlobKind::Inline, 0)),
+                    Some((BlobKind::Inline, 3)),
+                ]);
+                let field = lance_core::datatypes::BLOB_V2_DESC_FIELD
+                    .clone()
+                    .with_name("image");
+                let info = StructArray::new(
+                    vec![field].into(),
+                    vec![Arc::new(child)],
+                    Some(vec![false, true, true].into()),
+                );
+                let batch = RecordBatch::try_from_iter([
+                    ("info", Arc::new(info) as Arc<dyn Array>),
+                    (ROW_ID, Arc::new(UInt64Array::from(vec![10, 20, 30]))),
+                ])
+                .unwrap();
+                offset_descriptor_batch_response(&batch, Some(7), None)
+            });
+
+        let files = table
+            .fetch_blob_files("info.image", &[30, 10, 20])
             .await
             .unwrap();
         assert_eq!(

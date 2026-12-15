@@ -39,6 +39,13 @@ class PylateEmbeddings(EmbeddingFunction):
         [approval][lancedb.embeddings.EmbeddingFunctionRegistry.allow_remote_code].
     revision : Optional[str], default None
         The model revision to load, such as a commit hash.
+    query_length : Optional[int], default None
+        Query length in tokens. PyLate truncates longer queries and, with query
+        expansion, pads shorter ones with mask tokens. None uses the
+        checkpoint's value, 32 for ColBERTv2.
+    document_length : Optional[int], default None
+        Maximum document length in tokens; longer documents are truncated. None
+        uses the checkpoint's value, 180 for ColBERTv2.
 
     Examples
     --------
@@ -65,6 +72,8 @@ class PylateEmbeddings(EmbeddingFunction):
     show_progress_bar: bool = False
     trust_remote_code: bool = False
     revision: Optional[str] = None
+    query_length: Optional[int] = None
+    document_length: Optional[int] = None
     _model: Any = PrivateAttr(default=None)
 
     @property
@@ -77,6 +86,8 @@ class PylateEmbeddings(EmbeddingFunction):
                 device=self.device,
                 trust_remote_code=self.trust_remote_code,
                 revision=self.revision,
+                query_length=self.query_length,
+                document_length=self.document_length,
             )
         return self._model
 

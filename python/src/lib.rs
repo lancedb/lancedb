@@ -111,6 +111,11 @@ pub fn _lancedb(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
         object_store::_test_object_store_provider_capsule,
         m
     )?)?;
+    #[cfg(all(debug_assertions, feature = "test-object-store-provider"))]
+    m.add_function(wrap_pyfunction!(
+        object_store::_test_versioned_object_store_provider_capsule,
+        m
+    )?)?;
     m.add_class::<Table>()?;
     m.add_class::<table::StagedWrite>()?;
     m.add_class::<table::TableDelta>()?;
@@ -126,6 +131,7 @@ pub fn _lancedb(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBlobFile>()?;
     m.add_class::<IndexConfig>()?;
     m.add_function(wrap_pyfunction!(_uses_sql_subquery_filter, m)?)?;
+    m.add_function(wrap_pyfunction!(arrow::_validate_arrow_extensions, m)?)?;
     m.add_function(wrap_pyfunction!(query::_share_hybrid_subquery_filter, m)?)?;
     m.add_class::<Query>()?;
     m.add_class::<query_result::NativeQueryResult>()?;

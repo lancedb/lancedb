@@ -11,6 +11,7 @@ import pyarrow as pa
 
 from ..util import attempt_import_or_raise
 from .base import Reranker
+from .util import validate_document_indices
 
 
 class CohereReranker(Reranker):
@@ -66,8 +67,8 @@ class CohereReranker(Reranker):
             )
         if os.environ.get("COHERE_API_KEY") is None and self.api_key is None:
             raise ValueError(
-                "COHERE_API_KEY not set. Either set it in your environment or \
-                pass it as `api_key` argument to the CohereReranker."
+                "COHERE_API_KEY not set. Either set it in your environment or "
+                "pass it as `api_key` argument to the CohereReranker."
             )
         return cohere.Client(self.api_key or os.environ.get("COHERE_API_KEY"))
 
@@ -87,9 +88,12 @@ class CohereReranker(Reranker):
         results = (
             response.results
         )  # returns list (text, idx, relevance) attributes sorted descending by score
+        if not results:
+            return self._handle_empty_results(result_set.slice(0, 0))
         indices, scores = list(
             zip(*[(result.index, result.relevance_score) for result in results])
         )  # tuples
+        validate_document_indices(indices, len(result_set))
         result_set = result_set.take(list(indices))
         # add the scores
         result_set = result_set.append_column(

@@ -51,8 +51,8 @@ repository = "https://github.com/lancedb/lancedb"
 
 [project.optional-dependencies]
 pylance = [
-    # Dense PQ/SQ cosine distances match the bundled Lance scanner from b13.
-    "pylance>=16.0.0b13",
+    # Store-level read boundary for direct branch/clone reads landed in b17.
+    "pylance>=16.0.0b17",
 ]
 # A library only needs the OpenTelemetry API; the application supplies and
 # configures the SDK (the actual exporter/reader). See
@@ -72,7 +72,7 @@ tests = [
     "polars>=0.19, <=1.32.3",
     "pyarrow>=16",
     "pyarrow-stubs>=16.0",
-    "pylance==16.0.0b14",
+    "pylance==16.0.0b18",
     "requests>=2.31.0",
     "datafusion>=55,<56",
     "opentelemetry-sdk>=1.30.0",
@@ -89,14 +89,13 @@ siglip = ["torch", "pillow>=13.0.0", "transformers>=4.41.0","sentencepiece"]
 embeddings = [
     "requests>=2.31.0",
     "openai>=1.6.1",
-    "sentence-transformers>=2.2.0",
+    "sentence-transformers>=2.4.0",
     "torch>=2.0.0",
     "pillow>=13.0.0",
     "open-clip-torch>=2.20.0",
     "cohere>=4.0",
     "colpali-engine>=0.3.10",
     "huggingface_hub>=0.19.0",
-    "InstructorEmbedding>=1.0.1",
     "google-genai>=1.0.0",
     "boto3>=1.28.57",
     "awscli>=1.44.38",

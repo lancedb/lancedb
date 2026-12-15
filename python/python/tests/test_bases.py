@@ -31,15 +31,29 @@ def test_add_bases_accepts_named_and_dataset_root(tmp_path):
         )
     )
 
-    with pytest.raises(ValueError, match="base_store_params"):
-        db.open_table("photos")
+    # Local file:// registered bases share the table's storage authority and
+    # reopen directly without explicit base_store_params.
+    reopened = db.open_table("photos")
+    hits = reopened.search().with_row_id(True).to_arrow()
+    assert reopened.fetch_blobs("image", hits).to_pylist() == [payload]
 
-    reopened = db.open_table(
+    reopened_explicit = db.open_table(
         "photos",
         base_store_params={media.as_uri(): {}, parent.as_uri(): {}},
     )
-    hits = reopened.search().with_row_id(True).to_arrow()
-    assert reopened.fetch_blobs("image", hits).to_pylist() == [payload]
+    hits = reopened_explicit.search().with_row_id(True).to_arrow()
+    assert reopened_explicit.fetch_blobs("image", hits).to_pylist() == [payload]
+
+    # Cross-authority registered bases still fail closed until granted.
+    table.add_bases("s3://other-bucket/media/")
+    with pytest.raises(ValueError, match="base_store_params"):
+        db.open_table("photos")
+    reopened_cross = db.open_table(
+        "photos",
+        base_store_params={"s3://other-bucket/media/": {}},
+    )
+    hits = reopened_cross.search().with_row_id(True).to_arrow()
+    assert reopened_cross.fetch_blobs("image", hits).to_pylist() == [payload]
 
 
 def test_add_bases_accepts_two_unnamed_paths(tmp_path):

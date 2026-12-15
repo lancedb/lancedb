@@ -1921,6 +1921,14 @@ fn plan_function_outputs(
                 }
             }
         }
+        "table" => {
+            return Err(Error::NotSupported {
+                message: format!(
+                    "Function '{}' returns a table; call it in FROM, not as a column",
+                    application.function().name
+                ),
+            });
+        }
         kind => {
             return Err(Error::NotSupported {
                 message: format!(
@@ -2176,6 +2184,28 @@ pub(crate) fn ensure_batch_writes_no_computed_values(
     Ok(())
 }
 
+fn assignment_column_names(schema: &ArrowSchema) -> HashSet<String> {
+    let mut names: HashSet<String> = function_bindings(schema)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|binding| {
+            binding
+                .assignment()
+                .map(|assignment| assignment.output_name.clone())
+        })
+        .collect();
+    for column in computed_columns(schema) {
+        if matches!(
+            column.kind,
+            ComputedColumnKind::Function { output_ordinal, .. }
+                if output_ordinal == FUNCTION_ASSIGNMENT_OUTPUT_ORDINAL
+        ) {
+            names.insert(column.name);
+        }
+    }
+    names
+}
+
 /// Validate every computed-column declaration `schema` carries against the
 /// schema itself: every field with declaration metadata is a complete
 /// declaration, a SQL declaration re-plans to the field it declares, a
@@ -2205,15 +2235,7 @@ pub(crate) fn ensure_declarations_are_planned(
         .iter()
         .map(|column| (column.name.as_str(), column))
         .collect();
-    let assignment_columns: HashSet<String> = function_bindings(schema)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|binding| {
-            binding
-                .assignment()
-                .map(|assignment| assignment.output_name.clone())
-        })
-        .collect();
+    let assignment_columns = assignment_column_names(schema);
     for column in &columns {
         let field = schema.field_with_name(&column.name)?;
         if !field.is_nullable() {
@@ -2237,17 +2259,7 @@ pub(crate) fn ensure_declarations_are_planned(
                     session,
                 )?;
                 for input in &bound.roots {
-                    let is_assignment = assignment_columns.contains(input)
-                        || declared_by_name
-                            .get(input.as_str())
-                            .is_some_and(|upstream| {
-                                matches!(
-                                    upstream.kind,
-                                    ComputedColumnKind::Function { output_ordinal, .. }
-                                        if output_ordinal == FUNCTION_ASSIGNMENT_OUTPUT_ORDINAL
-                                )
-                            });
-                    if is_assignment {
+                    if assignment_columns.contains(input) {
                         return Err(invalid(format!(
                             "computed column '{}' reads internal Function assignment column \
                              '{input}'",
@@ -2267,12 +2279,22 @@ pub(crate) fn ensure_declarations_are_planned(
                         )));
                     }
                 }
-                if &bound.data_type != field.data_type() {
+                let expected_type = bound
+                    .projected_blob_field
+                    .as_ref()
+                    .map_or(&bound.data_type, ArrowField::data_type);
+                if expected_type != field.data_type() {
                     return Err(invalid(format!(
                         "computed column '{}' is declared as {} but its expression yields {}",
                         column.name,
                         field.data_type(),
-                        bound.data_type
+                        expected_type
+                    )));
+                }
+                if bound.projected_blob_field.is_some() != field.is_blob_v2() {
+                    return Err(invalid(format!(
+                        "computed column '{}' has mismatched Blob v2 semantics for its expression",
+                        column.name
                     )));
                 }
                 let mut declared_inputs = column.inputs.clone();
@@ -2704,6 +2726,7 @@ fn plan_declarations(
         });
     }
 
+    let assignment_columns = assignment_column_names(schema.as_ref());
     let mut schema = schema;
     let mut fields = Vec::with_capacity(columns.len());
 
@@ -2713,6 +2736,16 @@ fn plan_declarations(
         }
 
         let bound = bind(schema.clone(), name, expression, session)?;
+        for input in &bound.roots {
+            if assignment_columns.contains(input) {
+                return Err(Error::InvalidInput {
+                    message: format!(
+                        "computed column '{name}' reads internal Function assignment column \
+                         '{input}'"
+                    ),
+                });
+            }
+        }
 
         // Declared columns start entirely null, so nullability is a property
         // of the declaration rather than of what the expression yields.
@@ -3426,6 +3459,100 @@ mod tests {
                 .map(String::as_str),
             Some("first")
         );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn test_create_empty_table_accepts_direct_blob_projection_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let base_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            crate::blob("image", true),
+        ]));
+        let t1 = db
+            .create_empty_table("blob_source", base_schema)
+            .execute()
+            .await
+            .unwrap();
+        t1.add_columns()
+            .computed("first", "image")
+            .computed("second", "first")
+            .execute()
+            .await
+            .unwrap();
+
+        let schema = t1.schema().await.unwrap();
+        let t2 = db
+            .create_empty_table("blob_clone", schema.clone())
+            .execute()
+            .await
+            .unwrap();
+        let cloned = t2.schema().await.unwrap();
+        assert!(cloned.field_with_name("first").unwrap().is_blob_v2());
+        assert!(cloned.field_with_name("second").unwrap().is_blob_v2());
+
+        // A forged LargeBinary declaration for a direct Blob v2 projection is rejected.
+        let forged_binary_fields: Vec<ArrowField> = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                if field.name() == "first" {
+                    let meta = field
+                        .metadata()
+                        .iter()
+                        .filter(|(k, _)| !k.starts_with("ARROW:extension:"))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    ArrowField::new("first", DataType::LargeBinary, true).with_metadata(meta)
+                } else {
+                    field.as_ref().clone()
+                }
+            })
+            .collect();
+        let err = db
+            .create_empty_table(
+                "blob_forged_binary",
+                Arc::new(ArrowSchema::new(forged_binary_fields)),
+            )
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+
+        // A forged Struct declaration missing Blob v2 extension metadata is also rejected.
+        let forged_struct_fields: Vec<ArrowField> = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                if field.name() == "first" {
+                    let meta = field
+                        .metadata()
+                        .iter()
+                        .filter(|(k, _)| !k.starts_with("ARROW:extension:"))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    field.as_ref().clone().with_metadata(meta)
+                } else {
+                    field.as_ref().clone()
+                }
+            })
+            .collect();
+        let err = db
+            .create_empty_table(
+                "blob_forged_struct",
+                Arc::new(ArrowSchema::new(forged_struct_fields)),
+            )
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
     }
 
     #[test]
@@ -4452,6 +4579,25 @@ mod tests {
             .to_string(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_table_function_is_refused_as_a_column() {
+        let mut value = serde_json::to_value(single_input_application("value")).unwrap();
+        value["output"] = serde_json::json!({
+            "kind": "table",
+            "fields": [{"name": "text", "arrow_type": "string", "nullable": false}]
+        });
+        let application = FunctionApplication::from_json(&value.to_string()).unwrap();
+        assert_eq!(application.output().kind, "table");
+        let schema = ArrowSchema::new(vec![ArrowField::new("value", DataType::Int64, false)]);
+        let error = plan_function_outputs(&schema, &application, Some("out")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("call it in FROM, not as a column"),
+            "{error}"
+        );
     }
 
     fn nullable_scalar_application() -> FunctionApplication {
@@ -6465,6 +6611,77 @@ mod tests {
             ),
         ]);
         let err = ensure_declarations_are_planned(&reads_assignment, None).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("assignment")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn test_validate_and_declare_reject_reading_assignment_column() {
+        let mut raw = serde_json::from_str::<Value>(include_str!(
+            "../../tests/fixtures/first_class_functions/v1/remote_function_binding.json"
+        ))
+        .unwrap();
+        let assignment_name = "__function_assignment_fb_01K3TEXT";
+        raw["assignment"] = serde_json::json!({
+            "output_name": assignment_name,
+            "output_field_id": -1,
+        });
+        raw["outputs"][0]["nullable"] = Value::Bool(true);
+        raw["outputs"][1]["nullable"] = Value::Bool(true);
+        raw["output_schema"]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "name": assignment_name,
+                "nullable": true,
+                "type": {"type": "bool"},
+            }));
+        let binding: FunctionBinding = serde_json::from_value(raw).unwrap();
+        let schema = Arc::new(ArrowSchema::new_with_metadata(
+            valid_function_binding_schema(true, true, &binding)
+                .fields()
+                .to_vec(),
+            HashMap::from([(
+                FUNCTION_BINDINGS_META_KEY.to_string(),
+                function_bindings_metadata(&[binding]).unwrap(),
+            )]),
+        ));
+
+        // 1. Public `validate_declarations` must refuse reading the assignment column.
+        let err = validate_declarations(
+            schema.clone(),
+            &[("leaked".to_string(), format!("NOT {assignment_name}"))],
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("assignment")),
+            "{err:?}"
+        );
+
+        // 2. Public `Table::add_columns().computed(...)` must also refuse it.
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = db
+            .create_empty_table("fn_assignment_guard", schema)
+            .execute()
+            .await
+            .unwrap();
+        let err = table
+            .add_columns()
+            .computed("leaked", format!("NOT {assignment_name}"))
+            .execute()
+            .await
+            .unwrap_err();
         assert!(
             matches!(&err, Error::InvalidInput { message } if message.contains("assignment")),
             "{err:?}"

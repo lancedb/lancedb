@@ -3,7 +3,7 @@
 
 """Handles to SQL queries running on a LanceDB Enterprise database."""
 
-from typing import Any, Mapping, Optional, Sequence, Union
+from typing import Any, Mapping, Optional, Sequence, Union, cast
 from uuid import UUID
 
 import numpy as np
@@ -23,13 +23,47 @@ A sequence binds by position (``$1``, ``$2``, ...), a mapping binds by name
 (``$name``), and a one-row ``pyarrow.RecordBatch`` or ``pyarrow.Table`` binds
 both ways: column ``i`` is ``$<i + 1>`` and, when its name is not a number,
 also ``$<name>``.
+
+A ``pyarrow.Scalar`` whose Arrow type contains a nested extension raises
+``pyarrow.ArrowNotImplementedError``.
 """
+
+
+def _validate_scalar_parameter_type(data_type: pa.DataType) -> None:
+    # Scalar binding handles a top-level extension through its storage type.
+    if isinstance(data_type, pa.BaseExtensionType):
+        data_type = data_type.storage_type
+
+    pending_types = [data_type]
+    while pending_types:
+        child_type = pending_types.pop()
+        if isinstance(child_type, pa.BaseExtensionType):
+            # PyArrow 16 can produce invalid arrays for nested extensions.
+            raise pa.ArrowNotImplementedError(
+                "SQL scalar parameters do not support nested Arrow extension types"
+            )
+        if isinstance(child_type, pa.DictionaryType):
+            pending_types.append(child_type.value_type)
+        pending_types.extend(
+            child_type.field(index).type for index in range(child_type.num_fields)
+        )
 
 
 def _parameter_array(value: Any) -> pa.Array:
     """One parameter as a one-element array of its own type."""
     if isinstance(value, pa.Scalar):
-        return pa.array([value.as_py()], type=value.type)
+        _validate_scalar_parameter_type(value.type)
+        if isinstance(value, pa.ExtensionScalar):
+            # On PyArrow 16, repeating extension scalars can fail for valid values
+            # or omit storage children for null structs.
+            if value.is_valid:
+                storage = pa.repeat(value.value, 1)
+            else:
+                # The stubs omit the generic DataType overload for nulls.
+                storage = pa.nulls(1, type=cast(Any, value.type.storage_type))
+            return pa.ExtensionArray.from_storage(value.type, storage)
+        # The stubs omit the generic Scalar overload supported at runtime.
+        return pa.repeat(cast(Any, value), 1)
     # A 1-D array is a vector: keep its element type and make it the
     # fixed-size list a vector column stores, rather than a list of Python
     # floats that would come back as float64.
