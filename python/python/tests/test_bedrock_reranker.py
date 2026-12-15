@@ -280,3 +280,21 @@ def test_litellm_bedrock_request(monkeypatch, model_id):
             },
         )
     ]
+
+
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+@pytest.mark.parametrize("side", ["vector", "fts"])
+def test_hybrid_rejects_null_row_ids_before_scoring(client, return_score, side):
+    vector = candidates()
+    fts = candidates(score="_score")
+    target = vector if side == "vector" else fts
+    invalid = target.set_column(1, "_rowid", pa.array([None, None], pa.uint64()))
+    reranker = BedrockReranker(MODEL, return_score=return_score)
+
+    with pytest.raises(ValueError, match="_rowid.*null"):
+        reranker.rerank_hybrid(
+            "query",
+            invalid if side == "vector" else vector,
+            invalid if side == "fts" else fts,
+        )
+    client.rerank.assert_not_called()
