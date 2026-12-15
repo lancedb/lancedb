@@ -4932,12 +4932,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_listing_database_child_namespace_inherits_new_table_config() {
-        for use_file_uri in [false, true] {
+        for use_url_uri in [false, true] {
             let tmp_dir = tempdir().unwrap();
-            let uri = if use_file_uri {
-                url::Url::from_directory_path(tmp_dir.path())
-                    .unwrap()
-                    .to_string()
+            let uri = if use_url_uri {
+                "memory://child_namespace_inherits_new_table_config".to_string()
             } else {
                 tmp_dir.path().to_str().unwrap().to_string()
             };
@@ -4972,16 +4970,16 @@ mod tests {
             let dataset = native.dataset.get().await.unwrap();
             assert!(
                 dataset.manifest.uses_stable_row_ids(),
-                "child namespace table must inherit enable_stable_row_ids (use_file_uri={use_file_uri})"
+                "child namespace table must inherit enable_stable_row_ids (use_url_uri={use_url_uri})"
             );
             assert!(
                 !native.uses_v2_manifest_paths().await.unwrap(),
-                "child namespace table must inherit enable_v2_manifest_paths (use_file_uri={use_file_uri})"
+                "child namespace table must inherit enable_v2_manifest_paths (use_url_uri={use_url_uri})"
             );
             assert_eq!(
                 dataset.manifest.data_storage_format.version.to_string(),
                 "2.0",
-                "child namespace table must inherit data_storage_version (use_file_uri={use_file_uri})"
+                "child namespace table must inherit data_storage_version (use_url_uri={use_url_uri})"
             );
         }
     }
