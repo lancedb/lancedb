@@ -1175,6 +1175,8 @@ class RemoteTable(Table):
         total_cpu_millis: Optional[int] = None,
         total_memory_bytes: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
+        gpu_class: Optional[str] = None,
+        gpu_count: Optional[int] = None,
         output_group: bool = False,
     ) -> AddColumnsResult:
         return LOOP.run(
@@ -1186,6 +1188,8 @@ class RemoteTable(Table):
                 total_cpu_millis=total_cpu_millis,
                 total_memory_bytes=total_memory_bytes,
                 total_gpu_count=total_gpu_count,
+                gpu_class=gpu_class,
+                gpu_count=gpu_count,
                 output_group=output_group,
             )
         )
@@ -1203,6 +1207,7 @@ class RemoteTable(Table):
         supervisor_resources: Optional[Dict[str, int]] = None,
         planning_workers: Optional[Dict[str, Any]] = None,
         gpu_class: Optional[str] = None,
+        gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
@@ -1232,6 +1237,7 @@ class RemoteTable(Table):
                 supervisor_resources=supervisor_resources,
                 planning_workers=planning_workers,
                 gpu_class=gpu_class,
+                gpu_count=gpu_count,
                 total_gpu_count=total_gpu_count,
                 retry_policy=retry_policy,
                 error_policy=error_policy,
@@ -1264,6 +1270,7 @@ class RemoteTable(Table):
         supervisor_resources: Optional[Dict[str, int]] = None,
         planning_workers: Optional[Dict[str, Any]] = None,
         gpu_class: Optional[str] = None,
+        gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
@@ -1294,6 +1301,7 @@ class RemoteTable(Table):
                     supervisor_resources=supervisor_resources,
                     planning_workers=planning_workers,
                     gpu_class=gpu_class,
+                    gpu_count=gpu_count,
                     total_gpu_count=total_gpu_count,
                     retry_policy=retry_policy,
                     error_policy=error_policy,

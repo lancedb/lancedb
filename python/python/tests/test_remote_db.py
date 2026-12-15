@@ -8696,6 +8696,147 @@ async def test_remote_add_function_columns_forwards_auto_refresh_resource_budget
         assert body["new_columns"] == [{"name": "embedding", "all_null": True}]
 
 
+def test_remote_table_forwards_gpu_class_and_gpu_count():
+    add_bodies = []
+    backfill_bodies = []
+    application = FunctionApplication.from_json(
+        json.dumps(
+            {
+                "function": {
+                    "name": "embed",
+                    "version": "1",
+                    "object_id": "fixture",
+                    "location": "memory:///fixture",
+                    "manifest_digest": (
+                        "sha256:7e22f815b6648e14f093a3979a8e5a2082"
+                        "fa773ebe1ec84b135cae7e84d6f8e6"
+                    ),
+                },
+                "inputs": [
+                    {
+                        "parameter": "text",
+                        "kind": "column",
+                        "value": {"path": "text"},
+                    }
+                ],
+                "output": {
+                    "kind": "scalar",
+                    "arrow_type": "float32",
+                    "nullable": False,
+                },
+            }
+        )
+    )
+    terminal_result = {
+        "rows_assigned": 4,
+        "rows_failed": 0,
+        "rows_remaining": 0,
+        "source_version": 2,
+        "published_version": 3,
+    }
+
+    def handler(request):
+        content_len = int(request.headers.get("Content-Length", 0))
+        raw = request.rfile.read(content_len) if content_len > 0 else b""
+        if request.path == "/v1/table/test/describe/":
+            response = {
+                "version": 1,
+                "schema": {
+                    "fields": [
+                        {
+                            "name": "text",
+                            "type": {"type": "string"},
+                            "nullable": True,
+                        }
+                    ]
+                },
+            }
+            payload = json.dumps(response).encode()
+        elif request.path == "/v1/table/test/add_columns/":
+            add_bodies.append(json.loads(raw))
+            payload = b'{"version": 2}'
+        elif request.path == "/v1/table/test/backfill_column":
+            backfill_bodies.append(json.loads(raw))
+            payload = json.dumps(
+                {
+                    "job_id": f"job-{len(backfill_bodies)}",
+                    "job_type": "backfill_column",
+                    "status": "SUCCEEDED",
+                    "result": terminal_result,
+                }
+            ).encode()
+        elif request.path == "/v1/table/test/errors":
+            payload = json.dumps(
+                {
+                    "records": [],
+                    "fragments": [],
+                    "truncated": False,
+                    "workflow_version": 1,
+                }
+            ).encode()
+        elif request.path.startswith("/v1/job/"):
+            payload = json.dumps(
+                {
+                    "job_id": "job-1",
+                    "job_type": "backfill_column",
+                    "status": "SUCCEEDED",
+                    "result": terminal_result,
+                }
+            ).encode()
+        else:
+            request.send_response(404)
+            request.end_headers()
+            return
+        request.send_response(200)
+        request.send_header("Content-Type", "application/json")
+        request.end_headers()
+        request.wfile.write(payload)
+
+    with mock_lancedb_connection(handler) as db:
+        table = db.open_table("test")
+        table.add_columns(
+            {"embedding": application},
+            gpu_class="a10g",
+            gpu_count=2,
+            total_gpu_count=4,
+        )
+        job = table.refresh_column_async(
+            "embedding",
+            gpu_class="h100",
+            gpu_count=2,
+            total_gpu_count=8,
+        )
+        assert job.id() == "job-1"
+        with pytest.raises(ValueError, match="gpu_count"):
+            table.refresh_column("embedding", gpu_count=0)
+        with pytest.raises(NotImplementedError):
+            table.refresh_column(
+                "embedding",
+                gpu_class="h100",
+                gpu_count=2,
+                total_gpu_count=8,
+            )
+        retry_job = table.retry_failed(
+            "embedding",
+            gpu_class="a10g",
+            gpu_count=1,
+        )
+        assert retry_job.id() == "job-2"
+
+    assert len(add_bodies) == 1
+    assert add_bodies[0]["gpu_class"] == "a10g"
+    assert add_bodies[0]["gpu_count"] == 2
+    assert add_bodies[0]["total_gpu_count"] == 4
+
+    assert len(backfill_bodies) == 2
+    assert backfill_bodies[0]["gpu_class"] == "h100"
+    assert backfill_bodies[0]["gpu_count"] == 2
+    assert backfill_bodies[0]["total_gpu_count"] == 8
+    assert backfill_bodies[1]["gpu_class"] == "a10g"
+    assert backfill_bodies[1]["gpu_count"] == 1
+    assert backfill_bodies[1]["retry_errors"] is True
+
+
 @pytest.mark.asyncio
 async def test_async_property_graph_handles():
     calls = []
