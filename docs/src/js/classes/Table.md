@@ -1878,6 +1878,10 @@ of the given query
 * **ftsColumns?**: `string` \| `string`[]
     the columns to search in for full text search
     for now, only one column can be searched at a time.
+    When `query` is a [FullTextQuery](../interfaces/FullTextQuery.md), these must match the query's own
+    column(s), in the same order for a [MultiMatchQuery](MultiMatchQuery.md), or a
+    "Conflicting columns" error is thrown. Omit them to search the query's
+    own columns.
     when "auto" is used, if the query is a string and an embedding function is defined, it will be treated as a vector query
     if the query is a string and no embedding function is defined, it will be treated as a full text search query
 

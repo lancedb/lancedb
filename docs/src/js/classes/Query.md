@@ -349,11 +349,18 @@ a default `limit` of 10 will be used.
 nearestToText(query, columns?): Query
 ```
 
+Add a full text search to this query.
+
 #### Parameters
 
 * **query**: `string` \| [`FullTextQuery`](../interfaces/FullTextQuery.md)
+    the text to search for, or a structured [FullTextQuery](../interfaces/FullTextQuery.md)
 
 * **columns?**: `string`[]
+    the columns to search. For a [FullTextQuery](../interfaces/FullTextQuery.md) these
+    must match the query's own column(s), in the same order for a
+    [MultiMatchQuery](MultiMatchQuery.md), or a "Conflicting columns" error is thrown.
+    Omit them to search the query's own columns.
 
 #### Returns
 

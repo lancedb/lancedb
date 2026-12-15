@@ -520,6 +520,11 @@ export interface FullTextSearchOptions {
    *
    * If not specified, all indexed columns will be searched.
    * For now, only one column can be searched.
+   *
+   * When the query is a {@link FullTextQuery}, the query already names its
+   * column(s), so these columns must match them (in the same order for a
+   * {@link MultiMatchQuery}); otherwise a "Conflicting columns" error is
+   * thrown. Omit this option to search the query's own columns.
    */
   columns?: string | string[];
 }
@@ -2112,6 +2117,15 @@ export class Query extends StandardQueryBase<NativeQuery> {
     return vectorQuery;
   }
 
+  /**
+   * Add a full text search to this query.
+   *
+   * @param query - the text to search for, or a structured {@link FullTextQuery}
+   * @param columns - the columns to search. For a {@link FullTextQuery} these
+   *   must match the query's own column(s), in the same order for a
+   *   {@link MultiMatchQuery}, or a "Conflicting columns" error is thrown.
+   *   Omit them to search the query's own columns.
+   */
   nearestToText(query: string | FullTextQuery, columns?: string[]): Query {
     this.doCall((inner) => {
       inner.fullTextSearch({
