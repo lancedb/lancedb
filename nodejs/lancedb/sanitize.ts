@@ -666,11 +666,23 @@ export function sanitizeField(fieldLike: unknown): Field {
   return sanitizeFieldWithContext(fieldLike, createSanitizationContext());
 }
 
+function isOwnField(field: unknown): field is Field {
+  return isOwnInstance(field, Field) && isOwnDataType(field.type);
+}
+
+function isOwnDataType(type: unknown): type is DataType {
+  if (!isOwnInstance(type, DataType)) {
+    return false;
+  }
+  const children = (type as { children?: unknown }).children;
+  return !Array.isArray(children) || children.every(isOwnField);
+}
+
 function sanitizeFieldWithContext(
   fieldLike: unknown,
   context: SanitizationContext,
 ): Field {
-  if (isOwnInstance(fieldLike, Field)) {
+  if (isOwnField(fieldLike)) {
     return fieldLike;
   }
   if (typeof fieldLike !== "object" || fieldLike === null) {
@@ -724,7 +736,10 @@ function sanitizeSchemaWithContext(
   schemaLike: SchemaLike,
   context: SanitizationContext,
 ): Schema {
-  if (isOwnInstance(schemaLike, Schema)) {
+  if (
+    isOwnInstance(schemaLike, Schema) &&
+    schemaLike.fields.every(isOwnField)
+  ) {
     return schemaLike;
   }
   if (typeof schemaLike !== "object" || schemaLike === null) {

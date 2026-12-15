@@ -1092,6 +1092,17 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
             message: "computed output groups are not supported on this table type".into(),
         })
     }
+    /// Add several kinds of columns in one commit.
+    async fn add_mixed_columns(
+        &self,
+        _columns: add_columns::MixedColumns,
+    ) -> Result<AddColumnsResult> {
+        Err(Error::NotSupported {
+            message: "this table type cannot add several kinds of columns in one \
+                      add_columns call; add each kind in its own call"
+                .into(),
+        })
+    }
     /// Declare one immutable registered-Function binding.
     async fn add_function_columns(
         &self,
@@ -5931,6 +5942,15 @@ impl BaseTable for NativeTable {
         let group = uuid::Uuid::new_v4().to_string();
         let result =
             schema_evolution::execute_declare(self, columns, options, Some(&group)).await?;
+        self.bump_freshness();
+        Ok(result)
+    }
+
+    async fn add_mixed_columns(
+        &self,
+        columns: add_columns::MixedColumns,
+    ) -> Result<AddColumnsResult> {
+        let result = schema_evolution::execute_add_mixed(self, columns).await?;
         self.bump_freshness();
         Ok(result)
     }

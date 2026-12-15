@@ -93,29 +93,58 @@ fn analyze_plan_options(
 }
 
 fn bytes_to_arrow_array(data: Uint8Array, dtype: String) -> napi::Result<Arc<dyn Array>> {
-    let buf = arrow_buffer::Buffer::from(data.to_vec());
-    let num_bytes = buf.len();
-    match dtype.as_str() {
+    bytes_slice_to_arrow_array(data.as_ref(), &dtype)
+}
+
+fn bytes_slice_to_arrow_array(bytes: &[u8], dtype: &str) -> napi::Result<Arc<dyn Array>> {
+    let elem_size = match dtype {
+        "float16" => 2,
+        "float32" => 4,
+        "float64" => 8,
+        "uint8" => 1,
+        _ => {
+            return Err(napi::Error::from_reason(format!(
+                "Unsupported vector dtype: {}. Expected one of: float16, float32, float64, uint8",
+                dtype
+            )));
+        }
+    };
+
+    let num_bytes = bytes.len();
+    if num_bytes == 0 {
+        return Err(napi::Error::from_reason(
+            "Query vector must not be empty".to_string(),
+        ));
+    }
+    if !num_bytes.is_multiple_of(elem_size) {
+        return Err(napi::Error::from_reason(format!(
+            "Vector byte length {} is not a multiple of {} bytes for dtype '{}'",
+            num_bytes, elem_size, dtype
+        )));
+    }
+
+    // Copy into an Arrow-aligned buffer (64-byte aligned) rather than `Vec<u8>`
+    // (1-byte aligned), so `ScalarBuffer::new` never panics on unaligned pointers.
+    let buf = arrow_buffer::Buffer::from_slice_ref(bytes);
+    let len = num_bytes / elem_size;
+    match dtype {
         "float16" => {
-            let scalar_buf = ScalarBuffer::<f16>::new(buf, 0, num_bytes / 2);
+            let scalar_buf = ScalarBuffer::<f16>::new(buf, 0, len);
             Ok(Arc::new(ArrowFloat16Array::new(scalar_buf, None)))
         }
         "float32" => {
-            let scalar_buf = ScalarBuffer::<f32>::new(buf, 0, num_bytes / 4);
+            let scalar_buf = ScalarBuffer::<f32>::new(buf, 0, len);
             Ok(Arc::new(ArrowFloat32Array::new(scalar_buf, None)))
         }
         "float64" => {
-            let scalar_buf = ScalarBuffer::<f64>::new(buf, 0, num_bytes / 8);
+            let scalar_buf = ScalarBuffer::<f64>::new(buf, 0, len);
             Ok(Arc::new(ArrowFloat64Array::new(scalar_buf, None)))
         }
         "uint8" => {
-            let scalar_buf = ScalarBuffer::<u8>::new(buf, 0, num_bytes);
+            let scalar_buf = ScalarBuffer::<u8>::new(buf, 0, len);
             Ok(Arc::new(ArrowUInt8Array::new(scalar_buf, None)))
         }
-        _ => Err(napi::Error::from_reason(format!(
-            "Unsupported vector dtype: {}. Expected one of: float16, float32, float64, uint8",
-            dtype
-        ))),
+        _ => unreachable!(),
     }
 }
 
@@ -206,7 +235,7 @@ impl Query {
         Ok(VectorQuery { inner })
     }
 
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn nearest_to_raw(&mut self, data: Uint8Array, dtype: String) -> Result<VectorQuery> {
         let array = bytes_to_arrow_array(data, dtype)?;
         let inner = self.inner.clone().nearest_to(array).default_error()?;
@@ -352,7 +381,7 @@ impl VectorQuery {
         Ok(())
     }
 
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn add_query_vector_raw(&mut self, data: Uint8Array, dtype: String) -> Result<()> {
         let array = bytes_to_arrow_array(data, dtype)?;
         self.inner = self.inner.clone().add_query_vector(array).default_error()?;
@@ -843,8 +872,15 @@ fn parse_fts_query(query: Object) -> napi::Result<FullTextSearchQuery> {
     // path, which is only usable from generated `#[napi]` argument conversion. This is a
     // manual lookup on a nested `Object` property instead, so use `ClassInstance`, which
     // unwraps the class without requiring a borrow scope.
-    if let Ok(Some(query)) = query.get::<ClassInstance<JsFullTextQuery>>("query") {
-        Ok(FullTextSearchQuery::new_query(query.inner.clone()))
+    if let Ok(Some(fts_query)) = query.get::<ClassInstance<JsFullTextQuery>>("query") {
+        let columns = query.get::<Option<Vec<String>>>("columns")?.flatten();
+        if let Some(cols) = columns
+            && !cols.is_empty()
+        {
+            validate_fts_query_columns(&fts_query.inner, &cols)
+                .map_err(napi::Error::from_reason)?;
+        }
+        Ok(FullTextSearchQuery::new_query(fts_query.inner.clone()))
     } else if let Ok(Some(query_text)) = query.get::<String>("query") {
         let mut query_text = query_text;
         let columns = query.get::<Option<Vec<String>>>("columns")?.flatten();
@@ -880,5 +916,151 @@ fn parse_fts_query(query: Object) -> napi::Result<FullTextSearchQuery> {
         Err(napi::Error::from_reason(
             "Invalid full text search query object".to_string(),
         ))
+    }
+}
+
+/// Check that `columns` passed next to a structured query name the same columns as the query.
+///
+/// Every leaf of a query built from JavaScript already has a column, so a mismatch would be
+/// silently ignored rather than applied.
+fn validate_fts_query_columns(
+    query: &FtsQuery,
+    columns: &[String],
+) -> std::result::Result<(), String> {
+    match query {
+        FtsQuery::Match(match_query) => match &match_query.column {
+            Some(column) if columns.len() != 1 || columns[0] != *column => Err(format!(
+                "Conflicting columns {columns:?} for MatchQuery with explicit column {column:?}."
+            )),
+            _ => Ok(()),
+        },
+        FtsQuery::Phrase(phrase_query) => match &phrase_query.column {
+            Some(column) if columns.len() != 1 || columns[0] != *column => Err(format!(
+                "Conflicting columns {columns:?} for PhraseQuery with explicit column {column:?}."
+            )),
+            Some(_) => Ok(()),
+            None if columns.len() > 1 => {
+                Err("Phrase queries cannot be used with multiple columns.".to_string())
+            }
+            None => Ok(()),
+        },
+        FtsQuery::Boost(boost_query) => {
+            validate_fts_query_columns(&boost_query.positive, columns)?;
+            validate_fts_query_columns(&boost_query.negative, columns)
+        }
+        FtsQuery::Boolean(bool_query) => {
+            for sub_query in bool_query
+                .must
+                .iter()
+                .chain(bool_query.should.iter())
+                .chain(bool_query.must_not.iter())
+            {
+                validate_fts_query_columns(sub_query, columns)?;
+            }
+            Ok(())
+        }
+        FtsQuery::MultiMatch(multi_match_query) => {
+            let existing: Vec<&str> = multi_match_query
+                .match_queries
+                .iter()
+                .filter_map(|q| q.column.as_deref())
+                .collect();
+            let matches = existing.len() == multi_match_query.match_queries.len()
+                && existing
+                    .iter()
+                    .copied()
+                    .eq(columns.iter().map(String::as_str));
+            if !matches {
+                return Err(format!(
+                    "Conflicting columns {columns:?} for MultiMatchQuery with explicit columns {existing:?}."
+                ));
+            }
+            Ok(())
+        }
+        FtsQuery::CombinedFields(combined_query) => {
+            let existing: Vec<&str> = combined_query
+                .weighted_columns()
+                .map(|(col, _)| col)
+                .collect();
+            if !existing
+                .iter()
+                .copied()
+                .eq(columns.iter().map(String::as_str))
+            {
+                return Err(format!(
+                    "Conflicting columns {columns:?} for CombinedFieldsQuery with explicit columns {existing:?}."
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_fts_query_columns_rejects_conflicts() {
+        let cols = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let title_match: FtsQuery = MatchQuery::new("apple".to_string())
+            .with_column(Some("title".to_string()))
+            .into();
+        assert!(validate_fts_query_columns(&title_match, &cols(&["title"])).is_ok());
+        assert!(validate_fts_query_columns(&title_match, &cols(&["body"])).is_err());
+
+        let boolean = FtsQuery::Boolean(BooleanQuery::new(vec![(Occur::Should, title_match)]));
+        assert!(validate_fts_query_columns(&boolean, &cols(&["title"])).is_ok());
+        assert!(validate_fts_query_columns(&boolean, &cols(&["body"])).is_err());
+
+        let multi_match: FtsQuery =
+            MultiMatchQuery::try_new("apple".to_string(), cols(&["title", "body"]))
+                .unwrap()
+                .into();
+        assert!(validate_fts_query_columns(&multi_match, &cols(&["title", "body"])).is_ok());
+        assert!(validate_fts_query_columns(&multi_match, &cols(&["title"])).is_err());
+    }
+
+    #[test]
+    fn test_bytes_slice_to_arrow_array_rejects_empty_and_aligns_unaligned_slices() {
+        for dtype in ["float16", "float32", "float64", "uint8"] {
+            let err = bytes_slice_to_arrow_array(&[], dtype)
+                .expect_err(&format!("empty {dtype} slice must be rejected"));
+            assert!(err.reason.contains("must not be empty"), "{err}");
+        }
+
+        // Prefix with 1 padding byte so the input slice pointer is 1-byte aligned.
+        let mut padded_f64 = vec![0u8];
+        for v in [1.5_f64, -2.25_f64] {
+            padded_f64.extend_from_slice(&v.to_ne_bytes());
+        }
+        let arr = bytes_slice_to_arrow_array(&padded_f64[1..], "float64").unwrap();
+        let f64_arr = arr.as_any().downcast_ref::<ArrowFloat64Array>().unwrap();
+        assert_eq!(f64_arr.values().as_ref(), &[1.5_f64, -2.25_f64]);
+
+        let mut padded_f16 = vec![0u8];
+        for v in [f16::from_f32(1.0), f16::from_f32(-0.5)] {
+            padded_f16.extend_from_slice(&v.to_ne_bytes());
+        }
+        let arr = bytes_slice_to_arrow_array(&padded_f16[1..], "float16").unwrap();
+        let f16_arr = arr.as_any().downcast_ref::<ArrowFloat16Array>().unwrap();
+        assert_eq!(
+            f16_arr.values().as_ref(),
+            &[f16::from_f32(1.0), f16::from_f32(-0.5)]
+        );
+    }
+
+    #[test]
+    fn test_bytes_slice_to_arrow_array_rejects_unaligned_length() {
+        for (dtype, bad_len) in [("float16", 1), ("float32", 3), ("float64", 5)] {
+            let bytes = vec![0u8; bad_len];
+            let err = bytes_slice_to_arrow_array(&bytes, dtype).expect_err(&format!(
+                "non-multiple length {bad_len} for {dtype} must fail"
+            ));
+            assert!(err.reason.contains("not a multiple of"));
+        }
+
+        let err = bytes_slice_to_arrow_array(&[0u8; 4], "int32").unwrap_err();
+        assert!(err.reason.contains("Unsupported vector dtype"));
     }
 }

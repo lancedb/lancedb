@@ -1086,7 +1086,7 @@ pub(crate) async fn execute_with_metadata(
         .then(|| {
             options
                 .timeout
-                .map(|timeout| tokio::time::Instant::now() + timeout)
+                .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout))
         })
         .flatten();
 
@@ -6779,5 +6779,36 @@ mod tests {
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total_rows, 2);
         assert_eq!(fast_client.query_table_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn paginated_query_duration_max_timeout_does_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2, 3]))]).unwrap();
+        let table = db.create_table("items", batch).execute().await.unwrap();
+
+        let options = QueryExecutionOptions {
+            timeout: Some(std::time::Duration::MAX),
+            ..Default::default()
+        };
+
+        let mut result = table
+            .query()
+            .paginate(2)
+            .execute_with_metadata(options, crate::query::MetadataRequest::default())
+            .await
+            .unwrap();
+        let mut total_rows = 0;
+        while let Some(batch) = result.try_next().await.unwrap() {
+            total_rows += batch.num_rows();
+        }
+        assert_eq!(total_rows, 2);
+        assert!(result.metadata().unwrap().next_page_token.is_some());
     }
 }

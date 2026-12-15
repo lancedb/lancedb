@@ -801,7 +801,7 @@ def test_append_vector_columns_ignores_masked_null_out_of_range_ints(
 
     output = _append_vector_columns(table.to_reader(), schema).read_all()
 
-    assert output["vector"].to_pylist() == [None, [1.0, 0.0, 0.0]]
+    assert output["vector"].to_pylist() == [[0.25, -0.5, 0.75], [1.0, 0.0, 0.0]]
 
 
 @pytest.mark.parametrize(

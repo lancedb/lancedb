@@ -3842,6 +3842,99 @@ describe("schema evolution", function () {
     expect(await table.schema()).toEqual(expectedSchema);
   });
 
+  it("can add columns from cross-copy apache-arrow Field, Field[], and Schema", async function () {
+    for (const [idx, arrowLib] of arrowVersions.entries()) {
+      // biome-ignore lint/suspicious/noExplicitAny: ApacheArrow union is not directly constructable under tsc
+      const arrowCopy = arrowLib as any;
+      const con = await connect(tmpDir.name);
+      const table = await con.createTable(`cross_copy_${idx}`, [
+        { id: 1n, vector: [0.1, 0.2] },
+      ]);
+
+      // Single Field from another copy/version of apache-arrow
+      const singleField = new arrowCopy.Field(
+        "price",
+        new arrowCopy.Float64(),
+        true,
+      );
+      await table.addColumns(singleField);
+
+      // Field[] from another copy/version of apache-arrow
+      const fieldArray = [
+        new arrowCopy.Field("category", new arrowCopy.Utf8(), true),
+        new arrowCopy.Field("rating", new arrowCopy.Int32(), true),
+      ];
+      await table.addColumns(fieldArray);
+
+      // Schema from another copy/version of apache-arrow
+      const foreignSchema = new arrowCopy.Schema([
+        new arrowCopy.Field("score", new arrowCopy.Float32(), true),
+      ]);
+      await table.addColumns(foreignSchema);
+
+      const schema = await table.schema();
+      expect(schema.fields.map((f) => f.name)).toEqual([
+        "id",
+        "vector",
+        "price",
+        "category",
+        "rating",
+        "score",
+      ]);
+
+      const rows = await table.query().toArray();
+      expect(rows).toHaveLength(1);
+      expect(rows[0].price).toBeNull();
+      expect(rows[0].category).toBeNull();
+      expect(rows[0].rating).toBeNull();
+      expect(rows[0].score).toBeNull();
+    }
+
+    // Own Schema wrapping a foreign Field (Arrow 21 `instanceof Field` hazard)
+    const con = await connect(tmpDir.name);
+    const mixedTable = await con.createTable("cross_copy_mixed", [
+      { id: 1n, vector: [0.1, 0.2] },
+    ]);
+    const mixedSchema = new Schema([
+      new latestArrow.Field(
+        "mixed",
+        new latestArrow.Float64(),
+        true,
+      ) as unknown as Field,
+    ]);
+    await mixedTable.addColumns(mixedSchema);
+    expect((await mixedTable.schema()).fields.map((f) => f.name)).toEqual([
+      "id",
+      "vector",
+      "mixed",
+    ]);
+
+    // Field[] with two columns sharing one dictionary ID must share one sanitization context
+    const innerMock = {
+      addColumnsWithSchema: jest.fn().mockResolvedValue({ version: 2 }),
+    };
+    const mockTable = new LocalTable(
+      innerMock as unknown as ConstructorParameters<typeof LocalTable>[0],
+    );
+    const sharedDict = new latestArrow.Dictionary(
+      new latestArrow.Utf8(),
+      new latestArrow.Int32(),
+      17,
+      false,
+    );
+    const sharedDictFields = ["a", "b"].map(
+      (name) => new latestArrow.Field(name, sharedDict, true),
+    );
+    await expect(mockTable.addColumns(sharedDictFields)).resolves.toEqual({
+      version: 2,
+    });
+    expect(innerMock.addColumnsWithSchema).toHaveBeenCalledTimes(1);
+
+    await expect(
+      mixedTable.addColumns(null as unknown as Schema),
+    ).rejects.toThrow("Invalid input type for addColumns");
+  });
+
   it("can alter the columns in the schema", async function () {
     const con = await connect(tmpDir.name);
     const schema = new Schema([
@@ -7234,6 +7327,37 @@ describe.each(arrowVersions)(
         .search(new PhraseQuery("hello world", "text"))
         .toArray();
       expect(phraseResults2.length).toBe(1);
+    });
+
+    test("full text search checks columns against a structured query", async () => {
+      const db = await connect(tmpDir.name);
+      const data = [
+        { title: "apple", body: "banana", vector: [0.1, 0.2, 0.3] },
+        { title: "banana", body: "apple", vector: [0.4, 0.5, 0.6] },
+      ];
+      const table = await db.createTable("test", data);
+      await table.createIndex("title", { config: Index.fts() });
+      await table.createIndex("body", { config: Index.fts() });
+      const query = new MatchQuery("apple", "title");
+
+      const matching = await table.search(query, "fts", "title").toArray();
+      expect(matching.map((row) => row.title)).toEqual(["apple"]);
+
+      expect(() => table.search(query, "fts", "body")).toThrow(
+        /Conflicting columns/,
+      );
+      expect(() => table.search(query, "auto", ["body"])).toThrow(
+        /Conflicting columns/,
+      );
+      expect(() => table.query().nearestToText(query, ["body"])).toThrow(
+        /Conflicting columns/,
+      );
+      expect(() =>
+        table.search(new PhraseQuery("apple", "title"), "fts", [
+          "title",
+          "body",
+        ]),
+      ).toThrow(/Conflicting columns/);
     });
 
     test("full text search fuzzy query", async () => {
