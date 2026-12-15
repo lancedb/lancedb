@@ -52,6 +52,45 @@ impl std::fmt::Debug for Authentication {
     }
 }
 
+/// Where the connection's credential came from, for error messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialSource {
+    ApiKeyFlag,
+    OidcAccessTokenFileFlag,
+    Env(&'static str),
+    ProfileApiKey(String),
+    ProfileOidcAccessTokenFile(String),
+    ProfileOidcLogin(String),
+    /// Nothing was given, so the built-in key was sent.
+    Default,
+}
+
+impl std::fmt::Display for CredentialSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ApiKeyFlag => f.write_str("the API key from --api-key"),
+            Self::OidcAccessTokenFileFlag => {
+                f.write_str("the token in the file given by --oidc-access-token-file")
+            }
+            Self::Env(name) => write!(f, "the credential in {name}"),
+            Self::ProfileApiKey(profile) => write!(f, "api_key in profile '{profile}'"),
+            Self::ProfileOidcAccessTokenFile(profile) => {
+                write!(
+                    f,
+                    "the token file set by oidc_access_token_file in profile '{profile}'"
+                )
+            }
+            Self::ProfileOidcLogin(profile) => {
+                write!(f, "the OIDC login saved for profile '{profile}'")
+            }
+            Self::Default => f.write_str(
+                "the built-in default key, because no credential was given; \
+                 pass --api-key or set LANCEDB_API_KEY",
+            ),
+        }
+    }
+}
+
 /// Transport scheme of a server address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scheme {
@@ -266,6 +305,8 @@ pub struct ResolvedConnection {
     /// The saved profile's REST URL, when `--sql-server-url` pointed at
     /// another host and the REST URL was taken from that host instead.
     pub replaced_profile_http_url: Option<String>,
+    /// Where `authentication` came from, for error messages.
+    pub credential_source: CredentialSource,
 }
 
 /// Where a resolved server URL came from.
@@ -426,6 +467,7 @@ impl ConnectionArgs {
     }
 
     fn resolve_sql_with_config(&self, config: &Config) -> Result<Option<ResolvedConnection>> {
+        self.check_profile_exists(config)?;
         let profile_name = self
             .profile
             .as_deref()
@@ -447,11 +489,12 @@ impl ConnectionArgs {
         self.resolve_with_config(config, None).map(Some)
     }
 
-    fn resolve_with_config(
+    pub(crate) fn resolve_with_config(
         &self,
         config: &Config,
         default_database: Option<&str>,
     ) -> Result<ResolvedConnection> {
+        self.check_profile_exists(config)?;
         // Determine the effective profile name
         let profile_name = self
             .profile
@@ -460,7 +503,10 @@ impl ConnectionArgs {
             .unwrap_or_else(|| DEFAULT_PROFILE.to_string());
 
         let profile = config.get_profile(self.profile.as_deref());
-        let authentication = self.resolve_authentication(&profile, &profile_name)?;
+        let (authentication, credential_source) =
+            self.resolve_authentication_and_source_with_env(&profile, &profile_name, |name| {
+                std::env::var_os(name)
+            })?;
 
         // The built-in `local` profile is not a saved one, so its URLs count as defaults.
         let from_profile = if config.profiles.contains_key(&profile_name) {
@@ -566,64 +612,111 @@ impl ConnectionArgs {
             sql_server_url_source,
             http_server_url_source,
             replaced_profile_http_url,
+            credential_source,
         })
     }
 
-    fn resolve_authentication(
-        &self,
-        profile: &Profile,
-        profile_name: &str,
-    ) -> Result<Authentication> {
-        self.resolve_authentication_with_env(profile, profile_name, |name| std::env::var_os(name))
+    /// A `--profile` that names no saved profile is a mistake, not a request
+    /// for defaults. The built-in `local` profile needs no saving.
+    fn check_profile_exists(&self, config: &Config) -> Result<()> {
+        let Some(name) = self.profile.as_deref() else {
+            return Ok(());
+        };
+        if name == DEFAULT_PROFILE || config.profiles.contains_key(name) {
+            return Ok(());
+        }
+        let mut saved = config.list_profiles();
+        saved.sort_unstable();
+        if saved.is_empty() {
+            bail!("profile '{name}' does not exist; no profiles are saved");
+        }
+        bail!(
+            "profile '{name}' does not exist; saved profiles: {}",
+            saved.join(", ")
+        )
     }
 
+    #[cfg(test)]
     fn resolve_authentication_with_env(
         &self,
         profile: &Profile,
         profile_name: &str,
         getenv: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<Authentication> {
+        self.resolve_authentication_and_source_with_env(profile, profile_name, getenv)
+            .map(|(authentication, _)| authentication)
+    }
+
+    fn resolve_authentication_and_source_with_env(
+        &self,
+        profile: &Profile,
+        profile_name: &str,
+        getenv: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Result<(Authentication, CredentialSource)> {
         if self.api_key.is_some() && self.oidc_access_token_file.is_some() {
             bail!("--api-key and --oidc-access-token-file are mutually exclusive");
         }
         profile.validate_authentication()?;
 
         if let Some(api_key) = &self.api_key {
-            return Ok(Authentication::ApiKey(nonempty_secret(api_key, "API key")?));
+            return Ok((
+                Authentication::ApiKey(nonempty_secret(api_key, "API key")?),
+                CredentialSource::ApiKeyFlag,
+            ));
         }
         if let Some(path) = &self.oidc_access_token_file {
-            return Ok(Authentication::OidcAccessTokenFile(path.into()));
+            return Ok((
+                Authentication::OidcAccessTokenFile(path.into()),
+                CredentialSource::OidcAccessTokenFileFlag,
+            ));
         }
         if let Some(api_key) = getenv(API_KEY_ENV) {
-            return Ok(Authentication::ApiKey(nonempty_os_secret(
-                api_key,
-                API_KEY_ENV,
-            )?));
+            return Ok((
+                Authentication::ApiKey(nonempty_os_secret(api_key, API_KEY_ENV)?),
+                CredentialSource::Env(API_KEY_ENV),
+            ));
         }
         if let Some(token) = getenv(OIDC_ACCESS_TOKEN_ENV) {
-            return Ok(Authentication::OidcAccessToken(nonempty_os_secret(
-                token,
-                OIDC_ACCESS_TOKEN_ENV,
-            )?));
+            return Ok((
+                Authentication::OidcAccessToken(nonempty_os_secret(token, OIDC_ACCESS_TOKEN_ENV)?),
+                CredentialSource::Env(OIDC_ACCESS_TOKEN_ENV),
+            ));
         }
         if let Some(path) = getenv(OIDC_ACCESS_TOKEN_FILE_ENV) {
             let path = path
                 .into_string()
                 .map_err(|_| anyhow!("{OIDC_ACCESS_TOKEN_FILE_ENV} is not valid UTF-8"))?;
-            return Ok(Authentication::OidcAccessTokenFile(path.into()));
+            return Ok((
+                Authentication::OidcAccessTokenFile(path.into()),
+                CredentialSource::Env(OIDC_ACCESS_TOKEN_FILE_ENV),
+            ));
         }
+        let profile_source =
+            |source: fn(String) -> CredentialSource| source(profile_name.to_string());
         if let Some(api_key) = &profile.api_key {
-            return Ok(Authentication::ApiKey(nonempty_secret(api_key, "API key")?));
+            return Ok((
+                Authentication::ApiKey(nonempty_secret(api_key, "API key")?),
+                profile_source(CredentialSource::ProfileApiKey),
+            ));
         }
         if let Some(path) = &profile.oidc_access_token_file {
-            return Ok(Authentication::OidcAccessTokenFile(path.into()));
+            return Ok((
+                Authentication::OidcAccessTokenFile(path.into()),
+                profile_source(CredentialSource::ProfileOidcAccessTokenFile),
+            ));
         }
         if let Some(oidc) = &profile.oidc {
-            return Ok(Authentication::ManagedOidc(std::sync::Arc::new(
-                crate::auth::ManagedOidc::for_profile(profile_name, oidc.clone())?,
-            )));
+            return Ok((
+                Authentication::ManagedOidc(std::sync::Arc::new(
+                    crate::auth::ManagedOidc::for_profile(profile_name, oidc.clone())?,
+                )),
+                profile_source(CredentialSource::ProfileOidcLogin),
+            ));
         }
-        Ok(Authentication::ApiKey(DEFAULT_API_KEY.to_string()))
+        Ok((
+            Authentication::ApiKey(DEFAULT_API_KEY.to_string()),
+            CredentialSource::Default,
+        ))
     }
 }
 
@@ -1237,6 +1330,58 @@ mod tests {
             .resolve_sql_with_config(&Config::default())
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn an_unknown_profile_is_reported() {
+        let mut config = Config::default();
+        config.set_profile("prod", Profile::default());
+        let args = ConnectionArgs {
+            profile: Some("prdo".into()),
+            ..Default::default()
+        };
+        let error = args
+            .resolve_with_config(&config, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("profile 'prdo' does not exist"), "{error}");
+        assert!(error.contains("prod"), "{error}");
+        let error = args
+            .resolve_sql_with_config(&config)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("profile 'prdo' does not exist"), "{error}");
+        let local = ConnectionArgs {
+            profile: Some(DEFAULT_PROFILE.into()),
+            ..Default::default()
+        };
+        assert!(local.resolve_with_config(&Config::default(), None).is_ok());
+    }
+
+    #[test]
+    fn the_credential_source_is_recorded() {
+        let profile = Profile {
+            api_key: Some("from-profile".into()),
+            ..Default::default()
+        };
+        let source = |args: &ConnectionArgs, env: Option<&str>| {
+            args.resolve_authentication_and_source_with_env(&profile, "prod", |name| {
+                (name == API_KEY_ENV).then(|| env.map(Into::into)).flatten()
+            })
+            .unwrap()
+            .1
+        };
+        let flag = ConnectionArgs {
+            api_key: Some("k".into()),
+            ..Default::default()
+        };
+        assert_eq!(source(&flag, Some("e")), CredentialSource::ApiKeyFlag);
+        let none = ConnectionArgs::default();
+        assert_eq!(source(&none, Some("e")), CredentialSource::Env(API_KEY_ENV));
+        assert_eq!(
+            source(&none, None),
+            CredentialSource::ProfileApiKey("prod".into())
+        );
     }
 
     #[test]

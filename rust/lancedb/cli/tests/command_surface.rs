@@ -168,7 +168,6 @@ fn explicit_sql_requests_require_a_configured_endpoint() {
         vec!["sql"],
         vec!["--command", "SELECT 1"],
         vec!["--file", "queries.sql"],
-        vec!["--profile", "missing"],
     ] {
         let home = tempfile::tempdir().unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_lancedb"))
@@ -186,6 +185,23 @@ fn explicit_sql_requests_require_a_configured_endpoint() {
         assert!(stderr.contains("--profile local"), "{stderr}");
         assert!(!home.path().join(".lancedb").exists());
     }
+}
+
+#[test]
+fn an_unknown_profile_is_reported_as_unknown() {
+    let home = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_lancedb"))
+        .args(["--profile", "missing"])
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("profile 'missing' does not exist"),
+        "{stderr}"
+    );
+    assert!(!home.path().join(".lancedb").exists());
 }
 
 #[test]
