@@ -115,9 +115,9 @@ server, and the refresh runs as a server job -- see
 #### Parameters
 
 * **newColumnTransforms**:
-    \| `Field`&lt;`any`&gt;
-    \| `Field`&lt;`any`&gt;[]
-    \| `Schema`&lt;`any`&gt;
+    \| [`SchemaLike`](../type-aliases/SchemaLike.md)
+    \| [`FieldLike`](../type-aliases/FieldLike.md)
+    \| [`FieldLike`](../type-aliases/FieldLike.md)[]
     \| [`AddColumnsSql`](../interfaces/AddColumnsSql.md)[]
     \| `object`
     Either:
