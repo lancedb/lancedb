@@ -6264,8 +6264,11 @@ def test_unfiltered_block_reads_use_ordered_scan(
     def must_not_run(*_args, **_kwargs):
         raise AssertionError("unfiltered Embedded blocks must use the ordered scan")
 
+    # A blob-free table skips the sync query builder too.
+    assert ds._native_block_scan
     monkeypatch.setattr(StreamingDataset, "_pinned_lance_dataset", must_not_run)
     monkeypatch.setattr(lancedb.table.LanceTable, "take_offsets", must_not_run)
+    monkeypatch.setattr(lancedb.table.LanceTable, "search", must_not_run)
 
     got = [ds._read_block(pinned, b, ds._columns) for b in blocks]
     for g, want in zip(got, expected):
@@ -6278,6 +6281,25 @@ def test_unfiltered_block_reads_use_ordered_scan(
     assert len(samples) == len(live_ids)
     if columns is None:
         assert [s["id"] for s in samples] == live_ids
+
+
+def test_unfiltered_block_reads_of_blob_table_use_query_builder(tmp_path, monkeypatch):
+    """A table with blob columns keeps the sync query builder, which prepares
+    blob output, instead of the prepared native scan."""
+    db = lancedb.connect(tmp_path)
+    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
+    table = db.create_table("blobs", schema=schema)
+    table.add([{"id": i, "image": bytes([i])} for i in range(10)])
+    ds = StreamingDataset(
+        table, num_splits=1, shuffle=False, block_size=4, columns=["id"]
+    )
+    assert not ds._native_block_scan
+
+    def must_not_run(*_args, **_kwargs):
+        raise AssertionError("a blob table must not use the prepared native scan")
+
+    monkeypatch.setattr(StreamingDataset, "_read_block_native", must_not_run)
+    assert [row["id"] for row in ds] == list(range(10))
 
 
 def test_unfiltered_block_reads_beyond_u32_offset_take_offsets(tmp_path, monkeypatch):
