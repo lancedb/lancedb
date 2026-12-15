@@ -2039,13 +2039,17 @@ def _validate_callable(function: Any, *, module_entry: bool = False) -> None:
         # The worker calls the wrapper using the advertised signature. A
         # decorator may copy annotations while changing how it can be called.
         parameters = _callable_parameters(function)
-        if inspect.isfunction(function):
+        try:
+            signature = inspect.signature(function, follow_wrapped=False)
+        except (TypeError, ValueError):
+            # Native wrappers such as functools.cache expose only the wrapped
+            # signature. The worker still calls the exported object directly.
+            pass
+        else:
             positional = [None for p in parameters if p.kind == p.POSITIONAL_OR_KEYWORD]
             keywords = {p.name: None for p in parameters if p.kind == p.KEYWORD_ONLY}
             try:
-                inspect.signature(function, follow_wrapped=False).bind(
-                    *positional, **keywords
-                )
+                signature.bind(*positional, **keywords)
             except TypeError as exc:
                 raise TypeError(
                     "Function decorator cannot accept the declared parameters"
@@ -3687,7 +3691,13 @@ def _module_entry(
         module = target.__name__
         if not isinstance(attr, str):
             raise TypeError('Pass the exported name as from_module(module, "attr")')
-        obj = getattr(target, attr)
+        try:
+            obj = getattr(target, attr)
+        except AttributeError as exc:
+            raise ValueError(
+                f"Module {module!r} has no export {attr!r}. "
+                'Use from_module(module, "attr") with an exported name.'
+            ) from exc
     else:
         if attr is not None:
             raise TypeError("An attribute name requires a module as the first argument")
@@ -3765,8 +3775,9 @@ class FunctionDefinition:
 
         Options match [function][lancedb.functions.function]. Ship local packages
         explicitly with ``code=`` or supply them through the worker environment.
-        Include every import the module needs. Symlinks and unimportable Python
-        paths in a submitted package are errors. For ``BlobReader``, ``BlobWriter``
+        Include every import the module needs. Packaging skips hidden directories
+        and caches. Symlinks and unimportable Python paths in submitted files
+        are errors. For ``BlobReader``, ``BlobWriter``
         or ``Table`` annotations, use a thin ``@lancedb.function`` entry with
         ``code=`` instead.
 
@@ -3822,9 +3833,8 @@ class FunctionDefinition:
         is_class = inspect.isclass(function)
         if not is_class and not _synchronous_function(function, entry is not None):
             _validate_callable(function, module_entry=entry is not None)
-            raise TypeError(
-                "@function requires a synchronous Python function or a class"
-            )
+            api = "from_module" if entry is not None else "@function"
+            raise TypeError(f"{api} requires a synchronous Python function or a class")
         if pip and conda:
             raise ValueError("a Function environment is pip or conda, not both")
         if conda_channels and not conda:

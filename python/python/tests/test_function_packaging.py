@@ -1508,6 +1508,8 @@ def test_module_entry_requires_object_identity_or_explicit_export(helper_package
     )
     with pytest.raises(ValueError, match="from_module.*attr"):
         FunctionDefinition.from_module(module.other, code=[module])
+    with pytest.raises(ValueError, match="fx_exports.*missing"):
+        FunctionDefinition.from_module(module, "missing", code=[module])
     fn = FunctionDefinition.from_module(module, "other", code=[module])
     assert fn.registration_request.name == "other"
     result = fn.dry_run(module_batch([2]))
@@ -1573,6 +1575,30 @@ def test_module_entry_checks_actual_wrapper(helper_package, wrapper):
     )
     with pytest.raises(TypeError, match="synchronous|declared parameters"):
         FunctionDefinition.from_module(module, "wrapped", code=[module])
+
+
+def test_module_entry_checks_callable_instance_signature(helper_package):
+    module = helper_package(
+        "fx_instance",
+        {
+            "__init__.py": """
+        from functools import update_wrapper
+
+        class ZeroArgs:
+            def __init__(self, fn):
+                update_wrapper(self, fn)
+
+            def __call__(self):
+                return 42
+
+        @ZeroArgs
+        def score(value: int) -> int:
+            return value
+        """
+        },
+    )
+    with pytest.raises(TypeError, match="declared parameters"):
+        FunctionDefinition.from_module(module.score, code=[module])
 
 
 @pytest.mark.parametrize("bad_name", ["not-valid.py", "bad-dir/helper.py", "class.py"])
