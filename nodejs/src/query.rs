@@ -19,7 +19,7 @@ use half::f16;
 use lancedb::ApproxMode;
 use lancedb::index::scalar::{
     BooleanQuery, BoostQuery, FtsQuery, FullTextSearchQuery, MatchQuery, MultiMatchQuery, Occur,
-    Operator, PhraseQuery,
+    Operator, PhraseQuery, apply_fts_query_columns,
 };
 use lancedb::query::AnalyzePlanDistributedMetrics;
 use lancedb::query::ExecutableQuery;
@@ -873,14 +873,13 @@ fn parse_fts_query(query: Object) -> napi::Result<FullTextSearchQuery> {
     // manual lookup on a nested `Object` property instead, so use `ClassInstance`, which
     // unwraps the class without requiring a borrow scope.
     if let Ok(Some(fts_query)) = query.get::<ClassInstance<JsFullTextQuery>>("query") {
-        let columns = query.get::<Option<Vec<String>>>("columns")?.flatten();
-        if let Some(cols) = columns
-            && !cols.is_empty()
-        {
-            validate_fts_query_columns(&fts_query.inner, &cols)
-                .map_err(napi::Error::from_reason)?;
-        }
-        Ok(FullTextSearchQuery::new_query(fts_query.inner.clone()))
+        let columns = query
+            .get::<Option<Vec<String>>>("columns")?
+            .flatten()
+            .unwrap_or_default();
+        let fts_query = apply_fts_query_columns(fts_query.inner.clone(), &columns)
+            .map_err(|e| convert_error(&e))?;
+        Ok(FullTextSearchQuery::new_query(fts_query))
     } else if let Ok(Some(query_text)) = query.get::<String>("query") {
         let mut query_text = query_text;
         let columns = query.get::<Option<Vec<String>>>("columns")?.flatten();
@@ -919,107 +918,9 @@ fn parse_fts_query(query: Object) -> napi::Result<FullTextSearchQuery> {
     }
 }
 
-/// Check that `columns` passed next to a structured query name the same columns as the query.
-///
-/// Every leaf of a query built from JavaScript already has a column, so a mismatch would be
-/// silently ignored rather than applied.
-fn validate_fts_query_columns(
-    query: &FtsQuery,
-    columns: &[String],
-) -> std::result::Result<(), String> {
-    match query {
-        FtsQuery::Match(match_query) => match &match_query.column {
-            Some(column) if columns.len() != 1 || columns[0] != *column => Err(format!(
-                "Conflicting columns {columns:?} for MatchQuery with explicit column {column:?}."
-            )),
-            _ => Ok(()),
-        },
-        FtsQuery::Phrase(phrase_query) => match &phrase_query.column {
-            Some(column) if columns.len() != 1 || columns[0] != *column => Err(format!(
-                "Conflicting columns {columns:?} for PhraseQuery with explicit column {column:?}."
-            )),
-            Some(_) => Ok(()),
-            None if columns.len() > 1 => {
-                Err("Phrase queries cannot be used with multiple columns.".to_string())
-            }
-            None => Ok(()),
-        },
-        FtsQuery::Boost(boost_query) => {
-            validate_fts_query_columns(&boost_query.positive, columns)?;
-            validate_fts_query_columns(&boost_query.negative, columns)
-        }
-        FtsQuery::Boolean(bool_query) => {
-            for sub_query in bool_query
-                .must
-                .iter()
-                .chain(bool_query.should.iter())
-                .chain(bool_query.must_not.iter())
-            {
-                validate_fts_query_columns(sub_query, columns)?;
-            }
-            Ok(())
-        }
-        FtsQuery::MultiMatch(multi_match_query) => {
-            let existing: Vec<&str> = multi_match_query
-                .match_queries
-                .iter()
-                .filter_map(|q| q.column.as_deref())
-                .collect();
-            let matches = existing.len() == multi_match_query.match_queries.len()
-                && existing
-                    .iter()
-                    .copied()
-                    .eq(columns.iter().map(String::as_str));
-            if !matches {
-                return Err(format!(
-                    "Conflicting columns {columns:?} for MultiMatchQuery with explicit columns {existing:?}."
-                ));
-            }
-            Ok(())
-        }
-        FtsQuery::CombinedFields(combined_query) => {
-            let existing: Vec<&str> = combined_query
-                .weighted_columns()
-                .map(|(col, _)| col)
-                .collect();
-            if !existing
-                .iter()
-                .copied()
-                .eq(columns.iter().map(String::as_str))
-            {
-                return Err(format!(
-                    "Conflicting columns {columns:?} for CombinedFieldsQuery with explicit columns {existing:?}."
-                ));
-            }
-            Ok(())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_validate_fts_query_columns_rejects_conflicts() {
-        let cols = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-        let title_match: FtsQuery = MatchQuery::new("apple".to_string())
-            .with_column(Some("title".to_string()))
-            .into();
-        assert!(validate_fts_query_columns(&title_match, &cols(&["title"])).is_ok());
-        assert!(validate_fts_query_columns(&title_match, &cols(&["body"])).is_err());
-
-        let boolean = FtsQuery::Boolean(BooleanQuery::new(vec![(Occur::Should, title_match)]));
-        assert!(validate_fts_query_columns(&boolean, &cols(&["title"])).is_ok());
-        assert!(validate_fts_query_columns(&boolean, &cols(&["body"])).is_err());
-
-        let multi_match: FtsQuery =
-            MultiMatchQuery::try_new("apple".to_string(), cols(&["title", "body"]))
-                .unwrap()
-                .into();
-        assert!(validate_fts_query_columns(&multi_match, &cols(&["title", "body"])).is_ok());
-        assert!(validate_fts_query_columns(&multi_match, &cols(&["title"])).is_err());
-    }
 
     #[test]
     fn test_bytes_slice_to_arrow_array_rejects_empty_and_aligns_unaligned_slices() {
