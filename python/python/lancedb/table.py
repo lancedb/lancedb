@@ -1910,7 +1910,7 @@ def _sanitize_data(
         reader,
         inherited_embeddings if inherited_embeddings is not None else target_schema,
         metadata=metadata,
-        fill_partial_vectors=overwrite_schema is not None,
+        infer_schema=overwrite_schema is not None,
     )
 
     # This happens before the cast so we can fix vector columns with
@@ -2860,7 +2860,7 @@ def _append_vector_columns(
     schema: Optional[pa.Schema] = None,
     *,
     metadata: Optional[dict] = None,
-    fill_partial_vectors: bool = False,
+    infer_schema: bool = False,
 ) -> pa.RecordBatchReader:
     """
     Use the embedding function to automatically embed the source columns and add the
@@ -2911,14 +2911,34 @@ def _append_vector_columns(
                 fields.append(target_field)
             else:
                 fields[col_idx] = target_field
+        elif (
+            target_field is not None
+            and _is_list_like(input_type)
+            and pa.types.is_null(input_type.value_type)
+        ):
+            # Rows such as [] infer a null child type, which cannot hold the
+            # embeddings generated for null rows.
+            fields[col_idx] = fields[col_idx].with_type(
+                pa.list_(target_field.type.value_type)
+            )
         elif target_field is not None:
-            # Even when partially filled batches are left alone, an all-null
-            # batch gets generated embeddings that need a floating-point type.
+            # Embeddings generated for null rows need a floating-point type.
             promoted = _promote_integer_vector_type(
-                input_type, target_field.type, infer_schema=fill_partial_vectors
+                input_type, target_field.type, infer_schema=infer_schema
             )
             if promoted is not None:
                 fields[col_idx] = fields[col_idx].with_type(promoted)
+            input_type = fields[col_idx].type
+            if (
+                pa.types.is_fixed_size_list(input_type)
+                and pa.types.is_fixed_size_list(target_field.type)
+                and input_type.list_size != target_field.type.list_size
+            ):
+                # Generated rows have the target width. A variable-size list
+                # holds both widths until sanitization handles the wrong rows.
+                fields[col_idx] = fields[col_idx].with_type(
+                    pa.list_(input_type.value_type)
+                )
     output_schema = pa.schema(fields, metadata=reader.schema.metadata)
 
     def gen():
@@ -2946,11 +2966,7 @@ def _append_vector_columns(
                                 batch.column_names.index(vector_column), field, array
                             )
                     continue
-                if (
-                    vectors is None
-                    or vectors.null_count == batch.num_rows
-                    or (fill_partial_vectors and vectors.null_count)
-                ):
+                if vectors is None or vectors.null_count:
                     func = embedding_function(vector_column)
                     source = batch[config["source_column"]]
                     missing_rows = None
@@ -2996,7 +3012,12 @@ def _append_vector_columns(
                         ]
                     if _is_half_float_vector_type(vector_type):
                         col_data = [_to_half_float(v) for v in col_data]
-                    array = pa.array(col_data, type=vector_type)
+                    if _is_integer_vector_type(vector_type):
+                        # pa.array truncates fractional values into an integer
+                        # type. A safe cast rejects them instead.
+                        array = pa.array(col_data).cast(vector_type)
+                    else:
+                        array = pa.array(col_data, type=vector_type)
                     if vectors is not None and missing_rows is not None:
                         # Select generated vectors only for null vector rows.
                         indices = np.arange(batch.num_rows)
@@ -3019,6 +3040,12 @@ def _is_half_float_vector_type(data_type: pa.DataType) -> bool:
     while _is_list_like(data_type):
         data_type = data_type.value_type
     return pa.types.is_float16(data_type)
+
+
+def _is_integer_vector_type(data_type: pa.DataType) -> bool:
+    while _is_list_like(data_type):
+        data_type = data_type.value_type
+    return pa.types.is_integer(data_type)
 
 
 def _to_half_float(vector: Any) -> Any:
