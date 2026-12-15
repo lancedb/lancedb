@@ -59,16 +59,22 @@ def _resolve_null_field(inferred: pa.Field, target: pa.Field) -> pa.Field:
         return inferred.with_type(target_type).with_nullable(True)
     if pa.types.is_struct(inferred_type) and pa.types.is_struct(target_type):
         children = {field.name: field for field in target_type}
-        return inferred.with_type(
-            pa.struct(
-                [
-                    _resolve_null_field(field, children[field.name])
-                    if field.name in children
-                    else field
-                    for field in inferred_type
-                ]
-            )
-        )
+        resolved = [
+            _resolve_null_field(field, children[field.name])
+            if field.name in children
+            else field
+            for field in inferred_type
+        ]
+        if resolved == list(inferred_type):
+            return inferred
+        # The first batch only had some of the children, and the stream schema
+        # is the schema of every later batch. Keep the other children of the
+        # table type, or they would be cast away from the later batches.
+        names = {field.name for field in inferred_type}
+        missing = [field for field in target_type if field.name not in names]
+        if not all(field.nullable for field in missing):
+            return inferred
+        return inferred.with_type(pa.struct(resolved + missing))
     if (
         pa.types.is_map(inferred_type)
         and pa.types.is_map(target_type)

@@ -836,6 +836,69 @@ def test_iterator_with_all_null_first_batch_uses_table_types(mem_db: DBConnectio
     assert table.to_arrow().sort_by("id").to_pylist() == expected
 
 
+def test_iterator_null_struct_child_is_not_cast_away(mem_db: DBConnection):
+    meta = pa.struct([pa.field("a", pa.string()), pa.field("b", pa.int64())])
+    schema = pa.schema([pa.field("id", pa.int64()), pa.field("meta", meta)])
+    table = mem_db.create_table("t", schema=schema)
+
+    table.add(
+        iter(
+            [
+                [{"id": 1, "meta": {"a": None}}],
+                [{"id": 2, "meta": {"a": "x", "b": 2}}],
+            ]
+        )
+    )
+
+    assert table.to_arrow().sort_by("id").to_pylist() == [
+        {"id": 1, "meta": {"a": None, "b": None}},
+        {"id": 2, "meta": {"a": "x", "b": 2}},
+    ]
+
+
+def test_iterator_null_struct_child_keeps_other_children(mem_db: DBConnection):
+    item = pa.struct([pa.field("a", pa.string()), pa.field("b", pa.int64())])
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("meta", item),
+            pa.field("items", pa.list_(item)),
+        ]
+    )
+
+    def batches(start):
+        # The first batch only has a null child, so only that child is inferred.
+        # The children it lacks must still be there for the second batch.
+        yield [{"id": start, "meta": {"a": None}, "items": [{"a": None}]}]
+        yield [
+            {
+                "id": start + 1,
+                "meta": {"a": "x", "b": 2},
+                "items": [{"a": "y", "b": 3}],
+            }
+        ]
+
+    expected = [
+        {
+            "id": 2,
+            "meta": {"a": None, "b": None},
+            "items": [{"a": None, "b": None}],
+        },
+        {
+            "id": 3,
+            "meta": {"a": "x", "b": 2},
+            "items": [{"a": "y", "b": 3}],
+        },
+    ]
+
+    table = mem_db.create_table("added", schema=schema)
+    table.add(batches(2))
+    assert table.to_arrow().to_pylist() == expected
+
+    table = mem_db.create_table("created", batches(2), schema=schema)
+    assert table.to_arrow().to_pylist() == expected
+
+
 def test_add_releases_arrow_buffers_without_gc(mem_db: DBConnection):
     """Regression test for https://github.com/lancedb/lancedb/issues/2512."""
     schema = pa.schema([pa.field("x", pa.int64())])
