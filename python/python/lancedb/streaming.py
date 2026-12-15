@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import random
+import re
 import threading
 import time
 import warnings
@@ -133,6 +134,17 @@ _CHECKPOINT_PROVENANCE_KEYS = (
     "on_transform_error",
     "policy_fingerprint",
 )
+# Lance operation names (``Operation::name()``) that never change table rows.
+# Compaction (``Rewrite``) and index builds still have to keep the row count.
+_ROW_PRESERVING_MAINTENANCE_OPERATIONS = frozenset({"Rewrite", "CreateIndex"})
+# Bookkeeping operations that must also leave every summary count unchanged.
+_SUMMARY_PRESERVING_MAINTENANCE_OPERATIONS = frozenset(
+    {"ReserveFragments", "UpdateBases"}
+)
+# Physical row-identity columns. Compaction rewrites row addresses (and row
+# ids, unless the table uses stable row ids), so a filter on them can select
+# different rows after a Rewrite.
+_PHYSICAL_ROW_ID_COLUMN = re.compile(r"\b_row(?:id|addr)\b", re.IGNORECASE)
 _COMPACTION_NOOP_METADATA_KEYS = (
     "total_rows",
     "total_data_file_rows",
@@ -228,23 +240,25 @@ def _sanitize_uri_for_identity(uri: str) -> str:
     return f"{parsed.scheme}://{host}{port}{parsed.path}"
 
 
-def _generation_for_version(table, version: int) -> Optional[str]:
-    """Return an immutable generation token for ``version`` on ``table``.
+def _is_memory_table(table) -> bool:
+    conn_uri = getattr(getattr(table, "_conn", None), "uri", None) or ""
+    return str(conn_uri).startswith("memory://")
 
-    On Embedded Lance tables (non-``memory://``), prefers the transaction UUID
-    for ``version`` (survives retention cleanup of older manifests) and falls
-    back to ``table.list_versions()`` timestamps when optional ``pylance`` is
-    not installed. On ``memory://`` and Enterprise tables, uses the manifest
-    timestamp for ``version`` from ``table.list_versions()``.
+
+def _version_transaction(table, version: int) -> Optional[dict]:
+    """Return the transaction recorded for ``version``, or None.
+
+    None means the version recorded no transaction or it could not be read,
+    for example on Enterprise tables or after the version was cleaned up.
     """
-    conn = getattr(table, "_conn", None)
-    raw_uri = getattr(conn, "uri", None) or getattr(table, "_dataset_uri", "") or ""
-    if isinstance(table, LanceTable) and not str(raw_uri).startswith("memory://"):
-        try:
-            lance_ds = table.to_lance()
-            return f"tx:{version}:{lance_ds.read_transaction(version).uuid}"
-        except Exception:
-            pass
+    try:
+        return table.version_transaction(version).get("transaction")
+    except Exception:
+        return None
+
+
+def _timestamp_generation_for_version(table, version: int) -> Optional[str]:
+    """Return the ``ts:`` generation token for ``version`` from its commit time."""
     try:
         for entry in table.list_versions():
             if entry.get("version") == version:
@@ -258,6 +272,23 @@ def _generation_for_version(table, version: int) -> Optional[str]:
     except Exception:
         return None
     return None
+
+
+def _generation_for_version(table, version: int) -> Optional[str]:
+    """Return an immutable generation token for ``version`` on ``table``.
+
+    On Embedded tables (non-``memory://``), uses the UUID of the transaction
+    that produced ``version`` (``tx:``), read with
+    ``Table.version_transaction``. It survives retention cleanup of older
+    manifests. On ``memory://`` and Enterprise tables, or when ``version``
+    recorded no transaction, uses the commit time for ``version`` from
+    ``table.list_versions()`` (``ts:``).
+    """
+    if isinstance(table, LanceTable) and not _is_memory_table(table):
+        transaction = _version_transaction(table, version)
+        if transaction is not None and transaction.get("uuid"):
+            return f"tx:{version}:{transaction['uuid']}"
+    return _timestamp_generation_for_version(table, version)
 
 
 def _compute_table_identity(
@@ -410,22 +441,31 @@ def _parse_checkpoint_version(state: dict, source: str) -> int:
     return version
 
 
+def _filter_uses_physical_row_ids(filter) -> bool:
+    """Whether a dataset filter references ``_rowid`` or ``_rowaddr``.
+
+    Such a filter may select different rows after compaction, so a saved
+    position would no longer point at the same samples.
+    """
+    return isinstance(filter, str) and bool(_PHYSICAL_ROW_ID_COLUMN.search(filter))
+
+
 def _is_compaction_only_version_advance(
     table, saved_version: int, current_version: int
 ) -> bool:
     """Return True if every version in (saved_version, current_version] on an
-    Embedded LanceTable is a non-data-mutating maintenance operation (compaction,
-    index creation, or fragment reservation).
+    Embedded, non-``memory://`` LanceTable is a non-data-mutating maintenance
+    operation (compaction, index creation, or fragment reservation).
+
+    Each version's operation is read with ``Table.version_transaction``. A
+    version with no recorded transaction, or one that cannot be read, counts
+    as a data change.
     """
     if not isinstance(table, LanceTable) or current_version <= saved_version:
         return False
-    conn_uri = getattr(getattr(table, "_conn", None), "uri", "")
-    if conn_uri.startswith("memory://"):
+    if _is_memory_table(table):
         return False
     try:
-        from lance._dataset.transaction import LanceOperation
-
-        lance_ds = table.to_lance()
         version_meta = {
             entry["version"]: entry.get("metadata") or {}
             for entry in table.list_versions()
@@ -435,17 +475,17 @@ def _is_compaction_only_version_advance(
 
     saved_rows = version_meta.get(saved_version, {}).get("total_rows")
     for version in range(saved_version + 1, current_version + 1):
-        try:
-            tx = lance_ds.read_transaction(version)
-        except Exception:
+        transaction = _version_transaction(table, version)
+        if transaction is None:
+            # No recorded (or readable) transaction: treat it as a data change.
             return False
-        op = tx.operation
+        operation = transaction.get("operation")
         cur_meta = version_meta.get(version, {})
-        if isinstance(op, (LanceOperation.Rewrite, LanceOperation.CreateIndex)):
+        if operation in _ROW_PRESERVING_MAINTENANCE_OPERATIONS:
             if saved_rows is not None and cur_meta.get("total_rows") != saved_rows:
                 return False
             continue
-        if type(op) is LanceOperation.BaseOperation:
+        if operation in _SUMMARY_PRESERVING_MAINTENANCE_OPERATIONS:
             prev_meta = version_meta.get(version - 1)
             if prev_meta is None:
                 return False
@@ -3798,6 +3838,22 @@ class StreamingDataset(IterableDataset):
             )
         return self._output_schema_fingerprint
 
+    def _timestamp_generation(self, version: Optional[int]) -> Optional[str]:
+        """Return the ``ts:`` generation of ``version`` on this dataset's table.
+
+        ``None`` selects the pinned snapshot, read on its own branch.
+        """
+        if version is not None:
+            return _timestamp_generation_for_version(self._table, version)
+        base_version, _ = _extract_plan_base_pin(self._perm_table)
+        snapshot = _checkout_private_snapshot(
+            self._table,
+            self._table_version,
+            self._table_branch,
+            strict=base_version is not None,
+        )
+        return _timestamp_generation_for_version(snapshot, self._table_version)
+
     def _checkpoint_provenance(self) -> dict:
         """Versioned provenance metadata binding a checkpoint to its dataset."""
         return {
@@ -3884,6 +3940,10 @@ class StreamingDataset(IterableDataset):
                     and self._plan_mode == "default"
                     and isinstance(saved_val, int)
                     and not isinstance(saved_val, bool)
+                    # Whether the table uses stable row ids is not readable
+                    # through the table API, so a filter on physical row ids
+                    # always blocks a resume across compaction.
+                    and not _filter_uses_physical_row_ids(self._filter)
                     and _is_compaction_only_version_advance(
                         self._table, saved_val, cur_val
                     )
@@ -3900,6 +3960,18 @@ class StreamingDataset(IterableDataset):
                     if compaction_advanced
                     else cur_val
                 )
+                if (
+                    isinstance(saved_val, str)
+                    and saved_val.startswith("ts:")
+                    and isinstance(expected_gen, str)
+                    and expected_gen.startswith("tx:")
+                ):
+                    # Checkpoints saved before transaction-based generations
+                    # (or where they were unavailable) carry commit-time
+                    # tokens; compare those in the same form.
+                    expected_gen = self._timestamp_generation(
+                        state["table_version"] if compaction_advanced else None
+                    )
                 if require_identity and (saved_val is None or expected_gen is None):
                     raise ValueError(
                         "table_generation is unavailable; cannot verify "
@@ -4095,7 +4167,9 @@ class StreamingDataset(IterableDataset):
         non-data-mutating maintenance versions (such as ``table.optimize()``
         compaction or index creation) are accepted while data mutations
         (``add``, ``delete``, ``update``, ``overwrite``, or older checkouts)
-        are rejected.
+        are rejected. Maintenance versions are also rejected when ``filter``
+        references ``_rowid`` or ``_rowaddr``, because compaction can
+        renumber them.
 
         Legacy v1 checkpoints (saved without ``checkpoint_version``) remain
         backward-compatible: fields present in the legacy dict are validated,

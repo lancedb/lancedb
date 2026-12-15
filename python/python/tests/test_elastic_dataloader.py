@@ -30,6 +30,7 @@ Parameters used throughout:
   STEPS_PER_EPOCH = 10    (= NUM_ROWS / GLOBAL_BATCH_SIZE)
 """
 
+import contextlib
 import dataclasses
 import functools
 import logging
@@ -6166,7 +6167,7 @@ def test_checkpoint_provenance_rejects_recreation_without_pylance(tmp_path):
         checkpoint = source.state_dict()
         it.close()
         assert checkpoint["table_generation"] is not None
-        assert checkpoint["table_generation"].startswith("ts:1:")
+        assert checkpoint["table_generation"].startswith("tx:1:")
 
         db.drop_table("items")
         replacement = db.create_table("items", pa.table({"id": list(range(100, 108))}))
@@ -6395,6 +6396,251 @@ def test_checkpoint_provenance_survives_old_version_cleanup(tmp_path):
     assert checkpoint["table_generation"] == target.state_dict()["table_generation"]
     target.load_state_dict(checkpoint)
     assert [row["id"] for row in target] == list(range(2, 8))
+
+
+@contextlib.contextmanager
+def _without_pylance():
+    """Make ``import lance`` fail, as when the optional pylance is not installed."""
+    import builtins
+
+    original_import = builtins.__import__
+
+    def no_pylance(name, *args, **kwargs):
+        if name == "lance" or name.startswith("lance."):
+            raise ImportError("simulated missing optional pylance")
+        return original_import(name, *args, **kwargs)
+
+    with patch("builtins.__import__", side_effect=no_pylance):
+        yield
+
+
+def _two_fragment_table(db):
+    table = db.create_table("items", pa.table({"id": list(range(8))}))
+    table.add(pa.table({"id": list(range(8, 16))}))
+    return table
+
+
+def _checkpoint_after(dataset, rows: int) -> dict:
+    it = iter(dataset)
+    for _ in range(rows):
+        next(it)
+    checkpoint = dataset.state_dict()
+    it.close()
+    return checkpoint
+
+
+def test_checkpoint_generation_is_the_version_transaction_uuid(tmp_path):
+    """The generation names the transaction that produced the pinned version."""
+    table = _two_fragment_table(lancedb.connect(tmp_path))
+    with _without_pylance():
+        generation = StreamingDataset(table, num_splits=1).state_dict()[
+            "table_generation"
+        ]
+    uuid = table.version_transaction(2)["transaction"]["uuid"]
+    assert generation == f"tx:2:{uuid}"
+
+
+def test_checkpoint_generation_matches_pylance_transaction_uuid(tmp_path):
+    """Checkpoints saved when generations came from pylance still validate."""
+    lance = pytest.importorskip("lance")
+    table = _two_fragment_table(lancedb.connect(tmp_path))
+    pylance_uuid = lance.dataset(table._dataset_uri).read_transaction(2).uuid
+    assert table.version_transaction(2)["transaction"]["uuid"] == pylance_uuid
+
+
+def test_checkpoint_generation_is_stable_across_reopen(tmp_path):
+    """A checkpoint resumes on a table reopened through a new connection."""
+    table = _two_fragment_table(lancedb.connect(tmp_path))
+    options = dict(num_splits=1, shuffle=False)
+    with _without_pylance():
+        checkpoint = _checkpoint_after(StreamingDataset(table, **options), 3)
+        reopened = lancedb.connect(tmp_path).open_table("items")
+        target = StreamingDataset(reopened, **options)
+        assert (
+            target.state_dict()["table_generation"] == (checkpoint["table_generation"])
+        )
+        target.load_state_dict(checkpoint)
+        assert [row["id"] for row in target] == list(range(3, 16))
+
+
+def test_checkpoint_resumes_after_compaction_without_pylance(tmp_path):
+    """Compaction between save and resume is maintenance, not a data change."""
+    table = _two_fragment_table(lancedb.connect(tmp_path))
+    options = dict(num_splits=4, shuffle_seed=SHUFFLE_SEED)
+    with _without_pylance():
+        checkpoint = _checkpoint_after(StreamingDataset(table, **options), 4)
+
+    saved_version = checkpoint["table_version"]
+    table.optimize()
+    assert table.version > saved_version
+    operations = {
+        table.version_transaction(version)["transaction"]["operation"]
+        for version in range(saved_version + 1, table.version + 1)
+    }
+    assert "Rewrite" in operations
+
+    with _without_pylance():
+        resumed = StreamingDataset(table, **options)
+        assert resumed.state_dict()["table_version"] == table.version
+        resumed.load_state_dict(checkpoint)  # must not raise
+
+
+def test_checkpoint_rejects_compaction_on_memory_table():
+    """Compaction on a memory:// table still counts as a data change."""
+    table = _two_fragment_table(lancedb.connect("memory://"))
+    options = dict(num_splits=1, shuffle=False)
+    checkpoint = _checkpoint_after(StreamingDataset(table, **options), 2)
+    table.optimize()
+    assert table.version > checkpoint["table_version"]
+    target = StreamingDataset(table, **options)
+    with pytest.raises(ValueError, match="table_version mismatch"):
+        target.load_state_dict(checkpoint)
+
+
+@pytest.mark.parametrize("backend", ["local", "memory"])
+def test_checkpoint_rejects_append_after_save_without_pylance(tmp_path, backend):
+    """Appending rows between save and resume is detected as a data change."""
+    db = lancedb.connect(tmp_path if backend == "local" else "memory://")
+    table = _two_fragment_table(db)
+    options = dict(num_splits=1, shuffle=False)
+    with _without_pylance():
+        checkpoint = _checkpoint_after(StreamingDataset(table, **options), 2)
+    table.add(pa.table({"id": [16]}))
+    with _without_pylance():
+        target = StreamingDataset(table, **options)
+        with pytest.raises(ValueError, match="table_version mismatch"):
+            target.load_state_dict(checkpoint)
+
+
+def test_checkpoint_rejects_compaction_followed_by_append(tmp_path):
+    """One data change among maintenance versions still rejects the resume."""
+    table = _two_fragment_table(lancedb.connect(tmp_path))
+    options = dict(num_splits=1, shuffle=False)
+    checkpoint = _checkpoint_after(StreamingDataset(table, **options), 2)
+    table.optimize()
+    table.add(pa.table({"id": [16]}))
+    target = StreamingDataset(table, **options)
+    with pytest.raises(ValueError, match="table_version mismatch"):
+        target.load_state_dict(checkpoint)
+
+
+@pytest.mark.parametrize("pylance_installed", [True, False])
+@pytest.mark.parametrize("row_filter", ["_rowid % 2 = 0", "_rowaddr % 2 = 0"])
+def test_checkpoint_rejects_compaction_with_physical_row_id_filter(
+    tmp_path, row_filter, pylance_installed
+):
+    """A filter on physical row ids can select other rows after compaction.
+
+    Fragments [0, 1, 2] and [3, 4] select ids [0, 2, 3] (offsets restart per
+    fragment); compacted into one fragment the same filter selects [0, 2, 4],
+    so resuming after two rows would yield 4 and silently skip 3.
+    """
+    table = lancedb.connect(tmp_path).create_table("items", pa.table({"id": [0, 1, 2]}))
+    table.add(pa.table({"id": [3, 4]}))
+    options = dict(num_splits=1, shuffle=False, filter=row_filter)
+
+    def pylance():
+        return contextlib.nullcontext() if pylance_installed else _without_pylance()
+
+    with pylance():
+        assert [row["id"] for row in StreamingDataset(table, **options)] == [0, 2, 3]
+        checkpoint = _checkpoint_after(StreamingDataset(table, **options), 2)
+    table.optimize()
+    assert table.version > checkpoint["table_version"]
+    with pylance():
+        target = StreamingDataset(table, **options)
+        with pytest.raises(ValueError, match="table_version mismatch"):
+            target.load_state_dict(checkpoint)
+
+
+def test_checkpoint_resumes_after_compaction_with_column_filter(tmp_path):
+    """A filter on ordinary columns still resumes across compaction."""
+    table = lancedb.connect(tmp_path).create_table("items", pa.table({"id": [0, 1, 2]}))
+    table.add(pa.table({"id": [3, 4]}))
+    options = dict(num_splits=1, shuffle=False, filter="id % 2 = 0")
+    with _without_pylance():
+        checkpoint = _checkpoint_after(StreamingDataset(table, **options), 2)
+    table.optimize()
+    assert table.version > checkpoint["table_version"]
+    with _without_pylance():
+        target = StreamingDataset(table, **options)
+        target.load_state_dict(checkpoint)
+        assert [row["id"] for row in target] == [4]
+
+
+@pytest.mark.parametrize(
+    "operation", ["Append", "UpdateConfig", "Unknown", "CompositeOperation", None]
+)
+def test_compaction_check_treats_other_operations_as_data_changes(tmp_path, operation):
+    """Only maintenance operations keep a checkpoint resumable.
+
+    ``None`` is a version that recorded no transaction.
+    """
+    table = _two_fragment_table(lancedb.connect(tmp_path))
+    table.optimize()
+    assert streaming._is_compaction_only_version_advance(table, 2, table.version)
+
+    original = type(table).version_transaction
+
+    def replace_operation(self, version):
+        record = original(self, version)
+        if operation is None:
+            record["transaction"] = None
+        else:
+            record["transaction"]["operation"] = operation
+        return record
+
+    with patch.object(type(table), "version_transaction", replace_operation):
+        assert not streaming._is_compaction_only_version_advance(
+            table, 2, table.version
+        )
+
+
+def test_checkpoint_version_without_transaction(tmp_path):
+    """A version with no recorded transaction falls back to commit-time identity
+    and is not treated as maintenance."""
+    table = _two_fragment_table(lancedb.connect(tmp_path))
+    options = dict(num_splits=1, shuffle=False)
+    original = type(table).version_transaction
+
+    def no_transaction(self, version):
+        return dict(original(self, version), transaction=None)
+
+    with patch.object(type(table), "version_transaction", no_transaction):
+        source = StreamingDataset(table, **options)
+        assert source.state_dict()["table_generation"].startswith("ts:2:")
+        checkpoint = _checkpoint_after(source, 2)
+        StreamingDataset(table, **options).load_state_dict(checkpoint)
+
+        table.optimize()
+        target = StreamingDataset(table, **options)
+        with pytest.raises(ValueError, match="table_version mismatch"):
+            target.load_state_dict(checkpoint)
+
+
+@pytest.mark.parametrize("compacted", [False, True])
+def test_checkpoint_with_timestamp_generation_still_resumes(tmp_path, compacted):
+    """Checkpoints saved with commit-time generations remain resumable."""
+    table = _two_fragment_table(lancedb.connect(tmp_path))
+    options = dict(num_splits=1, shuffle=False)
+    checkpoint = _checkpoint_after(StreamingDataset(table, **options), 2)
+    assert checkpoint["table_generation"].startswith("tx:2:")
+    entry = next(v for v in table.list_versions() if v["version"] == 2)
+    legacy_ts = int(round(entry["timestamp"].timestamp() * 1_000_000))
+    legacy = dict(checkpoint, table_generation=f"ts:2:{legacy_ts}")
+    assert legacy["table_generation"].startswith("ts:2:")
+    if compacted:
+        table.optimize()
+
+    target = StreamingDataset(table, **options)
+    assert target.state_dict()["table_generation"].startswith("tx:")
+    target.load_state_dict(legacy)
+    if not compacted:
+        assert [row["id"] for row in target] == list(range(2, 16))
+
+    wrong_ts = dict(legacy, table_generation="ts:2:1")
+    with pytest.raises(ValueError, match="table_generation mismatch"):
+        StreamingDataset(table, **options).load_state_dict(wrong_ts)
 
 
 @pytest.mark.parametrize("block_size", [None, 2])
