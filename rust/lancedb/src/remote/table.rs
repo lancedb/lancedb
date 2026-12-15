@@ -2292,6 +2292,9 @@ impl<S: HttpSend> RemoteTable<S> {
         };
 
         let stream = restore_projection_order(stream, &query.base().select);
+        let stream = self
+            .strip_disabled_scoring_autoprojection(stream, query)
+            .await?;
         let stream: SendableRecordBatchStream =
             if options.use_server_batch_length || options.max_batch_length == 0 {
                 stream
@@ -2398,6 +2401,7 @@ impl<S: HttpSend> RemoteTable<S> {
                     == first.schema().metadata().get("lancedb:query_snapshot")
             })
         });
+        let (drop_distance, drop_score) = self.disabled_scoring_autoprojection_flags(query).await?;
         let streams = streams
             .into_iter()
             .map(|stream| {
@@ -2412,6 +2416,7 @@ impl<S: HttpSend> RemoteTable<S> {
                     with_stream_metadata(stream, metadata)
                 };
                 let stream = restore_projection_order(stream, &query.base().select);
+                let stream = strip_scoring_columns(stream, drop_distance, drop_score);
                 match deadline {
                     Some((deadline, timeout)) => {
                         Box::pin(TimeoutStream::with_deadline(stream, timeout, deadline))
@@ -2421,6 +2426,38 @@ impl<S: HttpSend> RemoteTable<S> {
             })
             .collect();
         Ok((streams, deadline))
+    }
+
+    async fn disabled_scoring_autoprojection_flags(
+        &self,
+        query: &AnyQuery,
+    ) -> Result<(bool, bool)> {
+        let base = query.base();
+        if !base.disable_scoring_autoprojection {
+            return Ok((false, false));
+        }
+        let is_vector = matches!(query, AnyQuery::VectorQuery(vq) if !vq.query_vector.is_empty());
+        let is_fts = base.full_text_search.is_some();
+        if !is_vector && !is_fts {
+            return Ok((false, false));
+        }
+        let table_schema = self.schema().await?;
+        let drop_distance = is_vector
+            && table_schema.field_with_name("_distance").is_err()
+            && !select_explicitly_includes(&base.select, "_distance");
+        let drop_score = is_fts
+            && table_schema.field_with_name("_score").is_err()
+            && !select_explicitly_includes(&base.select, "_score");
+        Ok((drop_distance, drop_score))
+    }
+
+    async fn strip_disabled_scoring_autoprojection(
+        &self,
+        stream: Pin<Box<dyn RecordBatchStream + Send>>,
+        query: &AnyQuery,
+    ) -> Result<Pin<Box<dyn RecordBatchStream + Send>>> {
+        let (drop_distance, drop_score) = self.disabled_scoring_autoprojection_flags(query).await?;
+        Ok(strip_scoring_columns(stream, drop_distance, drop_score))
     }
 
     fn prepare_query_bodies(
@@ -2498,6 +2535,53 @@ fn with_stream_metadata(
         })
     });
     Box::pin(RecordBatchStreamAdapter::new(schema, batches))
+}
+
+fn select_explicitly_includes(select: &Select, name: &str) -> bool {
+    match select {
+        Select::All => false,
+        Select::Columns(cols) => cols
+            .iter()
+            .any(|col| col == name || col.trim_matches('`') == name),
+        Select::Dynamic(pairs) => pairs.iter().any(|(col, _)| col == name),
+        Select::Expr(pairs) => pairs.iter().any(|(col, _)| col == name),
+    }
+}
+
+fn strip_scoring_columns(
+    stream: Pin<Box<dyn RecordBatchStream + Send>>,
+    drop_distance: bool,
+    drop_score: bool,
+) -> Pin<Box<dyn RecordBatchStream + Send>> {
+    if !drop_distance && !drop_score {
+        return stream;
+    }
+    let schema = stream.schema();
+    let indices: Vec<usize> = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| {
+            let name = field.name();
+            !(drop_distance && name == "_distance") && !(drop_score && name == "_score")
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    if indices.len() == schema.fields().len() {
+        return stream;
+    }
+    let fields = indices
+        .iter()
+        .map(|&idx| schema.field(idx).clone())
+        .collect::<Vec<_>>();
+    let new_schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    ));
+    let batches = stream.map(move |batch| {
+        batch.and_then(|batch| batch.project(&indices).map_err(DataFusionError::from))
+    });
+    Box::pin(RecordBatchStreamAdapter::new(new_schema, batches))
 }
 
 fn restore_projection_order(
@@ -9776,6 +9860,95 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(batches[0].num_rows(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_disable_scoring_autoprojection_on_remote_table() {
+        use crate::query::HasQuery;
+        use arrow_array::Float32Array;
+        let table = Table::new_with_handler("my_table", |request| {
+            let path = request.url().path();
+            if path == "/v1/table/my_table/describe/" {
+                let body = serde_json::json!({
+                    "version": 1,
+                    "schema": {
+                        "fields": [
+                            { "name": "id", "type": { "type": "int32" }, "nullable": false },
+                            { "name": "text", "type": { "type": "string" }, "nullable": false }
+                        ]
+                    }
+                });
+                return http::Response::builder()
+                    .status(200)
+                    .header(CONTENT_TYPE, JSON_CONTENT_TYPE)
+                    .body(body.to_string().into_bytes())
+                    .unwrap();
+            }
+            assert_eq!(path, "/v1/table/my_table/query/");
+            let body = request_body_json(&request);
+            let is_fts = body.get("full_text_query").is_some();
+            let batch = if is_fts {
+                RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![
+                        Field::new("id", DataType::Int32, false),
+                        Field::new("_score", DataType::Float32, true),
+                    ])),
+                    vec![
+                        Arc::new(Int32Array::from(vec![1])),
+                        Arc::new(Float32Array::from(vec![1.5])),
+                    ],
+                )
+                .unwrap()
+            } else {
+                RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![
+                        Field::new("id", DataType::Int32, false),
+                        Field::new("_distance", DataType::Float32, true),
+                    ])),
+                    vec![
+                        Arc::new(Int32Array::from(vec![1])),
+                        Arc::new(Float32Array::from(vec![0.25])),
+                    ],
+                )
+                .unwrap()
+            };
+            http::Response::builder()
+                .status(200)
+                .header(CONTENT_TYPE, ARROW_FILE_CONTENT_TYPE)
+                .body(write_ipc_file(&batch))
+                .unwrap()
+        });
+
+        let mut vec_query = table.query().nearest_to(vec![0.1, 0.2]).unwrap();
+        vec_query.mut_query().disable_scoring_autoprojection = true;
+        let vec_batches: Vec<_> = vec_query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(
+            vec_batches[0]
+                .schema()
+                .field_with_name("_distance")
+                .is_err()
+        );
+        assert_eq!(vec_batches[0].num_columns(), 1);
+
+        let mut fts_query = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("hello".to_string()));
+        fts_query.mut_query().disable_scoring_autoprojection = true;
+        let fts_batches: Vec<_> = fts_query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(fts_batches[0].schema().field_with_name("_score").is_err());
+        assert_eq!(fts_batches[0].num_columns(), 1);
     }
 
     #[tokio::test]
