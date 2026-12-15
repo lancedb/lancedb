@@ -7017,6 +7017,32 @@ def test_use_scalar_index_false_skips_index_in_subquery_filter(tmp_path):
     assert sorted(rows["id"].to_pylist()) == list(range(100, 150))
 
 
+def test_use_scalar_index_false_skips_index_of_subquery_table(tmp_path):
+    # The filter inside the subquery runs against the other table; its scalar
+    # index must be skipped too. Only that table is indexed, so the default
+    # query fails on the deleted index files and the opt-out must succeed.
+    db = lancedb.connect(tmp_path)
+    db.create_table("items", pa.table({"id": pa.array(range(1000), pa.int32())}))
+    allowed = db.create_table(
+        "allowed",
+        pa.table(
+            {
+                "id": pa.array(range(100), pa.int32()),
+                "label": ["cat" if i % 10 == 0 else "dog" for i in range(100)],
+            }
+        ),
+    )
+    allowed.create_index("label", config=BTree())
+    shutil.rmtree(tmp_path / "allowed.lance" / "_indices")
+
+    fresh = lancedb.connect(tmp_path).open_table("items")
+    predicate = "id IN (SELECT id FROM allowed WHERE label = 'cat')"
+    with pytest.raises(Exception):
+        fresh.search().where(predicate).to_arrow()
+    rows = fresh.search().where(predicate).use_scalar_index(False).to_arrow()
+    assert sorted(rows["id"].to_pylist()) == list(range(0, 100, 10))
+
+
 def test_use_scalar_index_false_with_fast_search_includes_unindexed_rows():
     # Documented exception to "same rows": fast_search limits a filter to
     # indexed rows only through the scalar index, so turning the index off

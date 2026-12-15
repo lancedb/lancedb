@@ -466,8 +466,8 @@ impl PreparedSubquery {
         validate_membership_predicate(&predicate)?;
 
         // Use the same snapshot for the outer scan and the ranked scan.
-        let provider =
-            BoundedDatasetProvider::new(dataset.clone(), options, query.use_scalar_index);
+        let use_scalar_index = query.use_scalar_index;
+        let provider = BoundedDatasetProvider::new(dataset.clone(), options, use_scalar_index);
         let schema = provider.schema();
         let sql = predicate.to_string().to_ascii_lowercase();
         let mut slots = MembershipSlots {
@@ -560,6 +560,7 @@ impl PreparedSubquery {
                 .await?;
             let provider = BaseTableAdapter::try_new(source)
                 .await?
+                .with_use_scalar_index(use_scalar_index)
                 .with_scan_memory_options(options);
             ctx.register_table(TableReference::bare(name), Arc::new(provider))?;
         }
