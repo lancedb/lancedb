@@ -33,6 +33,8 @@ import {
   fromDataToBuffer,
   fromRecordBatchToBuffer,
   fromTableToBuffer,
+  isIntoVector,
+  isMultiVector,
   makeArrowTable,
   makeArrowTableInternal,
   makeEmptyTable,
@@ -183,6 +185,45 @@ it("serializes nested field metadata as plain objects in dataTypeToJson", () => 
 
 it("allows JSON fields to be non-nullable", () => {
   expect(makeJsonField("metadata", false).nullable).toBe(false);
+});
+
+it("classifies single and multi-vector inputs including promised vectors", () => {
+  const promised = Promise.resolve([1, 2]);
+  const typed = new Float32Array([1, 2]);
+
+  expect(isIntoVector([1, 2])).toBe(true);
+  expect(isIntoVector([])).toBe(true);
+  expect(isIntoVector(typed)).toBe(true);
+  expect(isIntoVector(promised)).toBe(true);
+
+  expect(isMultiVector([1, 2])).toBe(false);
+  expect(isMultiVector([])).toBe(false);
+  expect(isMultiVector(typed)).toBe(false);
+  expect(isMultiVector(promised)).toBe(false);
+
+  expect(
+    isMultiVector([
+      [1, 2],
+      [3, 4],
+    ]),
+  ).toBe(true);
+  expect(
+    isIntoVector([
+      [1, 2],
+      [3, 4],
+    ]),
+  ).toBe(false);
+
+  expect(isMultiVector([typed, new Float32Array([3, 4])])).toBe(true);
+  expect(isIntoVector([typed, new Float32Array([3, 4])])).toBe(false);
+
+  expect(isMultiVector([promised, Promise.resolve([3, 4])])).toBe(true);
+  expect(isIntoVector([promised, Promise.resolve([3, 4])])).toBe(false);
+
+  const foreignPromise = vm.runInNewContext("Promise.resolve([1, 2])");
+  expect(isIntoVector(foreignPromise)).toBe(true);
+  expect(isMultiVector([foreignPromise, [3, 4]])).toBe(true);
+  expect(isIntoVector([foreignPromise, [3, 4]])).toBe(false);
 });
 
 // biome-ignore lint/suspicious/noExplicitAny: skip
