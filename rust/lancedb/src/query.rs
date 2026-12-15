@@ -2349,9 +2349,11 @@ impl VectorQuery {
 
         let limit = self.request.base.limit.unwrap_or(DEFAULT_TOP_K);
         let offset = self.request.base.offset.unwrap_or(0);
-        // RRF and custom rerankers consume each leg in rank order.
+        // RRF and custom rerankers consume each leg in rank order and require `_distance` / `_score`.
         fts_query.request.ordered_results = true;
+        fts_query.request.disable_scoring_autoprojection = false;
         vector_query.request.base.ordered_results = true;
+        vector_query.request.base.disable_scoring_autoprojection = false;
         vector_query.request.base.full_text_search = None;
         vector_query.request.base.reranker = None;
         // For positive limits, offset must be applied after fusion/reranking rather
@@ -2525,7 +2527,9 @@ impl VectorQuery {
         let limit = self.request.base.limit.unwrap_or(DEFAULT_TOP_K);
         let offset = self.request.base.offset.unwrap_or(0);
         fts_query.request.ordered_results = true;
+        fts_query.request.disable_scoring_autoprojection = false;
         vector_query.request.base.ordered_results = true;
+        vector_query.request.base.disable_scoring_autoprojection = false;
         vector_query.request.base.full_text_search = None;
         vector_query.request.base.reranker = None;
         if limit > 0 {
