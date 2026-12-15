@@ -111,6 +111,11 @@ fn bytes_slice_to_arrow_array(bytes: &[u8], dtype: &str) -> napi::Result<Arc<dyn
     };
 
     let num_bytes = bytes.len();
+    if num_bytes == 0 {
+        return Err(napi::Error::from_reason(
+            "Query vector must not be empty".to_string(),
+        ));
+    }
     if !num_bytes.is_multiple_of(elem_size) {
         return Err(napi::Error::from_reason(format!(
             "Vector byte length {} is not a multiple of {} bytes for dtype '{}'",
@@ -118,9 +123,8 @@ fn bytes_slice_to_arrow_array(bytes: &[u8], dtype: &str) -> napi::Result<Arc<dyn
         )));
     }
 
-    // Copy into an Arrow-aligned buffer (64-byte aligned, including for empty
-    // slices) rather than `Vec<u8>` (1-byte aligned), so `ScalarBuffer::new`
-    // never panics on unaligned pointers.
+    // Copy into an Arrow-aligned buffer (64-byte aligned) rather than `Vec<u8>`
+    // (1-byte aligned), so `ScalarBuffer::new` never panics on unaligned pointers.
     let buf = arrow_buffer::Buffer::from_slice_ref(bytes);
     let len = num_bytes / elem_size;
     match dtype {
@@ -913,26 +917,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_bytes_slice_to_arrow_array_empty_and_aligned() {
+    fn test_bytes_slice_to_arrow_array_rejects_empty_and_aligns_unaligned_slices() {
         for dtype in ["float16", "float32", "float64", "uint8"] {
-            let arr = bytes_slice_to_arrow_array(&[], dtype)
-                .unwrap_or_else(|e| panic!("empty {dtype} slice must not fail or panic: {e}"));
-            assert_eq!(arr.len(), 0);
+            let err = bytes_slice_to_arrow_array(&[], dtype)
+                .expect_err(&format!("empty {dtype} slice must be rejected"));
+            assert!(err.reason.contains("must not be empty"), "{err}");
         }
 
-        let f64_bytes: Vec<u8> = [1.5_f64, -2.25_f64]
-            .into_iter()
-            .flat_map(f64::to_ne_bytes)
-            .collect();
-        let arr = bytes_slice_to_arrow_array(&f64_bytes, "float64").unwrap();
+        // Prefix with 1 padding byte so the input slice pointer is 1-byte aligned.
+        let mut padded_f64 = vec![0u8];
+        for v in [1.5_f64, -2.25_f64] {
+            padded_f64.extend_from_slice(&v.to_ne_bytes());
+        }
+        let arr = bytes_slice_to_arrow_array(&padded_f64[1..], "float64").unwrap();
         let f64_arr = arr.as_any().downcast_ref::<ArrowFloat64Array>().unwrap();
         assert_eq!(f64_arr.values().as_ref(), &[1.5_f64, -2.25_f64]);
 
-        let f16_bytes: Vec<u8> = [f16::from_f32(1.0), f16::from_f32(-0.5)]
-            .into_iter()
-            .flat_map(f16::to_ne_bytes)
-            .collect();
-        let arr = bytes_slice_to_arrow_array(&f16_bytes, "float16").unwrap();
+        let mut padded_f16 = vec![0u8];
+        for v in [f16::from_f32(1.0), f16::from_f32(-0.5)] {
+            padded_f16.extend_from_slice(&v.to_ne_bytes());
+        }
+        let arr = bytes_slice_to_arrow_array(&padded_f16[1..], "float16").unwrap();
         let f16_arr = arr.as_any().downcast_ref::<ArrowFloat16Array>().unwrap();
         assert_eq!(
             f16_arr.values().as_ref(),
