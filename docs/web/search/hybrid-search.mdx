@@ -52,18 +52,16 @@ returns `_relevance_score`, with higher values first. This small example shows
 the mechanics; evaluate retrieval quality with embeddings and queries from
 your own application.
 
-In TypeScript and Rust, hybrid results also include `_distance` and `_score`:
-the vector distance and the full-text (BM25) score that each search returned,
-not normalized. Either is null when that search did not return the row. In
-Python, pass `return_score="all"` to the reranker to get the same columns. A
-custom reranker that writes its own `_distance` or `_score` keeps its values.
+In TypeScript and Rust, hybrid results reranked with the built-in RRF reranker
+(the default) also include `_distance` and `_score`: the vector distance and the
+full-text (BM25) score that each search returned, not normalized. Either is null
+when that search did not return the row. In Python, pass `return_score="all"` to
+the reranker to get the same columns. A custom reranker's output is returned as
+it produces it.
 
-<Note>
-In earlier TypeScript and Rust releases, `_score` in hybrid results held the
-vector distance scaled to 0-1, not a full-text score. If you sort or filter
-hybrid results on `_score`, use `_relevance_score` for the fused ranking, or
-`_score` and `_distance` for the raw per-search values.
-</Note>
+Use `_relevance_score` to sort or filter on the fused ranking, and `_score` or
+`_distance` for the raw value from one search. Account for nulls when filtering
+on `_score` or `_distance`.
 
 </Accordion>
 
