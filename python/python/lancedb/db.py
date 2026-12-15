@@ -21,6 +21,7 @@ from typing import (
     List,
     Literal,
     Optional,
+    Self,
     Sequence,
     Tuple,
     Union,
@@ -3190,7 +3191,7 @@ class AsyncConnection(object):
 
     >>> import lancedb
     >>> async def doctest_example():
-    ...   with await lancedb.connect_async("/tmp/my_dataset") as conn:
+    ...   async with await lancedb.connect_async("/tmp/my_dataset") as conn:
     ...     # do something with the connection
     ...     pass
     ...   # conn is closed here
@@ -3217,6 +3218,12 @@ class AsyncConnection(object):
         return self
 
     def __exit__(self, *_):
+        self.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_) -> None:
         self.close()
 
     def is_open(self):

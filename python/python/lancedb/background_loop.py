@@ -3,9 +3,34 @@
 
 import asyncio
 import concurrent.futures
+import inspect
+import math
 import os
 import threading
+import time
 import warnings
+
+from . import _lancedb
+
+__all__ = ["reset_background_loop"]
+
+_MAX_TIMEOUT = min(float(threading.TIMEOUT_MAX), 1_000_000_000.0)
+
+
+def _validate_timeout(timeout: float) -> float:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise TypeError("timeout must be a real number")
+    value = float(timeout)
+    if not math.isfinite(value) or value < 0.0 or value > _MAX_TIMEOUT:
+        raise ValueError(
+            f"timeout must be a finite number between 0 and {_MAX_TIMEOUT}"
+        )
+    return value
+
+
+def _close_unscheduled(future: object) -> None:
+    if inspect.iscoroutine(future):
+        future.close()
 
 
 class BackgroundEventLoop:
@@ -22,29 +47,51 @@ class BackgroundEventLoop:
     def __init__(self):
         self.loop: asyncio.AbstractEventLoop | None = None
         self.thread: threading.Thread | None = None
+        self._stopping_thread: threading.Thread | None = None
         self._start_lock = threading.Lock()
+
+    def _run_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        try:
+            loop.run_forever()
+            pending = [task for task in asyncio.all_tasks(loop) if not task.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                loop.run_until_complete(
+                    asyncio.gather(*pending, return_exceptions=True)
+                )
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        finally:
+            loop.close()
+
+    def _start_locked(self) -> asyncio.AbstractEventLoop:
+        if self._stopping_thread is not None:
+            if self._stopping_thread.is_alive():
+                raise RuntimeError("Background event loop is still stopping")
+            self._stopping_thread = None
+        loop = self.loop
+        if loop is not None:
+            return loop
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(
+            target=self._run_loop,
+            args=(loop,),
+            name="LanceDBBackgroundEventLoop",
+            daemon=True,
+        )
+        thread.start()
+        # Publish the loop first and the thread last under _start_lock so
+        # callers cannot observe a half-initialized loop/thread pair.
+        self.loop = loop
+        self.thread = thread
+        return loop
 
     def _start(self) -> asyncio.AbstractEventLoop:
         loop = self.loop
         if loop is not None:
             return loop
         with self._start_lock:
-            loop = self.loop
-            if loop is not None:
-                return loop
-            loop = asyncio.new_event_loop()
-            thread = threading.Thread(
-                target=loop.run_forever,
-                name="LanceDBBackgroundEventLoop",
-                daemon=True,
-            )
-            thread.start()
-            # Publish the loop first and the thread last. Callers that reach
-            # _start while this is in progress wait on _start_lock, so they
-            # cannot observe a half-initialized loop/thread pair.
-            self.loop = loop
-            self.thread = thread
-            return loop
+            return self._start_locked()
 
     def _reset_after_fork(self):
         # Threads do not survive fork(). Reset to the unstarted state without
@@ -53,11 +100,73 @@ class BackgroundEventLoop:
         # lets the child start a new loop on its first run().
         self.loop = None
         self.thread = None
+        self._stopping_thread = None
         self._start_lock = threading.Lock()
 
+    def stop(self, timeout: float = 5.0) -> None:
+        """Stop the background event loop thread and close its event loop.
+
+        Parameters
+        ----------
+        timeout : float, default 5.0
+            Maximum time in seconds to wait for the background thread to exit.
+
+        Raises
+        ------
+        TypeError
+            If ``timeout`` is not a real number (including booleans or ``None``).
+        ValueError
+            If ``timeout`` is negative, NaN, infinite, or exceeds the platform
+            threading timeout limit.
+        RuntimeError
+            If called from inside the background event loop thread, or if the
+            background thread does not exit within ``timeout``.
+        """
+        timeout = _validate_timeout(timeout)
+        deadline = time.monotonic() + timeout
+        current = threading.current_thread()
+        if current is self.thread or current is self._stopping_thread:
+            raise RuntimeError(
+                "Cannot stop the background event loop from inside its own thread"
+            )
+        with self._start_lock:
+            if current is self.thread or current is self._stopping_thread:
+                raise RuntimeError(
+                    "Cannot stop the background event loop from inside its own thread"
+                )
+            if self.loop is not None or self.thread is not None:
+                loop = self.loop
+                thread = self.thread
+                self.loop = None
+                self.thread = None
+                if thread is not None:
+                    self._stopping_thread = thread
+                if loop is not None and not loop.is_closed():
+                    try:
+                        loop.call_soon_threadsafe(loop.stop)
+                    except RuntimeError:
+                        pass
+            stopping = self._stopping_thread
+
+        if stopping is None:
+            return
+        stopping.join(timeout=max(0.0, deadline - time.monotonic()))
+        if stopping.is_alive():
+            raise RuntimeError(
+                f"Background event loop thread did not exit within {timeout}s"
+            )
+        with self._start_lock:
+            if self._stopping_thread is stopping:
+                self._stopping_thread = None
+
     def run(self, future):
-        loop = self._start()
-        concurrent_future = asyncio.run_coroutine_threadsafe(future, loop)
+        with self._start_lock:
+            try:
+                loop = self._start_locked()
+                concurrent_future = asyncio.run_coroutine_threadsafe(future, loop)
+            except BaseException:
+                _close_unscheduled(future)
+                raise
         try:
             return concurrent_future.result()
         except BaseException:
@@ -77,12 +186,79 @@ def _new_embedding_executor() -> concurrent.futures.ThreadPoolExecutor:
 # executor lets them starve the unrelated blocking I/O that shares that pool,
 # so they get a dedicated one. See
 # https://github.com/lancedb/lancedb/issues/3310.
-_EMBEDDING_EXECUTOR = _new_embedding_executor()
+_EXECUTOR_LOCK = threading.Lock()
+_EMBEDDING_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
 
 
 def embedding_executor() -> concurrent.futures.ThreadPoolExecutor:
     """Return the executor dedicated to running blocking embedding calls."""
-    return _EMBEDDING_EXECUTOR
+    global _EMBEDDING_EXECUTOR
+    executor = _EMBEDDING_EXECUTOR
+    if executor is not None:
+        return executor
+    with _EXECUTOR_LOCK:
+        if _EMBEDDING_EXECUTOR is None:
+            _EMBEDDING_EXECUTOR = _new_embedding_executor()
+        return _EMBEDDING_EXECUTOR
+
+
+def reset_background_loop(timeout: float = 5.0) -> None:
+    """Release LanceDB background, embedding, and Tokio runtime threads.
+
+    Stops the shared background event loop thread used by synchronous APIs,
+    shuts down the dedicated embedding thread pool, and shuts down the shared
+    Rust Tokio runtime. Subsequent LanceDB calls lazily create fresh threads as
+    needed.
+
+    Works with both LanceDB Embedded and LanceDB Enterprise connections. Close
+    open connections and active operations before calling this function, and do
+    not call it from inside the background event loop thread or a Tokio runtime
+    worker thread. Calling this function releases LanceDB-owned worker threads
+    without exiting Python, though external ``lance-core`` pools (such as
+    ``lance-cpu``) and memory retained by loaded shared libraries or allocators
+    remain managed at process level.
+
+    Parameters
+    ----------
+    timeout : float, default 5.0
+        Maximum time in seconds shared across stopping the background event
+        loop thread and shutting down the Tokio runtime.
+
+    Raises
+    ------
+    TypeError
+        If ``timeout`` is not a real number (including booleans or ``None``).
+    ValueError
+        If ``timeout`` is negative, NaN, infinite, or exceeds the platform
+        threading timeout limit.
+    RuntimeError
+        If called from inside the background event loop thread or a Tokio
+        runtime thread, or if the background event loop thread does not exit
+        within ``timeout``.
+
+    Examples
+    --------
+    >>> import lancedb
+    >>> from lancedb.background_loop import reset_background_loop
+    >>> db = lancedb.connect("memory://")
+    >>> reset_background_loop()
+    >>> db2 = lancedb.connect("memory://")
+    """
+    timeout = _validate_timeout(timeout)
+    if _lancedb._is_runtime_thread():
+        raise RuntimeError(
+            "Cannot reset LanceDB background resources from inside "
+            "a Tokio runtime thread"
+        )
+    deadline = time.monotonic() + timeout
+    LOOP.stop(timeout=timeout)
+    global _EMBEDDING_EXECUTOR
+    with _EXECUTOR_LOCK:
+        executor = _EMBEDDING_EXECUTOR
+        _EMBEDDING_EXECUTOR = None
+    if executor is not None:
+        executor.shutdown(wait=True)
+    _lancedb.shutdown_runtime(max(0.0, deadline - time.monotonic()))
 
 
 _FORK_WARNED = False
@@ -99,11 +275,12 @@ def _reset_after_fork():
     # hook installed in the _lancedb extension.
     LOOP._reset_after_fork()
     # The embedding executor's worker threads are dead in the child as well.
-    # Replace it with a fresh pool (threads are spawned lazily, so this is
-    # cheap); we don't shut down the old one, since joining its dead workers
-    # could hang.
-    global _EMBEDDING_EXECUTOR
-    _EMBEDDING_EXECUTOR = _new_embedding_executor()
+    # Reset to None and replace the lock so the next embedding_executor() call
+    # lazily builds a fresh pool; we don't shut down the old one, since joining
+    # its dead workers could hang.
+    global _EMBEDDING_EXECUTOR, _EXECUTOR_LOCK
+    _EMBEDDING_EXECUTOR = None
+    _EXECUTOR_LOCK = threading.Lock()
     global _FORK_WARNED
     if not _FORK_WARNED:
         _FORK_WARNED = True
