@@ -176,7 +176,8 @@ impl PermutationBuilder {
         self
     }
 
-    /// Controls whether the filtered scan that loads row ids may use scalar indexes.
+    /// Controls whether the filter may be evaluated with scalar indexes, both
+    /// in the scan that loads row ids and in the row count.
     ///
     /// By default, a scalar index on a filtered column is used when available.
     /// Passing `false` evaluates the filter by scanning the column data instead,
