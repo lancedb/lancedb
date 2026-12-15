@@ -90,6 +90,7 @@ pub mod delete;
 pub mod delta;
 pub mod freshness;
 pub mod function_column_status;
+pub mod function_provenance;
 pub mod merge;
 mod namespace_pushdown;
 pub mod optimize;
