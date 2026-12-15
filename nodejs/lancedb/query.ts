@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { types as utilTypes } from "node:util";
 import { type Data as ArrowData, tableToIPC } from "apache-arrow";
 import {
   Table as ArrowTable,
@@ -1693,7 +1694,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * index work.
    */
   addQueryVector(vector: IntoVector): VectorQuery {
-    if (vector instanceof Promise) {
+    if (utilTypes.isPromise(vector)) {
       // Observe the promise as soon as it is accepted. The existing native
       // query may still be pending, and delaying observation until it resolves
       // can otherwise surface a fast rejection as unhandled.
@@ -2099,7 +2100,7 @@ export class Query extends StandardQueryBase<NativeQuery> {
         nearestToNative(resolvedInner, await vector),
       );
       vectorQuery = new VectorQuery(nativeQuery, this.blobContext);
-    } else if (vector instanceof Promise) {
+    } else if (utilTypes.isPromise(vector)) {
       vectorQuery = new VectorQuery(
         vector.then((resolvedVector) => nearestToNative(inner, resolvedVector)),
         this.blobContext,

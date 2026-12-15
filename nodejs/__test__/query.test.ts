@@ -286,6 +286,44 @@ describe("vectorSearch with promised additional vectors", () => {
       ]),
     );
   });
+
+  it("handles a MultiVector starting with a promised vector", async () => {
+    const bothPromised = await table
+      .vectorSearch([Promise.resolve([1, 2]), Promise.resolve([3, 4])])
+      .limit(1)
+      .toArray();
+    expect(bothPromised).toHaveLength(2);
+    expect(
+      bothPromised.map(({ query_index, label }) => [query_index, label]),
+    ).toEqual(
+      expect.arrayContaining([
+        [0, "first"],
+        [1, "second"],
+      ]),
+    );
+
+    const firstPromised = await table
+      .vectorSearch([Promise.resolve(new Float32Array([1, 2])), [3, 4]])
+      .limit(1)
+      .toArray();
+    expect(firstPromised).toHaveLength(2);
+    expect(
+      firstPromised.map(({ query_index, label }) => [query_index, label]),
+    ).toEqual(
+      expect.arrayContaining([
+        [0, "first"],
+        [1, "second"],
+      ]),
+    );
+  });
+
+  it("rejects with the original error when the first promised vector fails", async () => {
+    const failure = new Error("first vector rejected");
+    const query = table.vectorSearch([Promise.reject(failure), [3, 4]]);
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await expect(query.toArray()).rejects.toBe(failure);
+  });
 });
 
 describe("Query empty results", () => {

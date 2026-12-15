@@ -175,7 +175,9 @@ export function isIntoVector(value: unknown): value is IntoVector {
     value instanceof Float64Array ||
     value instanceof Uint8Array ||
     (float16ArrayCtor !== undefined && value instanceof float16ArrayCtor) ||
-    (Array.isArray(value) && !Array.isArray(value[0]))
+    utilTypes.isPromise(value) ||
+    (Array.isArray(value) &&
+      (value.length === 0 || typeof value[0] === "number"))
   );
 }
 
