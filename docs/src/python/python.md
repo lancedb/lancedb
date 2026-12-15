@@ -1,6 +1,6 @@
 # Python API Reference
 
-This section contains the API reference for the Python API of [LanceDB](https://github.com/lancedb/lancedb). Both synchronous and asynchronous APIs are available.
+This section contains the API reference for the Python API of [LanceDB](https://github.com/lancedb/lancedb), the multimodal lakehouse for AI. Both synchronous and asynchronous APIs are available.
 
 The general flow of using the API is:
 

@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+"""LanceDB is the multimodal lakehouse for AI.
+
+Store, generate features, search, and curate the data that trains your models,
+all in tables built on the open Lance format. Start with ``lancedb.connect()``
+for the sync API or ``lancedb.connect_async()`` for the async API.
+"""
 
 import importlib
 import os
