@@ -142,6 +142,19 @@ pub trait Reranker: std::fmt::Debug + Sync + Send {
         fts_results: RecordBatch,
     ) -> Result<RecordBatch>;
 
+    /// Whether a hybrid query puts the original `_distance` and `_score` back into
+    /// this reranker's output.
+    ///
+    /// Rerankers receive normalized `_distance` and `_score` values. When this returns
+    /// `true`, the hybrid query replaces those columns of the reranked output with the
+    /// values the vector and full-text searches returned, matched by `_rowid` (and by
+    /// `query_index` when there are several query vectors), with null where a search
+    /// did not return the row. The default, `false`, returns the reranker's output
+    /// unchanged, so a reranker that writes its own `_score` keeps it.
+    fn restore_original_scores(&self) -> bool {
+        false
+    }
+
     fn merge_results(
         &self,
         vector_results: RecordBatch,

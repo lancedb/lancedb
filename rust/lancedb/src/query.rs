@@ -2413,11 +2413,20 @@ impl VectorQuery {
             (vec_results, fts_results) = pk_fusion.stamp(vec_results, fts_results)?;
         }
 
-        let original_scores = hybrid::OriginalScores::capture(
-            &vec_results,
-            &fts_results,
-            self.request.query_vector.len() > 1,
-        );
+        let reranker = self
+            .request
+            .base
+            .reranker
+            .clone()
+            .unwrap_or(Arc::new(RRFReranker::default()));
+
+        let original_scores = reranker.restore_original_scores().then(|| {
+            hybrid::OriginalScores::capture(
+                &vec_results,
+                &fts_results,
+                self.request.query_vector.len() > 1,
+            )
+        });
 
         if matches!(self.request.base.norm, Some(NormalizeMethod::Rank)) {
             vec_results = hybrid::rank(vec_results, DIST_COL, None)?;
@@ -2426,14 +2435,6 @@ impl VectorQuery {
 
         vec_results = hybrid::normalize_scores(vec_results, DIST_COL, None)?;
         fts_results = hybrid::normalize_scores(fts_results, SCORE_COL, None)?;
-        let original_scores = original_scores.with_normalized(&vec_results, &fts_results);
-
-        let reranker = self
-            .request
-            .base
-            .reranker
-            .clone()
-            .unwrap_or(Arc::new(RRFReranker::default()));
 
         let fts_query = self
             .request
@@ -2449,7 +2450,9 @@ impl VectorQuery {
             .await?;
 
         check_reranker_result(&results)?;
-        results = original_scores.restore(results)?;
+        if let Some(original_scores) = &original_scores {
+            results = original_scores.restore(results)?;
+        }
 
         if self.parent.as_native().is_none() {
             let metadata = results.schema_metadata_mut();
@@ -5659,8 +5662,8 @@ mod tests {
                     .rerank_hybrid(query, vector_results, fts_results)
                     .await?;
                 let score: arrow_array::ArrayRef = match self.data_type {
-                    DataType::Float64 => Arc::new(Float64Array::from(vec![42.0; batch.num_rows()])),
-                    _ => Arc::new(Float32Array::from(vec![42.0; batch.num_rows()])),
+                    DataType::Float64 => Arc::new(Float64Array::from(vec![0.0; batch.num_rows()])),
+                    _ => Arc::new(Float32Array::from(vec![0.0; batch.num_rows()])),
                 };
                 let (idx, _) = batch.schema().column_with_name("_score").unwrap();
                 let mut fields = batch.schema().fields().to_vec();
@@ -5738,7 +5741,7 @@ mod tests {
             let scores = arrow::compute::cast(&batch["_score"], &DataType::Float64).unwrap();
             let scores = scores.as_primitive::<arrow_array::types::Float64Type>();
             assert_eq!(scores.null_count(), 0);
-            assert!(scores.values().iter().all(|score| *score == 42.0));
+            assert!(scores.values().iter().all(|score| *score == 0.0));
         }
     }
 
@@ -5749,6 +5752,10 @@ mod tests {
 
         #[async_trait::async_trait]
         impl Reranker for KeepVectorHits {
+            fn restore_original_scores(&self) -> bool {
+                true
+            }
+
             async fn rerank_hybrid(
                 &self,
                 _query: &str,

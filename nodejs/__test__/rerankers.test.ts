@@ -252,6 +252,54 @@ describe("rerankers", function () {
     expect(result).toHaveLength(2);
   });
 
+  it("returns original hybrid distances and scores with RRF only", async () => {
+    const byText = (rows: Record<string, unknown>[], column: string) =>
+      Object.fromEntries(rows.map((row) => [row.text, row[column] ?? null]));
+    const distances = byText(
+      await table.query().nearestTo([0.1, 0.1]).toArray(),
+      "_distance",
+    );
+    const scores = byText(
+      await table.query().fullTextSearch("dog").toArray(),
+      "_score",
+    );
+
+    for (const reranker of [undefined, await RRFReranker.create()]) {
+      let query = table.query().nearestTo([0.1, 0.1]).fullTextSearch("dog");
+      if (reranker) query = query.rerank(reranker);
+      const rows = await query.toArray();
+      expect(byText(rows, "_distance")).toEqual(distances);
+      expect(byText(rows, "_score")).toEqual({ dog: scores.dog, cat: null });
+    }
+
+    class OwnScoreReranker {
+      async rerankHybrid(
+        query: string,
+        vecResults: RecordBatch,
+        ftsResults: RecordBatch,
+      ): Promise<RecordBatch> {
+        const rrf = await RRFReranker.create();
+        const fused = await rrf.rerankHybrid(query, vecResults, ftsResults);
+        return makeArrowTable(
+          fused.toArray().map((row) => ({
+            text: row.text,
+            _rowid: row._rowid,
+            _score: 0,
+            // biome-ignore lint/style/useNamingConvention: this is the lance field name
+            _relevance_score: row._relevance_score,
+          })),
+        ).batches[0];
+      }
+    }
+    const custom = await table
+      .query()
+      .nearestTo([0.1, 0.1])
+      .fullTextSearch("dog")
+      .rerank(new OwnScoreReranker())
+      .toArray();
+    expect(byText(custom, "_score")).toEqual({ dog: 0, cat: 0 });
+  });
+
   it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY, 1e40, 1e-50])(
     "rejects invalid RRF k %p",
     async (k) => {
