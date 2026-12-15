@@ -1665,6 +1665,87 @@ describe("embedding functions", () => {
     ).toEqual(["vector_a", "vector_b"]);
   });
 
+  test("LanceSchema preserves multiple vector columns and pairs multi-source columns for one function", async () => {
+    @register("lanceschema_multi_col_mock")
+    class MultiColEmbedding extends EmbeddingFunction<string> {
+      ndims() {
+        return 2;
+      }
+      embeddingDataType(): Float {
+        return new Float32();
+      }
+      async computeSourceEmbeddings(data: string[]) {
+        return data.map((text) => [text.length, 1]);
+      }
+    }
+
+    const func = new MultiColEmbedding();
+
+    // One source feeding two vector columns
+    const oneSourceSchema = LanceSchema({
+      id: new Int32(),
+      text: func.sourceField(new Utf8()),
+      vector: func.vectorField(),
+      vector2: func.vectorField({ datatype: new Float32(), dims: 2 }),
+    });
+    const oneSourceMeta = JSON.parse(
+      oneSourceSchema.metadata.get("embedding_functions")!,
+    );
+    expect(oneSourceMeta).toHaveLength(2);
+    expect(
+      oneSourceMeta.map((m: { sourceColumn: string; vectorColumn: string }) => [
+        m.sourceColumn,
+        m.vectorColumn,
+      ]),
+    ).toEqual([
+      ["text", "vector"],
+      ["text", "vector2"],
+    ]);
+
+    const tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    try {
+      const db = await connect(tmpDir.name);
+      const tbl = await db.createTable(
+        "multi_vec",
+        [{ id: 1, text: "hello" }],
+        { schema: oneSourceSchema },
+      );
+      await tbl.add([{ id: 2, text: "hi" }]);
+      const rows = (await tbl.query().toArray()).sort((a, b) => a.id - b.id);
+      expect(Array.from(rows[0].vector)).toEqual([5, 1]);
+      expect(Array.from(rows[0].vector2)).toEqual([5, 1]);
+      expect(Array.from(rows[1].vector)).toEqual([2, 1]);
+      expect(Array.from(rows[1].vector2)).toEqual([2, 1]);
+
+      // Two sources paired with two vectors in declaration order
+      const pairedSchema = LanceSchema({
+        title: func.sourceField(new Utf8()),
+        body: func.sourceField(new Utf8()),
+        titleVec: func.vectorField(),
+        bodyVec: func.vectorField(),
+      });
+      const pairedTbl = await db.createTable(
+        "paired_vecs",
+        [{ title: "abc", body: "abcdefg" }],
+        { schema: pairedSchema },
+      );
+      const [pairedRow] = await pairedTbl.query().toArray();
+      expect(Array.from(pairedRow.titleVec)).toEqual([3, 1]);
+      expect(Array.from(pairedRow.bodyVec)).toEqual([7, 1]);
+    } finally {
+      tmpDir.removeCallback();
+    }
+
+    // Ambiguous multi-source with mismatched vector count raises an error
+    expect(() =>
+      LanceSchema({
+        title: func.sourceField(new Utf8()),
+        body: func.sourceField(new Utf8()),
+        vector: func.vectorField(),
+      }),
+    ).toThrow(/multiple source columns.*title, body/);
+  });
+
   describe("provider vector boundary regressions", () => {
     type Mode = "dense" | "missingRow" | "sparseRow" | "missingElement";
     let mode: Mode = "dense";
