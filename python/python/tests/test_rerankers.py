@@ -2658,9 +2658,7 @@ async def test_rerank_rejects_falsy_non_reranker_values(tmp_path, bad_reranker):
         async_table.query().nearest_to_text("alpha").rerank(bad_reranker)
 
     with pytest.raises(ValueError, match="instance of Reranker"):
-        async_table.vector_search([1.0, 0.0]).rerank(
-            bad_reranker, query_string="alpha"
-        )
+        async_table.vector_search([1.0, 0.0]).rerank(bad_reranker, query_string="alpha")
 
 
 @pytest.mark.asyncio
