@@ -27,7 +27,7 @@ const db = await lancedb.connect("/path/to/db");
 await db.createTable("docs", data, {
   allowExternalBlobOutsideBases: true,
 });
-const tbl = await db.openTable("docs", {
+const tbl = await db.openTable("docs", undefined, {
   allowExternalBlobOutsideBases: true,
 });
 ```
