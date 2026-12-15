@@ -342,6 +342,7 @@ impl ListingDatabase {
         namespace_client_properties: HashMap<String, String>,
         read_consistency_interval: Option<std::time::Duration>,
         session: Arc<lance::session::Session>,
+        new_table_config: NewTableConfig,
     ) -> Result<Arc<LanceNamespaceDatabase>> {
         let ns_properties = Self::build_namespace_client_properties(
             uri,
@@ -349,13 +350,14 @@ impl ListingDatabase {
             namespace_client_properties,
         );
         Ok(Arc::new(
-            LanceNamespaceDatabase::connect(
+            LanceNamespaceDatabase::connect_with_new_table_config(
                 "dir",
                 ns_properties,
                 storage_options,
                 read_consistency_interval,
                 Some(session),
                 HashSet::new(),
+                new_table_config,
             )
             .await?,
         ))
@@ -597,6 +599,7 @@ impl ListingDatabase {
                     request.namespace_client_properties.clone(),
                     request.read_consistency_interval,
                     session.clone(),
+                    options.new_table_config.clone(),
                 )
                 .await?;
 
@@ -650,6 +653,7 @@ impl ListingDatabase {
             namespace_client_properties,
             read_consistency_interval,
             session.clone(),
+            new_table_config.clone(),
         )
         .await?;
 
@@ -4924,5 +4928,61 @@ mod tests {
         assert!(callback_ran.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(reopened.version().await.unwrap(), expected_version);
         assert_eq!(reopened.count_rows(None).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_listing_database_child_namespace_inherits_new_table_config() {
+        for use_file_uri in [false, true] {
+            let tmp_dir = tempdir().unwrap();
+            let uri = if use_file_uri {
+                url::Url::from_directory_path(tmp_dir.path())
+                    .unwrap()
+                    .to_string()
+            } else {
+                tmp_dir.path().to_str().unwrap().to_string()
+            };
+
+            let db = crate::connect(&uri)
+                .storage_option(OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS, "true")
+                .storage_option(OPT_NEW_TABLE_V2_MANIFEST_PATHS, "false")
+                .storage_option(OPT_NEW_TABLE_STORAGE_VERSION, "2.0")
+                .execute()
+                .await
+                .unwrap();
+
+            let namespace_path = vec!["child".to_string()];
+            db.create_namespace(CreateNamespaceRequest {
+                id: Some(namespace_path.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+            let batch =
+                RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2]))]).unwrap();
+
+            let table = db
+                .create_table("items", batch)
+                .namespace(namespace_path)
+                .execute()
+                .await
+                .unwrap();
+            let native = table.as_native().unwrap();
+            let dataset = native.dataset.get().await.unwrap();
+            assert!(
+                dataset.manifest.uses_stable_row_ids(),
+                "child namespace table must inherit enable_stable_row_ids (use_file_uri={use_file_uri})"
+            );
+            assert!(
+                !native.uses_v2_manifest_paths().await.unwrap(),
+                "child namespace table must inherit enable_v2_manifest_paths (use_file_uri={use_file_uri})"
+            );
+            assert_eq!(
+                dataset.manifest.data_storage_format.version.to_string(),
+                "2.0",
+                "child namespace table must inherit data_storage_version (use_file_uri={use_file_uri})"
+            );
+        }
     }
 }
