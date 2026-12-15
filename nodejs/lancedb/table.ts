@@ -187,7 +187,7 @@ import {
   createEmbeddingQuery,
   instanceOfFullTextQuery,
 } from "./query";
-import { sanitizeField, sanitizeSchema, sanitizeType } from "./sanitize";
+import { sanitizeSchema, sanitizeType } from "./sanitize";
 import { QueryParameters, toParameterBuffer } from "./sql";
 import { IntoSql, toSQL } from "./util";
 export type { BasePath } from "./native";
@@ -2353,15 +2353,21 @@ export class LocalTable extends Table {
 
     let schema: Schema | undefined;
     if (isFieldLike(newColumnTransforms)) {
-      schema = new Schema([sanitizeField(newColumnTransforms)]);
+      schema = sanitizeSchema({
+        fields: [newColumnTransforms],
+        metadata: new Map(),
+        names: [],
+      });
     } else if (
       Array.isArray(newColumnTransforms) &&
       newColumnTransforms.length > 0 &&
       isFieldLike(newColumnTransforms[0])
     ) {
-      schema = new Schema(
-        newColumnTransforms.map((field) => sanitizeField(field)),
-      );
+      schema = sanitizeSchema({
+        fields: newColumnTransforms as FieldLike[],
+        metadata: new Map(),
+        names: [],
+      });
     } else if (isSchemaLike(newColumnTransforms)) {
       schema = sanitizeSchema(newColumnTransforms);
     }

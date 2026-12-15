@@ -3844,31 +3844,33 @@ describe("schema evolution", function () {
 
   it("can add columns from cross-copy apache-arrow Field, Field[], and Schema", async function () {
     for (const [idx, arrowLib] of arrowVersions.entries()) {
+      // biome-ignore lint/suspicious/noExplicitAny: ApacheArrow union is not directly constructable under tsc
+      const arrowCopy = arrowLib as any;
       const con = await connect(tmpDir.name);
       const table = await con.createTable(`cross_copy_${idx}`, [
         { id: 1n, vector: [0.1, 0.2] },
       ]);
 
       // Single Field from another copy/version of apache-arrow
-      const singleField = new arrowLib.Field(
+      const singleField = new arrowCopy.Field(
         "price",
-        new arrowLib.Float64(),
+        new arrowCopy.Float64(),
         true,
       );
-      await table.addColumns(singleField as unknown as Field);
+      await table.addColumns(singleField);
 
       // Field[] from another copy/version of apache-arrow
       const fieldArray = [
-        new arrowLib.Field("category", new arrowLib.Utf8(), true),
-        new arrowLib.Field("rating", new arrowLib.Int32(), true),
+        new arrowCopy.Field("category", new arrowCopy.Utf8(), true),
+        new arrowCopy.Field("rating", new arrowCopy.Int32(), true),
       ];
-      await table.addColumns(fieldArray as unknown as Field[]);
+      await table.addColumns(fieldArray);
 
       // Schema from another copy/version of apache-arrow
-      const foreignSchema = new arrowLib.Schema([
-        new arrowLib.Field("score", new arrowLib.Float32(), true),
+      const foreignSchema = new arrowCopy.Schema([
+        new arrowCopy.Field("score", new arrowCopy.Float32(), true),
       ]);
-      await table.addColumns(foreignSchema as unknown as Schema);
+      await table.addColumns(foreignSchema);
 
       const schema = await table.schema();
       expect(schema.fields.map((f) => f.name)).toEqual([
@@ -3906,6 +3908,27 @@ describe("schema evolution", function () {
       "vector",
       "mixed",
     ]);
+
+    // Field[] with two columns sharing one dictionary ID must share one sanitization context
+    const innerMock = {
+      addColumnsWithSchema: jest.fn().mockResolvedValue({ version: 2 }),
+    };
+    const mockTable = new LocalTable(
+      innerMock as unknown as ConstructorParameters<typeof LocalTable>[0],
+    );
+    const sharedDict = new latestArrow.Dictionary(
+      new latestArrow.Utf8(),
+      new latestArrow.Int32(),
+      17,
+      false,
+    );
+    const sharedDictFields = ["a", "b"].map(
+      (name) => new latestArrow.Field(name, sharedDict, true),
+    );
+    await expect(mockTable.addColumns(sharedDictFields)).resolves.toEqual({
+      version: 2,
+    });
+    expect(innerMock.addColumnsWithSchema).toHaveBeenCalledTimes(1);
 
     await expect(
       mixedTable.addColumns(null as unknown as Schema),
