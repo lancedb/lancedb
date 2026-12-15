@@ -7350,8 +7350,10 @@ mod tests {
         );
     }
 
-    #[derive(Debug)]
-    struct ReverseOrderReranker;
+    #[derive(Debug, Default)]
+    struct ReverseOrderReranker {
+        seen_rows: std::sync::atomic::AtomicUsize,
+    }
 
     #[async_trait::async_trait]
     impl Reranker for ReverseOrderReranker {
@@ -7361,6 +7363,8 @@ mod tests {
             vector_results: RecordBatch,
         ) -> Result<RecordBatch> {
             let n = vector_results.num_rows();
+            self.seen_rows
+                .store(n, std::sync::atomic::Ordering::Relaxed);
             let indices = arrow_array::UInt32Array::from_iter_values((0..n as u32).rev());
             let mut batch = arrow::compute::take_record_batch(&vector_results, &indices)?;
             let scores = Float32Array::from_iter_values((0..n).map(|i| (n - i) as f32));
@@ -7370,6 +7374,8 @@ mod tests {
 
         async fn rerank_fts(&self, _query: &str, fts_results: RecordBatch) -> Result<RecordBatch> {
             let n = fts_results.num_rows();
+            self.seen_rows
+                .store(n, std::sync::atomic::Ordering::Relaxed);
             let indices = arrow_array::UInt32Array::from_iter_values((0..n as u32).rev());
             let mut batch = arrow::compute::take_record_batch(&fts_results, &indices)?;
             let scores = Float32Array::from_iter_values((0..n).map(|i| (n - i) as f32));
@@ -7437,7 +7443,8 @@ mod tests {
             .await
             .unwrap();
 
-        let reranker: Arc<dyn Reranker> = Arc::new(ReverseOrderReranker);
+        let reverse = Arc::new(ReverseOrderReranker::default());
+        let reranker: Arc<dyn Reranker> = reverse.clone();
 
         // Vector search: top 3 candidates are [0, 1, 2], reversed to [2, 1, 0], then offset(1).limit(2) -> [1, 0].
         let vec_batches = table
@@ -7454,6 +7461,10 @@ mod tests {
             .await
             .unwrap();
         let vec_res = concat_batches(&vec_batches[0].schema(), &vec_batches).unwrap();
+        assert_eq!(
+            reverse.seen_rows.load(std::sync::atomic::Ordering::Relaxed),
+            3
+        );
         assert_eq!(
             vec_res["id"].as_primitive::<Int32Type>().values().as_ref(),
             &[1, 0]
@@ -7473,6 +7484,10 @@ mod tests {
             .await
             .unwrap();
         let fts_res = concat_batches(&fts_batches[0].schema(), &fts_batches).unwrap();
+        assert_eq!(
+            reverse.seen_rows.load(std::sync::atomic::Ordering::Relaxed),
+            3
+        );
         assert_eq!(
             fts_res["id"].as_primitive::<Int32Type>().values().as_ref(),
             &[1, 0]
