@@ -10,6 +10,9 @@ use napi_derive::*;
 
 use crate::ConnectNamespaceOptions;
 use crate::ConnectionOptions;
+use crate::connection_params::{
+    LanceReadParams, LanceWriteParams, apply_open_table_params, parse_write_options,
+};
 use crate::error::NapiErrorExt;
 use crate::header::JsHeaderProvider;
 use crate::table::Table;
@@ -264,6 +267,7 @@ impl Connection {
         mode: String,
         namespace_path: Option<Vec<String>>,
         storage_options: Option<HashMap<String, String>>,
+        write_params: Option<LanceWriteParams>,
     ) -> napi::Result<Table> {
         let batches = ipc_file_to_batches(buf.to_vec())
             .map_err(|e| napi::Error::from_reason(format!("Failed to read IPC file: {}", e)))?;
@@ -271,6 +275,11 @@ impl Connection {
         let mut builder = self.get_inner()?.create_table(&name, batches).mode(mode);
 
         builder = builder.namespace(namespace_path.unwrap_or_default());
+
+        // Apply write_options before storage_options so both merge into store_params.
+        if let Some(write_options) = write_params.map(parse_write_options).transpose()?.flatten() {
+            builder = builder.write_options(write_options);
+        }
 
         if let Some(storage_options) = storage_options {
             for (key, value) in storage_options {
@@ -289,6 +298,7 @@ impl Connection {
         mode: String,
         namespace_path: Option<Vec<String>>,
         storage_options: Option<HashMap<String, String>>,
+        write_params: Option<LanceWriteParams>,
     ) -> napi::Result<Table> {
         let schema = ipc_file_to_schema(schema_buf.to_vec()).map_err(|e| {
             napi::Error::from_reason(format!("Failed to marshal schema from JS to Rust: {}", e))
@@ -300,6 +310,11 @@ impl Connection {
             .mode(mode);
 
         builder = builder.namespace(namespace_path.unwrap_or_default());
+
+        // Apply write_options before storage_options so both merge into store_params.
+        if let Some(write_options) = write_params.map(parse_write_options).transpose()?.flatten() {
+            builder = builder.write_options(write_options);
+        }
 
         if let Some(storage_options) = storage_options {
             for (key, value) in storage_options {
@@ -533,27 +548,20 @@ impl Connection {
         allow_external_blob_outside_bases: Option<bool>,
         branch: Option<String>,
         version: Option<i64>,
+        read_params: Option<LanceReadParams>,
     ) -> napi::Result<Table> {
         let mut builder = self.get_inner()?.open_table(&name);
 
         builder = builder.namespace(namespace_path.unwrap_or_default());
 
-        if let Some(storage_options) = storage_options {
-            for (key, value) in storage_options {
-                builder = builder.storage_option(key, value);
-            }
-        }
-        if let Some(index_cache_size) = index_cache_size {
-            builder = builder.index_cache_size(index_cache_size);
-        }
-        if let Some(base_store_params) = base_store_params {
-            for (base_path, options) in base_store_params {
-                builder = builder.with_base_storage_options(base_path, options);
-            }
-        }
-        if allow_external_blob_outside_bases == Some(true) {
-            builder = builder.allow_external_blob_outside_bases(true);
-        }
+        builder = apply_open_table_params(
+            builder,
+            read_params,
+            index_cache_size,
+            storage_options,
+            base_store_params,
+            allow_external_blob_outside_bases,
+        )?;
         if let Some(branch) = branch {
             builder = builder.branch(branch);
         }

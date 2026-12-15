@@ -102,6 +102,7 @@ mod prewarm;
 pub use prewarm::{PrewarmDataOptions, PrewarmDataPlan, PrewarmDataResult, PrewarmPruningSummary};
 pub(crate) mod primary_key;
 pub mod query;
+pub(crate) mod read_params;
 pub mod refresh;
 pub mod rte_stats;
 pub mod schema_evolution;
@@ -4631,7 +4632,7 @@ impl NativeTable {
 
         // Set the session in read params
         if let Some(sess) = session {
-            params.session(sess);
+            read_params::apply_session_to_read_params(&mut params, sess);
         }
 
         // patch the params if we have a write store wrapper

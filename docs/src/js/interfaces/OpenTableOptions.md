@@ -72,6 +72,16 @@ at the expense of more RAM
 
 ***
 
+### readParams?
+
+```ts
+optional readParams: LanceReadParams;
+```
+
+Lance read parameters for opening the table (Embedded only).
+
+***
+
 ### storageOptions?
 
 ```ts
