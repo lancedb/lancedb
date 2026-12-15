@@ -1700,7 +1700,14 @@ impl Table {
     }
 
     /// Count published base rows for a reader that works against one snapshot.
-    pub(crate) async fn count_base_rows(&self, filter: Option<String>) -> Result<usize> {
+    ///
+    /// `use_scalar_index` applies to the filter of an Embedded count the same
+    /// way [`crate::query::QueryBase::use_scalar_index`] applies to a scan.
+    pub(crate) async fn count_base_rows(
+        &self,
+        filter: Option<String>,
+        use_scalar_index: Option<bool>,
+    ) -> Result<usize> {
         // Embedded already counts base fragments. Enterprise must explicitly
         // bypass the WAL on the count endpoint, as on the accompanying scan.
         #[cfg(feature = "remote")]
@@ -1722,6 +1729,19 @@ impl Table {
                     .count_rows_with_rte(filter.map(Filter::Sql), Some(false))
                     .await;
             }
+        }
+        if let (Some(filter), Some(enabled), Some(native)) =
+            (&filter, use_scalar_index, self.as_native())
+        {
+            let filter = crate::expr::canonicalize_sql_predicate(filter)?;
+            let dataset = native.dataset.get().await?;
+            let mut scanner = dataset.scan();
+            scanner
+                .filter(&filter)?
+                .use_scalar_index(enabled)
+                .project::<String>(&[])?
+                .with_row_id();
+            return Ok(scanner.count_rows().await? as usize);
         }
         self.count_rows(filter).await
     }

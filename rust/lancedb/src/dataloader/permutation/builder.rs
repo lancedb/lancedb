@@ -315,7 +315,7 @@ impl PermutationBuilder {
 
         let num_rows = self
             .base_table
-            .count_base_rows(self.config.filter.clone())
+            .count_base_rows(self.config.filter.clone(), self.config.use_scalar_index)
             .await? as u64;
 
         self.config.split_strategy.validate(num_rows)?;
@@ -573,6 +573,50 @@ mod tests {
         assert_eq!(indexed.len(), 750);
         assert_eq!(row_ids(Some(false)).await, indexed);
         assert_eq!(row_ids(Some(true)).await, indexed);
+    }
+
+    #[tokio::test]
+    async fn test_count_base_rows_use_scalar_index_false_skips_index() {
+        let session = Arc::new(lance::session::Session::default());
+        let db = connect("memory://")
+            .session(session.clone())
+            .execute()
+            .await
+            .unwrap();
+        let data = lance_datagen::gen_batch()
+            .col("col_a", lance_datagen::array::step::<Int32Type>())
+            .into_ldb_stream(RowCount::from(100), BatchCount::from(10));
+        let table = db.create_table("base_tbl", data).execute().await.unwrap();
+        table
+            .create_index(&["col_a"], crate::index::Index::BTree(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let count = |use_scalar_index: Option<bool>| {
+            let table = table.clone();
+            let session = session.clone();
+            async move {
+                let before = session.index_cache_stats().await;
+                let rows = table
+                    .count_base_rows(Some("col_a >= 250".to_string()), use_scalar_index)
+                    .await
+                    .unwrap();
+                let after = session.index_cache_stats().await;
+                let lookups = (after.hits + after.misses) - (before.hits + before.misses);
+                (rows, lookups)
+            }
+        };
+
+        let (indexed_rows, indexed_lookups) = count(None).await;
+        let (scanned_rows, scanned_lookups) = count(Some(false)).await;
+        assert_eq!(indexed_rows, 750);
+        assert_eq!(scanned_rows, indexed_rows);
+        assert!(
+            scanned_lookups < indexed_lookups,
+            "a count with use_scalar_index(false) must not open the scalar index: \
+             {scanned_lookups} index cache lookups vs {indexed_lookups} by default"
+        );
     }
 
     #[cfg(feature = "remote")]

@@ -1389,6 +1389,36 @@ export class StandardQueryBase<
     this.doCall((inner: NativeQueryType) => inner.useRTE(enable));
     return this;
   }
+
+  /**
+   * Control whether the filter may be evaluated with scalar indexes.
+   *
+   * By default, an Embedded query uses a scalar index on a filtered column
+   * when one is available. `useScalarIndex(false)` evaluates the filter by
+   * scanning the column data instead, which can be faster for reads that
+   * select a large share of the table, such as training-data loaders. The
+   * query returns the same rows either way. Vector and full-text search
+   * indexes are not affected.
+   *
+   * LanceDB Enterprise tables do not support `useScalarIndex(false)` yet and
+   * raise an error. Queries routed through the RTE scanner (see
+   * {@link StandardQueryBase#useRTE}) ignore it.
+   *
+   * @param enabled - `false` evaluates the filter without scalar indexes.
+   * `true` (the default) keeps the default behavior.
+   * @example
+   * ```ts
+   * const rows = await table
+   *   .query()
+   *   .where("label = 'cat'")
+   *   .useScalarIndex(false)
+   *   .toArray();
+   * ```
+   */
+  useScalarIndex(enabled: boolean = true): this {
+    this.doCall((inner: NativeQueryType) => inner.useScalarIndex(enabled));
+    return this;
+  }
 }
 
 /**
