@@ -265,6 +265,11 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             )
         return all_embeddings
 
+    def sanitize_input(self, images: IMAGES):
+        if isinstance(images, bytes):
+            return [images]
+        return super().sanitize_input(images)
+
     def _prepare_images(self, images: IMAGES) -> List:
         """
         Convert image inputs to PIL Images.

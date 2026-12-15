@@ -2665,6 +2665,7 @@ def test_colpali_source_embeddings_skip_null_rows(monkeypatch):
     monkeypatch.setattr(cls, "generate_image_embeddings", generate_image_embeddings)
     embedder = get_registry().get("colpali").create(device="cpu", max_retries=0)
 
+    assert embedder.compute_source_embeddings(b"abc") == [[[3.0, 0.0]]]
     images = pa.array([b"a", None, b"bb"], type=pa.binary())
     assert embedder.compute_source_embeddings(images) == [
         [[1.0, 0.0]],
