@@ -1914,19 +1914,27 @@ async function embedMissingRows<T>(
   source: Vector,
   existing: Vector | undefined,
   embedding: EmbeddingFunction<T>,
+  destinationType?: FixedSizeList,
 ) {
   const supplied =
     existing !== undefined && existing.nullCount < existing.length
       ? existing
       : undefined;
   const suppliedType = supplied?.type;
-  if (suppliedType !== undefined && !isFixedSizeList(suppliedType)) {
+  if (
+    suppliedType !== undefined &&
+    !isFixedSizeList(suppliedType) &&
+    !(destinationType && (isList(suppliedType) || isLargeList(suppliedType)))
+  ) {
     throw new Error(
       "Expected FixedSizeList as datatype for vector field, instead got: " +
         suppliedType,
     );
   }
 
+  const vectorType =
+    destinationType ??
+    (isFixedSizeList(suppliedType) ? suppliedType : undefined);
   let inputs: T[];
   if (supplied !== undefined) {
     inputs = [];
@@ -1946,7 +1954,7 @@ async function embedMissingRows<T>(
     );
   }
   if (supplied === undefined) {
-    return { vectors, suppliedType };
+    return { vectors, vectorType };
   }
 
   let next = 0;
@@ -1954,7 +1962,7 @@ async function embedMissingRows<T>(
     vectors: Array.from(supplied, (vector) =>
       vector == null ? vectors[next++] : Array.from(vector as Iterable<number>),
     ),
-    suppliedType,
+    vectorType,
   };
 }
 
@@ -1962,6 +1970,7 @@ async function embedMissingRows<T>(
 async function applyEmbeddingsFromMetadata(
   table: ArrowTable,
   schema: Schema,
+  useDestinationVectorType: boolean,
 ): Promise<ArrowTable> {
   const registry = getRegistry();
   const functions = parseEmbeddingMetadata(
@@ -1992,13 +2001,16 @@ async function applyEmbeddingsFromMetadata(
       new Map([["embedding_functions", JSON.stringify([entry])]]),
     );
     const embedding = resolved.get(vectorColumn)!.function;
-    const { vectors, suppliedType } = await embedMissingRows(
+    const schemaType = schema.fields.find((f) => f.name === vectorColumn)!.type;
+    const { vectors, vectorType } = await embedMissingRows(
       source,
       existingColumn,
       embedding,
+      useDestinationVectorType && isFixedSizeList(schemaType)
+        ? schemaType
+        : undefined,
     );
-    const destType =
-      suppliedType ?? schema.fields.find((f) => f.name === vectorColumn)!.type;
+    const destType = vectorType ?? schemaType;
     if (!isFixedSizeList(destType)) {
       throw new Error(
         "Expected FixedSizeList as datatype for vector field, instead got: " +
@@ -2037,6 +2049,7 @@ async function applyEmbeddings<T>(
   table: ArrowTable,
   embeddings?: EmbeddingFunctionConfig,
   schema?: SchemaLike,
+  options?: { useDestinationVectorType: boolean },
 ): Promise<ArrowTable> {
   if (schema !== undefined && schema !== null) {
     const target = sanitizeSchema(schema);
@@ -2055,7 +2068,11 @@ async function applyEmbeddings<T>(
     }
   }
   if (schema?.metadata.has("embedding_functions")) {
-    return applyEmbeddingsFromMetadata(table, schema! as Schema);
+    return applyEmbeddingsFromMetadata(
+      table,
+      schema as Schema,
+      options?.useDestinationVectorType ?? false,
+    );
   } else if (embeddings == null || embeddings === undefined) {
     return table;
   }
@@ -2130,14 +2147,14 @@ async function applyEmbeddings<T>(
       );
     }
 
-    const { vectors, suppliedType } = await embedMissingRows<T>(
+    const { vectors, vectorType } = await embedMissingRows<T>(
       sourceColumn,
       existingColumn,
       embeddings.function,
     );
     // A function may return null for a row it has no embedding for.
     const dimensions =
-      suppliedType?.listSize ??
+      vectorType?.listSize ??
       (vectors as (ArrayLike<number> | null | undefined)[]).find(
         (vector) => vector != null,
       )?.length ??
@@ -2147,7 +2164,7 @@ async function applyEmbeddings<T>(
         "Cannot infer the vector dimension because the embedding function returned no embeddings and does not implement `ndims`",
       );
     }
-    const destType = suppliedType ?? newVectorType(dimensions, innerDestType);
+    const destType = vectorType ?? newVectorType(dimensions, innerDestType);
     newColumns[destColumn] = makeVector(
       vectors,
       destType,
@@ -2368,11 +2385,15 @@ export async function fromTableToBuffer(
   if (schema !== undefined && schema !== null) {
     schema = sanitizeSchema(schema);
   }
-  const tableWithEmbeddings = materializeViewColumns(
+  return serializeTableToBuffer(
     await applyEmbeddings(table, embeddings, schema),
   );
-  validateBlobSchema(tableWithEmbeddings.schema);
-  const writer = RecordBatchFileWriter.writeAll(tableWithEmbeddings);
+}
+
+async function serializeTableToBuffer(table: ArrowTable): Promise<Buffer> {
+  table = materializeViewColumns(table);
+  validateBlobSchema(table.schema);
+  const writer = RecordBatchFileWriter.writeAll(table);
   return bufferView(await writer.toUint8Array());
 }
 
@@ -2405,7 +2426,13 @@ export async function fromDataToBuffer(
         throw new Error(`Found field not in schema: ${unknown.name}`);
       }
       const alignedTable = alignTableToSchema(table, schema);
-      return fromTableToBuffer(alignedTable, embeddings, schema);
+      // Backfill in the write schema's type so new embeddings do not lose
+      // precision in the input column's type before the native write.
+      return serializeTableToBuffer(
+        await applyEmbeddings(alignedTable, embeddings, schema, {
+          useDestinationVectorType: true,
+        }),
+      );
     } else {
       return fromTableToBuffer(table, embeddings, schema);
     }
