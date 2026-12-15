@@ -1585,8 +1585,19 @@ async fn execute_namespace_query(
     table: &NativeTable,
     namespace_client: Arc<dyn LanceNamespace>,
     query: &AnyQuery,
-    _options: QueryExecutionOptions,
+    options: QueryExecutionOptions,
 ) -> Result<DatasetRecordBatchStream> {
+    if let Some(timeout) = options.timeout
+        && timeout.is_zero()
+    {
+        return Err(Error::Timeout {
+            message: format!("Query timeout after {} ms", timeout.as_millis()),
+        });
+    }
+    let deadline = options
+        .timeout
+        .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
+
     // Build table_id from namespace + table name
     let mut table_id = table.namespace.clone();
     table_id.push(table.name.clone());
@@ -1597,15 +1608,34 @@ async fn execute_namespace_query(
     ns_request.id = Some(table_id);
 
     // Call the namespace query_table API
-    let response_bytes = namespace_client
-        .query_table(ns_request)
-        .await
-        .map_err(|e| Error::Runtime {
-            message: format!("Failed to execute server-side query: {}", e),
-        })?;
+    let query_fut = namespace_client.query_table(ns_request);
+    let response_bytes = match (options.timeout, deadline) {
+        (Some(timeout), Some(deadline_instant)) => {
+            tokio::time::timeout_at(deadline_instant, query_fut)
+                .await
+                .map_err(|_| Error::Timeout {
+                    message: format!("Query timeout after {} ms", timeout.as_millis()),
+                })?
+        }
+        _ => query_fut.await,
+    }
+    .map_err(|e| Error::Runtime {
+        message: format!("Failed to execute server-side query: {}", e),
+    })?;
 
-    // Parse the Arrow IPC response into a RecordBatchStream
-    parse_arrow_ipc_response(response_bytes).await
+    // Parse the Arrow IPC response and enforce execution options.
+    let inner = parse_arrow_ipc_stream(response_bytes)?;
+    let inner = MaxBatchLengthStream::new_boxed(inner, options.max_batch_length as usize);
+    let inner = match (options.timeout, deadline) {
+        (Some(timeout), Some(deadline_instant)) => Box::pin(TimeoutStream::with_deadline(
+            inner,
+            timeout,
+            deadline_instant,
+        )),
+        (Some(timeout), None) => TimeoutStream::new_boxed(inner, timeout),
+        (None, _) => inner,
+    };
+    Ok(DatasetRecordBatchStream::new(inner))
 }
 
 fn unsupported_namespace_fts_feature(query: &FtsQuery) -> Option<&'static str> {
@@ -1973,7 +2003,9 @@ const ARROW_IPC_FILE_MAGIC: &[u8] = b"ARROW1";
 /// format. REST/phalanx returns the file format (it begins with the `ARROW1`
 /// magic); reading that with a `StreamReader` fails with "failed to fill whole
 /// buffer". Detect the magic and pick the matching reader so both are handled.
-async fn parse_arrow_ipc_response(bytes: bytes::Bytes) -> Result<DatasetRecordBatchStream> {
+fn parse_arrow_ipc_stream(
+    bytes: bytes::Bytes,
+) -> Result<datafusion_execution::SendableRecordBatchStream> {
     use arrow_ipc::reader::{FileReader, StreamReader};
     use std::io::Cursor;
 
@@ -2006,10 +2038,16 @@ async fn parse_arrow_ipc_response(bytes: bytes::Bytes) -> Result<DatasetRecordBa
 
     // Create a stream from the batches
     let stream = futures::stream::iter(batches.into_iter().map(Ok));
-    let record_batch_stream =
-        Box::pin(datafusion_physical_plan::stream::RecordBatchStreamAdapter::new(schema, stream));
+    Ok(Box::pin(
+        datafusion_physical_plan::stream::RecordBatchStreamAdapter::new(schema, stream),
+    ))
+}
 
-    Ok(DatasetRecordBatchStream::new(record_batch_stream))
+#[cfg(test)]
+async fn parse_arrow_ipc_response(bytes: bytes::Bytes) -> Result<DatasetRecordBatchStream> {
+    Ok(DatasetRecordBatchStream::new(parse_arrow_ipc_stream(
+        bytes,
+    )?))
 }
 
 #[cfg(test)]
@@ -6572,5 +6610,174 @@ mod tests {
         let err = array_to_f32_vec(&fsl_with_null)
             .expect_err("expected null FixedSizeListArray element to fail");
         assert!(matches!(err, Error::InvalidInput { ref message } if message.contains("null")));
+    }
+
+    #[derive(Debug)]
+    struct DelayedBatchNamespaceClient {
+        payload: bytes::Bytes,
+        delay: Option<std::time::Duration>,
+        query_table_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LanceNamespace for DelayedBatchNamespaceClient {
+        fn namespace_id(&self) -> String {
+            "delayed-batch".to_string()
+        }
+
+        async fn query_table(&self, _request: NsQueryTableRequest) -> lance::Result<bytes::Bytes> {
+            self.query_table_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(delay) = self.delay {
+                tokio::time::sleep(delay).await;
+            }
+            Ok(self.payload.clone())
+        }
+    }
+
+    fn ipc_stream_bytes(batch: &RecordBatch) -> bytes::Bytes {
+        let mut buf = Vec::new();
+        {
+            let mut writer =
+                arrow_ipc::writer::StreamWriter::try_new(&mut buf, batch.schema_ref()).unwrap();
+            writer.write(batch).unwrap();
+            writer.finish().unwrap();
+        }
+        bytes::Bytes::from(buf)
+    }
+
+    #[tokio::test]
+    async fn test_execute_namespace_query_honors_max_batch_length() {
+        let db = crate::connect("memory://").execute().await.unwrap();
+        let batch = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5])) as ArrayRef,
+        )])
+        .unwrap();
+        let payload = ipc_stream_bytes(&batch);
+        let table = db
+            .create_table("ns_max_batch_length", batch)
+            .execute()
+            .await
+            .unwrap();
+        let client = Arc::new(DelayedBatchNamespaceClient {
+            payload,
+            delay: None,
+            query_table_calls: AtomicUsize::new(0),
+        });
+        let mut native_table = table.as_native().unwrap().clone();
+        native_table.namespace_client = Some(client.clone());
+        native_table
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+
+        let options = QueryExecutionOptions {
+            max_batch_length: 2,
+            ..Default::default()
+        };
+        let stream = execute_query(
+            &native_table,
+            &AnyQuery::Query(QueryRequest::default()),
+            options,
+        )
+        .await
+        .unwrap();
+        let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+        let row_counts: Vec<usize> = batches.iter().map(|b| b.num_rows()).collect();
+        assert_eq!(row_counts, vec![2, 2, 1]);
+        assert_eq!(client.query_table_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_execute_namespace_query_honors_timeout() {
+        let db = crate::connect("memory://").execute().await.unwrap();
+        let batch = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+        )])
+        .unwrap();
+        let payload = ipc_stream_bytes(&batch);
+        let table = db
+            .create_table("ns_timeout", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let client = Arc::new(DelayedBatchNamespaceClient {
+            payload: payload.clone(),
+            delay: Some(std::time::Duration::from_millis(250)),
+            query_table_calls: AtomicUsize::new(0),
+        });
+        let mut native_table = table.as_native().unwrap().clone();
+        native_table.namespace_client = Some(client.clone());
+        native_table
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+
+        // Zero timeout must fail immediately without issuing a namespace RPC.
+        let zero_opts = QueryExecutionOptions {
+            timeout: Some(std::time::Duration::ZERO),
+            ..Default::default()
+        };
+        let err = match execute_query(
+            &native_table,
+            &AnyQuery::Query(QueryRequest::default()),
+            zero_opts,
+        )
+        .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("expected zero timeout to fail"),
+        };
+        assert!(
+            matches!(err, Error::Timeout { .. }),
+            "expected Error::Timeout for zero timeout, got {err:?}"
+        );
+        assert_eq!(client.query_table_calls.load(Ordering::SeqCst), 0);
+
+        // Short timeout must abort a slow namespace query_table call.
+        let short_opts = QueryExecutionOptions {
+            timeout: Some(std::time::Duration::from_millis(30)),
+            ..Default::default()
+        };
+        let err = match execute_query(
+            &native_table,
+            &AnyQuery::Query(QueryRequest::default()),
+            short_opts,
+        )
+        .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("expected short timeout to abort slow namespace query"),
+        };
+        assert!(
+            matches!(err, Error::Timeout { .. }),
+            "expected Error::Timeout for slow namespace query, got {err:?}"
+        );
+        assert_eq!(client.query_table_calls.load(Ordering::SeqCst), 1);
+
+        // Duration::MAX must not overflow or panic.
+        let fast_client = Arc::new(DelayedBatchNamespaceClient {
+            payload,
+            delay: None,
+            query_table_calls: AtomicUsize::new(0),
+        });
+        native_table.namespace_client = Some(fast_client.clone());
+        let max_opts = QueryExecutionOptions {
+            timeout: Some(std::time::Duration::MAX),
+            ..Default::default()
+        };
+        let batches = execute_query(
+            &native_table,
+            &AnyQuery::Query(QueryRequest::default()),
+            max_opts,
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 2);
+        assert_eq!(fast_client.query_table_calls.load(Ordering::SeqCst), 1);
     }
 }
