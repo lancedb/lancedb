@@ -3,6 +3,7 @@
 
 
 import binascii
+import collections.abc
 import functools
 import importlib
 import json
@@ -11,6 +12,7 @@ import os
 import pathlib
 import re
 import sys
+import typing
 import warnings
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -26,6 +28,7 @@ import pydantic
 
 from ._lancedb import validate_table_name as native_validate_table_name
 from .dependencies import _check_for_pandas, pandas as pd
+from .schema import type_contains_map
 
 
 def safe_import_adlfs():
@@ -588,12 +591,95 @@ def _(value: dict):
     )
 
 
+class _SqlMap(dict):
+    """A dict that value_to_sql writes as a map, not as a struct."""
+
+
+@value_to_sql.register(_SqlMap)
+def _(value: _SqlMap):
+    # https://datafusion.apache.org/user-guide/sql/scalar_functions.html#map
+    keys = value_to_sql(list(value.keys()))
+    values = value_to_sql(list(value.values()))
+    return f"map({keys}, {values})"
+
+
+def _mark_maps_by_annotation(annotation: Any, value: Any) -> Any:
+    """Wrap the dicts that a type annotation says are maps in _SqlMap.
+
+    value is a model dumped to plain Python, and annotation is the type it was
+    dumped from. Nested models, lists and map values are followed.
+    """
+    from .pydantic import _resolve_named_type, _unwrap_optional_annotation
+
+    annotation = _resolve_named_type(annotation)
+    inner = _unwrap_optional_annotation(annotation)
+    if inner is not None:
+        annotation = inner
+    if typing.get_origin(annotation) is typing.Annotated:
+        annotation = typing.get_args(annotation)[0]
+    origin = typing.get_origin(annotation)
+    args = typing.get_args(annotation)
+    if isinstance(value, dict):
+        if origin in (dict, collections.abc.Mapping):
+            item = args[1] if len(args) == 2 else Any
+            return _SqlMap(
+                {k: _mark_maps_by_annotation(item, v) for k, v in value.items()}
+            )
+        if isinstance(annotation, type) and issubclass(annotation, pydantic.BaseModel):
+            fields = {}
+            for name, info in annotation.model_fields.items():
+                for key in (name, info.alias, info.serialization_alias):
+                    if key:
+                        fields[key] = info.annotation
+            return {
+                k: _mark_maps_by_annotation(fields.get(k, Any), v)
+                for k, v in value.items()
+            }
+    elif isinstance(value, (list, tuple)) and origin in (
+        list,
+        tuple,
+        set,
+        frozenset,
+        collections.abc.Sequence,
+    ):
+        element = next((arg for arg in args if arg is not Ellipsis), Any)
+        return [_mark_maps_by_annotation(element, v) for v in value]
+    return value
+
+
+def mark_maps_by_type(value: Any, data_type: pa.DataType) -> Any:
+    """Wrap the dicts that sit at a map in data_type in _SqlMap.
+
+    A plain dict does not say whether it is a struct or a map, so the type of the
+    column it is written to does. Structs, lists and map values are followed to
+    any depth. Values that are not dicts or lists, such as models, are left alone.
+    """
+    if value is None or not type_contains_map(data_type):
+        return value
+    if pa.types.is_map(data_type):
+        if isinstance(value, dict):
+            return _SqlMap(
+                {k: mark_maps_by_type(v, data_type.item_type) for k, v in value.items()}
+            )
+    elif pa.types.is_struct(data_type):
+        if isinstance(value, dict):
+            types = {field.name: field.type for field in data_type}
+            return {
+                k: mark_maps_by_type(v, types[k]) if k in types else v
+                for k, v in value.items()
+            }
+    elif isinstance(value, (list, tuple)):
+        return [mark_maps_by_type(v, data_type.value_type) for v in value]
+    return value
+
+
 @value_to_sql.register(pydantic.BaseModel)
 def _(value: pydantic.BaseModel):
-    # A nested model is a struct, written the same way as in add().
+    # A nested model is a struct, written the same way as in add(). Its Dict[K, V]
+    # fields are maps, which the annotations tell, at any depth.
     from .pydantic import model_to_dict
 
-    return value_to_sql(model_to_dict(value))
+    return value_to_sql(_mark_maps_by_annotation(type(value), model_to_dict(value)))
 
 
 @value_to_sql.register(pa.Scalar)

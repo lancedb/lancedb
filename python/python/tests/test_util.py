@@ -8,7 +8,7 @@ import pathlib
 import sys
 from datetime import time, timedelta, timezone
 from decimal import Decimal, localcontext
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from lancedb.conftest import MockTextEmbeddingFunction
 from lancedb.embeddings.base import EmbeddingFunctionConfig
@@ -38,6 +38,7 @@ from lancedb.util import (
     inf_vector_column_query,
     infer_vector_column_name,
     join_uri,
+    mark_maps_by_type,
     value_to_sql,
 )
 from utils import exception_output
@@ -439,6 +440,42 @@ def test_value_to_sql_dict():
 
     # Empty dict
     assert value_to_sql({}) == "named_struct()"
+
+
+def test_value_to_sql_dict_fields_of_a_model_are_maps():
+    from pydantic import BaseModel
+
+    class Inner(BaseModel):
+        tags: Dict[str, int]
+
+    class Outer(BaseModel):
+        labels: Optional[Dict[str, str]] = None
+        inner: Inner
+        history: List[Dict[str, int]] = []
+        plain: int = 3
+
+    value = Outer(inner=Inner(tags={"a": 1}), history=[{"z": 9}, {}])
+
+    assert value_to_sql(value) == (
+        "named_struct('labels', NULL, 'inner', named_struct('tags', map(['a'], [1])), "
+        "'history', make_array(map(['z'], [9]), map([], [])), 'plain', 3)"
+    )
+
+
+def test_value_to_sql_map_of_a_column_type():
+    labels = pa.map_(pa.string(), pa.string())
+    column_type = pa.struct([("labels", labels), ("n", pa.int64())])
+
+    marked = mark_maps_by_type({"labels": {"k": "v"}, "n": 2}, column_type)
+
+    assert value_to_sql(marked) == "named_struct('labels', map(['k'], ['v']), 'n', 2)"
+    # Without the column type a dict is a struct.
+    assert value_to_sql({"labels": {"k": "v"}}) == (
+        "named_struct('labels', named_struct('k', 'v'))"
+    )
+    # Columns without a map are left as they are.
+    values = [0.1, 0.2]
+    assert mark_maps_by_type(values, pa.list_(pa.float32())) is values
 
 
 def test_value_to_sql_dict_key_escaping():

@@ -84,7 +84,6 @@ import pyarrow.dataset
 import pyarrow.compute as pc
 import pyarrow.fs as pa_fs
 import numpy as np
-import pydantic
 
 from .common import DATA, VEC, VECTOR_COLUMN_NAME
 from .embeddings import (
@@ -148,6 +147,7 @@ from .util import (
     get_uri_scheme,
     infer_vector_column_name,
     join_uri,
+    mark_maps_by_type,
     value_to_sql,
 )
 from .index import lang_mapping
@@ -935,20 +935,6 @@ def _set_map_columns(
             column = pa.array(column_values)
         table = table.set_column(table.schema.get_field_index(name), name, column)
     return table
-
-
-def _map_update_value(value: Any, target_type: pa.DataType) -> Any:
-    """Convert an update() value to the layout of a column that contains a map.
-
-    value_to_sql writes a plain dict as a struct, which cannot be assigned to a
-    map, so dicts are converted with the target type as add() does.
-    """
-    if value is None or isinstance(value, pa.Scalar):
-        return value
-    if isinstance(value, pydantic.BaseModel):
-        value = model_to_dict(value, by_alias=False)
-    value = _model_value_to_arrow_compatible(value)
-    return pa.array([value], type=_map_input_type(target_type, [value]))[0]
 
 
 def _rows_to_arrow(
@@ -11454,15 +11440,10 @@ class AsyncTable:
         # could load models even for updates that provide their own vectors.
         schema = await self.schema()
         if updates is not None:
-            map_types = {
-                field.name: field.type
-                for field in schema
-                if type_contains_map(field.type)
-            }
+            # A dict is a map or a struct depending on the column it is written to.
+            types = {field.name: field.type for field in schema}
             updates_sql = {
-                k: value_to_sql(
-                    _map_update_value(v, map_types[k]) if k in map_types else v
-                )
+                k: value_to_sql(mark_maps_by_type(v, types[k]) if k in types else v)
                 for k, v in updates.items()
             }
         column_pairs = _embedding_column_pairs(schema.metadata)
