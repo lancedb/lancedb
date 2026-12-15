@@ -7414,16 +7414,17 @@ def test_cross_branch_checkpoint_after_reopen_failure(tmp_path):
             ds.state_dict()
 
 
-@pytest.mark.parametrize("block_size", [None, 10])
+@pytest.mark.parametrize("block_size", [None, 5])
 def test_use_scalar_index_reaches_filtered_reads(tmp_path, monkeypatch, block_size):
     """use_scalar_index is passed to the read that evaluates the filter and
     leaves the selected rows unchanged."""
+    from lancedb.index import BTree
     from lancedb.permutation import PermutationBuilder
     from lancedb.query import LanceQueryBuilder
 
     db = lancedb.connect(tmp_path)
     table = db.create_table("data", pa.table({"id": list(range(NUM_ROWS))}))
-    table.create_scalar_index("id")
+    table.create_index("id", config=BTree())
 
     calls = []
     for cls in (LanceQueryBuilder, PermutationBuilder):

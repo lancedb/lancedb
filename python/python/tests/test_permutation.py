@@ -7,6 +7,7 @@ import pytest
 
 from lancedb import DBConnection, Session, Table, connect, connect_namespace
 from lancedb.background_loop import LOOP
+from lancedb.index import BTree
 from lancedb.permutation import (
     DEFAULT_BATCH_SIZE,
     Permutation,
@@ -2623,7 +2624,7 @@ def test_permutation_builder_use_scalar_index(mem_db):
     tbl = mem_db.create_table(
         "test_table", pa.table({"x": range(1000), "y": range(1000)})
     )
-    tbl.create_scalar_index("x")
+    tbl.create_index("x", config=BTree())
 
     def row_ids(builder):
         plan = builder.filter("x >= 250").execute().to_arrow()

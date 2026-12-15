@@ -6885,7 +6885,7 @@ SCALAR_INDEX_FILTER = "id >= 100 AND id < 150"
 
 def test_use_scalar_index_false_scans_filter(tmp_db):
     table = tmp_db.create_table("use_scalar_index", _scalar_index_test_data())
-    table.create_scalar_index("id")
+    table.create_index("id", config=BTree())
 
     default_plan = table.search().where(SCALAR_INDEX_FILTER).explain_plan(verbose=True)
     assert _plan_uses_scalar_index(default_plan), default_plan

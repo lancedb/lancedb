@@ -3643,9 +3643,10 @@ class LanceQueryBuilder(ABC):
         Examples
         --------
         >>> import lancedb
+        >>> from lancedb.index import BTree
         >>> db = lancedb.connect("memory://")
         >>> table = db.create_table("use_scalar_index", [{"id": i} for i in range(4)])
-        >>> table.create_scalar_index("id")
+        >>> table.create_index("id", config=BTree())
         >>> (
         ...     table.search()
         ...     .where("id >= 2")
