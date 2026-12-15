@@ -564,8 +564,11 @@ pub trait QueryBase {
     /// [`Reranker`] method. A vector query must produce one ranked list.
     /// Independent vector queries batched into one request are unsupported.
     /// Reranking a single list uses the requested projection, including row IDs
-    /// when selected. Use [`ExecutableQuery::execute`] to collect candidates
-    /// and apply the reranker.
+    /// when selected. When an `offset` is configured with a positive `limit`,
+    /// the candidate scan fetches `limit + offset` rows without an offset and
+    /// applies `offset` after reranking (with `limit == 0`, the zero-limit scan
+    /// behavior is preserved). Use [`ExecutableQuery::execute`] to collect
+    /// candidates and apply the reranker.
     ///
     /// ```
     /// use std::sync::Arc;
@@ -1617,16 +1620,14 @@ impl Query {
             reranker: self.request.reranker.as_deref()?,
             search: SingleSearch::FullText(self.request.full_text_search.as_ref()?),
             limit: self.request.limit,
+            offset: self.request.offset,
         })
     }
 
     fn candidate_request(&self) -> AnyQuery {
         let mut request = self.request.clone();
         if self.single_search_rerank().is_some() {
-            // The SDK reranks these candidates after backend dispatch. Rerankers
-            // can use input rank to compute relevance, so preserve it here.
-            request.ordered_results = true;
-            request.reranker = None;
+            prepare_single_search_rerank_candidates(&mut request, None, true);
         }
         AnyQuery::Query(request)
     }
@@ -1972,6 +1973,7 @@ impl VectorQuery {
             reranker: base.reranker.as_deref()?,
             search: SingleSearch::Vector,
             limit: Some(base.limit.unwrap_or(DEFAULT_TOP_K)),
+            offset: base.offset,
         })
     }
 
@@ -2623,10 +2625,34 @@ enum SingleSearch<'a> {
     FullText(&'a FullTextSearchQuery),
 }
 
+fn prepare_single_search_rerank_candidates(
+    request: &mut QueryRequest,
+    default_limit: Option<usize>,
+    clear_reranker: bool,
+) {
+    // The SDK reranks these candidates after backend dispatch. Rerankers
+    // can use input rank to compute relevance, so preserve it here.
+    request.ordered_results = true;
+    if clear_reranker {
+        request.reranker = None;
+    }
+    let effective_limit = request.limit.or(default_limit);
+    let offset = request.offset.unwrap_or(0);
+    if effective_limit != Some(0) {
+        request.offset = None;
+        if offset > 0
+            && let Some(limit) = effective_limit
+        {
+            request.limit = Some(limit.saturating_add(offset));
+        }
+    }
+}
+
 struct SingleSearchRerank<'a> {
     reranker: &'a dyn Reranker,
     search: SingleSearch<'a>,
     limit: Option<usize>,
+    offset: Option<usize>,
 }
 
 impl SingleSearchRerank<'_> {
@@ -2687,10 +2713,26 @@ impl SingleSearchRerank<'_> {
             results
                 .schema_metadata_mut()
                 .clone_from(output_schema.metadata());
-            if let Some(limit) = self.limit
-                && results.num_rows() > limit
-            {
-                results = results.slice(0, limit);
+            let offset = self.offset.unwrap_or(0);
+            let start = if self.limit == Some(0) {
+                0
+            } else {
+                offset.min(results.num_rows())
+            };
+            let len = match self.limit {
+                Some(limit) => (results.num_rows() - start).min(limit),
+                None => results.num_rows() - start,
+            };
+            if len == 0 {
+                results = RecordBatch::new_empty(results.schema());
+            } else if start > 0 || results.num_rows() > len {
+                if results.num_columns() == 0 {
+                    results = results.slice(start, len);
+                } else {
+                    results = crate::dataloader::permutation::sort::compact_batch_sliced(
+                        &results.slice(start, len),
+                    )?;
+                }
             }
             Ok(single_batch_stream(
                 results,
@@ -2753,8 +2795,14 @@ impl ExecutableQuery for VectorQuery {
         }
 
         if let Some(rerank) = self.single_search_rerank() {
-            let candidates =
-                self.inner_execute_with_options(options.without_output_batch_length_limit());
+            let mut candidate_query = self.clone();
+            prepare_single_search_rerank_candidates(
+                &mut candidate_query.request.base,
+                Some(DEFAULT_TOP_K),
+                false,
+            );
+            let candidates = candidate_query
+                .inner_execute_with_options(options.without_output_batch_length_limit());
             return rerank.execute(candidates, options).await;
         }
         self.inner_execute_with_options(options).await
@@ -7299,6 +7347,150 @@ mod tests {
         assert_eq!(
             actual["id"].as_primitive::<Int32Type>().values().as_ref(),
             &[5, 5]
+        );
+    }
+
+    #[derive(Debug, Default)]
+    struct ReverseOrderReranker {
+        seen_rows: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Reranker for ReverseOrderReranker {
+        async fn rerank_vector(
+            &self,
+            _query: &str,
+            vector_results: RecordBatch,
+        ) -> Result<RecordBatch> {
+            let n = vector_results.num_rows();
+            self.seen_rows
+                .store(n, std::sync::atomic::Ordering::Relaxed);
+            let indices = arrow_array::UInt32Array::from_iter_values((0..n as u32).rev());
+            let mut batch = arrow::compute::take_record_batch(&vector_results, &indices)?;
+            let scores = Float32Array::from_iter_values((0..n).map(|i| (n - i) as f32));
+            batch = batch.try_with_column(relevance_score_field(), Arc::new(scores))?;
+            Ok(batch)
+        }
+
+        async fn rerank_fts(&self, _query: &str, fts_results: RecordBatch) -> Result<RecordBatch> {
+            let n = fts_results.num_rows();
+            self.seen_rows
+                .store(n, std::sync::atomic::Ordering::Relaxed);
+            let indices = arrow_array::UInt32Array::from_iter_values((0..n as u32).rev());
+            let mut batch = arrow::compute::take_record_batch(&fts_results, &indices)?;
+            let scores = Float32Array::from_iter_values((0..n).map(|i| (n - i) as f32));
+            batch = batch.try_with_column(relevance_score_field(), Arc::new(scores))?;
+            Ok(batch)
+        }
+
+        async fn rerank_hybrid(
+            &self,
+            _query: &str,
+            _vector_results: RecordBatch,
+            _fts_results: RecordBatch,
+        ) -> Result<RecordBatch> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_single_search_rerank_applies_offset_after_rerank() {
+        let tmp_dir = tempdir().unwrap();
+        let conn = connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("text", DataType::Utf8, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    2,
+                ),
+                false,
+            ),
+        ]));
+        let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            vec![
+                Some(vec![Some(0.0), Some(0.0)]),
+                Some(vec![Some(1.0), Some(0.0)]),
+                Some(vec![Some(2.0), Some(0.0)]),
+                Some(vec![Some(3.0), Some(0.0)]),
+            ],
+            2,
+        );
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+                Arc::new(StringArray::from(vec![
+                    "apple apple apple apple",
+                    "apple apple apple",
+                    "apple apple",
+                    "apple",
+                ])),
+                Arc::new(vectors),
+            ],
+        )
+        .unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let reverse = Arc::new(ReverseOrderReranker::default());
+        let reranker: Arc<dyn Reranker> = reverse.clone();
+
+        // Vector search: top 3 candidates are [0, 1, 2], reversed to [2, 1, 0], then offset(1).limit(2) -> [1, 0].
+        let vec_batches = table
+            .query()
+            .nearest_to(&[0.0f32, 0.0])
+            .unwrap()
+            .limit(2)
+            .offset(1)
+            .rerank(reranker.clone())
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let vec_res = concat_batches(&vec_batches[0].schema(), &vec_batches).unwrap();
+        assert_eq!(
+            reverse.seen_rows.load(std::sync::atomic::Ordering::Relaxed),
+            3
+        );
+        assert_eq!(
+            vec_res["id"].as_primitive::<Int32Type>().values().as_ref(),
+            &[1, 0]
+        );
+
+        // FTS search: top 3 candidates are [0, 1, 2], reversed to [2, 1, 0], then offset(1).limit(2) -> [1, 0].
+        let fts_batches = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("apple".to_string()))
+            .limit(2)
+            .offset(1)
+            .rerank(reranker)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let fts_res = concat_batches(&fts_batches[0].schema(), &fts_batches).unwrap();
+        assert_eq!(
+            reverse.seen_rows.load(std::sync::atomic::Ordering::Relaxed),
+            3
+        );
+        assert_eq!(
+            fts_res["id"].as_primitive::<Int32Type>().values().as_ref(),
+            &[1, 0]
         );
     }
 }
