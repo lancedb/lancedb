@@ -491,6 +491,28 @@ def test_append_embeds_null_rows_next_to_wrong_width_vectors(
     assert table.to_arrow().to_pylist() == expected
 
 
+@pytest.mark.parametrize(
+    "on_bad_vectors,expected",
+    [
+        ("drop", [[1.0, 6.0]]),
+        ("fill", [[0.0, 0.0], [1.0, 6.0]]),
+        ("null", [None, [1.0, 6.0]]),
+    ],
+)
+def test_append_embeds_null_rows_next_to_empty_vectors(
+    tmp_db, overwrite_embedder, on_bad_vectors, expected
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = tmp_db.create_table("docs", schema=schema)
+
+    table.add(
+        [{"text": "first", "vector": []}, {"text": "second", "vector": None}],
+        on_bad_vectors=on_bad_vectors,
+    )
+
+    assert table.to_arrow()["vector"].to_pylist() == expected
+
+
 def test_inferred_integer_vectors_reject_fractional_embeddings(
     tmp_db, overwrite_embedder
 ):
