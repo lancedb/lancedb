@@ -2449,7 +2449,11 @@ export class LocalTable extends Table {
     column: string,
     options?: FunctionProvenanceOptions,
   ): Promise<FunctionProvenance> {
-    validateNonNegativeInteger(options?.limit, "limit");
+    if (options && "limit" in options) {
+      throw new Error(
+        "functionProvenance no longer accepts limit. Use rowIds instead.",
+      );
+    }
     return this.inner.functionProvenance(column, options);
   }
 

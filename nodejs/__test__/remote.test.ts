@@ -1645,6 +1645,10 @@ describe("remote connection", () => {
         await expect(
           table.quarantineFailed("embedding", { quarantined: false }),
         ).resolves.toBe(2);
+        const legacy = { version: 8n, limit: 1 };
+        await expect(
+          table.functionProvenance("embedding", legacy),
+        ).rejects.toThrow("Use rowIds");
         const provenance = await table.functionProvenance("embedding", {
           version: 8n,
           rowIds: [stableId],
