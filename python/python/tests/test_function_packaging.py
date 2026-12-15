@@ -1491,6 +1491,71 @@ def test_module_entry_runs_authored_decorator_and_preserves_traceback(helper_pac
         function(score)
 
 
+def test_module_entry_keeps_callable_decorator_state_private(helper_package):
+    package = helper_package(
+        "fx_decorated",
+        {
+            "__init__.py": """
+        from functools import update_wrapper
+
+        class Increment:
+            def __init__(self, fn):
+                self._function = fn
+                update_wrapper(self, fn)
+
+            def __call__(self, value):
+                return self._function(value) + 1
+
+        @Increment
+        def score(value: int) -> int:
+            return 2 * value
+        """
+        },
+    )
+    fn = FunctionDefinition.from_module(package.score, code=[package])
+    assert fn(2) == 5
+    result = fn.dry_run(module_batch([2]))
+    assert result.values is not None, result
+    assert result.values.to_pylist() == [5]
+
+
+def test_module_entry_resolves_array_alias_in_wrapped_module(helper_package):
+    package = helper_package(
+        "fx_arrays",
+        {
+            "decorators.py": """
+        from functools import update_wrapper
+
+        class Forward:
+            def __init__(self, fn):
+                update_wrapper(self, fn)
+
+            def __call__(self, value):
+                return self.__wrapped__(value)
+        """,
+            "__init__.py": """
+        from __future__ import annotations
+        from pyarrow import Array as Values
+        from .decorators import Forward
+
+        @Forward
+        def score(value: Values) -> Values:
+            return value.slice(0)
+        """,
+        },
+    )
+    batch = module_batch([2, 7])
+    fn = FunctionDefinition.from_module(
+        package.score,
+        code=[package],
+        input_schema=batch.schema,
+        output_schema=pa.int64(),
+    )
+    result = fn.dry_run(batch)
+    assert result.values is not None, result
+    assert result.values.to_pylist() == [2, 7]
+
+
 def test_module_entry_requires_object_identity_or_explicit_export(helper_package):
     module = helper_package(
         "fx_exports",

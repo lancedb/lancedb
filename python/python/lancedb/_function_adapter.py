@@ -463,9 +463,11 @@ def _annotation_is(annotation, target):
 
 
 def _annotation_target(callable_obj):
-    target = callable_obj
+    # Match inspect.signature's choice of the wrapped function before
+    # falling back to the callable instance's __call__ method.
+    target = inspect.unwrap(callable_obj)
     while isinstance(target, functools.partial):
-        target = target.func
+        target = inspect.unwrap(target.func)
     if not inspect.isfunction(target) and not inspect.ismethod(target):
         target = target.__call__
     return inspect.unwrap(target)

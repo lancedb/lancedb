@@ -4012,11 +4012,10 @@ class FunctionDefinition:
             result_stability=result_stability,
             models=tuple(models),
         )
-        # A class's own __dict__ holds its methods; copying it would shadow
-        # this wrapper's attributes.
-        functools.update_wrapper(
-            self, function, updated=() if is_class else functools.WRAPPER_UPDATES
-        )
+        # Module exports can carry decorator state such as _function or
+        # _request. Keep that state on the callable the worker imports.
+        updates = () if is_class or entry is not None else functools.WRAPPER_UPDATES
+        functools.update_wrapper(self, function, updated=updates)
 
     @property
     def registration_request(self) -> FunctionRegistrationRequest:
