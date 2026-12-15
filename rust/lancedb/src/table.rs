@@ -3010,21 +3010,20 @@ impl Table {
             .await
     }
 
-    /// Read the producing Function version and job for each returned row.
-    /// Inspect `truncated` before treating this as a complete snapshot.
-    /// Requires Enterprise workflow version 1 or later.
+    /// Look up the producer of each stored Function value in LanceDB Enterprise.
+    /// Requires stable row IDs. A missing row and a live row without producer
+    /// evidence have distinct outcomes. An unfiltered read of more than 100,000
+    /// live rows fails. Supply individual IDs for larger tables.
     ///
     /// ```
     /// # use lancedb::Table;
     /// use lancedb::function::FunctionProvenanceOptions;
     /// # async fn provenance(table: &Table) -> lancedb::Result<()> {
     /// let values = table.function_provenance(
-    ///     "embedding", FunctionProvenanceOptions::default(),
+    ///     "embedding", FunctionProvenanceOptions { version: Some(42), row_ids: Some(vec![7, 8]) },
     /// ).await?;
-    /// if !values.truncated {
-    ///     for value in values.records {
-    ///         println!("{:?}: {}", value.row_id, value.function_version);
-    ///     }
+    /// for value in values.records {
+    ///     println!("{} {:?}", value.row_id, value.attribution);
     /// }
     /// # Ok(())
     /// # }

@@ -1304,9 +1304,9 @@ export abstract class Table {
   }
 
   /**
-   * Read the producing Function version and job for each returned value.
-   * Check `truncated` before treating the result as a complete listing.
-   * Requires LanceDB Enterprise Function failure workflow version 1 or later.
+   * Look up stored Function values in LanceDB Enterprise by stable row ID.
+   * For example, use `table.functionProvenance("embedding", { rowIds: [7n] })`.
+   * Omitting IDs selects all live rows. Requests over 100,000 rows fail.
    */
   async functionProvenance(
     _column: string,

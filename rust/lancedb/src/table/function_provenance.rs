@@ -50,9 +50,12 @@ pub enum Attribution {
     RowNotFound,
 }
 
-/// The answer for one stable row ID.
+/// The answer for one stable row ID. IDs travel as decimal strings so JSON
+/// clients can represent the full unsigned 64-bit range.
+#[serde_with::serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
+    #[serde_as(as = "serde_with::DisplayFromStr")]
     pub row_id: u64,
     #[serde(flatten)]
     pub attribution: Attribution,

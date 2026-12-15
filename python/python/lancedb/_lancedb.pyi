@@ -1044,8 +1044,8 @@ class Table:
         self,
         column: str,
         *,
-        limit: Optional[int] = None,
         version: Optional[int] = None,
+        row_ids: Optional[Sequence[int]] = None,
     ) -> str: ...
     async def column_statuses(
         self, column: Optional[str] = None
