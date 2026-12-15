@@ -432,6 +432,101 @@ def test_overwrite_fills_null_vectors_with_fractional_embeddings(
     assert table.schema.metadata == schema.metadata
 
 
+@pytest.mark.parametrize("write", ["add", "merge_insert"])
+def test_append_fills_null_vectors_next_to_provided_ones(
+    tmp_db, overwrite_embedder, write
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = tmp_db.create_table("docs", schema=schema)
+    rows = [{"text": "first", "vector": [6.0, 7.0]}, {"text": "second", "vector": None}]
+
+    if write == "add":
+        table.add(rows)
+    else:
+        table.merge_insert("text").when_not_matched_insert_all().execute(rows)
+
+    result = table.to_arrow().sort_by("text")
+    assert result["vector"].to_pylist() == [[6.0, 7.0], [1.0, 6.0]]
+
+
+@pytest.mark.asyncio
+async def test_async_append_fills_null_vectors_next_to_provided_ones(
+    tmp_db_async, overwrite_embedder
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = await tmp_db_async.create_table("docs", schema=schema)
+
+    await table.add(
+        [{"text": "first", "vector": [6.0, 7.0]}, {"text": "second", "vector": None}]
+    )
+
+    assert (await table.to_arrow())["vector"].to_pylist() == [[6.0, 7.0], [1.0, 6.0]]
+
+
+@pytest.mark.parametrize(
+    "on_bad_vectors,expected",
+    [
+        ("drop", [{"text": "second", "vector": [1.0, 6.0]}]),
+        (
+            "fill",
+            [
+                {"text": "first", "vector": [6.0, 7.0]},
+                {"text": "second", "vector": [1.0, 6.0]},
+            ],
+        ),
+    ],
+)
+def test_append_embeds_null_rows_next_to_wrong_width_vectors(
+    tmp_db, overwrite_embedder, on_bad_vectors, expected
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = tmp_db.create_table("docs", schema=schema)
+    vectors = pa.array([[6.0, 7.0, 8.0], None], type=pa.list_(pa.float32(), 3))
+
+    table.add(
+        pa.table({"text": ["first", "second"], "vector": vectors}),
+        on_bad_vectors=on_bad_vectors,
+    )
+
+    assert table.to_arrow().to_pylist() == expected
+
+
+@pytest.mark.parametrize(
+    "on_bad_vectors,expected",
+    [
+        ("drop", [[1.0, 6.0]]),
+        ("fill", [[0.0, 0.0], [1.0, 6.0]]),
+        ("null", [None, [1.0, 6.0]]),
+    ],
+)
+def test_append_embeds_null_rows_next_to_empty_vectors(
+    tmp_db, overwrite_embedder, on_bad_vectors, expected
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = tmp_db.create_table("docs", schema=schema)
+
+    table.add(
+        [{"text": "first", "vector": []}, {"text": "second", "vector": None}],
+        on_bad_vectors=on_bad_vectors,
+    )
+
+    assert table.to_arrow()["vector"].to_pylist() == expected
+
+
+def test_inferred_integer_vectors_reject_fractional_embeddings(
+    tmp_db, overwrite_embedder
+):
+    config = EmbeddingFunctionConfig(
+        source_column="text",
+        vector_column="vector",
+        function=overwrite_embedder.create(value=0.25),
+    )
+    rows = [{"text": "manual", "vector": [300, 400]}, {"text": "new", "vector": None}]
+
+    with pytest.raises(pa.ArrowInvalid, match="truncated"):
+        tmp_db.create_table("docs", rows, embedding_functions=[config])
+
+
 @pytest.mark.parametrize(
     "target_scalar,input_scalar",
     [
@@ -990,6 +1085,25 @@ def test_instructor_accepts_instruction_text_pairs(monkeypatch):
         (["bb"], "Represent the document: "),
     ]
     assert embeddings == [[1.0], [2.0], [3.0]]
+
+
+def test_instructor_skips_null_source_texts(monkeypatch):
+    instructor = _fake_instructor(monkeypatch)
+
+    embeddings = instructor.compute_source_embeddings(
+        pa.array([" first", None, "second "])
+    )
+
+    assert instructor.get_model().calls == [
+        (["first", "second"], "Represent the document: "),
+    ]
+    assert embeddings == [[5.0], None, [6.0]]
+
+    all_null = instructor.compute_source_embeddings(
+        pa.array([None, None], type=pa.string())
+    )
+    assert all_null == [None, None]
+    assert len(instructor.get_model().calls) == 1
 
 
 def test_embedding_function_variables():

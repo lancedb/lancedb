@@ -252,6 +252,10 @@ fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
         return true;
     }
 
+    if exceeds_namespace_i32_bounds(query) {
+        return true;
+    }
+
     matches!(
         query,
         AnyQuery::Query(query)
@@ -263,6 +267,36 @@ fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
                 || vector_query.search_effort.is_some()
                 || vector_query.query_parallelism.is_some()
     )
+}
+
+fn exceeds_namespace_i32_bounds(query: &AnyQuery) -> bool {
+    let base = query.base();
+    if base.limit.is_some_and(|v| i32::try_from(v).is_err())
+        || base.offset.is_some_and(|v| i32::try_from(v).is_err())
+    {
+        return true;
+    }
+    matches!(
+        query,
+        AnyQuery::VectorQuery(vq)
+            if vq.nprobes.is_some_and(|v| i32::try_from(v).is_err())
+                || vq.minimum_nprobes.is_some_and(|v| i32::try_from(v).is_err())
+                || vq.maximum_nprobes.is_some_and(|v| i32::try_from(v).is_err())
+                || vq.ef.is_some_and(|v| i32::try_from(v).is_err())
+                || vq.refine_factor.is_some_and(|v| i32::try_from(v).is_err())
+    )
+}
+
+fn to_namespace_i32<T: TryInto<i32> + std::fmt::Display + Copy>(
+    field: &str,
+    value: T,
+) -> Result<i32> {
+    value.try_into().map_err(|_| Error::NotSupported {
+        message: format!(
+            "namespace QueryTable does not support {field} ({value}) above {}; execute the query locally",
+            i32::MAX
+        ),
+    })
 }
 
 /// Returns whether an Embedded SQL filter needs cross-table eligibility resolution.
@@ -1052,7 +1086,7 @@ pub(crate) async fn execute_with_metadata(
         .then(|| {
             options
                 .timeout
-                .map(|timeout| tokio::time::Instant::now() + timeout)
+                .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout))
         })
         .flatten();
 
@@ -1551,8 +1585,19 @@ async fn execute_namespace_query(
     table: &NativeTable,
     namespace_client: Arc<dyn LanceNamespace>,
     query: &AnyQuery,
-    _options: QueryExecutionOptions,
+    options: QueryExecutionOptions,
 ) -> Result<DatasetRecordBatchStream> {
+    if let Some(timeout) = options.timeout
+        && timeout.is_zero()
+    {
+        return Err(Error::Timeout {
+            message: format!("Query timeout after {} ms", timeout.as_millis()),
+        });
+    }
+    let deadline = options
+        .timeout
+        .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
+
     // Build table_id from namespace + table name
     let mut table_id = table.namespace.clone();
     table_id.push(table.name.clone());
@@ -1563,15 +1608,34 @@ async fn execute_namespace_query(
     ns_request.id = Some(table_id);
 
     // Call the namespace query_table API
-    let response_bytes = namespace_client
-        .query_table(ns_request)
-        .await
-        .map_err(|e| Error::Runtime {
-            message: format!("Failed to execute server-side query: {}", e),
-        })?;
+    let query_fut = namespace_client.query_table(ns_request);
+    let response_bytes = match (options.timeout, deadline) {
+        (Some(timeout), Some(deadline_instant)) => {
+            tokio::time::timeout_at(deadline_instant, query_fut)
+                .await
+                .map_err(|_| Error::Timeout {
+                    message: format!("Query timeout after {} ms", timeout.as_millis()),
+                })?
+        }
+        _ => query_fut.await,
+    }
+    .map_err(|e| Error::Runtime {
+        message: format!("Failed to execute server-side query: {}", e),
+    })?;
 
-    // Parse the Arrow IPC response into a RecordBatchStream
-    parse_arrow_ipc_response(response_bytes).await
+    // Parse the Arrow IPC response and enforce execution options.
+    let inner = parse_arrow_ipc_stream(response_bytes)?;
+    let inner = MaxBatchLengthStream::new_boxed(inner, options.max_batch_length as usize);
+    let inner = match (options.timeout, deadline) {
+        (Some(timeout), Some(deadline_instant)) => Box::pin(TimeoutStream::with_deadline(
+            inner,
+            timeout,
+            deadline_instant,
+        )),
+        (Some(timeout), None) => TimeoutStream::new_boxed(inner, timeout),
+        (None, _) => inner,
+    };
+    Ok(DatasetRecordBatchStream::new(inner))
 }
 
 fn unsupported_namespace_fts_feature(query: &FtsQuery) -> Option<&'static str> {
@@ -1744,18 +1808,34 @@ fn convert_to_namespace_query(query: &AnyQuery) -> Result<NsQueryTableRequest> {
 
             Ok(NsQueryTableRequest {
                 id: None, // Will be set in namespace_query
-                k: vq.base.limit.unwrap_or(10) as i32,
+                k: to_namespace_i32("limit", vq.base.limit.unwrap_or(10))?,
                 vector: Box::new(vector),
                 vector_column: vq.column.clone(),
                 filter,
                 columns,
-                offset: vq.base.offset.map(|o| o as i32),
+                offset: vq
+                    .base
+                    .offset
+                    .map(|o| to_namespace_i32("offset", o))
+                    .transpose()?,
                 distance_type: vq.distance_type.map(|dt| dt.to_string()),
-                nprobes: vq.nprobes.map(|nprobes| nprobes as i32),
-                minimum_nprobes: vq.minimum_nprobes.map(|nprobes| nprobes as i32),
-                maximum_nprobes: vq.maximum_nprobes.map(|nprobes| nprobes as i32),
-                ef: vq.ef.map(|e| e as i32),
-                refine_factor: vq.refine_factor.map(|r| r as i32),
+                nprobes: vq
+                    .nprobes
+                    .map(|nprobes| to_namespace_i32("nprobes", nprobes))
+                    .transpose()?,
+                minimum_nprobes: vq
+                    .minimum_nprobes
+                    .map(|nprobes| to_namespace_i32("minimum_nprobes", nprobes))
+                    .transpose()?,
+                maximum_nprobes: vq
+                    .maximum_nprobes
+                    .map(|nprobes| to_namespace_i32("maximum_nprobes", nprobes))
+                    .transpose()?,
+                ef: vq.ef.map(|e| to_namespace_i32("ef", e)).transpose()?,
+                refine_factor: vq
+                    .refine_factor
+                    .map(|r| to_namespace_i32("refine_factor", r))
+                    .transpose()?,
                 lower_bound: vq.lower_bound,
                 upper_bound: vq.upper_bound,
                 prefilter: Some(vq.base.prefilter),
@@ -1776,7 +1856,7 @@ fn convert_to_namespace_query(query: &AnyQuery) -> Result<NsQueryTableRequest> {
             }
 
             let k = match q.limit {
-                Some(limit) => limit as i32,
+                Some(limit) => to_namespace_i32("limit", limit)?,
                 None => i32::MAX,
             };
 
@@ -1828,7 +1908,10 @@ fn convert_to_namespace_query(query: &AnyQuery) -> Result<NsQueryTableRequest> {
                 columns,
                 prefilter: Some(q.prefilter),
                 fast_search: q.fast_search_override(),
-                offset: q.offset.map(|o| o as i32),
+                offset: q
+                    .offset
+                    .map(|o| to_namespace_i32("offset", o))
+                    .transpose()?,
                 vector_column: None, // No vector column for plain queries
                 with_row_id: Some(q.with_row_id),
                 bypass_vector_index: Some(true), // No vector index for plain queries
@@ -1920,7 +2003,9 @@ const ARROW_IPC_FILE_MAGIC: &[u8] = b"ARROW1";
 /// format. REST/phalanx returns the file format (it begins with the `ARROW1`
 /// magic); reading that with a `StreamReader` fails with "failed to fill whole
 /// buffer". Detect the magic and pick the matching reader so both are handled.
-async fn parse_arrow_ipc_response(bytes: bytes::Bytes) -> Result<DatasetRecordBatchStream> {
+fn parse_arrow_ipc_stream(
+    bytes: bytes::Bytes,
+) -> Result<datafusion_execution::SendableRecordBatchStream> {
     use arrow_ipc::reader::{FileReader, StreamReader};
     use std::io::Cursor;
 
@@ -1953,10 +2038,16 @@ async fn parse_arrow_ipc_response(bytes: bytes::Bytes) -> Result<DatasetRecordBa
 
     // Create a stream from the batches
     let stream = futures::stream::iter(batches.into_iter().map(Ok));
-    let record_batch_stream =
-        Box::pin(datafusion_physical_plan::stream::RecordBatchStreamAdapter::new(schema, stream));
+    Ok(Box::pin(
+        datafusion_physical_plan::stream::RecordBatchStreamAdapter::new(schema, stream),
+    ))
+}
 
-    Ok(DatasetRecordBatchStream::new(record_batch_stream))
+#[cfg(test)]
+async fn parse_arrow_ipc_response(bytes: bytes::Bytes) -> Result<DatasetRecordBatchStream> {
+    Ok(DatasetRecordBatchStream::new(parse_arrow_ipc_stream(
+        bytes,
+    )?))
 }
 
 #[cfg(test)]
@@ -3368,6 +3459,239 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn test_convert_to_namespace_query_rejects_i32_overflow() {
+        let too_large_usize = (i32::MAX as usize) + 1;
+        let too_large_u32 = (i32::MAX as u32) + 1;
+        let query_vector = Arc::new(Float32Array::from(vec![1.0, 2.0])) as ArrayRef;
+
+        // Boundary value i32::MAX fits cleanly in both plain and vector requests.
+        let max_plain = convert_to_namespace_query(&AnyQuery::Query(QueryRequest {
+            limit: Some(i32::MAX as usize),
+            offset: Some(i32::MAX as usize),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(max_plain.k, i32::MAX);
+        assert_eq!(max_plain.offset, Some(i32::MAX));
+
+        let max_vector = convert_to_namespace_query(&AnyQuery::VectorQuery(VectorQueryRequest {
+            base: QueryRequest {
+                limit: Some(i32::MAX as usize),
+                offset: Some(i32::MAX as usize),
+                ..Default::default()
+            },
+            query_vector: vec![query_vector.clone()],
+            nprobes: Some(i32::MAX as usize),
+            minimum_nprobes: Some(i32::MAX as usize),
+            maximum_nprobes: Some(i32::MAX as usize),
+            ef: Some(i32::MAX as usize),
+            refine_factor: Some(i32::MAX as u32),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(max_vector.k, i32::MAX);
+        assert_eq!(max_vector.offset, Some(i32::MAX));
+        assert_eq!(max_vector.nprobes, Some(i32::MAX));
+        assert_eq!(max_vector.minimum_nprobes, Some(i32::MAX));
+        assert_eq!(max_vector.maximum_nprobes, Some(i32::MAX));
+        assert_eq!(max_vector.ef, Some(i32::MAX));
+        assert_eq!(max_vector.refine_factor, Some(i32::MAX));
+
+        // Values above i32::MAX must not silently wrap/truncate to negative or small i32s.
+        let cases: Vec<(&str, AnyQuery)> = vec![
+            (
+                "limit",
+                AnyQuery::Query(QueryRequest {
+                    limit: Some(too_large_usize),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "offset",
+                AnyQuery::Query(QueryRequest {
+                    offset: Some(too_large_usize),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "limit",
+                AnyQuery::VectorQuery(VectorQueryRequest {
+                    base: QueryRequest {
+                        limit: Some(too_large_usize),
+                        ..Default::default()
+                    },
+                    query_vector: vec![query_vector.clone()],
+                    ..Default::default()
+                }),
+            ),
+            (
+                "offset",
+                AnyQuery::VectorQuery(VectorQueryRequest {
+                    base: QueryRequest {
+                        offset: Some(too_large_usize),
+                        ..Default::default()
+                    },
+                    query_vector: vec![query_vector.clone()],
+                    ..Default::default()
+                }),
+            ),
+            (
+                "nprobes",
+                AnyQuery::VectorQuery(VectorQueryRequest {
+                    query_vector: vec![query_vector.clone()],
+                    nprobes: Some(too_large_usize),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "minimum_nprobes",
+                AnyQuery::VectorQuery(VectorQueryRequest {
+                    query_vector: vec![query_vector.clone()],
+                    minimum_nprobes: Some(too_large_usize),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "maximum_nprobes",
+                AnyQuery::VectorQuery(VectorQueryRequest {
+                    query_vector: vec![query_vector.clone()],
+                    maximum_nprobes: Some(too_large_usize),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "ef",
+                AnyQuery::VectorQuery(VectorQueryRequest {
+                    query_vector: vec![query_vector.clone()],
+                    ef: Some(too_large_usize),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "refine_factor",
+                AnyQuery::VectorQuery(VectorQueryRequest {
+                    query_vector: vec![query_vector],
+                    refine_factor: Some(too_large_u32),
+                    ..Default::default()
+                }),
+            ),
+        ];
+
+        for (field, query) in cases {
+            assert!(
+                requires_local_namespace_execution(&query),
+                "expected local fallback for overflowing {field}"
+            );
+            let err = convert_to_namespace_query(&query)
+                .expect_err(&format!("overflowing {field} must be rejected"));
+            assert!(
+                matches!(err, Error::NotSupported { .. }),
+                "expected NotSupported for {field}, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains(field),
+                "error for {field} should mention field name: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_namespace_query_falls_back_locally_when_bounds_exceed_i32() {
+        use crate::connect;
+        use arrow_array::{FixedSizeListArray, Float32Array, Int32Array, RecordBatch};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                false,
+            ),
+        ]));
+        let vectors = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            2,
+            Arc::new(Float32Array::from(vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0])),
+            None,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3])), Arc::new(vectors)],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("test_namespace_i32_overflow_fallback", vec![batch])
+            .execute()
+            .await
+            .unwrap();
+        let mut native_table = table.as_native().unwrap().clone();
+        let namespace_client = Arc::new(CountingNamespaceClient::default());
+        native_table.namespace_client = Some(namespace_client.clone());
+        native_table
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+
+        let too_large_usize = (i32::MAX as usize) + 1;
+        let limit_query = AnyQuery::Query(QueryRequest {
+            limit: Some(too_large_usize),
+            ..Default::default()
+        });
+        let batches = execute_query(
+            &native_table,
+            &limit_query,
+            QueryExecutionOptions::default(),
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 3);
+        assert_eq!(namespace_client.query_table_calls.load(Ordering::SeqCst), 0);
+
+        let offset_query = AnyQuery::Query(QueryRequest {
+            offset: Some(too_large_usize),
+            ..Default::default()
+        });
+        let batches = execute_query(
+            &native_table,
+            &offset_query,
+            QueryExecutionOptions::default(),
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 0);
+        assert_eq!(namespace_client.query_table_calls.load(Ordering::SeqCst), 0);
+
+        let vector_query = AnyQuery::VectorQuery(VectorQueryRequest {
+            query_vector: vec![Arc::new(Float32Array::from(vec![1.0, 0.0])) as ArrayRef],
+            refine_factor: Some((i32::MAX as u32) + 1),
+            ..Default::default()
+        });
+        let batches = execute_query(
+            &native_table,
+            &vector_query,
+            QueryExecutionOptions::default(),
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 3);
+        assert_eq!(namespace_client.query_table_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -6286,5 +6610,205 @@ mod tests {
         let err = array_to_f32_vec(&fsl_with_null)
             .expect_err("expected null FixedSizeListArray element to fail");
         assert!(matches!(err, Error::InvalidInput { ref message } if message.contains("null")));
+    }
+
+    #[derive(Debug)]
+    struct DelayedBatchNamespaceClient {
+        payload: bytes::Bytes,
+        delay: Option<std::time::Duration>,
+        query_table_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LanceNamespace for DelayedBatchNamespaceClient {
+        fn namespace_id(&self) -> String {
+            "delayed-batch".to_string()
+        }
+
+        async fn query_table(&self, _request: NsQueryTableRequest) -> lance::Result<bytes::Bytes> {
+            self.query_table_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(delay) = self.delay {
+                tokio::time::sleep(delay).await;
+            }
+            Ok(self.payload.clone())
+        }
+    }
+
+    fn ipc_stream_bytes(batch: &RecordBatch) -> bytes::Bytes {
+        let mut buf = Vec::new();
+        {
+            let mut writer =
+                arrow_ipc::writer::StreamWriter::try_new(&mut buf, batch.schema_ref()).unwrap();
+            writer.write(batch).unwrap();
+            writer.finish().unwrap();
+        }
+        bytes::Bytes::from(buf)
+    }
+
+    #[tokio::test]
+    async fn test_execute_namespace_query_honors_max_batch_length() {
+        let db = crate::connect("memory://").execute().await.unwrap();
+        let batch = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5])) as ArrayRef,
+        )])
+        .unwrap();
+        let payload = ipc_stream_bytes(&batch);
+        let table = db
+            .create_table("ns_max_batch_length", batch)
+            .execute()
+            .await
+            .unwrap();
+        let client = Arc::new(DelayedBatchNamespaceClient {
+            payload,
+            delay: None,
+            query_table_calls: AtomicUsize::new(0),
+        });
+        let mut native_table = table.as_native().unwrap().clone();
+        native_table.namespace_client = Some(client.clone());
+        native_table
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+
+        let options = QueryExecutionOptions {
+            max_batch_length: 2,
+            ..Default::default()
+        };
+        let stream = execute_query(
+            &native_table,
+            &AnyQuery::Query(QueryRequest::default()),
+            options,
+        )
+        .await
+        .unwrap();
+        let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+        let row_counts: Vec<usize> = batches.iter().map(|b| b.num_rows()).collect();
+        assert_eq!(row_counts, vec![2, 2, 1]);
+        assert_eq!(client.query_table_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_execute_namespace_query_honors_timeout() {
+        let db = crate::connect("memory://").execute().await.unwrap();
+        let batch = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+        )])
+        .unwrap();
+        let payload = ipc_stream_bytes(&batch);
+        let table = db
+            .create_table("ns_timeout", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let client = Arc::new(DelayedBatchNamespaceClient {
+            payload: payload.clone(),
+            delay: Some(std::time::Duration::from_millis(250)),
+            query_table_calls: AtomicUsize::new(0),
+        });
+        let mut native_table = table.as_native().unwrap().clone();
+        native_table.namespace_client = Some(client.clone());
+        native_table
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+
+        // Zero timeout must fail immediately without issuing a namespace RPC.
+        let zero_opts = QueryExecutionOptions {
+            timeout: Some(std::time::Duration::ZERO),
+            ..Default::default()
+        };
+        let err = match execute_query(
+            &native_table,
+            &AnyQuery::Query(QueryRequest::default()),
+            zero_opts,
+        )
+        .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("expected zero timeout to fail"),
+        };
+        assert!(
+            matches!(err, Error::Timeout { .. }),
+            "expected Error::Timeout for zero timeout, got {err:?}"
+        );
+        assert_eq!(client.query_table_calls.load(Ordering::SeqCst), 0);
+
+        // Short timeout must abort a slow namespace query_table call.
+        let short_opts = QueryExecutionOptions {
+            timeout: Some(std::time::Duration::from_millis(30)),
+            ..Default::default()
+        };
+        let err = match execute_query(
+            &native_table,
+            &AnyQuery::Query(QueryRequest::default()),
+            short_opts,
+        )
+        .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("expected short timeout to abort slow namespace query"),
+        };
+        assert!(
+            matches!(err, Error::Timeout { .. }),
+            "expected Error::Timeout for slow namespace query, got {err:?}"
+        );
+        assert_eq!(client.query_table_calls.load(Ordering::SeqCst), 1);
+
+        // Duration::MAX must not overflow or panic.
+        let fast_client = Arc::new(DelayedBatchNamespaceClient {
+            payload,
+            delay: None,
+            query_table_calls: AtomicUsize::new(0),
+        });
+        native_table.namespace_client = Some(fast_client.clone());
+        let max_opts = QueryExecutionOptions {
+            timeout: Some(std::time::Duration::MAX),
+            ..Default::default()
+        };
+        let batches = execute_query(
+            &native_table,
+            &AnyQuery::Query(QueryRequest::default()),
+            max_opts,
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 2);
+        assert_eq!(fast_client.query_table_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn paginated_query_duration_max_timeout_does_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2, 3]))]).unwrap();
+        let table = db.create_table("items", batch).execute().await.unwrap();
+
+        let options = QueryExecutionOptions {
+            timeout: Some(std::time::Duration::MAX),
+            ..Default::default()
+        };
+
+        let mut result = table
+            .query()
+            .paginate(2)
+            .execute_with_metadata(options, crate::query::MetadataRequest::default())
+            .await
+            .unwrap();
+        let mut total_rows = 0;
+        while let Some(batch) = result.try_next().await.unwrap() {
+            total_rows += batch.num_rows();
+        }
+        assert_eq!(total_rows, 2);
+        assert!(result.metadata().unwrap().next_page_token.is_some());
     }
 }

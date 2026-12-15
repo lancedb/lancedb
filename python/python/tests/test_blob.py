@@ -949,13 +949,13 @@ def test_to_batches_blob_modes(tmp_path, monkeypatch, blob_mode, with_row_id):
     if with_row_id is not None:
         query.with_row_id(with_row_id)
     fetched = []
-    fetch_blobs = table.fetch_blobs
+    fetch_blobs = type(table).fetch_blobs
 
-    def fetch(column, row_ids):
+    def fetch(handle, column, row_ids):
         fetched.append(row_ids)
-        return fetch_blobs(column, row_ids)
+        return fetch_blobs(handle, column, row_ids)
 
-    monkeypatch.setattr(table, "fetch_blobs", fetch)
+    monkeypatch.setattr(type(table), "fetch_blobs", fetch)
     reader = query.to_batches(batch_size=1, blob_mode=blob_mode)
     assert fetched == []
     first = reader.read_next_batch()
@@ -2286,6 +2286,16 @@ def test_legacy_v1_query_omits_auto_row_id():
     assert "_rowid" not in hits.column_names
 
 
+def test_legacy_blob_batches_fetch_at_query_snapshot():
+    table = _legacy_v1_table("legacy_batches")
+    old_version = table.version
+    table.add([{"id": 2, "legacy": b"new"}])
+    reader = table.search().where("id = 2").to_batches(blob_mode="bytes")
+
+    table.checkout(old_version)
+    assert reader.read_all().to_pylist() == [{"id": 2, "legacy": b"new"}]
+
+
 def test_fetch_legacy_v1_blobs():
     table = _legacy_v1_table("legacy_fetch")
     table.add(
@@ -2486,8 +2496,8 @@ def _blob_query_shape(table, shape):
     return table.search(query_type="hybrid").vector([1.0, 0.0]).text("hello")
 
 
-@pytest.mark.parametrize("kind", ["fts", "reranked_fts", "hybrid"])
-def test_sync_ranked_blob_batches_fetch_at_query_snapshot(tmp_path, monkeypatch, kind):
+@pytest.mark.parametrize("kind", ["scan", "vector", "fts", "reranked_fts", "hybrid"])
+def test_sync_blob_batches_fetch_at_query_snapshot(tmp_path, monkeypatch, kind):
     db = lancedb.connect(
         tmp_path, storage_options={"new_table_enable_stable_row_ids": "true"}
     )
@@ -2501,7 +2511,7 @@ def test_sync_ranked_blob_batches_fetch_at_query_snapshot(tmp_path, monkeypatch,
     assert row_ids[1] == row_id
     table.create_index("text", config=FTS(with_position=False), replace=True)
     query_version = table.version
-    query = _blob_query_shape(table, "hybrid" if kind == "hybrid" else "fts")
+    query = _blob_query_shape(table, "fts" if kind == "reranked_fts" else kind)
     if kind == "reranked_fts":
         query = query.rerank(RRFReranker())
     query = query.where("id < 3").select(["id", "image"]).limit(2)

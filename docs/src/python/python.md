@@ -837,6 +837,8 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.functions.RefreshColumnResult
 
+::: lancedb.functions.Table
+
 ::: lancedb.functions.FunctionErrorGroup
 
 ::: lancedb.functions.FunctionProvenance

@@ -229,6 +229,12 @@ query builder, supply the text with `.rerank(reranker, query_string=query)`.
 For independent searches against a single-vector column, submit one query
 vector per search. A multivector column combines multiple query vectors into
 one ranked list.
+
+In Rust and TypeScript, single-mode reranked queries with a positive `limit` and
+`offset` fetch `limit + offset` candidates without applying `offset` in the
+scan, then apply `offset` after reranking (preserving zero-limit behavior when
+`limit == 0`). Python's separate single-mode reranking path still applies
+`offset` in the underlying scan before reranking.
 */}
 
 

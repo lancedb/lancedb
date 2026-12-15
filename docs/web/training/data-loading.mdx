@@ -7,6 +7,7 @@ availability:
   embedded: available
   enterprise: available
 ---
+import { PyStreamingZeroCopy } from '/snippets/streaming.mdx';
 
 Advanced data loading scenarios can be handled by the `StreamingDataset`. This object allows you to apply preprocessing before training, pipelined reads, and more. Use this when the training data does not fit in memory, or when you need deterministic global batches across cluster sizes.
 
@@ -123,7 +124,7 @@ The example uses `block_size=512` and [DataLoader workers](#dataloader-workers).
 - The table needs at least `num_splits * block_size` live rows (after `filter`), so that each split gets at least one full block. The example below needs at least 32,768.
 - `block_size` cannot be combined with `shuffle_clump_size` or `split_strategy`; passing both raises `ValueError`.
 
-For block shuffle on LanceDB Embedded tables stored on disk or in object storage, install the `pylance` extra. The following example pins a compatible pair of pre-releases. The LanceDB index provides `lancedb`, and the Lance index provides `pylance`.
+For faster block shuffle on LanceDB Embedded tables stored on disk or in object storage, install the `pylance` extra. Without it, block reads still work but use the slower query path. The following example pins a compatible pair of pre-releases. The LanceDB index provides `lancedb`, and the Lance index provides `pylance`.
 
 ```bash
 pip install --pre \
@@ -280,6 +281,35 @@ failure). `StreamingDataset` re-runs the failing batch one row at a time,
 drops only the rows that raise, and counts them in `dataset.rows_skipped`.
 When the bad rows match a SQL predicate, prefer `filter=` instead: it runs
 before the splits are built, so every split keeps the same length.
+
+### Share Arrow buffers with PyTorch {#zero-copy-tensors}
+
+If your model consumes one vector at a time, you can convert Arrow values to
+CPU tensors without copying the data. Store each vector in a fixed-size list
+of `float32` values with no nulls. This example uses PyArrow's DLPack support
+to share the values buffer with PyTorch.
+
+<CodeGroup>
+    <CodeBlock filename="Python" language="Python" icon="python">
+    {PyStreamingZeroCopy}
+    </CodeBlock>
+</CodeGroup>
+
+`read_batch_size=2` lets `StreamingDataset` read two rows at a time. The
+transform reshapes the shared values and returns one tensor view per row.
+Setting `batch_size=None` on the PyTorch `DataLoader` disables automatic
+batching, so it yields each view directly. With a batch size, default
+collation stacks the samples into a new tensor.
+
+This works because each vector's values are already adjacent in memory.
+If features come from separate Arrow columns, combining them into a single
+tensor usually requires a copy. Transposing a features-by-samples tensor
+can give you a samples-by-features view, but a model that requires contiguous
+rows will need a copy of that transposed view.
+
+Treat shared tensors as read-only. Clone a tensor before modifying it in
+place. The zero-copy step covers conversion from the Arrow batch to CPU
+tensors. Moving the data to a GPU also copies it.
 
 ### DataLoader Workers {#dataloader-workers}
 

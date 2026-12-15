@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+from functools import partial
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
@@ -114,9 +115,13 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
     def compute_query_embeddings(self, query: str, *args, **kwargs) -> List[np.array]:
         return self.generate_embeddings([query], instruction=self.query_instruction)
 
-    def compute_source_embeddings(self, texts: TEXT, *args, **kwargs) -> List[np.array]:
-        texts = self.sanitize_input(texts)
-        return self.generate_embeddings(texts, instruction=self.source_instruction)
+    def compute_source_embeddings(
+        self, texts: TEXT, *args, **kwargs
+    ) -> List[Optional[np.array]]:
+        return self._embed_non_null(
+            texts,
+            partial(self.generate_embeddings, instruction=self.source_instruction),
+        )
 
     def generate_embeddings(
         self, texts: List[Union[str, List[str]]], instruction: Optional[str] = None

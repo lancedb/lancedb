@@ -107,4 +107,49 @@ describe("Vector query with different typed arrays", () => {
     expect(results.length).toBe(1);
     expect(Number(results[0].id)).toBe(1);
   });
+
+  it("should reject empty Float64Array and Uint8Array query vectors without aborting", async () => {
+    const table = await createFloat32Table();
+
+    expect(() => table.vectorSearch(new Float64Array([]))).toThrow(
+      "Query vector must not be empty",
+    );
+    expect(() => table.query().nearestTo(new Float64Array([]))).toThrow(
+      "Query vector must not be empty",
+    );
+    expect(() =>
+      table
+        .vectorSearch(new Float64Array([1.0, 0.0]))
+        .addQueryVector(new Float64Array([])),
+    ).toThrow("Query vector must not be empty");
+    await expect(
+      table.vectorSearch(Promise.resolve(new Float64Array([]))).toArray(),
+    ).rejects.toThrow("Query vector must not be empty");
+    expect(() => table.vectorSearch(new Uint8Array([]))).toThrow(
+      "Query vector must not be empty",
+    );
+  });
+
+  f16it(
+    "should reject empty Float16Array query vectors without aborting",
+    async () => {
+      const table = await createFloat32Table();
+
+      expect(() =>
+        table.vectorSearch(new float16ArrayCtor!([]) as Float32Array),
+      ).toThrow("Query vector must not be empty");
+      expect(() =>
+        table
+          .vectorSearch(new float16ArrayCtor!([1.0, 0.0]) as Float32Array)
+          .addQueryVector(new float16ArrayCtor!([]) as Float32Array),
+      ).toThrow("Query vector must not be empty");
+      await expect(
+        table
+          .vectorSearch(
+            Promise.resolve(new float16ArrayCtor!([]) as Float32Array),
+          )
+          .toArray(),
+      ).rejects.toThrow("Query vector must not be empty");
+    },
+  );
 });

@@ -17,6 +17,7 @@ async-trait.workspace = true
 arrow-ipc.workspace = true
 arrow-array.workspace = true
 arrow-buffer.workspace = true
+arrow-cast.workspace = true
 half.workspace = true
 arrow-schema.workspace = true
 env_logger.workspace = true

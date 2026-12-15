@@ -3336,6 +3336,53 @@ def test_pack_sequences_checkpoint_resumes_on_new_topology(tmp_path):
     ]
 
 
+def test_rte_packed_projection_uses_the_plan_branch(tmp_path):
+    from lancedb import RTEWriteSpec
+    from lancedb.permutation import permutation_builder
+
+    db = lancedb.connect(tmp_path)
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False),
+            pa.field("tokens", pa.list_(pa.int64())),
+        ]
+    )
+    main = db.create_table(
+        "documents",
+        pa.Table.from_pylist(
+            [{"id": 1, "tokens": [10, 11]}, {"id": 2, "tokens": [20, 21]}],
+            schema=schema,
+        ),
+    )
+    training = main.branches.create("training")
+    training.set_unenforced_primary_key("id")
+    training.enable_rte(RTEWriteSpec.unsharded())
+    main.drop_columns(["tokens"])
+    main.add_columns({"tokens": "id"})
+    assert main.version == training.version
+    assert pa.types.is_integer(main.schema.field("tokens").type)
+
+    kwargs = dict(
+        columns={"ids": "tokens"},
+        pack_sequences=3,
+        eos_id=9,
+        pad_id=0,
+        blocks_per_epoch=2,
+        num_splits=1,
+    )
+    training.checkout(training.version)
+    explicit = StreamingDataset(training, shuffle=False, **kwargs)
+    plan = permutation_builder(training).split_sequential(fixed=1).execute()
+    external = StreamingDataset(main, permutation_table=plan, **kwargs)
+    expected = [[10, 11, 9], [20, 21, 9]]
+    assert [row["input_ids"].tolist() for row in explicit] == expected
+    assert [row["input_ids"].tolist() for row in external] == expected
+    fingerprint = explicit.state_dict()["output_schema_fingerprint"]
+    # A deferred schema lookup must resolve the same historical projection.
+    external._output_schema_fingerprint = None
+    assert external.state_dict()["output_schema_fingerprint"] == fingerprint
+
+
 def test_packed_checkpoint_requires_complete_split_cycle(tmp_path):
     table = _create_token_table(tmp_path, [[1], [2], [10], [20]])
     dataset = _packed_dataset(table, pack_sequences=3, blocks_per_epoch=4, num_splits=2)
@@ -4330,7 +4377,7 @@ def test_two_phase_rejects_rte_write_spec_table(tmp_path):
     """An RTE write spec means some acknowledged writes live only in the
     MemWAL, invisible to a version-pinned read; block_size must refuse the
     table at construction rather than silently reading stale base-table
-    values (mirroring the row-id rejection 1-phase already applies)."""
+    values."""
     from lancedb import RTEWriteSpec
 
     db = lancedb.connect(tmp_path)
@@ -4760,6 +4807,89 @@ def test_persisted_plan_matches_internal_build_single_and_multi_rank(tmp_path):
         assert [row["id"] for row in ds_rank] == expected_rank
 
 
+def test_rte_versioned_plan_survives_spawn_and_restore(tmp_path):
+    from lancedb import RTEWriteSpec
+    from lancedb.permutation import permutation_builder
+
+    db = lancedb.connect(tmp_path)
+    schema = pa.schema(
+        [pa.field("id", pa.int64(), nullable=False), pa.field("value", pa.int64())]
+    )
+
+    def rows(ids, values):
+        return pa.Table.from_pydict({"id": ids, "value": values}, schema=schema)
+
+    table = db.create_table("rte", rows([1, 2, 3], [10, 20, 30]))
+    table.set_unenforced_primary_key("id")
+    table.enable_rte(RTEWriteSpec.unsharded())
+    table.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(
+        rows([2, 4], [200, 40])
+    )
+    plan = (
+        permutation_builder(table)
+        .filter("id >= 2")
+        .split_sequential(fixed=1)
+        .persist(db, "training_plan")
+        .execute()
+    )
+    dataset = StreamingDataset(table, permutation_table=plan)
+    loader = StreamingDataLoader(
+        dataset, batch_size=1, num_workers=1, multiprocessing_context="spawn"
+    )
+    iterator = iter(loader)
+    try:
+        assert next(iterator)["value"].tolist() == [20]
+        state = dataset.state_dict()
+        assert [batch["value"].tolist() for batch in iterator] == [[30]]
+    finally:
+        iterator._shutdown_workers()
+
+    restored = StreamingDataset(table, permutation_table=db.open_table("training_plan"))
+    restored.load_state_dict(state)
+    assert [(row["id"], row["value"]) for row in restored] == [(3, 30)]
+
+
+@pytest.mark.parametrize("rte_at_plan_pin", [True, False])
+def test_rte_memory_plan_refuses_arrow_export_for_workers(monkeypatch, rte_at_plan_pin):
+    from lancedb import RTEWriteSpec
+    from lancedb.permutation import Permutation, permutation_builder
+
+    schema = pa.schema([pa.field("id", pa.int64(), nullable=False)])
+    db = lancedb.connect("memory://")
+    table = db.create_table(
+        "rte_base", pa.Table.from_pydict({"id": [1, 2]}, schema=schema)
+    )
+    table.set_unenforced_primary_key("id")
+    version_before_rte = table.version
+    if rte_at_plan_pin:
+        table.enable_rte(RTEWriteSpec.unsharded())
+    plan = permutation_builder(table).split_sequential(fixed=1).execute()
+    permutation = Permutation.from_tables(table, plan)
+    dataset = StreamingDataset(table, permutation_table=plan)
+    assert [row["id"] for row in dataset] == [1, 2]
+
+    # Check each snapshot independently: only the plan pin or the snapshot
+    # that would be materialized is RTE-enabled.
+    if rte_at_plan_pin:
+        table.checkout(version_before_rte)
+    else:
+        table.enable_rte(RTEWriteSpec.unsharded())
+
+    to_arrow = type(table).to_arrow
+
+    def check_no_base_export(handle):
+        if handle.name == table.name:
+            pytest.fail("the RTE base must be rejected before Arrow export")
+        return to_arrow(handle)
+
+    monkeypatch.setattr(type(table), "to_arrow", check_no_base_export)
+    for loader in (permutation, dataset):
+        with pytest.raises(ValueError, match="in-memory RTE table"):
+            loader.__getstate__()
+
+
 def test_persisted_plan_zero_base_scan_and_remote_base_snapshot(tmp_path):
     """Reusing a local persisted plan over a remote base performs zero scans."""
     from lancedb import deserialize_conn
@@ -4777,6 +4907,9 @@ def test_persisted_plan_zero_base_scan_and_remote_base_snapshot(tmp_path):
         )
         scans_after_build = len(server.scans)
         assert scans_after_build == 1
+        assert server.count_bodies[-1]["use_rte"] is False
+        assert server.count_bodies[-1]["version"] == 1
+        assert server.scans[-1]["use_rte"] is False
 
         # Publish a new version on the remote base; the persisted plan pins v1.
         server.publish_version(2, list(range(100, 116)))
@@ -4802,8 +4935,10 @@ def test_persisted_plan_zero_base_scan_and_remote_base_snapshot(tmp_path):
     assert sorted(seen_ids) == list(range(16))
     assert server.takes
     for body in server.takes:
+        assert body["use_rte"] is False
         assert body.get("version") == 1
         assert body.get("branch") is None
+    assert all(body["use_rte"] is False for body in server.query_bodies)
     assert_server_safe_row_id_requests(server)
 
 
@@ -5298,9 +5433,11 @@ def test_persisted_plan_checkpoint_resume_elastic_and_mismatch_rejection(tmp_pat
     with pytest.raises(ValueError, match="perm_fingerprint mismatch"):
         StreamingDataset.merge_state_dicts([state_b, merged])
 
-    # Mismatch 4: Different base_version metadata rejected even if row_ids match.
+    # Mismatch 4: An existing base version with the same row IDs still differs.
+    base.update_field_metadata({"path": "id", "metadata": {"checkpoint_fixture": "v2"}})
+    assert base.version > merged["plan_base_version"]
     plan_a_v2_meta = plan_a.to_arrow().replace_schema_metadata(
-        {b"base_version": str(base.version + 1).encode("utf-8")}
+        {b"base_version": str(base.version).encode("utf-8")}
     )
     plan_a_v2 = db.create_table("plan_a_v2", plan_a_v2_meta)
     ds_v2 = StreamingDataset(base, permutation_table=plan_a_v2, num_splits=4)
@@ -6041,6 +6178,29 @@ def test_checkpoint_provenance_rejects_recreation_without_pylance(tmp_path):
         no_gen = dict(checkpoint, table_generation=None)
         with pytest.raises(ValueError, match="table_generation is unavailable"):
             source.load_state_dict(no_gen)
+
+
+@pytest.mark.parametrize("filter", [None, "id % 2 = 0"])
+def test_block_reads_fall_back_without_pylance(tmp_path, filter):
+    """Block reads on an Embedded table use the query path when pylance is missing."""
+    import builtins
+
+    original_import = builtins.__import__
+
+    def no_pylance(name, *args, **kwargs):
+        if name == "lance" or name.startswith("lance."):
+            raise ImportError("simulated missing optional pylance")
+        return original_import(name, *args, **kwargs)
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("items", pa.table({"id": list(range(10))}))
+    expected = [i for i in range(10) if filter is None or i % 2 == 0]
+    with patch("builtins.__import__", side_effect=no_pylance):
+        ds = StreamingDataset(
+            table, num_splits=1, shuffle=False, block_size=3, filter=filter
+        )
+        assert [row["id"] for row in ds] == expected
+        assert ds._pinned_lance_ds_cache is None
 
 
 def test_checkpoint_provenance_enterprise_databases_reject_each_other():
@@ -6860,7 +7020,6 @@ def test_checkpoint_provenance_enterprise_cross_branch_external_plan(tmp_path):
 def test_cross_branch_checkpoint_after_reopen_failure(tmp_path):
     """Cross-branch checkout errors surface instead of poisoning checkpoints."""
     from lancedb.permutation import permutation_builder
-    from lancedb.table import LanceTable
 
     db = lancedb.connect(tmp_path)
     main = db.create_table("items", pa.table({"id": list(range(8))}))
@@ -6871,8 +7030,8 @@ def test_cross_branch_checkpoint_after_reopen_failure(tmp_path):
     plan = db.open_table("exp_plan")
 
     with patch.object(
-        LanceTable,
-        "_open_from_pickle_state",
+        type(main.branches),
+        "checkout",
         side_effect=IOError("transient read failure"),
     ):
         with pytest.raises(IOError, match="transient read failure"):
@@ -6882,8 +7041,8 @@ def test_cross_branch_checkpoint_after_reopen_failure(tmp_path):
     ds = StreamingDataset(main, permutation_table=plan)
     ds._output_schema_fingerprint = None
     with patch.object(
-        LanceTable,
-        "_open_from_pickle_state",
+        type(main.branches),
+        "checkout",
         side_effect=IOError("transient lazy schema failure"),
     ):
         with pytest.raises(IOError, match="transient lazy schema failure"):

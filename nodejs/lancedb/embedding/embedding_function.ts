@@ -148,6 +148,8 @@ export abstract class EmbeddingFunction<
     optionsOrDatatype: Partial<FieldOptions> | DataType,
   ): [DataType, Map<string, EmbeddingFunction>] {
     let datatype =
+      typeof optionsOrDatatype === "object" &&
+      optionsOrDatatype !== null &&
       "datatype" in optionsOrDatatype
         ? optionsOrDatatype.datatype
         : optionsOrDatatype;
@@ -175,18 +177,19 @@ export abstract class EmbeddingFunction<
     let vectorType: DataType;
     let dims: number | undefined = this.ndims();
 
-    // `func.vectorField(new Float32())`
     if (optionsOrDatatype === undefined) {
       dtype = new Float32();
-    } else if (!("datatype" in optionsOrDatatype)) {
-      dtype = sanitizeType(optionsOrDatatype);
+    } else if (isFieldOptions(optionsOrDatatype)) {
+      // `func.vectorField({ datatype: new Float32(), dims: 10 })`
+      // or `func.vectorField({ dims: 10 })`
+      dims = dims ?? optionsOrDatatype.dims;
+      dtype =
+        optionsOrDatatype.datatype !== undefined
+          ? sanitizeType(optionsOrDatatype.datatype)
+          : undefined;
     } else {
-      // `func.vectorField({
-      //  datatype: new Float32(),
-      //  dims: 10
-      // })`
-      dims = dims ?? optionsOrDatatype?.dims;
-      dtype = sanitizeType(optionsOrDatatype?.datatype);
+      // `func.vectorField(new Float32())`
+      dtype = sanitizeType(optionsOrDatatype);
     }
 
     if (dtype !== undefined) {
@@ -356,4 +359,20 @@ export async function embedNonNullTexts(
 export interface FieldOptions<T extends DataType = DataType> {
   datatype: T;
   dims?: number;
+}
+
+function isFieldOptions(
+  value: Partial<FieldOptions> | DataType,
+): value is Partial<FieldOptions> {
+  if (typeof value !== "object" || value === null || "typeId" in value) {
+    return false;
+  }
+  if ("datatype" in value || "dims" in value) {
+    return true;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return (
+    (proto === null || Object.getPrototypeOf(proto) === null) &&
+    Object.keys(value).length === 0
+  );
 }

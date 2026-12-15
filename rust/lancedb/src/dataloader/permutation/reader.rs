@@ -38,6 +38,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct PermutationReader {
     base_table: Arc<dyn BaseTable>,
+    base_only: bool,
     permutation_table: Option<Arc<dyn BaseTable>>,
     offset: Option<u64>,
     limit: Option<u64>,
@@ -72,12 +73,13 @@ impl PermutationReader {
         permutation_table: Option<Arc<dyn BaseTable>>,
         split: u64,
     ) -> Result<Self> {
-        let base_table = match &permutation_table {
+        let (base_table, base_only) = match &permutation_table {
             Some(permutation_table) => Self::pin_base_table(base_table, permutation_table).await?,
-            None => base_table,
+            None => (base_table, false),
         };
         let mut slf = Self {
             base_table,
+            base_only,
             permutation_table,
             offset: None,
             limit: None,
@@ -101,10 +103,10 @@ impl PermutationReader {
     async fn pin_base_table(
         base_table: Arc<dyn BaseTable>,
         permutation_table: &Arc<dyn BaseTable>,
-    ) -> Result<Arc<dyn BaseTable>> {
+    ) -> Result<(Arc<dyn BaseTable>, bool)> {
         let schema = permutation_table.schema().await?;
         let Some(raw) = schema.metadata.get(BASE_VERSION_CONFIG_KEY) else {
-            return Ok(base_table);
+            return Ok((base_table, false));
         };
         let version = raw.parse::<u64>().map_err(|e| Error::InvalidInput {
             message: format!(
@@ -129,12 +131,13 @@ impl PermutationReader {
             if snapshot.version().await? == version
                 && snapshot.current_branch().as_deref().unwrap_or(MAIN_BRANCH) == branch
             {
-                return Ok(snapshot);
+                return Ok((snapshot, true));
             }
         }
-        base_table
+        let snapshot = base_table
             .checkout_branch_version(branch, Some(version))
-            .await
+            .await?;
+        Ok((snapshot, true))
     }
 
     pub async fn try_from_tables(
@@ -237,6 +240,7 @@ impl PermutationReader {
         base_table: &Arc<dyn BaseTable>,
         row_ids: RecordBatch,
         selection: Select,
+        base_only: bool,
     ) -> Result<RecordBatch> {
         let has_row_id = Self::has_row_id(&selection)?;
 
@@ -260,6 +264,7 @@ impl PermutationReader {
             filter: Some(QueryFilter::Datafusion(col(ROW_ID).in_list(in_list, false))),
             select: selection,
             with_row_id: true,
+            use_rte: base_only.then_some(false),
             ..Default::default()
         };
 
@@ -339,6 +344,7 @@ impl PermutationReader {
         base_table: Arc<dyn BaseTable>,
         row_ids: DatasetRecordBatchStream,
         selection: Select,
+        base_only: bool,
     ) -> Result<SendableRecordBatchStream> {
         let mut stream = row_ids
             .map_err(Error::from)
@@ -346,7 +352,7 @@ impl PermutationReader {
                 let selection = selection.clone();
                 let base_table = base_table.clone();
                 async move {
-                    Self::load_batch(&base_table, batch, selection)
+                    Self::load_batch(&base_table, batch, selection, base_only)
                         .await
                         .map(Some)
                 }
@@ -457,7 +463,7 @@ impl PermutationReader {
                 )
                 .await?
         };
-        Self::row_ids_to_batches(self.base_table.clone(), row_ids, selection).await
+        Self::row_ids_to_batches(self.base_table.clone(), row_ids, selection, self.base_only).await
     }
 
     /// If we are going to use `take` then we load the offset -> row id map once for the split and cache it
@@ -519,7 +525,7 @@ impl PermutationReader {
                 )])),
                 vec![Arc::new(UInt64Array::from(row_ids))],
             )?;
-            Self::load_batch(&self.base_table, row_ids, selection).await
+            Self::load_batch(&self.base_table, row_ids, selection, self.base_only).await
         } else {
             // No permutation table: offsets address the base table. Shift by the
             // skip and reject anything outside the skip/take window, which is the
@@ -567,12 +573,11 @@ impl PermutationReader {
     pub async fn output_schema(&self, selection: Select) -> Result<SchemaRef> {
         let table = Table::from(self.base_table.clone());
         // limit(1) because some table types execute the query to get its schema
-        table
-            .query()
-            .select(selection)
-            .limit(1)
-            .output_schema()
-            .await
+        let mut query = table.query().select(selection).limit(1);
+        if self.base_only {
+            query = query.use_rte(false);
+        }
+        query.output_schema().await
     }
 
     pub fn count_rows(&self) -> u64 {

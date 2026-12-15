@@ -185,8 +185,10 @@ class ObjectStoreRegistry:
     ``Session(store_registry=...)`` so connections that use the session
     resolve URIs with the registered schemes through these providers.
 
-    Through such a connection you can connect, create, write, open and query
-    tables, and read them with [Permutation][lancedb.permutation.Permutation],
+    Through such a connection you can connect, open and query tables, create
+    and write them when the provider supports writes (providers using the
+    versioned interface version 1 are read-only), and read them with
+    [Permutation][lancedb.permutation.Permutation],
     [permutation_builder][lancedb.permutation.permutation_builder] and
     [StreamingDataset][lancedb.streaming.StreamingDataset]. Operations that go
     through pylance do not see session providers, so for a scheme only a
@@ -204,7 +206,7 @@ class ObjectStoreRegistry:
     Examples
     --------
     Register a provider from a separately compiled extension (here a
-    hypothetical ``my_provider`` module that returns its capsule) and open a
+    hypothetical ``my_provider`` module implementing the versioned protocol) and open a
     table through it:
 
     ```python
@@ -212,7 +214,7 @@ class ObjectStoreRegistry:
     import my_provider
 
     registry = lancedb.ObjectStoreRegistry()
-    provider = lancedb.ObjectStoreProvider.from_capsule(my_provider.capsule())
+    provider = my_provider.Provider()
     registry.register_provider("myfs", provider)
     session = lancedb.Session(store_registry=registry)
 
@@ -224,7 +226,7 @@ class ObjectStoreRegistry:
     def __init__(self) -> None:
         """Create a registry holding Lance's built-in schemes."""
         ...
-    def register_provider(self, scheme: str, provider: ObjectStoreProvider) -> None:
+    def register_provider(self, scheme: str, provider: object) -> None:
         """Register ``provider`` for URIs with the given scheme.
 
         Registering a scheme again replaces its provider, and registering a
@@ -235,8 +237,17 @@ class ObjectStoreRegistry:
         scheme : str
             The URI scheme, without ``"://"``, for example ``"myfs"``.
             Schemes are case-insensitive.
-        provider : ObjectStoreProvider
-            The provider that opens stores for this scheme.
+        provider : ObjectStoreProvider or object
+            A lockstep provider wrapper, or an object implementing
+            ``__lance_object_store_provider__()`` returning a ``PyCapsule`` named
+            ``lance_object_store_provider_abi_v1``. The latter follows Lance's
+            versioned C provider interface and may be built independently of
+            this package. Version 1 supports reads and listings only; writes
+            raise a not-supported error. Registration retains the provider even
+            after the Python object and capsule are collected.
+            The provider's shared library must remain loaded until process exit,
+            unless its loader can prove all callback, buffer, and background uses
+            have ended. Retaining the provider or capsule alone is insufficient.
         """
         ...
     @property
@@ -265,8 +276,10 @@ class Session:
         """The object store registry this session resolves table URIs with.
 
         It is the registry passed as ``store_registry``, or the session's
-        default registry. See [ObjectStoreRegistry][lancedb.ObjectStoreRegistry]
-        for which operations use its providers.
+        default registry. Creating and writing tables require a provider that
+        supports writes; versioned interface v1 providers are read-only.
+        See [ObjectStoreRegistry][lancedb.ObjectStoreRegistry] for which operations
+        use its providers.
         """
         ...
 
@@ -877,10 +890,16 @@ class Table:
         from_version: Union[int, str],
         to_version: Optional[Union[int, str]] = None,
     ) -> TableDelta: ...
+    async def version_transaction(self, version: int) -> Dict[str, Any]: ...
     async def checkout(self, version: Union[int, str]): ...
     async def checkout_as_of(self, timestamp: datetime) -> None: ...
     async def checkout_latest(self): ...
     async def _checkout_current(self) -> Table: ...
+    def _ensure_mutable(self) -> None: ...
+    async def _prepare_pylance_write(
+        self,
+    ) -> Optional[Tuple[Optional[str], int, Optional[str]]]: ...
+    async def _refresh_if_latest(self) -> None: ...
     async def _manifest_transaction_id(self) -> Optional[tuple[int, str]]: ...
     def _tracking_branch(self) -> Optional[str]: ...
     async def _tracking_branch_identifier(self) -> Optional[str]: ...
