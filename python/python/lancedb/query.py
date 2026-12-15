@@ -3202,7 +3202,7 @@ class LanceQueryBuilder(ABC):
             )
         return self
 
-    def where(self, where: Union[str, Expr], prefilter: bool = True) -> Self:
+    def where(self, where: Union[str, Expr], prefilter: Optional[bool] = None) -> Self:
         """Set the where clause.
 
         Parameters
@@ -3214,6 +3214,7 @@ class LanceQueryBuilder(ABC):
         prefilter: bool, default True
             If True, apply the filter before vector search, otherwise the
             filter is applied on the result of vector search.
+            When omitted, a mode set by an earlier call is kept.
             This feature is **EXPERIMENTAL** and may be removed and modified
             without warning in the future.
 
@@ -3232,7 +3233,8 @@ class LanceQueryBuilder(ABC):
         when one exists.
         """
         self._where = _combine_where(self._where, where)
-        self._postfilter = not prefilter
+        if prefilter is not None:
+            self._postfilter = not prefilter
         return self
 
     def with_row_id(self, with_row_id: bool) -> Self:
