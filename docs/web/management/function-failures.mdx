@@ -123,6 +123,15 @@ Omit IDs to inspect all live rows of a small table. Requests exceeding
 100,000 rows fail. On larger tables, request specific IDs in batches of up to
 100,000. Tables without stable row IDs cannot answer provenance queries.
 
+Updating an input leaves the stored output and its producer unchanged until
+refresh replaces that value. LanceDB rejects direct writes to computed outputs.
+Use LanceDB to modify these tables. Writes through lower-level storage APIs can
+bypass these checks and leave stale producer information.
+
+For a shallow clone, retain the source snapshot for as long as you need the
+clone. Its producer records depend on the source files, just like its data.
+If cleanup removes a required file, the lookup fails.
+
 Quarantine failures that need input repair, then explicitly include them when
 they are ready to retry:
 

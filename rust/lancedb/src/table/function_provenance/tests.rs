@@ -124,6 +124,99 @@ async fn preparation_is_invisible_and_pruning_follows_all_retained_directories()
 }
 
 #[tokio::test]
+async fn empty_shards_retire_without_invalidating_a_retained_clone_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let mut dataset = table(source.to_str().unwrap(), 65537, true).await;
+    let first = publish(&mut dataset, "first", &[0, 1, 65536]).await;
+    let clone = dataset
+        .shallow_clone(
+            dir.path().join("clone").to_str().unwrap(),
+            dataset.version_id(),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset.delete("value < 65536").await.unwrap();
+    publish(&mut dataset, "second", &[65536]).await;
+    let current = Directory::load(&dataset, "value").await.unwrap();
+    assert_eq!(current.shards.keys().copied().collect::<Vec<_>>(), [1]);
+    // The clone has not read or cached either object before source cleanup.
+    assert_eq!(prune_sidecars(&dataset, true).await.unwrap(), 0);
+    assert_eq!(
+        lookup(&clone, "value", Some(&[1])).await.unwrap()[0].attribution,
+        Attribution::Known(first)
+    );
+}
+
+#[tokio::test]
+async fn input_updates_keep_the_stored_producer_until_unbinding() {
+    use crate::table::computed_columns::test_support::{stamp_bindings, text_features_binding};
+
+    let batch = arrow_array::record_batch!(
+        ("title", Utf8, ["a"]),
+        ("body", Utf8, ["b"]),
+        ("search_text", Utf8, ["a b"]),
+        ("search_token_count", Int64, [2])
+    )
+    .unwrap();
+    let table = crate::connect("memory://")
+        .execute()
+        .await
+        .unwrap()
+        .create_table("bound", batch)
+        .write_options(crate::table::WriteOptions {
+            lance_write_params: Some(WriteParams {
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        })
+        .execute()
+        .await
+        .unwrap();
+    stamp_bindings(&table, &[text_features_binding("")]).await;
+    let native = table.as_native().unwrap();
+    let mut dataset = native.dataset.get().await.unwrap().as_ref().clone();
+    let output = "search_text";
+    let first = producer(&dataset, "first");
+    let (key, value) = prepare(
+        &dataset,
+        output,
+        &[(first.clone(), [0].into_iter().collect())],
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_field_metadata()
+        .update(output, [(key, value.unwrap())])
+        .unwrap()
+        .await
+        .unwrap();
+    native.dataset.update(dataset);
+    table
+        .update()
+        .column("title", "'changed'")
+        .execute()
+        .await
+        .unwrap();
+    let current = native.dataset.get().await.unwrap();
+    assert_eq!(
+        lookup(&current, output, Some(&[0])).await.unwrap()[0].attribution,
+        Attribution::Known(first)
+    );
+    let before = table.version().await.unwrap();
+    table
+        .drop_columns(&[output, "search_token_count"])
+        .await
+        .unwrap();
+    let unbound = current.checkout_version(before + 1).await.unwrap();
+    assert_eq!(
+        lookup(&unbound, output, Some(&[0])).await.unwrap()[0].attribution,
+        Attribution::Unknown
+    );
+}
+
+#[tokio::test]
 async fn unreadable_evidence_is_never_an_unknown_value() {
     let dir = tempfile::tempdir().unwrap();
     let mut dataset = table(dir.path().to_str().unwrap(), 65537, true).await;

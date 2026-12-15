@@ -14,7 +14,7 @@ use std::ops::RangeInclusive;
 use arrow_array::UInt64Array;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance::Dataset;
-use lance::dataset::rowids::row_ids_to_row_addrs;
+use lance::dataset::rowids::{get_row_id_index, row_ids_to_row_addrs};
 use lance_core::ROW_ID;
 use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -64,6 +64,8 @@ pub struct Record {
 #[derive(Default, Serialize, Deserialize)]
 struct Directory {
     shards: BTreeMap<u64, String>,
+    // Resume cleanup in key order even when publications touch the same IDs.
+    next_cleanup_key: u64,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -139,6 +141,47 @@ impl Directory {
             Some(reference) => Self::read(dataset, root_digest(reference)?).await,
             None => Ok(Self::default()),
         }
+    }
+
+    async fn discard_empty_shards(&mut self, dataset: &Dataset, new_shards: usize) -> Result<()> {
+        // A dense ID space has no empty shards. Avoid building a row ID index
+        // for an append-only table, including its first publication.
+        let manifest = dataset.manifest();
+        if self.shards.is_empty()
+            || manifest
+                .fragments
+                .iter()
+                .map(|f| f.num_rows().map(|n| n as u64))
+                .sum::<Option<u64>>()
+                == Some(manifest.next_row_id)
+        {
+            return Ok(());
+        }
+        let index = get_row_id_index(dataset)
+            .await
+            .map_err(unreadable)?
+            .ok_or_else(|| unreadable("missing stable row ID index"))?;
+        // Check twice as many old shards as we add, and at least one per
+        // publication. A sparse refresh must not probe the entire ID space.
+        let cursor = self.next_cleanup_key;
+        let keys_to_check: Vec<_> = self
+            .shards
+            .range(cursor..)
+            .chain(self.shards.range(..cursor))
+            .take(new_shards.saturating_mul(2).max(1))
+            .map(|(&key, _)| key)
+            .collect();
+        'shards: for key in keys_to_check {
+            self.next_cleanup_key = key + 1;
+            for offset in 0..=u16::MAX {
+                let id = (key << 16) | u64::from(offset);
+                if index.get(id).map_err(unreadable)?.is_some() {
+                    continue 'shards;
+                }
+            }
+            self.shards.remove(&key);
+        }
+        Ok(())
     }
 
     async fn shard(&self, dataset: &Dataset, key: u64) -> Result<Shard> {
@@ -233,6 +276,11 @@ pub async fn prepare(
             }
         }
     }
+    let new_shards = changes
+        .keys()
+        .filter(|key| !directory.shards.contains_key(*key))
+        .count();
+    directory.discard_empty_shards(dataset, new_shards).await?;
     let directory_ref = &directory;
     let changed: Vec<_> = stream::iter(changes)
         .map(|(key, rows)| async move {
