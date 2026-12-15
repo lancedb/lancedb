@@ -1217,6 +1217,26 @@ describe("embedding functions", () => {
     const [emptyOptsType] = withNdims.vectorField({});
     expect(emptyOptsType).toEqual(expectedVectorType);
 
+    // Structural Partial<FieldOptions> compatibility: extra keys and class instances.
+    const optsWithExtraKey = {
+      datatype: new Float32(),
+      dims: 3,
+      name: "embedding",
+    };
+    const [extraKeyType] = withoutNdims.vectorField(optsWithExtraKey);
+    expect(extraKeyType).toEqual(expectedVectorType);
+
+    const dimsWithExtraKey = { dims: 3, name: "embedding" };
+    const [dimsExtraKeyType] = withoutNdims.vectorField(dimsWithExtraKey);
+    expect(dimsExtraKeyType).toEqual(expectedVectorType);
+
+    class CustomFieldOptions {
+      datatype = new Float32();
+      dims = 3;
+    }
+    const [classOptsType] = withoutNdims.vectorField(new CustomFieldOptions());
+    expect(classOptsType).toEqual(expectedVectorType);
+
     expect(() => withoutNdims.vectorField({})).toThrow(
       "ndims is required for vector field",
     );

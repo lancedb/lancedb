@@ -367,11 +367,12 @@ function isFieldOptions(
   if (typeof value !== "object" || value === null || "typeId" in value) {
     return false;
   }
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== null && Object.getPrototypeOf(proto) !== null) {
-    return false;
+  if ("datatype" in value || "dims" in value) {
+    return true;
   }
-  return Object.keys(value).every(
-    (key) => key === "datatype" || key === "dims",
+  const proto = Object.getPrototypeOf(value);
+  return (
+    (proto === null || Object.getPrototypeOf(proto) === null) &&
+    Object.keys(value).length === 0
   );
 }
