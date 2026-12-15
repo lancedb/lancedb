@@ -8,6 +8,8 @@ import pytest
 
 from lancedb._function_adapter import (
     ExecutionError,
+    MODE_ARROW_ARRAYS,
+    MODE_RECORD_BATCH,
     InvalidOutputError,
     InvocationCancelled,
     Udf,
@@ -142,3 +144,17 @@ def test_cancellation_stops_before_the_next_advancement():
     with pytest.raises(InvocationCancelled):
         next(stream)
     assert advanced == [0]
+
+
+@pytest.mark.parametrize("mode", [MODE_ARROW_ARRAYS, MODE_RECORD_BATCH])
+def test_batch_generator_is_not_a_table(mode):
+    def doubled(count):
+        column = count.column("count") if mode == MODE_RECORD_BATCH else count
+        for value in column:
+            yield value.as_py() * 2
+
+    output = pa.schema([pa.field("result", pa.int64(), nullable=False)])
+    udf = Udf(doubled, _INPUT, output, mode)
+    assert not udf.is_table
+    assert udf.apply(_batch(1, 2)).column(0).to_pylist() == [2, 4]
+    assert udf.apply_skipping(_batch(3))[0].column(0).to_pylist() == [6]
