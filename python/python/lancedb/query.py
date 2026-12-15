@@ -5736,7 +5736,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
 
     def rerank(
         self,
-        reranker: Reranker = RRFReranker(),
+        reranker: Optional[Reranker] = None,
         normalize: str = "score",
     ) -> LanceHybridQueryBuilder:
         """
@@ -5745,8 +5745,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
 
         Parameters
         ----------
-        reranker: Reranker, default RRFReranker()
-            The reranker to use. Must be an instance of Reranker class.
+        reranker: Optional[Reranker], default RRFReranker()
+            The reranker to use. Must be an instance of Reranker class. Passing
+            ``None`` uses the default ``RRFReranker()``.
         normalize: str, default "score"
             The method to normalize the scores. Can be "rank" or "score". If "rank",
             the scores are converted to ranks and then normalized. If "score", the
@@ -5761,11 +5762,11 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         """
         if normalize not in ["rank", "score"]:
             raise ValueError("normalize must be 'rank' or 'score'.")
-        if reranker and not isinstance(reranker, Reranker):
+        if reranker is not None and not isinstance(reranker, Reranker):
             raise ValueError("reranker must be an instance of Reranker class.")
 
         self._norm = normalize
-        self._reranker = reranker
+        self._reranker = RRFReranker() if reranker is None else reranker
 
         return self
 
@@ -6089,7 +6090,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             )
         builder, late_materialize = self._hybrid_plan_builder()
 
-        reranker_label = str(builder._reranker) if builder._reranker else "No reranker"
+        reranker_label = (
+            str(builder._reranker) if builder._reranker is not None else "No reranker"
+        )
         vector_plan = builder._table._explain_plan(
             builder._vector_query._execution_query_object(), verbose=verbose
         )
@@ -8035,9 +8038,9 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
 
     def rerank(
         self,
-        reranker: Reranker = RRFReranker(),
+        reranker: Optional[Reranker] = RRFReranker(),
     ) -> AsyncFTSQuery:
-        if reranker and not isinstance(reranker, Reranker):
+        if reranker is not None and not isinstance(reranker, Reranker):
             raise ValueError("reranker must be an instance of Reranker class.")
 
         self._reranker = reranker
@@ -8119,7 +8122,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         except Exception as error:
             _add_fts_position_error_note(error)
             raise
-        if self._reranker:
+        if self._reranker is not None:
             source = results
             results = self._reranker.rerank_fts(self._reranker_query_text(), results)
             results = _merge_query_snapshot(results, source)
@@ -8135,7 +8138,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         except Exception as error:
             _add_fts_position_error_note(error)
             raise
-        if self._reranker:
+        if self._reranker is not None:
             source = results
             results = self._reranker.rerank_fts(self._reranker_query_text(), results)
             results = _merge_query_snapshot(results, source)
@@ -8162,7 +8165,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         except Exception as error:
             _add_fts_position_error_note(error)
             raise
-        if self._reranker:
+        if self._reranker is not None:
             source = results
             results = self._reranker.rerank_fts(self._reranker_query_text(), results)
             results = _merge_query_snapshot(results, source)
@@ -8484,9 +8487,11 @@ class AsyncVectorQuery(
         return self
 
     def rerank(
-        self, reranker: Reranker = RRFReranker(), query_string: Optional[str] = None
+        self,
+        reranker: Optional[Reranker] = RRFReranker(),
+        query_string: Optional[str] = None,
     ) -> AsyncVectorQuery:
-        if reranker and not isinstance(reranker, Reranker):
+        if reranker is not None and not isinstance(reranker, Reranker):
             raise ValueError("reranker must be an instance of Reranker class.")
         if query_string is not None and not isinstance(query_string, str):
             raise ValueError("Reranking currently only supports string queries")
@@ -8611,7 +8616,7 @@ class AsyncVectorQuery(
         self._ensure_scan_memory_bounds_supported()
         await self._check_rrf_vector_query(schema=schema)
         results = await super()._execute_eager(timeout=timeout, schema=schema)
-        if self._reranker:
+        if self._reranker is not None:
             source = results
             results = self._reranker.rerank_vector(self._query_string, results)
             results = _merge_query_snapshot(results, source)
@@ -8627,7 +8632,7 @@ class AsyncVectorQuery(
             schema = self._table._schema_sync() if self._table is not None else None
             _check_rrf_multivector_column(schema, *vector_input)
         results = super()._execute_eager_sync(timeout=timeout)
-        if self._reranker:
+        if self._reranker is not None:
             source = results
             results = self._reranker.rerank_vector(self._query_string, results)
             results = _merge_query_snapshot(results, source)
@@ -8654,10 +8659,9 @@ class AsyncVectorQuery(
         if self._reranker is None:
             return reader
         results = pa.Table.from_batches(await reader.read_all(), reader.schema)
-        if self._reranker:
-            source = results
-            results = self._reranker.rerank_vector(self._query_string, results)
-            results = _merge_query_snapshot(results, source)
+        source = results
+        results = self._reranker.rerank_vector(self._query_string, results)
+        results = _merge_query_snapshot(results, source)
         return AsyncRecordBatchReader(results, max_batch_length=max_batch_length)
 
 
@@ -8710,7 +8714,9 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         self._pk_fusion: Optional[_wal_hybrid.PkFusion] = None
 
     def rerank(
-        self, reranker: Reranker = RRFReranker(), normalize: str = "score"
+        self,
+        reranker: Optional[Reranker] = None,
+        normalize: str = "score",
     ) -> AsyncHybridQuery:
         """
         Rerank the hybrid search results using the specified reranker. The reranker
@@ -8718,8 +8724,9 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
 
         Parameters
         ----------
-        reranker: Reranker, default RRFReranker()
-            The reranker to use. Must be an instance of Reranker class.
+        reranker: Optional[Reranker], default RRFReranker()
+            The reranker to use. Must be an instance of Reranker class. Passing
+            ``None`` uses the default ``RRFReranker()``.
         normalize: str, default "score"
             The method to normalize the scores. Can be "rank" or "score". If "rank",
             the scores are converted to ranks and then normalized. If "score", the
@@ -8734,11 +8741,11 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         """
         if normalize not in ["rank", "score"]:
             raise ValueError("normalize must be 'rank' or 'score'.")
-        if reranker and not isinstance(reranker, Reranker):
+        if reranker is not None and not isinstance(reranker, Reranker):
             raise ValueError("reranker must be an instance of Reranker class.")
 
         self._norm = normalize
-        self._reranker = reranker
+        self._reranker = RRFReranker() if reranker is None else reranker
 
         return self
 

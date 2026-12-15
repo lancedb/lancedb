@@ -2567,3 +2567,167 @@ def test_sync_vector_query_rerank_validation_is_atomic(tmp_path):
     plain = q.to_arrow()
     assert r.seen_queries == []
     assert "_relevance_score" not in plain.column_names
+
+
+@pytest.mark.asyncio
+async def test_async_hybrid_rerank_none_falls_back_to_default_rrf(tmp_path):
+    sync_db = lancedb.connect(tmp_path)
+    sync_table = sync_db.create_table(
+        "docs",
+        [
+            {"id": 1, "text": "alpha dog", "vector": [1.0, 0.0]},
+            {"id": 2, "text": "beta cat", "vector": [0.0, 1.0]},
+        ],
+    )
+    sync_table.create_index("text", config=lancedb.index.FTS())
+
+    async_db = await lancedb.connect_async(tmp_path)
+    async_table = await async_db.open_table("docs")
+
+    sync_res = (
+        sync_table.search(query_type="hybrid")
+        .vector([1.0, 0.0])
+        .text("alpha")
+        .rerank(reranker=None, normalize="rank")
+        .to_arrow()
+    )
+    async_query = (
+        async_table.query()
+        .nearest_to([1.0, 0.0])
+        .nearest_to_text("alpha")
+        .rerank(reranker=None, normalize="rank")
+    )
+    async_res = await async_query.to_arrow()
+    assert async_res["id"].to_pylist() == sync_res["id"].to_pylist()
+    assert "_relevance_score" in async_res.column_names
+    plan = await async_query.explain_plan()
+    assert plan.startswith("RRFReranker(")
+
+    # Replacing an earlier custom reranker with None also restores default RRF.
+    reset_query = (
+        async_table.query()
+        .nearest_to([1.0, 0.0])
+        .nearest_to_text("alpha")
+        .rerank(LinearCombinationReranker())
+        .rerank(None, normalize="rank")
+    )
+    reset_res = await reset_query.to_arrow()
+    assert reset_res["id"].to_pylist() == sync_res["id"].to_pylist()
+    assert (await reset_query.explain_plan()).startswith("RRFReranker(")
+
+    # Empty result path must also work cleanly with reranker=None.
+    empty_res = (
+        await async_table.query()
+        .nearest_to([1.0, 0.0])
+        .nearest_to_text("alpha")
+        .where("id < 0")
+        .rerank(reranker=None, normalize="score")
+        .to_arrow()
+    )
+    assert empty_res.num_rows == 0
+    assert "_relevance_score" in empty_res.column_names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_reranker", [False, 0, "", [], {}])
+async def test_rerank_rejects_falsy_non_reranker_values(tmp_path, bad_reranker):
+    sync_db = lancedb.connect(tmp_path)
+    sync_table = sync_db.create_table(
+        "docs",
+        [
+            {"id": 1, "text": "alpha dog", "vector": [1.0, 0.0]},
+            {"id": 2, "text": "beta cat", "vector": [0.0, 1.0]},
+        ],
+    )
+    sync_table.create_index("text", config=lancedb.index.FTS())
+
+    with pytest.raises(ValueError, match="instance of Reranker"):
+        sync_table.search(query_type="hybrid").vector([1.0, 0.0]).text("alpha").rerank(
+            bad_reranker
+        )
+
+    async_db = await lancedb.connect_async(tmp_path)
+    async_table = await async_db.open_table("docs")
+
+    with pytest.raises(ValueError, match="instance of Reranker"):
+        async_table.query().nearest_to([1.0, 0.0]).nearest_to_text("alpha").rerank(
+            bad_reranker
+        )
+
+    with pytest.raises(ValueError, match="instance of Reranker"):
+        async_table.query().nearest_to_text("alpha").rerank(bad_reranker)
+
+    with pytest.raises(ValueError, match="instance of Reranker"):
+        async_table.vector_search([1.0, 0.0]).rerank(
+            bad_reranker, query_string="alpha"
+        )
+
+
+@pytest.mark.asyncio
+async def test_async_rerank_executes_falsy_reranker_subclass(tmp_path):
+    class _FalsyReranker(Reranker):
+        def __init__(self):
+            super().__init__()
+            self.calls = []
+
+        def __len__(self) -> int:
+            return 0
+
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            raise NotImplementedError
+
+        def rerank_fts(self, query: str, fts_results: pa.Table) -> pa.Table:
+            self.calls.append(("fts", query))
+            return fts_results.append_column(
+                "_relevance_score",
+                pa.array([1.0] * len(fts_results), type=pa.float32()),
+            )
+
+        def rerank_vector(self, query: str, vector_results: pa.Table) -> pa.Table:
+            self.calls.append(("vector", query))
+            return vector_results.append_column(
+                "_relevance_score",
+                pa.array([1.0] * len(vector_results), type=pa.float32()),
+            )
+
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table(
+        "docs",
+        [{"id": 1, "text": "alpha dog", "vector": [1.0, 0.0]}],
+    )
+    await table.create_index("text", config=lancedb.index.FTS())
+
+    fts_reranker = _FalsyReranker()
+    fts_res = (
+        await table.query().nearest_to_text("alpha").rerank(fts_reranker).to_arrow()
+    )
+    assert fts_reranker.calls == [("fts", "alpha")]
+    assert "_relevance_score" in fts_res.column_names
+
+    fts_batch_reranker = _FalsyReranker()
+    fts_batches = await (
+        await table.query()
+        .nearest_to_text("alpha")
+        .rerank(fts_batch_reranker)
+        .to_batches()
+    ).read_all()
+    assert fts_batch_reranker.calls == [("fts", "alpha")]
+    assert "_relevance_score" in pa.Table.from_batches(fts_batches).column_names
+
+    vec_reranker = _FalsyReranker()
+    vec_res = (
+        await table.vector_search([1.0, 0.0])
+        .rerank(vec_reranker, query_string="alpha")
+        .to_arrow()
+    )
+    assert vec_reranker.calls == [("vector", "alpha")]
+    assert "_relevance_score" in vec_res.column_names
+
+    vec_batch_reranker = _FalsyReranker()
+    vec_batches = await (
+        await table.vector_search([1.0, 0.0])
+        .rerank(vec_batch_reranker, query_string="alpha")
+        .to_batches()
+    ).read_all()
+    assert vec_batch_reranker.calls == [("vector", "alpha")]
+    assert "_relevance_score" in pa.Table.from_batches(vec_batches).column_names
