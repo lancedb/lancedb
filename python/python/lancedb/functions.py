@@ -29,7 +29,7 @@ import sys
 import textwrap
 import types
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -37,10 +37,12 @@ from typing import (
     Annotated,
     Any,
     Callable,
+    Generic,
     Literal,
     NamedTuple,
     Optional,
     TYPE_CHECKING,
+    TypeVar,
     Union,
     cast,
     get_args,
@@ -349,7 +351,8 @@ _BlobWriterPath = tuple[Union[_BlobWriterFieldStep, Literal["item"]], ...]
 
 
 class FunctionOutput(_OpenRemoteValue):
-    """Scalar or ordered named-struct output; unknown kinds remain decodable.
+    """Scalar, ordered named-struct or table output; unknown kinds remain
+    decodable. A ``table`` output's ``fields`` are the columns of its rows.
 
     A scalar output may be nullable. A named-struct output has no top-level
     nullability; its fields carry their own flags. Writer-capable outputs
@@ -2029,10 +2032,10 @@ def _validate_callable(function: Any) -> None:
             "decorated wrappers are not supported; put caching inside the function "
             "body or use a class Function with a cache in __init__"
         )
-    if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function):
+    if inspect.isasyncgenfunction(function):
         raise TypeError(
-            "generator Functions are not supported; return a value instead of "
-            "yielding, or return a list for multiple values"
+            "async generator Functions are not supported; use a synchronous "
+            "generator to return a table"
         )
     if inspect.isfunction(function) and function.__name__ == "<lambda>":
         raise TypeError("lambda Functions are not supported; use a named def instead")
@@ -2218,6 +2221,61 @@ def _function_output(output: pa.DataType | pa.Field | pa.Schema) -> FunctionOutp
     )
 
 
+_Row = TypeVar("_Row")
+
+if TYPE_CHECKING:
+    # A generator's declared return must be an iterator to a type checker.
+    Table = Iterator
+else:
+
+    class Table(Generic[_Row]):
+        """Return annotation of a table-returning Function.
+
+        A generator Function annotated ``-> Table[Chunk]`` yields one ``Chunk``
+        per output row. Bare ``-> Table`` takes its columns from
+        ``output_schema``.
+        """
+
+
+def _is_table_annotation(annotation: Any) -> bool:
+    return annotation is Table or get_origin(annotation) is Table
+
+
+def _table_output(
+    return_annotation: Any,
+    output_schema: Optional[pa.DataType | pa.Field | pa.Schema],
+) -> FunctionOutput:
+    """Row schema of a generator Function: each yielded value is one row."""
+    if _uses_blob_writer(return_annotation):
+        raise TypeError("BlobWriter is not supported in a table-returning Function")
+    if not _is_table_annotation(return_annotation):
+        raise TypeError(
+            "a generator Function returns a table: annotate it "
+            "Table[<struct type>], or Table with output_schema as a pyarrow.Schema"
+        )
+    if output_schema is None:
+        arguments = get_args(return_annotation)
+        if not arguments:
+            raise TypeError(
+                "a table-returning Function needs its columns: annotate it "
+                "Table[<struct type>] or pass output_schema as a pyarrow.Schema"
+            )
+        output_schema, nullable = _annotation_type(arguments[0])
+        if nullable:
+            raise TypeError("a table-returning Function cannot yield None rows")
+    if isinstance(output_schema, pa.Field) or not (
+        isinstance(output_schema, pa.Schema) or pa.types.is_struct(output_schema)
+    ):
+        raise TypeError(
+            "a table-returning Function yields rows of a struct type or a "
+            "pyarrow.Schema"
+        )
+    output = _function_output(output_schema)
+    if output.blob_writer_paths:
+        raise TypeError("BlobWriter is not supported in a table-returning Function")
+    return output._copy(update={"kind": "table"})
+
+
 def _infer_signature(
     function: Callable[..., Any],
     input_schema: Optional[pa.Schema],
@@ -2294,13 +2352,23 @@ def _infer_signature(
     if missing:
         raise TypeError(f"missing Function annotations: {missing!r}")
     return_annotation = annotations.get("return")
-    if _uses_blob_writer(return_annotation):
+    if inspect.isgeneratorfunction(function):
+        if _is_vectorized_callable(function, method=method):
+            raise TypeError(
+                "a table-returning Function takes one row per call, not "
+                "pyarrow.Array or pyarrow.RecordBatch inputs"
+            )
+        output = _table_output(return_annotation, output_schema)
+    elif _is_table_annotation(return_annotation):
+        raise TypeError("a Function annotated Table must be a generator")
+    elif _uses_blob_writer(return_annotation):
         output_schema = _writer_annotation_output(
             return_annotation,
             output_schema,
             vectorized=_is_vectorized_callable(function, method=method),
         )
-    if output_schema is not None:
+        output = _function_output(output_schema)
+    elif output_schema is not None:
         output = _function_output(output_schema)
     else:
         output_type, output_nullable = _annotation_type(return_annotation)
@@ -3961,9 +4029,12 @@ def function(
     reuses them. An instance serves many batches of one binding, so state is
     shared across them, but not across instances or workers.
 
-    Functions and ``__call__`` methods must return a value. Generators,
-    including async generators, are not supported; return a list to produce
-    multiple values for a list output. Lambdas and decorated wrappers such as
+    A generator function or ``__call__`` returns a table: each ``yield`` is
+    one output row, zero or more per input row. Annotate it
+    ``Table[<struct type>]``, or ``Table`` with ``output_schema`` as a
+    ``pyarrow.Schema``. A table-returning Function is called in ``FROM``,
+    not bound as a column. Async generators are not supported. Lambdas and
+    decorated wrappers such as
     ``functools.lru_cache`` are not supported. Use a named ``def`` and keep
     caches inside the body or in a class instance initialized by ``__init__``.
     Callable input parameters cannot have defaults; move configurable values
@@ -4355,6 +4426,7 @@ __all__ = [
     "ResolvedEnvironmentProvenance",
     "ResolvedPackage",
     "RefreshColumnResult",
+    "Table",
     "FunctionErrors",
     "AsyncFunctionErrors",
     "FunctionErrorGroup",
