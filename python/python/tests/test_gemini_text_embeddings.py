@@ -114,3 +114,19 @@ def test_source_embeddings_skip_null_and_empty_texts(fake_genai, monkeypatch):
     sent.clear()
     assert model.compute_source_embeddings([None, ""]) == [None, None]
     assert sent == []
+
+
+def test_source_embeddings_forward_document_title(fake_genai, monkeypatch):
+    model = get_registry().get("gemini-text").create()
+    configs = []
+    embed = model.client.models.embed_content
+
+    def record(model, contents, config):
+        configs.append(config)
+        return embed(model, contents, config)
+
+    monkeypatch.setattr(model.client.models, "embed_content", record)
+    model.compute_source_embeddings(["a"], title="Field notes")
+    model.compute_source_embeddings(["b"], title="Ignored", task_type="retrieval_query")
+    assert configs[0].title == "Field notes"
+    assert not hasattr(configs[1], "title")
