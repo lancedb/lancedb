@@ -62,7 +62,7 @@ def helper_package(tmp_path, monkeypatch):
         for path, source in files.items():
             target = root / path
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(textwrap.dedent(source))
+            target.write_bytes(textwrap.dedent(source).encode("utf-8"))
         monkeypatch.syspath_prepend(str(tmp_path))
         for module in [
             module for module in sys.modules if module.split(".")[0] == name
@@ -1463,7 +1463,7 @@ def test_module_entry_runs_authored_decorator_and_preserves_traceback(helper_pac
             if value < 0:
                 raise ValueError("negative input")
             return 2 * value
-    """)
+    """).replace("\n", "\r\n")
     package = helper_package(
         "fx_scoring",
         {
