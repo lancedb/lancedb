@@ -6172,6 +6172,41 @@ def test_merge_insert_struct_subschema(mem_db: DBConnection, source, expected):
     assert output.to_pylist() == [{"id": 1, "info": expected, "label": "kept"}]
 
 
+@pytest.mark.parametrize("input_type", ["rows", "dataframe", "iterator"])
+@pytest.mark.parametrize(
+    "source, expected",
+    [
+        ({"tags": {"k": "new"}}, {"tags": [("k", "new")], "note": "keep"}),
+        ({"note": None}, {"tags": [("k", "old")], "note": None}),
+    ],
+)
+def test_merge_insert_partial_struct_with_map(
+    mem_db: DBConnection, input_type, source, expected
+):
+    info = pa.struct(
+        [("tags", pa.map_(pa.string(), pa.string())), ("note", pa.string())]
+    )
+    schema = pa.schema([("id", pa.int64()), ("info", info)])
+    initial = pa.Table.from_pylist(
+        [{"id": i, "info": {"tags": {"k": "old"}, "note": "keep"}} for i in range(2)],
+        schema=schema,
+    )
+    table = mem_db.create_table(
+        "partial_map",
+        data=initial,
+        storage_options={"new_table_data_storage_version": "2.2"},
+    )
+    updates = [{"id": i, "info": source} for i in range(2)]
+    if input_type == "dataframe":
+        updates = pytest.importorskip("pandas").DataFrame(updates)
+    elif input_type == "iterator":
+        updates = iter([updates[:1], updates[1:]])
+
+    table.merge_insert("id").when_matched_update_all().execute(updates)
+
+    assert table.to_arrow()["info"].to_pylist() == [expected, expected]
+
+
 def test_repeated_partial_merge_insert_with_scalar_index(mem_db: DBConnection):
     def make_batch(start: int) -> pa.Table:
         return pa.table(
