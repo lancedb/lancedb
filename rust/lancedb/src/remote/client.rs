@@ -2469,9 +2469,12 @@ mod tests {
                 matches!(err, Error::InvalidInput { .. }),
                 "expected InvalidInput, got {err:?}"
             );
+            assert!(err.to_string().contains("cert_file"));
+            assert!(err.to_string().contains("key_file"));
 
             let err = crate::connect("db://test")
                 .api_key("test-key")
+                .region("us-east-2")
                 .host_override("http://localhost")
                 .client_config(client_config)
                 .execute()
@@ -2482,6 +2485,8 @@ mod tests {
                 matches!(err, Error::InvalidInput { .. }),
                 "expected InvalidInput, got {err:?}"
             );
+            assert!(err.to_string().contains("cert_file"));
+            assert!(err.to_string().contains("key_file"));
         }
 
         // TLS config without client cert/key remains valid.
