@@ -54,6 +54,8 @@ from .permutation import (
     _table_from_pickle_state,
     _table_to_pickle_state,
 )
+from .query import _U32_MAX
+from .schema import schema_has_blob_field
 from .table import LanceTable, Table
 
 logger = logging.getLogger(__name__)
@@ -2025,8 +2027,15 @@ class StreamingDataset(IterableDataset):
             pinned_for_setup = self._open_pinned_table()
             # An ordered take needs explicit output names to hide its internal
             # ordering column. Resolve the default projection once per dataset.
-            self._all_columns = (
-                pinned_for_setup.schema.names if columns is None else None
+            setup_schema = pinned_for_setup.schema
+            self._all_columns = setup_schema.names if columns is None else None
+            # Unfiltered blocks of an Embedded table without blob columns skip the
+            # sync query builder's per-call preparation (see _read_block). Blob
+            # columns need that preparation, so those tables keep the builder.
+            self._native_block_scan = (
+                filter is None
+                and isinstance(pinned_for_setup, LanceTable)
+                and not schema_has_blob_field(setup_schema)
             )
             self._live_offsets: Optional[np.ndarray] = None
             if filter is None:
@@ -2288,6 +2297,10 @@ class StreamingDataset(IterableDataset):
     def _pinned_lance_dataset(self, pinned_table):
         """Native pylance handle for ``pinned_table``, if it's an on-disk table.
 
+        Only filtered block reads use it, for pylance's ordered ``take()``;
+        unfiltered blocks of an Embedded table read through the table's own
+        ordered scan instead (see ``_read_block``).
+
         ``to_lance()`` raises ``NotImplementedError`` on ``RemoteTable`` and
         ``ImportError`` when the optional pylance package is not installed;
         both fall back to the query builder. It also fails,
@@ -2348,23 +2361,39 @@ class StreamingDataset(IterableDataset):
         columns: Optional[list[str] | dict[str, str]],
     ) -> pa.Table:
         """Read one 2-phase block slice's live rows, in natural (ascending) order."""
-        lance_ds = self._pinned_lance_dataset(pinned_table)
         block_start = block.block_id * self._block_size
         row_start = block_start + block.start
         row_end = block_start + block.stop
         if self._filter is None:
-            if lance_ds is not None:
-                # Local table: pylance's positional range scan returns rows in
-                # storage order and is much faster than a take.
-                return lance_ds.scanner(
-                    offset=row_start, limit=row_end - row_start, columns=columns
-                ).to_table()
-            # Remote offset/limit pages don't guarantee a consistent row order
-            # across requests, so independent pages can overlap or skip rows;
-            # explicit offsets name exactly this block's rows.
+            if isinstance(pinned_table, LanceTable) and row_start <= _U32_MAX:
+                # Embedded table: an ordered offset/limit scan of the pinned
+                # version. Lance pushes the range down to a metadata-pruned scan
+                # of only this block's rows, in storage order, which is the
+                # _rowoffset order the block plan counts in. use_rte(False) reads
+                # the base table, which is all a version pin can see (block mode
+                # rejects RTE tables up front anyway).
+                if self._native_block_scan:
+                    return self._read_block_native(
+                        pinned_table, columns, row_start, row_end - row_start
+                    )
+                query = (
+                    pinned_table.search()
+                    .offset(row_start)
+                    .limit(row_end - row_start)
+                    .scan_in_order(True)
+                    .use_rte(False)
+                )
+                if columns is not None:
+                    query = query.select(columns)
+                return query.to_arrow()
+            # Enterprise offset/limit pages don't guarantee a consistent row
+            # order across requests, so independent pages can overlap or skip
+            # rows; explicit offsets name exactly this block's rows. Embedded
+            # offsets beyond the query builder's u32 bound take this path too.
             offsets = np.arange(row_start, row_end, dtype=np.int64)
         else:
             offsets = self._live_offsets[row_start:row_end]
+            lance_ds = self._pinned_lance_dataset(pinned_table)
             if lance_ds is not None:
                 # Local table: pylance's native take() preserves the requested
                 # offset order already, so no sort-and-rebuild pass is needed.
@@ -2375,6 +2404,33 @@ class StreamingDataset(IterableDataset):
             .select(self._all_columns if columns is None else columns)
             .to_arrow()
         )
+
+    @staticmethod
+    def _read_block_native(
+        pinned_table: LanceTable,
+        columns: Optional[list[str] | dict[str, str]],
+        offset: int,
+        limit: int,
+    ) -> pa.Table:
+        """Read one unfiltered block of a blob-free Embedded table.
+
+        Runs the same ordered offset/limit scan as ``search().to_arrow()`` but
+        builds the native query directly. The sync builder spends roughly
+        0.1-0.15 ms per call on preparation a block read doesn't need (reading
+        the schema to look for blob columns, validating and translating its own
+        query object, finalising blob output), which is 10-15% of a 512-row
+        block. The table was checked for blob columns once at construction, so
+        that work can be skipped. Each block starts from a fresh native query
+        rather than reusing one, because query objects are mutable and block
+        reads run concurrently on the prefetch threads.
+        """
+        query = pinned_table._table.query()
+        if columns is not None:
+            query = query.select(columns)
+        query = query.scan_in_order(True).use_rte(False).offset(offset).limit(limit)
+        # No blob columns, so there is no blob row id to add.
+        query._blob_row_id_prepared = True
+        return query._execute_eager_sync()
 
     def _shuffled_block_order(self) -> list[int]:
         """The epoch's block permutation, derived only from scalar config."""
