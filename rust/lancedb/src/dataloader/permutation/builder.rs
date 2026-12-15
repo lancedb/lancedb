@@ -636,13 +636,14 @@ mod tests {
             path => panic!("the filtered scan must not be sent: {path}"),
         });
 
-        let err = PermutationBuilder::new(table)
+        let Err(err) = PermutationBuilder::new(table)
             .with_filter("value > 0".to_string())
             .with_use_scalar_index(false)
             .build()
             .await
-            .err()
-            .expect("the builder's scan must carry use_scalar_index(false)");
+        else {
+            panic!("the builder's scan must carry use_scalar_index(false)");
+        };
         assert!(
             matches!(&err, Error::NotSupported { message }
                 if message.contains("use_scalar_index(false)")),
