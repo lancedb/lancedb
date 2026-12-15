@@ -4035,6 +4035,42 @@ describe("schema evolution", function () {
     );
   });
 
+  it("preserves nested child field metadata in alterColumns", async function () {
+    const con = await connect(tmpDir.name);
+    const table = await con.createTable("list_meta", [{ val: [1.5, 2.5] }], {
+      schema: new Schema([
+        new Field(
+          "val",
+          new arrow.List(new arrow.Field("item", new arrow.Float32(), true)),
+          true,
+        ),
+      ]),
+    });
+
+    const targetType = new arrow.List(
+      new arrow.Field(
+        "item",
+        new arrow.Float64(),
+        true,
+        new Map([
+          ["unit", "meters"],
+          ["source", "sensor"],
+        ]),
+      ),
+    );
+    await table.alterColumns([{ path: "val", dataType: targetType }]);
+
+    const updatedSchema = await table.schema();
+    const updatedList = updatedSchema.fields[0].type as arrow.List;
+    expect(updatedList.children[0].type).toEqual(new arrow.Float64());
+    expect(updatedList.children[0].metadata).toEqual(
+      new Map([
+        ["unit", "meters"],
+        ["source", "sensor"],
+      ]),
+    );
+  });
+
   it("can drop a column from the schema", async function () {
     const con = await connect(tmpDir.name);
     const table = await con.createTable("vectors", [

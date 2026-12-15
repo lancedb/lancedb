@@ -59,6 +59,7 @@ import {
 import { validateArrowExtensionSchemas } from "./native";
 import {
   sanitizeField,
+  sanitizeMetadata,
   sanitizeSchema,
   sanitizeTable,
   sanitizeType,
@@ -2694,7 +2695,7 @@ interface JsonField {
   name: string;
   type: JsonDataType;
   nullable: boolean;
-  metadata: Map<string, string>;
+  metadata: Record<string, string>;
 }
 
 // Lance spells time units as "s", "ms", "us" and "ns", not as arrow's
@@ -2826,11 +2827,12 @@ export function dataTypeToJson(dataType: DataType): JsonDataType {
 }
 
 function fieldToJson(field: Field): JsonField {
+  const metadata = sanitizeMetadata(field.metadata);
   return {
     name: field.name,
     type: dataTypeToJson(field.type),
     nullable: field.nullable,
-    metadata: field.metadata,
+    metadata: metadata ? Object.fromEntries(metadata) : {},
   };
 }
 
