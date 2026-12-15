@@ -1885,15 +1885,13 @@ impl Table {
     ///
     /// # Cancellation
     ///
-    /// Dropping the returned future before it completes does not guarantee that
-    /// nothing was written. If the drop lands while the final commit is in
-    /// flight, the commit may still succeed on storage; it is then reported to
-    /// the caller as a cancellation, i.e. an **unknown outcome**. The commit
-    /// step runs in its own task precisely so that a commit which landed also
-    /// refreshes this table handle, but callers that retry must use an
-    /// idempotent write key (or check the table version) rather than assuming
-    /// the previous attempt did nothing. [`Table::begin_write`] exposes a staged
-    /// write whose commit can be retried against a known write id.
+    /// If you drop the future returned by `execute()` before it completes,
+    /// the outcome of the write is unknown. An in-flight commit can still
+    /// succeed after you read an unchanged table version. `Table::add` has
+    /// no idempotency key, so retrying an append can duplicate rows.
+    ///
+    /// For staged writes, see [`Table::begin_write`] and the retry guidance
+    /// in [`StagedWrite::commit`].
     pub fn add<T: Scannable + 'static>(&self, data: T) -> AddDataBuilder {
         AddDataBuilder::new(
             self.inner.clone(),
