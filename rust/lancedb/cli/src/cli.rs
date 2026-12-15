@@ -120,7 +120,7 @@ async fn run_sql_with_connection(args: SqlArgs, connection: ResolvedConnection) 
             .await;
         }
         SqlInput::Shell => {
-            return crate::client::run_client_with_writer(&connection, args.format, None).await
+            return crate::client::run_client_with_format(&connection, args.format, None).await
         }
         SqlInput::File(path) => std::fs::read_to_string(&path)
             .with_context(|| format!("Failed to read SQL file '{path}'"))?,

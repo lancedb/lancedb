@@ -1656,8 +1656,17 @@ where
     }
 }
 
-// Compatibility functions for tests that use writer
+/// The interactive shell with table output.
+#[deprecated(note = "use run_client_with_format, which takes the output format")]
 pub async fn run_client_with_writer(
+    conn: &ResolvedConnection,
+    writer: Option<Box<dyn std::io::Write + Send + 'static>>,
+) -> anyhow::Result<()> {
+    run_client_with_format(conn, "table".to_string(), writer).await
+}
+
+/// The interactive shell, printing results in `format`.
+pub async fn run_client_with_format(
     conn: &ResolvedConnection,
     format: String,
     writer: Option<Box<dyn std::io::Write + Send + 'static>>,
@@ -2150,6 +2159,17 @@ mod tests {
 #[cfg(test)]
 mod watch_tests {
     use super::*;
+
+    /// The old two-argument shell entry point still compiles for callers.
+    #[test]
+    #[allow(deprecated)]
+    fn the_old_shell_entry_point_still_exists() {
+        fn _old(
+            conn: &ResolvedConnection,
+        ) -> impl std::future::Future<Output = anyhow::Result<()>> + '_ {
+            super::run_client_with_writer(conn, None)
+        }
+    }
 
     #[tokio::test]
     async fn quit_stops_the_script() {
