@@ -30,6 +30,34 @@ def test_package_includes_pep_561_marker():
     assert resources.files(lancedb).joinpath("py.typed").is_file()
 
 
+@pytest.mark.parametrize(
+    "directory", ["data with spaces", "data%20literal", "café#data"]
+)
+@pytest.mark.parametrize("create_with_uri", [False, True])
+@pytest.mark.parametrize("uri_prefix", ["file://", "file:"])
+def test_file_uri_and_path_open_the_same_database(
+    tmp_path, directory, create_with_uri, uri_prefix
+):
+    path = tmp_path / directory
+    uri = uri_prefix + path.as_uri()[len("file://") :]
+    db = lancedb.connect(uri if create_with_uri else path)
+    db.create_table("items", data=[{"id": 1}])
+
+    assert (path / "items.lance").is_dir()
+    reopened = lancedb.connect(path if create_with_uri else uri)
+    assert reopened.open_table("items").to_arrow().to_pylist() == [{"id": 1}]
+
+
+def test_plain_path_keeps_literal_percent_encoding(tmp_path):
+    path = tmp_path / "data%20literal"
+    db = lancedb.connect(str(path))
+    db.create_table("items", data=[{"id": 1}])
+
+    assert (path / "items.lance").is_dir()
+    assert not (tmp_path / "data literal").exists()
+    assert lancedb.connect(path).open_table("items").count_rows() == 1
+
+
 def test_basic(tmp_path):
     db = lancedb.connect(tmp_path)
 
