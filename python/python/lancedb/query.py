@@ -1251,6 +1251,11 @@ def _normalize_sync_query_window(value: Union[int, float], name: str) -> int:
     whole-number floats, ...) still works, and negative values keep their
     legacy meaning (handled by the caller).
     """
+    if type(value) is int:
+        # Plain ints need no conversion; only the range check below applies.
+        if value > _U32_MAX:
+            raise OverflowError(f"{name} exceeds maximum supported value ({_U32_MAX})")
+        return value
     if isinstance(value, (bool, np.bool_)) or (
         isinstance(value, np.ndarray) and value.dtype == np.bool_
     ):
