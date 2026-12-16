@@ -207,11 +207,18 @@ binding supplies its own values, as in `version(value=col("value"), factor=2.0)`
 Use `__init__` to load models, open clients, or build rate limiters. Every batch
 served by that instance reuses its state.
 
-### Fix constructor arguments for a version
+### Fix constructor arguments for a version {#fixed-initialization}
 
 Use `init=` when a value must stay the same for every column using a Function
 version. For example, the width of an embedding determines both its Arrow type
 and the length of the zero vector returned for a missing input.
+
+<Note>
+Before registering a Function with `init=`, make sure your Python SDK, LanceDB
+Enterprise server, and Function worker images all support fixed constructor
+arguments. Before downgrading to a deployment without this support, move
+affected workloads to Function versions without fixed arguments.
+</Note>
 
 <CodeGroup>
 ```python Python icon="python"
