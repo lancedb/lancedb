@@ -49,6 +49,16 @@ impl RRFReranker {
     ///
     /// Returns [`Error::InvalidInput`] if `k` is not finite or is less than or
     /// equal to zero.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lancedb::{Error, rerankers::rrf::RRFReranker};
+    ///
+    /// assert!(RRFReranker::try_new(60.0).is_ok());
+    /// let error = RRFReranker::try_new(0.0).unwrap_err();
+    /// assert!(matches!(error, Error::InvalidInput { .. }));
+    /// ```
     pub fn try_new(k: f32) -> Result<Self> {
         let reranker = Self::new(k);
         reranker.validate_k()?;
