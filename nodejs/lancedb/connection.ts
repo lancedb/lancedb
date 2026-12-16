@@ -106,6 +106,26 @@ export interface CreateTableOptions {
 
   /** Lance write parameters for the initial table creation write (Embedded only). */
   writeParams?: LanceWriteParams;
+
+  /**
+   * Allow writing external blob URIs whose path falls outside the connection's
+   * registered `base_paths`. Defaults to `false`.
+   *
+   * Note: This stores a URI reference rather than copying blob bytes; the
+   * referenced object must remain accessible at that URI when reading later.
+   *
+   * @example
+   * ```ts
+   * const db = await lancedb.connect("/path/to/db");
+   * await db.createTable("docs", data, {
+   *   allowExternalBlobOutsideBases: true,
+   * });
+   * const tbl = await db.openTable("docs", undefined, {
+   *   allowExternalBlobOutsideBases: true,
+   * });
+   * ```
+   */
+  allowExternalBlobOutsideBases?: boolean;
 }
 
 export interface OpenTableOptions {
@@ -971,6 +991,7 @@ export class LocalConnection extends Connection {
       namespacePath ?? [],
       storageOptions,
       options?.writeParams,
+      options?.allowExternalBlobOutsideBases,
     );
 
     return new LocalTable(innerTable);
@@ -994,6 +1015,12 @@ export class LocalConnection extends Connection {
       // Third argument is options object (backwards compatibility)
       namespacePath = undefined;
       createOptions = namespacePathOrOptions ?? options;
+    }
+
+    if (createOptions?.allowExternalBlobOutsideBases) {
+      throw new Error(
+        "allowExternalBlobOutsideBases is only supported when creating a table with data",
+      );
     }
 
     let mode: string = createOptions?.mode ?? "create";
