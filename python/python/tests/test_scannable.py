@@ -390,16 +390,6 @@ def test_columnar_dict_sync_table_operations(tmp_db):
     table.add(iter(batches))
     _assert_columnar_table_contents(table.to_arrow().sort_by("id"))
 
-    # Legacy merge() and add_columns() seams
-    table.merge(
-        {
-            "id": np.array([1, 2], dtype=np.int64),
-            "extra": np.array([100, 200], dtype=np.int64),
-        },
-        left_on="id",
-    )
-    assert table.to_arrow().sort_by("id")["extra"].to_pylist()[:2] == [100, 200]
-
     inferred_table = tmp_db.create_table(
         "col_inferred_sync",
         data={
@@ -422,6 +412,21 @@ def test_columnar_dict_sync_table_operations(tmp_db):
     iter_table = tmp_db.create_table("col_iter_sync", data=iter(batches))
     assert iter_table.schema.field("vector").type == pa.list_(pa.float32(), 2)
     assert iter_table.to_arrow().sort_by("id")["id"].to_pylist() == [6, 7]
+
+
+def test_columnar_dict_sync_merge(tmp_db):
+    pytest.importorskip("lance")
+    table = tmp_db.create_table(
+        "col_merge", data={"id": np.array([1, 2, 3], dtype=np.int64)}
+    )
+    table.merge(
+        {
+            "id": np.array([1, 2], dtype=np.int64),
+            "extra": np.array([100, 200], dtype=np.int64),
+        },
+        left_on="id",
+    )
+    assert table.to_arrow().sort_by("id")["extra"].to_pylist() == [100, 200, None]
 
 
 @pytest.mark.asyncio
