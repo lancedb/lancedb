@@ -294,6 +294,8 @@ def is_vector_column(data_type: pa.DataType) -> bool:
         or pa.types.is_uint8(data_type.value_type)
     ):
         return True
+    # LargeList can carry a discoverable vector dimension, but Lance does not
+    # currently accept it as a vector column for query execution.
     elif pa.types.is_list(data_type):
         return is_vector_column(data_type.value_type)
     return False
@@ -303,7 +305,7 @@ def infer_vector_column_dim(data_type: pa.DataType) -> Optional[int]:
     data_type = _unwrap_rank1_tensor_type(data_type)
     if pa.types.is_fixed_size_list(data_type):
         return data_type.list_size
-    if pa.types.is_list(data_type):
+    if pa.types.is_list(data_type) or pa.types.is_large_list(data_type):
         return infer_vector_column_dim(data_type.value_type)
     return None
 

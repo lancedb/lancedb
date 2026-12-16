@@ -36,6 +36,7 @@ from lancedb.util import (
     get_uri_location,
     get_uri_scheme,
     inf_vector_column_query,
+    infer_vector_column_dim,
     infer_vector_column_name,
     join_uri,
     value_to_sql,
@@ -2116,6 +2117,56 @@ def test_inf_vector_column_query_dim_mismatch_still_resolves():
     assert inf_vector_column_query(schema, dim=32) == "vector_col"
     assert inf_vector_column_query(schema, dim=120) == "vector_col"
     assert inf_vector_column_query(schema) == "vector_col"
+
+
+@pytest.mark.parametrize(
+    "outer_list", [pa.list_, pa.large_list], ids=["list", "large-list"]
+)
+def test_infer_vector_column_dim_multivector_list_types(outer_list):
+    multivector_type = outer_list(pa.list_(pa.float32(), 3))
+
+    assert infer_vector_column_dim(multivector_type) == 3
+
+
+def test_inf_vector_column_query_excludes_large_list_multivectors():
+    multivector_type = pa.large_list(pa.list_(pa.float32(), 3))
+    schema = pa.schema({"vector": multivector_type})
+
+    with pytest.raises(ValueError, match="There is no vector column"):
+        inf_vector_column_query(schema, dim=3)
+
+
+def test_inf_vector_column_query_ignores_large_list_in_mixed_schema():
+    schema = pa.schema(
+        {
+            "vector": pa.list_(pa.float32(), 3),
+            "large_multivector": pa.large_list(pa.list_(pa.float32(), 3)),
+        }
+    )
+
+    assert inf_vector_column_query(schema, dim=3) == "vector"
+    assert inf_vector_column_query(schema) == "vector"
+
+
+def test_auto_vector_query_ignores_large_list_in_mixed_schema(tmp_path):
+    data = pa.table(
+        {
+            "id": [1, 2],
+            "vector": pa.array(
+                [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]],
+                type=pa.list_(pa.float32(), 3),
+            ),
+            "large_multivector": pa.array(
+                [[[0.0, 0.0, 0.0]], [[1.0, 1.0, 1.0]]],
+                type=pa.large_list(pa.list_(pa.float32(), 3)),
+            ),
+        }
+    )
+    table = lancedb.connect(tmp_path).create_table("vectors", data)
+
+    results = table.search([0.0, 0.0, 0.0]).limit(1).to_list()
+
+    assert [result["id"] for result in results] == [1]
 
 
 def test_inf_vector_column_query_dim_mismatch_with_multiple_columns():
