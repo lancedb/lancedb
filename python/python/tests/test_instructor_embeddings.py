@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-from types import SimpleNamespace
-
 import numpy as np
 import pyarrow as pa
 import pytest
@@ -35,21 +33,10 @@ class FakeSentenceTransformer:
 
 
 def _fake_instructor(monkeypatch, results=None):
-    from lancedb.embeddings import instructor as instructor_module
+    from lancedb.embeddings.instructor import InstructorEmbeddingFunction
 
-    modules = {
-        "sentence_transformers": SimpleNamespace(
-            SentenceTransformer=lambda name, device: FakeSentenceTransformer(
-                name, device, results
-            )
-        ),
-        "torch": None,
-    }
-    monkeypatch.setattr(
-        instructor_module,
-        "attempt_import_or_raise",
-        lambda name, *_: modules[name],
-    )
+    model = FakeSentenceTransformer("org/instructor-model", "cpu", results)
+    monkeypatch.setattr(InstructorEmbeddingFunction, "get_model", lambda self: model)
     return (
         get_registry()
         .get("instructor")
