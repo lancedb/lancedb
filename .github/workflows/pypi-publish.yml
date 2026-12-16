@@ -38,7 +38,7 @@ jobs:
   linux:
     name: Python ${{ matrix.config.package_name }} ${{ matrix.config.platform }} manylinux${{ matrix.config.manylinux }}
     # ARM64 and compatibility release builds can exceed an hour with cold fat LTO.
-    timeout-minutes: ${{ (matrix.config.platform == 'aarch64' || matrix.config.package_name == 'lancedb-compat') && 120 || 60 }}
+    timeout-minutes: ${{ (matrix.config.platform == 'aarch64' || matrix.config.package_name == 'lancedb-compat') && 120 || 90 }}
     strategy:
       matrix:
         config:
@@ -202,7 +202,7 @@ jobs:
           if-no-files-found: error
   free-threaded-mac:
     name: Python 3.15t macOS ARM64
-    timeout-minutes: 120
+    timeout-minutes: 150
     runs-on: warp-macos-14-arm64-6x
     env:
       MACOSX_DEPLOYMENT_TARGET: 10.15
