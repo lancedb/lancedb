@@ -720,7 +720,12 @@ function isNativeClass(value: AnyFn): boolean {
 
 function wrapOwnFunctions(owner: object): void {
   for (const key of Object.getOwnPropertyNames(owner)) {
-    if (key === "prototype" || key === "length" || key === "name") {
+    if (
+      key === "constructor" ||
+      key === "prototype" ||
+      key === "length" ||
+      key === "name"
+    ) {
       continue;
     }
     const descriptor = Object.getOwnPropertyDescriptor(owner, key);
