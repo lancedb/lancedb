@@ -1384,6 +1384,24 @@ def test_to_pydantic_with_forbidden_extra_skips_search_columns(mem_db):
     assert scored.distance == 0.0
 
 
+@pytest.mark.asyncio
+async def test_to_pydantic_with_forbidden_extra_rejects_stored_query_index(
+    mem_db, mem_db_async
+):
+    class Item(LanceModel):
+        model_config = pydantic.ConfigDict(extra="forbid")
+        id: int
+
+    data = pa.table({"id": [1], "query_index": [7]})
+    tbl = mem_db.create_table("items", data=data)
+    with pytest.raises(pydantic.ValidationError, match="query_index"):
+        tbl.search().select(["id", "query_index"]).to_pydantic(Item)
+
+    async_tbl = await mem_db_async.create_table("items", data=data)
+    with pytest.raises(pydantic.ValidationError, match="query_index"):
+        await async_tbl.query().select(["id", "query_index"]).to_pydantic(Item)
+
+
 @pytest.mark.skipif(
     Version(pydantic.VERSION) < Version("2.11"),
     reason="serialize_by_alias requires pydantic>=2.11",

@@ -246,25 +246,29 @@ _GENERATED_COLUMNS = frozenset(
 )
 
 
+def _unread_generated_columns(model: type[T], columns: List[str]) -> set[str]:
+    """Generated columns in ``columns`` that a model forbidding extras rejects.
+
+    A search adds _distance or _score to every result, and pydantic cannot
+    declare a field under an underscore name, so such a model would reject
+    every row unless these columns are dropped.
+    """
+    if model.model_config.get("extra") != "forbid":
+        return set()
+    read = set(model.model_fields) | {
+        _top_level_alias_key(alias)
+        for field in model.model_fields.values()
+        for alias in _alias_choices(field.validation_alias or field.alias)
+    }
+    return (_GENERATED_COLUMNS & set(columns)) - read
+
+
 def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:
     """Build ``model`` instances from result rows.
 
     A table created from a LanceModel stores each field under its name. Use a
     flat validation alias for a stored value when no supplied alias resolves.
     """
-    if model.model_config.get("extra") == "forbid":
-        # A search adds _distance or _score to every result, and pydantic
-        # cannot declare a field under an underscore name, so a model that
-        # forbids extra keys would reject every row. Drop the generated
-        # columns that no field reads.
-        read = set(model.model_fields) | {
-            _top_level_alias_key(alias)
-            for field in model.model_fields.values()
-            for alias in _alias_choices(field.validation_alias or field.alias)
-        }
-        dropped = _GENERATED_COLUMNS - read
-        rows = [{k: v for k, v in row.items() if k not in dropped} for row in rows]
-
     if model.model_config.get("validate_by_alias", True) is False:
         # Name-only validation: pydantic reads field names and ignores aliases.
         return [model(**row) for row in rows]
@@ -3059,7 +3063,12 @@ class LanceQueryBuilder(ABC):
         -------
         List[LanceModel]
         """
-        return _rows_to_models(model, _table_to_rows(self.to_arrow(timeout=timeout)))
+        tbl = self.to_arrow(timeout=timeout)
+        generated = _unread_generated_columns(model, tbl.column_names)
+        if generated:
+            # A table may store its own column under one of these names.
+            generated -= set(self._table.schema.names)
+        return _rows_to_models(model, _table_to_rows(tbl.drop_columns(list(generated))))
 
     def to_polars(self, *, timeout: Optional[timedelta] = None) -> "pl.DataFrame":
         """
@@ -7534,9 +7543,12 @@ class AsyncQueryBase(object):
         -------
         list[LanceModel]
         """
-        return _rows_to_models(
-            model, _table_to_rows(await self.to_arrow(timeout=timeout))
-        )
+        tbl = await self.to_arrow(timeout=timeout)
+        generated = _unread_generated_columns(model, tbl.column_names)
+        if generated and self._table is not None:
+            # A table may store its own column under one of these names.
+            generated -= set((await self._table.schema()).names)
+        return _rows_to_models(model, _table_to_rows(tbl.drop_columns(list(generated))))
 
     async def explain_plan(self, verbose: Optional[bool] = False):
         """Return the execution plan for this query.
