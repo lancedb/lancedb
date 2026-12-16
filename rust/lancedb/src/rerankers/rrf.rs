@@ -27,15 +27,44 @@ pub struct RRFReranker {
 }
 
 impl RRFReranker {
-    /// Create a new RRFReranker
+    /// Create a new RRFReranker without validating `k`.
     ///
     /// The parameter k is a constant used in the RRF formula (default is 60).
     /// Each result contributes `1 / (k + rank)`, with ranks starting at 1.
     /// Experiments indicate that k = 60 was near-optimal, but that the choice
     /// is not critical. See paper:
     /// https://plg.uwaterloo.ca/~gvcormac/cormacksigir09-rrf.pdf
+    ///
+    /// Vector, full-text, hybrid, and multivector reranking return
+    /// [`Error::InvalidInput`] if `k` is not finite or is less than or equal
+    /// to zero. Use [`Self::try_new`] to validate `k` when constructing the
+    /// reranker.
     pub fn new(k: f32) -> Self {
         Self { k }
+    }
+
+    /// Create a new RRFReranker after validating `k`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if `k` is not finite or is less than or
+    /// equal to zero.
+    pub fn try_new(k: f32) -> Result<Self> {
+        let reranker = Self::new(k);
+        reranker.validate_k()?;
+        Ok(reranker)
+    }
+
+    fn validate_k(&self) -> Result<()> {
+        if !self.k.is_finite() || self.k <= 0.0 {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "RRF Reranker k must be a finite number greater than 0, got {}",
+                    self.k
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// Fuse independent vector rankings from the same table snapshot.
@@ -78,6 +107,7 @@ impl RRFReranker {
         results: &[RecordBatch],
         deduplicate: bool,
     ) -> Result<RecordBatch> {
+        self.validate_k()?;
         let first = results.first().ok_or_else(|| Error::InvalidInput {
             message: "expected at least one vector result list".into(),
         })?;
@@ -156,10 +186,12 @@ impl Reranker for RRFReranker {
         _query: &str,
         vector_results: RecordBatch,
     ) -> Result<RecordBatch> {
+        self.validate_k()?;
         self.rerank_list(vector_results)
     }
 
     async fn rerank_fts(&self, _query: &str, fts_results: RecordBatch) -> Result<RecordBatch> {
+        self.validate_k()?;
         self.rerank_list(fts_results)
     }
 
@@ -173,6 +205,7 @@ impl Reranker for RRFReranker {
         vector_results: RecordBatch,
         fts_results: RecordBatch,
     ) -> Result<RecordBatch> {
+        self.validate_k()?;
         if vector_results
             .schema()
             .column_with_name(RELEVANCE_SCORE)
@@ -626,5 +659,65 @@ pub mod test {
         assert_eq!(ids.values().as_ref(), &[20, 10, 40]);
         assert_eq!(names, StringArray::from(vec!["shared", "other", "first"]));
         assert_eq!(scores.values().as_ref(), &[1.0 / 4.0 + 1.0 / 3.0, 0.5, 0.5]);
+    }
+
+    #[test]
+    fn test_try_new_validates_k() {
+        for k in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = RRFReranker::try_new(k).unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }));
+        }
+
+        assert!(RRFReranker::try_new(60.0).is_ok());
+        assert!(RRFReranker::try_new(f32::MIN_POSITIVE).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_rerank_rejects_invalid_k() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            ROW_ID,
+            DataType::UInt64,
+            false,
+        )]));
+        let results =
+            RecordBatch::try_new(schema, vec![Arc::new(UInt64Array::from(vec![1, 2]))]).unwrap();
+
+        for k in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let reranker = RRFReranker::new(k);
+            let vector_err = reranker
+                .rerank_vector("", results.clone())
+                .await
+                .unwrap_err();
+            assert!(matches!(vector_err, Error::InvalidInput { .. }));
+
+            let fts_err = reranker.rerank_fts("", results.clone()).await.unwrap_err();
+            assert!(matches!(fts_err, Error::InvalidInput { .. }));
+
+            let hybrid_err = reranker
+                .rerank_hybrid("", results.clone(), results.clone())
+                .await
+                .unwrap_err();
+            assert!(matches!(hybrid_err, Error::InvalidInput { .. }));
+
+            let multivector_err = reranker
+                .rerank_multivector(std::slice::from_ref(&results), true)
+                .unwrap_err();
+            assert!(matches!(multivector_err, Error::InvalidInput { .. }));
+        }
+
+        let reranker = RRFReranker::new(60.0);
+        assert!(reranker.rerank_vector("", results.clone()).await.is_ok());
+        assert!(reranker.rerank_fts("", results.clone()).await.is_ok());
+        assert!(
+            reranker
+                .rerank_multivector(std::slice::from_ref(&results), true)
+                .is_ok()
+        );
+        assert!(
+            reranker
+                .rerank_hybrid("", results.clone(), results)
+                .await
+                .is_ok()
+        );
     }
 }
