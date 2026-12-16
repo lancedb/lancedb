@@ -4,6 +4,7 @@
 import base64
 import io
 import json
+import threading
 from datetime import datetime, timedelta, timezone
 
 import boto3
@@ -533,6 +534,28 @@ def test_empty_or_null_texts_are_skipped(empty):
 
     assert result == [[5.0], None, [2.0]]
     assert [c["inputText"] for c in client.calls] == ["alpha", "be"]
+
+
+class _ConcurrentBedrockClient:
+    """Answers only once two requests are in flight at the same time."""
+
+    def __init__(self):
+        self.barrier = threading.Barrier(2, timeout=5)
+
+    def invoke_model(self, body, modelId, accept, contentType):
+        text = json.loads(body)["inputText"]
+        self.barrier.wait()
+        body = json.dumps({"embedding": [float(len(text))]}).encode()
+        return {"body": io.BytesIO(body)}
+
+
+def test_bedrock_text_honors_max_concurrency():
+    func = get_registry().get("bedrock-text").create(max_concurrency=2)
+    func.__dict__["client"] = _ConcurrentBedrockClient()
+
+    result = func.compute_source_embeddings(["alpha", None, "", "be"])
+
+    assert result == [[5.0], None, None, [2.0]]
 
 
 def test_add_surfaces_non_string_error_with_drop(tmp_path, monkeypatch):
