@@ -190,7 +190,7 @@ async fn can_execute_namespace_query(table: &NativeTable, query: &AnyQuery) -> R
     Ok(true)
 }
 
-fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
+pub(crate) fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
     let base = query.base();
     // DirectoryNamespace::query_table treats k = 0 as unbounded for non-vector scans
     // (including FTS) and falls back to k = 10 for vector queries.
@@ -215,6 +215,7 @@ fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
     // the guarantee of manifest order.
     if subquery_filter::predicate(query.base().filter.as_ref()).is_some()
         || query.requests_row_address()
+        || query.base().disable_namespace_pushdown
         || query.base().reranker.is_some()
         || query.base().use_rte.is_some()
         || query.base().has_take()
@@ -3411,6 +3412,18 @@ mod tests {
             ..Default::default()
         });
         assert!(requires_local_namespace_execution(&multi_with_offset));
+
+        // Explicit disable_namespace_pushdown forces local execution (used when
+        // a sibling hybrid leg requires local execution).
+        let forced_local = AnyQuery::VectorQuery(VectorQueryRequest {
+            query_vector: vec![Arc::new(Float32Array::from(vec![1.0, 2.0]))],
+            base: QueryRequest {
+                disable_namespace_pushdown: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&forced_local));
     }
 
     #[tokio::test]
