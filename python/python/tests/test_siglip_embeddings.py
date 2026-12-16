@@ -1,0 +1,269 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright The LanceDB Authors
+
+import io
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from lancedb.embeddings.siglip import SigLipEmbeddings
+
+
+def _make_siglip_provider(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, list[Any]]:
+    provider: Any = SigLipEmbeddings.model_construct()
+    processed_images: list[Any] = []
+
+    def fake_processor(*, images: Any, return_tensors: str) -> dict[str, Any]:
+        assert return_tensors == "pt"
+        processed_images.append(images)
+        return {"pixel_values": images}
+
+    monkeypatch.setattr(provider, "_processor", fake_processor, raising=False)
+    monkeypatch.setattr(
+        provider,
+        "_encode_and_normalize_image",
+        lambda _image_tensor: np.array([1.0, 0.0], dtype=np.float32),
+    )
+    return provider, processed_images
+
+
+def _install_pil_handle_tracker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[dict[str, Any]], dict[int, dict[str, int]], list[io.BytesIO]]:
+    Image = pytest.importorskip("PIL.Image")
+    ImageFile = pytest.importorskip("PIL.ImageFile")
+
+    opened_handles: list[dict[str, Any]] = []
+    lifecycle_counts: dict[int, dict[str, int]] = {}
+    bytes_streams: list[io.BytesIO] = []
+
+    def _counts_for(img: Any) -> dict[str, int]:
+        return lifecycle_counts.setdefault(id(img), {"exit": 0, "close": 0})
+
+    real_image_exit = Image.Image.__exit__
+    real_image_close = Image.Image.close
+    real_file_exit = ImageFile.ImageFile.__exit__
+    real_file_close = ImageFile.ImageFile.close
+    real_open = Image.open
+
+    def tracked_image_exit(self: Any, *args: Any) -> None:
+        _counts_for(self)["exit"] += 1
+        return real_image_exit(self, *args)
+
+    def tracked_image_close(self: Any) -> None:
+        _counts_for(self)["close"] += 1
+        return real_image_close(self)
+
+    def tracked_file_exit(self: Any, *args: Any) -> None:
+        _counts_for(self)["exit"] += 1
+        return real_file_exit(self, *args)
+
+    def tracked_file_close(self: Any) -> None:
+        _counts_for(self)["close"] += 1
+        return real_file_close(self)
+
+    def tracked_open(*args: Any, **kwargs: Any) -> Any:
+        source_arg = args[0] if args else kwargs.get("fp")
+        if isinstance(source_arg, io.BytesIO):
+            bytes_streams.append(source_arg)
+        handle = real_open(*args, **kwargs)
+        counts = _counts_for(handle)
+        opened_handles.append(
+            {
+                "handle": handle,
+                "fp": getattr(handle, "fp", None),
+                "counts": counts,
+            }
+        )
+        return handle
+
+    monkeypatch.setattr(Image.Image, "__exit__", tracked_image_exit)
+    monkeypatch.setattr(Image.Image, "close", tracked_image_close)
+    monkeypatch.setattr(ImageFile.ImageFile, "__exit__", tracked_file_exit)
+    monkeypatch.setattr(ImageFile.ImageFile, "close", tracked_file_close)
+    monkeypatch.setattr(Image, "open", tracked_open)
+    return opened_handles, lifecycle_counts, bytes_streams
+
+
+def _write_png(
+    tmp_path: Path, name: str = "sample.png", mode: str = "RGBA"
+) -> tuple[Path, bytes]:
+    Image = pytest.importorskip("PIL.Image")
+    png_path = tmp_path / name
+    color = (255, 0, 0, 255) if mode == "RGBA" else (255, 0, 0)
+    Image.new(mode, (4, 4), color=color).save(png_path, format="PNG")
+    return png_path, png_path.read_bytes()
+
+
+@pytest.mark.parametrize("source_kind", ["path", "file_uri", "bytes", "https"])
+def test_siglip_to_pil_closes_opened_image_handles_immediately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_kind: str
+) -> None:
+    png_path, png_bytes = _write_png(tmp_path)
+    provider: Any = SigLipEmbeddings.model_construct()
+    if source_kind == "https":
+        monkeypatch.setattr(provider, "_fetch_image_url", lambda _url: png_bytes)
+
+    opened_handles, _, bytes_streams = _install_pil_handle_tracker(monkeypatch)
+
+    source: str | bytes
+    if source_kind == "path":
+        source = str(png_path)
+    elif source_kind == "file_uri":
+        source = png_path.as_uri()
+    elif source_kind == "bytes":
+        source = png_bytes
+    else:
+        source = "https://images.example/sample.png"
+
+    result = provider._to_pil(source)
+    assert result.mode == "RGB"
+    assert result.size == (4, 4)
+
+    assert len(opened_handles) == 1
+    entry = opened_handles[0]
+    assert entry["counts"]["exit"] == 1
+    assert entry["handle"].fp is None
+    assert entry["fp"] is not None
+    assert entry["fp"].closed is True
+    if source_kind in ("bytes", "https"):
+        assert isinstance(entry["fp"], io.BytesIO)
+        assert bytes_streams == [entry["fp"]]
+    else:
+        assert bytes_streams == []
+
+    # Returned RGB image remains usable with callers that enter it as a context manager.
+    with result as entered:
+        assert entered.size == (4, 4)
+
+
+@pytest.mark.parametrize("source_kind", ["path", "file_uri", "bytes"])
+def test_siglip_generate_image_embedding_closes_opened_handles_immediately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_kind: str
+) -> None:
+    png_path, png_bytes = _write_png(tmp_path)
+    provider, processed_images = _make_siglip_provider(monkeypatch)
+    opened_handles, _, bytes_streams = _install_pil_handle_tracker(monkeypatch)
+
+    source: str | bytes
+    if source_kind == "path":
+        source = str(png_path)
+    elif source_kind == "file_uri":
+        source = png_path.as_uri()
+    else:
+        source = png_bytes
+
+    embedding = provider.generate_image_embedding(source)
+    assert embedding.tolist() == [1.0, 0.0]
+    assert len(processed_images) == 1
+    assert processed_images[0].mode == "RGB"
+
+    assert len(opened_handles) == 1
+    entry = opened_handles[0]
+    assert entry["counts"]["exit"] == 1
+    assert entry["handle"].fp is None
+    assert entry["fp"] is not None
+    assert entry["fp"].closed is True
+    if source_kind == "bytes":
+        assert isinstance(entry["fp"], io.BytesIO)
+        assert bytes_streams == [entry["fp"]]
+    else:
+        assert bytes_streams == []
+
+
+def test_siglip_does_not_close_caller_owned_pil_images(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Image = pytest.importorskip("PIL.Image")
+    rgb_path, _ = _write_png(tmp_path, name="rgb.png", mode="RGB")
+
+    # Open the caller-owned file-backed image before tracking Image.open.
+    caller_rgb = Image.open(rgb_path)
+    caller_rgba = Image.new("RGBA", (4, 4), color=(10, 20, 30, 255))
+    try:
+        provider, processed_images = _make_siglip_provider(monkeypatch)
+        opened_handles, lifecycle_counts, bytes_streams = _install_pil_handle_tracker(
+            monkeypatch
+        )
+
+        rgb_out = provider._to_pil(caller_rgb)
+        assert rgb_out is caller_rgb
+        assert caller_rgb.fp is not None
+        assert not caller_rgb.fp.closed
+
+        rgba_out = provider._to_pil(caller_rgba)
+        assert rgba_out is not caller_rgba
+        assert rgba_out.mode == "RGB"
+
+        emb_rgb = provider.generate_image_embedding(caller_rgb)
+        emb_rgba = provider.generate_image_embedding(caller_rgba)
+        assert emb_rgb.tolist() == [1.0, 0.0]
+        assert emb_rgba.tolist() == [1.0, 0.0]
+        assert len(processed_images) == 2
+
+        assert opened_handles == []
+        assert bytes_streams == []
+        assert lifecycle_counts.get(id(caller_rgb), {"exit": 0, "close": 0}) == {
+            "exit": 0,
+            "close": 0,
+        }
+        assert lifecycle_counts.get(id(caller_rgba), {"exit": 0, "close": 0}) == {
+            "exit": 0,
+            "close": 0,
+        }
+        assert caller_rgb.fp is not None
+        assert not caller_rgb.fp.closed
+    finally:
+        caller_rgb.close()
+        caller_rgba.close()
+
+
+@pytest.mark.parametrize("source_kind", ["bytes", "https"])
+@pytest.mark.parametrize("failure_kind", ["open_error", "convert_error"])
+def test_siglip_to_pil_closes_bytes_stream_on_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source_kind: str,
+    failure_kind: str,
+) -> None:
+    Image = pytest.importorskip("PIL.Image")
+    PIL = pytest.importorskip("PIL")
+
+    provider: Any = SigLipEmbeddings.model_construct()
+    if failure_kind == "open_error":
+        payload = b"not-a-valid-image"
+        expected_exc: type[Exception] = PIL.UnidentifiedImageError
+    else:
+        _, payload = _write_png(tmp_path)
+        expected_exc = RuntimeError
+
+    if source_kind == "https":
+        monkeypatch.setattr(provider, "_fetch_image_url", lambda _url: payload)
+        source: str | bytes = "https://images.example/sample.png"
+    else:
+        source = payload
+
+    opened_handles, _, bytes_streams = _install_pil_handle_tracker(monkeypatch)
+    if failure_kind == "convert_error":
+
+        def fail_convert(self: Any, *_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("convert failed")
+
+        monkeypatch.setattr(Image.Image, "convert", fail_convert)
+
+    with pytest.raises(expected_exc):
+        provider._to_pil(source)
+
+    assert len(bytes_streams) == 1
+    assert bytes_streams[0].closed is True
+
+    if failure_kind == "open_error":
+        assert opened_handles == []
+    else:
+        assert len(opened_handles) == 1
+        entry = opened_handles[0]
+        assert entry["counts"]["exit"] == 1
+        assert entry["handle"].fp is None
+        assert entry["fp"] is bytes_streams[0]
