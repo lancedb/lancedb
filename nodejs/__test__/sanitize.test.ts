@@ -98,6 +98,15 @@ describe("sanitize", function () {
       );
     });
 
+    it.each(["constructor", "__proto__"])(
+      'should reject prototype property name "%s" as unrecognized type name',
+      function (name) {
+        expect(() => sanitizeType(name)).toThrow(
+          `Unrecognized type name in schema: ${name}`,
+        );
+      },
+    );
+
     // These types only exist in Arrow 20 (IntervalMonthDayNano) and 21 (the
     // rest), so the objects come from a second copy of the newest release.  The
     // library itself may be running on an older Arrow (see the CI matrix), in
@@ -226,6 +235,126 @@ describe("sanitize", function () {
       expect(sanitizedField.type).toBeInstanceOf(arrow.DataType);
       expect(() =>
         arrow.makeBuilder({ type: sanitizedField.type }),
+      ).not.toThrow();
+    });
+
+    it("should rebuild an own Schema or Field wrapping a Dictionary with foreign inner DataTypes", function () {
+      const foreignValueDictField = new arrow.Field(
+        "dict_foreign_value",
+        new arrow.Dictionary(
+          new arrow21.Utf8() as unknown as arrow.DataType,
+          new arrow.Int32(),
+          1,
+          true,
+        ),
+        true,
+      );
+      const sanitizedValueField = sanitizeField(foreignValueDictField);
+      expect(sanitizedValueField).not.toBe(foreignValueDictField);
+      const sanitizedValueDict = sanitizedValueField.type as arrow.Dictionary;
+      expect(sanitizedValueDict).toBeInstanceOf(arrow.Dictionary);
+      expect(sanitizedValueDict.dictionary).toBeInstanceOf(arrow.DataType);
+      expect(sanitizedValueDict.indices).toBeInstanceOf(arrow.DataType);
+      expect(sanitizedValueDict.id).toBe(1);
+      expect(sanitizedValueDict.isOrdered).toBe(true);
+      expect(() =>
+        arrow.makeBuilder({ type: sanitizedValueDict }),
+      ).not.toThrow();
+
+      const foreignIndicesDictField = new arrow.Field(
+        "dict_foreign_indices",
+        new arrow.Dictionary(
+          new arrow.Utf8(),
+          new arrow21.Int32() as unknown as arrow.Int32,
+          2,
+          false,
+        ),
+        true,
+      );
+      const sanitizedIndicesField = sanitizeField(foreignIndicesDictField);
+      expect(sanitizedIndicesField).not.toBe(foreignIndicesDictField);
+      const sanitizedIndicesDict =
+        sanitizedIndicesField.type as arrow.Dictionary;
+      expect(sanitizedIndicesDict.dictionary).toBeInstanceOf(arrow.DataType);
+      expect(sanitizedIndicesDict.indices).toBeInstanceOf(arrow.DataType);
+      expect(() =>
+        arrow.makeBuilder({ type: sanitizedIndicesDict }),
+      ).not.toThrow();
+
+      const foreignNestedStructDictSchema = new arrow.Schema([
+        new arrow.Field(
+          "dict_nested_struct",
+          new arrow.Dictionary(
+            new arrow.Struct([
+              new arrow21.Field(
+                "label",
+                new arrow21.Utf8(),
+                true,
+              ) as unknown as arrow.Field,
+            ]),
+            new arrow.Int32(),
+          ),
+          true,
+        ),
+      ]);
+      const sanitizedSchema = sanitizeSchema(foreignNestedStructDictSchema);
+      expect(sanitizedSchema).not.toBe(foreignNestedStructDictSchema);
+      const schemaDict = sanitizedSchema.fields[0].type as arrow.Dictionary;
+      expect(schemaDict.dictionary).toBeInstanceOf(arrow.Struct);
+      expect(
+        (schemaDict.dictionary as arrow.Struct).children[0].type,
+      ).toBeInstanceOf(arrow.DataType);
+
+      const foreignDict = new arrow21.Dictionary(
+        new arrow21.Utf8(),
+        new arrow21.Int32(),
+        7,
+        true,
+      );
+      const sanitizedForeignDict = sanitizeType(
+        foreignDict,
+      ) as arrow.Dictionary;
+      expect(sanitizedForeignDict).toBeInstanceOf(arrow.Dictionary);
+      expect(sanitizedForeignDict.dictionary).toBeInstanceOf(arrow.DataType);
+      expect(sanitizedForeignDict.indices).toBeInstanceOf(arrow.DataType);
+      expect(sanitizedForeignDict.id).toBe(7);
+      expect(sanitizedForeignDict.isOrdered).toBe(true);
+      expect(() =>
+        arrow.makeBuilder({ type: sanitizedForeignDict }),
+      ).not.toThrow();
+
+      const sharedValueType = new arrow.Utf8();
+      const firstDictField = new arrow.Field(
+        "dict_shared_first",
+        new arrow.Dictionary(sharedValueType, new arrow.Int32(), 0, false),
+        true,
+      );
+      const secondDictField = new arrow.Field(
+        "dict_shared_second",
+        new arrow.Dictionary(
+          sharedValueType,
+          new arrow21.Int32() as unknown as arrow.Int32,
+          0,
+          false,
+        ),
+        true,
+      );
+      const sharedDictSchema = new arrow.Schema([
+        firstDictField,
+        secondDictField,
+      ]);
+      const sanitizedSharedSchema = sanitizeSchema(sharedDictSchema);
+      expect(sanitizedSharedSchema.fields[0]).toBe(firstDictField);
+      const secondSanitizedDict = sanitizedSharedSchema.fields[1]
+        .type as arrow.Dictionary;
+      expect(secondSanitizedDict).toBeInstanceOf(arrow.Dictionary);
+      expect(secondSanitizedDict.dictionary).toBe(sharedValueType);
+      expect(secondSanitizedDict.indices).toBeInstanceOf(arrow.DataType);
+      expect(arrow.DataType.isInt(secondSanitizedDict.indices)).toBe(true);
+      expect((secondSanitizedDict.indices as arrow.Int).bitWidth).toBe(32);
+      expect((secondSanitizedDict.indices as arrow.Int).isSigned).toBe(true);
+      expect(() =>
+        arrow.makeBuilder({ type: secondSanitizedDict }),
       ).not.toThrow();
     });
   });
