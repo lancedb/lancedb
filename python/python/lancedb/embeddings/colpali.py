@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+from dataclasses import dataclass, field
 from functools import lru_cache
 from logging import warning
 from typing import List, Union, Optional, Any, Callable
@@ -9,6 +10,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlparse
 import numpy as np
 import io
+import json
 import warnings
 from pydantic import Field
 
@@ -16,6 +18,12 @@ from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
 from .registry import register
 from .utils import TEXT, IMAGES, _ImageDownloadError, is_flash_attn_2_available
+
+
+@dataclass(frozen=True)
+class _QuantizationCacheKey:
+    key: Any
+    config: Any = field(compare=False, repr=False)
 
 
 @register("colpali")
@@ -121,7 +129,6 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         )
 
     @staticmethod
-    @lru_cache(maxsize=1)
     def _load_model(
         model_name: str,
         dtype: str,
@@ -133,6 +140,43 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         """
         Initialize and cache the ColPali model, processor, and token pooler.
         """
+        transformers = attempt_import_or_raise("transformers", "transformers")
+        if quantization_config is not None and not isinstance(
+            quantization_config, transformers.BitsAndBytesConfig
+        ):
+            raise ValueError("quantization_config must be a BitsAndBytesConfig")
+
+        args = (model_name, dtype, device, pooling_strategy, pooling_func)
+        load_model = ColPaliEmbeddings._load_model_cached
+        key = quantization_config
+        try:
+            hash(args)
+            try:
+                hash(key)
+            except TypeError:
+                key = (
+                    type(quantization_config),
+                    json.dumps(
+                        quantization_config.to_dict(), sort_keys=True, default=repr
+                    ),
+                )
+        except Exception:
+            # Key creation is optional. Load with the original inputs if it fails.
+            return load_model.__wrapped__(
+                *args, _QuantizationCacheKey(None, quantization_config)
+            )
+        return load_model(*args, _QuantizationCacheKey(key, quantization_config))
+
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _load_model_cached(
+        model_name: str,
+        dtype: str,
+        device: str,
+        pooling_strategy: Optional[str],
+        pooling_func: Optional[Callable],
+        quantization: _QuantizationCacheKey,
+    ):
         if device.startswith("mps"):
             # warn some torch ops in late interaction architecture result in nans on mps
             warning(
@@ -140,16 +184,11 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
                 "If you encounter issues, consider using 'cpu' or 'cuda' devices."
             )
         torch = attempt_import_or_raise("torch", "torch")
-        transformers = attempt_import_or_raise("transformers", "transformers")
         colpali_engine = attempt_import_or_raise("colpali_engine", "colpali_engine")
         from colpali_engine.compression.token_pooling import (
             HierarchicalTokenPooler,
             LambdaTokenPooler,
         )
-
-        if quantization_config is not None:
-            if not isinstance(quantization_config, transformers.BitsAndBytesConfig):
-                raise ValueError("quantization_config must be a BitsAndBytesConfig")
 
         if dtype == "bfloat16":
             torch_dtype = torch.bfloat16
@@ -181,9 +220,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         model = model_class.from_pretrained(
             model_name,
             torch_dtype=torch_dtype,
-            quantization_config=quantization_config
-            if quantization_config is not None
-            else None,
+            quantization_config=quantization.config,
             attn_implementation="flash_attention_2"
             if is_flash_attn_2_available()
             else None,
