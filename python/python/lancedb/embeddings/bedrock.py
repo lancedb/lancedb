@@ -5,6 +5,7 @@
 import base64
 import io
 import json
+import math
 from contextlib import closing
 from functools import cached_property
 from pathlib import Path
@@ -20,6 +21,32 @@ from .utils import IMAGES, TEXT, retry_with_exponential_backoff
 
 if TYPE_CHECKING:
     from PIL.Image import Image
+
+
+def _validate_embedding(embedding: object, provider: str) -> List[float]:
+    if (
+        not isinstance(embedding, list)
+        or not embedding
+        or any(
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or (isinstance(value, float) and not math.isfinite(value))
+            for value in embedding
+        )
+    ):
+        raise ValueError(
+            f"Bedrock {provider} response must contain a non-empty numeric embedding"
+            " with finite values"
+        )
+    return embedding
+
+
+def _extract_single_titan_embedding(response: object) -> List[float]:
+    if not isinstance(response, dict):
+        raise ValueError("Bedrock Titan returned an unexpected response")
+    if response.get("message"):
+        raise ValueError(response["message"])
+    return _validate_embedding(response.get("embedding"), "Titan")
 
 
 def _extract_single_cohere_embedding(
@@ -41,7 +68,7 @@ def _extract_single_cohere_embedding(
         raise ValueError(
             f"Bedrock Cohere returned {len(embeddings)} embeddings for 1 input"
         )
-    return embeddings[0]
+    return _validate_embedding(embeddings[0], "Cohere")
 
 
 class _BedrockEmbeddingFunction(EmbeddingFunction):
@@ -50,7 +77,7 @@ class _BedrockEmbeddingFunction(EmbeddingFunction):
 
     model_config = ConfigDict(ignored_types=(cached_property,))
 
-    def _invoke_model(self, body: str, *, max_retries: int = 0) -> dict:
+    def _invoke_model(self, body: str, *, max_retries: int = 0) -> object:
         invoke_model = self.client.invoke_model
 
         # Read the body inside the retry too: a response cut off mid-body
@@ -274,9 +301,6 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
 
         try:
             response_body = self._invoke_model(body, max_retries=max_retries)
-            if provider != "cohere":
-                # includes common provider == "amazon"
-                return response_body.get("embedding")
         except Exception as e:
             help_txt = """
                 boto3 client failed to invoke the bedrock API. In case of
@@ -287,7 +311,9 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
                 """
             raise ValueError(f"Error raised by boto3 client: {e}. \n {help_txt}")
 
-        return _extract_single_cohere_embedding(response_body)
+        if provider == "cohere":
+            return _extract_single_cohere_embedding(response_body)
+        return _extract_single_titan_embedding(response_body)
 
 
 @register("bedrock-image")
@@ -438,6 +464,4 @@ class BedrockImage(_BedrockEmbeddingFunction):
         response = self._invoke_model(json.dumps(payload), max_retries=max_retries)
         if is_cohere:
             return _extract_single_cohere_embedding(response, nested_float=True)
-        if response.get("message"):
-            raise ValueError(response["message"])
-        return response["embedding"]
+        return _extract_single_titan_embedding(response)
