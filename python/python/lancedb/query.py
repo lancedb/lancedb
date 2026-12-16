@@ -232,12 +232,39 @@ def _table_to_rows(table: pa.Table) -> List[dict]:
     return rows
 
 
+# Columns a query adds to its results next to the table's own columns.
+_GENERATED_COLUMNS = frozenset(
+    {
+        "_rowid",
+        "_rowaddr",
+        "_rowoffset",
+        "_distance",
+        "_score",
+        "_relevance_score",
+        "query_index",
+    }
+)
+
+
 def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:
     """Build ``model`` instances from result rows.
 
     A table created from a LanceModel stores each field under its name. Use a
     flat validation alias for a stored value when no supplied alias resolves.
     """
+    if model.model_config.get("extra") == "forbid":
+        # A search adds _distance or _score to every result, and pydantic
+        # cannot declare a field under an underscore name, so a model that
+        # forbids extra keys would reject every row. Drop the generated
+        # columns that no field reads.
+        read = set(model.model_fields) | {
+            _top_level_alias_key(alias)
+            for field in model.model_fields.values()
+            for alias in _alias_choices(field.validation_alias or field.alias)
+        }
+        dropped = _GENERATED_COLUMNS - read
+        rows = [{k: v for k, v in row.items() if k not in dropped} for row in rows]
+
     if model.model_config.get("validate_by_alias", True) is False:
         # Name-only validation: pydantic reads field names and ignores aliases.
         return [model(**row) for row in rows]
@@ -5384,16 +5411,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         schema = pinned.schema
         columns = self._columns or schema.names
         if (
-            set(columns)
-            & {
-                "_rowid",
-                "_rowaddr",
-                "_rowoffset",
-                "_distance",
-                "_score",
-                "_relevance_score",
-                "query_index",
-            }
+            set(columns) & _GENERATED_COLUMNS
             or len(set(columns)) != len(columns)
             or any(column not in schema.names for column in columns)
         ):

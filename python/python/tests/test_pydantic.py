@@ -15,6 +15,7 @@ import pytest
 import collections.abc
 from typing import Mapping, Sequence
 from lancedb.conftest import MockTextEmbeddingFunction
+from lancedb.index import FTS
 from lancedb.pydantic import (
     LanceModel,
     MultiVector,
@@ -1360,6 +1361,27 @@ def test_aliased_lance_model_reads_back_its_own_table(mem_db):
     assert item.user_id == 1
     [item] = tbl.search().to_pydantic(Item)
     assert item.user_id == 1
+
+
+def test_to_pydantic_with_forbidden_extra_skips_search_columns(mem_db):
+    class Item(LanceModel):
+        model_config = pydantic.ConfigDict(extra="forbid")
+        text: str
+        vector: Vector(2)
+
+    item = Item(text="red fox", vector=[1.0, 2.0])
+    tbl = mem_db.create_table("items", data=[item])
+    tbl.create_index("text", config=FTS())
+
+    assert tbl.search([1.0, 2.0]).limit(1).to_pydantic(Item) == [item]
+    assert tbl.search("fox", query_type="fts").to_pydantic(Item) == [item]
+    assert tbl.search().with_row_id(True).to_pydantic(Item) == [item]
+
+    class ScoredItem(Item):
+        distance: float = Field(alias="_distance")
+
+    [scored] = tbl.search([1.0, 2.0]).limit(1).to_pydantic(ScoredItem)
+    assert scored.distance == 0.0
 
 
 @pytest.mark.skipif(
