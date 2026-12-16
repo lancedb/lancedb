@@ -1228,7 +1228,7 @@ async function parseTableData(
     }
   } else {
     let records = data as Record<string, unknown>[];
-    if (schema?.metadata?.has("embedding_functions")) {
+    if (schema !== undefined) {
       records = ensureNestedFieldsExist(records, schema);
     }
     records = await resolveBlobInputs(records, schema);
