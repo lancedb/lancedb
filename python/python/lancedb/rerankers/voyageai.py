@@ -30,7 +30,8 @@ class VoyageAIReranker(Reranker):
     column : str, default "text"
         The name of the column to use as input to the cross encoder model.
     top_n : int, default None
-        The number of results to return. If None, will return all results.
+        The number of results to return. Must be a positive, non-boolean
+        integer or None. If None, will return all results.
     return_score : str, default "relevance"
         options are "relevance" or "all".
     api_key : str, default None
@@ -50,6 +51,10 @@ class VoyageAIReranker(Reranker):
         truncation: Optional[bool] = True,
     ):
         super().__init__(return_score)
+        if top_n is not None and (
+            isinstance(top_n, bool) or not isinstance(top_n, int) or top_n <= 0
+        ):
+            raise ValueError("top_n must be a positive integer or None")
         self.model_name = model_name
         self.column = column
         self.top_n = top_n
