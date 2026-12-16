@@ -12,8 +12,7 @@ import { connect, instrumentLanceDbMetrics } from "../lancedb";
 // it is imported from the native module rather than the package entry point.
 import { snapshotLancedbMetrics } from "../lancedb/native";
 
-// The metrics recorder is process-global and installed once, so the whole
-// bridge is exercised in a single test to avoid cross-test global-state coupling.
+// The native recorder is process-global, so only the integration test installs it.
 
 // A minimal pull-based reader whose `collect()` we drive directly, invoking the
 // observable-instrument callbacks. `@opentelemetry/sdk-metrics` ships no
@@ -111,4 +110,70 @@ describe("OpenTelemetry metrics bridge", () => {
 
     await provider.shutdown();
   });
+});
+
+it("collects every instrument from one fresh snapshot per collection", async () => {
+  const counter = "test_counter";
+  const gauge = "test_gauge";
+  const histogram = "test_histogram";
+  let generation = 0;
+  const snapshot = jest.fn(() => {
+    const value = ++generation;
+    return [
+      { name: counter, value, attributes: {} },
+      { name: gauge, value: value * 2, attributes: {} },
+      {
+        name: histogram,
+        buckets: [{ le: "+Inf", cumulativeCount: value }],
+        count: value,
+        sum: value * 3,
+        attributes: {},
+      },
+    ];
+  });
+
+  const reader = new TestMetricReader();
+  const provider = new MeterProvider({ readers: [reader] });
+  try {
+    jest.isolateModules(() => {
+      jest.doMock("../lancedb/native", () => ({
+        registerLancedbMetricsRecorder: () => true,
+        lancedbMetricsCatalog: () => [
+          { name: counter, kind: "counter", description: "Test counter" },
+          { name: gauge, kind: "gauge", description: "Test gauge" },
+          { name: histogram, kind: "histogram", description: "Test histogram" },
+        ],
+        snapshotLancedbMetrics: snapshot,
+      }));
+      try {
+        const { instrumentLanceDbMetrics } =
+          jest.requireActual<typeof import("../lancedb/otel")>(
+            "../lancedb/otel",
+          );
+        expect(instrumentLanceDbMetrics(provider)).toBe(true);
+      } finally {
+        jest.dontMock("../lancedb/native");
+      }
+    });
+
+    for (const value of [1, 2]) {
+      const metrics = await metricsByName(reader);
+      expect(metrics.get(counter)?.dataPoints).toMatchObject([{ value }]);
+      expect(metrics.get(gauge)?.dataPoints).toMatchObject([
+        { value: value * 2 },
+      ]);
+      expect(metrics.get(`${histogram}_bucket`)?.dataPoints).toMatchObject([
+        { value, attributes: { le: "+Inf" } },
+      ]);
+      expect(metrics.get(`${histogram}_count`)?.dataPoints).toMatchObject([
+        { value },
+      ]);
+      expect(metrics.get(`${histogram}_sum`)?.dataPoints).toMatchObject([
+        { value: value * 3 },
+      ]);
+      expect(snapshot).toHaveBeenCalledTimes(value);
+    }
+  } finally {
+    await provider.shutdown();
+  }
 });
