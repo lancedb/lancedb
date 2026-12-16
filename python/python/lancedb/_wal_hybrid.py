@@ -19,6 +19,7 @@ here so it can be removed in one pass:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Awaitable, Callable, List, Optional, Tuple, TypeVar
 
 import pyarrow as pa
@@ -37,6 +38,28 @@ T = TypeVar("T")
 _PK_MARKER = b"lance-schema:unenforced-primary-key"
 _PK_POSITION_MARKER = b"lance-schema:unenforced-primary-key:position"
 _TRUTHY = {"1", "true", "on", "yes", "y"}
+_U32_MAX = 0xFFFF_FFFF
+
+
+def _parse_pk_position(raw: Optional[bytes]) -> Optional[int]:
+    """Parse a 1-based primary-key position like Rust `str::parse::<u32>()`."""
+    if raw is None:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if text.startswith("+"):
+        text = text[1:]
+    if not (text and text.isascii() and text.isdigit()):
+        return None
+    stripped = text.lstrip("0")
+    if not stripped:
+        return 0
+    if len(stripped) > 10:
+        return None
+    pos = int(stripped)
+    return pos if pos <= _U32_MAX else None
 
 
 def _pk_columns(schema: pa.Schema) -> List[str]:
@@ -49,15 +72,16 @@ def _pk_columns(schema: pa.Schema) -> List[str]:
     keyed = []
     for index, field in enumerate(schema):
         metadata = field.metadata or {}
-        position = metadata.get(_PK_POSITION_MARKER)
-        if position is not None:
-            try:
-                position = int(position)
-            except ValueError:
-                position = None
+        position = _parse_pk_position(metadata.get(_PK_POSITION_MARKER))
         if position is None:
             legacy = metadata.get(_PK_MARKER)
-            if legacy is None or legacy.decode().lower() not in _TRUTHY:
+            if legacy is None:
+                continue
+            try:
+                legacy_text = legacy.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if legacy_text.lower() not in _TRUTHY:
                 continue
             position = 0
         keyed.append((position == 0, position, index, field.name))
@@ -87,6 +111,11 @@ def _is_wal_row_id_refusal(error: BaseException) -> bool:
     return _WAL_ROW_ID_REFUSAL in str(error)
 
 
+def _quote_identifier(name: str) -> str:
+    """Quote a column name as a Lance SQL identifier (backticks)."""
+    return f"`{name.replace('`', '``')}`"
+
+
 def _with_pk_columns(columns, pk_columns: List[str]):
     """Add the key columns a projection is missing.
 
@@ -101,8 +130,8 @@ def _with_pk_columns(columns, pk_columns: List[str]):
     if isinstance(columns, (list, tuple)) and isinstance(columns[0], (list, tuple)):
         columns = dict(columns)
     missing = [c for c in pk_columns if c not in columns]
-    if isinstance(columns, dict):
-        return {**columns, **{c: c for c in missing}}, missing
+    if isinstance(columns, Mapping):
+        return {**columns, **{c: _quote_identifier(c) for c in missing}}, missing
     return list(columns) + missing, missing
 
 

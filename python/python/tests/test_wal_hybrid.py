@@ -8,7 +8,14 @@ from unittest import mock
 import lancedb
 import pyarrow as pa
 import pytest
-from lancedb._wal_hybrid import WAL_ROW_ID_UNSUPPORTED, with_pk_fallback
+from lancedb._wal_hybrid import (
+    _PK_MARKER,
+    _PK_POSITION_MARKER,
+    WAL_ROW_ID_UNSUPPORTED,
+    _pk_columns,
+    _with_pk_columns,
+    with_pk_fallback,
+)
 from lancedb.expr import col
 from lancedb.index import FTS, IvfFlat
 from lancedb.query import AsyncQueryBase, LanceHybridQueryBuilder, LanceQueryBuilder
@@ -660,3 +667,284 @@ async def test_async_wal_hybrid_blob_table_avoids_to_query_request(
     assert "id" not in result.column_names
     assert "_rowid" not in result.column_names
     assert unprojected_proxy.to_query_request_calls == 0
+
+
+@pytest.mark.parametrize(
+    ("pk_name", "expected_sql"),
+    [
+        ("userId", "`userId`"),
+        ("order", "`order`"),
+        ("user id", "`user id`"),
+        ("a`b", "`a``b`"),
+    ],
+)
+def test_with_pk_columns_quotes_sql_identifiers(pk_name: str, expected_sql: str):
+    expr = col("text")
+
+    dict_proj, injected = _with_pk_columns({"t": "text"}, [pk_name])
+    assert dict_proj == {"t": "text", pk_name: expected_sql}
+    assert injected == [pk_name]
+
+    expr_proj, injected = _with_pk_columns({"t": expr}, [pk_name])
+    assert expr_proj == {"t": expr, pk_name: expected_sql}
+    assert injected == [pk_name]
+
+    pairs_proj, injected = _with_pk_columns([("t", "text")], [pk_name])
+    assert pairs_proj == {"t": "text", pk_name: expected_sql}
+    assert injected == [pk_name]
+
+    list_proj, injected = _with_pk_columns(["text"], [pk_name])
+    assert list_proj == ["text", pk_name]
+    assert injected == [pk_name]
+
+
+@pytest.mark.parametrize("empty", [[], (), {}], ids=["list", "tuple", "dict"])
+def test_with_pk_columns_handles_empty_projections(empty):
+    projected, injected = _with_pk_columns(empty, ["userId"])
+    assert projected == empty
+    assert injected == []
+
+
+@pytest.mark.parametrize(
+    "raw_position",
+    [
+        b"-1",
+        b"4294967296",
+        b"9" * 5000,
+        b" 1 ",
+        b"+",
+        b"++1",
+        b"1_0",
+        b"\xc2\xb2",
+        b"\xd9\xa2",
+        b"",
+        b"\xff",
+    ],
+    ids=[
+        "negative",
+        "u32_overflow",
+        "long_overflow",
+        "whitespace",
+        "bare_plus",
+        "double_plus",
+        "underscore",
+        "superscript_digit",
+        "unicode_digit",
+        "empty",
+        "invalid_utf8",
+    ],
+)
+def test_pk_columns_rejects_invalid_positions_and_falls_back(raw_position: bytes):
+    without_legacy = pa.schema(
+        [pa.field("id", pa.string(), metadata={_PK_POSITION_MARKER: raw_position})]
+    )
+    assert _pk_columns(without_legacy) == []
+
+    false_legacy = pa.schema(
+        [
+            pa.field(
+                "id",
+                pa.string(),
+                metadata={
+                    _PK_POSITION_MARKER: raw_position,
+                    _PK_MARKER: b"false",
+                },
+            )
+        ]
+    )
+    assert _pk_columns(false_legacy) == []
+
+    with_legacy = pa.schema(
+        [
+            pa.field(
+                "fallback",
+                pa.string(),
+                metadata={
+                    _PK_POSITION_MARKER: raw_position,
+                    _PK_MARKER: b"true",
+                },
+            ),
+            pa.field(
+                "second",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"2"},
+            ),
+            pa.field(
+                "first",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"1"},
+            ),
+        ]
+    )
+    assert _pk_columns(with_legacy) == ["first", "second", "fallback"]
+
+
+def test_pk_columns_accepts_u32_bounds():
+    schema = pa.schema(
+        [
+            pa.field(
+                "zero",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"0"},
+            ),
+            pa.field(
+                "max_u32",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"4294967295"},
+            ),
+        ]
+    )
+    assert _pk_columns(schema) == ["max_u32", "zero"]
+
+
+def test_pk_columns_matches_rust_u32_plus_and_long_leading_zeros():
+    schema = pa.schema(
+        [
+            pa.field(
+                "legacy",
+                pa.string(),
+                metadata={_PK_MARKER: b"true"},
+            ),
+            pa.field(
+                "plus_zero",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"+0"},
+            ),
+            pa.field(
+                "long_zero",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"0" * 5000},
+            ),
+            pa.field(
+                "second",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"2"},
+            ),
+            pa.field(
+                "plus_one",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"+1"},
+            ),
+            pa.field(
+                "long_zero_one",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"0" * 5000 + b"1"},
+            ),
+            pa.field(
+                "plus_long_zero_one",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"+" + b"0" * 5000 + b"1"},
+            ),
+        ]
+    )
+    assert _pk_columns(schema) == [
+        "plus_one",
+        "long_zero_one",
+        "plus_long_zero_one",
+        "second",
+        "legacy",
+        "plus_zero",
+        "long_zero",
+    ]
+
+
+def _special_pk_hybrid_data(pk_name: str) -> pa.Table:
+    return pa.table(
+        {
+            pk_name: pa.array(["a", "b", "c"], type=pa.string()),
+            "text": pa.array(["alpha beta", "alpha gamma", "delta epsilon"]),
+            "vector": pa.array(
+                [[1.0, 0.0], [0.5, 0.5], [0.0, 1.0]],
+                type=pa.list_(pa.float32(), 2),
+            ),
+        },
+        schema=pa.schema(
+            [
+                pa.field(
+                    pk_name,
+                    pa.string(),
+                    nullable=False,
+                    metadata={_PK_POSITION_MARKER: b"1"},
+                ),
+                pa.field("text", pa.string()),
+                pa.field("vector", pa.list_(pa.float32(), 2)),
+            ]
+        ),
+    )
+
+
+@pytest.mark.parametrize("pk_name", ["userId", "order", "user id", "a`b"])
+@pytest.mark.parametrize(
+    "projection_kind", ["dynamic", "expr"], ids=["dynamic", "expr"]
+)
+def test_sync_wal_hybrid_dynamic_projection_with_special_pk_names(
+    tmp_path, monkeypatch, pk_name: str, projection_kind: str
+):
+    table = lancedb.connect(tmp_path).create_table(
+        "wal_special_pk", _special_pk_hybrid_data(pk_name)
+    )
+    table.create_index("text", config=FTS())
+    learned = _install_learned_hooks(monkeypatch, table)
+
+    orig_execute = LanceQueryBuilder._execute_arrow_prepared
+
+    def refuse_row_id(self, query, *args, **kwargs):
+        if query.with_row_id:
+            raise _REFUSAL
+        return orig_execute(self, query, *args, **kwargs)
+
+    monkeypatch.setattr(LanceQueryBuilder, "_execute_arrow_prepared", refuse_row_id)
+    projection = {"t": "text"} if projection_kind == "dynamic" else {"t": col("text")}
+    result = (
+        table.search(query_type="hybrid", vector_column_name="vector")
+        .vector([1.0, 0.0])
+        .text("alpha")
+        .select(projection)
+        .limit(2)
+        .to_arrow()
+    )
+
+    assert learned[0] is True
+    assert result.num_rows == 2
+    assert "t" in result.column_names
+    assert pk_name not in result.column_names
+    assert "_rowid" not in result.column_names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pk_name", ["userId", "order", "user id", "a`b"])
+@pytest.mark.parametrize(
+    "projection_kind", ["dynamic", "expr"], ids=["dynamic", "expr"]
+)
+async def test_async_wal_hybrid_dynamic_projection_with_special_pk_names(
+    tmp_path, monkeypatch, pk_name: str, projection_kind: str
+):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table(
+        "wal_async_special_pk", _special_pk_hybrid_data(pk_name)
+    )
+    await table.create_index("text", config=FTS(with_position=True))
+    _install_learned_hooks(monkeypatch, table)
+
+    orig_execute_eager = AsyncQueryBase._execute_eager
+
+    async def refusing_execute_eager(self, *args, **kwargs):
+        if self._with_row_id is True:
+            raise _REFUSAL
+        return await orig_execute_eager(self, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncQueryBase, "_execute_eager", refusing_execute_eager)
+
+    projection = {"t": "text"} if projection_kind == "dynamic" else {"t": col("text")}
+    result = await (
+        table.vector_search([1.0, 0.0])
+        .nearest_to_text("alpha")
+        .select(projection)
+        .limit(2)
+        .to_arrow()
+    )
+
+    assert result.num_rows == 2
+    assert "t" in result.column_names
+    assert pk_name not in result.column_names
+    assert "_rowid" not in result.column_names
