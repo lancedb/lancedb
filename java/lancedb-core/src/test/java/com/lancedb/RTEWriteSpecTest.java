@@ -118,4 +118,130 @@ public class RTEWriteSpecTest {
     assertTrue(exception.getMessage().contains("writer_config_defaults"));
     assertTrue(exception.getMessage().contains("durable_write"));
   }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"{}", "{\"sharding\":null}"})
+  public void testFromJsonRejectsMissingOrNullSharding(String payload) throws Exception {
+    IllegalStateException exception =
+        assertThrows(
+            IllegalStateException.class, () -> RTEWriteSpec.fromJson(MAPPER.readTree(payload)));
+    assertTrue(exception.getMessage().contains("get_rte_spec response"));
+    assertTrue(exception.getMessage().contains("sharding"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "{\"sharding\":[]}",
+        "{\"sharding\":\"hash\"}",
+        "{\"sharding\":1}",
+        "{\"sharding\":true}"
+      })
+  public void testFromJsonRejectsNonObjectSharding(String payload) throws Exception {
+    IllegalStateException exception =
+        assertThrows(
+            IllegalStateException.class, () -> RTEWriteSpec.fromJson(MAPPER.readTree(payload)));
+    assertTrue(exception.getMessage().contains("get_rte_spec response"));
+    assertTrue(exception.getMessage().contains("sharding"));
+    assertTrue(exception.getMessage().contains("not a JSON object"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"{}", "{\"mode\":null}"})
+  public void testFromJsonRejectsMissingOrNullShardingMode(String shardingJson) throws Exception {
+    String payload = "{\"sharding\":" + shardingJson + "}";
+    IllegalStateException exception =
+        assertThrows(
+            IllegalStateException.class, () -> RTEWriteSpec.fromJson(MAPPER.readTree(payload)));
+    assertTrue(exception.getMessage().contains("get_rte_spec response has no sharding mode"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"{\"mode\":123}", "{\"mode\":true}", "{\"mode\":[]}", "{\"mode\":{}}"})
+  public void testFromJsonRejectsNonStringShardingMode(String shardingJson) throws Exception {
+    String payload = "{\"sharding\":" + shardingJson + "}";
+    IllegalStateException exception =
+        assertThrows(
+            IllegalStateException.class, () -> RTEWriteSpec.fromJson(MAPPER.readTree(payload)));
+    assertTrue(exception.getMessage().contains("get_rte_spec response"));
+    assertTrue(exception.getMessage().contains("mode"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"123", "true", "[]", "{}"})
+  public void testFromJsonRejectsNonStringShardingColumn(String columnJson) throws Exception {
+    String payload = "{\"sharding\":{\"mode\":\"identity\",\"column\":" + columnJson + "}}";
+    IllegalStateException exception =
+        assertThrows(
+            IllegalStateException.class, () -> RTEWriteSpec.fromJson(MAPPER.readTree(payload)));
+    assertTrue(exception.getMessage().contains("get_rte_spec response"));
+    assertTrue(exception.getMessage().contains("column"));
+  }
+
+  @Test
+  public void testFromJsonAllowsAbsentNullAndStringShardingColumn() throws Exception {
+    RTEWriteSpec absent =
+        RTEWriteSpec.fromJson(MAPPER.readTree("{\"sharding\":{\"mode\":\"unsharded\"}}"));
+    assertNull(absent.column());
+
+    RTEWriteSpec explicitNull =
+        RTEWriteSpec.fromJson(
+            MAPPER.readTree("{\"sharding\":{\"mode\":\"unsharded\",\"column\":null}}"));
+    assertNull(explicitNull.column());
+
+    RTEWriteSpec present =
+        RTEWriteSpec.fromJson(
+            MAPPER.readTree("{\"sharding\":{\"mode\":\"identity\",\"column\":\"tenant\"}}"));
+    assertEquals("tenant", present.column());
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "\"abc\"",
+        "\"8\"",
+        "true",
+        "1.5",
+        "1.0",
+        "4294967297",
+        "2147483648",
+        "-2147483649",
+        "[]",
+        "{}"
+      })
+  public void testFromJsonRejectsInvalidShardingNumBuckets(String numBucketsJson) throws Exception {
+    String payload =
+        "{\"sharding\":{\"mode\":\"bucket\",\"column\":\"id\",\"num_buckets\":"
+            + numBucketsJson
+            + "}}";
+    IllegalStateException exception =
+        assertThrows(
+            IllegalStateException.class, () -> RTEWriteSpec.fromJson(MAPPER.readTree(payload)));
+    assertTrue(exception.getMessage().contains("get_rte_spec response"));
+    assertTrue(exception.getMessage().contains("num_buckets"));
+  }
+
+  @Test
+  public void testFromJsonAllowsAbsentNullAndValidIntShardingNumBuckets() throws Exception {
+    RTEWriteSpec absent =
+        RTEWriteSpec.fromJson(MAPPER.readTree("{\"sharding\":{\"mode\":\"unsharded\"}}"));
+    assertNull(absent.numBuckets());
+
+    RTEWriteSpec explicitNull =
+        RTEWriteSpec.fromJson(
+            MAPPER.readTree("{\"sharding\":{\"mode\":\"unsharded\",\"num_buckets\":null}}"));
+    assertNull(explicitNull.numBuckets());
+
+    RTEWriteSpec minBuckets =
+        RTEWriteSpec.fromJson(
+            MAPPER.readTree(
+                "{\"sharding\":{\"mode\":\"bucket\",\"column\":\"id\",\"num_buckets\":1}}"));
+    assertEquals(Integer.valueOf(1), minBuckets.numBuckets());
+
+    RTEWriteSpec maxBuckets =
+        RTEWriteSpec.fromJson(
+            MAPPER.readTree(
+                "{\"sharding\":{\"mode\":\"bucket\",\"column\":\"id\",\"num_buckets\":1024}}"));
+    assertEquals(Integer.valueOf(1024), maxBuckets.numBuckets());
+  }
 }
