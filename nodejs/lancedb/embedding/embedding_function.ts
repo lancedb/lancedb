@@ -340,6 +340,9 @@ export async function embedNonNullTexts(
   texts: string[],
   embed: (texts: string[]) => Promise<number[][]>,
 ): Promise<number[][]> {
+  if (texts.length === 0) {
+    return [];
+  }
   const present = texts.filter((text) => text != null);
   if (present.length === texts.length) {
     return embed(texts);
