@@ -140,6 +140,102 @@ public class LanceDbRestClientTest {
     }
   }
 
+  @Test
+  public void testRejectsInvalidAndAuthorityRewritingPaths() throws IOException {
+    List<String> receivedRequests = Collections.synchronizedList(new ArrayList<String>());
+    HttpServer configured = startServer();
+    configured.createContext(
+        "/",
+        exchange -> {
+          receivedRequests.add("configured:" + exchange.getRequestURI());
+          exchange.sendResponseHeaders(200, -1);
+          exchange.close();
+        });
+
+    HttpServer other = startServer();
+    other.createContext(
+        "/",
+        exchange -> {
+          receivedRequests.add("other:" + exchange.getRequestURI());
+          exchange.sendResponseHeaders(200, -1);
+          exchange.close();
+        });
+
+    List<String> invalidPaths =
+        Arrays.asList(
+            null,
+            "",
+            "v1/table/t/flush_rte/",
+            "@127.0.0.1:" + other.getAddress().getPort() + "/steal",
+            "//127.0.0.1/steal",
+            ".evil/steal",
+            "/v1/table/t/flush_rte/#frag",
+            "/v1/table/my table/flush_rte/");
+
+    try (LanceDbRestClient client = buildClient(configured)) {
+      for (String invalidPath : invalidPaths) {
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> client.post(invalidPath, null),
+            "Expected IllegalArgumentException for path: " + invalidPath);
+      }
+    }
+    assertEquals(Collections.emptyList(), receivedRequests);
+  }
+
+  @Test
+  public void testNormalizesMultipleTrailingSlashesInEndpoint() throws IOException {
+    List<String> requestPaths = Collections.synchronizedList(new ArrayList<String>());
+    HttpServer server = startServer();
+    server.createContext(
+        "/",
+        exchange -> {
+          requestPaths.add(exchange.getRequestURI().getRawPath());
+          exchange.sendResponseHeaders(200, -1);
+          exchange.close();
+        });
+
+    try (LanceDbRestClient client =
+        LanceDbNamespaceClientBuilder.newBuilder()
+            .apiKey("test-key")
+            .database("test-db")
+            .endpoint("http://127.0.0.1:" + server.getAddress().getPort() + "///")
+            .buildRestClient()) {
+      assertNull(client.post("/v1/table/my_table/enable_rte/", null));
+    }
+
+    try (LanceDbRestClient client =
+        LanceDbNamespaceClientBuilder.newBuilder()
+            .apiKey("test-key")
+            .database("test-db")
+            .endpoint("http://127.0.0.1:" + server.getAddress().getPort() + "/prefix///")
+            .buildRestClient()) {
+      assertNull(client.post("/v1/table/my_table/enable_rte/", null));
+    }
+
+    assertEquals(
+        Arrays.asList("/v1/table/my_table/enable_rte/", "/prefix/v1/table/my_table/enable_rte/"),
+        requestPaths);
+  }
+
+  @Test
+  public void testRejectsBaseUriWithMissingHostQueryOrFragment() {
+    List<String> invalidBaseUris =
+        Arrays.asList(
+            "http://:8080",
+            "https:///",
+            "http://127.0.0.1:8080?foo=1",
+            "http://127.0.0.1:8080?",
+            "http://127.0.0.1:8080#frag",
+            "http://127.0.0.1:8080#");
+    for (String invalidBaseUri : invalidBaseUris) {
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> new LanceDbRestClient(invalidBaseUri, "test-key", "test-db"),
+          "Expected IllegalArgumentException for baseUri: " + invalidBaseUri);
+    }
+  }
+
   private HttpServer startResponder(int status, String body) throws IOException {
     HttpServer server = startServer();
     server.createContext(
