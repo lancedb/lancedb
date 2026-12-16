@@ -49,3 +49,18 @@ test("toSQL() throws on unsupported value type", () => {
     "Unsupported value type: undefined value: (undefined)",
   );
 });
+
+test("toSQL serializes a Date from another realm", () => {
+  const date: Date = runInNewContext("new Date('2021-01-01T00:00:00.000Z')");
+  expect(toSQL(date)).toBe("'2021-01-01T00:00:00.000Z'");
+});
+
+test("toSQL serializes a Date from another realm inside an array", () => {
+  const date: Date = runInNewContext("new Date('2021-01-01T00:00:00.000Z')");
+  expect(toSQL([date])).toBe("['2021-01-01T00:00:00.000Z']");
+});
+
+test("toSQL throws RangeError on invalid cross-realm Date", () => {
+  const date: Date = runInNewContext("new Date('invalid')");
+  expect(() => toSQL(date)).toThrow(RangeError);
+});
