@@ -308,6 +308,15 @@ def test_metadata_defaults_an_omitted_role_to_none():
     assert StorageIntegrationInfo(**data).aws_role_arn is None
 
 
+def test_secret_reference_normalizes_json_namespace_path():
+    from_json = SecretReference("key", namespace_path=["credentials"])
+    constructed = SecretReference("key", namespace_path=("credentials",))
+
+    assert from_json.namespace_path == ("credentials",)
+    assert from_json == constructed
+    assert hash(from_json) == hash(constructed)
+
+
 def test_namespace_connections_keep_existing_apis_available(tmp_path):
     db = lancedb.connect_namespace("dir", {"root": str(tmp_path)})
     with pytest.raises(NotImplementedError):
