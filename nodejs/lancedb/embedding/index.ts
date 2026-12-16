@@ -40,12 +40,16 @@ export type {
 } from "./registry";
 
 function initializeBuiltInProviders() {
-  const { OpenAIEmbeddingFunction } = require("./openai") as OpenAIModule;
-  const { TransformersEmbeddingFunction } =
-    require("./transformers") as TransformersModule;
-
-  registerBuiltIn("openai", OpenAIEmbeddingFunction);
-  registerBuiltIn("huggingface", TransformersEmbeddingFunction);
+  const registry = getGlobalRegistry();
+  if (!registry.get("openai")) {
+    const { OpenAIEmbeddingFunction } = require("./openai") as OpenAIModule;
+    registerBuiltIn("openai", OpenAIEmbeddingFunction);
+  }
+  if (!registry.get("huggingface")) {
+    const { TransformersEmbeddingFunction } =
+      require("./transformers") as TransformersModule;
+    registerBuiltIn("huggingface", TransformersEmbeddingFunction);
+  }
 }
 
 /**

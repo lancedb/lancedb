@@ -387,7 +387,9 @@ def test_openai_reranker_aligns_scores_with_result_row_indices():
     }
     client = MagicMock()
     create = client.chat.completions.create
-    create.return_value.choices[0].message.content = json.dumps(response)
+    create.return_value.choices = [
+        MagicMock(message=MagicMock(content=json.dumps(response)))
+    ]
     rows = pa.table(
         {
             "id": [10, 20],

@@ -231,6 +231,12 @@ class EmbeddingFunctionRegistry:
         """
         self._functions = {}
         self._safe_to_restore = set()
+        self._variables = {}
+        self._secret_variables = set()
+        self._allowed_remote_code = set()
+        self._allowed_endpoints = set()
+        self._allowed_functions = set()
+        self._trusted_configs = set()
 
     def get(self, name: str) -> Type[EmbeddingFunction]:
         """

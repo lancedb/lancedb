@@ -62,14 +62,20 @@ class VoyageAIReranker(Reranker):
     @cached_property
     def _client(self):
         voyageai = attempt_import_or_raise("voyageai")
-        if os.environ.get("VOYAGE_API_KEY") is None and self.api_key is None:
+        api_key = next(
+            (
+                key
+                for key in (self.api_key, os.environ.get("VOYAGE_API_KEY"))
+                if isinstance(key, str) and key.strip()
+            ),
+            None,
+        )
+        if api_key is None:
             raise ValueError(
                 "VOYAGE_API_KEY not set. Either set it in your environment or "
                 "pass it as `api_key` argument to the VoyageAIReranker."
             )
-        return voyageai.Client(
-            api_key=self.api_key or os.environ.get("VOYAGE_API_KEY"),
-        )
+        return voyageai.Client(api_key=api_key)
 
     def _rerank(self, result_set: pa.Table, query: str):
         if len(result_set) > 0 and result_set[self.column].null_count:
@@ -121,13 +127,7 @@ class VoyageAIReranker(Reranker):
         return combined_results
 
     def rerank_vector(self, query: str, vector_results: pa.Table):
-        vector_results = self._rerank(vector_results, query)
-        if self.score == "relevance":
-            vector_results = vector_results.drop_columns(["_distance"])
-        return vector_results
+        return self._keep_relevance_score(self._rerank(vector_results, query))
 
     def rerank_fts(self, query: str, fts_results: pa.Table):
-        fts_results = self._rerank(fts_results, query)
-        if self.score == "relevance":
-            fts_results = fts_results.drop_columns(["_score"])
-        return fts_results
+        return self._keep_relevance_score(self._rerank(fts_results, query))

@@ -14,6 +14,36 @@ import {
 } from "./native.js";
 import { LocalTable, Table } from "./table";
 
+function copyOptionArray<T>(values: T[]): T[];
+function copyOptionArray<T>(values: T[] | undefined): T[] | undefined;
+function copyOptionArray<T>(values: T[] | undefined): T[] | undefined {
+  if (values == null) {
+    return values;
+  }
+  if (!Array.isArray(values)) {
+    throw new TypeError("Expected an array option");
+  }
+  // Read indices directly so caller-defined iterators and array methods are bypassed.
+  const copy: T[] = [];
+  const length = values.length;
+  for (let i = 0; i < length; i++) {
+    copy.push(values[i]);
+  }
+  return copy;
+}
+
+function validateInteger(value: number, name: string, minimum: 0 | 1): void {
+  if (value < 0) {
+    throw new RangeError(`${name} must be non-negative, got ${value}`);
+  }
+  if (!Number.isSafeInteger(value)) {
+    throw new RangeError(`${name} must be a safe integer`);
+  }
+  if (value < minimum) {
+    throw new RangeError(`${name} must be greater than 0`);
+  }
+}
+
 /**
  * A PermutationBuilder for creating data permutations with splits, shuffling, and filtering.
  *
@@ -66,7 +96,21 @@ export class PermutationBuilder {
    * ```
    */
   splitRandom(options: SplitRandomOptions): PermutationBuilder {
-    const newInner = this.inner.splitRandom(options);
+    const normalized = {
+      ratios: copyOptionArray(options.ratios),
+      counts: copyOptionArray(options.counts),
+      fixed: options.fixed,
+      seed: options.seed,
+      clumpSize: options.clumpSize,
+      splitNames: copyOptionArray(options.splitNames),
+    };
+    for (const count of normalized.counts ?? []) {
+      validateInteger(count, "counts", 1);
+    }
+    validateInteger(normalized.fixed ?? 1, "fixed", 1);
+    validateInteger(normalized.seed ?? 0, "seed", 0);
+    validateInteger(normalized.clumpSize ?? 1, "clumpSize", 1);
+    const newInner = this.inner.splitRandom(normalized);
     return new PermutationBuilder(newInner);
   }
 
@@ -85,7 +129,17 @@ export class PermutationBuilder {
    * ```
    */
   splitHash(options: SplitHashOptions): PermutationBuilder {
-    const newInner = this.inner.splitHash(options);
+    const normalized = {
+      columns: copyOptionArray(options.columns),
+      splitWeights: copyOptionArray(options.splitWeights),
+      discardWeight: options.discardWeight,
+      splitNames: copyOptionArray(options.splitNames),
+    };
+    for (const weight of normalized.splitWeights ?? []) {
+      validateInteger(weight, "splitWeights", 1);
+    }
+    validateInteger(normalized.discardWeight ?? 0, "discardWeight", 0);
+    const newInner = this.inner.splitHash(normalized);
     return new PermutationBuilder(newInner);
   }
 
@@ -107,7 +161,17 @@ export class PermutationBuilder {
    * ```
    */
   splitSequential(options: SplitSequentialOptions): PermutationBuilder {
-    const newInner = this.inner.splitSequential(options);
+    const normalized = {
+      ratios: copyOptionArray(options.ratios),
+      counts: copyOptionArray(options.counts),
+      fixed: options.fixed,
+      splitNames: copyOptionArray(options.splitNames),
+    };
+    for (const count of normalized.counts ?? []) {
+      validateInteger(count, "counts", 1);
+    }
+    validateInteger(normalized.fixed ?? 1, "fixed", 1);
+    const newInner = this.inner.splitSequential(normalized);
     return new PermutationBuilder(newInner);
   }
 
@@ -141,7 +205,10 @@ export class PermutationBuilder {
    * ```
    */
   shuffle(options: ShuffleOptions): PermutationBuilder {
-    const newInner = this.inner.shuffle(options);
+    const normalized = { seed: options.seed, clumpSize: options.clumpSize };
+    validateInteger(normalized.seed ?? 0, "seed", 0);
+    validateInteger(normalized.clumpSize ?? 1, "clumpSize", 1);
+    const newInner = this.inner.shuffle(normalized);
     return new PermutationBuilder(newInner);
   }
 

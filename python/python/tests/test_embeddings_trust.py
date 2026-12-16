@@ -28,6 +28,7 @@ from pydantic import (
 from lancedb.embeddings import (
     ColPaliEmbeddings,
     EmbeddingFunctionConfig,
+    EmbeddingFunctionRegistry,
     OCIGenAIEmbeddings,
     OllamaEmbeddings,
     OpenAIEmbeddings,
@@ -1124,3 +1125,54 @@ def test_safe_to_restore_is_not_inherited(unmarked_function):
 )
 def test_credential_selecting_functions_require_approval(name, model):
     assert isinstance(restore(name, model), UntrustedEmbeddingFunction)
+
+
+def test_reset_clears_variables_and_trust_allowlists():
+    # reset() must drop all process state, so a variable or trust granted before
+    # it cannot leak into a later restore.
+    registry = EmbeddingFunctionRegistry()
+    endpoint = "https://reset-probe.example/v1"
+    model = "reset-probe/model"
+
+    registry.set_var("reset-probe-var", "s3cret")
+    registry.allow_endpoint(endpoint)
+    registry.allow_remote_code(model)
+    registry.register("ollama")(OllamaEmbeddings)
+    registry.register("sentence-transformers")(SentenceTransformerEmbeddings)
+
+    registry.reset()
+
+    with pytest.raises(KeyError):
+        registry.get_var("reset-probe-var")
+
+    # The endpoint allowlist is cleared, so a restored function that would send
+    # data to the endpoint is untrusted again.
+    registry.register("ollama")(OllamaEmbeddings)
+    registry.register("sentence-transformers")(SentenceTransformerEmbeddings)
+    endpoint_func = registry.parse_functions(
+        metadata_for("ollama", {"host": endpoint})
+    )["vector"].function
+    assert isinstance(endpoint_func, UntrustedEmbeddingFunction)
+
+    # The remote-code allowlist is cleared, so trust_remote_code is not granted.
+    remote_func = registry.parse_functions(
+        metadata_for(
+            "sentence-transformers",
+            {"name": model, "trust_remote_code": True},
+        )
+    )["vector"].function
+    assert isinstance(remote_func, UntrustedEmbeddingFunction)
+
+
+def test_reset_clears_function_approvals(unmarked_function):
+    registry = EmbeddingFunctionRegistry()
+    registry.register("unmarked")(unmarked_function)
+    registry.allow_function("unmarked")
+    registry.set_var("device", "cuda")
+
+    registry.reset()
+
+    registry.register("unmarked")(unmarked_function)
+    func = registry.parse_functions(metadata_for("unmarked", {"name": "anything"}))
+    assert isinstance(func["vector"].function, UntrustedEmbeddingFunction)
+    assert not registry._secret_variables

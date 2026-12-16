@@ -334,6 +334,10 @@ class AsyncAuthorization:
 
     async def _pages(self, method, request: dict, key: str, limit: Optional[int]):
         yielded = 0
+        seen_tokens: set[str] = set()
+        initial_token = request.get("continuation_token")
+        if initial_token:
+            seen_tokens.add(initial_token)
         while limit is None or yielded < limit:
             request["max_results"] = (
                 _PAGE_SIZE if limit is None else min(_PAGE_SIZE, limit - yielded)
@@ -347,11 +351,12 @@ class AsyncAuthorization:
             token = response.get("continuation_token")
             if not token:
                 return
-            if token == request.get("continuation_token"):
+            if token in seen_tokens:
                 raise RuntimeError(
                     "Authorization listing returned a repeated continuation token"
                 )
             request["continuation_token"] = token
+            seen_tokens.add(token)
 
     def list_acls(
         self,

@@ -399,6 +399,8 @@ def _register_optional_converters():
                         "All datasets in a HuggingFace DatasetDict must have "
                         "the same schema"
                     )
+            if split_schema is None:
+                raise ValueError("Cannot create table from empty DatasetDict")
             schema = split_schema
             has_split_column = "split" in schema.names
             if not has_split_column:
