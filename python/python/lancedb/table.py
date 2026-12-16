@@ -219,6 +219,9 @@ def _requires_local_namespace_execution(
         # An ordered scan is a local manifest-order guarantee. The request has
         # no scan-order field, so run it locally where storage is available.
         or query.scan_in_order is True
+        # The request has no scalar-index field either; dropping it would let
+        # the server use the index the caller asked to skip.
+        or query.use_scalar_index is False
         or (
             query.full_text_query is not None
             and query.fast_search is True
@@ -11732,6 +11735,8 @@ class AsyncTable:
             async_query = async_query.order_by(query.order_by)
         if query.scan_in_order is not None:
             async_query = async_query.scan_in_order(query.scan_in_order)
+        if query.use_scalar_index is not None:
+            async_query = async_query.use_scalar_index(query.use_scalar_index)
         if query.io_buffer_size is not None:
             async_query = async_query.io_buffer_size(query.io_buffer_size)
         if query.batch_readahead is not None:

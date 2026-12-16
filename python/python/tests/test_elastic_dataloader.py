@@ -7412,3 +7412,43 @@ def test_cross_branch_checkpoint_after_reopen_failure(tmp_path):
     ):
         with pytest.raises(IOError, match="transient lazy schema failure"):
             ds.state_dict()
+
+
+@pytest.mark.parametrize("block_size", [None, 5])
+def test_use_scalar_index_reaches_filtered_reads(tmp_path, block_size):
+    """use_scalar_index is passed to the read that evaluates the filter and
+    leaves the selected rows unchanged."""
+    from lancedb.index import BTree
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("data", pa.table({"id": list(range(NUM_ROWS))}))
+    table.create_index("id", config=BTree())
+
+    def ids(**kwargs):
+        ds = StreamingDataset(
+            table,
+            num_splits=NUM_SPLITS,
+            shuffle_seed=SHUFFLE_SEED,
+            block_size=block_size,
+            filter="id < 60",
+            **kwargs,
+        )
+        return sorted(item["id"] for item in ds)
+
+    assert ids() == list(range(60))
+    assert ids(use_scalar_index=False) == list(range(60))
+
+    # Enterprise tables reject use_scalar_index(False) before sending the
+    # query, so the error proves the filtered read carries the option.
+    server = MockPermutationServer(num_rows=8)
+    with mock_remote_table(server) as remote_table:
+        with pytest.raises(NotImplementedError, match=r"use_scalar_index\(false\)"):
+            ds = StreamingDataset(
+                remote_table,
+                num_splits=2,
+                shuffle_seed=SHUFFLE_SEED,
+                block_size=block_size,
+                filter="id < 4",
+                use_scalar_index=False,
+            )
+            list(ds)

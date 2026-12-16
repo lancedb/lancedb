@@ -1480,6 +1480,13 @@ class StreamingDataset(IterableDataset):
         that satisfy the predicate are included in the permutation.  The filter
         is applied during permutation construction so split sizes reflect the
         filtered row count.
+    use_scalar_index:
+        Whether ``filter`` may be evaluated with scalar indexes.  ``None``
+        (the default) uses a scalar index on a filtered column when one is
+        available.  ``False`` evaluates the filter by scanning the column data
+        instead, which can be faster for filters that select a large share of
+        the table.  The selected rows are the same either way.  LanceDB
+        Enterprise tables do not support ``False`` yet and raise an error.
     transform:
         Optional callable applied to each ``pyarrow.RecordBatch`` before rows
         are yielded.  Receives one batch at a time and must return an iterable
@@ -1653,6 +1660,7 @@ class StreamingDataset(IterableDataset):
         max_shuffle_distance: Optional[int] = None,
         reshuffle_blocks_per_epoch: Optional[bool] = None,
         filter: Optional[str] = None,
+        use_scalar_index: Optional[bool] = None,
         transform: Optional[Callable] = None,
         transform_parallelism: Optional[int] = None,
         pack_sequences: Optional[int] = None,
@@ -1888,6 +1896,7 @@ class StreamingDataset(IterableDataset):
         self._shuffle_clump_size = shuffle_clump_size
         self._block_size = block_size
         self._filter = filter
+        self._use_scalar_index = use_scalar_index
         self._transform = transform
         self._transform_parallelism = transform_parallelism
         self._pack_sequences = pack_sequences
@@ -2150,6 +2159,8 @@ class StreamingDataset(IterableDataset):
             builder = permutation_builder(table)
             if filter is not None:
                 builder = builder.filter(filter)
+            if use_scalar_index is not None:
+                builder = builder.use_scalar_index(use_scalar_index)
             if split_strategy is not None:
                 # Escape hatch: lets any PermutationBuilder split strategy drive
                 # this dataset without a bespoke parameter for each strategy.
@@ -2380,14 +2391,10 @@ class StreamingDataset(IterableDataset):
         exactly its live rows. Goes through the table's own query builder
         rather than pylance, so this also works against a remote table.
         """
-        live_offsets = (
-            pinned_table.search()
-            .where(self._filter)
-            .select(["_rowoffset"])
-            .to_arrow()
-            .column("_rowoffset")
-            .to_numpy()
-        )
+        query = pinned_table.search().where(self._filter).select(["_rowoffset"])
+        if self._use_scalar_index is not None:
+            query = query.use_scalar_index(self._use_scalar_index)
+        live_offsets = query.to_arrow().column("_rowoffset").to_numpy()
         # Block and row semantics assume ascending order, which scan
         # execution order doesn't guarantee.
         if live_offsets.size and not np.all(live_offsets[:-1] <= live_offsets[1:]):
@@ -3614,6 +3621,7 @@ class StreamingDataset(IterableDataset):
         self._plan_branch = getattr(self, "_plan_branch", None)
         self._plan_base_version = getattr(self, "_plan_base_version", None)
         self._plan_base_branch = getattr(self, "_plan_base_branch", None)
+        self._use_scalar_index = getattr(self, "_use_scalar_index", None)
         self._consumer_iterator_lock = threading.Lock()
         self._metrics_callback = getattr(self, "_metrics_callback", None)
         self._metrics_history_size = getattr(

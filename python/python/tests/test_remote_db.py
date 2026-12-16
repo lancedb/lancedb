@@ -4679,6 +4679,21 @@ def test_remote_fragment_constraints_fail_before_query():
     assert query_calls == 0
 
 
+def test_remote_use_scalar_index_false_fails_before_query():
+    query_calls = 0
+
+    def query_handler(body):
+        nonlocal query_calls
+        query_calls += 1
+        return pa.table({"id": [1]})
+
+    with query_test_table(query_handler) as table:
+        with pytest.raises(NotImplementedError, match=r"use_scalar_index\(false\)"):
+            table.search().where("id > 1").use_scalar_index(False).to_arrow()
+
+    assert query_calls == 0
+
+
 def test_remote_sync_query_limit_offset_fail_before_query():
     query_calls = 0
 
