@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import contextlib
 import logging
 from typing import Any, List, Optional, Tuple, Union, Literal
 
@@ -21,6 +22,30 @@ JoinType = Literal[
     "right outer",
     "full outer",
 ]
+
+
+def _close_on_error(reader: Any, primary_error: BaseException) -> None:
+    """Close a reader after an error without masking the primary exception."""
+    try:
+        reader.close()
+    except Exception as close_err:
+        logging.debug(
+            "Failed to close PyArrow reader during error cleanup: %s",
+            close_err,
+        )
+        primary_error.add_note(f"Cleanup close() also failed: {close_err!r}")
+
+
+@contextlib.contextmanager
+def _closing_preserving_error(reader: Any):
+    """Close a reader on exit without masking an active primary exception."""
+    try:
+        yield reader
+    except BaseException as exc:
+        _close_on_error(reader, exc)
+        raise
+    else:
+        reader.close()
 
 
 class PyarrowScannerAdapter(pa.dataset.Scanner):
@@ -142,7 +167,8 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
         """
         if isinstance(self.filter, pa.compute.Expression):
             # stream the batches so memory does not grow with the matching rows
-            return sum(batch.num_rows for batch in self.to_reader())
+            with _closing_preserving_error(self.to_reader()) as reader:
+                return sum(batch.num_rows for batch in reader)
         return self.table.count_rows(self.filter)
 
     def from_batches(self, **kwargs):
@@ -154,8 +180,41 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
     def from_fragment(self, **kwargs):
         raise NotImplementedError
 
+    def _expression_source_schema(self) -> pa.Schema:
+        query = self.table.search()
+        output_schema = getattr(query, "output_schema", None)
+        if output_schema is None:
+            # Test doubles and older custom Table implementations may not expose
+            # schema planning. Their logical schema is the best data-free fallback.
+            return self.table.schema
+
+        # Blob scans automatically expose _rowid to the source reader even when
+        # it was not explicitly requested. Mirror that preparation so expression
+        # filters bind against exactly the schema to_batches() will return.
+        query_for_scan = getattr(query, "_query_for_scan", None)
+        if query_for_scan is not None and query_for_scan().with_row_id:
+            query = query.with_row_id(True)
+        query = query.limit(1)
+        return query.output_schema()
+
     def head(self, num_rows: int):
-        return self.to_reader(limit=num_rows).read_all()
+        if num_rows == 0:
+            if isinstance(self.filter, pa.compute.Expression):
+                with _closing_preserving_error(
+                    pa.RecordBatchReader.from_batches(
+                        self._expression_source_schema(), iter(())
+                    )
+                ) as source_reader:
+                    scanner = pa.dataset.Scanner.from_batches(
+                        source_reader,
+                        columns=self.columns,
+                        filter=self.filter,
+                    )
+                    return scanner.projected_schema.empty_table()
+            with _closing_preserving_error(self.to_reader(limit=1)) as reader:
+                return reader.schema.empty_table()
+        with _closing_preserving_error(self.to_reader(limit=num_rows)) as reader:
+            return reader.read_all()
 
     @property
     def projected_schema(self):
@@ -171,7 +230,8 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
         return self.to_reader()
 
     def to_table(self):
-        return self.to_reader().read_all()
+        with _closing_preserving_error(self.to_reader()) as reader:
+            return reader.read_all()
 
     def to_reader(self, *, limit: Optional[int] = None):
         if isinstance(self.filter, pa.compute.Expression):
@@ -195,13 +255,11 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
             query = query.where(self.filter, prefilter=True)
         return self._to_batches_with_readahead_fallback(query)
 
-    def _to_reader_with_expression(self, *, limit: Optional[int] = None):
+    def _scanner_with_expression(self):
         # LanceDB filters are SQL strings, but engines such as DuckDB push down
         # pyarrow compute expressions.  Scan the table and apply the filter and
         # projection with pyarrow, since the filter may reference columns that
         # are not part of the projection.
-        if limit is not None and limit <= 0:
-            raise ValueError("limit must be positive")
         query = self.table.search()
         if self._is_local_native_table():
             query = query.limit(None)
@@ -217,13 +275,30 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
             from_batches_kwargs["batch_readahead"] = self.batch_readahead
         if self.fragment_readahead is not None:
             from_batches_kwargs["fragment_readahead"] = self.fragment_readahead
-        scanner = pa.dataset.Scanner.from_batches(
-            self._to_batches_with_readahead_fallback(query),
-            **from_batches_kwargs,
-        )
-        if limit is None:
+        source_reader = self._to_batches_with_readahead_fallback(query)
+        try:
+            scanner = pa.dataset.Scanner.from_batches(
+                source_reader,
+                **from_batches_kwargs,
+            )
+        except BaseException as exc:
+            _close_on_error(source_reader, exc)
+            raise
+        return scanner, source_reader
+
+    def _to_reader_with_expression(self, *, limit: Optional[int] = None):
+        if limit is not None and limit <= 0:
+            raise ValueError("limit must be positive")
+        scanner, source_reader = self._scanner_with_expression()
+        if limit is not None:
+            with _closing_preserving_error(source_reader):
+                table = scanner.head(limit)
+            return table.to_reader()
+        try:
             return scanner.to_reader()
-        return scanner.head(limit).to_reader()
+        except BaseException as exc:
+            _close_on_error(source_reader, exc)
+            raise
 
 
 class PyarrowDatasetAdapter(pa.dataset.Dataset):

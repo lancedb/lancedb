@@ -100,16 +100,17 @@ In Python, the source column is passed to the embedding function in slices of `b
 `batch_size`, each incoming batch is one call; the OpenAI function defaults to 256 rows per request. Each slice
 is retried on its own, so a transient error does not repeat slices that already finished. Set `max_concurrency`
 above 1 to embed that many slices at the same time on separate threads. Use it only with providers whose client
-is safe to call from several threads and whose rate limits allow parallel requests. NVIDIA, AssetFeed, Cohere with
-a custom `base_url`, and Bedrock image models batch and retry on their own, so these two settings do not apply to
-them.
+is safe to call from several threads and whose rate limits allow parallel requests. NVIDIA honors `batch_size`
+but processes requests one at a time. Cohere with a custom `base_url` and Bedrock models manage their own requests
+and retries, so neither setting applies to them.
 
-When appending data to a table with an embedding definition, LanceDB only computes the vector column
-if that column is missing from the incoming batch or present but entirely null. If you provide any
-non-null values in the vector column on append, LanceDB treats the column as user-supplied and does
-not backfill the remaining rows in that batch. In Python, `table.add(..., mode="overwrite")` inherits
-compatible embedding definitions and backfills only the null rows when a vector column is partially
-supplied, preserving the provided non-null vectors.
+In Python and TypeScript, appending data to a table with an embedding definition keeps any supplied
+vectors and generates embeddings for rows with missing or null vectors. When every row has a vector,
+LanceDB skips the embedding call. The same behavior applies to Python `merge_insert` and TypeScript
+`mergeInsert` when the input includes the embedding source column.
+
+In Python, `table.add(..., mode="overwrite")` inherits compatible embedding definitions and also
+keeps supplied vectors while filling null rows.
 
 Other nullable columns that the appended data leaves out are stored as null. In TypeScript this applies to
 arrays of records and to Arrow tables. A struct column that is left out is stored there as a struct whose fields

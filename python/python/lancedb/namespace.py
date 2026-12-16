@@ -482,6 +482,17 @@ def _arrow_ipc_to_record_batch_reader(ipc_bytes: bytes) -> pa.RecordBatchReader:
     return pa.RecordBatchReader.from_batches(reader.schema, batches)
 
 
+def _validate_create_table_mode(mode: Optional[str]) -> str:
+    if mode is None:
+        return "create"
+    if not isinstance(mode, str):
+        raise TypeError(f"mode must be a str or None, got {type(mode).__name__}")
+    mode_lower = mode.lower()
+    if mode_lower not in ("create", "overwrite", "exist_ok"):
+        raise ValueError("mode must be 'create', 'overwrite', or 'exist_ok'")
+    return mode_lower
+
+
 def _normalize_create_table_mode(mode: str) -> str:
     """Normalize create table mode string for namespace API."""
     mode_lower = mode.lower()
@@ -675,7 +686,8 @@ class LanceNamespaceDBConnection(DBConnection):
                     ),
                     namespace_client_impl=namespace_client_impl,
                     namespace_client_properties=namespace_client_properties,
-                )
+                ),
+                session=session,
             )
         self._uri = self._inner.uri
 
@@ -763,8 +775,7 @@ class LanceNamespaceDBConnection(DBConnection):
     ) -> Table:
         if namespace_path is None:
             namespace_path = []
-        if mode.lower() not in ["create", "overwrite"]:
-            raise ValueError("mode must be either 'create' or 'overwrite'")
+        mode = _validate_create_table_mode(mode)
         validate_table_name(name)
         storage_options = _create_table_storage_options(
             storage_options, data_storage_version, enable_v2_manifest_paths
@@ -1421,7 +1432,8 @@ class AsyncLanceNamespaceDBConnection:
                     ),
                     namespace_client_impl=namespace_client_impl,
                     namespace_client_properties=namespace_client_properties,
-                )
+                ),
+                session=session,
             )
 
     async def table_names(
@@ -1476,8 +1488,7 @@ class AsyncLanceNamespaceDBConnection:
         """Create a new table in the namespace."""
         if namespace_path is None:
             namespace_path = []
-        if mode.lower() not in ["create", "overwrite"]:
-            raise ValueError("mode must be either 'create' or 'overwrite'")
+        mode = _validate_create_table_mode(mode)
         validate_table_name(name)
         storage_options = _create_table_storage_options(
             storage_options, data_storage_version, enable_v2_manifest_paths
@@ -2076,7 +2087,8 @@ def connect_namespace(
                 storage_options=storage_options,
                 session=session,
                 namespace_client_pushdown_operations=namespace_client_pushdown_operations,
-            )
+            ),
+            session=session,
         )
         return LanceNamespaceDBConnection(
             namespace_client=None,
@@ -2202,7 +2214,8 @@ def connect_namespace_async(
                 storage_options=storage_options,
                 session=session,
                 namespace_client_pushdown_operations=namespace_client_pushdown_operations,
-            )
+            ),
+            session=session,
         )
         return AsyncLanceNamespaceDBConnection(
             namespace_client=None,

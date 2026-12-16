@@ -16,10 +16,16 @@ import { type ApacheArrow, arrow15, arrowVersions } from "./arrow_versions";
 import {
   Duration as CurrentDuration,
   Field as CurrentField,
+  FixedSizeList as CurrentFixedSizeList,
+  Float64 as CurrentFloat64,
   LargeBinary as CurrentLargeBinary,
+  List as CurrentList,
   Schema as CurrentSchema,
+  Struct as CurrentStruct,
   TimeUnit as CurrentTimeUnit,
   Timestamp as CurrentTimestamp,
+  Type as CurrentType,
+  Utf8 as CurrentUtf8,
   Vector as CurrentVector,
   convertToTable,
   tableFromIPC as currentTableFromIPC,
@@ -27,7 +33,11 @@ import {
   fromBufferToRecordBatch,
   fromDataToBuffer,
   fromRecordBatchToBuffer,
+  fromRecordBatchToStreamBuffer,
   fromTableToBuffer,
+  fromTableToStreamBuffer,
+  isIntoVector,
+  isMultiVector,
   makeArrowTable,
   makeArrowTableInternal,
   makeEmptyTable,
@@ -79,8 +89,144 @@ it("serializes timestamp and duration units the way Lance parses them", () => {
   ).toEqual({ type: "duration:ns" });
 });
 
+it("serializes nested field metadata as plain objects in dataTypeToJson", () => {
+  const listType = new CurrentList(
+    new CurrentField(
+      "item",
+      new CurrentFloat64(),
+      true,
+      new Map([
+        ["unit", "meters"],
+        ["__proto__", "literal-key"],
+      ]),
+    ),
+  );
+  const structType = new CurrentStruct([
+    new CurrentField(
+      "nested",
+      new CurrentFixedSizeList(
+        2,
+        new CurrentField(
+          "element",
+          new CurrentFloat64(),
+          false,
+          new Map([["scale", "1.0"]]),
+        ),
+      ),
+      true,
+      new Map([["role", "coords"]]),
+    ),
+    new CurrentField("plain", new CurrentUtf8(), true),
+  ]);
+
+  const serializedList = JSON.parse(JSON.stringify(dataTypeToJson(listType)));
+  expect(serializedList).toEqual({
+    type: "list",
+    fields: [
+      {
+        name: "item",
+        type: { type: "double" },
+        nullable: true,
+        metadata: Object.fromEntries([
+          ["unit", "meters"],
+          ["__proto__", "literal-key"],
+        ]),
+      },
+    ],
+  });
+  expect(
+    Object.prototype.hasOwnProperty.call(
+      serializedList.fields[0].metadata,
+      "__proto__",
+    ),
+  ).toBe(true);
+
+  const serializedStruct = JSON.parse(
+    JSON.stringify(dataTypeToJson(structType)),
+  );
+  expect(serializedStruct).toEqual({
+    type: "struct",
+    fields: [
+      {
+        name: "nested",
+        type: {
+          type: "fixed_size_list",
+          length: 2,
+          fields: [
+            {
+              name: "element",
+              type: { type: "double" },
+              nullable: false,
+              metadata: { scale: "1.0" },
+            },
+          ],
+        },
+        nullable: true,
+        metadata: { role: "coords" },
+      },
+      {
+        name: "plain",
+        type: { type: "string" },
+        nullable: true,
+        metadata: {},
+      },
+    ],
+  });
+
+  const invalidMetadataList = new CurrentList(
+    new CurrentField(
+      "item",
+      new CurrentFloat64(),
+      true,
+      new Map([["bad", 123 as unknown as string]]),
+    ),
+  );
+  expect(() => dataTypeToJson(invalidMetadataList)).toThrow(
+    "Expected metadata, if present, to be a Map<string, string> but it had non-string keys or values",
+  );
+});
+
 it("allows JSON fields to be non-nullable", () => {
   expect(makeJsonField("metadata", false).nullable).toBe(false);
+});
+
+it("classifies single and multi-vector inputs including promised vectors", () => {
+  const promised = Promise.resolve([1, 2]);
+  const typed = new Float32Array([1, 2]);
+
+  expect(isIntoVector([1, 2])).toBe(true);
+  expect(isIntoVector([])).toBe(true);
+  expect(isIntoVector(typed)).toBe(true);
+  expect(isIntoVector(promised)).toBe(true);
+
+  expect(isMultiVector([1, 2])).toBe(false);
+  expect(isMultiVector([])).toBe(false);
+  expect(isMultiVector(typed)).toBe(false);
+  expect(isMultiVector(promised)).toBe(false);
+
+  expect(
+    isMultiVector([
+      [1, 2],
+      [3, 4],
+    ]),
+  ).toBe(true);
+  expect(
+    isIntoVector([
+      [1, 2],
+      [3, 4],
+    ]),
+  ).toBe(false);
+
+  expect(isMultiVector([typed, new Float32Array([3, 4])])).toBe(true);
+  expect(isIntoVector([typed, new Float32Array([3, 4])])).toBe(false);
+
+  expect(isMultiVector([promised, Promise.resolve([3, 4])])).toBe(true);
+  expect(isIntoVector([promised, Promise.resolve([3, 4])])).toBe(false);
+
+  const foreignPromise = vm.runInNewContext("Promise.resolve([1, 2])");
+  expect(isIntoVector(foreignPromise)).toBe(true);
+  expect(isMultiVector([foreignPromise, [3, 4]])).toBe(true);
+  expect(isIntoVector([foreignPromise, [3, 4]])).toBe(false);
 });
 
 // biome-ignore lint/suspicious/noExplicitAny: skip
@@ -874,6 +1020,161 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
             expect(() => makeArrowTable([row], { schema })).toThrow(message);
           }
         }
+      }
+    });
+
+    // Arrow's list builder reads any value by length and index: it would
+    // store "abc" as ["a", "b", "c"] and a number or boolean as [].
+    it("rejects a string, number or boolean given for a list", async function () {
+      const item = (type: unknown) => new Field("item", type, true);
+      const schema = new Schema([
+        new Field("tags", new List(item(new Utf8())), true),
+        new Field("ids", new List(item(new Int32())), true),
+        new Field("pair", new FixedSizeList(2, item(new Int32())), true),
+        new Field("nested", new List(item(new List(item(new Int32())))), true),
+        new Field("times", new List(item(new TimestampMillisecond())), true),
+        new Field(
+          "info",
+          new Struct([new Field("ids", new List(item(new Int32())), true)]),
+          true,
+        ),
+      ]);
+
+      const valid = makeArrowTable(
+        [
+          {
+            tags: ["a", "bc"],
+            ids: new Int32Array([1, 2]),
+            pair: [1, 2],
+            nested: [[1], null, []],
+            times: [new Date(0)],
+            info: { ids: [3] },
+          },
+          { tags: null, ids: undefined, pair: null, nested: null, info: null },
+        ],
+        { schema },
+      );
+      expect(valid.getChild("tags")?.get(0)?.toArray()).toEqual(["a", "bc"]);
+      expect(Array.from(valid.getChild("ids")?.get(0) ?? [])).toEqual([1, 2]);
+      expect(valid.getChild("nested")?.get(0)?.get(1)).toBeNull();
+      expect(valid.getChild("tags")?.get(1)).toBeNull();
+
+      for (const [row, message] of [
+        [
+          { tags: "abc" },
+          `Expected a list for column 'tags' but found string "abc" at row 0`,
+        ],
+        [
+          { ids: 5 },
+          "Expected a list for column 'ids' but found number 5 at row 0",
+        ],
+        [
+          { ids: true },
+          "Expected a list for column 'ids' but found boolean true at row 0",
+        ],
+        [
+          { ids: BigInt(5) },
+          "Expected a list for column 'ids' but found bigint 5n at row 0",
+        ],
+        [
+          { pair: "ab" },
+          `Expected a list for column 'pair' but found string "ab" at row 0`,
+        ],
+        [
+          { nested: [[1], 5] },
+          "Expected a list for column 'nested' but found number 5 at row 0",
+        ],
+        [
+          { nested: new Int32Array([1, 2]) },
+          "Expected a list for column 'nested' but found number 1 at row 0",
+        ],
+        [
+          { times: "abc" },
+          `Expected a list for column 'times' but found string "abc" at row 0`,
+        ],
+        [
+          { info: { ids: "abc" } },
+          `Expected a list for column 'info.ids' but found string "abc" at row 0`,
+        ],
+      ] as const) {
+        expect(() => makeArrowTable([row], { schema })).toThrow(message);
+      }
+    });
+
+    // Arrow's Bool builder stores every string, "true" included, as false.
+    it("rejects a string given for a boolean", async function () {
+      const item = (type: unknown) => new Field("item", type, true);
+      const schema = new Schema([
+        new Field("flag", new Bool(), true),
+        new Field("flags", new List(item(new Bool())), true),
+        new Field(
+          "info",
+          new Struct([new Field("flag", new Bool(), true)]),
+          true,
+        ),
+        new Field(
+          "byName",
+          new Map_(
+            new Field(
+              "entries",
+              new Struct([
+                new Field("key", new Utf8(), false),
+                new Field("value", new Bool(), true),
+              ]),
+              false,
+            ),
+            true,
+          ),
+          true,
+        ),
+      ]);
+
+      const valid = makeArrowTable(
+        [
+          {
+            flag: true,
+            flags: [false, null, true],
+            info: { flag: false },
+            byName: new Map([["a", true]]),
+          },
+          { flag: null, flags: null, info: null, byName: null },
+        ],
+        { schema },
+      );
+      expect(valid.getChild("flag")?.toArray()).toEqual([true, null]);
+      expect(valid.getChild("flags")?.get(0)?.toArray()).toEqual([
+        false,
+        null,
+        true,
+      ]);
+      expect(valid.getChild("info")?.get(0)?.toJSON()).toEqual({
+        flag: false,
+      });
+      expect(valid.getChild("byName")?.get(0)?.toJSON()).toEqual({ a: true });
+
+      for (const [row, message] of [
+        [
+          { flag: "true" },
+          `Expected a boolean for column 'flag' but found string "true" at row 0`,
+        ],
+        [
+          { flag: "false" },
+          `Expected a boolean for column 'flag' but found string "false" at row 0`,
+        ],
+        [
+          { flags: [true, "true"] },
+          `Expected a boolean for column 'flags' but found string "true" at row 0`,
+        ],
+        [
+          { info: { flag: "yes" } },
+          `Expected a boolean for column 'info.flag' but found string "yes" at row 0`,
+        ],
+        [
+          { byName: new Map([["a", "no"]]) },
+          `Expected a boolean for column 'byName' but found string "no" at row 0`,
+        ],
+      ] as const) {
+        expect(() => makeArrowTable([row], { schema })).toThrow(message);
       }
     });
 
@@ -2110,6 +2411,82 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       const result = await fromBufferToRecordBatch(Buffer.from([0x01, 0x02])); // bad data
       expect(result).toEqual(null);
     });
+
+    it("sanitizes cross-copy tables and batches for stream and file buffers", async function () {
+      const table = arrow.tableFromArrays({
+        id: [1, 2],
+        text: ["alpha", "beta"],
+      });
+      const batch = table.batches[0];
+
+      const batchStream = await fromRecordBatchToStreamBuffer(
+        batch as Parameters<typeof fromRecordBatchToStreamBuffer>[0],
+      );
+      expect(
+        currentTableFromIPC(batchStream)
+          .toArray()
+          .map((row) => row.toJSON()),
+      ).toEqual([
+        { id: 1, text: "alpha" },
+        { id: 2, text: "beta" },
+      ]);
+
+      const tableStream = await fromTableToStreamBuffer(
+        table as Parameters<typeof fromTableToStreamBuffer>[0],
+      );
+      expect(
+        currentTableFromIPC(tableStream)
+          .toArray()
+          .map((row) => row.toJSON()),
+      ).toEqual([
+        { id: 1, text: "alpha" },
+        { id: 2, text: "beta" },
+      ]);
+
+      const tableBuf = await fromTableToBuffer(
+        table as Parameters<typeof fromTableToBuffer>[0],
+      );
+      expect(
+        currentTableFromIPC(tableBuf)
+          .toArray()
+          .map((row) => row.toJSON()),
+      ).toEqual([
+        { id: 1, text: "alpha" },
+        { id: 2, text: "beta" },
+      ]);
+    });
+
+    // View types were introduced in Arrow JS 21; older host Arrow rejects Utf8View in sanitizeTable.
+    ("Utf8View" in CurrentType ? it : it.skip)(
+      "materializes sliced Utf8View batches in fromRecordBatchToBuffer",
+      async function () {
+        const arrowWithViews = arrow as unknown as {
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Utf8View?: new () => unknown;
+          vectorFromArray: (values: unknown[], type: unknown) => unknown;
+          tableFromArrays: (cols: Record<string, unknown>) => {
+            slice: (begin: number) => {
+              batches: Parameters<typeof fromRecordBatchToBuffer>[0][];
+            };
+          };
+        };
+        if (typeof arrowWithViews.Utf8View !== "function") {
+          return;
+        }
+        const longText = "a string longer than twelve inline bytes";
+        const table = arrowWithViews.tableFromArrays({
+          text: arrowWithViews.vectorFromArray(
+            ["prefix", longText, "tail"],
+            new arrowWithViews.Utf8View(),
+          ),
+        });
+        const slicedBatch = table.slice(1).batches[0];
+        const buffer = await fromRecordBatchToBuffer(slicedBatch);
+        const decoded = currentTableFromIPC(buffer);
+        expect(decoded.schema.fields[0].type.toString()).toBe("Utf8");
+        expect(decoded.getChild("text")?.toArray()).toEqual([longText, "tail"]);
+      },
+    );
   });
 
   describe("boolean null handling", function () {

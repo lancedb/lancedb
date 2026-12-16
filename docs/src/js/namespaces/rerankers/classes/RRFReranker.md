@@ -53,6 +53,48 @@ rerankHybrid(
 
 ***
 
+### rerankMultivector()
+
+```ts
+rerankMultivector(results, options): Promise<RecordBatch<any>>
+```
+
+Fuse ranked results from separate vector searches on the same table snapshot.
+Pass one Arrow table or record batch per search. Fields must match,
+including nullability. Use `.withRowId()` to include a UInt64 `_rowid`
+column with no missing values.
+
+Each row contributes once per list at its first one-based rank. Results
+sort by descending `_relevance_score`, then ascending `_rowid`.
+By default the first occurrence supplies each row's data. Pass
+`{ deduplicate: false }` to keep every occurrence with its fused score.
+
+#### Parameters
+
+* **results**: readonly (`Table`&lt;`any`&gt; \| `RecordBatch`&lt;`any`&gt;)[]
+
+* **options** = `{}`
+
+* **options.deduplicate?**: `boolean`
+
+#### Returns
+
+`Promise`&lt;`RecordBatch`&lt;`any`&gt;&gt;
+
+#### Example
+
+```ts
+import { rerankers } from "@lancedb/lancedb";
+
+const lists = await Promise.all(
+  vectors.map(v => table.vectorSearch(v).withRowId().limit(10).toArrow()),
+);
+const reranker = await rerankers.RRFReranker.create();
+const fused = await reranker.rerankMultivector(lists);
+```
+
+***
+
 ### rerankVector()
 
 ```ts

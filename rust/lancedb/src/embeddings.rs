@@ -670,9 +670,8 @@ mod tests {
         )]));
         let reader = arrow_array::RecordBatchIterator::new(vec![], input_schema);
 
-        let err = match MaybeEmbedded::try_new(reader, table_def, Some(registry)) {
-            Ok(_) => panic!("missing source column should fail in MaybeEmbedded::try_new"),
-            Err(err) => err,
+        let Err(err) = MaybeEmbedded::try_new(reader, table_def, Some(registry)) else {
+            panic!("missing source column should fail in MaybeEmbedded::try_new");
         };
         assert!(
             matches!(err, Error::InvalidInput { ref message } if message.contains("missing_column")),
@@ -718,9 +717,8 @@ mod tests {
         )]));
         let reader = arrow_array::RecordBatchIterator::new(vec![], input_schema);
 
-        let err = match MaybeEmbedded::try_new(reader, table_def, Some(registry)) {
-            Ok(_) => panic!("failing dest_type should fail in MaybeEmbedded::try_new"),
-            Err(err) => err,
+        let Err(err) = MaybeEmbedded::try_new(reader, table_def, Some(registry)) else {
+            panic!("failing dest_type should fail in MaybeEmbedded::try_new");
         };
         assert!(
             matches!(err, Error::InvalidInput { ref message } if message.contains("invalid destination type")),

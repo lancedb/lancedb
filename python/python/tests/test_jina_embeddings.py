@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import base64
+import io
+from pathlib import Path
+from typing import Any
 from unittest.mock import Mock
 
 import pyarrow as pa
@@ -8,6 +12,7 @@ import pytest
 
 import lancedb
 from lancedb.embeddings import EmbeddingFunctionConfig, get_registry
+from lancedb.embeddings.jinaai import JinaEmbeddings
 
 
 @pytest.mark.parametrize(
@@ -174,3 +179,370 @@ def test_jina_rejects_missing_embedding_before_returning_a_partial_batch():
     func = jina_with_response([{"index": 1, "embedding": [2.0]}])
     with pytest.raises(ValueError, match="returned 1 embeddings for 2 inputs"):
         func.generate_text_embeddings(["alpha", "beta"])
+
+
+def test_jina_preserves_http_error_before_parsing_json(monkeypatch):
+    import requests
+
+    func = jina_with_response([])
+    response = requests.Response()
+    response.status_code = 401
+    response._content = b"Unauthorized"
+    func._session.post.return_value = response
+    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", Mock())
+
+    with pytest.raises(requests.HTTPError) as exc:
+        func.compute_source_embeddings_with_retry(["hello"])
+    assert exc.value.response is response
+    func._session.post.assert_called_once()
+
+
+def _install_pil_handle_tracker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[
+    list[dict[str, Any]],
+    dict[int, dict[str, int]],
+    list[io.BytesIO],
+    list[io.BytesIO],
+]:
+    Image = pytest.importorskip("PIL.Image")
+    ImageFile = pytest.importorskip("PIL.ImageFile")
+
+    opened_handles: list[dict[str, Any]] = []
+    lifecycle_counts: dict[int, dict[str, int]] = {}
+    open_bytes_streams: list[io.BytesIO] = []
+    save_bytes_streams: list[io.BytesIO] = []
+
+    def _counts_for(img: Any) -> dict[str, int]:
+        return lifecycle_counts.setdefault(id(img), {"exit": 0, "close": 0})
+
+    real_image_exit = Image.Image.__exit__
+    real_image_close = Image.Image.close
+    real_file_exit = ImageFile.ImageFile.__exit__
+    real_file_close = ImageFile.ImageFile.close
+    real_open = Image.open
+    real_save = Image.Image.save
+
+    def tracked_image_exit(self: Any, *args: Any) -> None:
+        _counts_for(self)["exit"] += 1
+        return real_image_exit(self, *args)
+
+    def tracked_image_close(self: Any) -> None:
+        _counts_for(self)["close"] += 1
+        return real_image_close(self)
+
+    def tracked_file_exit(self: Any, *args: Any) -> None:
+        _counts_for(self)["exit"] += 1
+        return real_file_exit(self, *args)
+
+    def tracked_file_close(self: Any) -> None:
+        _counts_for(self)["close"] += 1
+        return real_file_close(self)
+
+    def tracked_open(*args: Any, **kwargs: Any) -> Any:
+        source_arg = args[0] if args else kwargs.get("fp")
+        if isinstance(source_arg, io.BytesIO):
+            open_bytes_streams.append(source_arg)
+        handle = real_open(*args, **kwargs)
+        counts = _counts_for(handle)
+        opened_handles.append(
+            {
+                "handle": handle,
+                "fp": getattr(handle, "fp", None),
+                "counts": counts,
+            }
+        )
+        return handle
+
+    def tracked_save(self: Any, fp: Any, *args: Any, **kwargs: Any) -> None:
+        if isinstance(fp, io.BytesIO):
+            save_bytes_streams.append(fp)
+        return real_save(self, fp, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "__exit__", tracked_image_exit)
+    monkeypatch.setattr(Image.Image, "close", tracked_image_close)
+    monkeypatch.setattr(ImageFile.ImageFile, "__exit__", tracked_file_exit)
+    monkeypatch.setattr(ImageFile.ImageFile, "close", tracked_file_close)
+    monkeypatch.setattr(Image, "open", tracked_open)
+    monkeypatch.setattr(Image.Image, "save", tracked_save)
+    return opened_handles, lifecycle_counts, open_bytes_streams, save_bytes_streams
+
+
+def _write_png(
+    tmp_path: Path, name: str = "sample.png", mode: str = "RGBA"
+) -> tuple[Path, bytes]:
+    Image = pytest.importorskip("PIL.Image")
+    png_path = tmp_path / name
+    color = (255, 0, 0, 255) if mode == "RGBA" else (255, 0, 0)
+    Image.new(mode, (4, 4), color=color).save(png_path, format="PNG")
+    return png_path, png_path.read_bytes()
+
+
+@pytest.mark.parametrize("source_kind", ["path_obj", "path_str", "file_uri", "https"])
+def test_jina_image_input_closes_opened_handles_and_bytesio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_kind: str
+) -> None:
+    png_path, png_bytes = _write_png(tmp_path)
+    func: Any = JinaEmbeddings.model_construct()
+    if source_kind == "https":
+        monkeypatch.setattr(func, "_fetch_image_url", lambda _url: png_bytes)
+
+    opened_handles, _, open_bytes_streams, save_bytes_streams = (
+        _install_pil_handle_tracker(monkeypatch)
+    )
+
+    source: str | Path
+    if source_kind == "path_obj":
+        source = png_path
+    elif source_kind == "path_str":
+        source = str(png_path)
+    elif source_kind == "file_uri":
+        source = png_path.as_uri()
+    else:
+        source = "https://images.example/sample.png"
+
+    result = func._generate_image_input_dict(source)
+    assert base64.b64decode(result["image"]).startswith(b"\x89PNG")
+
+    assert len(opened_handles) == 1
+    entry = opened_handles[0]
+    assert entry["counts"]["exit"] == 1
+    assert entry["handle"].fp is None
+    assert entry["fp"] is not None
+    assert entry["fp"].closed is True
+    if source_kind == "https":
+        assert isinstance(entry["fp"], io.BytesIO)
+        assert open_bytes_streams == [entry["fp"]]
+    else:
+        assert open_bytes_streams == []
+
+    assert len(save_bytes_streams) == 1
+    assert save_bytes_streams[0].closed is True
+
+
+@pytest.mark.parametrize("source_kind", ["path_obj", "path_str", "file_uri", "https"])
+def test_jina_image_input_closes_handles_on_save_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_kind: str
+) -> None:
+    Image = pytest.importorskip("PIL.Image")
+    png_path, png_bytes = _write_png(tmp_path)
+    func: Any = JinaEmbeddings.model_construct()
+    if source_kind == "https":
+        monkeypatch.setattr(func, "_fetch_image_url", lambda _url: png_bytes)
+
+    opened_handles, _, open_bytes_streams, save_bytes_streams = (
+        _install_pil_handle_tracker(monkeypatch)
+    )
+
+    def fail_save(self: Any, fp: Any, *_args: Any, **_kwargs: Any) -> None:
+        if isinstance(fp, io.BytesIO):
+            save_bytes_streams.append(fp)
+        raise RuntimeError("save failed")
+
+    monkeypatch.setattr(Image.Image, "save", fail_save)
+
+    source: str | Path
+    if source_kind == "path_obj":
+        source = png_path
+    elif source_kind == "path_str":
+        source = str(png_path)
+    elif source_kind == "file_uri":
+        source = png_path.as_uri()
+    else:
+        source = "https://images.example/sample.png"
+
+    with pytest.raises(RuntimeError, match="save failed"):
+        func._generate_image_input_dict(source)
+
+    assert len(opened_handles) == 1
+    entry = opened_handles[0]
+    assert entry["counts"]["exit"] == 1
+    assert entry["handle"].fp is None
+    assert entry["fp"] is not None
+    assert entry["fp"].closed is True
+    if source_kind == "https":
+        assert isinstance(entry["fp"], io.BytesIO)
+        assert open_bytes_streams == [entry["fp"]]
+    else:
+        assert open_bytes_streams == []
+
+    assert len(save_bytes_streams) == 1
+    assert save_bytes_streams[0].closed is True
+
+
+def test_jina_https_invalid_bytes_closes_bytesio_on_open_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    PIL = pytest.importorskip("PIL")
+    func: Any = JinaEmbeddings.model_construct()
+    monkeypatch.setattr(func, "_fetch_image_url", lambda _url: b"not-a-valid-image")
+
+    opened_handles, _, open_bytes_streams, save_bytes_streams = (
+        _install_pil_handle_tracker(monkeypatch)
+    )
+
+    with pytest.raises(PIL.UnidentifiedImageError):
+        func._generate_image_input_dict("https://images.example/broken.png")
+
+    assert opened_handles == []
+    assert save_bytes_streams == []
+    assert len(open_bytes_streams) == 1
+    assert open_bytes_streams[0].closed is True
+
+
+def test_jina_does_not_close_caller_owned_pil_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Image = pytest.importorskip("PIL.Image")
+    png_path, _ = _write_png(tmp_path)
+
+    # Open the caller-owned file-backed image before installing the tracker.
+    caller_img = Image.open(png_path)
+    try:
+        func: Any = JinaEmbeddings.model_construct()
+        opened_handles, lifecycle_counts, open_bytes_streams, save_bytes_streams = (
+            _install_pil_handle_tracker(monkeypatch)
+        )
+
+        result = func._generate_image_input_dict(caller_img)
+        result_again = func._generate_image_input_dict(caller_img)
+        assert result_again == result
+        assert base64.b64decode(result["image"]).startswith(b"\x89PNG")
+        assert opened_handles == []
+        assert open_bytes_streams == []
+        assert len(save_bytes_streams) == 2
+        assert all(stream.closed for stream in save_bytes_streams)
+        assert lifecycle_counts.get(id(caller_img), {"exit": 0, "close": 0}) == {
+            "exit": 0,
+            "close": 0,
+        }
+        assert caller_img.im is not None
+    finally:
+        caller_img.close()
+
+
+@pytest.mark.parametrize(
+    ("api_key", "env_key"),
+    [
+        (None, None),
+        (None, ""),
+        (None, "   \t\n"),
+        ("", None),
+        ("   ", None),
+        ("", ""),
+        (" \t ", "  "),
+    ],
+)
+def test_jina_session_rejects_missing_or_blank_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+    api_key: str | None,
+    env_key: str | None,
+) -> None:
+    if env_key is None:
+        monkeypatch.delenv("JINA_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("JINA_API_KEY", env_key)
+
+    jina_cls: Any = JinaEmbeddings
+    func: Any = jina_cls(api_key=api_key)
+    with pytest.raises(ValueError, match="JINA_API_KEY"):
+        _ = func._session
+
+
+@pytest.mark.parametrize("api_key", [None, "", "   "])
+def test_jina_session_falls_back_from_blank_api_key_to_env(
+    monkeypatch: pytest.MonkeyPatch, api_key: str | None
+) -> None:
+    monkeypatch.setenv("JINA_API_KEY", "env-jina-key")
+    jina_cls: Any = JinaEmbeddings
+    func: Any = jina_cls(api_key=api_key)
+    assert func._session.headers["Authorization"] == "Bearer env-jina-key"
+
+
+def test_jina_session_prefers_non_blank_explicit_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("JINA_API_KEY", "env-jina-key")
+    jina_cls: Any = JinaEmbeddings
+    func: Any = jina_cls(api_key="explicit-jina-key")
+    assert func._session.headers["Authorization"] == "Bearer explicit-jina-key"
+
+
+def test_jina_rejects_invalid_json_http_200_response() -> None:
+    import requests
+
+    func: Any = JinaEmbeddings.model_construct()
+    session = Mock()
+    response = requests.Response()
+    response.status_code = 200
+    response._content = b"not-valid-json"
+    session.post.return_value = response
+    func.__dict__["_session"] = session
+
+    with pytest.raises(RuntimeError, match="malformed embeddings response"):
+        func.generate_text_embeddings(["hello"])
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [],
+        "oops",
+        None,
+        123,
+        {},
+        {"detail": ""},
+        {"detail": "   "},
+        {"detail": None},
+        {"detail": ["bad"]},
+        {"data": "not-a-list"},
+        {"data": {}},
+        {"data": None},
+    ],
+)
+def test_jina_rejects_malformed_envelope_without_detail(payload: Any) -> None:
+    func: Any = JinaEmbeddings.model_construct()
+    session = Mock()
+    session.post.return_value.json.return_value = payload
+    func.__dict__["_session"] = session
+
+    with pytest.raises(RuntimeError, match="malformed embeddings response"):
+        func.generate_text_embeddings(["hello"])
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"detail": "Invalid model name"},
+        {"data": None, "detail": "Invalid model name"},
+    ],
+)
+def test_jina_surfaces_non_empty_detail_when_data_missing_or_invalid(
+    payload: dict[str, Any],
+) -> None:
+    func: Any = JinaEmbeddings.model_construct()
+    session = Mock()
+    session.post.return_value.json.return_value = payload
+    func.__dict__["_session"] = session
+
+    with pytest.raises(RuntimeError, match="Invalid model name"):
+        func.generate_text_embeddings(["hello"])
+
+
+@pytest.mark.parametrize(
+    ("data", "match"),
+    [
+        (["not-a-dict"], "malformed embedding item"),
+        ([None], "malformed embedding item"),
+        ([[0.1, 0.2]], "malformed embedding item"),
+        ([{"index": 0}], "missing 'embedding'"),
+    ],
+)
+def test_jina_rejects_malformed_embedding_items(data: list[Any], match: str) -> None:
+    func: Any = JinaEmbeddings.model_construct()
+    session = Mock()
+    session.post.return_value.json.return_value = {"data": data}
+    func.__dict__["_session"] = session
+
+    with pytest.raises(ValueError, match=match):
+        func.generate_text_embeddings(["hello"])

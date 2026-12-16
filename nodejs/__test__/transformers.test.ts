@@ -32,3 +32,33 @@ test("Transformers embeddings ignore padding from longer texts in a batch", () =
     { stdio: "pipe", timeout: 15_000 },
   );
 });
+
+describe("Transformers embedding dimension validation", () => {
+  test.each([
+    ["accepts matching declared dimensions", "matching-ndims"],
+    ["rejects declared dimensions smaller than pooled width", "smaller-ndims"],
+    ["rejects declared dimensions larger than pooled width", "larger-ndims"],
+    [
+      "rejects pooled width differing from model hidden_size",
+      "model-width-mismatch",
+    ],
+    [
+      "rejects non-positive or non-integer declared dimensions",
+      "invalid-ndims",
+    ],
+  ])("%s", (_name, testCase) => {
+    execFileSync(
+      process.execPath,
+      [resolve(__dirname, "fixtures", "transformers_pooling.cjs"), testCase],
+      { stdio: "pipe", timeout: 15_000 },
+    );
+  });
+});
+
+test("TransformersEmbeddingFunction.computeSourceEmbeddings([]) resolves to [] without calling tokenizer", () => {
+  execFileSync(
+    process.execPath,
+    [resolve(__dirname, "fixtures", "transformers_pooling.cjs"), "empty-input"],
+    { stdio: "pipe", timeout: 15_000 },
+  );
+});

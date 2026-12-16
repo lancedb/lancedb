@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 from urllib.parse import urlsplit, urlunsplit
@@ -36,6 +37,7 @@ _OUTPUT_ORDINAL = b"computed_column.function.output_ordinal"
 _PRODUCER_VERSIONS = b"computed_refresh.producer_versions"
 _ASSIGNMENT_ORDINAL = 2**32 - 1
 _MAIN = "main"
+_UNSAFE_TAG_FRAGMENT = re.compile(r"(?:[^A-Za-z0-9._-]+|\.{2,})+")
 
 _MAX_U64 = 2**64 - 1
 _Version = Annotated[int, Field(strict=True, gt=0, le=_MAX_U64)]
@@ -328,8 +330,25 @@ def _coordinates(table: Table) -> dict[str, Any]:
     }
 
 
+def _is_tag_safe_branch(branch: str) -> bool:
+    return (
+        bool(branch)
+        and ".." not in branch
+        and all(ch.isalnum() or ch in "._-" for ch in branch)
+    )
+
+
+def _default_pin_tag(branch: str, version: int) -> str:
+    if _is_tag_safe_branch(branch):
+        return f"_pin-{branch}-v{version}"
+    sanitized = _UNSAFE_TAG_FRAGMENT.sub("-", branch).strip("-.")[:64].rstrip("-.")
+    digest = hashlib.sha256(branch.encode("utf-8")).hexdigest()[:12]
+    prefix = f"{sanitized}-{digest}" if sanitized else digest
+    return f"_pin_b-{prefix}-v{version}"
+
+
 def _pin_version(table: Table, coords: _Coordinates, pin: bool | str) -> str:
-    tag = f"_pin-{coords.branch}-v{coords.version}" if pin is True else pin
+    tag = _default_pin_tag(coords.branch, coords.version) if pin is True else pin
     assert isinstance(tag, str)
     tags = table.tags
     existing = tags.list().get(tag)
@@ -558,9 +577,13 @@ class TableRef:
         """Capture one immutable snapshot of the source and its selection.
 
         ``pin=True`` tags each referenced table version using
-        ``_pin-{branch}-v{version}``. A string selects a tag name. An existing
-        tag is reused when it points to the same branch and version. By
-        default, ordinary table retention applies.
+        ``_pin-{branch}-v{version}`` when ``branch`` is already tag-safe
+        (alphanumeric characters plus ``.``, ``-``, and ``_``, without
+        ``..``), and otherwise uses
+        ``_pin_b-{sanitized}-{sha256}-v{version}`` so sanitized branch pin
+        tags cannot collide with tag-safe branch names. A string selects a
+        tag name. An existing tag is reused when it points to the same branch
+        and version. By default, ordinary table retention applies.
 
         A Permutation ref captures its projection and slice. Any Python
         transforms and output formatting remain with the caller. Persisted

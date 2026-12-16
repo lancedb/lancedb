@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 import boto3
 from botocore.awsrequest import AWSResponse
 from botocore.response import StreamingBody
+from botocore.exceptions import IncompleteReadError
 from botocore.stub import ANY, Stubber
 from PIL import Image, UnidentifiedImageError
 from pydantic import ValidationError
@@ -51,6 +52,110 @@ def stub_embedding(stub, model_id, response, truncated=False):
             "accept": "application/json",
         },
     )
+
+
+@pytest.mark.parametrize(
+    "response, message",
+    [
+        ({"message": "throttled"}, "^throttled$"),
+        ({}, "^Bedrock Titan response must contain"),
+        ({"embedding": None}, "^Bedrock Titan response must contain"),
+        (None, "^Bedrock Titan returned an unexpected response"),
+    ],
+)
+@pytest.mark.parametrize("model_name", ["bedrock-text", "bedrock-image"])
+def test_bedrock_titan_rejects_malformed_responses(
+    bedrock_runtime, model_name, response, message
+):
+    model = get_registry().get(model_name).create(max_retries=0)
+    with Stubber(bedrock_runtime) as stub:
+        stub_embedding(stub, model.name, response)
+        with pytest.raises(ValueError, match=message):
+            model.compute_query_embeddings("query")
+        stub.assert_no_pending_responses()
+
+
+@pytest.mark.parametrize(
+    "vector",
+    [[], ["1"], [True], [float("nan")], [float("inf")]],
+    ids=["empty", "non-numeric", "bool", "nan", "infinity"],
+)
+def test_bedrock_titan_rejects_invalid_vectors(bedrock_runtime, vector):
+    model = get_registry().get("bedrock-text").create(max_retries=0)
+    with Stubber(bedrock_runtime) as stub:
+        stub_embedding(stub, model.name, {"embedding": vector})
+        with pytest.raises(ValueError, match="^Bedrock Titan response must contain"):
+            model.compute_query_embeddings("query")
+        stub.assert_no_pending_responses()
+
+
+@pytest.mark.parametrize(
+    "model_name, model_id, embeddings",
+    [
+        ("bedrock-text", "cohere.embed-multilingual-v3", [None]),
+        ("bedrock-text", "cohere.embed-multilingual-v3", [[]]),
+        ("bedrock-image", COHERE_IMAGE, {"float": [None]}),
+    ],
+)
+def test_bedrock_cohere_rejects_invalid_vectors(
+    bedrock_runtime, model_name, model_id, embeddings
+):
+    model = get_registry().get(model_name).create(name=model_id, max_retries=0)
+    with Stubber(bedrock_runtime) as stub:
+        stub_embedding(stub, model_id, {"embeddings": embeddings})
+        with pytest.raises(ValueError, match="^Bedrock Cohere response must contain"):
+            model.compute_query_embeddings("query")
+        stub.assert_no_pending_responses()
+
+
+@pytest.mark.parametrize("model_name", ["bedrock-text", "bedrock-image"])
+@pytest.mark.parametrize("failure", [None, "truncated", "invalid_json"])
+def test_bedrock_response_body_is_closed(bedrock_runtime, model_name, failure):
+    data = b'{"embedding": [1.0, 2.0]}'
+    if failure == "invalid_json":
+        data = b"not json"
+    raw = io.BytesIO(data[: len(data) // 2] if failure == "truncated" else data)
+    body = StreamingBody(raw, len(data))
+    model = get_registry().get(model_name).create(max_retries=0)
+    with Stubber(bedrock_runtime) as stub:
+        stub.add_response(
+            "invoke_model", {"body": body, "contentType": "application/json"}
+        )
+        if failure:
+            error = (
+                IncompleteReadError if failure == "truncated" else json.JSONDecodeError
+            )
+            with pytest.raises(error):
+                model._invoke_model("{}")
+        else:
+            assert model._invoke_model("{}") == {"embedding": [1.0, 2.0]}
+        stub.assert_no_pending_responses()
+    assert raw.closed
+
+
+def test_bedrock_closes_truncated_response_before_retry(bedrock_runtime, mocker):
+    sleep = mocker.patch("lancedb.embeddings.utils.time.sleep", autospec=True)
+    model = get_registry().get("bedrock-text").create(max_retries=1)
+    data = b'{"embedding": [1.0, 2.0]}'
+    first = io.BytesIO(data[:5])
+    second = io.BytesIO(data)
+    bodies = [StreamingBody(first, len(data)), StreamingBody(second, len(data))]
+
+    with Stubber(bedrock_runtime) as stub:
+        for body in bodies:
+            stub.add_response(
+                "invoke_model", {"body": body, "contentType": "application/json"}
+            )
+
+        def check_before_retry(*args):
+            assert first.closed
+            assert not second.closed
+
+        sleep.side_effect = check_before_retry
+        assert model.compute_source_embeddings_with_retry(["text"]) == [[1.0, 2.0]]
+        stub.assert_no_pending_responses()
+    sleep.assert_called_once()
+    assert second.closed
 
 
 def encode_image(image, image_format):
@@ -212,6 +317,23 @@ def test_bedrock_image_retry_does_not_replay_successful_rows(
         for call in invoke.call_args_list
     ] == [red_png, blue_png, blue_png]
     assert table.to_arrow()["vector"].to_pylist() == [red, None, blue]
+
+
+def test_bedrock_image_malformed_vector_fails_add_with_null(tmp_path, bedrock_runtime):
+    model = get_registry().get("bedrock-image").create(max_retries=0)
+
+    class Photo(LanceModel):
+        image: bytes | None = model.SourceField()
+        vector: Vector(model.ndims()) | None = model.VectorField()
+
+    table = lancedb.connect(tmp_path).create_table("photos", schema=Photo)
+    red_png = encode_image(Image.new("RGB", (64, 64), "red"), "PNG")
+    with Stubber(bedrock_runtime) as stub:
+        stub_embedding(stub, TITAN_IMAGE, {"embedding": None})
+        with pytest.raises(RuntimeError, match="non-empty numeric embedding"):
+            table.add([{"image": red_png}], on_bad_vectors="null")
+        stub.assert_no_pending_responses()
+    assert table.count_rows() == 0
 
 
 def test_bedrock_image_local_error_does_not_retry(tmp_path, mocker):

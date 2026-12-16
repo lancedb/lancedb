@@ -96,8 +96,12 @@ class TypeSafeReranker(Reranker):
         batch_size: int = 1,
     ):
         super().__init__(return_score)
-        if max_concurrency < 1:
-            raise ValueError("max_concurrency must be at least 1")
+        if (
+            isinstance(max_concurrency, bool)
+            or not isinstance(max_concurrency, int)
+            or max_concurrency < 1
+        ):
+            raise ValueError("max_concurrency must be a positive integer")
         if (
             isinstance(batch_size, bool)
             or not isinstance(batch_size, int)
@@ -219,12 +223,12 @@ class TypeSafeReranker(Reranker):
 
     def rerank_vector(self, query: str, vector_results: pa.Table):
         vector_results = self._rerank(vector_results, query)
-        if self.score == "relevance":
+        if self.score == "relevance" and "_distance" in vector_results.column_names:
             vector_results = vector_results.drop_columns(["_distance"])
         return vector_results
 
     def rerank_fts(self, query: str, fts_results: pa.Table):
         fts_results = self._rerank(fts_results, query)
-        if self.score == "relevance":
+        if self.score == "relevance" and "_score" in fts_results.column_names:
             fts_results = fts_results.drop_columns(["_score"])
         return fts_results

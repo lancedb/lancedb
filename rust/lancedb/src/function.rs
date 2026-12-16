@@ -249,9 +249,11 @@ pub enum BlobWriterListItem {
     Item,
 }
 
-/// Scalar or named-struct Function output.
+/// Scalar, named-struct or table Function output.
 ///
 /// `kind` remains a string so unknown future result shapes can be decoded.
+/// A `table` output's `fields` are the columns of the rows the Function
+/// yields, zero or more per input row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionOutput {
     pub kind: String,
@@ -268,16 +270,26 @@ pub struct FunctionOutput {
     pub blob_writer_paths: Vec<Vec<BlobWriterPathStep>>,
 }
 
+/// A typed constructor argument shared by every instance of a Function version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixedInitialization {
+    pub field: FunctionParameter,
+    /// A JSON initialization literal, including an explicit null for a nullable field.
+    pub value: Value,
+}
+
 /// Ordered language-neutral Function signature.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionSignature {
     pub inputs: Vec<FunctionParameter>,
     pub output: FunctionOutput,
-    /// Ordered fields of the single initialization row a Function instance is
-    /// created with. Each binding supplies its own values; they are not part
-    /// of the Function version. Empty when the Function takes none.
+    /// Constructor fields that a binding can supply, in declaration order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub initialization: Vec<FunctionParameter>,
+    /// Arguments fixed by the Function version, in declaration order.
+    /// Use an empty vector for definitions with no fixed arguments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fixed_initialization: Vec<FixedInitialization>,
 }
 
 /// One Python environment source.
@@ -1831,33 +1843,28 @@ impl Default for FunctionQuarantineOptions {
     }
 }
 
-/// Which snapshot and how much producing-version metadata to read.
+/// Select a table snapshot and the stable IDs to look up.
+#[serde_with::serde_as]
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct FunctionProvenanceOptions {
+    /// Defaults to the table handle's read version.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<u64>,
+    /// Omit to read all live rows on a small table. An empty list selects no rows.
+    #[serde_as(as = "Option<Vec<serde_with::DisplayFromStr>>")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub limit: Option<usize>,
+    pub row_ids: Option<Vec<u64>>,
 }
 
-/// The Function and job that produced one stored value.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FunctionValueProvenance {
-    pub job_id: String,
-    pub column: String,
-    pub function_name: String,
-    pub function_version: String,
-    pub row_id: Option<u64>,
-    pub row_address: Option<u64>,
-    pub source_version: u64,
-    pub published_version: u64,
-}
+pub use crate::table::function_provenance::{
+    Attribution, Producer, Record as FunctionValueProvenance,
+};
 
-/// A bounded set of per-row producing-version records.
+/// Complete answers for the selected rows, in request order.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FunctionProvenance {
     pub records: Vec<FunctionValueProvenance>,
-    pub truncated: bool,
 }
 
 impl RefreshColumnResult {
@@ -2507,6 +2514,36 @@ mod tests {
                 .unwrap()
                 .contains(r#""initialization":[{"#)
         );
+    }
+
+    #[test]
+    fn fixed_initialization_survives_registration_and_version_readback() {
+        let fixed = serde_json::json!([
+            {"field": {"name": "scale", "arrow_type": "float64", "nullable": false}, "value": 0.5},
+            {"field": {"name": "bias", "arrow_type": "int64", "nullable": true}, "value": null}
+        ]);
+        let mut request: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/first_class_functions/v1/remote_function_registration_request.json"
+        ))
+        .unwrap();
+        request["signature"]["fixed_initialization"] = fixed.clone();
+        let (typed, _) =
+            FunctionRegistrationRequest::from_json_with_result_stability(&request.to_string())
+                .unwrap();
+        let wire: Value = serde_json::from_str(&typed.to_canonical_json().unwrap()).unwrap();
+        assert_eq!(wire["signature"]["fixed_initialization"], fixed);
+
+        let mut version: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/first_class_functions/v1/remote_function_version.canonical.json"
+        ))
+        .unwrap();
+        version["signature"]["fixed_initialization"] = fixed;
+        let read = FunctionVersion::from_json(&version.to_string()).unwrap();
+        assert_eq!(
+            read.signature().fixed_initialization,
+            typed.signature.fixed_initialization
+        );
+        assert!(read.signature().initialization.is_empty());
     }
 
     /// Initialization values are transport JSON, validated and re-encoded as

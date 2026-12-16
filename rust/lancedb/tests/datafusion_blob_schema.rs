@@ -1243,11 +1243,10 @@ async fn source_payload_failure_after_written_partition_does_not_commit() {
     let ids = row_ids(&ctx, &source).await;
     let files = source.fetch_blob_files("payload", &ids).await.unwrap();
     let file = files[1].as_ref().unwrap();
-    assert_eq!(
-        file.kind(),
-        Some(lance_core::datatypes::BlobKind::Dedicated)
-    );
-    let missing_path = std::path::Path::new("/").join(file.data_path().unwrap().as_ref());
+    assert_eq!(file.kind(), Some(lance_core::datatypes::BlobKind::Managed));
+    let path = file.data_path().unwrap();
+    assert_ne!(files[0].as_ref().unwrap().data_path().unwrap(), path);
+    let missing_path = std::path::Path::new("/").join(path.as_ref());
     drop(files);
     std::fs::remove_file(&missing_path).unwrap();
     let error = insert

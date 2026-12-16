@@ -305,8 +305,11 @@ impl Shuffler {
                         FileReaderOptions::default(),
                     )
                     .await?;
+                    if reader.num_rows() == 0 {
+                        return Ok(RecordBatch::new_empty(read_schema));
+                    }
                     // Need to read the entire file in a single batch for in-memory shuffling
-                    let batches = reader
+                    let mut batches = reader
                         .read_stream(
                             ReadBatchParams::RangeFull,
                             reader.num_rows() as u32,
@@ -316,9 +319,6 @@ impl Shuffler {
                         .await?
                         .try_collect::<Vec<_>>()
                         .await?;
-                    // An empty file yields no batches; fall back to an empty batch
-                    // with the expected schema so shuffling handles it gracefully.
-                    let mut batches = batches;
                     let batch = if batches.len() == 1 {
                         batches.pop().unwrap()
                     } else {
@@ -528,14 +528,15 @@ mod tests {
 
     #[test_log::test(tokio::test)]
     async fn test_external_clump_shuffle() {
+        // Fewer clumps than files guarantees that some files are empty.
         let config = ShufflerConfig {
-            max_rows_per_file: 100,
-            clump_size: Some(30),
+            max_rows_per_file: 80,
+            clump_size: Some(100),
             ..Default::default()
         };
         let shuffler = Shuffler::new(config);
 
-        // Batch size (900) must be multiple of clump size (30)
+        // The batch size is a multiple of the clump size.
         let stream = create_test_stream(BatchCount::from(5), RowCount::from(900));
         let schema = stream.schema();
 
@@ -554,10 +555,11 @@ mod tests {
         let result_batches: Vec<RecordBatch> = result_stream.try_collect().await.unwrap();
         let result_batch = concat_batches(&schema, &result_batches).unwrap();
 
+        assert_eq!(result_batch.num_rows(), 4490);
         let ids = result_batch.column(0).as_primitive::<Int32Type>();
         let mut iter = ids.into_iter().map(|o| o.unwrap());
         while let Some(first) = iter.next() {
-            let rows_left_in_clump = if first == 4470 { 19 } else { 29 };
+            let rows_left_in_clump = if first == 4400 { 89 } else { 99 };
             for expected_next in (first + 1)..=(first + rows_left_in_clump) {
                 let next = iter.next().unwrap();
                 assert_eq!(next, expected_next);

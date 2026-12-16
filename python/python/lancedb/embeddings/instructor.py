@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
-from typing import List
+from functools import partial
+from typing import List, Optional, Union
 
 import numpy as np
+from pydantic import Field
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
@@ -12,10 +14,65 @@ from .registry import register
 from .utils import TEXT, weak_lru
 
 
+def _validate_group_embeddings(
+    cls_name: str, res: object, expected_count: int
+) -> List[List[float]]:
+    """Validate that a group response is a 2D numeric matrix matching expected_count."""
+    if isinstance(res, np.ndarray):
+        if res.ndim != 2 or res.shape[1] == 0 or res.dtype.kind not in ("i", "u", "f"):
+            raise ValueError(
+                f"{cls_name} returned invalid {res.ndim}D embeddings with "
+                f"shape {res.shape} and dtype {res.dtype} for {expected_count} texts"
+            )
+        if res.shape[0] != expected_count:
+            raise ValueError(
+                f"{cls_name} returned {res.shape[0]} embeddings for "
+                f"{expected_count} texts"
+            )
+        return res.tolist()
+
+    encoded = res.tolist() if hasattr(res, "tolist") else res
+    if not isinstance(encoded, list):
+        raise ValueError(
+            f"{cls_name} returned a non-2D embeddings payload for "
+            f"{expected_count} texts"
+        )
+    if len(encoded) != expected_count:
+        raise ValueError(
+            f"{cls_name} returned {len(encoded)} embeddings for {expected_count} texts"
+        )
+    expected_width: Optional[int] = None
+    for row in encoded:
+        if not isinstance(row, list) or len(row) == 0:
+            raise ValueError(
+                f"{cls_name} returned invalid non-2D embeddings for "
+                f"{expected_count} texts"
+            )
+        if expected_width is None:
+            expected_width = len(row)
+        elif len(row) != expected_width:
+            raise ValueError(
+                f"{cls_name} returned inconsistent embedding widths for "
+                f"{expected_count} texts"
+            )
+        if not all(
+            isinstance(value, (int, float, np.integer, np.floating))
+            and not isinstance(value, (bool, np.bool_, np.timedelta64))
+            for value in row
+        ):
+            raise ValueError(
+                f"{cls_name} returned non-numeric embedding values for "
+                f"{expected_count} texts"
+            )
+    return encoded
+
+
 @register("instructor")
 class InstructorEmbeddingFunction(TextEmbeddingFunction):
     """
-    An embedding function that uses the InstructorEmbedding library. Instructor models
+    An embedding function for Instructor models, run with sentence-transformers (2.4
+    or later). Each text is embedded with an instruction, which is prepended to the
+    text and left out of the pooling. Instructor models
     support multi-task learning, and can be used for a variety of tasks, including
     text classification, sentence similarity, and document retrieval. If you want to
     calculate customized embeddings for specific sentences, you may follow the unified
@@ -87,7 +144,7 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
     """
 
     name: str = "hkunlp/instructor-base"
-    batch_size: int = 32
+    batch_size: int = Field(default=32, gt=0)
     device: str = "cpu"
     show_progress_bar: bool = True
     normalize_embeddings: bool = True
@@ -101,35 +158,68 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
 
     @weak_lru(maxsize=1)
     def ndims(self):
-        return len(self.generate_embeddings([[self.source_instruction, "foo"]])[0])
+        return len(self.generate_embeddings(["foo"])[0])
 
     def compute_query_embeddings(self, query: str, *args, **kwargs) -> List[np.array]:
-        return self.generate_embeddings([[self.query_instruction, query]])
+        return self.generate_embeddings([query], instruction=self.query_instruction)
 
-    def compute_source_embeddings(self, texts: TEXT, *args, **kwargs) -> List[np.array]:
-        texts = self.sanitize_input(texts)
-        texts_formatted = [[self.source_instruction, text] for text in texts]
-        return self.generate_embeddings(texts_formatted)
-
-    def generate_embeddings(self, texts: List) -> List:
-        model = self.get_model()
-        res = model.encode(
+    def compute_source_embeddings(
+        self, texts: TEXT, *args, **kwargs
+    ) -> List[Optional[np.array]]:
+        return self._embed_non_null(
             texts,
-            batch_size=self.batch_size,
-            show_progress_bar=self.show_progress_bar,
-            normalize_embeddings=self.normalize_embeddings,
-            device=self.device,
-        ).tolist()
-        return res
+            partial(self.generate_embeddings, instruction=self.source_instruction),
+        )
+
+    def generate_embeddings(
+        self, texts: List[Union[str, List[str]]], instruction: Optional[str] = None
+    ) -> List:
+        """
+        Embed each text with an instruction. An item is either a text, embedded with
+        `instruction` (the source instruction by default), or an
+        `[instruction, text]` pair.
+        """
+        if instruction is None:
+            instruction = self.source_instruction
+        pairs = [
+            (text[0], text[1])
+            if isinstance(text, (list, tuple))
+            else (instruction, text)
+            for text in texts
+        ]
+        model = self.get_model()
+        embeddings = [None] * len(pairs)
+        # sentence-transformers takes one prompt per call, so the texts of each
+        # instruction are encoded together and put back in input order.
+        for prompt in dict.fromkeys(prompt for prompt, _ in pairs):
+            indices = [i for i, pair in enumerate(pairs) if pair[0] == prompt]
+            # As in InstructorEmbedding, the instruction is joined to the stripped
+            # text with no separator.
+            res = model.encode(
+                [pairs[i][1].strip() for i in indices],
+                prompt=prompt,
+                batch_size=self.batch_size,
+                show_progress_bar=self.show_progress_bar,
+                normalize_embeddings=self.normalize_embeddings,
+            )
+            # A group must return one 2D numeric embedding per text. Otherwise
+            # 1D outputs or zip() can drop embeddings or store scalars.
+            encoded = _validate_group_embeddings(type(self).__name__, res, len(indices))
+            for i, embedding in zip(indices, encoded):
+                embeddings[i] = embedding
+        return embeddings
 
     @weak_lru(maxsize=1)
     def get_model(self):
-        instructor_embedding = attempt_import_or_raise(
-            "InstructorEmbedding", "InstructorEmbedding"
+        sentence_transformers = attempt_import_or_raise(
+            "sentence_transformers", "sentence-transformers"
         )
         torch = attempt_import_or_raise("torch", "torch")
 
-        model = instructor_embedding.INSTRUCTOR(self.name)
+        model = sentence_transformers.SentenceTransformer(self.name, device=self.device)
+        # Instructor models pool only the text's tokens. sentence-transformers sets
+        # this itself only for the hkunlp/instructor-{base,large,xl} names.
+        model.set_pooling_include_prompt(False)
         if self.quantize:
             if (
                 "qnnpack" in torch.backends.quantized.supported_engines

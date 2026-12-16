@@ -22,7 +22,7 @@ use lancedb::ApproxMode;
 use lancedb::index::scalar::{
     BooleanQuery, BoostQuery, CombinedFieldsQuery, DocumentGranularity, FtsQuery,
     FullTextSearchQuery, MatchQuery, MultiMatchQuery, Occur, Operator, PhraseQuery,
-    fill_fts_query_column,
+    apply_fts_query_columns,
 };
 use lancedb::query::AnalyzePlanDistributedMetrics;
 use lancedb::query::QueryExecutionOptions;
@@ -493,6 +493,7 @@ pub struct PyQueryRequest {
     pub norm: Option<String>,
     pub order_by: Option<Vec<PyColumnOrdering>>,
     pub scan_in_order: Option<bool>,
+    pub use_scalar_index: Option<bool>,
     pub ordered_results: bool,
     pub page_size: Option<usize>,
     pub page_token: Option<String>,
@@ -558,6 +559,7 @@ impl From<AnyQuery> for PyQueryRequest {
                         .order_by
                         .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
                     scan_in_order: query_request.scan_in_order,
+                    use_scalar_index: query_request.use_scalar_index,
                     ordered_results: query_request.ordered_results,
                     page_size,
                     page_token,
@@ -613,6 +615,7 @@ impl From<AnyQuery> for PyQueryRequest {
                         .order_by
                         .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
                     scan_in_order: vector_query.base.scan_in_order,
+                    use_scalar_index: vector_query.base.use_scalar_index,
                     ordered_results: vector_query.base.ordered_results,
                     page_size,
                     page_token,
@@ -852,6 +855,10 @@ impl Query {
         self.inner = self.inner.clone().ordered_results(ordered);
     }
 
+    pub fn _disable_namespace_pushdown(&mut self) {
+        self.inner = self.inner.clone().disable_namespace_pushdown();
+    }
+
     #[pyo3(signature = (enabled=None))]
     pub fn fast_search(&mut self, enabled: Option<bool>) {
         self.inner
@@ -861,6 +868,10 @@ impl Query {
 
     pub fn use_rte(&mut self, enable: bool) {
         self.inner = self.inner.clone().use_rte(enable);
+    }
+
+    pub fn use_scalar_index(&mut self, enabled: bool) {
+        self.inner = self.inner.clone().use_scalar_index(enabled);
     }
 
     pub fn with_row_id(&mut self) {
@@ -955,8 +966,7 @@ impl Query {
             let fts_query = fts_query.extract::<PyLanceDB<FtsQuery>>()?.0;
             let (bound_query, export_fts_query) = match columns.as_deref() {
                 Some(cols) if !cols.is_empty() => {
-                    let bound = apply_fts_query_columns(fts_query.clone(), cols)
-                        .map_err(PyValueError::new_err)?;
+                    let bound = apply_fts_query_columns(fts_query.clone(), cols).infer_error()?;
                     let export = fts_query_loses_options_on_py_export(&bound)
                         .then(|| (fts_query, cols.to_vec()));
                     (bound, export)
@@ -1330,6 +1340,10 @@ impl FTSQuery {
         self.inner = self.inner.clone().ordered_results(ordered);
     }
 
+    pub fn _disable_namespace_pushdown(&mut self) {
+        self.inner = self.inner.clone().disable_namespace_pushdown();
+    }
+
     pub fn r#where(&mut self, predicate: String) {
         self.inner = self.inner.clone().only_if(predicate);
     }
@@ -1393,6 +1407,10 @@ impl FTSQuery {
         self.inner = self.inner.clone().use_rte(enable);
     }
 
+    pub fn use_scalar_index(&mut self, enabled: bool) {
+        self.inner = self.inner.clone().use_scalar_index(enabled);
+    }
+
     pub fn with_row_id(&mut self) {
         self.inner = self.inner.clone().with_row_id();
     }
@@ -1423,7 +1441,10 @@ impl FTSQuery {
 
     #[pyo3(signature = ())]
     pub fn output_schema(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
-        let inner = self_.inner.clone();
+        let inner = self_
+            .inner
+            .clone()
+            .full_text_search(self_.fts_query_for_execution());
         let scan_memory = self_.scan_memory;
         future_into_py(self_.py(), async move {
             let mut opts = QueryExecutionOptions::default();
@@ -1633,6 +1654,10 @@ impl VectorQuery {
         self.inner = self.inner.clone().ordered_results(ordered);
     }
 
+    pub fn _disable_namespace_pushdown(&mut self) {
+        self.inner = self.inner.clone().disable_namespace_pushdown();
+    }
+
     pub fn r#where(&mut self, predicate: String) {
         self.inner = self.inner.clone().only_if(predicate);
     }
@@ -1701,6 +1726,10 @@ impl VectorQuery {
 
     pub fn use_rte(&mut self, enable: bool) {
         self.inner = self.inner.clone().use_rte(enable);
+    }
+
+    pub fn use_scalar_index(&mut self, enabled: bool) {
+        self.inner = self.inner.clone().use_scalar_index(enabled);
     }
 
     pub fn with_row_id(&mut self) {
@@ -2022,6 +2051,11 @@ impl HybridQuery {
         self.inner_fts.use_rte(enable);
     }
 
+    pub fn use_scalar_index(&mut self, enabled: bool) {
+        self.inner_vec.use_scalar_index(enabled);
+        self.inner_fts.use_scalar_index(enabled);
+    }
+
     pub fn io_buffer_size(&mut self, size: Option<u64>) -> PyResult<()> {
         self.inner_vec.io_buffer_size(size)?;
         self.inner_fts.io_buffer_size(size)?;
@@ -2096,15 +2130,33 @@ impl HybridQuery {
     }
 
     pub fn to_vector_query(&mut self) -> PyResult<VectorQuery> {
+        let mut inner = self.inner_vec.inner.clone().ordered_results(true);
+        let fts_requires_local = self
+            .inner_fts
+            .inner
+            .clone()
+            .full_text_search(self.inner_fts.fts_query_for_execution())
+            .requires_local_namespace_execution();
+        if fts_requires_local || inner.requires_local_namespace_execution() {
+            inner = inner.disable_namespace_pushdown();
+        }
         Ok(VectorQuery {
-            inner: self.inner_vec.inner.clone().ordered_results(true),
+            inner,
             scan_memory: self.inner_vec.scan_memory,
         })
     }
 
     pub fn to_fts_query(&mut self) -> PyResult<FTSQuery> {
+        let mut inner = self.inner_fts.inner.clone().ordered_results(true);
+        let fts_requires_local = inner
+            .clone()
+            .full_text_search(self.inner_fts.fts_query_for_execution())
+            .requires_local_namespace_execution();
+        if fts_requires_local || self.inner_vec.inner.requires_local_namespace_execution() {
+            inner = inner.disable_namespace_pushdown();
+        }
         Ok(FTSQuery {
-            inner: self.inner_fts.inner.clone().ordered_results(true),
+            inner,
             fts_query: self.inner_fts.fts_query.clone(),
             export_fts_query: self.inner_fts.export_fts_query.clone(),
             scan_memory: self.inner_fts.scan_memory,
@@ -2273,83 +2325,6 @@ fn hybrid_limit_offset(
     (limit, offset)
 }
 
-fn validate_fts_query_columns(query: &FtsQuery, columns: &[String]) -> Result<(), String> {
-    match query {
-        FtsQuery::Match(match_query) => {
-            if let Some(column) = &match_query.column
-                && (columns.len() != 1 || columns[0] != *column)
-            {
-                return Err(format!(
-                    "Conflicting columns {columns:?} for MatchQuery with explicit column {column:?}."
-                ));
-            }
-            Ok(())
-        }
-        FtsQuery::Phrase(phrase_query) => match &phrase_query.column {
-            Some(column) if columns.len() != 1 || columns[0] != *column => Err(format!(
-                "Conflicting columns {columns:?} for PhraseQuery with explicit column {column:?}."
-            )),
-            Some(_) => Ok(()),
-            None if columns.len() > 1 => {
-                Err("Phrase queries cannot be used with multiple columns.".to_string())
-            }
-            None => Ok(()),
-        },
-        FtsQuery::Boost(boost_query) => {
-            validate_fts_query_columns(&boost_query.positive, columns)?;
-            validate_fts_query_columns(&boost_query.negative, columns)?;
-            Ok(())
-        }
-        FtsQuery::Boolean(bool_query) => {
-            for sub_query in bool_query
-                .must
-                .iter()
-                .chain(bool_query.should.iter())
-                .chain(bool_query.must_not.iter())
-            {
-                validate_fts_query_columns(sub_query, columns)?;
-            }
-            Ok(())
-        }
-        FtsQuery::MultiMatch(multi_match_query) => {
-            let existing: Vec<&str> = multi_match_query
-                .match_queries
-                .iter()
-                .filter_map(|q| q.column.as_deref())
-                .collect();
-            let matches = existing.len() == multi_match_query.match_queries.len()
-                && existing.len() == columns.len()
-                && existing
-                    .iter()
-                    .zip(columns.iter())
-                    .all(|(existing_col, col)| *existing_col == col.as_str());
-            if !matches {
-                return Err(format!(
-                    "Conflicting columns {columns:?} for MultiMatchQuery with explicit columns {existing:?}."
-                ));
-            }
-            Ok(())
-        }
-        FtsQuery::CombinedFields(combined_query) => {
-            let existing: Vec<&str> = combined_query
-                .weighted_columns()
-                .map(|(col, _)| col)
-                .collect();
-            let matches = existing.len() == columns.len()
-                && existing
-                    .iter()
-                    .zip(columns.iter())
-                    .all(|(existing_col, col)| *existing_col == col.as_str());
-            if !matches {
-                return Err(format!(
-                    "Conflicting columns {columns:?} for CombinedFieldsQuery with explicit columns {existing:?}."
-                ));
-            }
-            Ok(())
-        }
-    }
-}
-
 fn match_query_has_non_multimatch_options(query: &MatchQuery) -> bool {
     query.fuzziness != Some(0)
         || query.max_expansions != 50
@@ -2375,15 +2350,6 @@ fn fts_query_loses_options_on_py_export(query: &FtsQuery) -> bool {
             .chain(b.must_not.iter())
             .any(fts_query_loses_options_on_py_export),
     }
-}
-
-fn apply_fts_query_columns(query: FtsQuery, columns: &[String]) -> Result<FtsQuery, String> {
-    if columns.is_empty() {
-        return Ok(query);
-    }
-    validate_fts_query_columns(&query, columns)?;
-    fill_fts_query_column(&query, columns, false)
-        .map_err(|e| format!("Failed to set full text search columns: {e}"))
 }
 
 #[cfg(test)]
@@ -2581,6 +2547,7 @@ mod tests {
         assert!(
             apply_fts_query_columns(phrase, &cols)
                 .unwrap_err()
+                .to_string()
                 .contains("multiple columns")
         );
 
@@ -2590,6 +2557,7 @@ mod tests {
         assert!(
             apply_fts_query_columns(conflict_match, &["body".to_string()])
                 .unwrap_err()
+                .to_string()
                 .contains("Conflicting columns")
         );
 
@@ -2599,6 +2567,7 @@ mod tests {
         assert!(
             apply_fts_query_columns(conflict_combined, &["title".to_string()])
                 .unwrap_err()
+                .to_string()
                 .contains("Conflicting columns")
         );
     }

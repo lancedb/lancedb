@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 import numpy as np
 import io
 import warnings
+from pydantic import Field
 
 from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
@@ -68,7 +69,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
     pooling_func: Optional[Any] = None
     pool_factor: int = 2
     quantization_config: Optional[Any] = None
-    batch_size: int = 2
+    batch_size: int = Field(default=2, gt=0)
     offload_folder: Optional[str] = None
 
     _model = None
@@ -106,11 +107,17 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         if device == "mps" and dtype == "bfloat16":
             dtype = "float32"  # Avoid NaNs on MPS
 
+        load_model = self._load_model
+        if self.quantization_config is not None:
+            # BitsAndBytesConfig is mutable and unhashable. Load it without
+            # using it as an lru_cache key; keep caching unquantized models.
+            load_model = self._load_model.__wrapped__
+
         (
             self._model,
             self._processor,
             self._token_pooler,
-        ) = self._load_model(
+        ) = load_model(
             self.model_name,
             dtype,
             device,
@@ -177,6 +184,12 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         if model_class is None:
             raise ValueError(f"Unsupported model: {model_name}")
 
+        model_kwargs = {}
+        if quantization_config is not None:
+            # Place quantized weights while loading; casting them afterwards
+            # is not supported by Transformers' bitsandbytes integration.
+            model_kwargs["device_map"] = {"": device}
+
         model = model_class.from_pretrained(
             model_name,
             torch_dtype=torch_dtype,
@@ -187,9 +200,11 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             if is_flash_attn_2_available()
             else None,
             low_cpu_mem_usage=True,
+            **model_kwargs,
         ).eval()
-        model = model.to(device)
-        model = model.to(torch_dtype)  # Force cast after moving to device
+        if quantization_config is None:
+            model = model.to(device)
+            model = model.to(torch_dtype)  # Force cast after moving to device
         processor = processor_class.from_pretrained(model_name)
 
         token_pooler = None
@@ -265,6 +280,11 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             )
         return all_embeddings
 
+    def sanitize_input(self, images: IMAGES):
+        if isinstance(images, bytes):
+            return [images]
+        return super().sanitize_input(images)
+
     def _prepare_images(self, images: IMAGES) -> List:
         """
         Convert image inputs to PIL Images.
@@ -277,12 +297,17 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
                 if isinstance(image, str):
                     if urlparse(image).scheme in ("http", "https"):
                         image_bytes = self._fetch_image_url(image)
-                        pil_images.append(PIL_Image.open(io.BytesIO(image_bytes)))
+                        with (
+                            io.BytesIO(image_bytes) as stream,
+                            PIL_Image.open(stream) as im,
+                        ):
+                            pil_images.append(im.copy())
                     else:
                         with PIL_Image.open(image) as im:
                             pil_images.append(im.copy())
                 elif isinstance(image, bytes):
-                    pil_images.append(PIL_Image.open(io.BytesIO(image)))
+                    with io.BytesIO(image) as stream, PIL_Image.open(stream) as im:
+                        pil_images.append(im.copy())
                 else:
                     # Assume it's a PIL Image; will raise if invalid
                     pil_images.append(image)

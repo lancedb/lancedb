@@ -31,7 +31,7 @@ For questions, join us on [Discord](https://discord.gg/zMM32dvNtd). For bugs and
 ## Quickstart
 
 ```shell
-pip install lancedb
+pip install lancedb pandas torch
 ```
 
 One table, the whole pipeline:

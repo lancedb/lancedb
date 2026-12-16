@@ -15,6 +15,8 @@ def _normalize_create_namespace_mode(mode: Optional[str]) -> Optional[str]:
     """Normalize create namespace mode to lowercase (API expects lowercase)."""
     if mode is None:
         return None
+    if not isinstance(mode, str):
+        raise TypeError(f"mode must be a str or None, got {type(mode).__name__}")
     normalized = mode.lower()
     if normalized not in _CREATE_NAMESPACE_MODES:
         raise ValueError(
@@ -28,6 +30,8 @@ def _normalize_drop_namespace_mode(mode: Optional[str]) -> Optional[str]:
     """Normalize drop namespace mode to uppercase (API expects uppercase)."""
     if mode is None:
         return None
+    if not isinstance(mode, str):
+        raise TypeError(f"mode must be a str or None, got {type(mode).__name__}")
     normalized = mode.upper()
     if normalized not in _DROP_NAMESPACE_MODES:
         raise ValueError(
@@ -40,6 +44,10 @@ def _normalize_drop_namespace_behavior(behavior: Optional[str]) -> Optional[str]
     """Normalize drop namespace behavior to uppercase (API expects uppercase)."""
     if behavior is None:
         return None
+    if not isinstance(behavior, str):
+        raise TypeError(
+            f"behavior must be a str or None, got {type(behavior).__name__}"
+        )
     normalized = behavior.upper()
     if normalized not in _DROP_NAMESPACE_BEHAVIORS:
         raise ValueError(

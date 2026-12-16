@@ -29,7 +29,7 @@ import pyarrow as pa
 import pydantic
 from pydantic_core import CoreSchema, core_schema
 
-from .schema import _validate_vector_dimension
+from .schema import _validate_nullable, _validate_vector_dimension
 
 if TYPE_CHECKING:
     from pydantic.fields import FieldInfo
@@ -78,6 +78,16 @@ def Vector(
     nullable : bool, optional
         Whether the vector is nullable, by default it is True.
 
+    Raises
+    ------
+    TypeError
+        If ``dim`` is a boolean or cannot be interpreted as an integer, or if
+        ``nullable`` is neither ``bool`` nor ``numpy.bool_``.
+    ValueError
+        If ``dim`` is not positive.
+    OverflowError
+        If ``dim`` does not fit in a 32-bit signed integer.
+
     Examples
     --------
 
@@ -105,10 +115,12 @@ def Vector(
         class MyModel(LanceModel):
             text: str = embeddings.SourceField()
             vector: list[float] = embeddings.VectorField()
+
     """
 
     # TODO: make a public parameterized type.
     dim = _validate_vector_dimension(dim, "dim")
+    nullable = _validate_nullable(nullable)
 
     class FixedSizeList(list, FixedSizeListMixin):
         def __repr__(self):
@@ -172,6 +184,16 @@ def MultiVector(
     nullable : bool, optional
         Whether the multi-vector is nullable, by default it is True.
 
+    Raises
+    ------
+    TypeError
+        If ``dim`` is a boolean or cannot be interpreted as an integer, or if
+        ``nullable`` is neither ``bool`` nor ``numpy.bool_``.
+    ValueError
+        If ``dim`` is not positive.
+    OverflowError
+        If ``dim`` does not fit in a 32-bit signed integer.
+
     Examples
     --------
 
@@ -188,9 +210,11 @@ def MultiVector(
     ...     pa.field("text", pa.utf8(), False),
     ...     pa.field("embeddings", pa.list_(pa.list_(pa.float32(), 128)))
     ... ])
+
     """
 
     dim = _validate_vector_dimension(dim, "dim")
+    nullable = _validate_nullable(nullable)
 
     class MultiVectorList(list, FixedSizeListMixin):
         def __repr__(self):
@@ -376,6 +400,8 @@ def _pydantic_type_to_arrow_type(tp: Any, field: FieldInfo) -> pa.DataType:
 
     tp = _resolve_named_type(tp)
     if inspect.isclass(tp):
+        if _safe_issubclass(tp, pydantic.RootModel):
+            return _pydantic_to_arrow_type(tp.model_fields["root"])
         if _safe_issubclass(tp, pydantic.BaseModel):
             # Struct
             fields = _pydantic_model_to_fields(tp)
@@ -551,6 +577,8 @@ def is_nullable(field: FieldInfo) -> bool:
     if _is_embedding_vector_annotation(field):
         return True
     annotation = _resolve_named_type(field.annotation)
+    if inspect.isclass(annotation) and issubclass(annotation, pydantic.RootModel):
+        return is_nullable(annotation.model_fields["root"])
     if _unwrap_optional_annotation(annotation) is not None:
         return True
     if isinstance(annotation, (_GenericAlias, GenericAlias)):

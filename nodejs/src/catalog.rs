@@ -76,7 +76,7 @@ impl Catalog {
             builder = builder.api_key(key);
         }
         let mut config: lancedb::remote::ClientConfig =
-            options.client_config.unwrap_or_default().into();
+            options.client_config.unwrap_or_default().try_into()?;
         if let Some(provider) = header_provider {
             config.header_provider = Some(Arc::new(provider.clone()));
         }

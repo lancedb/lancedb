@@ -15,7 +15,7 @@ import {
 import { NapiScannable } from "./native.js";
 
 export interface ScannableOptions {
-  /** Hint about the number of rows. Not validated against the stream. */
+  /** Non-negative safe integer row count hint. Not checked against the stream. */
   numRows?: number;
   /**
    * Whether the source can be scanned more than once. Defaults to `true` for
@@ -30,7 +30,7 @@ export interface ScannableOptions {
  *
  * `Scannable` wraps the schema + optional row count + rescannable flag and
  * a callback that yields batches one at a time. It is passed to consumers
- * (e.g. `Table.add`, `createTable`, `mergeInsert` — follow-up work) that
+ * (e.g. `Table.add`, `createTable`, `mergeInsert` in follow-up work) that
  * need to pull data without materializing the full dataset in JS memory.
  *
  * Batches cross the JS↔Rust boundary as Arrow IPC Stream messages; a fresh
@@ -68,7 +68,7 @@ export class Scannable {
    *
    * The factory is invoked once per scan. Each iterator yields
    * `RecordBatch`es matching the declared schema. Use this when you need
-   * direct control over the pull loop — for example, to wrap a streaming
+   * direct control over the pull loop, for example, to wrap a streaming
    * source whose batches are produced lazily.
    *
    * @param schema - The Arrow schema of the produced batches.
@@ -87,27 +87,39 @@ export class Scannable {
     opts: ScannableOptions = {},
   ): Promise<Scannable> {
     const numRows = opts.numRows ?? null;
-    if (numRows != null && !Number.isInteger(numRows)) {
-      throw new TypeError("numRows must be an integer");
+    if (numRows != null && (!Number.isSafeInteger(numRows) || numRows < 0)) {
+      throw new TypeError("numRows must be a non-negative safe integer");
     }
     const rescannable = opts.rescannable ?? true;
 
     let iter: AsyncIterator<RecordBatch> | Iterator<RecordBatch> | null = null;
     const getNextBatch = async (isStart: boolean): Promise<Buffer | null> => {
-      // `isStart` is true on the first pull of every new scan_as_stream.
-      // Drop any cached iterator so factory() is re-invoked for the next scan
-      if (isStart) {
+      // A previous scan may have stopped before exhausting its iterator.
+      if (isStart && iter !== null) {
+        const prev = iter;
         iter = null;
+        await prev.return?.();
       }
       if (iter === null) {
         iter = normalizeIterator(factory());
       }
-      const result = await iter.next();
-      if (result.done) {
+      try {
+        const result = await iter.next();
+        if (result.done) {
+          iter = null;
+          return null;
+        }
+        return await fromRecordBatchToStreamBuffer(result.value);
+      } catch (error) {
+        const active = iter;
         iter = null;
-        return null;
+        try {
+          await active?.return?.();
+        } catch {
+          // Preserve the original scan error if cleanup also fails.
+        }
+        throw error;
       }
-      return fromRecordBatchToStreamBuffer(result.value);
     };
 
     const schemaBuf = await fromTableToBuffer(makeEmptyTable(schema));
@@ -163,15 +175,15 @@ export class Scannable {
    * scan. For replayable sources outside this shape, use
    * `fromFactory(schema, () => createIter(), { rescannable: true })`.
    *
-   * Note: when `opts.rescannable` is `true`, the constructor calls
-   * `[Symbol.iterator]()` once on the input to perform the structural check.
+   * When `opts.rescannable` is `true`, this method calls `[Symbol.asyncIterator]()`
+   * or `[Symbol.iterator]()` once and closes any fresh iterator it receives.
    */
   static async fromIterable(
     schema: Schema,
     iter: AsyncIterable<RecordBatch> | Iterable<RecordBatch>,
     opts: ScannableOptions = {},
   ): Promise<Scannable> {
-    if (opts.rescannable === true && isOneShotIterable(iter)) {
+    if (opts.rescannable === true && (await isOneShotIterable(iter))) {
       throw new TypeError(
         `fromIterable: rescannable: true is not honest for one-shot iterables ` +
           `(generators, async generators, or iterators where [Symbol.iterator]() ` +
@@ -247,28 +259,27 @@ function normalizeIterator<T>(
 // after one pass. Replayable iterables (Array, Set, custom) return a fresh
 // iterator each call. Detection mirrors `normalizeIterator`'s ordering so
 // classification matches scan-time behavior.
-function isOneShotIterable(
+async function isOneShotIterable(
   source: AsyncIterable<unknown> | Iterable<unknown>,
-): boolean {
+): Promise<boolean> {
   // null/undefined are not one-shot in any meaningful sense; let
   // `normalizeIterator` raise the actual error at scan time.
   if (source == null) return false;
-  const ref = source as unknown;
+  let probe: AsyncIterator<unknown> | Iterator<unknown>;
   if (
     typeof (source as AsyncIterable<unknown>)[Symbol.asyncIterator] ===
     "function"
   ) {
-    const it = (source as AsyncIterable<unknown>)[
-      Symbol.asyncIterator
-    ]() as unknown;
-    return it === ref;
+    probe = (source as AsyncIterable<unknown>)[Symbol.asyncIterator]();
+  } else if (
+    typeof (source as Iterable<unknown>)[Symbol.iterator] === "function"
+  ) {
+    probe = (source as Iterable<unknown>)[Symbol.iterator]();
+  } else {
+    // A bare iterator has no way to start a second scan.
+    return typeof (source as { next?: unknown }).next === "function";
   }
-  if (typeof (source as Iterable<unknown>)[Symbol.iterator] === "function") {
-    const it = (source as Iterable<unknown>)[Symbol.iterator]() as unknown;
-    return it === ref;
-  }
-  // Already-an-iterator (has `.next` but no `Symbol.iterator`) is by
-  // definition one-shot.
-  if (typeof (source as { next?: unknown }).next === "function") return true;
+  if (probe === (source as unknown)) return true;
+  await probe.return?.();
   return false;
 }
