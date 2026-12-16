@@ -121,11 +121,73 @@ class TestOAuthProvider:
         assert provider._current_token is None
         assert provider._token_expires_at is None
 
-    def test_get_headers_first_time(self):
+    @pytest.mark.parametrize(
+        "buffer", [float("nan"), float("inf"), -float("inf"), -1, True, "5", 10**400]
+    )
+    def test_rejects_invalid_refresh_buffer(self, buffer):
+        with pytest.raises(ValueError, match="refresh_buffer_seconds"):
+            OAuthProvider(lambda: {"access_token": "token"}, buffer)
+
+    @pytest.mark.parametrize("response", [None, []])
+    def test_rejects_non_mapping_token_response(self, response):
+        provider = OAuthProvider(lambda: response)
+        with pytest.raises(ValueError, match="must return a mapping"):
+            provider.get_headers()
+
+    @pytest.mark.parametrize(
+        "expires_in",
+        [float("nan"), float("inf"), True, "soon", "NaN", "-inf", [], 10**400],
+    )
+    def test_invalid_expiry_preserves_cached_token(self, mocker, expires_in):
+        clock = mocker.patch(
+            "lancedb.remote.header._token_expiry_time", return_value=100
+        )
+        responses = iter(
+            [
+                {"access_token": "old", "expires_in": 20},
+                {"access_token": "invalid", "expires_in": expires_in},
+                {"access_token": "new", "expires_in": None},
+            ]
+        )
+        provider = OAuthProvider(responses.__next__, refresh_buffer_seconds=5)
+        assert provider.get_headers()["Authorization"] == "Bearer old"
+
+        clock.return_value = 115
+        with pytest.raises(ValueError, match="expires_in"):
+            provider.get_headers()
+
+        assert provider._current_token == "old"
+        assert provider._token_expires_at == 120
+        assert provider.get_headers()["Authorization"] == "Bearer new"
+        assert provider.get_headers()["Authorization"] == "Bearer new"
+
+    def test_expiry_sum_overflow_preserves_cached_token(self, mocker):
+        clock = mocker.patch(
+            "lancedb.remote.header._token_expiry_time", return_value=100
+        )
+        responses = iter(
+            [
+                {"access_token": "old", "expires_in": 20},
+                {"access_token": "invalid", "expires_in": 1e308},
+            ]
+        )
+        provider = OAuthProvider(responses.__next__, refresh_buffer_seconds=0)
+        assert provider.get_headers()["Authorization"] == "Bearer old"
+
+        clock.return_value = 1e308
+        with pytest.raises(ValueError, match="'expires_in' must be a finite number"):
+            provider.get_headers()
+
+        assert provider._current_token == "old"
+        assert provider._token_expires_at == 120
+
+    @pytest.mark.parametrize("expires_in", [3599, "3599"])
+    def test_get_headers_first_time(self, mocker, expires_in):
         """Test get_headers fetches token on first call."""
+        mocker.patch("lancedb.remote.header._token_expiry_time", return_value=100)
 
         def fetcher():
-            return {"access_token": "token123", "expires_in": 3600}
+            return {"access_token": "token123", "expires_in": expires_in}
 
         provider = OAuthProvider(fetcher)
         headers = provider.get_headers()
@@ -135,7 +197,7 @@ class TestOAuthProvider:
             "x-lancedb-credential-type": "oidc",
         }
         assert provider._current_token == "token123"
-        assert provider._token_expires_at is not None
+        assert provider._token_expires_at == 3699
 
     def test_token_refresh(self):
         """Test token refresh when expired."""
