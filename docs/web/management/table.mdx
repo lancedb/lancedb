@@ -532,9 +532,9 @@ instead of the Embedded connection to run the SQL copy later:
 
 ##### 3. Define the schema and insert the images {#photo-ingest}
 
-The explicit schema makes `image` a Blob v2 field. The table metadata opts into
-ordinary Blob storage. Table creation fails if `photos` already exists; use a
-new database for another run.
+The schema makes `image` a Blob v2 field and sets `lance.blob.managed` to
+`"false"` to select file-relative storage. Table creation fails if `photos`
+already exists. Use a new database for another run.
 
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">
@@ -664,8 +664,8 @@ so query them again instead of reusing the source's `_rowid` values:
 
 When you write raw bytes, Lance chooses a storage layout based on the payload
 size and the table's storage policy. New Blob v2 tables using file format 2.2
-or later enable Managed storage by default. A descriptor's `kind` identifies
-its layout.
+or later use Managed storage by default. With Managed storage, out-of-line byte
+writes use Managed descriptors for both shared and dedicated payload objects.
 
 | Storage mode | `kind` | Default placement | Storage behavior |
 | --- | --- | --- | --- |
