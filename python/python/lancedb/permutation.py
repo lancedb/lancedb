@@ -286,6 +286,20 @@ class PermutationBuilder:
         self._async.filter(filter)
         return self
 
+    def use_scalar_index(self, enabled: bool = True) -> "PermutationBuilder":
+        """
+        Control whether the filter may be evaluated with scalar indexes.
+
+        By default, a scalar index on a filtered column is used when one is
+        available.  ``use_scalar_index(False)`` evaluates the filter by scanning
+        the column data instead, which can be faster for filters that select a
+        large share of the table.  The permutation contains the same rows
+        either way.  LanceDB Enterprise tables do not support
+        ``use_scalar_index(False)`` yet and raise an error.
+        """
+        self._async.use_scalar_index(enabled)
+        return self
+
     def persist(
         self,
         db: "DBConnection",

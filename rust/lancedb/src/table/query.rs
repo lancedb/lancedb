@@ -207,7 +207,8 @@ fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
     }
 
     // The namespace QueryTable request cannot represent approx_mode, search_effort,
-    // query_parallelism, use_rte, order_by, scan_in_order or row addresses.
+    // query_parallelism, use_rte, order_by, scan_in_order, use_scalar_index or
+    // row addresses.
     // RTE read routing lives only in `create_plan`, so a pushed-down query would
     // return stale base-only data.
     // Dropping order_by changes the top-K rows, and dropping scan_in_order loses
@@ -217,6 +218,7 @@ fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
         || query.base().use_rte.is_some()
         || query.base().has_take()
         || query.base().scan_in_order == Some(true)
+        || query.base().use_scalar_index == Some(false)
         || query
             .base()
             .order_by
@@ -888,6 +890,11 @@ async fn configure_scanner(
         scanner.order_by(Some(order_by.clone()))?;
     }
 
+    if let Some(use_scalar_index) = base.use_scalar_index {
+        scanner.use_scalar_index(use_scalar_index);
+    }
+
+    // Must stay after use_scalar_index: an ordered scan overrides it.
     if let Some(scan_in_order) = base.scan_in_order {
         scanner.scan_in_order(scan_in_order);
         if scan_in_order {
@@ -4923,6 +4930,149 @@ mod tests {
             "max_batch_length must stay bounded"
         );
         assert_eq!(collect_i32(&batches), vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn test_use_scalar_index_false_scans_without_changing_results() {
+        use crate::connect;
+        use crate::index::Index;
+        use crate::query::{Query, VectorQuery};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let dim = 2;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vec",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dim),
+                false,
+            ),
+        ]));
+        let ids = Int32Array::from_iter_values(0..1000);
+        let vectors = FixedSizeListArray::try_new_from_values(
+            Float32Array::from_iter_values((0..1000).flat_map(|i| [i as f32, 1.0])),
+            dim,
+        )
+        .unwrap();
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), Arc::new(vectors)]).unwrap();
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let table = conn
+            .create_table("use_scalar_index", batch)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["id"], Index::BTree(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let filter = "id >= 100 AND id < 150";
+        let uses_scalar_index =
+            |plan: &str| plan.contains("ScalarIndexQuery") || plan.contains("MaterializeIndex");
+
+        // Plain filtered scan.
+        let indexed_plan = table
+            .query()
+            .only_if(filter)
+            .explain_plan(true)
+            .await
+            .unwrap();
+        assert!(
+            uses_scalar_index(&indexed_plan),
+            "the default plan should use the scalar index, got:\n{indexed_plan}"
+        );
+        let scan_plan = table
+            .query()
+            .only_if(filter)
+            .use_scalar_index(false)
+            .explain_plan(true)
+            .await
+            .unwrap();
+        assert!(
+            !uses_scalar_index(&scan_plan),
+            "use_scalar_index(false) must not use the scalar index, got:\n{scan_plan}"
+        );
+        // An explicit true keeps the default plan.
+        let explicit_plan = table
+            .query()
+            .only_if(filter)
+            .use_scalar_index(true)
+            .explain_plan(true)
+            .await
+            .unwrap();
+        assert!(uses_scalar_index(&explicit_plan), "got:\n{explicit_plan}");
+
+        let read = |query: Query| async move {
+            let batches = query
+                .select(Select::columns(&["id"]))
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let mut ids = collect_i32(&batches);
+            ids.sort();
+            ids
+        };
+        let indexed = read(table.query().only_if(filter)).await;
+        let scanned = read(table.query().only_if(filter).use_scalar_index(false)).await;
+        assert_eq!(indexed, (100..150).collect::<Vec<_>>());
+        assert_eq!(scanned, indexed);
+
+        // A prefiltered vector search.
+        let vector_query = || {
+            table
+                .query()
+                .nearest_to(&[120.0_f32, 1.0])
+                .unwrap()
+                .only_if(filter)
+                .limit(5)
+        };
+        let vector_index_plan = vector_query().explain_plan(true).await.unwrap();
+        assert!(
+            uses_scalar_index(&vector_index_plan),
+            "the default prefiltered vector plan should use the scalar index, got:\n{vector_index_plan}"
+        );
+        let vector_scan_plan = vector_query()
+            .use_scalar_index(false)
+            .explain_plan(true)
+            .await
+            .unwrap();
+        assert!(
+            !uses_scalar_index(&vector_scan_plan),
+            "got:\n{vector_scan_plan}"
+        );
+        let vector_ids = |query: VectorQuery| async move {
+            let batches = query
+                .select(Select::columns(&["id"]))
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let mut ids = collect_i32(&batches);
+            ids.sort();
+            ids
+        };
+        let indexed = vector_ids(vector_query()).await;
+        let scanned = vector_ids(vector_query().use_scalar_index(false)).await;
+        assert_eq!(indexed, vec![118, 119, 120, 121, 122]);
+        assert_eq!(scanned, indexed);
+
+        // The namespace QueryTable request cannot carry the option.
+        let request = table
+            .query()
+            .only_if(filter)
+            .use_scalar_index(false)
+            .into_request();
+        assert!(requires_local_namespace_execution(&AnyQuery::Query(
+            request
+        )));
     }
 
     #[tokio::test]

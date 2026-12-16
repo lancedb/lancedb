@@ -267,6 +267,11 @@ impl Query {
     }
 
     #[napi]
+    pub fn use_scalar_index(&mut self, enabled: bool) {
+        self.inner = self.inner.clone().use_scalar_index(enabled);
+    }
+
+    #[napi]
     pub fn ordered_results(&mut self, ordered: bool) {
         self.inner = self.inner.clone().ordered_results(ordered);
     }
@@ -545,6 +550,11 @@ impl VectorQuery {
     #[napi(js_name = "useRTE")]
     pub fn use_rte(&mut self, enable: bool) {
         self.inner = self.inner.clone().use_rte(enable);
+    }
+
+    #[napi]
+    pub fn use_scalar_index(&mut self, enabled: bool) {
+        self.inner = self.inner.clone().use_scalar_index(enabled);
     }
 
     #[napi]

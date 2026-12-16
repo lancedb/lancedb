@@ -2577,8 +2577,9 @@ def fake_imagebind(monkeypatch):
     from lancedb.embeddings import imagebind
 
     class FakeFeatures:
-        def __init__(self, inputs):
-            self.array = np.array([[len(value), 0.0] for value in inputs])
+        def __init__(self, inputs, modality):
+            code = {"text": 0.0, "vision": 1.0, "audio": 2.0}[modality]
+            self.array = np.array([[len(value), code] for value in inputs])
 
         def cpu(self):
             return self
@@ -2592,7 +2593,9 @@ def fake_imagebind(monkeypatch):
 
     modality = SimpleNamespace(VISION="vision", AUDIO="audio", TEXT="text")
     model = MagicMock()
-    model.side_effect = lambda inputs: {k: FakeFeatures(v) for k, v in inputs.items()}
+    model.side_effect = lambda inputs: {
+        k: FakeFeatures(v, k) for k, v in inputs.items()
+    }
     modules = {
         "torch": SimpleNamespace(no_grad=nullcontext),
         "imagebind": SimpleNamespace(
@@ -2614,7 +2617,7 @@ def fake_imagebind(monkeypatch):
     return embedder
 
 
-@pytest.mark.parametrize("suffix", ["", ".png", ".wav"])
+@pytest.mark.parametrize("suffix, modality", [("", 0.0), (".png", 1.0), (".wav", 2.0)])
 @pytest.mark.parametrize(
     "source, expected",
     [
@@ -2625,19 +2628,35 @@ def fake_imagebind(monkeypatch):
         ([None, None], [None, None]),
     ],
 )
-def test_imagebind_source_embeddings(fake_imagebind, suffix, source, expected):
+def test_imagebind_source_embeddings(
+    fake_imagebind, suffix, modality, source, expected
+):
     source = [None if value is None else value + suffix for value in source]
 
     embeddings = fake_imagebind.compute_source_embeddings(pa.array(source, pa.string()))
 
     assert [None if e is None else e.tolist() for e in embeddings] == [
-        None if length is None else [length + len(suffix), 0.0] for length in expected
+        None if length is None else [length + len(suffix), modality]
+        for length in expected
     ]
 
 
 @pytest.mark.parametrize(
     "texts, expected",
-    [(["a"], [[1.0, 0.0]]), (["a", None], [[1.0, 0.0], None])],
+    [
+        (["a"], [[1.0, 0.0]]),
+        (["a", None], [[1.0, 0.0], None]),
+        pytest.param(
+            ["cat", "cat.jpg", None, "purr.wav", "kitten.png"],
+            [[3.0, 0.0], [7.0, 1.0], None, [8.0, 2.0], [10.0, 1.0]],
+            id="mixed-text-first",
+        ),
+        pytest.param(
+            ["bark.wav", "dog.jpg"],
+            [[8.0, 2.0], [7.0, 1.0]],
+            id="mixed-audio-first",
+        ),
+    ],
 )
 def test_imagebind_add(tmp_path, fake_imagebind, texts, expected):
     class Docs(LanceModel):
@@ -2650,6 +2669,27 @@ def test_imagebind_add(tmp_path, fake_imagebind, texts, expected):
         table.add([{"text": text} for text in texts], on_bad_vectors="null")
 
     assert table.to_arrow()["vector"].to_pylist() == expected
+
+
+@pytest.mark.parametrize(
+    "value, modality",
+    [
+        ("cat.png", "vision"),
+        ("DSC_0001.JPG", "vision"),
+        ("scan.Png", "vision"),
+        ("bark.wav", "audio"),
+        ("ZOOM0001.WAV", "audio"),
+        ("a dog playing fetch", "text"),
+    ],
+)
+def test_imagebind_file_extension_case(fake_imagebind, value, modality):
+    model = fake_imagebind.embedding_model
+
+    fake_imagebind.compute_source_embeddings(pa.array([value]))
+    assert list(model.call_args.args[0]) == [modality]
+
+    fake_imagebind.compute_query_embeddings(value)
+    assert list(model.call_args.args[0]) == [modality]
 
 
 def test_colpali_source_embeddings_skip_null_rows(monkeypatch):

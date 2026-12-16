@@ -1709,6 +1709,14 @@ impl<S: HttpSend> RemoteTable<S> {
                     .to_string(),
             });
         }
+        if params.use_scalar_index == Some(false) {
+            return Err(Error::NotSupported {
+                message: "use_scalar_index(false) is not supported for LanceDB Enterprise \
+                          tables yet; remove it to let the server choose how to \
+                          evaluate the filter"
+                    .to_string(),
+            });
+        }
         body["prefilter"] = params.prefilter.into();
         if !params.ordered_results {
             body["ordered"] = serde_json::Value::Bool(false);
@@ -7948,6 +7956,39 @@ mod tests {
                     && message.contains("Enterprise tables")),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_query_use_scalar_index_false_is_not_supported() {
+        let table = Table::new_with_handler::<&str>("my_table", |_| {
+            panic!("use_scalar_index(false) must fail before sending a request")
+        });
+
+        for err in [
+            table
+                .query()
+                .only_if("id > 1")
+                .use_scalar_index(false)
+                .execute()
+                .await
+                .err(),
+            table
+                .query()
+                .nearest_to(&[1.0_f32, 2.0])
+                .unwrap()
+                .use_scalar_index(false)
+                .execute()
+                .await
+                .err(),
+        ] {
+            let err = err.expect("Enterprise tables cannot honor use_scalar_index(false)");
+            assert!(
+                matches!(&err, Error::NotSupported { message }
+                    if message.contains("use_scalar_index(false)")
+                        && message.contains("Enterprise")),
+                "unexpected error: {err}"
+            );
+        }
     }
 
     #[tokio::test]

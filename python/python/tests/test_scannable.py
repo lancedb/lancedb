@@ -217,3 +217,243 @@ def test_sample_head_returns_none_for_empty_dataset(tmp_path):
     dataset = ds.dataset(str(tmp_path), format="parquet")
 
     assert _sample_head(dataset.head) is None
+
+
+def test_to_arrow_and_to_scannable_columnar_dict():
+    from types import MappingProxyType
+    from lancedb.common import data_to_reader
+
+    raw_vecs = np.arange(12, dtype=np.float32).reshape(3, 4)
+    sliced_vecs = raw_vecs[:, ::2]  # shape (3, 2), non-contiguous
+    assert not sliced_vecs.flags["C_CONTIGUOUS"]
+
+    masked_vecs = np.ma.masked_array(
+        np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], dtype=np.float32),
+        mask=[[False, True], [False, False], [True, False]],
+    )
+
+    data = {
+        "id": np.array([1, 2, 3], dtype=np.int64),
+        "vector": np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], dtype=np.float32),
+        "sliced": sliced_vecs,
+        "masked_vec": masked_vecs,
+        "tag": pa.array(["a", None, "c"]),
+        "score": pa.chunked_array([[0.5, None], [2.5]]),
+    }
+    table = to_arrow(data)
+    assert table.schema.field("id").type == pa.int64()
+    assert table.schema.field("vector").type == pa.list_(pa.float32(), 2)
+    assert table.schema.field("sliced").type == pa.list_(pa.float32(), 2)
+    assert table["sliced"].to_pylist() == [[0.0, 2.0], [4.0, 6.0], [8.0, 10.0]]
+    assert table["masked_vec"].to_pylist() == [[1.0, None], [3.0, 4.0], [None, 6.0]]
+    assert table["tag"].to_pylist() == ["a", None, "c"]
+    assert table["score"].to_pylist() == [0.5, None, 2.5]
+
+    proxy_table = to_arrow(MappingProxyType(data))
+    assert proxy_table == table
+
+    assert data_to_reader(data).read_all() == table
+
+    scannable = to_scannable(MappingProxyType(data))
+    assert scannable.rescannable
+    assert scannable.num_rows == 3
+    assert scannable.schema == table.schema
+    assert scannable.reader().read_all() == table
+    assert scannable.reader().read_all() == table
+
+    empty = {
+        "id": np.empty((0,), dtype=np.int64),
+        "vector": np.empty((0, 3), dtype=np.float64),
+    }
+    empty_table = to_arrow(empty)
+    assert empty_table.num_rows == 0
+    assert empty_table.schema.field("vector").type == pa.list_(pa.float64(), 3)
+
+
+@pytest.mark.parametrize(
+    "bad_data, expected_exc, expected_msg",
+    [
+        (
+            {},
+            ValueError,
+            "Cannot create or add rows from a single dictionary. "
+            "Use a list of dictionaries instead.",
+        ),
+        (
+            {"id": 1, "vector": [1.0, 2.0]},
+            ValueError,
+            "Cannot create or add rows from a single dictionary. "
+            "Use a list of dictionaries instead.",
+        ),
+        (
+            {"id": np.array([1, 2]), "label": ["a", "b"]},
+            ValueError,
+            "Cannot create or add rows from a single dictionary. "
+            "Use a list of dictionaries instead.",
+        ),
+        ({"id": np.array([1, 2]), "vector": np.ones((3, 2))}, ValueError, "length"),
+        ({"vector": np.ones((2, 2, 2))}, ValueError, "ndim"),
+        ({"scalar": np.array(1.0)}, ValueError, "ndim"),
+        (
+            {"vector": np.empty((2, 0), dtype=np.float32)},
+            ValueError,
+            "dimension",
+        ),
+        ({None: np.array([1, 2])}, TypeError, "Column names must be strings"),
+        ({1: np.array([1, 2])}, TypeError, "Column names must be strings"),
+        ({b"id": np.array([1, 2])}, TypeError, "Column names must be strings"),
+    ],
+)
+def test_columnar_dict_errors(bad_data, expected_exc, expected_msg):
+    with pytest.raises(expected_exc, match=expected_msg):
+        to_arrow(bad_data)
+    with pytest.raises(expected_exc, match=expected_msg):
+        to_scannable(bad_data)
+
+
+def _columnar_fixture_inputs():
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+            pa.field("label", pa.string()),
+        ]
+    )
+    initial = {
+        "id": np.array([1, 2], dtype=np.int64),
+        "vector": np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float64),
+        "label": pa.array(["a", "b"]),
+    }
+    grid = np.arange(8, dtype=np.float32).reshape(2, 4)
+    sliced = grid[:, 1::2]
+    assert not sliced.flags["C_CONTIGUOUS"]
+    appended = {
+        "id": np.array([3, 4], dtype=np.int64),
+        "vector": sliced,
+        "label": pa.array(["c", "d"]),
+    }
+    upsert = {
+        "id": np.array([2, 5], dtype=np.int64),
+        "vector": np.array([[30.0, 40.0], [50.0, 60.0]], dtype=np.float32),
+        "label": pa.array(["b_updated", "e"]),
+    }
+    batches = [
+        {
+            "id": np.array([6], dtype=np.int64),
+            "vector": np.array([[6.0, 7.0]], dtype=np.float32),
+            "label": pa.array(["f"]),
+        },
+        {
+            "id": np.array([7], dtype=np.int64),
+            "vector": np.array([[8.0, 9.0]], dtype=np.float32),
+            "label": pa.array(["g"]),
+        },
+    ]
+    return schema, initial, appended, upsert, batches
+
+
+def _assert_columnar_table_contents(result: pa.Table):
+    assert result["id"].to_pylist() == [1, 2, 3, 4, 5, 6, 7]
+    assert result["label"].to_pylist() == [
+        "a",
+        "b_updated",
+        "c",
+        "d",
+        "e",
+        "f",
+        "g",
+    ]
+    assert result["vector"].to_pylist() == [
+        [1.0, 2.0],
+        [30.0, 40.0],
+        [1.0, 3.0],
+        [5.0, 7.0],
+        [50.0, 60.0],
+        [6.0, 7.0],
+        [8.0, 9.0],
+    ]
+
+
+def test_columnar_dict_sync_table_operations(tmp_db):
+    from types import MappingProxyType
+
+    schema, initial, appended, upsert, batches = _columnar_fixture_inputs()
+    table = tmp_db.create_table(
+        "col_sync", data=MappingProxyType(initial), schema=schema
+    )
+    assert table.schema.field("vector").type == pa.list_(pa.float32(), 2)
+
+    table.add(appended)
+    table.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(upsert)
+    table.add(iter(batches))
+    _assert_columnar_table_contents(table.to_arrow().sort_by("id"))
+
+    inferred_table = tmp_db.create_table(
+        "col_inferred_sync",
+        data={
+            "id": np.array([10, 11], dtype=np.int64),
+            "vector": np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32),
+        },
+    )
+    inferred_table.add_columns({"score": np.array([0.25, 0.75], dtype=np.float32)})
+    assert inferred_table.to_arrow().sort_by("id")["score"].to_pylist() == [0.25, 0.75]
+
+    zero_row = {
+        "id": np.empty((0,), dtype=np.int64),
+        "vector": np.empty((0, 2), dtype=np.float32),
+    }
+    empty_table = tmp_db.create_table("col_empty_sync", data=zero_row)
+    empty_table.add(zero_row)
+    assert empty_table.count_rows() == 0
+    assert empty_table.schema.field("vector").type == pa.list_(pa.float32(), 2)
+
+    iter_table = tmp_db.create_table("col_iter_sync", data=iter(batches))
+    assert iter_table.schema.field("vector").type == pa.list_(pa.float32(), 2)
+    assert iter_table.to_arrow().sort_by("id")["id"].to_pylist() == [6, 7]
+
+
+def test_columnar_dict_legacy_merge(tmp_db):
+    pytest.importorskip("lance")
+
+    schema, initial, _, _, _ = _columnar_fixture_inputs()
+    table = tmp_db.create_table("col_legacy_merge", data=initial, schema=schema)
+    table.merge(
+        {
+            "id": np.array([1, 2], dtype=np.int64),
+            "extra": np.array([100, 200], dtype=np.int64),
+        },
+        left_on="id",
+    )
+    assert table.to_arrow().sort_by("id")["extra"].to_pylist() == [100, 200]
+
+
+@pytest.mark.asyncio
+async def test_columnar_dict_async_table_operations(mem_db_async):
+    schema, initial, appended, upsert, batches = _columnar_fixture_inputs()
+    table = await mem_db_async.create_table("col_async", data=initial, schema=schema)
+    await table.add(appended)
+    await (
+        table.merge_insert("id")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(upsert)
+    )
+    await table.add(iter(batches))
+    _assert_columnar_table_contents((await table.to_arrow()).sort_by("id"))
+
+    await table.add_columns({"tag": np.array(["x"] * 7)})
+    assert (await table.to_arrow())["tag"].to_pylist() == ["x"] * 7
+
+    zero_row = {
+        "id": np.empty((0,), dtype=np.int64),
+        "vector": np.empty((0, 2), dtype=np.float32),
+    }
+    empty_table = await mem_db_async.create_table("col_empty_async", data=zero_row)
+    await empty_table.add(zero_row)
+    assert await empty_table.count_rows() == 0
+
+    iter_table = await mem_db_async.create_table("col_iter_async", data=iter(batches))
+    assert (await iter_table.schema()).field("vector").type == pa.list_(pa.float32(), 2)
+    assert (await iter_table.to_arrow()).sort_by("id")["id"].to_pylist() == [6, 7]

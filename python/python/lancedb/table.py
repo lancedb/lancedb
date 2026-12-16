@@ -65,7 +65,7 @@ from ._blob import (
     validate_blob_mode,
 )
 from .types import BlobMode
-from lancedb.arrow import AsyncRecordBatchReader
+from lancedb.arrow import AsyncRecordBatchReader, is_columnar_mapping, to_arrow
 from lancedb.sql import QueryParameters, to_parameter_batch
 from lancedb.background_loop import LOOP, embedding_executor
 from lancedb.prewarm import PrewarmDataPlan, PrewarmDataResult
@@ -219,6 +219,9 @@ def _requires_local_namespace_execution(
         # An ordered scan is a local manifest-order guarantee. The request has
         # no scan-order field, so run it locally where storage is available.
         or query.scan_in_order is True
+        # The request has no scalar-index field either; dropping it would let
+        # the server use the index the caller asked to skip.
+        or query.use_scalar_index is False
         or (
             query.full_text_query is not None
             and query.fast_search is True
@@ -1238,11 +1241,8 @@ def _into_pyarrow_reader(
     if isinstance(data, LanceModel):
         raise ValueError("Cannot add a single LanceModel to a table. Use a list.")
 
-    if isinstance(data, dict):
-        raise ValueError(
-            "Cannot create or add rows from a single dictionary. "
-            "Use a list of dictionaries instead."
-        )
+    if isinstance(data, Mapping):
+        return to_arrow(data).to_reader()
 
     if isinstance(data, list):
         # Handle empty list case
@@ -11732,6 +11732,8 @@ class AsyncTable:
             async_query = async_query.order_by(query.order_by)
         if query.scan_in_order is not None:
             async_query = async_query.scan_in_order(query.scan_in_order)
+        if query.use_scalar_index is not None:
+            async_query = async_query.use_scalar_index(query.use_scalar_index)
         if query.io_buffer_size is not None:
             async_query = async_query.io_buffer_size(query.io_buffer_size)
         if query.batch_readahead is not None:
@@ -12269,7 +12271,7 @@ class AsyncTable:
             raise ValueError("add_columns requires transforms or computed columns")
         if isinstance(transforms, pa.Schema):
             return await self._inner.add_columns_with_schema(transforms)
-        if isinstance(transforms, Mapping):
+        if isinstance(transforms, Mapping) and not is_columnar_mapping(transforms):
             return await self._inner.add_columns(list(transforms.items()))
         return await self._inner.add_columns_from_reader(
             _into_pyarrow_reader(transforms)

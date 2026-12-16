@@ -171,11 +171,16 @@ struct BoundedDatasetProvider {
     inner: LanceTableProvider,
     dataset: Arc<Dataset>,
     options: QueryExecutionOptions,
+    use_scalar_index: Option<bool>,
     has_blob_v2: bool,
 }
 
 impl BoundedDatasetProvider {
-    fn new(dataset: Arc<Dataset>, options: &QueryExecutionOptions) -> Self {
+    fn new(
+        dataset: Arc<Dataset>,
+        options: &QueryExecutionOptions,
+        use_scalar_index: Option<bool>,
+    ) -> Self {
         let mut scan_options = QueryExecutionOptions::default();
         scan_options.copy_scan_memory_bounds_from(options);
         let has_blob_v2 = dataset.schema().fields.iter().any(field_has_blob_v2);
@@ -183,6 +188,7 @@ impl BoundedDatasetProvider {
             inner: LanceTableProvider::new_with_ordering(dataset.clone(), true, false, false),
             dataset,
             options: scan_options,
+            use_scalar_index,
             has_blob_v2,
         }
     }
@@ -205,7 +211,9 @@ impl TableProvider for BoundedDatasetProvider {
         filters: &[DfExpr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        if !self.options.has_scan_memory_bounds() {
+        // The default provider cannot carry use_scalar_index, so a query
+        // that sets it builds its own scanner like a memory-bounded one.
+        if !self.options.has_scan_memory_bounds() && self.use_scalar_index.is_none() {
             return self.inner.scan(state, projection, filters, limit).await;
         }
 
@@ -256,6 +264,9 @@ impl TableProvider for BoundedDatasetProvider {
         scan.limit(limit.map(|l| l as i64), None)
             .map_err(|err| DataFusionError::External(Box::new(err)))?;
         scan.scan_in_order(false);
+        if let Some(use_scalar_index) = self.use_scalar_index {
+            scan.use_scalar_index(use_scalar_index);
+        }
 
         let plan = scan
             .create_plan()
@@ -455,7 +466,8 @@ impl PreparedSubquery {
         validate_membership_predicate(&predicate)?;
 
         // Use the same snapshot for the outer scan and the ranked scan.
-        let provider = BoundedDatasetProvider::new(dataset.clone(), options);
+        let use_scalar_index = query.use_scalar_index;
+        let provider = BoundedDatasetProvider::new(dataset.clone(), options, use_scalar_index);
         let schema = provider.schema();
         let sql = predicate.to_string().to_ascii_lowercase();
         let mut slots = MembershipSlots {
@@ -548,6 +560,7 @@ impl PreparedSubquery {
                 .await?;
             let provider = BaseTableAdapter::try_new(source)
                 .await?
+                .with_use_scalar_index(use_scalar_index)
                 .with_scan_memory_options(options);
             ctx.register_table(TableReference::bare(name), Arc::new(provider))?;
         }
