@@ -71,6 +71,11 @@ impl TryFrom<&str> for EmbeddingModel {
     }
 }
 
+/// Computes source and query embeddings with the OpenAI API.
+///
+/// Both embedding methods require an active multithreaded Tokio runtime.
+/// They return [`Error::Runtime`] if no runtime is active or if the active
+/// runtime uses the current-thread scheduler.
 pub struct OpenAIEmbeddingFunction {
     model: EmbeddingModel,
     api_key: String,
