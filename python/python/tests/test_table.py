@@ -4914,6 +4914,86 @@ def test_update_model_keeps_aliases_of_the_table_beside_a_map(tmp_path):
     ]
 
 
+def test_update_nested_model_keeps_python_names_beside_a_map(tmp_path):
+    class Info(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+
+        tags: Dict[str, int]
+        source_id: Optional[int] = Field(serialization_alias="sourceId")
+
+    class Outer(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+
+        info: Info
+        items: List[Info]
+
+    class Row(LanceModel):
+        id: int
+        outer: Outer
+
+    table = lancedb.connect(tmp_path).create_table("t", schema=Row)
+    old = Info(tags={"a": 1}, source_id=7)
+    table.add([Row(id=1, outer=Outer(info=old, items=[old]))])
+
+    new = Info(tags={"b": 2}, source_id=42)
+    result = table.update(values={"outer": Outer(info=new, items=[new])})
+
+    assert result.rows_updated == 1
+    info = {"tags": [("b", 2)], "source_id": 42}
+    assert table.to_arrow().to_pylist() == [
+        {"id": 1, "outer": {"info": info, "items": [info]}}
+    ]
+
+
+def test_update_model_matches_struct_fields_one_by_one(tmp_path):
+    class Swapped(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+
+        tags: Dict[str, int]
+        left_id: int = Field(serialization_alias="right_id")
+        right_id: int = Field(serialization_alias="left_id")
+
+    class Row(LanceModel):
+        info: Swapped
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "swapped", [Row(info=Swapped(tags={"a": 1}, left_id=1, right_id=2))]
+    )
+    table.update(values={"info": Swapped(tags={"b": 2}, left_id=42, right_id=99)})
+    assert table.to_arrow().to_pylist() == [
+        {"info": {"tags": [("b", 2)], "left_id": 42, "right_id": 99}}
+    ]
+
+    class Mixed(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+
+        tags: Dict[str, int]
+        first_id: Optional[int] = Field(serialization_alias="firstId")
+        second_id: Optional[int] = Field(serialization_alias="secondId")
+
+    # The table uses the Python name of one field and the alias of the other.
+    info = pa.struct(
+        [
+            ("tags", pa.map_(pa.string(), pa.int64())),
+            ("first_id", pa.int64()),
+            ("secondId", pa.int64()),
+        ]
+    )
+    data = pa.table(
+        {
+            "info": pa.array(
+                [{"tags": [("a", 1)], "first_id": 7, "secondId": 8}], type=info
+            )
+        }
+    )
+    table = db.create_table("mixed", data)
+    table.update(values={"info": Mixed(tags={"b": 2}, first_id=42, second_id=99)})
+    assert table.to_arrow().to_pylist() == [
+        {"info": {"tags": [("b", 2)], "first_id": 42, "secondId": 99}}
+    ]
+
+
 @pytest.mark.parametrize(
     "map_type, entries",
     [
