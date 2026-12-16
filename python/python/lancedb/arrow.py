@@ -84,7 +84,8 @@ class AsyncRecordBatchReader:
         This is useful when you have a Table that you want to iterate
         over asynchronously
         """
-        batches = table.to_batches(max_chunksize=max_batch_length)
+        max_chunksize = None if max_batch_length == 0 else max_batch_length
+        batches = table.to_batches(max_chunksize=max_chunksize)
         for batch in batches:
             yield batch
 

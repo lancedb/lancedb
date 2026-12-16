@@ -24,7 +24,7 @@ fn bench_hamming_u8(c: &mut Criterion) {
     let mut rng = rand::rng();
     let mut group = c.benchmark_group("hamming_u8_batch");
     group.throughput(Throughput::Elements(NUM_VECTORS as u64));
-    for dimension in [16, 32, 64, 128, 256] {
+    for dimension in [4, 8, 12, 16, 24, 32, 48, 64, 128, 256] {
         let query: Vec<u8> = (0..dimension).map(|_| rng.random()).collect();
         let vectors: Vec<u8> = (0..dimension * NUM_VECTORS).map(|_| rng.random()).collect();
         let mut distances = vec![0.0; NUM_VECTORS];

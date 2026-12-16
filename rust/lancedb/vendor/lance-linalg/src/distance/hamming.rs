@@ -122,12 +122,99 @@ lance_core::target_kernel! {
     }
 }
 
+/// Dispatches hot small fixed vector widths when `from` holds at least `D` bytes.
+macro_rules! dispatch_small_batch {
+    ($from:expr, $to:expr, $dim:expr, $out:expr; $($d:literal => $handler:expr),+ $(,)?) => {
+        match $dim {
+            $($d => if let Some((q, _)) = $from.split_first_chunk::<$d>() {
+                $handler(q, $to, $out);
+                return;
+            })+
+            _ => {}
+        }
+    };
+}
+
 lance_core::target_kernel! {
     #[target_features()]
     #[candidate(HAMMING_BATCH_PORTABLE: BatchKernel<u8>)]
     #[inline]
     fn hamming_into_portable(from: &[u8], to: &[u8], dimension: usize, output: &mut [f32]) {
+        dispatch_small_batch!(from, to, dimension, output;
+            4 => hamming_batch_4_portable,
+            8 => hamming_batch_8_portable,
+            16 => hamming_batch_words_fixed::<16, 2>,
+            32 => hamming_batch_words_fixed::<32, 4>,
+            48 => hamming_batch_words_fixed::<48, 6>,
+            64 => hamming_batch_words_fixed::<64, 8>,
+        );
         hamming_rows(from, to, dimension, output, hamming_words);
+    }
+}
+
+/// Hamming distance for short slices (`x.len() == y.len()`), processing 8-byte
+/// and 4-byte words before remaining bytes.
+#[inline(always)]
+fn hamming_tail_u32(x: &[u8], y: &[u8]) -> u32 {
+    let (x_8, x_rest) = x.as_chunks::<8>();
+    let (y_8, y_rest) = y.as_chunks::<8>();
+    let mut sum: u32 = x_8
+        .iter()
+        .zip(y_8)
+        .map(|(a, b)| (u64::from_ne_bytes(*a) ^ u64::from_ne_bytes(*b)).count_ones())
+        .sum();
+    let (x_4, x_tail) = x_rest.as_chunks::<4>();
+    let (y_4, y_tail) = y_rest.as_chunks::<4>();
+    sum += x_4
+        .iter()
+        .zip(y_4)
+        .map(|(a, b)| (u32::from_ne_bytes(*a) ^ u32::from_ne_bytes(*b)).count_ones())
+        .sum::<u32>();
+    sum += x_tail
+        .iter()
+        .zip(y_tail)
+        .map(|(&a, &b)| (a ^ b).count_ones())
+        .sum::<u32>();
+    sum
+}
+
+#[inline(always)]
+fn hamming_batch_4_portable(from: &[u8; 4], to: &[u8], output: &mut [f32]) {
+    let q = u32::from_ne_bytes(*from);
+    let (rows, _) = to.as_chunks::<4>();
+    for (distance, row) in output.iter_mut().zip(rows) {
+        *distance = (q ^ u32::from_ne_bytes(*row)).count_ones() as f32;
+    }
+}
+
+#[inline(always)]
+fn hamming_batch_8_portable(from: &[u8; 8], to: &[u8], output: &mut [f32]) {
+    let q = u64::from_ne_bytes(*from);
+    let (rows, _) = to.as_chunks::<8>();
+    for (distance, row) in output.iter_mut().zip(rows) {
+        *distance = (q ^ u64::from_ne_bytes(*row)).count_ones() as f32;
+    }
+}
+
+#[inline(always)]
+fn hamming_batch_words_fixed<const D: usize, const WORDS: usize>(
+    from: &[u8; D],
+    to: &[u8],
+    output: &mut [f32],
+) {
+    const {
+        assert!(D == WORDS * 8);
+    }
+    let (q_chunks, _) = from.as_chunks::<8>();
+    let q: [u64; WORDS] = std::array::from_fn(|i| u64::from_ne_bytes(q_chunks[i]));
+    let (rows, _) = to.as_chunks::<D>();
+    for (distance, row) in output.iter_mut().zip(rows) {
+        let (r_chunks, _) = row.as_chunks::<8>();
+        let mut sum = 0u32;
+        for i in 0..WORDS {
+            sum += (q[i] ^ u64::from_ne_bytes(r_chunks[i])).count_ones();
+        }
+        *distance = sum as f32;
     }
 }
 
@@ -145,11 +232,7 @@ fn hamming_words(x: &[u8], y: &[u8]) -> f32 {
         .zip(y_words)
         .map(|(a, b)| (u64::from_ne_bytes(*a) ^ u64::from_ne_bytes(*b)).count_ones() as u64)
         .sum::<u64>();
-    let tail = x_tail
-        .iter()
-        .zip(y_tail)
-        .map(|(&a, &b)| (a ^ b).count_ones() as u64)
-        .sum::<u64>();
+    let tail = hamming_tail_u32(x_tail, y_tail) as u64;
     (words + tail) as f32
 }
 
@@ -171,7 +254,9 @@ fn hamming_rows(
 mod aarch64 {
     use std::arch::aarch64::*;
 
-    use super::{HAMMING_NEON_FLUSH_BYTES, HammingKernel, hamming_rows};
+    use super::{HAMMING_NEON_FLUSH_BYTES, HammingKernel, hamming_rows, hamming_tail_u32};
+    #[cfg(target_endian = "little")]
+    use super::{hamming_batch_4_portable, hamming_batch_8_portable, hamming_batch_words_fixed};
     use crate::distance::BatchKernel;
 
     lance_core::target_kernel! {
@@ -184,8 +269,132 @@ mod aarch64 {
             dimension: usize,
             output: &mut [f32],
         ) {
+            // The multi-row `vpaddq_u8` reductions assume little-endian lane order.
+            #[cfg(target_endian = "little")]
+            dispatch_small_batch!(from, to, dimension, output;
+                4 => hamming_batch_4_neon,
+                8 => hamming_batch_8_neon,
+                16 => hamming_batch_16k_neon::<16, 64, 2>,
+                32 => hamming_batch_16k_neon::<32, 128, 4>,
+                48 => hamming_batch_16k_neon::<48, 192, 6>,
+                64 => hamming_batch_16k_neon::<64, 256, 8>,
+            );
             hamming_rows(from, to, dimension, output, |x, y| hamming_neon(x, y));
         }
+    }
+
+    /// Reduces 4 per-row byte-count vectors to 4 `f32` distances.
+    ///
+    /// Callers must guarantee every byte lane in `c0..c3` is at most 63 so two
+    /// `vpaddq_u8` stages remain at most 252 without `u8` overflow.
+    #[cfg(target_endian = "little")]
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn reduce_4_rows_u8_to_f32(
+        c0: uint8x16_t,
+        c1: uint8x16_t,
+        c2: uint8x16_t,
+        c3: uint8x16_t,
+    ) -> float32x4_t {
+        let p01 = vpaddq_u8(c0, c1);
+        let p23 = vpaddq_u8(c2, c3);
+        let quads = vpaddq_u8(p01, p23);
+        let halves = vpaddlq_u8(quads);
+        let totals = vpaddlq_u16(halves);
+        vcvtq_f32_u32(totals)
+    }
+
+    #[cfg(target_endian = "little")]
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn hamming_batch_4_neon(from: &[u8; 4], to: &[u8], output: &mut [f32]) {
+        let n = output.len().min(to.len() / 4);
+        let (to_4, to_rem) = to[..n * 4].as_chunks::<16>();
+        let (out_4, out_rem) = output[..n].as_chunks_mut::<4>();
+        let q_vec = vreinterpretq_u8_u32(vdupq_n_u32(u32::from_ne_bytes(*from)));
+        for (rows, dst) in to_4.iter().zip(out_4) {
+            // SAFETY: `rows` is 16 bytes (`vld1q_u8` takes `*const u8`, align 1)
+            // and `dst` is 4 aligned `f32`s.
+            unsafe {
+                let v = vld1q_u8(rows.as_ptr());
+                let c = vcntq_u8(veorq_u8(q_vec, v));
+                let totals = vpaddlq_u16(vpaddlq_u8(c));
+                vst1q_f32(dst.as_mut_ptr(), vcvtq_f32_u32(totals));
+            }
+        }
+        hamming_batch_4_portable(from, to_rem, out_rem);
+    }
+
+    #[cfg(target_endian = "little")]
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn hamming_batch_8_neon(from: &[u8; 8], to: &[u8], output: &mut [f32]) {
+        let n = output.len().min(to.len() / 8);
+        let (to_4, to_rem) = to[..n * 8].as_chunks::<32>();
+        let (out_4, out_rem) = output[..n].as_chunks_mut::<4>();
+        let q_vec = vreinterpretq_u8_u64(vdupq_n_u64(u64::from_ne_bytes(*from)));
+        for (rows, dst) in to_4.iter().zip(out_4) {
+            // SAFETY: `rows` is 32 bytes (`vld1q_u8` takes `*const u8`, align 1)
+            // and `dst` is 4 aligned `f32`s.
+            unsafe {
+                let ptr = rows.as_ptr();
+                let c0 = vcntq_u8(veorq_u8(q_vec, vld1q_u8(ptr)));
+                let c1 = vcntq_u8(veorq_u8(q_vec, vld1q_u8(ptr.add(16))));
+                // Pairwise-adding 8-byte rows keeps byte lanes <= 16 before widening.
+                let pairs = vpaddq_u8(c0, c1);
+                let totals = vpaddlq_u16(vpaddlq_u8(pairs));
+                vst1q_f32(dst.as_mut_ptr(), vcvtq_f32_u32(totals));
+            }
+        }
+        hamming_batch_8_portable(from, to_rem, out_rem);
+    }
+
+    /// 4-row-at-a-time NEON batch kernel for 16, 32, 48, and 64 byte vectors.
+    #[cfg(target_endian = "little")]
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn hamming_batch_16k_neon<const D: usize, const BLOCK: usize, const WORDS: usize>(
+        from: &[u8; D],
+        to: &[u8],
+        output: &mut [f32],
+    ) {
+        const {
+            assert!(D >= 16 && D <= 64 && D.is_multiple_of(16) && BLOCK == 4 * D && D == WORDS * 8);
+        }
+        let chunks = D / 16;
+        let n = output.len().min(to.len() / D);
+        let (to_4, to_rem) = to[..n * D].as_chunks::<BLOCK>();
+        let (out_4, out_rem) = output[..n].as_chunks_mut::<4>();
+
+        let mut q = [vdupq_n_u8(0); 4];
+        for (k, qk) in q.iter_mut().take(chunks).enumerate() {
+            // SAFETY: `k * 16 + 16 <= D == from.len()`.
+            *qk = unsafe { vld1q_u8(from.as_ptr().add(k * 16)) };
+        }
+
+        for (rows, dst) in to_4.iter().zip(out_4) {
+            let base = rows.as_ptr();
+            // Sum up to 4 `vcntq_u8` vectors per row (max 4 * 8 = 32 <= 63 per byte).
+            let mut row_counts = [vdupq_n_u8(0); 4];
+            for (r, count) in row_counts.iter_mut().enumerate() {
+                // SAFETY: `r * D + k * 16 + 16 <= 4 * D == BLOCK == rows.len()`.
+                unsafe {
+                    let row_ptr = base.add(r * D);
+                    let mut acc = vcntq_u8(veorq_u8(q[0], vld1q_u8(row_ptr)));
+                    for (k, &qk) in q.iter().enumerate().take(chunks).skip(1) {
+                        acc = vaddq_u8(acc, vcntq_u8(veorq_u8(qk, vld1q_u8(row_ptr.add(k * 16)))));
+                    }
+                    *count = acc;
+                }
+            }
+            let dists =
+                reduce_4_rows_u8_to_f32(row_counts[0], row_counts[1], row_counts[2], row_counts[3]);
+            // SAFETY: `dst` is 4 aligned `f32`s.
+            unsafe {
+                vst1q_f32(dst.as_mut_ptr(), dists);
+            }
+        }
+        hamming_batch_words_fixed::<D, WORDS>(from, to_rem, out_rem);
     }
 
     lance_core::target_kernel! {
@@ -196,6 +405,9 @@ mod aarch64 {
         #[inline]
         pub(super) fn hamming_neon(x: &[u8], y: &[u8]) -> f32 {
             let n = x.len().min(y.len());
+            if n < 16 {
+                return hamming_tail_u32(&x[..n], &y[..n]) as f32;
+            }
             let (mut x, mut y) = (&x[..n], &y[..n]);
             let mut total = 0;
             // A plain loop rather than `chunks().zip()`, whose fold LLVM
@@ -235,12 +447,11 @@ mod aarch64 {
             }
             vaddlvq_u16(acc)
         };
-        let tail = x_tail
-            .iter()
-            .zip(y_tail)
-            .map(|(&a, &b)| (a ^ b).count_ones())
-            .sum::<u32>();
-        sum + tail
+        if x_tail.is_empty() {
+            sum
+        } else {
+            sum + hamming_tail_u32(x_tail, y_tail)
+        }
     }
 }
 
@@ -607,7 +818,10 @@ lance_core::target_kernel! {
 mod x86 {
     use std::arch::x86_64::*;
 
-    use super::{HammingBatchU64Kernel, HammingKernel, hamming_rows, hamming_words};
+    use super::{
+        HammingBatchU64Kernel, HammingKernel, hamming_batch_4_portable, hamming_batch_8_portable,
+        hamming_batch_words_fixed, hamming_rows, hamming_words,
+    };
     use crate::distance::BatchKernel;
 
     lance_core::target_kernel! {
@@ -620,6 +834,167 @@ mod x86 {
         }
     }
 
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn avx2_nibble_lut() -> (__m256i, __m256i) {
+        let lookup = _mm256_setr_epi8(
+            0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2,
+            3, 3, 4,
+        );
+        let low_mask = _mm256_set1_epi8(0x0f);
+        (lookup, low_mask)
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn avx2_popcnt_bytes(v: __m256i, lookup: __m256i, low_mask: __m256i) -> __m256i {
+        let lo = _mm256_and_si256(v, low_mask);
+        let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), low_mask);
+        _mm256_add_epi8(
+            _mm256_shuffle_epi8(lookup, lo),
+            _mm256_shuffle_epi8(lookup, hi),
+        )
+    }
+
+    /// Sums 4 small `u64` lanes produced by `_mm256_sad_epu8` into one `f32`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn avx2_hsum_sad(sad: __m256i) -> f32 {
+        let sum128 = _mm_add_epi32(
+            _mm256_castsi256_si128(sad),
+            _mm256_extracti128_si256::<1>(sad),
+        );
+        let total = _mm_add_epi32(sum128, _mm_srli_si128::<8>(sum128));
+        _mm_cvtsi128_si32(total) as f32
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn hamming_batch_4_avx2(from: &[u8; 4], to: &[u8], output: &mut [f32]) {
+        let n = output.len().min(to.len() / 4);
+        let (to_8, to_rem) = to[..n * 4].as_chunks::<32>();
+        let (out_8, out_rem) = output[..n].as_chunks_mut::<8>();
+        let (lookup, low_mask) = avx2_nibble_lut();
+        let q_vec = _mm256_set1_epi32(u32::from_ne_bytes(*from) as i32);
+        let ones_8 = _mm256_set1_epi8(1);
+        let ones_16 = _mm256_set1_epi16(1);
+
+        for (rows, dst) in to_8.iter().zip(out_8) {
+            // SAFETY: `rows` is 32 bytes for unaligned load.
+            let v = unsafe { _mm256_loadu_si256(rows.as_ptr() as *const __m256i) };
+            let b = avx2_popcnt_bytes(_mm256_xor_si256(q_vec, v), lookup, low_mask);
+            // Each byte is in 0..=8: `maddubs` sums byte pairs into i16 (<= 16),
+            // and `madd` sums i16 pairs into 8 row totals in i32 (<= 32).
+            let s32 = _mm256_madd_epi16(_mm256_maddubs_epi16(b, ones_8), ones_16);
+            // SAFETY: `dst` is 8 contiguous `f32`s.
+            unsafe {
+                _mm256_storeu_ps(dst.as_mut_ptr(), _mm256_cvtepi32_ps(s32));
+            }
+        }
+        hamming_batch_4_portable(from, to_rem, out_rem);
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn hamming_batch_8_avx2(from: &[u8; 8], to: &[u8], output: &mut [f32]) {
+        let n = output.len().min(to.len() / 8);
+        let (to_4, to_rem) = to[..n * 8].as_chunks::<32>();
+        let (out_4, out_rem) = output[..n].as_chunks_mut::<4>();
+        let (lookup, low_mask) = avx2_nibble_lut();
+        let q_vec = _mm256_set1_epi64x(u64::from_ne_bytes(*from) as i64);
+        let zero = _mm256_setzero_si256();
+
+        for (rows, dst) in to_4.iter().zip(out_4) {
+            // SAFETY: `rows` is 32 bytes for unaligned load.
+            let v = unsafe { _mm256_loadu_si256(rows.as_ptr() as *const __m256i) };
+            let sad = _mm256_sad_epu8(
+                avx2_popcnt_bytes(_mm256_xor_si256(q_vec, v), lookup, low_mask),
+                zero,
+            );
+            dst[0] = _mm256_extract_epi32::<0>(sad) as f32;
+            dst[1] = _mm256_extract_epi32::<2>(sad) as f32;
+            dst[2] = _mm256_extract_epi32::<4>(sad) as f32;
+            dst[3] = _mm256_extract_epi32::<6>(sad) as f32;
+        }
+        hamming_batch_8_portable(from, to_rem, out_rem);
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn hamming_batch_16_avx2(from: &[u8; 16], to: &[u8], output: &mut [f32]) {
+        let n = output.len().min(to.len() / 16);
+        let (to_2, to_rem) = to[..n * 16].as_chunks::<32>();
+        let (out_2, out_rem) = output[..n].as_chunks_mut::<2>();
+        let (lookup, low_mask) = avx2_nibble_lut();
+        // SAFETY: `from` is 16 bytes for unaligned 128-bit load.
+        let q_vec = _mm256_broadcastsi128_si256(unsafe {
+            _mm_loadu_si128(from.as_ptr() as *const __m128i)
+        });
+        let zero = _mm256_setzero_si256();
+
+        for (rows, dst) in to_2.iter().zip(out_2) {
+            // SAFETY: `rows` is 32 bytes for unaligned load.
+            let v = unsafe { _mm256_loadu_si256(rows.as_ptr() as *const __m256i) };
+            let sad = _mm256_sad_epu8(
+                avx2_popcnt_bytes(_mm256_xor_si256(q_vec, v), lookup, low_mask),
+                zero,
+            );
+            let lo = _mm256_castsi256_si128(sad);
+            let hi = _mm256_extracti128_si256::<1>(sad);
+            dst[0] = _mm_cvtsi128_si32(_mm_add_epi32(lo, _mm_srli_si128::<8>(lo))) as f32;
+            dst[1] = _mm_cvtsi128_si32(_mm_add_epi32(hi, _mm_srli_si128::<8>(hi))) as f32;
+        }
+        hamming_batch_words_fixed::<16, 2>(from, to_rem, out_rem);
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn hamming_batch_32_avx2(from: &[u8; 32], to: &[u8], output: &mut [f32]) {
+        let (rows, _) = to.as_chunks::<32>();
+        let (lookup, low_mask) = avx2_nibble_lut();
+        // SAFETY: `from` is 32 bytes for unaligned load.
+        let q_vec = unsafe { _mm256_loadu_si256(from.as_ptr() as *const __m256i) };
+        let zero = _mm256_setzero_si256();
+
+        for (dst, row) in output.iter_mut().zip(rows) {
+            // SAFETY: `row` is 32 bytes for unaligned load.
+            let v = unsafe { _mm256_loadu_si256(row.as_ptr() as *const __m256i) };
+            let b = avx2_popcnt_bytes(_mm256_xor_si256(q_vec, v), lookup, low_mask);
+            *dst = avx2_hsum_sad(_mm256_sad_epu8(b, zero));
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn hamming_batch_64_avx2(from: &[u8; 64], to: &[u8], output: &mut [f32]) {
+        let (rows, _) = to.as_chunks::<64>();
+        let (lookup, low_mask) = avx2_nibble_lut();
+        // SAFETY: `from` is 64 bytes for two unaligned 32-byte loads.
+        let (q0, q1) = unsafe {
+            let ptr = from.as_ptr();
+            (
+                _mm256_loadu_si256(ptr as *const __m256i),
+                _mm256_loadu_si256(ptr.add(32) as *const __m256i),
+            )
+        };
+        let zero = _mm256_setzero_si256();
+
+        for (dst, row) in output.iter_mut().zip(rows) {
+            // SAFETY: `row` is 64 bytes for two unaligned 32-byte loads.
+            let (v0, v1) = unsafe {
+                let ptr = row.as_ptr();
+                (
+                    _mm256_loadu_si256(ptr as *const __m256i),
+                    _mm256_loadu_si256(ptr.add(32) as *const __m256i),
+                )
+            };
+            let b0 = avx2_popcnt_bytes(_mm256_xor_si256(q0, v0), lookup, low_mask);
+            let b1 = avx2_popcnt_bytes(_mm256_xor_si256(q1, v1), lookup, low_mask);
+            // Each byte is at most 8 + 8 = 16 <= 255 before summing with `sad_epu8`.
+            *dst = avx2_hsum_sad(_mm256_sad_epu8(_mm256_add_epi8(b0, b1), zero));
+        }
+    }
+
     lance_core::target_kernel! {
         #[target_features("avx2")]
         #[candidate(pub(super) HAMMING_BATCH_AVX2: BatchKernel<u8>)]
@@ -629,20 +1004,156 @@ mod x86 {
             dimension: usize,
             output: &mut [f32],
         ) {
+            dispatch_small_batch!(from, to, dimension, output;
+                4 => hamming_batch_4_avx2,
+                8 => hamming_batch_8_avx2,
+                16 => hamming_batch_16_avx2,
+                32 => hamming_batch_32_avx2,
+                48 => hamming_batch_words_fixed::<48, 6>,
+                64 => hamming_batch_64_avx2,
+            );
             hamming_rows(from, to, dimension, output, hamming_words);
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    #[inline]
+    fn hsum_i32x4(v: __m128i) -> f32 {
+        let s = _mm_add_epi32(v, _mm_srli_si128::<8>(v));
+        let total = _mm_add_epi32(s, _mm_srli_si128::<4>(s));
+        _mm_cvtsi128_si32(total) as f32
+    }
+
+    #[target_feature(enable = "avx512f", enable = "avx512vpopcntdq")]
+    #[inline]
+    fn hamming_batch_4_avx512(from: &[u8; 4], to: &[u8], output: &mut [f32]) {
+        let n = output.len().min(to.len() / 4);
+        let (to_16, to_rem) = to[..n * 4].as_chunks::<64>();
+        let (out_16, out_rem) = output[..n].as_chunks_mut::<16>();
+        let q_vec = _mm512_set1_epi32(u32::from_ne_bytes(*from) as i32);
+
+        for (rows, dst) in to_16.iter().zip(out_16) {
+            // SAFETY: `rows` is 64 bytes for unaligned load.
+            let v = unsafe { _mm512_loadu_si512(rows.as_ptr() as *const __m512i) };
+            let pop = _mm512_popcnt_epi32(_mm512_xor_si512(q_vec, v));
+            // SAFETY: `dst` is 16 contiguous `f32`s.
+            unsafe {
+                _mm512_storeu_ps(dst.as_mut_ptr(), _mm512_cvtepi32_ps(pop));
+            }
+        }
+        hamming_batch_4_portable(from, to_rem, out_rem);
+    }
+
+    #[target_feature(enable = "avx512f", enable = "avx512vpopcntdq")]
+    #[inline]
+    fn hamming_batch_8_avx512(from: &[u8; 8], to: &[u8], output: &mut [f32]) {
+        let n = output.len().min(to.len() / 8);
+        let (to_8, to_rem) = to[..n * 8].as_chunks::<64>();
+        let (out_8, out_rem) = output[..n].as_chunks_mut::<8>();
+        let q_vec = _mm512_set1_epi64(u64::from_ne_bytes(*from) as i64);
+
+        for (rows, dst) in to_8.iter().zip(out_8) {
+            // SAFETY: `rows` is 64 bytes for unaligned load.
+            let v = unsafe { _mm512_loadu_si512(rows.as_ptr() as *const __m512i) };
+            let pop32 = _mm512_cvtepi64_epi32(_mm512_popcnt_epi64(_mm512_xor_si512(q_vec, v)));
+            // SAFETY: `dst` is 8 contiguous `f32`s.
+            unsafe {
+                _mm256_storeu_ps(dst.as_mut_ptr(), _mm256_cvtepi32_ps(pop32));
+            }
+        }
+        hamming_batch_8_portable(from, to_rem, out_rem);
+    }
+
+    #[target_feature(enable = "avx512f", enable = "avx512vpopcntdq")]
+    #[inline]
+    fn hamming_batch_16_avx512(from: &[u8; 16], to: &[u8], output: &mut [f32]) {
+        let n = output.len().min(to.len() / 16);
+        let (to_4, to_rem) = to[..n * 16].as_chunks::<64>();
+        let (out_4, out_rem) = output[..n].as_chunks_mut::<4>();
+        // SAFETY: `from` is 16 bytes for unaligned 128-bit load.
+        let q_vec =
+            _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(from.as_ptr() as *const __m128i) });
+
+        for (rows, dst) in to_4.iter().zip(out_4) {
+            // SAFETY: `rows` is 64 bytes for unaligned load.
+            let v = unsafe { _mm512_loadu_si512(rows.as_ptr() as *const __m512i) };
+            let pop32 = _mm512_cvtepi64_epi32(_mm512_popcnt_epi64(_mm512_xor_si512(q_vec, v)));
+            // `lo` holds [r0_lo, r0_hi, r1_lo, r1_hi]; `hi` holds [r2_lo, r2_hi, r3_lo, r3_hi].
+            let lo = _mm_castsi128_ps(_mm256_castsi256_si128(pop32));
+            let hi = _mm_castsi128_ps(_mm256_extracti128_si256::<1>(pop32));
+            let evens = _mm_castps_si128(_mm_shuffle_ps(lo, hi, 0b10_00_10_00));
+            let odds = _mm_castps_si128(_mm_shuffle_ps(lo, hi, 0b11_01_11_01));
+            // SAFETY: `dst` is 4 contiguous `f32`s.
+            unsafe {
+                _mm_storeu_ps(
+                    dst.as_mut_ptr(),
+                    _mm_cvtepi32_ps(_mm_add_epi32(evens, odds)),
+                );
+            }
+        }
+        hamming_batch_words_fixed::<16, 2>(from, to_rem, out_rem);
+    }
+
+    #[target_feature(enable = "avx512f", enable = "avx512vpopcntdq")]
+    #[inline]
+    fn hamming_batch_32_avx512(from: &[u8; 32], to: &[u8], output: &mut [f32]) {
+        let n = output.len().min(to.len() / 32);
+        let (to_2, to_rem) = to[..n * 32].as_chunks::<64>();
+        let (out_2, out_rem) = output[..n].as_chunks_mut::<2>();
+        let (q_chunks, _) = from.as_chunks::<8>();
+        let q0 = u64::from_ne_bytes(q_chunks[0]) as i64;
+        let q1 = u64::from_ne_bytes(q_chunks[1]) as i64;
+        let q2 = u64::from_ne_bytes(q_chunks[2]) as i64;
+        let q3 = u64::from_ne_bytes(q_chunks[3]) as i64;
+        let q_vec = _mm512_set_epi64(q3, q2, q1, q0, q3, q2, q1, q0);
+
+        for (rows, dst) in to_2.iter().zip(out_2) {
+            // SAFETY: `rows` is 64 bytes for unaligned load.
+            let v = unsafe { _mm512_loadu_si512(rows.as_ptr() as *const __m512i) };
+            let pop32 = _mm512_cvtepi64_epi32(_mm512_popcnt_epi64(_mm512_xor_si512(q_vec, v)));
+            dst[0] = hsum_i32x4(_mm256_castsi256_si128(pop32));
+            dst[1] = hsum_i32x4(_mm256_extracti128_si256::<1>(pop32));
+        }
+        hamming_batch_words_fixed::<32, 4>(from, to_rem, out_rem);
+    }
+
+    #[target_feature(enable = "avx512f", enable = "avx512vpopcntdq")]
+    #[inline]
+    fn hamming_batch_64_avx512(from: &[u8; 64], to: &[u8], output: &mut [f32]) {
+        let (rows, _) = to.as_chunks::<64>();
+        // SAFETY: `from` is 64 bytes for unaligned load.
+        let q_vec = unsafe { _mm512_loadu_si512(from.as_ptr() as *const __m512i) };
+
+        for (dst, row) in output.iter_mut().zip(rows) {
+            // SAFETY: `row` is 64 bytes for unaligned load.
+            let v = unsafe { _mm512_loadu_si512(row.as_ptr() as *const __m512i) };
+            let pop32 = _mm512_cvtepi64_epi32(_mm512_popcnt_epi64(_mm512_xor_si512(q_vec, v)));
+            let sum128 = _mm_add_epi32(
+                _mm256_castsi256_si128(pop32),
+                _mm256_extracti128_si256::<1>(pop32),
+            );
+            *dst = hsum_i32x4(sum128);
         }
     }
 
     lance_core::target_kernel! {
         #[target_features("avx512f", "avx512vpopcntdq")]
         #[candidate(pub(super) HAMMING_BATCH_AVX512: BatchKernel<u8>)]
-        /// `vpopcntq` over 64-byte vectors, generated by LLVM.
+        /// `vpopcntd`/`vpopcntq` over 64-byte vectors.
         pub(super) fn hamming_into_avx512(
             from: &[u8],
             to: &[u8],
             dimension: usize,
             output: &mut [f32],
         ) {
+            dispatch_small_batch!(from, to, dimension, output;
+                4 => hamming_batch_4_avx512,
+                8 => hamming_batch_8_avx512,
+                16 => hamming_batch_16_avx512,
+                32 => hamming_batch_32_avx512,
+                48 => hamming_batch_words_fixed::<48, 6>,
+                64 => hamming_batch_64_avx512,
+            );
             hamming_rows(from, to, dimension, output, hamming_words);
         }
     }
@@ -1378,46 +1889,125 @@ mod tests {
 
     #[rstest]
     #[case::one(1)]
+    #[case::four(4)]
     #[case::eight(8)]
+    #[case::twelve(12)]
     #[case::sixteen(16)]
+    #[case::twenty_four(24)]
     #[case::thirty_one(31)]
+    #[case::thirty_two(32)]
+    #[case::forty_eight(48)]
     #[case::sixty_four(64)]
     #[case::two_hundred(200)]
     fn test_hamming_batch_kernels_match_reference(#[case] dimension: usize) {
-        const NUM_VECTORS: usize = 5;
-        let random: Vec<u8> = (0..(NUM_VECTORS + 1) * dimension)
-            .map(|i| ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8)
-            .collect();
-        let zeros = vec![0; dimension];
-        let ones = vec![u8::MAX; NUM_VECTORS * dimension];
-        let inputs = [
-            ("random", &random[..dimension], &random[dimension..]),
-            ("all bits differ", &zeros[..], &ones[..]),
-        ];
-        for (pattern, query, vectors) in inputs {
-            let want: Vec<f32> = vectors
-                .chunks_exact(dimension)
-                .map(|vector| hamming_scalar(query, vector))
+        // Cover representative SIMD block boundaries and tail lengths (including
+        // 0..=8 residues and multi-block lengths up to 33).
+        for num_vectors in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 33] {
+            let random: Vec<u8> = (0..(num_vectors + 1) * dimension + 1)
+                .map(|i| ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8)
                 .collect();
-            for candidate in HAMMING_BATCH.candidates() {
-                let Some(kernel) = candidate.kernel() else {
+            let zeros = vec![0; dimension];
+            let ones = vec![u8::MAX; num_vectors * dimension];
+            let alt_q = vec![0xAA; dimension];
+            let alt_v = vec![0x55; num_vectors * dimension];
+            let inputs = [
+                (
+                    "random",
+                    &random[..dimension],
+                    &random[dimension..(num_vectors + 1) * dimension],
+                ),
+                (
+                    "unaligned",
+                    &random[1..1 + dimension],
+                    &random[1 + dimension..1 + (num_vectors + 1) * dimension],
+                ),
+                ("all bits differ", &zeros[..], &ones[..]),
+                ("identical", &ones[..dimension.min(ones.len())], &ones[..]),
+                ("alternating", &alt_q[..], &alt_v[..]),
+            ];
+            for (pattern, query, vectors) in inputs {
+                if query.len() != dimension {
                     continue;
-                };
-                let mut got = vec![f32::NAN; NUM_VECTORS];
-                kernel.call(query, vectors, dimension, &mut got);
+                }
+                let want: Vec<f32> = vectors
+                    .chunks_exact(dimension)
+                    .map(|vector| hamming_scalar(query, vector))
+                    .collect();
+                for candidate in HAMMING_BATCH.candidates() {
+                    let Some(kernel) = candidate.kernel() else {
+                        continue;
+                    };
+                    let mut got = vec![f32::NAN; num_vectors];
+                    kernel.call(query, vectors, dimension, &mut got);
+                    assert_eq!(
+                        got,
+                        want,
+                        "{} [{pattern}] dimension={dimension} num_vectors={num_vectors}",
+                        candidate.name()
+                    );
+                }
+                let mut got = vec![f32::NAN; num_vectors];
+                hamming_distance_batch_into(query, vectors, dimension, &mut got);
                 assert_eq!(
-                    got,
-                    want,
-                    "{} [{pattern}] dimension={dimension}",
-                    candidate.name()
+                    got, want,
+                    "hamming_distance_batch_into [{pattern}] dimension={dimension} num_vectors={num_vectors}"
                 );
             }
-            let mut got = vec![f32::NAN; NUM_VECTORS];
-            hamming_distance_batch_into(query, vectors, dimension, &mut got);
-            assert_eq!(
-                got, want,
-                "hamming_distance_batch_into [{pattern}] dimension={dimension}"
-            );
+        }
+    }
+
+    /// The `HAMMING_BATCH` candidates are safe functions, so mismatched slice
+    /// lengths that `hamming_distance_batch_into` would reject must stay in
+    /// bounds and never overwrite guard slots past `min(output, to / dim)`.
+    #[test]
+    fn test_hamming_batch_kernels_stay_in_bounds() {
+        const GUARD: f32 = -12345.0;
+        const GUARD_SLOTS: usize = 16;
+
+        for dimension in [2, 3, 4, 7, 8, 12, 15, 16, 24, 32, 48, 64, 65, 128] {
+            let cases = [
+                (dimension, 17, 0, 5),
+                (dimension, 17, 0, 1),
+                (dimension, 17, 0, 0),
+                (dimension, 5, 0, 17),
+                (dimension, 9, dimension - 1, 12),
+                (dimension - 1, 9, 0, 9),
+                (dimension + 3, 9, 0, 9),
+            ];
+            for (query_len, num_vectors, trailing_bytes, num_slots) in cases {
+                let query: Vec<u8> = (0..query_len).map(|i| (i as u8).wrapping_mul(37)).collect();
+                let vectors: Vec<u8> = (0..num_vectors * dimension + trailing_bytes)
+                    .map(|i| (i as u8).wrapping_mul(73).wrapping_add(11))
+                    .collect();
+                let written = num_vectors.min(num_slots);
+                let want: Vec<f32> = vectors
+                    .chunks_exact(dimension)
+                    .take(written)
+                    .map(|vector| hamming_scalar(&query, vector))
+                    .collect();
+
+                for candidate in HAMMING_BATCH.candidates() {
+                    let Some(kernel) = candidate.kernel() else {
+                        continue;
+                    };
+                    let mut results = vec![GUARD; num_slots + GUARD_SLOTS];
+                    kernel.call(&query, &vectors, dimension, &mut results[..num_slots]);
+                    assert_eq!(
+                        &results[..written],
+                        &want[..],
+                        "{} dim={dimension} qlen={query_len} vecs={num_vectors} slots={num_slots}",
+                        candidate.name()
+                    );
+                    for (slot, &val) in results.iter().enumerate().skip(written) {
+                        assert_eq!(
+                            val,
+                            GUARD,
+                            "{} dim={dimension} wrote past written={written} at slot={slot}",
+                            candidate.name()
+                        );
+                    }
+                }
+            }
         }
     }
 
