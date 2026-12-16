@@ -402,6 +402,24 @@ def test_value_to_sql_keeps_nanoseconds(tmp_path):
     ]
 
 
+def test_update_dictionary_time_keeps_nanoseconds(tmp_path):
+    time_type = pa.time64("ns")
+    nanoseconds = 34_200_000_000_250
+    values = pa.DictionaryArray.from_arrays(
+        [0, None], pa.array([nanoseconds], type=time_type)
+    )
+    table = lancedb.connect(tmp_path).create_table(
+        "times",
+        pa.table({"id": [1, 2], "starts": pa.array([0, 0], type=time_type)}),
+    )
+
+    table.update(where="id = 1", values={"starts": values[0]})
+    table.update(where="id = 2", values={"starts": values[1]})
+
+    updated = table.to_arrow().sort_by("id")
+    assert updated["starts"].cast(pa.int64()).to_pylist() == [nanoseconds, None]
+
+
 def test_value_to_sql_keeps_duration_units():
     for unit, sql_unit in [("s", "Second"), ("ms", "Millisecond")]:
         assert (
