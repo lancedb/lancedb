@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+from typing import Any, cast
+
 import lancedb
 import numpy as np
+import pyarrow as pa
+import pytest
 from lancedb.embeddings import get_registry
 from lancedb.embeddings.sentence_transformers import SentenceTransformerEmbeddings
 from lancedb.pydantic import LanceModel, Vector
@@ -91,3 +95,76 @@ def test_older_sentence_transformers_encode_as_before(monkeypatch):
     func.compute_source_embeddings(["a passage"])
 
     assert model.encoded == ["a question", "a passage"]
+
+
+def test_ndims_encodes_single_string_not_characters(monkeypatch):
+    model = FakeSentenceTransformer()
+    use_model(monkeypatch, model)
+    func = get_registry().get("sentence-transformers").create(name="org/model")
+
+    assert func.ndims() == 2
+    assert model.encoded == [DOCUMENT_PROMPT + "foo"]
+
+
+def test_generate_embeddings_single_string_and_empty_string(monkeypatch):
+    model = FakeSentenceTransformer()
+    use_model(monkeypatch, model)
+    func = get_registry().get("sentence-transformers").create(name="org/model")
+    assert isinstance(func, SentenceTransformerEmbeddings)
+    embedder = cast(Any, func)
+
+    hello_embeddings = embedder.generate_embeddings("hello")
+    assert hello_embeddings == [[float(len(DOCUMENT_PROMPT + "hello")), 1.0]]
+
+    empty_embeddings = embedder.generate_embeddings("")
+    assert empty_embeddings == [[float(len(DOCUMENT_PROMPT)), 1.0]]
+
+    assert model.encoded == [DOCUMENT_PROMPT + "hello", DOCUMENT_PROMPT]
+
+
+@pytest.mark.parametrize(
+    "texts",
+    [
+        ["alpha", "beta"],
+        np.array(["alpha", "beta"]),
+        pa.array(["alpha", "beta"]),
+        pa.chunked_array([["alpha"], ["beta"]]),
+    ],
+)
+def test_generate_embeddings_list_and_array_inputs(monkeypatch, texts):
+    model = FakeSentenceTransformer()
+    use_model(monkeypatch, model)
+    func = get_registry().get("sentence-transformers").create(name="org/model")
+    assert isinstance(func, SentenceTransformerEmbeddings)
+    embedder = cast(Any, func)
+
+    embeddings = embedder.generate_embeddings(texts)
+
+    assert embeddings == [
+        [float(len(DOCUMENT_PROMPT + "alpha")), 1.0],
+        [float(len(DOCUMENT_PROMPT + "beta")), 1.0],
+    ]
+    assert model.encoded == [
+        DOCUMENT_PROMPT + "alpha",
+        DOCUMENT_PROMPT + "beta",
+    ]
+
+
+@pytest.mark.parametrize(
+    "texts",
+    [
+        [],
+        np.array([], dtype=str),
+        pa.array([], type=pa.string()),
+        pa.chunked_array([], type=pa.string()),
+    ],
+)
+def test_generate_embeddings_empty_collections(monkeypatch, texts):
+    model = FakeSentenceTransformer()
+    use_model(monkeypatch, model)
+    func = get_registry().get("sentence-transformers").create(name="org/model")
+    assert isinstance(func, SentenceTransformerEmbeddings)
+    embedder = cast(Any, func)
+
+    assert embedder.generate_embeddings(texts) == []
+    assert model.encoded == []
