@@ -94,11 +94,15 @@ def _with_pk_columns(columns, pk_columns: List[str]):
     from the output again so an injected key never reaches a caller who did not
     select it.
     """
-    if not columns:
+    if columns is None:
         # Every non-system column, the key among them.
         return columns, []
     # `PyQueryRequest.select` reports a dynamic projection as (name, sql) pairs.
-    if isinstance(columns, (list, tuple)) and isinstance(columns[0], (list, tuple)):
+    if (
+        isinstance(columns, (list, tuple))
+        and columns
+        and isinstance(columns[0], (list, tuple))
+    ):
         columns = dict(columns)
     missing = [c for c in pk_columns if c not in columns]
     if isinstance(columns, dict):

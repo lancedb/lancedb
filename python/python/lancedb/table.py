@@ -11715,7 +11715,7 @@ class AsyncTable:
             async_query = async_query.page_token(query.page_token)
         if query.max_results is not None:
             async_query = async_query.max_results(query.max_results)
-        if query.columns:
+        if query.columns is not None:
             columns = query.columns
             if isinstance(columns, list) and columns and isinstance(columns[0], tuple):
                 columns = dict(columns)

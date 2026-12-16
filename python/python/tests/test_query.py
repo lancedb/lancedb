@@ -7108,3 +7108,62 @@ def test_use_scalar_index_false_with_fast_search_includes_unindexed_rows():
     assert query().to_arrow().num_rows == 50
     assert query().use_scalar_index(False).to_arrow().num_rows == 150
     assert table.search().where("id >= 50").to_arrow().num_rows == 150
+
+
+@pytest.mark.parametrize("empty_projection", [[], {}])
+def test_sync_empty_select_projection(tmp_path, empty_projection):
+    from lancedb._wal_hybrid import _with_pk_columns
+    from lancedb.rerankers import LinearCombinationReranker
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "items",
+        [
+            {"id": 1, "text": "hello world", "vector": [1.0, 0.0]},
+            {"id": 2, "text": "foo bar", "vector": [0.0, 1.0]},
+        ],
+    )
+    table.create_index("text", config=FTS())
+
+    plain = table.search().select(empty_projection).to_arrow()
+    assert plain.column_names == []
+    assert plain.num_rows == 2
+    assert table.search().select(empty_projection).output_schema().names == []
+
+    plain_with_rowid = (
+        table.search().select(empty_projection).with_row_id(True).to_arrow()
+    )
+    assert plain_with_rowid.column_names == ["_rowid"]
+    assert plain_with_rowid.num_rows == 2
+
+    vec = table.search([1.0, 0.0]).select(empty_projection).to_arrow()
+    assert vec.column_names == ["_distance"]
+    assert vec.num_rows == 2
+
+    fts = table.search("hello", query_type="fts").select(empty_projection).to_arrow()
+    assert fts.column_names == ["_score"]
+    assert fts.num_rows == 1
+
+    hybrid_rrf = (
+        table.search(query_type="hybrid")
+        .vector([1.0, 0.0])
+        .text("hello")
+        .select(empty_projection)
+        .to_arrow()
+    )
+    assert hybrid_rrf.column_names == ["_relevance_score"]
+    assert hybrid_rrf.num_rows >= 1
+
+    hybrid_linear = (
+        table.search(query_type="hybrid")
+        .vector([1.0, 0.0])
+        .text("hello")
+        .rerank(LinearCombinationReranker())
+        .select(empty_projection)
+        .to_arrow()
+    )
+    assert hybrid_linear.column_names == ["_relevance_score"]
+    assert hybrid_linear.num_rows >= 1
+
+    expected_proj = {"id": "id"} if isinstance(empty_projection, dict) else ["id"]
+    assert _with_pk_columns(empty_projection, ["id"]) == (expected_proj, ["id"])

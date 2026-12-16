@@ -5382,7 +5382,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             return None
 
         schema = pinned.schema
-        columns = self._columns or schema.names
+        columns = schema.names if self._columns is None else self._columns
         if (
             set(columns)
             & {
@@ -5544,7 +5544,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
     ) -> pa.Table:
         row_ids = ranked["_rowid"].to_pylist()
         take = self._table.take_row_ids(row_ids, with_row_id=True)
-        if self._columns:
+        if self._columns is not None:
             take.select(self._columns)
         if self._use_rte is False:
             take.use_rte(False)
@@ -6278,7 +6278,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
                 caller_requested_row_id=self._caller_requested_row_id,
             )
             columns = self._pk_fusion.inject(columns)
-        if columns:
+        if columns is not None:
             self._vector_query.select(columns)
             self._fts_query.select(columns)
         # An Expr has no truth value (it raises on bool()), so test for it
