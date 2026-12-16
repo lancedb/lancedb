@@ -5,6 +5,7 @@
 
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
 from lancedb.embeddings.utils import MissingApiKeyError
@@ -51,6 +52,14 @@ def _make_embeddings(env=None, **kwargs):
         None,
         {"embeddings": [[0.1, 0.2], [0.3, 0.4]]},
         ((0.1, 0.2), (0.3, 0.4)),
+        [[0.1, 0.2], None],
+        [[0.1, 0.2], []],
+        [[0.1, 0.2], (0.3, 0.4)],
+        [[0.1, 0.2], [0.3, "0.4"]],
+        [[0.1, 0.2], [0.3, True]],
+        [[0.1, 0.2], [0.3, np.timedelta64(1, "s")]],
+        [[0.1, 0.2], [0.3, np.nan]],
+        [[0.1, 0.2], [0.3, np.inf]],
     ],
 )
 def test_invalid_embed_documents_response_raises(method_name, bad_response):
@@ -59,7 +68,7 @@ def test_invalid_embed_documents_response_raises(method_name, bad_response):
     )
     mock_client.embed_documents.return_value = bad_response
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="watsonx"):
         getattr(func, method_name)(["first", "second"])
 
 
@@ -85,11 +94,11 @@ def test_compute_source_embeddings_passes_texts_by_keyword():
     func, _, _, mock_client = _make_embeddings(
         env={"WATSONX_API_KEY": "key", "WATSONX_PROJECT_ID": "proj"}
     )
-    mock_client.embed_documents.return_value = [[0.1, 0.2]]
+    mock_client.embed_documents.return_value = [[np.float32(0.5), np.int64(1)]]
 
     result = func.compute_source_embeddings(["hello"])
 
-    assert result == [[0.1, 0.2]]
+    assert result == [[0.5, 1]]
     mock_client.embed_documents.assert_called_once_with(texts=["hello"])
 
 

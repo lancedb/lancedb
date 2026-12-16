@@ -4,6 +4,8 @@
 
 import os
 from functools import cached_property
+from math import inf
+from numbers import Real
 from typing import List, Optional, Dict, Union
 
 from ..util import attempt_import_or_raise
@@ -151,6 +153,21 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
                 f"Expected {len(text_list)} embeddings from watsonx, "
                 f"got {len(embeddings)}."
             )
+        for i, embedding in enumerate(embeddings):
+            if (
+                not isinstance(embedding, list)
+                or not embedding
+                or not all(
+                    isinstance(value, Real)
+                    and not isinstance(value, (bool, np.timedelta64))
+                    and -inf < value < inf
+                    for value in embedding
+                )
+            ):
+                raise ValueError(
+                    f"Invalid watsonx response at embedding index {i}. "
+                    "Expected a non-empty list of finite numbers."
+                )
         return embeddings
 
     @cached_property
