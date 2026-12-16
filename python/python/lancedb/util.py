@@ -608,6 +608,12 @@ def _(value: pa.Scalar):
     return value_to_sql(value.as_py())
 
 
+@value_to_sql.register(pa.DictionaryScalar)
+def _(value: pa.DictionaryScalar):
+    # Decode to an Arrow scalar so the typed serializers keep its precision.
+    return value_to_sql(value.value if value.is_valid else None)
+
+
 @value_to_sql.register(pa.ListScalar)
 @value_to_sql.register(pa.LargeListScalar)
 @value_to_sql.register(pa.FixedSizeListScalar)
