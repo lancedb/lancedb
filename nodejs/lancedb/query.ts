@@ -1903,6 +1903,28 @@ function createEmbeddingCache() {
   };
 }
 
+function createPreparationDeadlineCheck(deadlineMs?: number): () => void {
+  return () => {
+    if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+      throw new LanceTimeoutError("Query timeout exceeded during preparation");
+    }
+  };
+}
+
+async function snapshotEmbeddingRoute(
+  table: NativeTable,
+  checkDeadline: () => void,
+): Promise<{ table: NativeTable; embeddingMetadata: string | undefined }> {
+  const snapshot = await table.querySnapshot();
+  checkDeadline();
+  const schema = tableFromIPC(await snapshot.schema()).schema;
+  checkDeadline();
+  return {
+    table: snapshot,
+    embeddingMetadata: schema.metadata.get("embedding_functions"),
+  };
+}
+
 export function createAutoQuery(
   table: NativeTable,
   query: string,
@@ -1912,34 +1934,14 @@ export function createAutoQuery(
     checkDeadline?: () => void,
   ) => Promise<QueryEmbedding>,
 ): AutoQuery {
-  type RouteSnapshot = {
-    table: NativeTable;
-    embeddingMetadata: string | undefined;
-  };
-
   const getCachedEmbedding = createEmbeddingCache();
-
-  const snapshotRoute = async (): Promise<RouteSnapshot> => {
-    const snapshot = await table.querySnapshot();
-    const schema = tableFromIPC(await snapshot.schema()).schema;
-    return {
-      table: snapshot,
-      embeddingMetadata: schema.metadata.get("embedding_functions"),
-    };
-  };
 
   const createInner = async (
     trackTotalHits: boolean,
     hasPageToken = false,
     deadlineMs?: number,
   ): Promise<NativeQuery | NativeVectorQuery> => {
-    const checkDeadline = () => {
-      if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
-        throw new LanceTimeoutError(
-          "Query timeout exceeded during preparation",
-        );
-      }
-    };
+    const checkDeadline = createPreparationDeadlineCheck(deadlineMs);
     if (trackTotalHits && !table.isNative()) {
       throw new UnsupportedMetadataError(
         "total_hits is unavailable on Enterprise tables",
@@ -1955,8 +1957,7 @@ export function createAutoQuery(
       inner.fullTextSearch({ query, columns });
       return inner;
     }
-    const route = await snapshotRoute();
-    checkDeadline();
+    const route = await snapshotEmbeddingRoute(table, checkDeadline);
     if (route.embeddingMetadata === undefined) {
       const inner = route.table.query();
       inner.fullTextSearch({ query, columns });
@@ -1987,26 +1988,33 @@ function unsupportedVectorMetadata(): UnsupportedMetadataError {
 /** @hidden */
 export function createEmbeddingQuery(
   table: NativeTable,
-  getEmbedding: (checkDeadline?: () => void) => Promise<QueryEmbedding>,
+  getEmbedding: (
+    metadata: string,
+    checkDeadline?: () => void,
+  ) => Promise<QueryEmbedding>,
+  fullTextQuery?: { query: string; columns: string[] | null },
 ): VectorQuery {
   const getCachedEmbedding = createEmbeddingCache();
   return new VectorQuery(
     async (_trackTotalHits, _hasPageToken, deadlineMs) => {
-      const checkDeadline = () => {
-        if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
-          throw new LanceTimeoutError(
-            "Query timeout exceeded during preparation",
-          );
-        }
-      };
+      const checkDeadline = createPreparationDeadlineCheck(deadlineMs);
       checkDeadline();
+      const route = await snapshotEmbeddingRoute(table, checkDeadline);
+      if (route.embeddingMetadata === undefined) {
+        throw new Error("No embedding functions are defined in the table");
+      }
+      const metadata = route.embeddingMetadata;
       const resolved = await getCachedEmbedding(
-        undefined,
+        metadata,
         deadlineMs,
-        (checkEntryDeadline) => getEmbedding(checkEntryDeadline),
+        (checkEntryDeadline) => getEmbedding(metadata, checkEntryDeadline),
       );
       checkDeadline();
-      return nearestToEmbedding(table.query(), resolved);
+      const inner = nearestToEmbedding(route.table.query(), resolved);
+      if (fullTextQuery) {
+        inner.fullTextSearch(fullTextQuery);
+      }
+      return inner;
     },
     { table, withRowId: false },
   );
