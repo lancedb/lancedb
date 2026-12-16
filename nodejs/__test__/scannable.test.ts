@@ -150,11 +150,16 @@ describe("Scannable", () => {
         expect(scannable.rescannable).toBe(true);
       });
 
-      test("custom Iterable returning a fresh iterator passes", async () => {
+      test("closes a fresh sync probe without pulling a batch", async () => {
         const table = makeTable();
+        const close = jest.fn(() => ({
+          done: true as const,
+          value: undefined,
+        }));
+        const next = jest.fn();
         const replayable: Iterable<RecordBatch> = {
           [Symbol.iterator]() {
-            return table.batches[Symbol.iterator]();
+            return { next, return: close };
           },
         };
         const scannable = await Scannable.fromIterable(
@@ -163,6 +168,27 @@ describe("Scannable", () => {
           { rescannable: true },
         );
         expect(scannable.rescannable).toBe(true);
+        expect(close).toHaveBeenCalledTimes(1);
+        expect(next).not.toHaveBeenCalled();
+      });
+
+      test("awaits cleanup of a fresh async probe", async () => {
+        const failure = new Error("probe cleanup failed");
+        const replayable: AsyncIterable<RecordBatch> = {
+          [Symbol.asyncIterator]() {
+            return {
+              next: jest.fn(),
+              async return() {
+                throw failure;
+              },
+            };
+          },
+        };
+        await expect(
+          Scannable.fromIterable(makeTable().schema, replayable, {
+            rescannable: true,
+          }),
+        ).rejects.toBe(failure);
       });
 
       test("object with generator method passes (fresh generator each call)", async () => {
@@ -199,11 +225,13 @@ describe("Scannable", () => {
         function* generator(): Generator<RecordBatch> {
           for (const batch of table.batches) yield batch;
         }
+        const iter = generator();
         await expect(
-          Scannable.fromIterable(table.schema, generator(), {
+          Scannable.fromIterable(table.schema, iter, {
             rescannable: true,
           }),
         ).rejects.toThrow(/one-shot/);
+        expect(iter.next().value).toBe(table.batches[0]);
       });
 
       test("async generator throws", async () => {
@@ -211,11 +239,13 @@ describe("Scannable", () => {
         async function* generator(): AsyncGenerator<RecordBatch> {
           for (const batch of table.batches) yield batch;
         }
+        const iter = generator();
         await expect(
-          Scannable.fromIterable(table.schema, generator(), {
+          Scannable.fromIterable(table.schema, iter, {
             rescannable: true,
           }),
         ).rejects.toThrow(/one-shot/);
+        expect((await iter.next()).value).toBe(table.batches[0]);
       });
 
       test("empty generator throws (one-shot degenerate case)", async () => {
@@ -336,6 +366,39 @@ describe("Scannable", () => {
   });
 
   describe("fromFactory", () => {
+    test("closes an unfinished scan before starting its replacement", async () => {
+      const table = makeTable();
+      const events: string[] = [];
+      async function* batches() {
+        events.push("start");
+        try {
+          yield* table.batches;
+        } finally {
+          await Promise.resolve();
+          events.push("close");
+        }
+      }
+
+      // Drive the pull callback just as the native consumer would.
+      const native = jest.requireActual<typeof import("../lancedb/native.js")>(
+        "../lancedb/native.js",
+      );
+      const { NapiScannable } = native;
+      const nativeSpy = jest
+        .spyOn(native, "NapiScannable")
+        .mockImplementation((...args) => new NapiScannable(...args));
+      try {
+        await Scannable.fromFactory(table.schema, batches);
+        const getNextBatch = nativeSpy.mock.calls[0][3];
+        await getNextBatch(true);
+        await getNextBatch(true);
+        expect(events).toEqual(["start", "close", "start"]);
+        expect(await getNextBatch(false)).toBeNull();
+      } finally {
+        nativeSpy.mockRestore();
+      }
+    });
+
     test("defaults rescannable=true and does not invoke the factory eagerly", async () => {
       const table = makeTable();
       const factory = jest.fn(() => table.batches);
@@ -361,17 +424,30 @@ describe("Scannable", () => {
   });
 
   describe("validation", () => {
-    test("throws when numRows is negative", async () => {
-      await expect(
-        Scannable.fromFactory(makeTable().schema, () => [], { numRows: -1 }),
-      ).rejects.toThrow(/non-negative/);
-    });
+    test.each([-1, 3.5, Number.NaN, Number.MAX_SAFE_INTEGER + 2, 1e20])(
+      "rejects invalid numRows %s",
+      async (numRows) => {
+        const result = Scannable.fromFactory(makeTable().schema, () => [], {
+          numRows,
+        });
+        await expect(result).rejects.toThrow(TypeError);
+        await expect(result).rejects.toThrow(/non-negative.*integer/);
+      },
+    );
 
-    test("throws when numRows is not an integer", async () => {
-      await expect(
-        Scannable.fromFactory(makeTable().schema, () => [], { numRows: 3.5 }),
-      ).rejects.toThrow(/integer/);
-    });
+    test.each([0, Number.MAX_SAFE_INTEGER])(
+      "accepts numRows %s",
+      async (numRows) => {
+        const scannable = await Scannable.fromFactory(
+          makeTable().schema,
+          () => [],
+          {
+            numRows,
+          },
+        );
+        expect(scannable.numRows).toBe(numRows);
+      },
+    );
   });
 
   describe("native handle", () => {
