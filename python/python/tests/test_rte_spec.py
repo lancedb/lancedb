@@ -237,3 +237,23 @@ async def test_async_get_rte_spec(tmp_path):
     assert spec.maintained_indexes == [idx_name]
     await table.disable_rte()
     assert await table.get_rte_spec() is None
+
+
+def test_rte_spec_compaction_mode(tmp_path):
+    s = RTEWriteSpec.unsharded()
+    assert s.compaction_mode == "merge_insert"
+
+    s = s.with_writer_config_defaults({"durable_write": "false"})
+    s = s.with_compaction_mode("by_reference")
+    assert s.compaction_mode == "by_reference"
+    assert s.writer_config_defaults == {
+        "durable_write": "false",
+        "compaction_mode": "by_reference",
+    }
+    with pytest.raises(ValueError, match="unknown RTE compaction mode"):
+        s.with_compaction_mode("rewrite")
+
+    _db, table = _make_table(tmp_path)
+    table.set_unenforced_primary_key("id")
+    table.enable_rte(s)
+    assert table.get_rte_spec().compaction_mode == "by_reference"

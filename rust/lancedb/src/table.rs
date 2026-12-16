@@ -51,6 +51,7 @@ pub type TableOverrides = serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::format;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use crate::connection::{LayeredStorageOptionsProvider, NamespaceClientPushdownOperation};
@@ -348,6 +349,60 @@ impl<'a> From<&'a Expr> for Predicate<'a> {
 
 pub use self::merge::MergeResult;
 
+/// Key in [`RTEWriteSpec::writer_config_defaults`] recording the
+/// [`RteCompactionMode`].
+pub const RTE_COMPACTION_MODE_KEY: &str = "compaction_mode";
+
+/// How the RTE's SSTable compactor folds flushed SSTables into the table.
+///
+/// The mode is recorded in the MemWAL index's writer config defaults, so every
+/// compactor of the table reads the same choice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RteCompactionMode {
+    /// Rewrite the SSTable rows into new table data files with a keyed
+    /// `merge_insert`.
+    #[default]
+    MergeInsert,
+    /// Adopt each SSTable's data file into the table in place and hide
+    /// replaced rows with deletion vectors, without rewriting rows. Falls back
+    /// to [`Self::MergeInsert`] for a table this cannot handle, such as one
+    /// with stable row ids.
+    ByReference,
+}
+
+impl RteCompactionMode {
+    /// The value recorded under [`RTE_COMPACTION_MODE_KEY`].
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::MergeInsert => "merge_insert",
+            Self::ByReference => "by_reference",
+        }
+    }
+}
+
+impl std::fmt::Display for RteCompactionMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RteCompactionMode {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "merge_insert" => Ok(Self::MergeInsert),
+            "by_reference" => Ok(Self::ByReference),
+            _ => Err(Error::InvalidInput {
+                message: format!(
+                    "unknown RTE compaction mode {value:?}; expected \"merge_insert\" or \"by_reference\""
+                ),
+            }),
+        }
+    }
+}
+
 /// Specification enabling the realtime engine (RTE), which routes
 /// `merge_insert` through Lance's MemWAL LSM-style write path.
 ///
@@ -508,6 +563,45 @@ impl RTEWriteSpec {
             } => *writer_config_defaults = m,
         }
         self
+    }
+
+    /// Set how SSTables are compacted into the table, recorded under
+    /// [`RTE_COMPACTION_MODE_KEY`] in the writer config defaults. Call it after
+    /// [`Self::with_writer_config_defaults`], which replaces the whole map.
+    ///
+    /// ```
+    /// # use lancedb::table::{RTEWriteSpec, RteCompactionMode};
+    /// let spec = RTEWriteSpec::bucket("id", 16).with_compaction_mode(RteCompactionMode::ByReference);
+    /// assert_eq!(spec.compaction_mode().unwrap(), RteCompactionMode::ByReference);
+    /// ```
+    pub fn with_compaction_mode(mut self, mode: RteCompactionMode) -> Self {
+        let defaults = match &mut self {
+            Self::Bucket {
+                writer_config_defaults,
+                ..
+            }
+            | Self::Identity {
+                writer_config_defaults,
+                ..
+            }
+            | Self::Unsharded {
+                writer_config_defaults,
+                ..
+            } => writer_config_defaults,
+        };
+        defaults.insert(
+            RTE_COMPACTION_MODE_KEY.to_string(),
+            mode.as_str().to_string(),
+        );
+        self
+    }
+
+    /// The compaction mode this spec records; [`RteCompactionMode::MergeInsert`]
+    /// when it records none. Fails on an unknown recorded value.
+    pub fn compaction_mode(&self) -> Result<RteCompactionMode> {
+        self.writer_config_defaults()
+            .get(RTE_COMPACTION_MODE_KEY)
+            .map_or(Ok(RteCompactionMode::default()), |mode| mode.parse())
     }
 
     /// Borrow the list of index names this spec asks RTE to maintain, or
@@ -8848,6 +8942,49 @@ mod tests {
         let spec = RTEWriteSpec::unsharded();
         table.enable_rte(spec.clone()).await.unwrap();
         assert_eq!(table.get_rte_spec().await.unwrap(), Some(spec));
+        table.disable_rte().await.unwrap();
+
+        // The compaction mode round-trips through the writer config defaults.
+        let spec = RTEWriteSpec::unsharded()
+            .with_writer_config_defaults([("durable_write", "false")])
+            .with_compaction_mode(RteCompactionMode::ByReference);
+        table.enable_rte(spec.clone()).await.unwrap();
+        let installed = table.get_rte_spec().await.unwrap().unwrap();
+        assert_eq!(installed, spec);
+        assert_eq!(
+            installed.compaction_mode().unwrap(),
+            RteCompactionMode::ByReference
+        );
+        assert_eq!(
+            installed.writer_config_defaults()[RTE_COMPACTION_MODE_KEY],
+            "by_reference"
+        );
+        table.disable_rte().await.unwrap();
+
+        // An unknown mode is refused before anything is installed.
+        let error = table
+            .enable_rte(
+                RTEWriteSpec::unsharded()
+                    .with_writer_config_defaults([(RTE_COMPACTION_MODE_KEY, "rewrite")]),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert_eq!(table.get_rte_spec().await.unwrap(), None);
+    }
+
+    #[test]
+    fn test_rte_compaction_mode_defaults_to_merge_insert() {
+        assert_eq!(
+            RTEWriteSpec::bucket("id", 4).compaction_mode().unwrap(),
+            RteCompactionMode::MergeInsert
+        );
+        for mode in [
+            RteCompactionMode::MergeInsert,
+            RteCompactionMode::ByReference,
+        ] {
+            assert_eq!(mode.as_str().parse::<RteCompactionMode>().unwrap(), mode);
+        }
     }
 
     /// The maintained set defaults to every index on the table. A named index

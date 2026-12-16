@@ -76,6 +76,7 @@ const SHARD_NAMESPACE: Uuid = Uuid::from_u128(0x4c53_4d57_5249_5445_5f53_4841_52
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) async fn enable_rte(table: &NativeTable, spec: RTEWriteSpec) -> Result<()> {
     table.dataset.ensure_mutable()?;
+    spec.compaction_mode()?;
 
     {
         let dataset = table.dataset.get().await?;
