@@ -83,5 +83,6 @@ Pass these options to `create()` with either registry entry.
 | `name` | Varies by registry entry | Model ID to invoke. |
 | `region` | `"us-east-1"` | AWS Region where the model is available. |
 | `max_retries` | `7` | Maximum retries for each Bedrock request. Set to `0` to disable retries. |
+| `max_concurrency` | `1` | Bedrock requests in flight at once when you add data. Raise it to ingest faster if your Bedrock quota allows it. |
 
 If Bedrock returns a response without a non-empty vector of finite numbers, embedding generation fails and the rows are not added. This also applies with `on_bad_vectors="null"`. LanceDB checks for bad vectors after embedding generation completes.
