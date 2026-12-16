@@ -116,8 +116,10 @@ def wait_for_no_lancedb_threads(timeout=2.0):
 
 def test_reset_background_loop_releases_threads_and_reinitializes_lazily():
     code = (
-        _THREAD_HELPERS
-        + """
+        textwrap.dedent(_THREAD_HELPERS)
+        + "\n"
+        + textwrap.dedent(
+            """
         import asyncio
         import pyarrow as pa
         import lancedb
@@ -162,7 +164,7 @@ def test_reset_background_loop_releases_threads_and_reinitializes_lazily():
                         {"id": 2, "text": "goodbye world two"},
                     ]
                 )
-                rows = await atbl.search("hello world").limit(1).to_arrow()
+                rows = await (await atbl.search("hello world")).limit(1).to_arrow()
                 assert rows.num_rows == 1
             assert not adb.is_open()
 
@@ -215,16 +217,21 @@ def test_reset_background_loop_releases_threads_and_reinitializes_lazily():
         assert after_second_reset["bg"] == []
         assert after_second_reset["emb"] == []
         assert after_second_reset["tokio"] == []
+        print("WORKLOAD_COMPLETED")
         """
+        )
     )
     result = _run_in_subprocess(code)
     _assert_subprocess_ok(result)
+    assert "WORKLOAD_COMPLETED" in result.stdout
 
 
 def test_repeated_reset_cycles_sequential_and_concurrent():
     code = (
-        _THREAD_HELPERS
-        + """
+        textwrap.dedent(_THREAD_HELPERS)
+        + "\n"
+        + textwrap.dedent(
+            """
         import asyncio
         import threading
         import pyarrow as pa
@@ -265,7 +272,7 @@ def test_repeated_reset_cycles_sequential_and_concurrent():
                     atbl = await adb.create_table(f"aseq_{idx}", schema=schema)
                     await atbl.add([{"id": idx, "text": f"async row {idx} extra"}])
                     assert (
-                        await atbl.search("async row").limit(1).to_arrow()
+                        await (await atbl.search("async row")).limit(1).to_arrow()
                     ).num_rows == 1
 
             asyncio.run(async_step())
@@ -311,10 +318,13 @@ def test_repeated_reset_cycles_sequential_and_concurrent():
             assert snap["bg"] == []
             assert snap["emb"] == []
             assert snap["tokio"] == []
+        print("WORKLOAD_COMPLETED")
         """
+        )
     )
     result = _run_in_subprocess(code)
     _assert_subprocess_ok(result)
+    assert "WORKLOAD_COMPLETED" in result.stdout
 
 
 def test_reset_background_loop_from_inside_loop_raises_runtime_error():

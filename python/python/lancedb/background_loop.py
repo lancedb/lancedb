@@ -240,9 +240,11 @@ def reset_background_loop(timeout: float = 5.0) -> None:
     --------
     >>> import lancedb
     >>> from lancedb.background_loop import reset_background_loop
-    >>> db = lancedb.connect("memory://")
+    >>> with lancedb.connect("memory://") as db:
+    ...     pass
     >>> reset_background_loop()
-    >>> db2 = lancedb.connect("memory://")
+    >>> with lancedb.connect("memory://") as db2:
+    ...     pass
     """
     timeout = _validate_timeout(timeout)
     if _lancedb._is_runtime_thread():
