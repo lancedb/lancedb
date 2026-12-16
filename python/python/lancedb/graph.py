@@ -16,6 +16,7 @@ See ``DBConnection.create_property_graph``.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
@@ -151,7 +152,19 @@ def _endpoint_to_json(endpoint: Endpoint) -> Dict[str, Any]:
             "An edge's source and destination are Endpoint, "
             f"not {type(endpoint).__name__}"
         )
-    table, column = endpoint.references
+    references = endpoint.references
+    if isinstance(references, (str, bytes)):
+        raise TypeError("Endpoint.references must be an iterable of strings")
+    try:
+        table, column = references
+    except TypeError as exc:
+        raise TypeError("Endpoint.references must be an iterable of strings") from exc
+    except ValueError as exc:
+        raise ValueError(
+            "Endpoint.references must contain exactly two strings"
+        ) from exc
+    if not isinstance(table, str) or not isinstance(column, str):
+        raise TypeError("Endpoint.references must contain only strings")
     return {
         "column": endpoint.column,
         "references": {"table": table, "column": column},
@@ -198,11 +211,19 @@ class AsyncPropertyGraph:
         self,
         inner: "LanceDbConnection",
         name: str,
-        namespace_path: Optional[List[str]] = None,
+        namespace_path: Optional[Iterable[str]] = None,
     ):
         self._inner = inner
         self._name = name
-        self._namespace_path = list(namespace_path or [])
+        if isinstance(namespace_path, (str, bytes)):
+            raise TypeError("namespace_path must be an iterable of strings")
+        try:
+            path = [] if namespace_path is None else list(namespace_path)
+        except TypeError as exc:
+            raise TypeError("namespace_path must be an iterable of strings") from exc
+        if any(not isinstance(part, str) for part in path):
+            raise TypeError("namespace_path must contain only strings")
+        self._namespace_path = path
 
     def __repr__(self) -> str:
         return (
