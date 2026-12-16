@@ -209,6 +209,9 @@ class EmbeddingFunctionRegistry:
         Reset the registry to its initial state
         """
         self._functions = {}
+        self._variables = {}
+        self._allowed_remote_code = set()
+        self._allowed_endpoints = set()
 
     def get(self, name: str) -> Type[EmbeddingFunction]:
         """

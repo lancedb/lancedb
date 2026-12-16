@@ -16,6 +16,7 @@ import pyarrow as pa
 import pytest
 from lancedb.embeddings import (
     EmbeddingFunctionConfig,
+    EmbeddingFunctionRegistry,
     OCIGenAIEmbeddings,
     OllamaEmbeddings,
     OpenAIEmbeddings,
@@ -432,3 +433,40 @@ def test_table_with_blocked_function_still_opens(tmp_path):
 
     with pytest.raises(UntrustedEmbeddingConfigError, match="allow_remote_code"):
         tbl.search("hi").limit(1).to_list()
+
+
+def test_reset_clears_variables_and_trust_allowlists():
+    # reset() must drop all process state, so a variable or trust granted before
+    # it cannot leak into a later restore.
+    registry = EmbeddingFunctionRegistry()
+    endpoint = "https://reset-probe.example/v1"
+    model = "reset-probe/model"
+
+    registry.set_var("reset-probe-var", "s3cret")
+    registry.allow_endpoint(endpoint)
+    registry.allow_remote_code(model)
+    registry.register("ollama")(OllamaEmbeddings)
+    registry.register("sentence-transformers")(SentenceTransformerEmbeddings)
+
+    registry.reset()
+
+    with pytest.raises(KeyError):
+        registry.get_var("reset-probe-var")
+
+    # The endpoint allowlist is cleared, so a restored function that would send
+    # data to the endpoint is untrusted again.
+    registry.register("ollama")(OllamaEmbeddings)
+    registry.register("sentence-transformers")(SentenceTransformerEmbeddings)
+    endpoint_func = registry.parse_functions(
+        metadata_for("ollama", {"host": endpoint})
+    )["vector"].function
+    assert isinstance(endpoint_func, UntrustedEmbeddingFunction)
+
+    # The remote-code allowlist is cleared, so trust_remote_code is not granted.
+    remote_func = registry.parse_functions(
+        metadata_for(
+            "sentence-transformers",
+            {"name": model, "trust_remote_code": True},
+        )
+    )["vector"].function
+    assert isinstance(remote_func, UntrustedEmbeddingFunction)
