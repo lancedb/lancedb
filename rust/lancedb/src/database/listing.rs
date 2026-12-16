@@ -914,10 +914,11 @@ impl ListingDatabase {
                 };
 
                 let table_schema = table.schema().await?;
+                let data_schema = super::inherit_managed_blob_policy(data_schema, &table_schema);
                 // Lance doesn't store every Arrow detail (such as the name and nullability of a
                 // fixed-size list's child), so also accept a schema that it stores as this one.
-                let matches = table_schema.as_ref() == data_schema
-                    || lance::datatypes::Schema::try_from(data_schema)
+                let matches = table_schema.as_ref() == data_schema.as_ref()
+                    || lance::datatypes::Schema::try_from(data_schema.as_ref())
                         .is_ok_and(|schema| arrow_schema::Schema::from(&schema) == *table_schema);
 
                 if !matches {
