@@ -305,11 +305,17 @@ impl Shuffler {
                         FileReaderOptions::default(),
                     )
                     .await?;
+                    let num_rows = reader.num_rows();
+                    if num_rows == 0 {
+                        // An empty shuffle partition yields no rows; return an empty batch
+                        // directly rather than passing batch_size = 0 to read_stream.
+                        return Ok(RecordBatch::new_empty(read_schema));
+                    }
                     // Need to read the entire file in a single batch for in-memory shuffling
                     let batches = reader
                         .read_stream(
                             ReadBatchParams::RangeFull,
-                            reader.num_rows() as u32,
+                            u32::try_from(num_rows).unwrap_or(u32::MAX),
                             1,
                             FilterExpression::no_filter(),
                         )
