@@ -6246,13 +6246,12 @@ impl BaseTable for NativeTable {
         input: Arc<dyn datafusion_physical_plan::ExecutionPlan>,
         write_params: WriteParams,
     ) -> Result<Arc<dyn datafusion_physical_plan::ExecutionPlan>> {
-        let ds = self.dataset.get().await?;
+        let dataset = self.dataset.writable_dataset().await?;
         crate::materialized_view::ensure_not_a_view(
             &self.name,
-            &ds.schema().metadata,
+            &dataset.schema().metadata,
             "insert into",
         )?;
-        let dataset = Arc::new((*ds).clone());
         Ok(Arc::new(datafusion::insert::InsertExec::new(
             self.dataset.clone(),
             dataset,

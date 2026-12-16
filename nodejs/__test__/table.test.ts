@@ -5815,24 +5815,164 @@ describe("query option validation", () => {
       "limit must be an integer between 0 and 4294967295",
     );
     expect(() => table.vectorSearch([0.1, 0.2]).nprobes(1.5)).toThrow(
-      "nprobes must be a non-negative integer",
+      "nprobes must be an integer between 0 and 4294967295",
     );
     expect(() => table.vectorSearch([0.1, 0.2]).minimumNprobes(0.5)).toThrow(
-      "minimumNprobes must be a non-negative integer",
+      "minimumNprobes must be an integer between 0 and 4294967295",
     );
     expect(() => table.vectorSearch([0.1, 0.2]).maximumNprobes(2.5)).toThrow(
-      "maximumNprobes must be a non-negative integer",
+      "maximumNprobes must be an integer between 0 and 4294967295",
     );
     expect(() => table.vectorSearch([0.1, 0.2]).ef(3.5)).toThrow(
-      "ef must be a non-negative integer",
+      "ef must be an integer between 0 and 4294967295",
     );
     expect(() => table.vectorSearch([0.1, 0.2]).refineFactor(1.5)).toThrow(
-      "refineFactor must be a non-negative integer",
+      "refineFactor must be an integer between 0 and 4294967295",
     );
     // searchEffort is legitimately fractional and must keep working.
     expect(() =>
       table.vectorSearch([0.1, 0.2]).searchEffort(0.75),
     ).not.toThrow();
+  });
+
+  it("checks vector query options against the native u32 range", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable("my_table", [
+      { id: 1n, vector: [0.1, 0.2] },
+    ]);
+    const invalidU32 = [
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      4294967296,
+      4294967297,
+    ];
+    for (const value of invalidU32) {
+      expect(() => table.vectorSearch([0.1, 0.2]).nprobes(value)).toThrow(
+        "nprobes must be an integer between 0 and 4294967295",
+      );
+      expect(() =>
+        table.vectorSearch([0.1, 0.2]).minimumNprobes(value),
+      ).toThrow("minimumNprobes must be an integer between 0 and 4294967295");
+      expect(() =>
+        table.vectorSearch([0.1, 0.2]).maximumNprobes(value),
+      ).toThrow("maximumNprobes must be an integer between 0 and 4294967295");
+      expect(() => table.vectorSearch([0.1, 0.2]).ef(value)).toThrow(
+        "ef must be an integer between 0 and 4294967295",
+      );
+      expect(() => table.vectorSearch([0.1, 0.2]).refineFactor(value)).toThrow(
+        "refineFactor must be an integer between 0 and 4294967295",
+      );
+    }
+    // The upper u32 boundary is accepted, and 0 preserves existing Rust semantics.
+    expect(() =>
+      table.vectorSearch([0.1, 0.2]).nprobes(4294967295),
+    ).not.toThrow();
+    expect(() =>
+      table.vectorSearch([0.1, 0.2]).minimumNprobes(4294967295),
+    ).not.toThrow();
+    expect(() =>
+      table.vectorSearch([0.1, 0.2]).maximumNprobes(4294967295),
+    ).not.toThrow();
+    expect(() => table.vectorSearch([0.1, 0.2]).ef(4294967295)).not.toThrow();
+    expect(() =>
+      table.vectorSearch([0.1, 0.2]).refineFactor(4294967295),
+    ).not.toThrow();
+    expect(() => table.vectorSearch([0.1, 0.2]).nprobes(0)).toThrow(
+      "Invalid input, nprobes must be greater than 0",
+    );
+    expect(() => table.vectorSearch([0.1, 0.2]).minimumNprobes(0)).toThrow(
+      "Invalid input, minimum_nprobes must be greater than 0",
+    );
+    expect(() =>
+      table.vectorSearch([0.1, 0.2]).maximumNprobes(0),
+    ).not.toThrow();
+    expect(() => table.vectorSearch([0.1, 0.2]).ef(0)).not.toThrow();
+    expect(() => table.vectorSearch([0.1, 0.2]).refineFactor(0)).not.toThrow();
+  });
+
+  it("checks FTS MatchQuery and PhraseQuery options against the native u32 range", () => {
+    const invalidU32 = [
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      4294967296,
+    ];
+    for (const value of invalidU32) {
+      expect(
+        () => new MatchQuery("hello", "text", { fuzziness: value }),
+      ).toThrow("fuzziness must be an integer between 0 and 4294967295");
+      expect(
+        () => new MatchQuery("hello", "text", { maxExpansions: value }),
+      ).toThrow("maxExpansions must be an integer between 0 and 4294967295");
+      expect(
+        () => new MatchQuery("hello", "text", { prefixLength: value }),
+      ).toThrow("prefixLength must be an integer between 0 and 4294967295");
+      expect(
+        () => new PhraseQuery("hello world", "text", { slop: value }),
+      ).toThrow("slop must be an integer between 0 and 4294967295");
+    }
+    expect(
+      () =>
+        new MatchQuery("hello", "text", {
+          fuzziness: 0,
+          maxExpansions: 0,
+          prefixLength: 0,
+        }),
+    ).not.toThrow();
+    expect(
+      () =>
+        new MatchQuery("hello", "text", {
+          fuzziness: 4294967295,
+          maxExpansions: 4294967295,
+          prefixLength: 4294967295,
+        }),
+    ).not.toThrow();
+    // Explicit null still selects automatic fuzziness.
+    expect(
+      () =>
+        new MatchQuery("hello", "text", {
+          fuzziness: null as unknown as number,
+        }),
+    ).not.toThrow();
+    expect(
+      () => new PhraseQuery("hello world", "text", { slop: 0 }),
+    ).not.toThrow();
+    expect(
+      () => new PhraseQuery("hello world", "text", { slop: 4294967295 }),
+    ).not.toThrow();
+  });
+
+  it("checks execution maxBatchLength and timeoutMs against the native u32 range", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable("my_table", [
+      { id: 1n, vector: [0.1, 0.2] },
+    ]);
+    const invalidU32 = [
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      4294967296,
+    ];
+    for (const value of invalidU32) {
+      await expect(
+        table.query().toArrow({ maxBatchLength: value }),
+      ).rejects.toThrow(
+        "maxBatchLength must be an integer between 0 and 4294967295",
+      );
+      await expect(table.query().toArray({ timeoutMs: value })).rejects.toThrow(
+        "timeoutMs must be an integer between 0 and 4294967295",
+      );
+    }
+    expect(await table.query().toArray({ maxBatchLength: 0 })).toHaveLength(1);
+    expect(
+      await table
+        .query()
+        .toArray({ maxBatchLength: 4294967295, timeoutMs: 4294967295 }),
+    ).toHaveLength(1);
   });
 
   it("checks limit against the native u32 range and preserves limit(0)", async () => {

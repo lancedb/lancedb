@@ -13,9 +13,14 @@
  */
 package com.lancedb;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -24,6 +29,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Unit tests for {@link RTEWriteSpec}. */
 public class RTEWriteSpecTest {
+
+  private static final ObjectMapper MAPPER = new ObjectMapper();
 
   @ParameterizedTest
   @ValueSource(ints = {1, 1024})
@@ -56,5 +63,59 @@ public class RTEWriteSpecTest {
     assertEquals(RTEWriteSpec.Sharding.UNSHARDED, unsharded.sharding());
     assertNull(unsharded.column());
     assertNull(unsharded.numBuckets());
+  }
+
+  @Test
+  public void testFromJsonAllowsAbsentEmptyAndStringWriterConfigDefaults() throws Exception {
+    RTEWriteSpec absent =
+        RTEWriteSpec.fromJson(MAPPER.readTree("{\"sharding\":{\"mode\":\"unsharded\"}}"));
+    assertEquals(Collections.emptyMap(), absent.writerConfigDefaults());
+
+    RTEWriteSpec empty =
+        RTEWriteSpec.fromJson(
+            MAPPER.readTree(
+                "{\"sharding\":{\"mode\":\"unsharded\"},\"writer_config_defaults\":{}}"));
+    assertEquals(Collections.emptyMap(), empty.writerConfigDefaults());
+
+    RTEWriteSpec populated =
+        RTEWriteSpec.fromJson(
+            MAPPER.readTree(
+                "{\"sharding\":{\"mode\":\"unsharded\"},"
+                    + "\"writer_config_defaults\":{\"durable_write\":\"true\","
+                    + "\"max_memtable_rows\":\"50000\"}}"));
+    Map<String, String> expected = new HashMap<String, String>();
+    expected.put("durable_write", "true");
+    expected.put("max_memtable_rows", "50000");
+    assertEquals(expected, populated.writerConfigDefaults());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"null", "[]", "\"bad\"", "42", "true"})
+  public void testFromJsonRejectsNonObjectWriterConfigDefaults(String defaultsJson)
+      throws Exception {
+    String payload =
+        "{\"sharding\":{\"mode\":\"unsharded\"},\"writer_config_defaults\":" + defaultsJson + "}";
+    IllegalStateException exception =
+        assertThrows(
+            IllegalStateException.class, () -> RTEWriteSpec.fromJson(MAPPER.readTree(payload)));
+    assertTrue(exception.getMessage().contains("get_rte_spec response"));
+    assertTrue(exception.getMessage().contains("writer_config_defaults"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"123", "true", "null", "[]", "{}"})
+  public void testFromJsonRejectsNonStringWriterConfigDefaultValue(String valueJson)
+      throws Exception {
+    String payload =
+        "{\"sharding\":{\"mode\":\"unsharded\"},"
+            + "\"writer_config_defaults\":{\"durable_write\":"
+            + valueJson
+            + "}}";
+    IllegalStateException exception =
+        assertThrows(
+            IllegalStateException.class, () -> RTEWriteSpec.fromJson(MAPPER.readTree(payload)));
+    assertTrue(exception.getMessage().contains("get_rte_spec response"));
+    assertTrue(exception.getMessage().contains("writer_config_defaults"));
+    assertTrue(exception.getMessage().contains("durable_write"));
   }
 }

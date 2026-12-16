@@ -6,6 +6,7 @@ from functools import partial
 from typing import List, Optional, Union
 
 import numpy as np
+from pydantic import Field
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
@@ -90,7 +91,7 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
     """
 
     name: str = "hkunlp/instructor-base"
-    batch_size: int = 32
+    batch_size: int = Field(default=32, gt=0)
     device: str = "cpu"
     show_progress_bar: bool = True
     normalize_embeddings: bool = True
