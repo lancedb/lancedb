@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import lancedb
@@ -40,25 +41,64 @@ class _FakeTensor:
         return self.array.tolist()
 
 
+class _FakeTorch:
+    def __init__(self):
+        self.no_grad_active = False
+        self.no_grad_entries = 0
+
+    @contextmanager
+    def no_grad(self):
+        self.no_grad_entries += 1
+        self.no_grad_active = True
+        try:
+            yield
+        finally:
+            self.no_grad_active = False
+
+
 class _FakeModel:
     config = SimpleNamespace(hidden_size=NDIMS)
+
+    def __init__(self, torch):
+        self.torch = torch
+        self.training = True
 
     def to(self, device):
         return self
 
+    def eval(self):
+        self.training = False
+
     def __call__(self, length):
+        assert self.torch.no_grad_active
         hidden = np.full((1, 2, NDIMS), float(length))
         return SimpleNamespace(last_hidden_state=_FakeTensor(hidden))
 
 
 @pytest.fixture
 def fake_transformers(monkeypatch):
+    torch = _FakeTorch()
+    models = []
+
+    def load_model(*args, **kwargs):
+        model = _FakeModel(torch)
+        models.append(model)
+        return model
+
     fake = SimpleNamespace(
         AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **k: _FakeTokenizer()),
-        AutoModel=SimpleNamespace(from_pretrained=lambda *a, **k: _FakeModel()),
+        AutoModel=SimpleNamespace(from_pretrained=load_model),
     )
-    monkeypatch.setattr(
-        transformers_module, "attempt_import_or_raise", lambda *a, **k: fake
+    modules = {"transformers": fake, "torch": torch}
+    imported_modules = []
+
+    def import_module(name):
+        imported_modules.append(name)
+        return modules[name]
+
+    monkeypatch.setattr(transformers_module, "attempt_import_or_raise", import_module)
+    return SimpleNamespace(
+        imported_modules=imported_modules, models=models, torch=torch
     )
 
 
@@ -73,6 +113,7 @@ def fake_transformers(monkeypatch):
 )
 def test_transformers_source_embeddings_skip_null_rows(fake_transformers, alias, texts):
     func = get_registry().get(alias).create(name="fake-model")
+    assert fake_transformers.models[0].training is False
 
     embeddings = func.compute_source_embeddings(texts)
 
@@ -83,6 +124,8 @@ def test_transformers_source_embeddings_all_null(fake_transformers):
     func = get_registry().get("huggingface").create(name="fake-model")
 
     assert func.compute_source_embeddings([None, None]) == [None, None]
+    assert fake_transformers.imported_modules == ["transformers"]
+    assert fake_transformers.torch.no_grad_entries == 0
 
 
 def test_colbert_deprecated_alias_preserves_pooled_vectors(fake_transformers):
