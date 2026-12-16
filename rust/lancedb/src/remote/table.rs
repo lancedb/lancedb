@@ -1709,6 +1709,14 @@ impl<S: HttpSend> RemoteTable<S> {
                     .to_string(),
             });
         }
+        if params.use_scalar_index == Some(false) {
+            return Err(Error::NotSupported {
+                message: "use_scalar_index(false) is not supported for LanceDB Enterprise \
+                          tables yet; remove it to let the server choose how to \
+                          evaluate the filter"
+                    .to_string(),
+            });
+        }
         body["prefilter"] = params.prefilter.into();
         if !params.ordered_results {
             body["ordered"] = serde_json::Value::Bool(false);
@@ -1799,6 +1807,12 @@ impl<S: HttpSend> RemoteTable<S> {
             if full_text_search.wand_factor.is_some() {
                 return Err(Error::NotSupported {
                     message: "Wand factor is not supported in LanceDB Enterprise.".into(),
+                });
+            }
+            if full_text_search.limit.is_some() {
+                return Err(Error::NotSupported {
+                    message: "FullTextSearchQuery.limit is not supported in LanceDB Enterprise; use Query.limit() instead."
+                        .into(),
                 });
             }
 
@@ -7945,6 +7959,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_query_use_scalar_index_false_is_not_supported() {
+        let table = Table::new_with_handler::<&str>("my_table", |_| {
+            panic!("use_scalar_index(false) must fail before sending a request")
+        });
+
+        for err in [
+            table
+                .query()
+                .only_if("id > 1")
+                .use_scalar_index(false)
+                .execute()
+                .await
+                .err(),
+            table
+                .query()
+                .nearest_to(&[1.0_f32, 2.0])
+                .unwrap()
+                .use_scalar_index(false)
+                .execute()
+                .await
+                .err(),
+        ] {
+            let err = err.expect("Enterprise tables cannot honor use_scalar_index(false)");
+            assert!(
+                matches!(&err, Error::NotSupported { message }
+                    if message.contains("use_scalar_index(false)")
+                        && message.contains("Enterprise")),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_remote_scan_memory_options_cold_schema_zero_requests() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -10676,6 +10723,98 @@ mod tests {
             assert!(matches!(result, Err(Error::NotSupported { message })
                 if message.contains("CombinedFields") && message.contains("0.3.0")));
         }
+    }
+
+    #[tokio::test]
+    async fn test_query_fts_limit_rejected_on_enterprise() {
+        let table = Table::new_with_handler::<&str>("my_table", |request| {
+            panic!(
+                "unexpected Enterprise FTS request: {:?}",
+                request_body_json(&request)
+            )
+        });
+        let fts_with_limit = FullTextSearchQuery::new("hello world".into()).limit(Some(3));
+
+        let fts_err = table
+            .query()
+            .full_text_search(fts_with_limit.clone())
+            .execute()
+            .await
+            .err()
+            .expect("FullTextSearchQuery.limit must be rejected on Enterprise");
+        assert!(matches!(
+            fts_err,
+            Error::NotSupported { message } if message.contains("FullTextSearchQuery.limit")
+        ));
+
+        let hybrid_err = table
+            .query()
+            .full_text_search(fts_with_limit)
+            .nearest_to(&[1.0_f32, 2.0])
+            .unwrap()
+            .execute()
+            .await
+            .err()
+            .expect("FullTextSearchQuery.limit on hybrid query must be rejected on Enterprise");
+        assert!(matches!(
+            hybrid_err,
+            Error::NotSupported { message } if message.contains("FullTextSearchQuery.limit")
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_vector_query_preserves_server_batch_length_by_default() {
+        let total_rows = 2500_i32;
+        let table = Table::new_with_handler("my_table", move |_request| {
+            let ids = Int32Array::from_iter_values(0..total_rows);
+            let dists =
+                arrow_array::Float32Array::from_iter_values((0..total_rows).map(|i| i as f32));
+            let batch = RecordBatch::try_from_iter([
+                ("id", Arc::new(ids) as arrow_array::ArrayRef),
+                ("_distance", Arc::new(dists) as arrow_array::ArrayRef),
+            ])
+            .unwrap();
+            let response_body = write_ipc_file(&batch);
+            http::Response::builder()
+                .status(200)
+                .header(CONTENT_TYPE, ARROW_FILE_CONTENT_TYPE)
+                .body(response_body)
+                .unwrap()
+        });
+
+        // Default execute() uses use_server_batch_length=true and must not re-slice at 1024.
+        let batches: Vec<RecordBatch> = table
+            .vector_search(&[1.0_f32, 2.0])
+            .unwrap()
+            .limit(total_rows as usize)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), total_rows as usize);
+
+        // Explicit positive max_batch_length must still cap returned batch sizes.
+        let capped: Vec<RecordBatch> = table
+            .vector_search(&[1.0_f32, 2.0])
+            .unwrap()
+            .limit(total_rows as usize)
+            .execute_with_options(QueryExecutionOptions {
+                max_batch_length: 1000,
+                use_server_batch_length: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            capped.iter().map(|b| b.num_rows()).collect::<Vec<_>>(),
+            vec![1000, 1000, 500]
+        );
     }
 
     #[tokio::test]

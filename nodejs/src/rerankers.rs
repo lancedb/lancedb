@@ -27,6 +27,7 @@ pub struct Reranker {
     rerank_vector: Option<RerankFn<RerankVectorCallbackArgs>>,
     output_schema: Option<RerankFn<Buffer>>,
     rerank_fts: Option<RerankFn<RerankFtsCallbackArgs>>,
+    restore_original_scores: bool,
 }
 
 impl Reranker {
@@ -35,6 +36,7 @@ impl Reranker {
         rerank_vector: Option<Function<RerankVectorCallbackArgs, Promise<Buffer>>>,
         output_schema: Option<Function<Buffer, Promise<Buffer>>>,
         rerank_fts: Option<Function<RerankFtsCallbackArgs, Promise<Buffer>>>,
+        restore_original_scores: bool,
     ) -> napi::Result<Self> {
         let rerank_hybrid = rerank_hybrid
             .build_threadsafe_function()
@@ -54,12 +56,17 @@ impl Reranker {
             rerank_vector,
             output_schema,
             rerank_fts,
+            restore_original_scores,
         })
     }
 }
 
 #[async_trait]
 impl LanceDBReranker for Reranker {
+    fn restore_original_scores(&self) -> bool {
+        self.restore_original_scores
+    }
+
     async fn output_schema(&self, input: &SchemaRef) -> lancedb::Result<Option<SchemaRef>> {
         let Some(callback) = &self.output_schema else {
             return Ok(None);

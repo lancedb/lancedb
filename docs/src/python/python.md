@@ -1339,6 +1339,8 @@ so the fetch APIs cannot read their bytes yet.
 
 ::: lancedb.otel.instrument_lancedb_metrics
 
+::: lancedb.background_loop.reset_background_loop
+
 ## Exceptions
 
 Remote HTTP responses with structured resource details raise a subclass of

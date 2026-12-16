@@ -44,10 +44,7 @@ import {
   runWithSignal,
   toNativeBlobDescriptor,
 } from "./blob";
-import {
-  type ResolvedEmbeddingFunctionConfig,
-  getRegistry,
-} from "./embedding/registry";
+import { getRegistry } from "./embedding/registry";
 import { bindErrorTranslator } from "./errors";
 import {
   type FunctionErrorRowsOptions,
@@ -1094,7 +1091,7 @@ export abstract class Table {
    * Create a search query to find the nearest neighbors
    * of the given query
    * @param {string | IntoVector} query - the query, a vector or string
-   * @param {string} queryType - the type of the query, "vector", "fts", or "auto"
+   * @param {string} queryType - the type of the query, "vector", "fts", "hybrid", or "auto"
    * @param {string | string[]} ftsColumns - the columns to search in for full text search
    *    for now, only one column can be searched at a time.
    *    When `query` is a {@link FullTextQuery}, these must match the query's own
@@ -1104,6 +1101,7 @@ export abstract class Table {
    *
    * when "auto" is used, if the query is a string and an embedding function is defined, it will be treated as a vector query
    * if the query is a string and no embedding function is defined, it will be treated as a full text search query
+   * when "hybrid" is used, `query` must be a string; an embedding function is used to embed `query` for vector search alongside full text search on `ftsColumns`
    */
   abstract search(
     query: string | IntoVector | MultiVector | FullTextQuery,
@@ -1928,15 +1926,6 @@ export class LocalTable extends Table {
     return this.inner.display();
   }
 
-  private async getEmbeddingFunctions(
-    inner: _NativeTable = this.inner,
-  ): Promise<Map<string, ResolvedEmbeddingFunctionConfig>> {
-    const schemaBuf = await inner.schema();
-    const schema = tableFromIPC(schemaBuf).schema;
-    const registry = getRegistry();
-    return registry.parseFunctions(schema.metadata);
-  }
-
   /** Get the schema of the table. */
   async schema(): Promise<Schema> {
     const schemaBuf = await this.inner.schema();
@@ -2006,14 +1995,32 @@ export class LocalTable extends Table {
         } & Partial<UpdateOptions>),
     options?: Partial<UpdateOptions>,
   ): Promise<UpdateResult> {
-    const isValues =
-      "values" in optsOrUpdates && typeof optsOrUpdates.values !== "string";
-    const isValuesSql =
-      "valuesSql" in optsOrUpdates &&
-      typeof optsOrUpdates.valuesSql !== "string";
     const isMap = (obj: unknown): obj is Map<string, string> => {
       return obj instanceof Map;
     };
+    const isValues =
+      !isMap(optsOrUpdates) &&
+      "values" in optsOrUpdates &&
+      optsOrUpdates.values != null &&
+      typeof optsOrUpdates.values !== "string";
+    const isValuesSql =
+      !isMap(optsOrUpdates) &&
+      "valuesSql" in optsOrUpdates &&
+      optsOrUpdates.valuesSql != null &&
+      typeof optsOrUpdates.valuesSql !== "string";
+
+    if (isValues && isValuesSql) {
+      throw new Error("Only one of 'values' or 'valuesSql' can be provided");
+    }
+    if (
+      !isMap(optsOrUpdates) &&
+      !isValues &&
+      !isValuesSql &&
+      (("values" in optsOrUpdates && optsOrUpdates.values == null) ||
+        ("valuesSql" in optsOrUpdates && optsOrUpdates.valuesSql == null))
+    ) {
+      throw new Error("Either 'values' or 'valuesSql' must be provided");
+    }
 
     let predicate;
     let columns: [string, string][];
@@ -2259,65 +2266,74 @@ export class LocalTable extends Table {
     queryType: string = "auto",
     ftsColumns?: string | string[],
   ): VectorQuery | Query | AutoQuery {
+    if (!["auto", "vector", "fts", "hybrid"].includes(queryType)) {
+      throw new Error(`Invalid queryType "${queryType}"`);
+    }
     if (typeof query !== "string" && !instanceOfFullTextQuery(query)) {
       if (queryType === "fts") {
         throw new Error("Cannot perform full text search on a vector query");
       }
+      if (queryType === "hybrid") {
+        throw new Error("Hybrid search requires a text query");
+      }
       return this.vectorSearch(query);
     }
-
-    // If the query is a string, we need to determine if it is a vector query or a full text search query
-    if (queryType === "fts") {
-      return this.query().fullTextSearch(query, {
-        columns: ftsColumns,
-      });
-    }
-
-    if (queryType === "auto") {
-      if (instanceOfFullTextQuery(query)) {
-        return this.query().fullTextSearch(query, {
-          columns: ftsColumns,
-        });
+    if (queryType === "fts" || instanceOfFullTextQuery(query)) {
+      if (queryType === "vector") {
+        throw new Error("Cannot perform vector search on a FullTextQuery");
       }
-
-      const columns =
-        typeof ftsColumns === "string" ? [ftsColumns] : (ftsColumns ?? null);
-      return createAutoQuery(
-        this.inner,
-        query,
-        columns,
-        async (metadata, checkDeadline) => {
-          const functions = await getRegistry().parseFunctions(
-            new Map([["embedding_functions", metadata]]),
-          );
-          checkDeadline?.();
-          // TODO: Support multiple embedding functions
-          const embeddingFunc = functions.values().next().value;
-          // The route only calls this callback when embedding metadata exists.
-          // parseFunctions either yields a provider or reports malformed metadata.
-          if (!embeddingFunc)
-            throw new Error("Invalid embedding function metadata");
-          return {
-            column: embeddingFunc.vectorColumn,
-            vector: await embeddingFunc.function.computeQueryEmbeddings(query),
-          };
-        },
-      );
+      if (queryType === "hybrid") {
+        throw new Error("Hybrid search requires a text query");
+      }
+      return this.query().fullTextSearch(query, { columns: ftsColumns });
     }
+    const columns =
+      typeof ftsColumns === "string" ? [ftsColumns] : (ftsColumns ?? null);
 
-    return createEmbeddingQuery(this.inner, async (checkDeadline) => {
-      const functions = await this.getEmbeddingFunctions();
+    const resolveEmbedding = async (
+      metadata: string,
+      emptyError: string,
+      checkDeadline?: () => void,
+    ) => {
+      const functions = await getRegistry().parseFunctions(
+        new Map([["embedding_functions", metadata]]),
+      );
       checkDeadline?.();
       // TODO: Support multiple embedding functions
       const embeddingFunc = functions.values().next().value;
       if (!embeddingFunc) {
-        throw new Error("No embedding functions are defined in the table");
+        throw new Error(emptyError);
       }
       return {
         column: embeddingFunc.vectorColumn,
         vector: await embeddingFunc.function.computeQueryEmbeddings(query),
       };
-    });
+    };
+
+    if (queryType === "auto") {
+      return createAutoQuery(
+        this.inner,
+        query,
+        columns,
+        (metadata, checkDeadline) =>
+          resolveEmbedding(
+            metadata,
+            "Invalid embedding function metadata",
+            checkDeadline,
+          ),
+      );
+    }
+
+    return createEmbeddingQuery(
+      this.inner,
+      (metadata, checkDeadline) =>
+        resolveEmbedding(
+          metadata,
+          "No embedding functions are defined in the table",
+          checkDeadline,
+        ),
+      queryType === "hybrid" ? { query, columns } : undefined,
+    );
   }
 
   vectorSearch(vector: IntoVector | MultiVector): VectorQuery {

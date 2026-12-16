@@ -948,3 +948,49 @@ describe("Query result metadata", () => {
     },
   );
 });
+
+describe("useScalarIndex", () => {
+  let tmpDir: tmp.DirResult;
+
+  beforeEach(() => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+  });
+
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it("scans instead of using a scalar index without changing results", async () => {
+    const db = await connect(tmpDir.name);
+    const table = await db.createTable(
+      "items",
+      Array.from({ length: 1000 }, (_, id) => ({ id, vector: [id, 1] })),
+    );
+    await table.createIndex("id", { config: Index.btree() });
+    const filter = "id >= 100 AND id < 150";
+    const usesScalarIndex = (plan: string) =>
+      plan.includes("ScalarIndexQuery") || plan.includes("MaterializeIndex");
+    const ids = (rows: Array<{ id: number }>) =>
+      rows.map((row) => row.id).sort((a, b) => a - b);
+
+    const indexed = table.query().where(filter);
+    const scanned = table.query().where(filter).useScalarIndex(false);
+    expect(usesScalarIndex(await indexed.explainPlan(true))).toBe(true);
+    expect(usesScalarIndex(await scanned.explainPlan(true))).toBe(false);
+    const expected = Array.from({ length: 50 }, (_, i) => 100 + i);
+    expect(ids(await indexed.toArray())).toEqual(expected);
+    expect(ids(await scanned.toArray())).toEqual(expected);
+
+    const vectorSearch = () =>
+      table.vectorSearch([120, 1]).where(filter).limit(5);
+    expect(usesScalarIndex(await vectorSearch().explainPlan(true))).toBe(true);
+    expect(
+      usesScalarIndex(
+        await vectorSearch().useScalarIndex(false).explainPlan(true),
+      ),
+    ).toBe(false);
+    expect(ids(await vectorSearch().useScalarIndex(false).toArray())).toEqual(
+      ids(await vectorSearch().toArray()),
+    );
+  });
+});

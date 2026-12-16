@@ -48,11 +48,7 @@ final class JsonFields {
   }
 
   static long requiredLong(JsonNode owner, String field, String context) {
-    JsonNode value = required(owner, field, context);
-    if (!value.isIntegralNumber()) {
-      throw new IllegalStateException(fieldIs(context, field, "an integer", value));
-    }
-    return value.asLong();
+    return parseLong(required(owner, field, context), field, context);
   }
 
   static boolean requiredBoolean(JsonNode owner, String field, String context) {
@@ -77,10 +73,7 @@ final class JsonFields {
     if (value == null || value.isNull()) {
       return null;
     }
-    if (!value.isIntegralNumber()) {
-      throw new IllegalStateException(fieldIs(context, field, "an integer", value));
-    }
-    return value.asLong();
+    return parseLong(value, field, context);
   }
 
   /** Null when the field is absent or JSON null, mirroring a serde {@code Option}. */
@@ -93,6 +86,16 @@ final class JsonFields {
       throw new IllegalStateException(fieldIs(context, field, "an array", value));
     }
     return value;
+  }
+
+  private static long parseLong(JsonNode value, String field, String context) {
+    if (!value.isIntegralNumber()) {
+      throw new IllegalStateException(fieldIs(context, field, "an integer", value));
+    }
+    if (!value.canConvertToLong()) {
+      throw new IllegalStateException(fieldIs(context, field, "a 64-bit integer", value));
+    }
+    return value.asLong();
   }
 
   private static JsonNode required(JsonNode owner, String field, String context) {

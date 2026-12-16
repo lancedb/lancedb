@@ -10,7 +10,10 @@ use std::{
 };
 
 use crate::connection::parse_base_paths;
-use crate::runtime::{block_on, block_on_interruptible, future_into_py, spawn_background};
+use crate::runtime::{
+    block_on, block_on_interruptible, block_on_ready_or_interruptible, future_into_py,
+    spawn_background,
+};
 use crate::{
     connection::Connection,
     error::PythonErrorExt,
@@ -1631,7 +1634,9 @@ impl Table {
     pub fn schema_sync(self_: PyRef<'_, Self>) -> PyResult<Py<PyAny>> {
         let inner = self_.inner_ref()?.clone();
         let schema = self_.py().detach(move || {
-            block_on_interruptible(async move { inner.schema().await.infer_error() })
+            // Usually ready at once (the dataset is already loaded), so skip
+            // the runtime hand-off when it is.
+            block_on_ready_or_interruptible(async move { inner.schema().await.infer_error() })
         })?;
         Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
     }

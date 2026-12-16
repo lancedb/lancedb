@@ -9,6 +9,7 @@ from typing import Union
 import pyarrow as pa
 
 from .base import Reranker
+from .util import validate_document_indices
 
 API_URL = "https://api.assetfeed.com/api/v1/models/rerank"
 MAX_DOCUMENTS = 100
@@ -95,6 +96,7 @@ class AssetFeedReranker(Reranker):
         indices, scores = zip(
             *[(item["index"], item["relevance_score"]) for item in results]
         )
+        validate_document_indices(indices, len(result_set))
         result_set = result_set.take(list(indices))
         result_set = result_set.append_column(
             "_relevance_score", pa.array(scores, type=pa.float32())

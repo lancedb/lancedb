@@ -162,8 +162,13 @@ def attempt_import_or_raise(module: str, mitigation=None):
     """
     try:
         return importlib.import_module(module)
-    except ImportError:
-        raise ImportError(f"Please install {mitigation or module}")
+    except ModuleNotFoundError as exc:
+        missing = exc.name
+        if missing == module or (
+            missing is not None and module.startswith(f"{missing}.")
+        ):
+            raise ImportError(f"Please install {mitigation or module}") from None
+        raise
 
 
 def flatten_columns(tbl: pa.Table, flatten: Optional[Union[int, bool]] = None):

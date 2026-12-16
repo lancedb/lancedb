@@ -102,6 +102,7 @@ mod prewarm;
 pub use prewarm::{PrewarmDataOptions, PrewarmDataPlan, PrewarmDataResult, PrewarmPruningSummary};
 pub(crate) mod primary_key;
 pub mod query;
+pub(crate) mod read_params;
 pub mod refresh;
 pub mod rte_stats;
 pub mod schema_evolution;
@@ -1700,7 +1701,14 @@ impl Table {
     }
 
     /// Count published base rows for a reader that works against one snapshot.
-    pub(crate) async fn count_base_rows(&self, filter: Option<String>) -> Result<usize> {
+    ///
+    /// `use_scalar_index` applies to the filter of an Embedded count the same
+    /// way [`crate::query::QueryBase::use_scalar_index`] applies to a scan.
+    pub(crate) async fn count_base_rows(
+        &self,
+        filter: Option<String>,
+        use_scalar_index: Option<bool>,
+    ) -> Result<usize> {
         // Embedded already counts base fragments. Enterprise must explicitly
         // bypass the WAL on the count endpoint, as on the accompanying scan.
         #[cfg(feature = "remote")]
@@ -1722,6 +1730,19 @@ impl Table {
                     .count_rows_with_rte(filter.map(Filter::Sql), Some(false))
                     .await;
             }
+        }
+        if let (Some(filter), Some(enabled), Some(native)) =
+            (&filter, use_scalar_index, self.as_native())
+        {
+            let filter = crate::expr::canonicalize_sql_predicate(filter)?;
+            let dataset = native.dataset.get().await?;
+            let mut scanner = dataset.scan();
+            scanner
+                .filter(&filter)?
+                .use_scalar_index(enabled)
+                .project::<String>(&[])?
+                .with_row_id();
+            return Ok(scanner.count_rows().await? as usize);
         }
         self.count_rows(filter).await
     }
@@ -1985,6 +2006,16 @@ impl Table {
     ///
     /// * `data` data to be added to the Table
     /// * `options` options to control how data is added
+    ///
+    /// # Cancellation
+    ///
+    /// If you drop the future returned by `execute()` before it completes,
+    /// the outcome of the write is unknown. An in-flight commit can still
+    /// succeed after you read an unchanged table version. `Table::add` has
+    /// no idempotency key, so retrying an append can duplicate rows.
+    ///
+    /// For staged writes, see [`Table::begin_write`] and the retry guidance
+    /// in [`StagedWrite::commit`].
     pub fn add<T: Scannable + 'static>(&self, data: T) -> AddDataBuilder {
         AddDataBuilder::new(
             self.inner.clone(),
@@ -4621,7 +4652,7 @@ impl NativeTable {
 
         // Set the session in read params
         if let Some(sess) = session {
-            params.session(sess);
+            read_params::apply_session_to_read_params(&mut params, sess);
         }
 
         // patch the params if we have a write store wrapper
@@ -6215,13 +6246,12 @@ impl BaseTable for NativeTable {
         input: Arc<dyn datafusion_physical_plan::ExecutionPlan>,
         write_params: WriteParams,
     ) -> Result<Arc<dyn datafusion_physical_plan::ExecutionPlan>> {
-        let ds = self.dataset.get().await?;
+        let dataset = self.dataset.writable_dataset().await?;
         crate::materialized_view::ensure_not_a_view(
             &self.name,
-            &ds.schema().metadata,
+            &dataset.schema().metadata,
             "insert into",
         )?;
-        let dataset = Arc::new((*ds).clone());
         Ok(Arc::new(datafusion::insert::InsertExec::new(
             self.dataset.clone(),
             dataset,

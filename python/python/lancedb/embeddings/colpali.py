@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 import numpy as np
 import io
 import warnings
+from pydantic import Field
 
 from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
@@ -68,7 +69,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
     pooling_func: Optional[Any] = None
     pool_factor: int = 2
     quantization_config: Optional[Any] = None
-    batch_size: int = 2
+    batch_size: int = Field(default=2, gt=0)
     offload_folder: Optional[str] = None
 
     _model = None
@@ -267,6 +268,11 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
                 )
             )
         return all_embeddings
+
+    def sanitize_input(self, images: IMAGES):
+        if isinstance(images, bytes):
+            return [images]
+        return super().sanitize_input(images)
 
     def _prepare_images(self, images: IMAGES) -> List:
         """

@@ -22,6 +22,16 @@ import time
 import threading
 
 
+def _token_expiry_time() -> float:
+    """Use a suspend-aware monotonic clock where available."""
+    clock_id = getattr(time, "CLOCK_BOOTTIME", None)
+    if clock_id is not None:
+        return time.clock_gettime(clock_id)
+    # Keep wall-clock expiry on platforms without CLOCK_BOOTTIME: their
+    # monotonic clock may exclude suspend time, unlike a token's lifetime.
+    return time.time()
+
+
 class HeaderProvider(ABC):
     """Abstract base class for providing custom headers for each request.
 
@@ -135,17 +145,17 @@ class OAuthProvider(HeaderProvider):
             if self._needs_refresh():
                 token_data = self._token_fetcher()
 
-                self._current_token = token_data.get("access_token")
-                if not self._current_token:
+                access_token = token_data.get("access_token")
+                if not isinstance(access_token, str) or not access_token:
                     raise ValueError("Token fetcher did not return 'access_token'")
 
-                # Set expiration if provided
                 expires_in = token_data.get("expires_in")
-                if expires_in is not None:
-                    self._token_expires_at = time.time() + expires_in
-                else:
-                    # Token doesn't expire or expiration unknown
-                    self._token_expires_at = None
+                self._token_expires_at = (
+                    _token_expiry_time() + expires_in
+                    if expires_in is not None
+                    else None
+                )
+                self._current_token = access_token
 
     def _needs_refresh(self) -> bool:
         """Check if token needs refresh."""
@@ -157,7 +167,7 @@ class OAuthProvider(HeaderProvider):
             return False
 
         # Refresh if we're within the buffer time of expiration
-        return time.time() >= (self._token_expires_at - self._refresh_buffer)
+        return _token_expiry_time() >= (self._token_expires_at - self._refresh_buffer)
 
     def get_headers(self) -> Dict[str, str]:
         """Get OAuth headers, refreshing token if needed.

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Iterable, List, Optional, Union
 
@@ -11,7 +12,15 @@ import pyarrow.dataset
 
 from .dependencies import _check_for_pandas, pandas as pd
 
-DATA = Union[List[dict], "pd.DataFrame", pa.Table, Iterable[pa.RecordBatch]]
+COLUMNAR_ARRAY = Union[np.ndarray, pa.Array, pa.ChunkedArray]
+COLUMNAR_MAPPING = Mapping[str, COLUMNAR_ARRAY]
+DATA = Union[
+    List[dict],
+    COLUMNAR_MAPPING,
+    "pd.DataFrame",
+    pa.Table,
+    Iterable[Union[pa.RecordBatch, COLUMNAR_MAPPING]],
+]
 VEC = Union[list, np.ndarray, pa.Array, pa.ChunkedArray]
 URI = Union[str, Path]
 VECTOR_COLUMN_NAME = "vector"
@@ -25,6 +34,9 @@ class Credential(str):
 
     def __str__(self) -> str:
         return "********"
+
+    def __format__(self, format_spec: str) -> str:
+        return format(str(self), format_spec)
 
 
 def sanitize_uri(uri: URI) -> str:
@@ -77,6 +89,10 @@ def data_to_reader(
         return data.to_reader()
     elif isinstance(data, pa.RecordBatchReader):
         return data
+    elif isinstance(data, Mapping):
+        from .arrow import to_arrow
+
+        return to_arrow(data).to_reader()
     elif (
         type(data).__module__.startswith("polars")
         and data.__class__.__name__ == "DataFrame"
@@ -110,11 +126,19 @@ def validate_schema(schema: pa.Schema):
 
 def _validate_metadata(metadata: dict):
     """
-    Make sure the metadata values are valid utf8 (can be nested)
+    Make sure the metadata keys and values are valid utf8 (can be nested)
 
     Raises ValueError if not valid utf8
     """
     for k, v in metadata.items():
+        if isinstance(k, bytes):
+            try:
+                k.decode("utf8")
+            except UnicodeDecodeError:
+                raise ValueError(
+                    f"Metadata key {k!r} is not valid utf8. "
+                    "Consider base64 encode for generic binary metadata."
+                )
         if isinstance(v, bytes):
             try:
                 v.decode("utf8")

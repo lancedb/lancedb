@@ -67,6 +67,27 @@ def test_contextualizer_with_threshold(raw_df: pd.DataFrame):
     ]
 
 
+def test_contextualizer_groupby_preserves_input_group_order():
+    raw_df = pd.DataFrame(
+        {
+            "token": ["first", "group", "second", "group"],
+            "document_id": [2, 2, 1, 1],
+        }
+    )
+
+    result = (
+        contextualize(raw_df)
+        .window(2)
+        .stride(2)
+        .text_col("token")
+        .groupby("document_id")
+        .to_pandas()
+    )
+
+    assert result.index.to_list() == [0, 2]
+    assert result["token"].to_list() == ["first group", "second group"]
+
+
 def test_contextualizer_empty_dataframe_groupby():
     raw_df = pd.DataFrame(
         {

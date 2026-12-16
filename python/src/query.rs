@@ -493,6 +493,7 @@ pub struct PyQueryRequest {
     pub norm: Option<String>,
     pub order_by: Option<Vec<PyColumnOrdering>>,
     pub scan_in_order: Option<bool>,
+    pub use_scalar_index: Option<bool>,
     pub ordered_results: bool,
     pub page_size: Option<usize>,
     pub page_token: Option<String>,
@@ -558,6 +559,7 @@ impl From<AnyQuery> for PyQueryRequest {
                         .order_by
                         .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
                     scan_in_order: query_request.scan_in_order,
+                    use_scalar_index: query_request.use_scalar_index,
                     ordered_results: query_request.ordered_results,
                     page_size,
                     page_token,
@@ -613,6 +615,7 @@ impl From<AnyQuery> for PyQueryRequest {
                         .order_by
                         .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
                     scan_in_order: vector_query.base.scan_in_order,
+                    use_scalar_index: vector_query.base.use_scalar_index,
                     ordered_results: vector_query.base.ordered_results,
                     page_size,
                     page_token,
@@ -852,6 +855,10 @@ impl Query {
         self.inner = self.inner.clone().ordered_results(ordered);
     }
 
+    pub fn _disable_namespace_pushdown(&mut self) {
+        self.inner = self.inner.clone().disable_namespace_pushdown();
+    }
+
     #[pyo3(signature = (enabled=None))]
     pub fn fast_search(&mut self, enabled: Option<bool>) {
         self.inner
@@ -861,6 +868,10 @@ impl Query {
 
     pub fn use_rte(&mut self, enable: bool) {
         self.inner = self.inner.clone().use_rte(enable);
+    }
+
+    pub fn use_scalar_index(&mut self, enabled: bool) {
+        self.inner = self.inner.clone().use_scalar_index(enabled);
     }
 
     pub fn with_row_id(&mut self) {
@@ -1329,6 +1340,10 @@ impl FTSQuery {
         self.inner = self.inner.clone().ordered_results(ordered);
     }
 
+    pub fn _disable_namespace_pushdown(&mut self) {
+        self.inner = self.inner.clone().disable_namespace_pushdown();
+    }
+
     pub fn r#where(&mut self, predicate: String) {
         self.inner = self.inner.clone().only_if(predicate);
     }
@@ -1390,6 +1405,10 @@ impl FTSQuery {
 
     pub fn use_rte(&mut self, enable: bool) {
         self.inner = self.inner.clone().use_rte(enable);
+    }
+
+    pub fn use_scalar_index(&mut self, enabled: bool) {
+        self.inner = self.inner.clone().use_scalar_index(enabled);
     }
 
     pub fn with_row_id(&mut self) {
@@ -1635,6 +1654,10 @@ impl VectorQuery {
         self.inner = self.inner.clone().ordered_results(ordered);
     }
 
+    pub fn _disable_namespace_pushdown(&mut self) {
+        self.inner = self.inner.clone().disable_namespace_pushdown();
+    }
+
     pub fn r#where(&mut self, predicate: String) {
         self.inner = self.inner.clone().only_if(predicate);
     }
@@ -1703,6 +1726,10 @@ impl VectorQuery {
 
     pub fn use_rte(&mut self, enable: bool) {
         self.inner = self.inner.clone().use_rte(enable);
+    }
+
+    pub fn use_scalar_index(&mut self, enabled: bool) {
+        self.inner = self.inner.clone().use_scalar_index(enabled);
     }
 
     pub fn with_row_id(&mut self) {
@@ -2024,6 +2051,11 @@ impl HybridQuery {
         self.inner_fts.use_rte(enable);
     }
 
+    pub fn use_scalar_index(&mut self, enabled: bool) {
+        self.inner_vec.use_scalar_index(enabled);
+        self.inner_fts.use_scalar_index(enabled);
+    }
+
     pub fn io_buffer_size(&mut self, size: Option<u64>) -> PyResult<()> {
         self.inner_vec.io_buffer_size(size)?;
         self.inner_fts.io_buffer_size(size)?;
@@ -2098,15 +2130,33 @@ impl HybridQuery {
     }
 
     pub fn to_vector_query(&mut self) -> PyResult<VectorQuery> {
+        let mut inner = self.inner_vec.inner.clone().ordered_results(true);
+        let fts_requires_local = self
+            .inner_fts
+            .inner
+            .clone()
+            .full_text_search(self.inner_fts.fts_query_for_execution())
+            .requires_local_namespace_execution();
+        if fts_requires_local || inner.requires_local_namespace_execution() {
+            inner = inner.disable_namespace_pushdown();
+        }
         Ok(VectorQuery {
-            inner: self.inner_vec.inner.clone().ordered_results(true),
+            inner,
             scan_memory: self.inner_vec.scan_memory,
         })
     }
 
     pub fn to_fts_query(&mut self) -> PyResult<FTSQuery> {
+        let mut inner = self.inner_fts.inner.clone().ordered_results(true);
+        let fts_requires_local = inner
+            .clone()
+            .full_text_search(self.inner_fts.fts_query_for_execution())
+            .requires_local_namespace_execution();
+        if fts_requires_local || self.inner_vec.inner.requires_local_namespace_execution() {
+            inner = inner.disable_namespace_pushdown();
+        }
         Ok(FTSQuery {
-            inner: self.inner_fts.inner.clone().ordered_results(true),
+            inner,
             fts_query: self.inner_fts.fts_query.clone(),
             export_fts_query: self.inner_fts.export_fts_query.clone(),
             scan_memory: self.inner_fts.scan_memory,

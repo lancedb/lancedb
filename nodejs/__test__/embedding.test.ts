@@ -1063,6 +1063,72 @@ describe("embedding functions", () => {
     const vector0 = JSON.parse(JSON.stringify(arr[0].vector));
     expect(vector0).toEqual([1, 2, 3]);
   });
+
+  it("preserves embedding_functions metadata on empty createTable when vector column exists", async () => {
+    @register("empty-create-table-mock")
+    class EmptyCreateTableMockEmbedding extends EmbeddingFunction<string> {
+      ndims() {
+        return 3;
+      }
+      embeddingDataType(): Float {
+        return new Float32();
+      }
+      async computeQueryEmbeddings(_data: string) {
+        return [1, 2, 3];
+      }
+      async computeSourceEmbeddings(data: string[]) {
+        return Array.from({ length: data.length }).fill([
+          1, 2, 3,
+        ]) as number[][];
+      }
+    }
+
+    const schema = new Schema([
+      new Field("text", new Utf8(), true),
+      new Field(
+        "vector",
+        new FixedSizeList(3, new Field("item", new Float32(), true)),
+        true,
+      ),
+    ]);
+    const func = new EmptyCreateTableMockEmbedding();
+    const db = await connect(tmpDir.name);
+
+    const fromRecords = await db.createTable("empty_records", [], {
+      schema,
+      embeddingFunction: {
+        function: func,
+        sourceColumn: "text",
+      },
+    });
+    expect(
+      (await fromRecords.schema()).metadata.get("embedding_functions"),
+    ).toBeDefined();
+    await fromRecords.add([{ text: "hello world" }]);
+    // biome-ignore lint/suspicious/noExplicitAny: test
+    const rowsFromRecords = (await fromRecords.query().toArray()) as any[];
+    expect(Array.from(rowsFromRecords[0].vector)).toEqual([1, 2, 3]);
+
+    const customSchema = new Schema(
+      schema.fields,
+      new Map([["custom", "keep-me"]]),
+    );
+    const emptyArrow = new Table(customSchema);
+    const fromArrow = await db.createTable("empty_arrow", emptyArrow, {
+      embeddingFunction: {
+        function: func,
+        sourceColumn: "text",
+      },
+    });
+    const fromArrowSchema = await fromArrow.schema();
+    expect(fromArrowSchema.metadata.get("embedding_functions")).toBeDefined();
+    expect(fromArrowSchema.metadata.get("custom")).toBe("keep-me");
+    await fromArrow.add([{ text: "hello arrow" }]);
+    // biome-ignore lint/suspicious/noExplicitAny: test
+    const rowsFromArrow = (await fromArrow.query().toArray()) as any[];
+    expect(Array.from(rowsFromArrow[0].vector)).toEqual([1, 2, 3]);
+  });
+
   it("should append multiple Python embeddings with the same alias", async () => {
     @register("python-mock", { safeToRestore: true })
     // biome-ignore lint/correctness/noUnusedVariables: the decorator registers this class
@@ -1237,6 +1303,78 @@ describe("embedding functions", () => {
     // An undefined value is the same as a column that is left out.
     await table.add([{ id: 1, text: "hello", subtitle: undefined }]);
     expect(await table.countRows()).toBe(1);
+  });
+
+  it("createTable with LanceSchema preserves omitted nested struct fields and rejects unknown Arrow columns", async () => {
+    @register()
+    class CreateTableLengthEmbedding extends EmbeddingFunction<string> {
+      ndims() {
+        return 1;
+      }
+      embeddingDataType() {
+        return new Float32();
+      }
+      async computeSourceEmbeddings(texts: string[]) {
+        return Array.from(texts, (text) => [text.length]);
+      }
+    }
+    const func = new CreateTableLengthEmbedding();
+    const db = await connect(tmpDir.name);
+    const metaType = new Struct([
+      new Field("a", new Int32(), true),
+      new Field("b", new Utf8(), true),
+    ]);
+    const schema = LanceSchema({
+      id: new Int32(),
+      text: func.sourceField(new Utf8()),
+      vector: func.vectorField(),
+      meta: metaType,
+    });
+
+    // Omitted nested struct fields in initial JS records must be preserved in schema
+    const table = await db.createTable(
+      "create_nested_struct",
+      [{ id: 1, text: "hello", meta: { a: 1 } }],
+      { schema },
+    );
+    const createdSchema = await table.schema();
+    const metaField = createdSchema.fields.find((f) => f.name === "meta");
+    expect(metaField).toBeDefined();
+    expect(
+      (metaField!.type as Struct).children.map((child) => child.name),
+    ).toEqual(["a", "b"]);
+    await table.add([{ id: 2, text: "hi", meta: { a: 2, b: "present" } }]);
+    const rows = (await table.query().toArray()).sort((x, y) => x.id - y.id);
+    expect(rows[0].meta.a).toBe(1);
+    expect(rows[0].meta.b).toBeNull();
+    expect(rows[1].meta.a).toBe(2);
+    expect(rows[1].meta.b).toBe("present");
+
+    // Arrow Table with an unknown column must be rejected rather than silently dropped
+    const arrowWithExtra = new Table({
+      id: pinnedVectorFromArray([1], new Int32()),
+      text: pinnedVectorFromArray(["hello"], new Utf8()),
+      subtitle: pinnedVectorFromArray(["extra"], new Utf8()),
+    });
+    await expect(
+      db.createTable("create_unknown_arrow", arrowWithExtra, { schema }),
+    ).rejects.toThrow("Found field not in schema: subtitle");
+
+    // JS records with unknown top-level or nested struct fields must also be rejected
+    await expect(
+      db.createTable(
+        "create_unknown_record",
+        [{ id: 1, text: "hello", subtitle: "extra" }],
+        { schema },
+      ),
+    ).rejects.toThrow("Found field not in schema: subtitle at row 0");
+    await expect(
+      db.createTable(
+        "create_unknown_nested",
+        [{ id: 1, text: "hello", meta: { a: 1, extra: 2 } }],
+        { schema },
+      ),
+    ).rejects.toThrow("Found field not in schema: meta.extra at row 0");
   });
 
   it("should error when appending to a table with an unregistered embedding function", async () => {

@@ -1251,6 +1251,11 @@ def _normalize_sync_query_window(value: Union[int, float], name: str) -> int:
     whole-number floats, ...) still works, and negative values keep their
     legacy meaning (handled by the caller).
     """
+    if type(value) is int:
+        # Plain ints need no conversion; only the range check below applies.
+        if value > _U32_MAX:
+            raise OverflowError(f"{name} exceeds maximum supported value ({_U32_MAX})")
+        return value
     if isinstance(value, (bool, np.bool_)) or (
         isinstance(value, np.ndarray) and value.dtype == np.bool_
     ):
@@ -1323,7 +1328,9 @@ def _scanner_kwargs_for_query(
         "batch_size_bytes": query.batch_size_bytes,
         # Legacy scalar-index plans can reorder rows. Explicit storage order
         # evaluates filters over the manifest-ordered scan instead.
-        "use_scalar_index": False if query.scan_in_order is True else None,
+        "use_scalar_index": (
+            False if query.scan_in_order is True else query.use_scalar_index
+        ),
         "blob_handling": BLOB_MODE_TO_HANDLING[blob_mode],
         "fragments": fragments,
     }
@@ -2264,6 +2271,10 @@ class Query(pydantic.BaseModel):
     # base table only
     use_rte: Optional[bool] = None
 
+    # scalar index use for the filter: None lets the planner decide, False
+    # evaluates the filter by scanning column data
+    use_scalar_index: Optional[bool] = None
+
     # size of the nearest neighbor list maintained during HNSW search
     ef: Optional[int] = None
 
@@ -2333,6 +2344,7 @@ class Query(pydantic.BaseModel):
         # use_rte is a genuine tri-state (None / True / False); preserve it as-is
         # so a round-tripped query keeps an explicit False.
         query.use_rte = req.use_rte
+        query.use_scalar_index = req.use_scalar_index
         query.vector_column = req.column
         query.vector = req.query_vector
         query.distance_type = req.distance_type
@@ -2569,6 +2581,7 @@ class LanceQueryBuilder(ABC):
         self._fragments = None
         self._fragment_ids = None
         self._use_rte = None
+        self._use_scalar_index = None
         self._vector = None
         self._text = None
         self._ef = None
@@ -3197,7 +3210,7 @@ class LanceQueryBuilder(ABC):
             )
         return self
 
-    def where(self, where: Union[str, Expr], prefilter: bool = True) -> Self:
+    def where(self, where: Union[str, Expr], prefilter: Optional[bool] = None) -> Self:
         """Set the where clause.
 
         Parameters
@@ -3209,6 +3222,7 @@ class LanceQueryBuilder(ABC):
         prefilter: bool, default True
             If True, apply the filter before vector search, otherwise the
             filter is applied on the result of vector search.
+            When omitted, a mode set by an earlier call is kept.
             This feature is **EXPERIMENTAL** and may be removed and modified
             without warning in the future.
 
@@ -3227,7 +3241,8 @@ class LanceQueryBuilder(ABC):
         when one exists.
         """
         self._where = _combine_where(self._where, where)
-        self._postfilter = not prefilter
+        if prefilter is not None:
+            self._postfilter = not prefilter
         return self
 
     def with_row_id(self, with_row_id: bool) -> Self:
@@ -3598,6 +3613,58 @@ class LanceQueryBuilder(ABC):
             The LanceQueryBuilder object.
         """
         self._use_rte = enable
+        return self
+
+    def use_scalar_index(self, enabled: bool = True) -> Self:
+        """Control whether the filter may be evaluated with scalar indexes.
+
+        By default, an Embedded query uses a scalar index on a filtered column
+        when one is available. ``use_scalar_index(False)`` evaluates the filter
+        by scanning the column data instead, which can be faster for reads
+        that select a large share of the table, such as training-data loaders.
+        This matches PyLance's ``use_scalar_index=False`` scanner option. The
+        query returns the same rows either way, with one exception: with
+        ``fast_search()`` on a table that is only partly indexed, the scalar index
+        also limits results to indexed rows, so turning it off makes matching
+        unindexed rows visible as well. Turn off ``fast_search()`` when comparing the
+        index with a scan. Vector and full-text search
+        indexes are not affected; use ``bypass_vector_index()`` to skip a
+        vector index.
+
+        LanceDB Enterprise tables do not support ``use_scalar_index(False)``
+        yet and raise an error. Queries routed through the RTE scanner (see
+        ``use_rte``) ignore it.
+
+        Parameters
+        ----------
+        enabled : bool, default True
+            ``False`` evaluates the filter without scalar indexes. ``True``
+            keeps the default behavior.
+
+        Returns
+        -------
+        LanceQueryBuilder
+            The LanceQueryBuilder object.
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> from lancedb.index import BTree
+        >>> db = lancedb.connect("memory://")
+        >>> table = db.create_table("use_scalar_index", [{"id": i} for i in range(4)])
+        >>> table.create_index("id", config=BTree())
+        >>> (
+        ...     table.search()
+        ...     .where("id >= 2")
+        ...     .use_scalar_index(False)
+        ...     .select(["id"])
+        ...     .to_arrow()
+        ...     .sort_by("id")
+        ...     .to_pylist()
+        ... )
+        [{'id': 2}, {'id': 3}]
+        """
+        self._use_scalar_index = enabled
         return self
 
     def io_buffer_size(self, size: Optional[int]) -> Self:
@@ -4407,6 +4474,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             fragments=self._fragments,
             fragment_ids=self._fragment_ids,
             use_rte=self._use_rte,
+            use_scalar_index=self._use_scalar_index,
             offset=self._offset,
             fast_search=self._fast_search,
             ordered=False
@@ -4764,6 +4832,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
                 fragments=self._fragments,
                 fragment_ids=self._fragment_ids,
                 use_rte=self._use_rte,
+                use_scalar_index=self._use_scalar_index,
                 full_text_query=FullTextSearchQuery(
                     query=self._query_with_phrase_semantics(),
                     columns=self._fts_columns,
@@ -5057,6 +5126,7 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
                 fragments=self._fragments,
                 fragment_ids=self._fragment_ids,
                 use_rte=self._use_rte,
+                use_scalar_index=self._use_scalar_index,
                 offset=self._offset,
                 order_by=self._order_by,
                 scan_in_order=self._scan_in_order,
@@ -6224,6 +6294,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         if self._use_rte is not None:
             self._vector_query.use_rte(self._use_rte)
             self._fts_query.use_rte(self._use_rte)
+        if self._use_scalar_index is not None:
+            self._vector_query.use_scalar_index(self._use_scalar_index)
+            self._fts_query.use_scalar_index(self._use_scalar_index)
         if self._io_buffer_size is not None:
             self._vector_query.io_buffer_size(self._io_buffer_size)
             self._fts_query.io_buffer_size(self._io_buffer_size)
@@ -7714,6 +7787,35 @@ class AsyncStandardQuery(AsyncQueryBase):
         self._inner.use_rte(enable)
         return self
 
+    def use_scalar_index(self, enabled: bool = True) -> Self:
+        """
+        Control whether the filter may be evaluated with scalar indexes.
+
+        By default, an Embedded query uses a scalar index on a filtered column
+        when one is available. ``use_scalar_index(False)`` evaluates the filter
+        by scanning the column data instead, which can be faster for reads
+        that select a large share of the table, such as training-data loaders.
+        This matches PyLance's ``use_scalar_index=False`` scanner option. The
+        query returns the same rows either way, with one exception: with
+        ``fast_search()`` on a table that is only partly indexed, the scalar index
+        also limits results to indexed rows, so turning it off makes matching
+        unindexed rows visible as well. Turn off ``fast_search()`` when comparing the
+        index with a scan. Vector and full-text search
+        indexes are not affected.
+
+        LanceDB Enterprise tables do not support ``use_scalar_index(False)``
+        yet and raise an error. Queries routed through the RTE scanner (see
+        ``use_rte``) ignore it.
+
+        Parameters
+        ----------
+        enabled : bool, default True
+            ``False`` evaluates the filter without scalar indexes. ``True``
+            keeps the default behavior.
+        """
+        self._inner.use_scalar_index(enabled)
+        return self
+
     def postfilter(self) -> Self:
         """
         If this is called then filtering will happen after the search instead of
@@ -8484,6 +8586,8 @@ class AsyncVectorQuery(
             self
         """
         self._force_local_namespace = True
+        if hasattr(self._inner, "_disable_namespace_pushdown"):
+            self._inner._disable_namespace_pushdown()
         return self
 
     def rerank(

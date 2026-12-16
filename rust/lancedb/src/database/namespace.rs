@@ -258,6 +258,10 @@ impl Database for LanceNamespaceDatabase {
         &self.uri
     }
 
+    fn session(&self) -> Option<Arc<lance::session::Session>> {
+        self.session.clone()
+    }
+
     async fn read_consistency(&self) -> Result<ReadConsistency> {
         if let Some(interval) = self.read_consistency_interval {
             if interval.is_zero() {
@@ -611,12 +615,16 @@ impl Database for LanceNamespaceDatabase {
         branch: Option<String>,
         version: Option<u64>,
     ) -> Result<Arc<dyn BaseTable>> {
+        let read_params = crate::table::read_params::resolve_open_table_read_params(
+            request.lance_read_params,
+            request.index_cache_size,
+        );
         let native_table = NativeTable::open_from_namespace_at_snapshot_with_base_store_params(
             self.namespace.clone(),
             &request.name,
             request.namespace_path.clone(),
             None, // write_store_wrapper not used for namespace connections
-            request.lance_read_params,
+            Some(read_params),
             self.read_consistency_interval,
             self.pushdown_operations.clone(),
             self.session.clone(),
@@ -3030,6 +3038,67 @@ mod tests {
         assert!(
             err.to_string().contains("base_store_params"),
             "expected cross-authority rejection for unrelated base, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_namespace_open_table_honors_index_cache_size() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let mut props = HashMap::new();
+        props.insert(
+            "root".to_string(),
+            tmp_dir.path().to_str().unwrap().to_string(),
+        );
+        let conn = crate::connect_namespace("dir", props)
+            .execute()
+            .await
+            .unwrap();
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1]))]).unwrap();
+        conn.create_table("items", batch).execute().await.unwrap();
+
+        let disabled = conn
+            .open_table("items")
+            .index_cache_size(0)
+            .execute()
+            .await
+            .unwrap();
+        let disabled_diag = disabled
+            .as_native()
+            .unwrap()
+            .dataset
+            .get()
+            .await
+            .unwrap()
+            .session()
+            .cache_diagnostics();
+        assert_eq!(disabled_diag.index.backend.capacity_bytes, Some(0));
+        assert_eq!(disabled_diag.index.backend.enabled, Some(false));
+
+        let mut expected_params = lance::dataset::ReadParams::default();
+        #[allow(deprecated)]
+        expected_params.index_cache_size(2);
+        let sized = conn
+            .open_table("items")
+            .storage_option("table_opt", "true")
+            .index_cache_size(2)
+            .execute()
+            .await
+            .unwrap();
+        let sized_diag = sized
+            .as_native()
+            .unwrap()
+            .dataset
+            .get()
+            .await
+            .unwrap()
+            .session()
+            .cache_diagnostics();
+        assert_eq!(
+            sized_diag.index.backend.capacity_bytes,
+            Some(expected_params.index_cache_size_bytes as u64)
         );
     }
 }

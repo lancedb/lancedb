@@ -122,6 +122,8 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
         *args,
         **kwargs,
     ) -> List[List[float]]:
+        if len(texts) == 0:
+            return []
         return self._watsonx_client.embed_documents(
             texts=list(texts),
             *args,

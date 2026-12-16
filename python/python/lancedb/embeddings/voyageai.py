@@ -439,6 +439,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
                         input_type="document",
                         **kwargs,
                     )
+                    self._check_batch_size(batch, result.embeddings)
                     embeddings.extend(result.embeddings)
                 return embeddings
             # Extract texts for batching
@@ -558,6 +559,14 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
 
             return embed_batch
 
+    @staticmethod
+    def _check_batch_size(batch, embeddings):
+        if len(embeddings) != len(batch):
+            raise ValueError(
+                f"VoyageAI returned {len(embeddings)} embeddings "
+                f"for {len(batch)} inputs"
+            )
+
     def _embed_with_batching(
         self, client, texts: List[str], input_type: str = "document", **kwargs
     ) -> List[np.array]:
@@ -589,6 +598,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         all_embeddings = []
         for batch in self._build_batches(client, texts):
             batch_embeddings = embed_fn(batch)
+            self._check_batch_size(batch, batch_embeddings)
             all_embeddings.extend(batch_embeddings)
 
         return all_embeddings

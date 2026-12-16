@@ -262,9 +262,11 @@ class JinaEmbeddings(ImageEmbeddingFunction):
         texts: list[str] or np.ndarray (of str)
             The texts to embed
         """
-        resp = self._session.post(
+        response = self._session.post(
             API_URL, json={"input": input, "model": self.name}
-        ).json()
+        )
+        response.raise_for_status()
+        resp = response.json()
         if "data" not in resp:
             raise RuntimeError(resp["detail"])
 

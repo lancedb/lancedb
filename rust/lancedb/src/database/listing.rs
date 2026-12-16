@@ -985,18 +985,17 @@ impl ListingDatabase {
         // Some ReadParams are exposed in the OpenTableBuilder, but we also
         // let the user provide their own ReadParams.
         //
-        // If we have a user provided ReadParams use that
-        // If we don't then start with the default ReadParams and customize it with
-        // the options from the OpenTableBuilder
-        let mut read_params = request.lance_read_params.unwrap_or_else(|| {
-            let mut default_params = ReadParams::default();
-            if let Some(index_cache_size) = request.index_cache_size {
-                #[allow(deprecated)]
-                default_params.index_cache_size(index_cache_size as usize);
-            }
-            default_params
-        });
-        read_params.session(self.session.clone());
+        // Explicit `lance_read_params` cache/session overrides take precedence,
+        // while `index_cache_size` still applies when `lance_read_params` was
+        // only initialized for storage options or other unrelated settings.
+        let mut read_params = crate::table::read_params::resolve_open_table_read_params(
+            request.lance_read_params,
+            request.index_cache_size,
+        );
+        crate::table::read_params::apply_session_to_read_params(
+            &mut read_params,
+            self.session.clone(),
+        );
 
         let native_table = match NativeTable::open_at_snapshot_with_base_store_params(
             &table_uri,
@@ -1039,6 +1038,10 @@ impl Database for ListingDatabase {
 
     fn uri(&self) -> &str {
         &self.uri
+    }
+
+    fn session(&self) -> Option<Arc<lance::session::Session>> {
+        Some(self.session.clone())
     }
 
     async fn read_consistency(&self) -> Result<ReadConsistency> {
@@ -4982,5 +4985,88 @@ mod tests {
                 "child namespace table must inherit data_storage_version (use_url_uri={use_url_uri})"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_open_table_index_cache_size_with_storage_options() {
+        let tmp_dir = tempdir().unwrap();
+        let uri = tmp_dir.path().to_str().unwrap();
+
+        let db = crate::connect(uri)
+            .storage_option("custom_test_option", "1")
+            .execute()
+            .await
+            .unwrap();
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1]))]).unwrap();
+        db.create_table("items", batch).execute().await.unwrap();
+
+        // Connection-level storage options populate `request.lance_read_params`
+        // before resolving `ReadParams`; `index_cache_size` must still apply.
+        let disabled = db
+            .open_table("items")
+            .index_cache_size(0)
+            .execute()
+            .await
+            .unwrap();
+        let disabled_diag = disabled
+            .as_native()
+            .unwrap()
+            .dataset
+            .get()
+            .await
+            .unwrap()
+            .session()
+            .cache_diagnostics();
+        assert_eq!(disabled_diag.index.backend.capacity_bytes, Some(0));
+        assert_eq!(disabled_diag.index.backend.enabled, Some(false));
+
+        // Table-level storage options also initialize `lance_read_params`.
+        let mut expected_params = ReadParams::default();
+        #[allow(deprecated)]
+        expected_params.index_cache_size(2);
+        let sized = db
+            .open_table("items")
+            .storage_option("table_opt", "true")
+            .index_cache_size(2)
+            .execute()
+            .await
+            .unwrap();
+        let sized_diag = sized
+            .as_native()
+            .unwrap()
+            .dataset
+            .get()
+            .await
+            .unwrap()
+            .session()
+            .cache_diagnostics();
+        assert_eq!(
+            sized_diag.index.backend.capacity_bytes,
+            Some(expected_params.index_cache_size_bytes as u64)
+        );
+
+        // Explicit `lance_read_params` index cache override still takes precedence.
+        let mut explicit_params = ReadParams::default();
+        explicit_params.index_cache_size_bytes(4096);
+        let explicit = db
+            .open_table("items")
+            .lance_read_params(explicit_params)
+            .index_cache_size(0)
+            .execute()
+            .await
+            .unwrap();
+        let explicit_diag = explicit
+            .as_native()
+            .unwrap()
+            .dataset
+            .get()
+            .await
+            .unwrap()
+            .session()
+            .cache_diagnostics();
+        assert_eq!(explicit_diag.index.backend.capacity_bytes, Some(4096));
     }
 }

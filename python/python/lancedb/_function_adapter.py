@@ -1241,8 +1241,7 @@ class Udf:
                 "callable class changed its async signature during initialization"
             )
         self.entry = obj
-        # A generator callable returns a table: each yielded value is a row.
-        self.is_table = inspect.isgeneratorfunction(
+        is_generator = inspect.isgeneratorfunction(
             obj if inspect.isfunction(obj) else getattr(type(obj), "__call__", None)
         )
         if self.is_async or (initialization is not None and inspect.isclass(entry)):
@@ -1255,6 +1254,9 @@ class Udf:
             raise InitializationError(
                 f"cannot inspect callable contract: {_format_exception(exc)}"
             ) from exc
+        # A row-mode generator returns a table: each yielded value is a row.
+        # A batch-mode generator yields the values of its one batch.
+        self.is_table = is_generator and self.mode == MODE_ROWS
 
     def table_schema(self):
         """Schema of `apply_table` chunks: the input row, then its output row."""
@@ -1279,7 +1281,7 @@ class Udf:
         exceeds `chunk_bytes` halves the row count of those after it, so one
         input row's output is never held whole.
         """
-        if not self.is_table or self.mode != MODE_ROWS or self.is_async:
+        if not self.is_table or self.is_async:
             raise ExecutionError("Function does not return a table")
         if not batch.schema.equals(self.input_schema, check_metadata=True):
             raise ExecutionError(

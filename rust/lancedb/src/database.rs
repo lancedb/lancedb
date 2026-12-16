@@ -527,6 +527,10 @@ pub trait Database:
 {
     /// Get the uri of the database
     fn uri(&self) -> &str;
+    /// Return the connection's shared Lance session, if any.
+    fn session(&self) -> Option<Arc<lance::session::Session>> {
+        None
+    }
     /// Get the read consistency of the database
     async fn read_consistency(&self) -> Result<ReadConsistency>;
     /// List immediate child namespace names in the given namespace

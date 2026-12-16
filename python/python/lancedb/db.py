@@ -21,11 +21,13 @@ from typing import (
     List,
     Literal,
     Optional,
+    Self,
     Sequence,
     Tuple,
     Union,
 )
 from uuid import UUID
+from urllib.request import url2pathname
 
 if sys.version_info >= (3, 12):
     from typing import override
@@ -542,6 +544,10 @@ class DBConnection(EnforceOverrides):
 
             - list-of-dict
 
+            - columnar mapping of column names to equal-length 1D/2D
+              `numpy.ndarray`, `pyarrow.Array`, or `pyarrow.ChunkedArray`
+              (single-row dicts are rejected)
+
             - pandas.DataFrame
 
             - pyarrow.Table or pyarrow.RecordBatch
@@ -747,7 +753,9 @@ class DBConnection(EnforceOverrides):
 
             This cache applies to the entire opened table, across all indices.
             Setting this value higher will increase performance on larger datasets
-            at the expense of more RAM
+            at the expense of more RAM. Setting this creates an independent
+            table-scoped cache instead of sharing the connection's Session
+            caches; omit it to retain aggregate cache budgeting.
         storage_options: dict, optional
             Additional options for the storage backend. Options already set on the
             connection will be inherited by the table, but can be overridden here.
@@ -1961,12 +1969,12 @@ class LanceDBConnection(DBConnection):
         is_local = isinstance(uri, Path) or scheme == "file"
         if is_local:
             if isinstance(uri, str):
-                # Strip file:// or file:/ scheme if present
+                # Decode only explicit URIs; '%' in a plain filesystem path is literal.
                 # file:///path becomes file:/path after URL normalization
                 if uri.startswith("file://"):
-                    uri = uri[7:]  # Remove "file://"
+                    uri = url2pathname(uri[7:])
                 elif uri.startswith("file:/"):
-                    uri = uri[5:]  # Remove "file:"
+                    uri = url2pathname(uri[5:])
 
                 if sys.platform == "win32":
                     # On Windows, a path like /C:/path should become C:/path
@@ -3190,7 +3198,7 @@ class AsyncConnection(object):
 
     >>> import lancedb
     >>> async def doctest_example():
-    ...   with await lancedb.connect_async("/tmp/my_dataset") as conn:
+    ...   async with await lancedb.connect_async("/tmp/my_dataset") as conn:
     ...     # do something with the connection
     ...     pass
     ...   # conn is closed here
@@ -3217,6 +3225,12 @@ class AsyncConnection(object):
         return self
 
     def __exit__(self, *_):
+        self.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_) -> None:
         self.close()
 
     def is_open(self):
@@ -3533,6 +3547,10 @@ class AsyncConnection(object):
 
             - list-of-dict
 
+            - columnar mapping of column names to equal-length 1D/2D
+              `numpy.ndarray`, `pyarrow.Array`, or `pyarrow.ChunkedArray`
+              (single-row dicts are rejected)
+
             - pandas.DataFrame
 
             - pyarrow.Table or pyarrow.RecordBatch
@@ -3826,7 +3844,9 @@ class AsyncConnection(object):
 
             This cache applies to the entire opened table, across all indices.
             Setting this value higher will increase performance on larger datasets
-            at the expense of more RAM
+            at the expense of more RAM. Setting this creates an independent
+            table-scoped cache instead of sharing the connection's Session
+            caches; omit it to retain aggregate cache budgeting.
         location: str, optional
             The explicit location (URI) of the table. If provided, the table will be
             opened from this location instead of deriving it from the database URI

@@ -51,3 +51,151 @@ def test_jina_reranker_accepts_successful_response():
     assert result["text"].to_pylist() == ["second document"]
     assert result["_relevance_score"].to_pylist() == pytest.approx([0.9])
     assert "_distance" not in result.column_names
+
+
+@pytest.mark.parametrize(
+    "score",
+    [
+        16777218,
+        -33554432,
+        1208925819614629174706176,
+        340282346638528859811704183484516925440,
+    ],
+)
+def test_jina_reranker_accepts_large_integer_scores(score):
+    body = f'{{"results": [{{"index": 0, "relevance_score": {score}}}]}}'.encode()
+    candidates = pa.table({"text": ["a document"], "_distance": [0.1]})
+
+    result = jina_with_body(body).rerank_vector("query", candidates)
+
+    assert result["text"].to_pylist() == ["a document"]
+    assert result["_relevance_score"].to_pylist() == [float(score)]
+
+
+def jina_with_body(body: bytes, status: int = 200, **kwargs) -> JinaReranker:
+    response = requests.Response()
+    response.status_code = status
+    response._content = body
+    reranker = JinaReranker(api_key="test-key", **kwargs)
+    reranker._client = Mock(spec=requests.Session)
+    reranker._client.post.return_value = response
+    return reranker
+
+
+@pytest.mark.parametrize(
+    "api_key, env_key",
+    [(None, None), ("", None), (None, ""), ("", ""), (None, " \n"), ("  ", None)],
+)
+def test_jina_reranker_rejects_missing_or_blank_api_key(monkeypatch, api_key, env_key):
+    if env_key is None:
+        monkeypatch.delenv("JINA_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("JINA_API_KEY", env_key)
+
+    with pytest.raises(ValueError, match="JINA_API_KEY not set"):
+        JinaReranker(api_key=api_key)._client
+
+
+@pytest.mark.parametrize(
+    "api_key, env_key, expected",
+    [
+        ("explicit-key", "", "explicit-key"),
+        ("explicit-key", "env-key", "explicit-key"),
+        (None, "env-key", "env-key"),
+        ("", "env-key", "env-key"),
+        ("  ", "env-key", "env-key"),
+    ],
+)
+def test_jina_reranker_resolves_api_key(monkeypatch, api_key, env_key, expected):
+    monkeypatch.setenv("JINA_API_KEY", env_key)
+
+    client = JinaReranker(api_key=api_key)._client
+
+    assert client.headers["Authorization"] == f"Bearer {expected}"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"null",
+        b"[]",
+        b"7",
+        b'"results"',
+        b"{}",
+        b'{"error": "Something failed"}',
+        b'{"results": null}',
+        b'{"results": {}}',
+        b'{"results": "abc"}',
+        b'{"results": [null]}',
+        b'{"results": [[0, 0.9]]}',
+        b'{"results": [{"relevance_score": 0.9}]}',
+        b'{"results": [{"index": 0}]}',
+        b'{"results": [{"index": 0, "relevance_score": "high"}]}',
+        b'{"results": [{"index": 0, "relevance_score": null}]}',
+        b'{"results": [{"index": 0, "relevance_score": true}]}',
+        b'{"results": [{"index": 0, "relevance_score": NaN}]}',
+        b'{"results": [{"index": 0, "relevance_score": Infinity}]}',
+        b'{"results": [{"index": 0, "relevance_score": -Infinity}]}',
+        b'{"results": [{"index": 0, "relevance_score": 1e39}]}',
+        b'{"results": [{"index": 0, "relevance_score": -1e39}]}',
+        b'{"results": [{"index": 0, "relevance_score": ' + b"9" * 400 + b"}]}",
+        b'{"detail": "   "}',
+    ],
+)
+def test_jina_reranker_rejects_malformed_response(body):
+    candidates = pa.table({"text": ["a document"], "_distance": [0.1]})
+
+    with pytest.raises(RuntimeError, match="malformed rerank response"):
+        jina_with_body(body).rerank_vector("query", candidates)
+
+
+@pytest.mark.parametrize(
+    "status, body",
+    [
+        (200, b""),
+        (200, b"<html>ok</html>"),
+        (204, b""),
+    ],
+)
+def test_jina_reranker_rejects_invalid_json_on_success(status, body):
+    candidates = pa.table({"text": ["a document"], "_distance": [0.1]})
+
+    with pytest.raises(RuntimeError, match="malformed rerank response") as error:
+        jina_with_body(body, status=status).rerank_vector("query", candidates)
+
+    assert isinstance(error.value.__cause__, ValueError)
+
+
+def test_jina_reranker_reports_error_detail():
+    candidates = pa.table({"text": ["a document"], "_distance": [0.1]})
+
+    with pytest.raises(RuntimeError, match="^Model not found$"):
+        jina_with_body(b'{"detail": "Model not found"}').rerank_vector(
+            "query", candidates
+        )
+
+
+@pytest.mark.parametrize(
+    "method, search_score", [("rerank_vector", "_distance"), ("rerank_fts", "_score")]
+)
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_jina_reranker_return_score(method, search_score, return_score):
+    reranker = jina_with_body(
+        b'{"results": [{"index": 0, "relevance_score": 0.9}]}',
+        return_score=return_score,
+    )
+    candidates = pa.table({"text": ["a document"], search_score: [0.1]})
+
+    result = getattr(reranker, method)("query", candidates)
+
+    assert result["_relevance_score"].to_pylist() == pytest.approx([0.9])
+    assert (search_score in result.column_names) == (return_score == "all")
+
+
+@pytest.mark.parametrize("method", ["rerank_vector", "rerank_fts"])
+def test_jina_reranker_accepts_results_without_search_score(method):
+    reranker = jina_with_body(b'{"results": [{"index": 0, "relevance_score": 0.9}]}')
+
+    result = getattr(reranker, method)("query", pa.table({"text": ["a document"]}))
+
+    assert result.column_names == ["text", "_relevance_score"]

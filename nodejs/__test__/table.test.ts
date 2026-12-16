@@ -548,6 +548,53 @@ describe.each(arrowVersions)(
       expect(await table.countRows("id == 2")).toBe(0);
       expect(await table.countRows("id == 7")).toBe(1);
       expect(await table.countRows("id == 10")).toBe(1);
+
+      // Explicit undefined values alongside valuesSql should not throw TypeError
+      await table.update({
+        values: undefined,
+        valuesSql: { id: "id + 1" },
+        where: "id == 10",
+        // biome-ignore lint/suspicious/noExplicitAny: runtime option shape test
+      } as any);
+      expect(await table.countRows("id == 11")).toBe(1);
+
+      // Explicit undefined valuesSql alongside values should work too
+      await table.update({
+        values: { id: 12 },
+        valuesSql: undefined,
+        where: "id == 11",
+        // biome-ignore lint/suspicious/noExplicitAny: runtime option shape test
+      } as any);
+      expect(await table.countRows("id == 12")).toBe(1);
+
+      // Passing both values and valuesSql should reject instead of silently dropping valuesSql
+      await expect(
+        table.update({
+          values: { id: 99 },
+          valuesSql: { id: "id + 1" },
+          // biome-ignore lint/suspicious/noExplicitAny: runtime option shape test
+        } as any),
+      ).rejects.toThrow("Only one of 'values' or 'valuesSql' can be provided");
+
+      // Passing neither (both undefined) should reject clearly
+      await expect(
+        table.update({
+          values: undefined,
+          valuesSql: undefined,
+          // biome-ignore lint/suspicious/noExplicitAny: runtime option shape test
+        } as any),
+      ).rejects.toThrow("Either 'values' or 'valuesSql' must be provided");
+    });
+
+    it("should still support legacy string updates on columns named values or valuesSql", async () => {
+      const db = await connect(tmpDir.name);
+      const named = await db.createTable("named_update_cols", [
+        { values: "a", valuesSql: "b" },
+      ]);
+      await named.update({ values: "'x'", valuesSql: "'y'" });
+      const [row] = await named.query().toArray();
+      expect(row.values).toBe("x");
+      expect(row.valuesSql).toBe("y");
     });
 
     it("updates a binary column from a SharedArrayBuffer", async () => {
@@ -4353,6 +4400,69 @@ describe("when dealing with blob columns", () => {
     await expect(table.countRows()).resolves.toBe(0);
   });
 
+  it("supports allowExternalBlobOutsideBases in createTable and rejects it in createEmptyTable", async () => {
+    const tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field("id", new Int64(), true),
+      blob("payload"),
+    ]);
+    const externalDir = tmp.dirSync({ unsafeCleanup: true });
+    const payload = new Uint8Array([9, 8, 7, 6]);
+    const filePath = path.join(externalDir.name, "created.bin");
+    fs.writeFileSync(filePath, payload);
+    const uri = pathToFileURL(filePath).toString();
+
+    await expect(
+      db.createEmptyTable("empty_external", schema, {
+        allowExternalBlobOutsideBases: true,
+      }),
+    ).rejects.toThrow("allowExternalBlobOutsideBases");
+
+    await expect(
+      db.createTable("rejected_default", [{ id: 1n, payload: uri }], {
+        schema,
+      }),
+    ).rejects.toThrow("allow_external_blob_outside_bases");
+
+    await expect(
+      db.createTable("rejected_false", [{ id: 1n, payload: uri }], {
+        schema,
+        allowExternalBlobOutsideBases: false,
+      }),
+    ).rejects.toThrow("allow_external_blob_outside_bases");
+
+    const created = await db.createTable(
+      "allowed_created",
+      [{ id: 1n, payload: uri }],
+      {
+        schema,
+        allowExternalBlobOutsideBases: true,
+      },
+    );
+    await expect(created.countRows()).resolves.toBe(1);
+    created.close();
+
+    const defaultReopened = await db.openTable("allowed_created");
+    const defaultRows = await defaultReopened.query().withRowId().toArray();
+    await expect(
+      defaultReopened.fetchBlobs("payload", [defaultRows[0]._rowid as bigint]),
+    ).rejects.toThrow("allow_external_blob_outside_bases");
+    defaultReopened.close();
+
+    const reopened = await db.openTable("allowed_created", undefined, {
+      allowExternalBlobOutsideBases: true,
+    });
+    const rows = await reopened.query().withRowId().toArray();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].payload.blob_uri).toBe(uri);
+    const bytes = await reopened.fetchBlobs("payload", [
+      rows[0]._rowid as bigint,
+    ]);
+    expect(bytes[0]).toEqual(Buffer.from(payload));
+    reopened.close();
+  });
+
   it("requires an explicit opt-in for blob URIs outside registered bases", async () => {
     const { table, uri } = await openExternalBlobTable();
 
@@ -5705,24 +5815,164 @@ describe("query option validation", () => {
       "limit must be an integer between 0 and 4294967295",
     );
     expect(() => table.vectorSearch([0.1, 0.2]).nprobes(1.5)).toThrow(
-      "nprobes must be a non-negative integer",
+      "nprobes must be an integer between 0 and 4294967295",
     );
     expect(() => table.vectorSearch([0.1, 0.2]).minimumNprobes(0.5)).toThrow(
-      "minimumNprobes must be a non-negative integer",
+      "minimumNprobes must be an integer between 0 and 4294967295",
     );
     expect(() => table.vectorSearch([0.1, 0.2]).maximumNprobes(2.5)).toThrow(
-      "maximumNprobes must be a non-negative integer",
+      "maximumNprobes must be an integer between 0 and 4294967295",
     );
     expect(() => table.vectorSearch([0.1, 0.2]).ef(3.5)).toThrow(
-      "ef must be a non-negative integer",
+      "ef must be an integer between 0 and 4294967295",
     );
     expect(() => table.vectorSearch([0.1, 0.2]).refineFactor(1.5)).toThrow(
-      "refineFactor must be a non-negative integer",
+      "refineFactor must be an integer between 0 and 4294967295",
     );
     // searchEffort is legitimately fractional and must keep working.
     expect(() =>
       table.vectorSearch([0.1, 0.2]).searchEffort(0.75),
     ).not.toThrow();
+  });
+
+  it("checks vector query options against the native u32 range", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable("my_table", [
+      { id: 1n, vector: [0.1, 0.2] },
+    ]);
+    const invalidU32 = [
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      4294967296,
+      4294967297,
+    ];
+    for (const value of invalidU32) {
+      expect(() => table.vectorSearch([0.1, 0.2]).nprobes(value)).toThrow(
+        "nprobes must be an integer between 0 and 4294967295",
+      );
+      expect(() =>
+        table.vectorSearch([0.1, 0.2]).minimumNprobes(value),
+      ).toThrow("minimumNprobes must be an integer between 0 and 4294967295");
+      expect(() =>
+        table.vectorSearch([0.1, 0.2]).maximumNprobes(value),
+      ).toThrow("maximumNprobes must be an integer between 0 and 4294967295");
+      expect(() => table.vectorSearch([0.1, 0.2]).ef(value)).toThrow(
+        "ef must be an integer between 0 and 4294967295",
+      );
+      expect(() => table.vectorSearch([0.1, 0.2]).refineFactor(value)).toThrow(
+        "refineFactor must be an integer between 0 and 4294967295",
+      );
+    }
+    // The upper u32 boundary is accepted, and 0 preserves existing Rust semantics.
+    expect(() =>
+      table.vectorSearch([0.1, 0.2]).nprobes(4294967295),
+    ).not.toThrow();
+    expect(() =>
+      table.vectorSearch([0.1, 0.2]).minimumNprobes(4294967295),
+    ).not.toThrow();
+    expect(() =>
+      table.vectorSearch([0.1, 0.2]).maximumNprobes(4294967295),
+    ).not.toThrow();
+    expect(() => table.vectorSearch([0.1, 0.2]).ef(4294967295)).not.toThrow();
+    expect(() =>
+      table.vectorSearch([0.1, 0.2]).refineFactor(4294967295),
+    ).not.toThrow();
+    expect(() => table.vectorSearch([0.1, 0.2]).nprobes(0)).toThrow(
+      "Invalid input, nprobes must be greater than 0",
+    );
+    expect(() => table.vectorSearch([0.1, 0.2]).minimumNprobes(0)).toThrow(
+      "Invalid input, minimum_nprobes must be greater than 0",
+    );
+    expect(() =>
+      table.vectorSearch([0.1, 0.2]).maximumNprobes(0),
+    ).not.toThrow();
+    expect(() => table.vectorSearch([0.1, 0.2]).ef(0)).not.toThrow();
+    expect(() => table.vectorSearch([0.1, 0.2]).refineFactor(0)).not.toThrow();
+  });
+
+  it("checks FTS MatchQuery and PhraseQuery options against the native u32 range", () => {
+    const invalidU32 = [
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      4294967296,
+    ];
+    for (const value of invalidU32) {
+      expect(
+        () => new MatchQuery("hello", "text", { fuzziness: value }),
+      ).toThrow("fuzziness must be an integer between 0 and 4294967295");
+      expect(
+        () => new MatchQuery("hello", "text", { maxExpansions: value }),
+      ).toThrow("maxExpansions must be an integer between 0 and 4294967295");
+      expect(
+        () => new MatchQuery("hello", "text", { prefixLength: value }),
+      ).toThrow("prefixLength must be an integer between 0 and 4294967295");
+      expect(
+        () => new PhraseQuery("hello world", "text", { slop: value }),
+      ).toThrow("slop must be an integer between 0 and 4294967295");
+    }
+    expect(
+      () =>
+        new MatchQuery("hello", "text", {
+          fuzziness: 0,
+          maxExpansions: 0,
+          prefixLength: 0,
+        }),
+    ).not.toThrow();
+    expect(
+      () =>
+        new MatchQuery("hello", "text", {
+          fuzziness: 4294967295,
+          maxExpansions: 4294967295,
+          prefixLength: 4294967295,
+        }),
+    ).not.toThrow();
+    // Explicit null still selects automatic fuzziness.
+    expect(
+      () =>
+        new MatchQuery("hello", "text", {
+          fuzziness: null as unknown as number,
+        }),
+    ).not.toThrow();
+    expect(
+      () => new PhraseQuery("hello world", "text", { slop: 0 }),
+    ).not.toThrow();
+    expect(
+      () => new PhraseQuery("hello world", "text", { slop: 4294967295 }),
+    ).not.toThrow();
+  });
+
+  it("checks execution maxBatchLength and timeoutMs against the native u32 range", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable("my_table", [
+      { id: 1n, vector: [0.1, 0.2] },
+    ]);
+    const invalidU32 = [
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      4294967296,
+    ];
+    for (const value of invalidU32) {
+      await expect(
+        table.query().toArrow({ maxBatchLength: value }),
+      ).rejects.toThrow(
+        "maxBatchLength must be an integer between 0 and 4294967295",
+      );
+      await expect(table.query().toArray({ timeoutMs: value })).rejects.toThrow(
+        "timeoutMs must be an integer between 0 and 4294967295",
+      );
+    }
+    expect(await table.query().toArray({ maxBatchLength: 0 })).toHaveLength(1);
+    expect(
+      await table
+        .query()
+        .toArray({ maxBatchLength: 4294967295, timeoutMs: 4294967295 }),
+    ).toHaveLength(1);
   });
 
   it("checks limit against the native u32 range and preserves limit(0)", async () => {

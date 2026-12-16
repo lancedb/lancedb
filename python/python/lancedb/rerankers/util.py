@@ -18,3 +18,11 @@ def check_reranker_result(result):
             "rerank_hybrid must return a pyarrow.Table with a column"
             "named `_relevance_score`"
         )
+
+
+def validate_document_indices(indices, num_documents: int) -> None:
+    """Check returned positions against the documents sent to the reranker."""
+    if any(type(i) is not int or not 0 <= i < num_documents for i in indices):
+        raise ValueError("Reranker returned an invalid document index")
+    if len(set(indices)) != len(indices):
+        raise ValueError("Reranker returned a duplicate document index")
