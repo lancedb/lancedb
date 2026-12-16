@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from lancedb.embeddings import get_registry
 from lancedb.embeddings.openai import OpenAIEmbeddings
+from lancedb.embeddings.utils import MissingApiKeyError
 
 
 @pytest.fixture
@@ -23,6 +24,40 @@ def mock_openai_client(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     )
     monkeypatch.setattr(OpenAIEmbeddings, "_openai_client", client)
     return client
+
+
+@pytest.mark.parametrize("base_url", [None, "http://localhost:8000/v1"])
+def test_openai_missing_api_key_does_not_retry(
+    monkeypatch: pytest.MonkeyPatch, base_url: str | None
+) -> None:
+    pytest.importorskip("openai")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_ADMIN_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    model = get_registry().get("openai").create(base_url=base_url)
+
+    with (
+        patch("time.sleep") as sleep,
+        pytest.raises(MissingApiKeyError, match="OPENAI_API_KEY"),
+    ):
+        model.compute_source_embeddings_with_retry(["hello"])
+    sleep.assert_not_called()
+
+
+def test_openai_empty_admin_key_still_creates_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    openai = pytest.importorskip("openai")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_ADMIN_KEY", "")
+    model = get_registry().get("openai").create()
+    try:
+        openai.OpenAI()
+    except openai.OpenAIError:
+        with pytest.raises(MissingApiKeyError):
+            model._openai_client
+    else:
+        assert model._openai_client is not None
 
 
 @pytest.mark.parametrize("dim", [0, -1, True, False])
