@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Iterable, List, Optional, Union
 
@@ -11,7 +12,15 @@ import pyarrow.dataset
 
 from .dependencies import _check_for_pandas, pandas as pd
 
-DATA = Union[List[dict], "pd.DataFrame", pa.Table, Iterable[pa.RecordBatch]]
+COLUMNAR_ARRAY = Union[np.ndarray, pa.Array, pa.ChunkedArray]
+COLUMNAR_MAPPING = Mapping[str, COLUMNAR_ARRAY]
+DATA = Union[
+    List[dict],
+    COLUMNAR_MAPPING,
+    "pd.DataFrame",
+    pa.Table,
+    Iterable[Union[pa.RecordBatch, COLUMNAR_MAPPING]],
+]
 VEC = Union[list, np.ndarray, pa.Array, pa.ChunkedArray]
 URI = Union[str, Path]
 VECTOR_COLUMN_NAME = "vector"
@@ -77,6 +86,10 @@ def data_to_reader(
         return data.to_reader()
     elif isinstance(data, pa.RecordBatchReader):
         return data
+    elif isinstance(data, Mapping):
+        from .arrow import to_arrow
+
+        return to_arrow(data).to_reader()
     elif (
         type(data).__module__.startswith("polars")
         and data.__class__.__name__ == "DataFrame"

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import singledispatch
 import sys
@@ -273,11 +274,11 @@ def _from_list(data: list) -> Scannable:
     )
 
 
-@to_scannable.register(dict)
-def _from_dict(data: dict) -> Scannable:
-    raise ValueError(
-        "Cannot create or add rows from a single dictionary. "
-        "Use a list of dictionaries instead."
+@to_scannable.register(Mapping)
+def _from_dict(data: Mapping) -> Scannable:
+    table = to_arrow(data)
+    return Scannable(
+        schema=table.schema, num_rows=table.num_rows, reader=table.to_reader
     )
 
 
