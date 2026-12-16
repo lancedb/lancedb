@@ -66,9 +66,9 @@ export function decodeFunctionProfile(value: string): FunctionProfile {
     requestedAtMillis: data.requested_at_millis,
     deadlineAtMillis: data.deadline_at_millis,
     expiresAtMillis: data.expires_at_millis,
-    completedAtMillis: data.completed_at_millis,
-    error: data.error,
-    artifactId: data.artifact_id,
+    completedAtMillis: data.completed_at_millis ?? null,
+    error: data.error ?? null,
+    artifactId: data.artifact_id ?? null,
   };
 }
 
