@@ -542,6 +542,10 @@ class DBConnection(EnforceOverrides):
 
             - list-of-dict
 
+            - columnar mapping of column names to equal-length 1D/2D
+              `numpy.ndarray`, `pyarrow.Array`, or `pyarrow.ChunkedArray`
+              (single-row dicts are rejected)
+
             - pandas.DataFrame
 
             - pyarrow.Table or pyarrow.RecordBatch
@@ -3532,6 +3536,10 @@ class AsyncConnection(object):
             Acceptable types are:
 
             - list-of-dict
+
+            - columnar mapping of column names to equal-length 1D/2D
+              `numpy.ndarray`, `pyarrow.Array`, or `pyarrow.ChunkedArray`
+              (single-row dicts are rejected)
 
             - pandas.DataFrame
 
