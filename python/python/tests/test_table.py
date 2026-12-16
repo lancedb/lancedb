@@ -920,67 +920,54 @@ def test_iterator_with_all_null_first_batch_uses_table_types(mem_db: DBConnectio
     assert table.to_arrow().sort_by("id").to_pylist() == expected
 
 
-def test_iterator_null_struct_child_is_not_cast_away(mem_db: DBConnection):
+def test_iterator_null_struct_child_rejects_later_children(mem_db: DBConnection):
     meta = pa.struct([pa.field("a", pa.string()), pa.field("b", pa.int64())])
-    schema = pa.schema([pa.field("id", pa.int64()), pa.field("meta", meta)])
-    table = mem_db.create_table("t", schema=schema)
-
-    table.add(
-        iter(
-            [
-                [{"id": 1, "meta": {"a": None}}],
-                [{"id": 2, "meta": {"a": "x", "b": 2}}],
-            ]
-        )
-    )
-
-    assert table.to_arrow().sort_by("id").to_pylist() == [
-        {"id": 1, "meta": {"a": None, "b": None}},
-        {"id": 2, "meta": {"a": "x", "b": 2}},
-    ]
-
-
-def test_iterator_null_struct_child_keeps_other_children(mem_db: DBConnection):
-    item = pa.struct([pa.field("a", pa.string()), pa.field("b", pa.int64())])
     schema = pa.schema(
         [
             pa.field("id", pa.int64()),
-            pa.field("meta", item),
-            pa.field("items", pa.list_(item)),
+            pa.field("note", pa.string()),
+            pa.field("meta", meta),
         ]
     )
-
-    def batches(start):
-        # The first batch only has a null child, so only that child is inferred.
-        # The children it lacks must still be there for the second batch.
-        yield [{"id": start, "meta": {"a": None}, "items": [{"a": None}]}]
-        yield [
-            {
-                "id": start + 1,
-                "meta": {"a": "x", "b": 2},
-                "items": [{"a": "y", "b": 3}],
-            }
-        ]
-
-    expected = [
-        {
-            "id": 2,
-            "meta": {"a": None, "b": None},
-            "items": [{"a": None, "b": None}],
-        },
-        {
-            "id": 3,
-            "meta": {"a": "x", "b": 2},
-            "items": [{"a": "y", "b": 3}],
-        },
+    second = {"id": 2, "note": "n", "meta": {"a": "x", "b": 2}}
+    # Only the first batch decides the stream schema. A child that appears in a
+    # later batch would be cast away, so the write fails instead.
+    cases = [
+        {"id": 1, "note": "n", "meta": {"a": None}},
+        # The null column is outside the struct that gains a child.
+        {"id": 1, "note": None, "meta": {"a": "x"}},
     ]
+    for i, row in enumerate(cases):
+        table = mem_db.create_table(f"added_{i}", schema=schema)
+        with pytest.raises((ValueError, RuntimeError), match="not in the first batch"):
+            table.add(iter([[row], [second]]))
+        assert table.count_rows() == 0
 
-    table = mem_db.create_table("added", schema=schema)
-    table.add(batches(2))
-    assert table.to_arrow().to_pylist() == expected
+        with pytest.raises((ValueError, RuntimeError), match="not in the first batch"):
+            mem_db.create_table(f"created_{i}", iter([[row], [second]]), schema=schema)
 
-    table = mem_db.create_table("created", batches(2), schema=schema)
-    assert table.to_arrow().to_pylist() == expected
+
+@pytest.mark.parametrize("batches", [1, 2])
+def test_merge_insert_null_struct_child_keeps_omitted_children(
+    mem_db: DBConnection, batches
+):
+    meta = pa.struct([pa.field("a", pa.string()), pa.field("b", pa.int64())])
+    schema = pa.schema([pa.field("id", pa.int64()), pa.field("meta", meta)])
+    table = mem_db.create_table(
+        "t",
+        pa.Table.from_pylist(
+            [{"id": i, "meta": {"a": "old", "b": 42}} for i in range(2)],
+            schema=schema,
+        ),
+    )
+    rows = [{"id": i, "meta": {"a": None}} for i in range(2)]
+    source = iter([rows]) if batches == 1 else iter([rows[:1], rows[1:]])
+
+    table.merge_insert("id").when_matched_update_all().execute(source)
+
+    assert table.to_arrow().sort_by("id").to_pylist() == [
+        {"id": i, "meta": {"a": None, "b": 42}} for i in range(2)
+    ]
 
 
 def test_add_releases_arrow_buffers_without_gc(mem_db: DBConnection):

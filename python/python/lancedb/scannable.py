@@ -68,14 +68,9 @@ def _resolve_null_field(inferred: pa.Field, target: pa.Field) -> pa.Field:
         ]
         if resolved == list(inferred_type):
             return inferred
-        # The first batch only had some of the children, and the stream schema
-        # is the schema of every later batch. Keep the other children of the
-        # table type, or they would be cast away from the later batches.
-        names = {field.name for field in inferred_type}
-        missing = [field for field in target_type if field.name not in names]
-        if not all(field.nullable for field in missing):
-            return inferred
-        return inferred.with_type(pa.struct(resolved + missing))
+        # Children the batch did not supply stay absent, so a partial merge
+        # leaves their stored values alone.
+        return inferred.with_type(pa.struct(resolved))
     if (
         pa.types.is_map(inferred_type)
         and pa.types.is_map(target_type)
@@ -113,6 +108,48 @@ def _resolve_null_types(schema: pa.Schema, target_schema: pa.Schema) -> pa.Schem
         ],
         metadata=schema.metadata,
     )
+
+
+def _added_child(
+    data_type: pa.DataType, stream_type: pa.DataType, path: str
+) -> Optional[str]:
+    if pa.types.is_struct(data_type) and pa.types.is_struct(stream_type):
+        children = {field.name: field for field in stream_type}
+        for field in data_type:
+            child_path = f"{path}.{field.name}"
+            if field.name not in children:
+                return child_path
+            found = _added_child(field.type, children[field.name].type, child_path)
+            if found is not None:
+                return found
+        return None
+    if pa.types.is_map(data_type) and pa.types.is_map(stream_type):
+        return _added_child(data_type.item_type, stream_type.item_type, path)
+    for is_list in (
+        pa.types.is_list,
+        pa.types.is_large_list,
+        pa.types.is_fixed_size_list,
+    ):
+        if is_list(data_type) and is_list(stream_type):
+            return _added_child(data_type.value_type, stream_type.value_type, path)
+    return None
+
+
+def _check_no_added_children(schema: pa.Schema, stream_schema: pa.Schema) -> None:
+    """Reject struct children that a later batch has but the stream schema lacks.
+
+    Casting the batch to the stream schema would drop their values.
+    """
+    stream_fields = {field.name: field for field in stream_schema}
+    for field in schema:
+        if field.name not in stream_fields:
+            continue
+        path = _added_child(field.type, stream_fields[field.name].type, field.name)
+        if path is not None:
+            raise ValueError(
+                f"Input iterator yielded a batch with field '{path}' that is "
+                "not in the first batch"
+            )
 
 
 def _checked_batches(
@@ -383,10 +420,12 @@ def _from_iterable(
     if first_item is None:
         raise ValueError("Cannot create table from empty iterator")
     first = to_arrow(first_item)
+    resolved_nulls = False
     if target_schema is not None:
         resolved = _resolve_null_types(first.schema, target_schema)
         if not resolved.equals(first.schema):
             first = first.cast(resolved)
+            resolved_nulls = True
     schema = first.schema
 
     def iter():
@@ -394,6 +433,8 @@ def _from_iterable(
         for item in data:
             batch = to_arrow(item)
             _validate_batch_extensions(batch.schema, schema, target_schema)
+            if resolved_nulls:
+                _check_no_added_children(batch.schema, schema)
             if batch.schema != schema:
                 try:
                     batch = batch.cast(schema)
