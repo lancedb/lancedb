@@ -5,7 +5,6 @@ from pathlib import Path
 from packaging.requirements import Requirement
 from packaging.version import Version
 
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -54,8 +53,8 @@ class PythonDependenciesTest(unittest.TestCase):
             "PyLance 16.0.0b16 still enforces single-table confinement on direct branch opens",
         )
         self.assertTrue(
-            self.pylance.specifier.contains("16.0.0b17", prereleases=True),
-            "PyLance 16.0.0b17+ uses the store-level read boundary",
+            self.pylance.specifier.contains("17.0.0b1", prereleases=True),
+            "PyLance 17.0.0b1 uses the store-level read boundary",
         )
 
 
