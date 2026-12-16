@@ -215,6 +215,7 @@ fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
     // the guarantee of manifest order.
     if subquery_filter::predicate(query.base().filter.as_ref()).is_some()
         || query.requests_row_address()
+        || query.base().reranker.is_some()
         || query.base().use_rte.is_some()
         || query.base().has_take()
         || query.base().scan_in_order == Some(true)
@@ -278,7 +279,27 @@ fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
             if vector_query.approx_mode.is_some()
                 || vector_query.search_effort.is_some()
                 || vector_query.query_parallelism.is_some()
+                || (vector_query.query_vector.len() > 1
+                    && vector_query.base.offset.is_some_and(|offset| offset > 0))
+                || (!vector_query.query_vector.is_empty()
+                    && vector_query
+                        .query_vector
+                        .iter()
+                        .any(|arr| !is_namespace_pushdown_query_vector(arr)))
     )
+}
+
+fn is_namespace_pushdown_query_vector(arr: &Arc<dyn arrow_array::Array>) -> bool {
+    if arr.as_any().is::<arrow_array::Float32Array>() {
+        return true;
+    }
+    if let Some(fsl) = arr
+        .as_any()
+        .downcast_ref::<arrow_array::FixedSizeListArray>()
+    {
+        return fsl.len() == 1 && fsl.values().as_any().is::<arrow_array::Float32Array>();
+    }
+    false
 }
 
 fn exceeds_namespace_i32_bounds(query: &AnyQuery) -> bool {
@@ -3294,6 +3315,102 @@ mod tests {
         assert_eq!(scores.values().as_ref(), &[1.0 / 61.0, 1.0 / 62.0]);
         assert_eq!(namespace.calls.load(Ordering::SeqCst), 1);
         assert_eq!(reranker.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_vector_query_uses_namespace_query_table_pushdown() {
+        use crate::query::{ExecutableQuery, QueryBase};
+
+        #[derive(Debug)]
+        struct VectorNamespace {
+            response: bytes::Bytes,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl LanceNamespace for VectorNamespace {
+            fn namespace_id(&self) -> String {
+                "vector-test".to_string()
+            }
+
+            async fn query_table(
+                &self,
+                _request: NsQueryTableRequest,
+            ) -> lance_core::Result<bytes::Bytes> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.response.clone())
+            }
+        }
+
+        let pushed = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int32Array::from(vec![42, 7])) as ArrayRef),
+            (
+                "_distance",
+                Arc::new(Float32Array::from(vec![0.1, 0.2])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let namespace = Arc::new(VectorNamespace {
+            response: crate::ipc::batches_to_ipc_file(&[pushed]).unwrap().into(),
+            calls: AtomicUsize::new(0),
+        });
+
+        let db = crate::connect("memory://").execute().await.unwrap();
+        let vectors = Arc::new(fixed_size_list_array(vec![0.0, 0.0, 10.0, 10.0], 2));
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int32, false),
+            arrow_schema::Field::new("vector", vectors.data_type().clone(), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(vec![1, 2])), vectors],
+        )
+        .unwrap();
+        let table = db
+            .create_table("pushed_vector", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let mut native = table.as_native().unwrap().clone();
+        native.namespace_client = Some(namespace.clone());
+        native
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+        let table = crate::Table::new(Arc::new(native), table.database().clone());
+
+        let batches = table
+            .vector_search(&[1.0_f32, 2.0])
+            .unwrap()
+            .limit(2)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_i32(&batches), vec![42, 7]);
+        assert_eq!(namespace.calls.load(Ordering::SeqCst), 1);
+
+        // Non-Float32 vector queries and multi-vector queries with offset > 0 fall back locally
+        let f64_query = AnyQuery::VectorQuery(VectorQueryRequest {
+            query_vector: vec![Arc::new(arrow_array::Float64Array::from(vec![1.0, 2.0]))],
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&f64_query));
+
+        let multi_with_offset = AnyQuery::VectorQuery(VectorQueryRequest {
+            query_vector: vec![
+                Arc::new(Float32Array::from(vec![1.0, 2.0])),
+                Arc::new(Float32Array::from(vec![3.0, 4.0])),
+            ],
+            base: QueryRequest {
+                offset: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&multi_with_offset));
     }
 
     #[tokio::test]
