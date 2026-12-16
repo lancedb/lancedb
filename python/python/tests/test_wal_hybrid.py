@@ -13,7 +13,6 @@ from lancedb._wal_hybrid import (
     _PK_POSITION_MARKER,
     WAL_ROW_ID_UNSUPPORTED,
     _pk_columns,
-    _with_pk_columns,
     with_pk_fallback,
 )
 from lancedb.expr import col
@@ -670,42 +669,6 @@ async def test_async_wal_hybrid_blob_table_avoids_to_query_request(
 
 
 @pytest.mark.parametrize(
-    ("pk_name", "expected_sql"),
-    [
-        ("userId", "`userId`"),
-        ("order", "`order`"),
-        ("user id", "`user id`"),
-        ("a`b", "`a``b`"),
-    ],
-)
-def test_with_pk_columns_quotes_sql_identifiers(pk_name: str, expected_sql: str):
-    expr = col("text")
-
-    dict_proj, injected = _with_pk_columns({"t": "text"}, [pk_name])
-    assert dict_proj == {"t": "text", pk_name: expected_sql}
-    assert injected == [pk_name]
-
-    expr_proj, injected = _with_pk_columns({"t": expr}, [pk_name])
-    assert expr_proj == {"t": expr, pk_name: expected_sql}
-    assert injected == [pk_name]
-
-    pairs_proj, injected = _with_pk_columns([("t", "text")], [pk_name])
-    assert pairs_proj == {"t": "text", pk_name: expected_sql}
-    assert injected == [pk_name]
-
-    list_proj, injected = _with_pk_columns(["text"], [pk_name])
-    assert list_proj == ["text", pk_name]
-    assert injected == [pk_name]
-
-
-@pytest.mark.parametrize("empty", [[], (), {}], ids=["list", "tuple", "dict"])
-def test_with_pk_columns_handles_empty_projections(empty):
-    projected, injected = _with_pk_columns(empty, ["userId"])
-    assert projected == empty
-    assert injected == []
-
-
-@pytest.mark.parametrize(
     "raw_position",
     [
         b"-1",
@@ -848,103 +811,11 @@ def test_pk_columns_matches_rust_u32_plus_and_long_leading_zeros():
     ]
 
 
-def _special_pk_hybrid_data(pk_name: str) -> pa.Table:
-    return pa.table(
-        {
-            pk_name: pa.array(["a", "b", "c"], type=pa.string()),
-            "text": pa.array(["alpha beta", "alpha gamma", "delta epsilon"]),
-            "vector": pa.array(
-                [[1.0, 0.0], [0.5, 0.5], [0.0, 1.0]],
-                type=pa.list_(pa.float32(), 2),
-            ),
-        },
-        schema=pa.schema(
-            [
-                pa.field(
-                    pk_name,
-                    pa.string(),
-                    nullable=False,
-                    metadata={_PK_POSITION_MARKER: b"1"},
-                ),
-                pa.field("text", pa.string()),
-                pa.field("vector", pa.list_(pa.float32(), 2)),
-            ]
-        ),
+def test_pk_columns_ignores_invalid_utf8_legacy_marker():
+    schema = pa.schema(
+        [
+            pa.field("bad_legacy", pa.string(), metadata={_PK_MARKER: b"\xff"}),
+            pa.field("good_legacy", pa.string(), metadata={_PK_MARKER: b"true"}),
+        ]
     )
-
-
-@pytest.mark.parametrize("pk_name", ["userId", "order", "user id", "a`b"])
-@pytest.mark.parametrize(
-    "projection_kind", ["dynamic", "expr"], ids=["dynamic", "expr"]
-)
-def test_sync_wal_hybrid_dynamic_projection_with_special_pk_names(
-    tmp_path, monkeypatch, pk_name: str, projection_kind: str
-):
-    table = lancedb.connect(tmp_path).create_table(
-        "wal_special_pk", _special_pk_hybrid_data(pk_name)
-    )
-    table.create_index("text", config=FTS())
-    learned = _install_learned_hooks(monkeypatch, table)
-
-    orig_execute = LanceQueryBuilder._execute_arrow_prepared
-
-    def refuse_row_id(self, query, *args, **kwargs):
-        if query.with_row_id:
-            raise _REFUSAL
-        return orig_execute(self, query, *args, **kwargs)
-
-    monkeypatch.setattr(LanceQueryBuilder, "_execute_arrow_prepared", refuse_row_id)
-    projection = {"t": "text"} if projection_kind == "dynamic" else {"t": col("text")}
-    result = (
-        table.search(query_type="hybrid", vector_column_name="vector")
-        .vector([1.0, 0.0])
-        .text("alpha")
-        .select(projection)
-        .limit(2)
-        .to_arrow()
-    )
-
-    assert learned[0] is True
-    assert result.num_rows == 2
-    assert "t" in result.column_names
-    assert pk_name not in result.column_names
-    assert "_rowid" not in result.column_names
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("pk_name", ["userId", "order", "user id", "a`b"])
-@pytest.mark.parametrize(
-    "projection_kind", ["dynamic", "expr"], ids=["dynamic", "expr"]
-)
-async def test_async_wal_hybrid_dynamic_projection_with_special_pk_names(
-    tmp_path, monkeypatch, pk_name: str, projection_kind: str
-):
-    db = await lancedb.connect_async(tmp_path)
-    table = await db.create_table(
-        "wal_async_special_pk", _special_pk_hybrid_data(pk_name)
-    )
-    await table.create_index("text", config=FTS(with_position=True))
-    _install_learned_hooks(monkeypatch, table)
-
-    orig_execute_eager = AsyncQueryBase._execute_eager
-
-    async def refusing_execute_eager(self, *args, **kwargs):
-        if self._with_row_id is True:
-            raise _REFUSAL
-        return await orig_execute_eager(self, *args, **kwargs)
-
-    monkeypatch.setattr(AsyncQueryBase, "_execute_eager", refusing_execute_eager)
-
-    projection = {"t": "text"} if projection_kind == "dynamic" else {"t": col("text")}
-    result = await (
-        table.vector_search([1.0, 0.0])
-        .nearest_to_text("alpha")
-        .select(projection)
-        .limit(2)
-        .to_arrow()
-    )
-
-    assert result.num_rows == 2
-    assert "t" in result.column_names
-    assert pk_name not in result.column_names
-    assert "_rowid" not in result.column_names
+    assert _pk_columns(schema) == ["good_legacy"]

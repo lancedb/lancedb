@@ -19,7 +19,6 @@ here so it can be removed in one pass:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from typing import TYPE_CHECKING, Awaitable, Callable, List, Optional, Tuple, TypeVar
 
 import pyarrow as pa
@@ -111,11 +110,6 @@ def _is_wal_row_id_refusal(error: BaseException) -> bool:
     return _WAL_ROW_ID_REFUSAL in str(error)
 
 
-def _quote_identifier(name: str) -> str:
-    """Quote a column name as a Lance SQL identifier (backticks)."""
-    return f"`{name.replace('`', '``')}`"
-
-
 def _with_pk_columns(columns, pk_columns: List[str]):
     """Add the key columns a projection is missing.
 
@@ -130,8 +124,8 @@ def _with_pk_columns(columns, pk_columns: List[str]):
     if isinstance(columns, (list, tuple)) and isinstance(columns[0], (list, tuple)):
         columns = dict(columns)
     missing = [c for c in pk_columns if c not in columns]
-    if isinstance(columns, Mapping):
-        return {**columns, **{c: _quote_identifier(c) for c in missing}}, missing
+    if isinstance(columns, dict):
+        return {**columns, **{c: c for c in missing}}, missing
     return list(columns) + missing, missing
 
 
