@@ -22,6 +22,28 @@ if TYPE_CHECKING:
     from PIL.Image import Image
 
 
+def _extract_single_cohere_embedding(
+    response: object, *, nested_float: bool = False
+) -> List[float]:
+    """Validate and extract the single vector from a Bedrock Cohere response."""
+    if not isinstance(response, dict):
+        raise ValueError("Bedrock Cohere returned an unexpected response")
+    embeddings = response.get("embeddings")
+    if nested_float:
+        if not isinstance(embeddings, dict):
+            raise ValueError(
+                "Bedrock Cohere returned an unexpected 'embeddings' payload"
+            )
+        embeddings = embeddings.get("float")
+    if not isinstance(embeddings, list):
+        raise ValueError("Bedrock Cohere response is missing an embeddings list")
+    if len(embeddings) != 1:
+        raise ValueError(
+            f"Bedrock Cohere returned {len(embeddings)} embeddings for 1 input"
+        )
+    return embeddings[0]
+
+
 class _BedrockEmbeddingFunction(EmbeddingFunction):
     name: str
     region: str = "us-east-1"
@@ -252,9 +274,7 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
 
         try:
             response_body = self._invoke_model(body, max_retries=max_retries)
-            if provider == "cohere":
-                return response_body.get("embeddings")[0]
-            else:
+            if provider != "cohere":
                 # includes common provider == "amazon"
                 return response_body.get("embedding")
         except Exception as e:
@@ -266,6 +286,8 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
                     verify by running `aws sts get-caller-identity` in your terminal.
                 """
             raise ValueError(f"Error raised by boto3 client: {e}. \n {help_txt}")
+
+        return _extract_single_cohere_embedding(response_body)
 
 
 @register("bedrock-image")
@@ -415,7 +437,7 @@ class BedrockImage(_BedrockEmbeddingFunction):
 
         response = self._invoke_model(json.dumps(payload), max_retries=max_retries)
         if is_cohere:
-            return response["embeddings"]["float"][0]
+            return _extract_single_cohere_embedding(response, nested_float=True)
         if response.get("message"):
             raise ValueError(response["message"])
         return response["embedding"]

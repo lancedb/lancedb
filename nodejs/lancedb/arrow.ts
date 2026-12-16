@@ -2108,7 +2108,8 @@ async function applyEmbeddings<T>(
     return table;
   }
 
-  let schemaMetadata = schema?.metadata || new Map<string, string>();
+  let schemaMetadata =
+    schema?.metadata ?? table.schema.metadata ?? new Map<string, string>();
 
   if (!(embeddings == null || embeddings === undefined)) {
     const registry = getRegistry();
@@ -2140,7 +2141,14 @@ async function applyEmbeddings<T>(
       // We have an empty table and it already has the embedding column so no work needs to be done
       // Note: we don't return an error like we did below because this is a common occurrence.  For example,
       // if we call convertToTable with 0 records and a schema that includes the embedding
-      return table;
+      let newTable = table;
+      if (schema != null) {
+        newTable = alignTable(newTable, schema as Schema);
+      }
+      return new ArrowTable(
+        new Schema(newTable.schema.fields, schemaMetadata),
+        newTable.batches,
+      );
     }
     const dimensions = embeddings.function.ndims();
     if (dimensions !== undefined) {
@@ -2365,7 +2373,8 @@ function materializeViewData(child: ArrowData, type: DataType): ArrowData {
  *
  * Tables without view columns are returned as-is.
  */
-function materializeViewColumns(table: ArrowTable): ArrowTable {
+/** @internal */
+export function materializeViewColumns(table: ArrowTable): ArrowTable {
   const replacements = new Map<number, DataType>();
   table.schema.fields.forEach((field, i) => {
     if (field.type.typeId === UTF8_VIEW_TYPE_ID) {
@@ -2416,8 +2425,9 @@ export async function fromTableToBuffer(
   if (schema !== undefined && schema !== null) {
     schema = sanitizeSchema(schema);
   }
+  const sanitized = sanitizeTable(table);
   return serializeTableToBuffer(
-    await applyEmbeddings(table, embeddings, schema),
+    await applyEmbeddings(sanitized, embeddings, schema),
   );
 }
 
@@ -2499,7 +2509,9 @@ export async function fromRecordBatchToBuffer(
   batch: RecordBatch,
 ): Promise<Buffer> {
   // Arrow writers require data types from their own library instance.
-  const table = sanitizeTable({ schema: batch.schema, batches: [batch] });
+  const table = materializeViewColumns(
+    sanitizeTable({ schema: batch.schema, batches: [batch] }),
+  );
   const writer = new RecordBatchFileWriter().writeAll(table);
   return bufferView(await writer.toUint8Array());
 }
@@ -2512,7 +2524,10 @@ export async function fromRecordBatchToBuffer(
 export async function fromRecordBatchToStreamBuffer(
   batch: RecordBatch,
 ): Promise<Buffer> {
-  const table = materializeViewColumns(new ArrowTable([batch]));
+  // Arrow writers require data types from their own library instance.
+  const table = materializeViewColumns(
+    sanitizeTable({ schema: batch.schema, batches: [batch] }),
+  );
   const writer = RecordBatchStreamWriter.writeAll(table);
   return bufferView(await writer.toUint8Array());
 }
@@ -2530,8 +2545,12 @@ export async function fromTableToStreamBuffer(
   embeddings?: EmbeddingFunctionConfig,
   schema?: SchemaLike,
 ): Promise<Buffer> {
+  if (schema !== undefined && schema !== null) {
+    schema = sanitizeSchema(schema);
+  }
+  const sanitized = sanitizeTable(table);
   const tableWithEmbeddings = materializeViewColumns(
-    await applyEmbeddings(table, embeddings, schema),
+    await applyEmbeddings(sanitized, embeddings, schema),
   );
   const writer = RecordBatchStreamWriter.writeAll(tableWithEmbeddings);
   return bufferView(await writer.toUint8Array());
