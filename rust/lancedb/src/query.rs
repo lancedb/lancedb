@@ -4566,6 +4566,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_mixed_filters_keep_backtick_column_names() {
+        use crate::expr::{col, lit};
+
+        // Give each pair of easily confused columns opposite values.
+        let batch = arrow_array::record_batch!(
+            ("idx", Int32, [1, 2]),
+            ("a`b", Utf8, ["v", "w"]),
+            ("a``b", Utf8, ["w", "v"]),
+            ("\\`", Utf8, ["v", "w"]),
+            ("\\``", Utf8, ["w", "v"])
+        )
+        .unwrap();
+        let tmp_dir = tempdir().unwrap();
+        let conn = connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+
+        for (name, expected) in [("a`b", 1), ("a``b", 2), ("\\`", 1), ("\\``", 2)] {
+            let batches = table
+                .query()
+                .only_if("idx > 0")
+                .only_if_expr(col(name).eq(lit("v")))
+                .select(Select::columns(&["idx"]))
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(collect_ids(&batches), vec![expected], "{name:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_double_quoted_predicates_across_table_operations() {
         let tmp_dir = tempdir().unwrap();
         let dataset_path = tmp_dir.path().join("test.lance");
