@@ -411,6 +411,47 @@ def test_local_images_still_work_when_downloads_disabled(
 
 @pytest.mark.parametrize("cls", [OpenClipEmbeddings, SigLipEmbeddings])
 @pytest.mark.parametrize(
+    ("filename", "as_uri"),
+    [
+        ("test image.png", True),
+        ("image #1.png", False),
+        pytest.param(
+            "image?query=1.png",
+            False,
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="'?' is not valid in Windows filenames"
+            ),
+        ),
+        pytest.param(
+            "image #1?query=1.png",
+            False,
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="'?' is not valid in Windows filenames"
+            ),
+        ),
+        pytest.param(
+            "image #1?query=1.png",
+            True,
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="'?' is not valid in Windows filenames"
+            ),
+        ),
+    ],
+)
+def test_image_paths_and_file_uris_preserve_special_characters(
+    cls, filename, as_uri, image_bytes, tmp_path
+):
+    provider = cls.model_construct(allow_image_downloads=False)
+    image_path = tmp_path / filename
+    image_path.write_bytes(image_bytes)
+    source = image_path.as_uri() if as_uri else str(image_path)
+
+    with provider._to_pil(source) as image:
+        assert image.size == (4, 4)
+
+
+@pytest.mark.parametrize("cls", [OpenClipEmbeddings, SigLipEmbeddings])
+@pytest.mark.parametrize(
     "path", [r"C:\images\photo #1%.png", "D:/images/photo #1%.png", r"C:photo.png"]
 )
 @pytest.mark.parametrize("allow_image_downloads", [True, False])
