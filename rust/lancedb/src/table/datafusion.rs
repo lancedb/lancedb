@@ -346,14 +346,41 @@ impl BaseTableAdapter {
     /// their data-only schema. After opting in, `SELECT *` includes these columns
     /// in [`BlobSchema::Read`] mode. The write schema remains data-only for INSERT.
     ///
+    /// Embedded SDK queries that request either row version column by name in
+    /// the projection column list return an invalid-input error on Lance V1.
+    /// For V1 snapshots, omit the two version columns and continue using
+    /// ordinary data and identity columns. Use a stable-ID Lance V2 snapshot
+    /// when the application needs row versions.
+    ///
+    /// On tables migrated to stable row IDs, a Lance writer without
+    /// [the partial merge fix](https://github.com/lance-format/lance/pull/12729)
+    /// can stamp unchanged rows as updated. Use a writer containing the fix for
+    /// change tracking on migrated tables. This adapter reads the recorded
+    /// values, including stamps from older writers.
+    ///
     /// ```
-    /// use lance_core::{ROW_ADDR, ROW_ID};
+    /// use std::sync::Arc;
+    ///
+    /// use arrow_schema::{DataType, Field, Schema};
+    /// use lance_core::{ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION};
+    /// use lancedb::connect;
     /// use lancedb::table::datafusion::BaseTableAdapter;
     ///
-    /// # async fn adapter(table: &lancedb::Table) -> lancedb::Result<BaseTableAdapter> {
-    /// BaseTableAdapter::try_new(table.base_table().clone())
+    /// # #[tokio::main]
+    /// # async fn main() -> lancedb::Result<()> {
+    /// let db = connect("memory://").execute().await?;
+    /// let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    /// let table = db
+    ///     .create_empty_table("events", schema)
+    ///     .storage_option("new_table_enable_stable_row_ids", "true")
+    ///     .storage_option("new_table_data_storage_version", "2.0")
+    ///     .execute()
+    ///     .await?;
+    ///
+    /// let _adapter = BaseTableAdapter::try_new(table.base_table().clone())
     ///     .await?
-    ///     .with_system_columns(&[ROW_ID, ROW_ADDR])
+    ///     .with_system_columns(&[ROW_ID, ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION])?;
+    /// # Ok(())
     /// # }
     /// ```
     pub fn with_system_columns(mut self, columns: &[impl AsRef<str>]) -> Result<Self> {
