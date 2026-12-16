@@ -6,6 +6,8 @@
 from dataclasses import dataclass
 from typing import Any, Dict, Literal, Optional
 
+from .secrets import validate_namespace_path, validate_secret_name
+
 
 @dataclass(frozen=True)
 class SecretReference:
@@ -16,7 +18,10 @@ class SecretReference:
     namespace_path: tuple[str, ...] = ()
 
     def __post_init__(self):
-        object.__setattr__(self, "namespace_path", tuple(self.namespace_path))
+        validate_secret_name(self.name)
+        object.__setattr__(
+            self, "namespace_path", validate_namespace_path(self.namespace_path)
+        )
 
 
 @dataclass(frozen=True)
