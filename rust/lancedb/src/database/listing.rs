@@ -5,7 +5,6 @@
 
 use std::collections::HashSet;
 use std::fs::create_dir_all;
-use std::path::Path;
 use std::{collections::HashMap, sync::Arc};
 
 use lance::dataset::refs::Ref;
@@ -2553,6 +2552,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn test_open_table_follows_hugging_face_symlinks() {
+        use std::path::Path;
+
         let (tempdir, db) = setup_database().await;
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
         db.create_table(CreateTableRequest {
