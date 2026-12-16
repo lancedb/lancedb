@@ -13,13 +13,18 @@
  */
 package com.lancedb;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -71,6 +76,91 @@ public class LanceDbRestClientTest {
       assertEquals(307, error.statusCode());
     }
     assertEquals(Collections.emptyList(), apiKeysSeenByTarget);
+  }
+
+  @Test
+  public void testRejectsTrailingJsonInSuccessfulResponse() throws IOException {
+    List<String> invalidPayloads =
+        Arrays.asList("{} {}", "{} garbage", "[] 1", "{\"ok\":true} false", "null {}");
+    for (String payload : invalidPayloads) {
+      HttpServer server = startResponder(200, payload);
+      try (LanceDbRestClient client = buildClient(server)) {
+        UncheckedIOException error =
+            assertThrows(
+                UncheckedIOException.class,
+                () -> client.post("/v1/table/my_table/get_rte_stats/", null),
+                "Expected trailing JSON payload to be rejected: " + payload);
+        assertInstanceOf(
+            JsonProcessingException.class,
+            error.getCause(),
+            "Expected JsonProcessingException cause for payload: " + payload);
+      }
+    }
+  }
+
+  @Test
+  public void testAllowsValidJsonWithTrailingWhitespace() throws IOException {
+    HttpServer objectServer = startResponder(200, "{} \n\t");
+    try (LanceDbRestClient client = buildClient(objectServer)) {
+      JsonNode node = client.post("/v1/table/my_table/get_rte_stats/", null);
+      assertNotNull(node);
+      assertTrue(node.isObject());
+      assertEquals(0, node.size());
+    }
+
+    HttpServer arrayServer = startResponder(200, "  [1, 2] \r\n\t");
+    try (LanceDbRestClient client = buildClient(arrayServer)) {
+      JsonNode node = client.post("/v1/table/my_table/get_rte_stats/", null);
+      assertNotNull(node);
+      assertTrue(node.isArray());
+      assertEquals(2, node.size());
+      assertEquals(1, node.get(0).asInt());
+      assertEquals(2, node.get(1).asInt());
+    }
+  }
+
+  @Test
+  public void testAllowsEmptySuccessfulResponse() throws IOException {
+    HttpServer server = startResponder(200, "");
+    try (LanceDbRestClient client = buildClient(server)) {
+      assertNull(client.post("/v1/table/my_table/enable_rte/", null));
+    }
+  }
+
+  @Test
+  public void testNon2xxResponseStillThrowsHttpException() throws IOException {
+    HttpServer server = startResponder(500, "{} garbage");
+    try (LanceDbRestClient client = buildClient(server)) {
+      LanceDbRestClient.HttpException error =
+          assertThrows(
+              LanceDbRestClient.HttpException.class,
+              () -> client.post("/v1/table/my_table/get_rte_stats/", null));
+      assertEquals(500, error.statusCode());
+      assertTrue(error.getMessage().contains("{} garbage"));
+    }
+  }
+
+  private HttpServer startResponder(int status, String body) throws IOException {
+    HttpServer server = startServer();
+    server.createContext(
+        "/",
+        exchange -> {
+          byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+          exchange.sendResponseHeaders(status, bytes.length == 0 ? -1 : bytes.length);
+          if (bytes.length > 0) {
+            exchange.getResponseBody().write(bytes);
+          }
+          exchange.close();
+        });
+    return server;
+  }
+
+  private LanceDbRestClient buildClient(HttpServer server) {
+    return LanceDbNamespaceClientBuilder.newBuilder()
+        .apiKey("test-key")
+        .database("test-db")
+        .endpoint("http://127.0.0.1:" + server.getAddress().getPort())
+        .buildRestClient();
   }
 
   private HttpServer startServer() throws IOException {
