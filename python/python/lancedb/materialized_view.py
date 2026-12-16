@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple, Union
 
 import json
+import re
 from dataclasses import dataclass
 
 from .background_loop import LOOP
@@ -44,6 +45,9 @@ DEFINITION_FORMAT = 2
 """The newest stored layout this version reads: ``{"format": N, "query": "<SQL>"}``,
 format 2 being a query with ``GROUP BY``. A ``kind`` key beside it is for
 readers older than the format number."""
+
+_LEGACY_IDENT_RE = re.compile(r"[a-z_][a-z0-9_]*", re.ASCII)
+_U64_MAX = (1 << 64) - 1
 
 
 @dataclass
@@ -76,38 +80,87 @@ def _definition_from_json(raw: str, name: str = "") -> MaterializedViewDefinitio
     return _definition_from_value(json.loads(raw), name)
 
 
-def _definition_from_value(value: dict, name: str) -> MaterializedViewDefinition:
-    fmt = value.get("format")
-    if fmt is not None:
+def _definition_from_value(value: object, name: str) -> MaterializedViewDefinition:
+    if not isinstance(value, dict):
+        raise ValueError(
+            f"materialized view '{name}' has an unreadable definition: "
+            "expected a JSON object"
+        )
+    if "format" in value:
+        fmt = value["format"]
         # A newer writer's layout is reported, never guessed at.
-        if type(fmt) is not int or fmt > DEFINITION_FORMAT:
+        if type(fmt) is not int or fmt < 1 or fmt > DEFINITION_FORMAT:
             raise NotImplementedError(
                 f"materialized view '{name}' is stored in format {fmt}, which "
                 "this version of lancedb cannot refresh"
             )
-        return MaterializedViewDefinition(query=value["query"])
+        query = value.get("query")
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError(
+                f"materialized view '{name}' has an unreadable definition: "
+                "missing query"
+            )
+        return MaterializedViewDefinition(query=query)
     # The structured layout written before the format number.
     kind = value.get("kind")
+    if not isinstance(kind, str):
+        raise ValueError(
+            f"materialized view '{name}' has an unreadable definition: "
+            "missing format tag"
+        )
     if kind not in ("select", "namespaced_select"):
         raise NotImplementedError(
             f"materialized view '{name}' is stored in format kind '{kind}', "
             "which this version of lancedb cannot refresh"
         )
-    return MaterializedViewDefinition(query=_legacy_query(value))
+    return MaterializedViewDefinition(query=_legacy_query(value, name, kind))
 
 
 def _legacy_ident(name: str) -> str:
-    if name and all(c == "_" or c.islower() or c.isdigit() for c in name):
+    if _LEGACY_IDENT_RE.fullmatch(name):
         return name
     return _quote_identifier(name)
 
 
-def _legacy_query(value: dict) -> str:
+def _legacy_query(value: dict, name: str, kind: str) -> str:
     """Render the pre-format structured layout as the query it described."""
+    source_table = value.get("source_table")
+    if not isinstance(source_table, str):
+        raise ValueError(
+            f"materialized view '{name}' has an unreadable definition: "
+            "missing source_table"
+        )
+    source_namespace = value.get("source_namespace", [])
+    if not isinstance(source_namespace, list) or not all(
+        isinstance(part, str) for part in source_namespace
+    ):
+        raise ValueError(
+            f"materialized view '{name}' has an unreadable definition: "
+            "invalid source_namespace"
+        )
+    if (kind == "select") != (len(source_namespace) == 0):
+        raise ValueError(
+            f"materialized view '{name}' has an unreadable definition: "
+            f"kind '{kind}' does not match source_namespace"
+        )
     projections = value.get("projections", [])
+    if not isinstance(projections, list):
+        raise ValueError(
+            f"materialized view '{name}' has an unreadable definition: "
+            "invalid projections"
+        )
     if projections:
         items = []
         for p in projections:
+            if (
+                not isinstance(p, dict)
+                or not isinstance(p.get("output"), str)
+                or not isinstance(p.get("expression"), str)
+            ):
+                raise ValueError(
+                    f"materialized view '{name}' has an unreadable definition: "
+                    "invalid projection entry"
+                )
             output, expression = p["output"], p["expression"]
             if expression in (output, _quote_identifier(output)):
                 items.append(expression)
@@ -116,15 +169,24 @@ def _legacy_query(value: dict) -> str:
         columns = ", ".join(items)
     else:
         columns = "*"
-    table = ".".join(
-        _legacy_ident(part)
-        for part in [*value.get("source_namespace", []), value["source_table"]]
-    )
+    table = ".".join(_legacy_ident(part) for part in [*source_namespace, source_table])
     query = f"SELECT {columns} FROM {table}"
-    if value.get("filter") is not None:
-        query += f" WHERE {value['filter']}"
-    if value.get("limit") is not None:
-        query += f" LIMIT {value['limit']}"
+    flt = value.get("filter")
+    if flt is not None:
+        if not isinstance(flt, str):
+            raise ValueError(
+                f"materialized view '{name}' has an unreadable definition: "
+                "invalid filter"
+            )
+        query += f" WHERE {flt}"
+    limit = value.get("limit")
+    if limit is not None:
+        if type(limit) is not int or limit < 0 or limit > _U64_MAX:
+            raise ValueError(
+                f"materialized view '{name}' has an unreadable definition: "
+                "invalid limit"
+            )
+        query += f" LIMIT {limit}"
     return query
 
 
@@ -206,7 +268,7 @@ class AsyncMaterializedView:
     async def definition(self) -> MaterializedViewDefinition:
         """The query that defines the view."""
         raw = await self._table._inner.materialized_view_definition()
-        return _definition_from_json(raw)
+        return _definition_from_json(raw, self.name)
 
     async def refresh(
         self,
