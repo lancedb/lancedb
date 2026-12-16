@@ -47,6 +47,10 @@ class CohereReranker(Reranker):
         api_key: Union[str, None] = None,
     ):
         super().__init__(return_score)
+        if top_n is not None and (
+            isinstance(top_n, bool) or not isinstance(top_n, int) or top_n <= 0
+        ):
+            raise ValueError("top_n must be a positive integer or None")
         self.model_name = model_name
         self.column = column
         self.top_n = top_n
@@ -65,12 +69,20 @@ class CohereReranker(Reranker):
             raise ValueError(
                 f"cohere version must be at least 0.5.0, found {cohere.__version__}"
             )
-        if os.environ.get("COHERE_API_KEY") is None and self.api_key is None:
+        api_key = next(
+            (
+                k
+                for k in (self.api_key, os.environ.get("COHERE_API_KEY"))
+                if isinstance(k, str) and k.strip()
+            ),
+            None,
+        )
+        if api_key is None:
             raise ValueError(
                 "COHERE_API_KEY not set. Either set it in your environment or "
                 "pass it as `api_key` argument to the CohereReranker."
             )
-        return cohere.Client(self.api_key or os.environ.get("COHERE_API_KEY"))
+        return cohere.Client(api_key)
 
     def _rerank(self, result_set: pa.Table, query: str):
         if len(result_set) > 0 and result_set[self.column].null_count:
@@ -120,13 +132,7 @@ class CohereReranker(Reranker):
         return combined_results
 
     def rerank_vector(self, query: str, vector_results: pa.Table):
-        vector_results = self._rerank(vector_results, query)
-        if self.score == "relevance":
-            vector_results = vector_results.drop_columns(["_distance"])
-        return vector_results
+        return self._keep_relevance_score(self._rerank(vector_results, query))
 
     def rerank_fts(self, query: str, fts_results: pa.Table):
-        fts_results = self._rerank(fts_results, query)
-        if self.score == "relevance":
-            fts_results = fts_results.drop_columns(["_score"])
-        return fts_results
+        return self._keep_relevance_score(self._rerank(fts_results, query))
