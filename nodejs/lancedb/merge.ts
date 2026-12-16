@@ -25,6 +25,12 @@ export class MergeInsertBuilder {
     this.#native = native;
     this.#schema = schema;
     this.#schemaBytes = schemaBytes;
+    if (schema instanceof Promise) {
+      schema.catch(() => undefined);
+    }
+    if (schemaBytes !== undefined) {
+      schemaBytes.catch(() => undefined);
+    }
   }
 
   /**
@@ -164,13 +170,22 @@ export class MergeInsertBuilder {
     data: Data,
     execOptions?: Partial<WriteExecutionOptions>,
   ): Promise<MergeResult> {
+    const retries = execOptions?.retries;
+    const timeoutMs = execOptions?.timeoutMs;
+    const allowExternalBlobOutsideBases =
+      execOptions?.allowExternalBlobOutsideBases;
+
     if (
-      execOptions?.retries !== undefined &&
-      (!Number.isInteger(execOptions.retries) ||
-        execOptions.retries < 0 ||
-        execOptions.retries > 255)
+      retries !== undefined &&
+      (!Number.isInteger(retries) || retries < 0 || retries > 255)
     ) {
       throw new Error("retries must be an integer between 0 and 255");
+    }
+    if (
+      timeoutMs !== undefined &&
+      (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 0xffffffff)
+    ) {
+      throw new Error("timeoutMs must be an integer between 0 and 4294967295");
     }
     let schema: Schema;
     let schemaTrusted = false;
@@ -194,9 +209,9 @@ export class MergeInsertBuilder {
     );
     return await this.#native.execute(
       buffer,
-      execOptions?.retries,
-      execOptions?.timeoutMs,
-      execOptions?.allowExternalBlobOutsideBases,
+      retries,
+      timeoutMs,
+      allowExternalBlobOutsideBases,
     );
   }
 }
@@ -246,7 +261,11 @@ function mergeSourceSchema(data: Data, schema: Schema): Schema {
 
 export interface WriteExecutionOptions {
   /**
-   * Maximum time to run the operation before cancelling it.
+   * Maximum time to run the operation before cancelling it, in milliseconds.
+   *
+   * When set, `timeoutMs` must be an integer from `0` to `4294967295`.
+   * Non-integer, negative, or out-of-range values are rejected with an error
+   * instead of truncating or wrapping.
    *
    * By default, there is a 30-second timeout that is only enforced after the
    * first attempt. This is to prevent spending too long retrying to resolve
