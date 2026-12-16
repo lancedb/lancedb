@@ -3043,6 +3043,10 @@ class LanceQueryBuilder(ABC):
     ) -> list[T]:
         """Return the table as a list of pydantic models.
 
+        If ``model`` sets ``extra="forbid"``, columns the query adds, such as
+        ``_distance`` and ``_score``, are left out unless a field reads them, for
+        example ``distance: float = Field(default=0.0, validation_alias="_distance")``.
+
         Parameters
         ----------
         model: Type[LanceModel]
@@ -7513,6 +7517,10 @@ class AsyncQueryBase(object):
     ) -> List[LanceModel]:
         """
         Convert results to a list of pydantic models.
+
+        If ``model`` sets ``extra="forbid"``, columns the query adds, such as
+        ``_distance`` and ``_score``, are left out unless a field reads them, for
+        example ``distance: float = Field(default=0.0, validation_alias="_distance")``.
 
         Parameters
         ----------
