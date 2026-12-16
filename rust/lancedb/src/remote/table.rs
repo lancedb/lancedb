@@ -10763,6 +10763,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_vector_query_preserves_server_batch_length_by_default() {
+        let total_rows = 2500_i32;
+        let table = Table::new_with_handler("my_table", move |_request| {
+            let ids = Int32Array::from_iter_values(0..total_rows);
+            let dists =
+                arrow_array::Float32Array::from_iter_values((0..total_rows).map(|i| i as f32));
+            let batch = RecordBatch::try_from_iter([
+                ("id", Arc::new(ids) as arrow_array::ArrayRef),
+                ("_distance", Arc::new(dists) as arrow_array::ArrayRef),
+            ])
+            .unwrap();
+            let response_body = write_ipc_file(&batch);
+            http::Response::builder()
+                .status(200)
+                .header(CONTENT_TYPE, ARROW_FILE_CONTENT_TYPE)
+                .body(response_body)
+                .unwrap()
+        });
+
+        // Default execute() uses use_server_batch_length=true and must not re-slice at 1024.
+        let batches: Vec<RecordBatch> = table
+            .vector_search(&[1.0_f32, 2.0])
+            .unwrap()
+            .limit(total_rows as usize)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), total_rows as usize);
+
+        // Explicit positive max_batch_length must still cap returned batch sizes.
+        let capped: Vec<RecordBatch> = table
+            .vector_search(&[1.0_f32, 2.0])
+            .unwrap()
+            .limit(total_rows as usize)
+            .execute_with_options(QueryExecutionOptions {
+                max_batch_length: 1000,
+                use_server_batch_length: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            capped.iter().map(|b| b.num_rows()).collect::<Vec<_>>(),
+            vec![1000, 1000, 500]
+        );
+    }
+
+    #[tokio::test]
     async fn test_query_boolean_and_boost_fts_rejected_on_legacy_server() {
         use lance_index::scalar::inverted::query::{BooleanQuery, BoostQuery, Occur};
 
