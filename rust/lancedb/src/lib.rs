@@ -6,7 +6,7 @@
 //! [Lance format](https://lance.org).
 //!
 //! The key features of LanceDB include:
-//! - Store: vectors, metadata and multimodal data (text, images, videos, point clouds, and more) in one table.
+//! - Store: multimodal data (text, images, videos, point clouds, and more), metadata, and embeddings in one table.
 //! - Transform: add feature columns without rewriting the table.
 //! - Search: vector, full-text and hybrid search with SQL filters, with no servers to manage.
 //! - Curate: filter, sample, merge and delete rows; tag and time-travel versions.
