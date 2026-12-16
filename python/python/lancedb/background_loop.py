@@ -177,8 +177,18 @@ class BackgroundEventLoop:
 LOOP = BackgroundEventLoop()
 
 
+_EMBEDDING_EXECUTOR_LOCAL = threading.local()
+
+
+def _init_embedding_worker() -> None:
+    _EMBEDDING_EXECUTOR_LOCAL.active = True
+
+
 def _new_embedding_executor() -> concurrent.futures.ThreadPoolExecutor:
-    return concurrent.futures.ThreadPoolExecutor(thread_name_prefix="lancedb-embedding")
+    return concurrent.futures.ThreadPoolExecutor(
+        thread_name_prefix="lancedb-embedding",
+        initializer=_init_embedding_worker,
+    )
 
 
 # Embedding functions can block for a long time -- a heavy local model or an
@@ -202,6 +212,39 @@ def embedding_executor() -> concurrent.futures.ThreadPoolExecutor:
         return _EMBEDDING_EXECUTOR
 
 
+def _join_embedding_executor(
+    executor: concurrent.futures.ThreadPoolExecutor,
+    deadline: float,
+) -> None:
+    workers = getattr(executor, "_threads", None)
+    if workers is not None:
+        current = threading.current_thread()
+        worker_list = [w for w in list(workers) if w is not current]
+        for worker in worker_list:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            worker.join(timeout=remaining)
+        timed_out = any(w.is_alive() for w in worker_list)
+    else:
+        joiner = threading.Thread(
+            target=executor.shutdown,
+            kwargs={"wait": True},
+            daemon=True,
+        )
+        joiner.start()
+        joiner.join(timeout=max(0.0, deadline - time.monotonic()))
+        timed_out = joiner.is_alive()
+    if timed_out:
+        warnings.warn(
+            "LanceDB embedding executor worker thread(s) did not exit within the "
+            "reset timeout; remaining workers will exit once their in-flight "
+            "embedding call finishes.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+
+
 def reset_background_loop(timeout: float = 5.0) -> None:
     """Release LanceDB background, embedding, and Tokio runtime threads.
 
@@ -212,17 +255,23 @@ def reset_background_loop(timeout: float = 5.0) -> None:
 
     Works with both LanceDB Embedded and LanceDB Enterprise connections. Close
     open connections and active operations before calling this function, and do
-    not call it from inside the background event loop thread or a Tokio runtime
-    worker thread. Calling this function releases LanceDB-owned worker threads
-    without exiting Python, though external ``lance-core`` pools (such as
-    ``lance-cpu``) and memory retained by loaded shared libraries or allocators
-    remain managed at process level.
+    not call it from inside the background event loop thread, a Tokio runtime
+    worker thread, or an embedding executor worker thread. If a cancelled async
+    operation left a synchronous embedding call running past ``timeout``, the
+    embedding executor is detached and signalled to shut down, the Tokio
+    runtime still shuts down within the timeout budget, and a ``RuntimeWarning``
+    is emitted while the remaining worker exits once its call finishes. Calling
+    this function releases LanceDB-owned worker threads without exiting Python,
+    though external ``lance-core`` pools (such as ``lance-cpu``) and memory
+    retained by loaded shared libraries or allocators remain managed at
+    process level.
 
     Parameters
     ----------
     timeout : float, default 5.0
         Maximum time in seconds shared across stopping the background event
-        loop thread and shutting down the Tokio runtime.
+        loop thread, shutting down the Tokio runtime, and waiting for embedding
+        executor workers to exit.
 
     Raises
     ------
@@ -232,9 +281,9 @@ def reset_background_loop(timeout: float = 5.0) -> None:
         If ``timeout`` is negative, NaN, infinite, or exceeds the platform
         threading timeout limit.
     RuntimeError
-        If called from inside the background event loop thread or a Tokio
-        runtime thread, or if the background event loop thread does not exit
-        within ``timeout``.
+        If called from inside the background event loop thread, a Tokio
+        runtime thread, or an embedding executor worker thread, or if the
+        background event loop thread does not exit within ``timeout``.
 
     Examples
     --------
@@ -246,21 +295,28 @@ def reset_background_loop(timeout: float = 5.0) -> None:
     >>> with lancedb.connect("memory://") as db2:
     ...     pass
     """
+    global _EMBEDDING_EXECUTOR
     timeout = _validate_timeout(timeout)
     if _lancedb._is_runtime_thread():
         raise RuntimeError(
             "Cannot reset LanceDB background resources from inside "
             "a Tokio runtime thread"
         )
+    if getattr(_EMBEDDING_EXECUTOR_LOCAL, "active", False):
+        raise RuntimeError(
+            "Cannot reset LanceDB background resources from inside "
+            "an embedding executor worker thread"
+        )
     deadline = time.monotonic() + timeout
     LOOP.stop(timeout=timeout)
-    global _EMBEDDING_EXECUTOR
     with _EXECUTOR_LOCK:
         executor = _EMBEDDING_EXECUTOR
         _EMBEDDING_EXECUTOR = None
     if executor is not None:
-        executor.shutdown(wait=True)
+        executor.shutdown(wait=False, cancel_futures=True)
     _lancedb.shutdown_runtime(max(0.0, deadline - time.monotonic()))
+    if executor is not None:
+        _join_embedding_executor(executor, deadline)
 
 
 _FORK_WARNED = False

@@ -497,3 +497,125 @@ async def test_async_connection_context_manager(raise_error):
     assert not conn_ref.is_open()
     with pytest.raises(RuntimeError, match="is closed"):
         await conn_ref.list_tables()
+
+
+def test_reset_from_inside_embedding_executor_raises_runtime_error():
+    from lancedb.background_loop import embedding_executor
+
+    with pytest.raises(RuntimeError, match="embedding executor"):
+        embedding_executor().submit(reset_background_loop).result(timeout=5.0)
+    reset_background_loop()
+
+
+def test_reset_does_not_hang_on_cancelled_async_embedding_and_shuts_down_tokio():
+    code = (
+        textwrap.dedent(_THREAD_HELPERS)
+        + "\n"
+        + textwrap.dedent(
+            """
+        import asyncio
+        import threading
+        import time
+        import warnings
+        import pyarrow as pa
+        import lancedb
+        from lancedb.background_loop import LOOP, reset_background_loop
+        from lancedb.embeddings import (
+            EmbeddingFunctionConfig,
+            TextEmbeddingFunction,
+            get_registry,
+        )
+
+        embedding_started = threading.Event()
+        release_embedding = threading.Event()
+        registry = get_registry()
+
+        @registry.register("blocking-query-test")
+        class BlockingQueryEmbeddingFunction(TextEmbeddingFunction):
+            def ndims(self):
+                return 2
+
+            def generate_embeddings(self, texts):
+                return [[1.0, 0.0] for _ in texts]
+
+            def compute_query_embeddings(self, query, *args, **kwargs):
+                embedding_started.set()
+                release_embedding.wait(timeout=10.0)
+                return [[1.0, 0.0]]
+
+        func = BlockingQueryEmbeddingFunction.create()
+        metadata = registry.get_table_metadata(
+            [
+                EmbeddingFunctionConfig(
+                    source_column="text",
+                    vector_column="vector",
+                    function=func,
+                )
+            ]
+        )
+        schema = pa.schema(
+            [
+                pa.field("id", pa.int64()),
+                pa.field("text", pa.string()),
+                pa.field("vector", pa.list_(pa.float32(), 2)),
+            ],
+            metadata=metadata,
+        )
+
+        async def run_cancelled_search():
+            async with await lancedb.connect_async("memory://") as adb:
+                atbl = await adb.create_table("items", schema=schema)
+                await atbl.add([{"id": 1, "text": "hello world"}])
+                search_task = asyncio.create_task(atbl.search("hello"))
+                while not embedding_started.is_set():
+                    await asyncio.sleep(0.01)
+                search_task.cancel()
+                try:
+                    await search_task
+                except asyncio.CancelledError:
+                    pass
+            assert not adb.is_open()
+
+        try:
+            asyncio.run(run_cancelled_search())
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                start = time.monotonic()
+                reset_background_loop(timeout=0.1)
+                elapsed = time.monotonic() - start
+
+            assert elapsed < 2.0, f"reset blocked for {elapsed:.2f}s"
+            assert any(
+                issubclass(w.category, RuntimeWarning)
+                and "embedding executor" in str(w.message)
+                for w in caught
+            ), f"expected RuntimeWarning, got {[str(w.message) for w in caught]}"
+            assert LOOP.thread is None
+            assert LOOP.loop is None
+            assert lancedb_thread_snapshot()["bg"] == []
+            if sys.platform in ("linux", "darwin"):
+                deadline = time.monotonic() + 2.0
+                snap = lancedb_thread_snapshot()
+                while time.monotonic() < deadline and snap["tokio"]:
+                    time.sleep(0.02)
+                    snap = lancedb_thread_snapshot()
+                assert snap["tokio"] == []
+        finally:
+            release_embedding.set()
+
+        after_release = wait_for_no_lancedb_threads()
+        assert after_release["bg"] == []
+        assert after_release["emb"] == []
+        assert after_release["tokio"] == []
+
+        with lancedb.connect("memory://") as db:
+            tbl = db.create_table("recovered", [{"id": 1, "vector": [1.0, 2.0]}])
+            assert tbl.count_rows() == 1
+        reset_background_loop()
+        print("WORKLOAD_COMPLETED")
+        """
+        )
+    )
+    result = _run_in_subprocess(code)
+    _assert_subprocess_ok(result)
+    assert "WORKLOAD_COMPLETED" in result.stdout
