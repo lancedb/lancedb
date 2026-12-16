@@ -319,6 +319,23 @@ def test_bedrock_image_retry_does_not_replay_successful_rows(
     assert table.to_arrow()["vector"].to_pylist() == [red, None, blue]
 
 
+def test_bedrock_image_malformed_vector_fails_add_with_null(tmp_path, bedrock_runtime):
+    model = get_registry().get("bedrock-image").create(max_retries=0)
+
+    class Photo(LanceModel):
+        image: bytes | None = model.SourceField()
+        vector: Vector(model.ndims()) | None = model.VectorField()
+
+    table = lancedb.connect(tmp_path).create_table("photos", schema=Photo)
+    red_png = encode_image(Image.new("RGB", (64, 64), "red"), "PNG")
+    with Stubber(bedrock_runtime) as stub:
+        stub_embedding(stub, TITAN_IMAGE, {"embedding": None})
+        with pytest.raises(RuntimeError, match="non-empty numeric embedding"):
+            table.add([{"image": red_png}], on_bad_vectors="null")
+        stub.assert_no_pending_responses()
+    assert table.count_rows() == 0
+
+
 def test_bedrock_image_local_error_does_not_retry(tmp_path, mocker):
     sleep = mocker.patch("lancedb.embeddings.utils.time.sleep")
     session = mocker.patch.object(boto3, "Session")
