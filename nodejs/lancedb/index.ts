@@ -119,6 +119,7 @@ export {
   DescribeNamespaceResponse,
   RenameTableOptions,
 } from "./connection";
+export { LanceReadParams, LanceWriteParams } from "./connection_params";
 
 export type {
   FunctionErrorRowsOptions,

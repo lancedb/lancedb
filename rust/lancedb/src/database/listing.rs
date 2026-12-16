@@ -996,7 +996,10 @@ impl ListingDatabase {
             }
             default_params
         });
-        read_params.session(self.session.clone());
+        crate::table::read_params::apply_session_to_read_params(
+            &mut read_params,
+            self.session.clone(),
+        );
 
         let native_table = match NativeTable::open_at_snapshot_with_base_store_params(
             &table_uri,
@@ -1039,6 +1042,10 @@ impl Database for ListingDatabase {
 
     fn uri(&self) -> &str {
         &self.uri
+    }
+
+    fn session(&self) -> Option<Arc<lance::session::Session>> {
+        Some(self.session.clone())
     }
 
     async fn read_consistency(&self) -> Result<ReadConsistency> {

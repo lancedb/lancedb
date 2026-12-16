@@ -107,3 +107,13 @@ Options already set on the connection will be inherited by the table,
 but can be overridden here.
 
 The available options are described at https://docs.lancedb.com/storage/
+
+***
+
+### writeParams?
+
+```ts
+optional writeParams: LanceWriteParams;
+```
+
+Lance write parameters for the initial table creation write (Embedded only).

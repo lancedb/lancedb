@@ -753,7 +753,9 @@ class DBConnection(EnforceOverrides):
 
             This cache applies to the entire opened table, across all indices.
             Setting this value higher will increase performance on larger datasets
-            at the expense of more RAM
+            at the expense of more RAM. Setting this creates an independent
+            table-scoped cache instead of sharing the connection's Session
+            caches; omit it to retain aggregate cache budgeting.
         storage_options: dict, optional
             Additional options for the storage backend. Options already set on the
             connection will be inherited by the table, but can be overridden here.
@@ -3842,7 +3844,9 @@ class AsyncConnection(object):
 
             This cache applies to the entire opened table, across all indices.
             Setting this value higher will increase performance on larger datasets
-            at the expense of more RAM
+            at the expense of more RAM. Setting this creates an independent
+            table-scoped cache instead of sharing the connection's Session
+            caches; omit it to retain aggregate cache budgeting.
         location: str, optional
             The explicit location (URI) of the table. If provided, the table will be
             opened from this location instead of deriving it from the database URI

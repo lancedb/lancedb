@@ -16,6 +16,7 @@ import {
   fromTableToBuffer,
   makeEmptyTable,
 } from "./arrow";
+import type { LanceReadParams, LanceWriteParams } from "./connection_params";
 import { EmbeddingFunctionConfig, getRegistry } from "./embedding/registry";
 import { bindErrorTranslator } from "./errors";
 import { Job } from "./job";
@@ -102,6 +103,9 @@ export interface CreateTableOptions {
    */
   schema?: SchemaLike;
   embeddingFunction?: EmbeddingFunctionConfig;
+
+  /** Lance write parameters for the initial table creation write (Embedded only). */
+  writeParams?: LanceWriteParams;
 }
 
 export interface OpenTableOptions {
@@ -140,7 +144,9 @@ export interface OpenTableOptions {
    *
    * This cache applies to the entire opened table, across all indices.
    * Setting this value higher will increase performance on larger datasets
-   * at the expense of more RAM
+   * at the expense of more RAM. Setting this creates an independent
+   * table-scoped cache instead of sharing the connection's `Session`
+   * caches; omit it to retain aggregate cache budgeting across tables.
    */
   indexCacheSize?: number;
   /**
@@ -160,6 +166,8 @@ export interface OpenTableOptions {
    * storage bases. Not supported for LanceDB Enterprise connections.
    */
   allowExternalBlobOutsideBases?: boolean;
+  /** Lance read parameters for opening the table (Embedded only). */
+  readParams?: LanceReadParams;
 }
 
 /**
@@ -856,6 +864,7 @@ export class LocalConnection extends Connection {
       options?.allowExternalBlobOutsideBases,
       branch,
       options?.version,
+      options?.readParams,
     );
 
     return new LocalTable(innerTable);
@@ -961,6 +970,7 @@ export class LocalConnection extends Connection {
       mode,
       namespacePath ?? [],
       storageOptions,
+      options?.writeParams,
     );
 
     return new LocalTable(innerTable);
@@ -1008,6 +1018,7 @@ export class LocalConnection extends Connection {
       mode,
       namespacePath ?? [],
       storageOptions,
+      createOptions?.writeParams,
     );
     return new LocalTable(innerTable);
   }
