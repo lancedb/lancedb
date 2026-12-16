@@ -15,6 +15,9 @@ class SecretReference:
     database: Optional[str] = None
     namespace_path: tuple[str, ...] = ()
 
+    def __post_init__(self):
+        object.__setattr__(self, "namespace_path", tuple(self.namespace_path))
+
 
 @dataclass(frozen=True)
 class StorageIntegrationInfo:
