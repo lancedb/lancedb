@@ -60,12 +60,20 @@ class BedrockReranker(Reranker):
         region_name: Optional[str] = None,
     ):
         super().__init__(return_score)
-        if not isinstance(model_name, str) or not model_name.startswith("bedrock/arn:"):
+        if (
+            not isinstance(model_name, str)
+            or not model_name.startswith("bedrock/arn:")
+            or not model_name.removeprefix("bedrock/arn:").strip()
+        ):
             raise ValueError(
                 "model_name must be a Bedrock model ARN prefixed with bedrock/"
             )
         if top_n is not None and (type(top_n) is not int or top_n <= 0):
             raise ValueError("top_n must be a positive integer or None")
+        if region_name is not None and (
+            not isinstance(region_name, str) or not region_name.strip()
+        ):
+            raise ValueError("region_name must be a non-empty string or None")
         self.model_name = model_name
         self.column = column
         self.top_n = top_n
@@ -107,7 +115,10 @@ class BedrockReranker(Reranker):
         validate_document_indices(indices, len(result_set))
         if any(type(score) not in (int, float) for score in scores):
             raise ValueError("Bedrock returned a non-numeric relevance score")
-        relevance = pa.array(scores, type=pa.float32())
+        try:
+            relevance = pa.array([float(score) for score in scores], type=pa.float32())
+        except OverflowError as exc:
+            raise ValueError("Bedrock returned a non-finite relevance score") from exc
         if not pc.all(pc.is_finite(relevance)).as_py():
             raise ValueError("Bedrock returned a non-finite relevance score")
         result_set = result_set.take(indices).append_column(
