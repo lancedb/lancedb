@@ -53,16 +53,16 @@ def _parameter_array(value: Any) -> pa.Array:
     """One parameter as a one-element array of its own type."""
     if isinstance(value, pa.Scalar):
         _validate_scalar_parameter_type(value.type)
+        # Both repeat calls need the generic Scalar overload missing from the stubs.
         if isinstance(value, pa.ExtensionScalar):
             # On PyArrow 16, repeating extension scalars can fail for valid values
             # or omit storage children for null structs.
             if value.is_valid:
-                storage = pa.repeat(value.value, 1)
+                storage = pa.repeat(cast(Any, value.value), 1)
             else:
                 # The stubs omit the generic DataType overload for nulls.
                 storage = pa.nulls(1, type=cast(Any, value.type.storage_type))
             return pa.ExtensionArray.from_storage(value.type, storage)
-        # The stubs omit the generic Scalar overload supported at runtime.
         return pa.repeat(cast(Any, value), 1)
     # A 1-D array is a vector: keep its element type and make it the
     # fixed-size list a vector column stores, rather than a list of Python

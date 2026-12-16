@@ -86,7 +86,7 @@ import pyarrow.compute as pc
 import pyarrow.fs as pa_fs
 import numpy as np
 
-from .common import DATA, VEC, VECTOR_COLUMN_NAME
+from .common import DATA, VEC, VECTOR_COLUMN_NAME, validate_schema as _validate_schema
 from .embeddings import (
     EmbeddingFunction,
     EmbeddingFunctionConfig,
@@ -10039,33 +10039,6 @@ def _infer_vector_dim(arr: Union[pa.Array, pa.ChunkedArray]) -> Optional[int]:
     if len(lengths) == 0:
         return None
     return pc.mode(lengths)[0].as_py()["mode"]
-
-
-def _validate_schema(schema: pa.Schema):
-    """
-    Make sure the metadata is valid utf8
-    """
-    if schema.metadata is not None:
-        _validate_metadata(schema.metadata)
-
-
-def _validate_metadata(metadata: dict):
-    """
-    Make sure the metadata values are valid utf8 (can be nested)
-
-    Raises ValueError if not valid utf8
-    """
-    for k, v in metadata.items():
-        if isinstance(v, bytes):
-            try:
-                v.decode("utf8")
-            except UnicodeDecodeError:
-                raise ValueError(
-                    f"Metadata key {k} is not valid utf8. "
-                    "Consider base64 encode for generic binary metadata."
-                )
-        elif isinstance(v, dict):
-            _validate_metadata(v)
 
 
 class AsyncTable:

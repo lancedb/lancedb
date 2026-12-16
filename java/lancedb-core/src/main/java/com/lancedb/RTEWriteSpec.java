@@ -38,6 +38,8 @@ import java.util.Map;
 public class RTEWriteSpec {
 
   private static final String CONTEXT = "get_rte_spec response";
+  private static final int MIN_BUCKETS = 1;
+  private static final int MAX_BUCKETS = 1024;
 
   /** How writes are routed to RTE shards. */
   public enum Sharding {
@@ -95,10 +97,21 @@ public class RTEWriteSpec {
    *
    * @param column A non-nested column with a supported scalar type.
    * @param numBuckets The number of buckets, in {@code [1, 1024]}.
+   * @throws IllegalArgumentException if {@code column} is null or empty, or {@code numBuckets} is
+   *     outside {@code [1, 1024]}.
    */
   public static RTEWriteSpec bucket(String column, int numBuckets) {
     if (column == null || column.trim().isEmpty()) {
       throw new IllegalArgumentException("Column cannot be null or empty");
+    }
+    if (numBuckets < MIN_BUCKETS || numBuckets > MAX_BUCKETS) {
+      throw new IllegalArgumentException(
+          "numBuckets must be between "
+              + MIN_BUCKETS
+              + " and "
+              + MAX_BUCKETS
+              + ", got "
+              + numBuckets);
     }
     return new RTEWriteSpec(
         Sharding.BUCKET, column, numBuckets, null, new HashMap<String, String>());
@@ -247,10 +260,26 @@ public class RTEWriteSpec {
 
     Map<String, String> defaults = new HashMap<String, String>();
     JsonNode defaultsNode = node.get("writer_config_defaults");
-    if (defaultsNode != null && defaultsNode.isObject()) {
+    if (defaultsNode != null) {
+      if (!defaultsNode.isObject()) {
+        throw new IllegalStateException(
+            CONTEXT + " field 'writer_config_defaults' is not a JSON object: " + defaultsNode);
+      }
       defaultsNode
           .fieldNames()
-          .forEachRemaining(name -> defaults.put(name, defaultsNode.get(name).asText()));
+          .forEachRemaining(
+              name -> {
+                JsonNode value = defaultsNode.get(name);
+                if (value == null || !value.isTextual()) {
+                  throw new IllegalStateException(
+                      CONTEXT
+                          + " field 'writer_config_defaults' entry '"
+                          + name
+                          + "' is not a string: "
+                          + value);
+                }
+                defaults.put(name, value.asText());
+              });
     }
 
     return new RTEWriteSpec(sharding, column, numBuckets, maintainedIndexes, defaults);

@@ -373,3 +373,80 @@ def test_cohere_legacy_metadata_and_v1_client(monkeypatch):
             "input_type": "clustering",
         },
     ]
+
+
+def _mock_v1_client(monkeypatch, respond, **attributes):
+    """Install a v1 client double whose responses come from ``respond``."""
+    requests = []
+
+    def embed(*, texts, model, input_type):
+        requests.append(texts)
+        return respond(texts)
+
+    client = SimpleNamespace(embed=embed, **attributes)
+    monkeypatch.setattr(CohereEmbeddingFunction, "_init_client", lambda self: None)
+    monkeypatch.setattr(CohereEmbeddingFunction, "client", client)
+    return requests
+
+
+def _v1_response(texts, extra=0):
+    """One vector per text, with ``extra`` vectors added or (if negative) removed."""
+    vectors = [[float(text)] for text in texts] + [[-1.0]] * extra
+    return SimpleNamespace(embeddings=vectors[: len(texts) + extra])
+
+
+@pytest.mark.parametrize(
+    "offsets", [(-1, 1), (1, -1), (0, -1)], ids=["short-long", "long-short", "short"]
+)
+def test_cohere_v1_rejects_wrong_count_per_batch(monkeypatch, offsets):
+    remaining = iter(offsets)
+    _mock_v1_client(monkeypatch, lambda texts: _v1_response(texts, next(remaining)))
+    func = CohereEmbeddingFunction.create()
+
+    with pytest.raises(ValueError, match="v1 returned an unexpected number"):
+        func.compute_source_embeddings([str(i) for i in range(97)])
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        SimpleNamespace(),
+        SimpleNamespace(embeddings=None),
+        SimpleNamespace(embeddings=object()),
+        SimpleNamespace(embeddings={"float": [[1.0]]}),
+    ],
+    ids=["no-attribute", "none", "unsized", "keyed-by-type"],
+)
+def test_cohere_v1_rejects_malformed_response(monkeypatch, response):
+    _mock_v1_client(monkeypatch, lambda texts: response)
+    func = CohereEmbeddingFunction.create()
+
+    with pytest.raises(ValueError, match="v1 returned an unexpected number"):
+        func.compute_query_embeddings("query")
+
+
+@pytest.mark.parametrize(
+    "attributes, request_sizes",
+    [({}, [96, 1]), ({"batch_size": 96}, [97])],
+    ids=["chunked", "sdk-batched"],
+)
+def test_cohere_v1_keeps_rows_aligned_across_batches(
+    monkeypatch, attributes, request_sizes
+):
+    requests = _mock_v1_client(monkeypatch, _v1_response, **attributes)
+    func = CohereEmbeddingFunction.create()
+    texts = [str(i) for i in range(97)]
+
+    result = func.compute_source_embeddings(pa.array(texts[:95] + [None] + texts[95:]))
+
+    expected = [[float(i)] for i in range(97)]
+    assert result == expected[:95] + [None] + expected[95:]
+    assert [len(batch) for batch in requests] == request_sizes
+
+
+def test_cohere_v1_rejects_wrong_total_from_sdk_batching(monkeypatch):
+    _mock_v1_client(monkeypatch, lambda texts: _v1_response(texts, -1), batch_size=96)
+    func = CohereEmbeddingFunction.create()
+
+    with pytest.raises(ValueError, match="v1 returned an unexpected number"):
+        func.compute_source_embeddings([str(i) for i in range(97)])

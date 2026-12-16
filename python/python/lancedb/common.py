@@ -126,11 +126,19 @@ def validate_schema(schema: pa.Schema):
 
 def _validate_metadata(metadata: dict):
     """
-    Make sure the metadata values are valid utf8 (can be nested)
+    Make sure the metadata keys and values are valid utf8 (can be nested)
 
     Raises ValueError if not valid utf8
     """
     for k, v in metadata.items():
+        if isinstance(k, bytes):
+            try:
+                k.decode("utf8")
+            except UnicodeDecodeError:
+                raise ValueError(
+                    f"Metadata key {k!r} is not valid utf8. "
+                    "Consider base64 encode for generic binary metadata."
+                )
         if isinstance(v, bytes):
             try:
                 v.decode("utf8")
