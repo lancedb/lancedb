@@ -172,6 +172,105 @@ def test_table_ref_preserves_branch_and_checks_existing_tag_branch(tmp_db):
     assert restored.to_arrow().to_pylist() == [{"id": 1}, {"id": 20}]
 
 
+def test_table_ref_pins_slash_branch_without_collision(tmp_db):
+    table = tmp_db.create_table("training", [{"id": 1}])
+    slash_branch = table.branches.create("feat/exp1")
+    slash_branch.add([{"id": 20}])
+    dash_branch = table.branches.create("feat-exp1", from_version=1)
+    dash_branch.add([{"id": 21}])
+    nested_branch = table.branches.create("feat/exp-1", from_version=1)
+    nested_branch.add([{"id": 22}])
+    alt_nested_branch = table.branches.create("feat-exp/1", from_version=1)
+    alt_nested_branch.add([{"id": 23}])
+
+    assert (
+        slash_branch.version
+        == dash_branch.version
+        == nested_branch.version
+        == alt_nested_branch.version
+    )
+
+    slash_ref = TableRef.from_source(slash_branch, pin=True)
+    slash_tag = slash_ref.retention["tag"]
+    assert slash_ref.spec["branch"] == "feat/exp1"
+    assert slash_tag.startswith("_pin_b-feat-exp1-")
+    assert slash_tag.endswith(f"-v{slash_branch.version}")
+    assert TableRef.from_source(slash_branch, pin=True) == slash_ref
+
+    dash_ref = TableRef.from_source(dash_branch, pin=True)
+    dash_tag = dash_ref.retention["tag"]
+    assert dash_tag == f"_pin-feat-exp1-v{dash_branch.version}"
+
+    digest = hashlib.sha256(b"feat/exp1").hexdigest()[:12]
+    digest_branch = table.branches.create(f"feat-exp1-{digest}", from_version=1)
+    digest_branch.add([{"id": 24}])
+    prefixed_digest_branch = table.branches.create(
+        f"b-feat-exp1-{digest}", from_version=1
+    )
+    prefixed_digest_branch.add([{"id": 25}])
+    digest_ref = TableRef.from_source(digest_branch, pin=True)
+    prefixed_digest_ref = TableRef.from_source(prefixed_digest_branch, pin=True)
+    digest_tag = digest_ref.retention["tag"]
+    prefixed_digest_tag = prefixed_digest_ref.retention["tag"]
+    assert digest_tag == f"_pin-feat-exp1-{digest}-v{digest_branch.version}"
+    assert (
+        prefixed_digest_tag
+        == f"_pin-b-feat-exp1-{digest}-v{prefixed_digest_branch.version}"
+    )
+
+    nested_tag = TableRef.from_source(nested_branch, pin=True).retention["tag"]
+    alt_nested_tag = TableRef.from_source(alt_nested_branch, pin=True).retention["tag"]
+    assert (
+        len(
+            {
+                slash_tag,
+                dash_tag,
+                digest_tag,
+                prefixed_digest_tag,
+                nested_tag,
+                alt_nested_tag,
+            }
+        )
+        == 6
+    )
+
+    tags = table.tags.list()
+    assert tags[slash_tag]["version"] == slash_branch.version
+    assert tags[dash_tag]["version"] == dash_branch.version
+    assert tags[digest_tag]["version"] == digest_branch.version
+    assert tags[prefixed_digest_tag]["version"] == prefixed_digest_branch.version
+    assert tags[nested_tag]["version"] == nested_branch.version
+    assert tags[alt_nested_tag]["version"] == alt_nested_branch.version
+
+    slash_branch.add([{"id": 30}])
+    restored = TableRef.from_dict(slash_ref.to_dict()).open_table(db=tmp_db)
+    assert restored.current_branch() == "feat/exp1"
+    assert restored.to_arrow().to_pylist() == [{"id": 1}, {"id": 20}]
+    restored_digest = TableRef.from_dict(digest_ref.to_dict()).open_table(db=tmp_db)
+    assert restored_digest.current_branch() == f"feat-exp1-{digest}"
+    assert restored_digest.to_arrow().to_pylist() == [{"id": 1}, {"id": 24}]
+    restored_prefixed = TableRef.from_dict(prefixed_digest_ref.to_dict()).open_table(
+        db=tmp_db
+    )
+    assert restored_prefixed.current_branch() == f"b-feat-exp1-{digest}"
+    assert restored_prefixed.to_arrow().to_pylist() == [{"id": 1}, {"id": 25}]
+
+
+def test_table_ref_preserves_unicode_branch_pin_tag(tmp_db):
+    table = tmp_db.create_table("training", [{"id": 1}])
+    unicode_branch = table.branches.create("café")
+    unicode_branch.add([{"id": 40}])
+
+    ref = TableRef.from_source(unicode_branch, pin=True)
+    assert ref.spec["branch"] == "café"
+    assert ref.retention == {"tag": f"_pin-café-v{unicode_branch.version}"}
+
+    unicode_branch.add([{"id": 41}])
+    restored = TableRef.from_dict(ref.to_dict()).open_table(db=tmp_db)
+    assert restored.current_branch() == "café"
+    assert restored.to_arrow().to_pylist() == [{"id": 1}, {"id": 40}]
+
+
 def test_table_ref_records_published_function_provenance(tmp_db, tmp_path):
     first = {
         "name": "embed",
