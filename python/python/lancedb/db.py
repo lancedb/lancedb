@@ -1903,7 +1903,8 @@ def _normalize_local_uri(uri: URI) -> Tuple[URI, Optional[Path]]:
     """Normalize local filesystem paths and explicit ``file:`` URIs.
 
     Returns ``(normalized_uri, local_dir)``. Explicit ``file:`` URIs are decoded
-    case-insensitively with authority and query-string preservation; plain
+    case-insensitively with query-string preservation; non-local authorities are
+    preserved for Windows UNC paths and rejected on non-Windows platforms. Plain
     filesystem paths keep literal percent sequences.
     """
     if isinstance(uri, Path):
@@ -1915,8 +1916,13 @@ def _normalize_local_uri(uri: URI) -> Tuple[URI, Optional[Path]]:
 
     parsed = urlparse(uri)
     if parsed.scheme.lower() == "file":
-        # Preserve non-local authorities (e.g. UNC / remote hosts) intact.
         if parsed.netloc and parsed.netloc.lower() != "localhost":
+            if sys.platform != "win32":
+                raise ValueError(
+                    f"Unsupported non-local authority {parsed.netloc!r} "
+                    f"in file URI: {uri}"
+                )
+            # Preserve Windows UNC authorities (e.g. file://server/share/path) intact.
             return uri, None
 
         raw_path = url2pathname(parsed.path)

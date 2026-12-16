@@ -10,6 +10,7 @@ import re
 from datetime import timedelta
 from importlib import resources
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -135,6 +136,45 @@ async def test_connect_async_expands_tilde_home(tmp_path, monkeypatch, as_path):
     assert Path(db.uri).resolve() == expected
     assert (expected / "items.lance").is_dir()
     assert not (work_dir / "~").exists()
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Non-local file URI authorities represent UNC paths on Windows",
+)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scheme", ["file", "FILE"])
+async def test_connect_rejects_non_local_file_uri_authority_on_unix(
+    tmp_path, monkeypatch, scheme
+):
+    existing = tmp_path / "existing"
+    db = lancedb.connect(existing)
+    db.create_table("items", data=[{"id": 1}])
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    monkeypatch.chdir(work_dir)
+
+    uri = f"{scheme}://server{existing.as_posix()}"
+    with pytest.raises(ValueError, match="Unsupported non-local authority"):
+        lancedb.connect(uri)
+    with pytest.raises(ValueError, match="Unsupported non-local authority"):
+        await lancedb.connect_async(uri)
+    assert not (work_dir / "server").exists()
+
+
+def test_normalize_local_uri_non_local_authority_platform_handling(monkeypatch):
+    from lancedb.db import _normalize_local_uri
+
+    monkeypatch.setattr(lancedb.db.sys, "platform", "win32")
+    assert _normalize_local_uri("file://server/share/db") == (
+        "file://server/share/db",
+        None,
+    )
+
+    monkeypatch.setattr(lancedb.db.sys, "platform", "linux")
+    with pytest.raises(ValueError, match="Unsupported non-local authority"):
+        _normalize_local_uri("file://server/tmp/db")
 
 
 def test_basic(tmp_path):
