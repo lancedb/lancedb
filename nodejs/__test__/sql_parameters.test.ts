@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { runInNewContext } from "node:vm";
 import {
   Int32,
   Table,
@@ -135,4 +136,103 @@ describe("SQL parameter encoding", () => {
   ])("invalid parameters fail before submission: %p", async (parameters) => {
     await expect(toParameterBuffer(parameters as never)).rejects.toThrow();
   });
+
+  test("cross-realm Date and Uint8Array views encode identically to same-realm values", async () => {
+    const iso = "2026-01-02T03:04:05.678Z";
+    const sameDate = new Date(iso);
+    const sameBytes = new Uint8Array([1, 2, 3]);
+    const sameSubarray = new Uint8Array([10, 20, 30, 40]).subarray(1, 3);
+    const sameBufferSubarray = Buffer.from([10, 20, 30, 40]).subarray(1, 3);
+
+    const crossDate: Date = runInNewContext(`new Date('${iso}')`);
+    const crossBytes: Uint8Array = runInNewContext("new Uint8Array([1, 2, 3])");
+    const crossSubarray: Uint8Array = runInNewContext(
+      "new Uint8Array([10, 20, 30, 40]).subarray(1, 3)",
+    );
+
+    expect(crossDate instanceof Date).toBe(false);
+    expect(crossBytes instanceof Uint8Array).toBe(false);
+    expect(crossSubarray instanceof Uint8Array).toBe(false);
+    expect(crossSubarray.byteOffset).toBe(1);
+
+    const sameEncoded = await toParameterBuffer([
+      sameDate,
+      sameBytes,
+      sameSubarray,
+    ]);
+    const crossEncoded = await toParameterBuffer([
+      crossDate,
+      crossBytes,
+      crossSubarray,
+    ]);
+    const bufferEncoded = await toParameterBuffer([
+      sameDate,
+      sameBytes,
+      sameBufferSubarray,
+    ]);
+
+    expect(crossEncoded).toEqual(sameEncoded);
+    expect(bufferEncoded).toEqual(sameEncoded);
+
+    const decoded = tableFromIPC(crossEncoded);
+    expect(decoded.getChildAt(0)?.get(0)).toBe(sameDate.getTime());
+    expect(Array.from(decoded.getChildAt(1)?.get(0) as Uint8Array)).toEqual([
+      1, 2, 3,
+    ]);
+    expect(Array.from(decoded.getChildAt(2)?.get(0) as Uint8Array)).toEqual([
+      20, 30,
+    ]);
+
+    const previewResponse = JSON.parse(`{
+      "table_version": 42,
+      "plan": "metadata preview",
+      "pruning": {
+        "mode": "zonemap_ranges",
+        "input_fragments": 3,
+        "selected_fragments": 1,
+        "pruned_fragments": 2,
+        "selected_row_ranges": 2
+      }
+    }`);
+    const preview = jest.fn().mockResolvedValue(previewResponse);
+    const table = new LocalTable({
+      explainPrewarmData: preview,
+    } as never);
+
+    const filter = "ts >= $1 AND payload = $2 AND slice = $3";
+    await table.explainPrewarmData({
+      filter,
+      parameters: [sameDate, sameBytes, sameSubarray],
+    });
+    await table.explainPrewarmData({
+      filter,
+      parameters: [crossDate, crossBytes, crossSubarray],
+    });
+
+    expect(preview).toHaveBeenCalledTimes(2);
+    expect(preview.mock.calls[1][0].parameters).toEqual(
+      preview.mock.calls[0][0].parameters,
+    );
+  });
+
+  test("cross-realm invalid Date is rejected", async () => {
+    const invalidCrossDate: Date = runInNewContext("new Date('invalid')");
+    expect(invalidCrossDate instanceof Date).toBe(false);
+    await expect(
+      toParameterBuffer({ value: invalidCrossDate }),
+    ).rejects.toThrow(
+      "Query parameters must be scalar values or a one-row Arrow table",
+    );
+  });
+
+  test.each([null, 42, "str", true])(
+    "null and primitive parameters fail with a clear error: %p",
+    async (parameters) => {
+      const rejection = toParameterBuffer(parameters as never);
+      await expect(rejection).rejects.toThrow(
+        "Query parameters must be scalar values or a one-row Arrow table",
+      );
+      await expect(rejection).rejects.not.toThrow(TypeError);
+    },
+  );
 });
