@@ -912,7 +912,7 @@ impl Table {
         };
         let options = lancedb::function::FunctionProvenanceOptions {
             version,
-            limit: function_listing_limit(options.limit)?,
+            row_ids: options.row_ids.map(parse_row_ids).transpose()?,
         };
         let provenance = self
             .inner_ref()?
@@ -921,7 +921,6 @@ impl Table {
             .default_error()?;
         Ok(FunctionProvenance {
             records: provenance.records.into_iter().map(Into::into).collect(),
-            truncated: provenance.truncated,
         })
     }
 
@@ -2231,14 +2230,14 @@ pub struct FunctionQuarantineOptions {
     pub after_attempts: Option<f64>,
 }
 
-/// Snapshot and record limit for a producing-version listing.
+/// Table snapshot and stable row IDs to look up.
 #[napi(object)]
 #[derive(Default)]
 pub struct FunctionProvenanceOptions {
     /// An exact table version. Defaults to the table handle's read version.
     pub version: Option<Either<f64, BigInt>>,
-    /// Maximum records to return (server default 10000, cap 100000).
-    pub limit: Option<i64>,
+    /// Stable IDs in request order. Omit for all live rows on a small table.
+    pub row_ids: Option<Vec<BigInt>>,
 }
 
 #[napi(object)]
@@ -2629,40 +2628,45 @@ impl From<lancedb::function::FunctionErrorGroup> for FunctionErrorGroup {
     }
 }
 
-/// The Function and job that produced one stored value.
+/// One stable ID with producer details only when its status is known.
 #[napi(object)]
 pub struct FunctionValueProvenance {
-    pub column: String,
-    pub job_id: String,
-    pub function_name: String,
-    pub function_version: String,
-    pub row_id: Option<BigInt>,
-    pub row_address: Option<BigInt>,
-    pub source_version: BigInt,
-    pub published_version: BigInt,
+    pub row_id: BigInt,
+    #[napi(ts_type = "'known' | 'unknown' | 'row_not_found'")]
+    pub status: String,
+    pub object_id: Option<String>,
+    pub manifest_digest: Option<String>,
+    pub version: Option<String>,
+    pub job_id: Option<String>,
+    pub source_version: Option<BigInt>,
+    pub published_version: Option<BigInt>,
 }
 
 impl From<lancedb::function::FunctionValueProvenance> for FunctionValueProvenance {
     fn from(record: lancedb::function::FunctionValueProvenance) -> Self {
+        use lancedb::function::Attribution;
+        let (status, producer) = match record.attribution {
+            Attribution::Known(producer) => ("known", Some(producer)),
+            Attribution::Unknown => ("unknown", None),
+            Attribution::RowNotFound => ("row_not_found", None),
+        };
         Self {
-            column: record.column,
-            job_id: record.job_id,
-            function_name: record.function_name,
-            function_version: record.function_version,
-            row_id: record.row_id.map(BigInt::from),
-            row_address: record.row_address.map(BigInt::from),
-            source_version: BigInt::from(record.source_version),
-            published_version: BigInt::from(record.published_version),
+            row_id: record.row_id.into(),
+            status: status.into(),
+            object_id: producer.as_ref().map(|p| p.object_id.clone()),
+            manifest_digest: producer.as_ref().map(|p| p.manifest_digest.clone()),
+            version: producer.as_ref().map(|p| p.version.clone()),
+            source_version: producer.as_ref().map(|p| p.source_version.into()),
+            published_version: producer.as_ref().map(|p| p.published_version.into()),
+            job_id: producer.map(|p| p.job_id),
         }
     }
 }
 
-/// A bounded producing-version listing for a table snapshot.
+/// Complete answers for the selected rows at a table snapshot.
 #[napi(object)]
 pub struct FunctionProvenance {
     pub records: Vec<FunctionValueProvenance>,
-    /// Whether the listing stopped at its limit.
-    pub truncated: bool,
 }
 
 /// A fragment whose per-row error detail was capped: `rowsSkipped` rows

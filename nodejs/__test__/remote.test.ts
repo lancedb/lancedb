@@ -1597,9 +1597,9 @@ describe("remote connection", () => {
           } else if (path === "/v1/table/docs/errors/quarantine") {
             res.writeHead(200).end('{"rows_affected":2}');
           } else if (path === "/v1/table/docs/function_provenance") {
-            res.writeHead(200).end(`{"truncated":true,"records":[{
-              "column":"embedding", "job_id":"refresh-1", "function_name":"embed",
-              "function_version":"2", "row_id":${stableId}, "row_address":null,
+            res.writeHead(200).end(`{"records":[{
+              "status":"known", "job_id":"refresh-1", "object_id":"model",
+              "version":"2", "row_id":"${stableId}", "manifest_digest":"digest-2",
               "source_version":7, "published_version":8
             }]}`);
           } else {
@@ -1653,15 +1653,20 @@ describe("remote connection", () => {
         await expect(
           table.quarantineFailed("embedding", { quarantined: false }),
         ).resolves.toBe(2);
+        const legacy = { version: 8n, limit: 1 };
+        await expect(
+          table.functionProvenance("embedding", legacy),
+        ).rejects.toThrow("Use rowIds");
         const provenance = await table.functionProvenance("embedding", {
           version: 8n,
-          limit: 1,
+          rowIds: [stableId],
         });
-        expect(provenance.truncated).toBe(true);
         expect(provenance.records[0]).toMatchObject({
           jobId: "refresh-1",
-          functionName: "embed",
-          functionVersion: "2",
+          status: "known",
+          objectId: "model",
+          manifestDigest: "digest-2",
+          version: "2",
           rowId: stableId,
           sourceVersion: 7n,
           publishedVersion: 8n,
@@ -1733,7 +1738,7 @@ describe("remote connection", () => {
       probe,
       [
         "/v1/table/docs/function_provenance",
-        { column: "embedding", version: 8, limit: 1 },
+        { column: "embedding", version: 8, ["row_ids"]: [stableId.toString()] },
       ],
       ["/v1/table/docs/backfill_column", { column: "embedding" }],
       ["/v1/jobs/wait", { ["job_id"]: "refresh-1", ["timeout_seconds"]: 20 }],
