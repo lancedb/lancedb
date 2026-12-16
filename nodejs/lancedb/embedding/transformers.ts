@@ -132,7 +132,12 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
       }
       return this.#ndims;
     } else {
-      const config = this.#model!.config;
+      if (!this.#initialized || !this.#model) {
+        throw new Error(
+          "something went wrong: embedding function not initialized. Please call init()",
+        );
+      }
+      const config = this.#model.config;
 
       // biome-ignore lint/style/useNamingConvention: we don't control this name.
       const ndims = (config as unknown as { hidden_size: number }).hidden_size;
@@ -233,6 +238,9 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
   }
 
   async computeQueryEmbeddings(data: string): Promise<number[]> {
+    if (typeof data !== "string") {
+      throw new Error("Data must be a string");
+    }
     return (await this.computeSourceEmbeddings([data]))[0];
   }
 }
