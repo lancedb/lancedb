@@ -227,8 +227,8 @@ class GeminiMultimodal(EmbeddingFunction):
 
     Install `google-genai` and set `GOOGLE_API_KEY`. Use a string source column
     for text, or a binary column containing encoded media of the configured
-    MIME type. Null values and blank text produce null embeddings. Pass text
-    directly to table search. To search with media, call
+    MIME type. Null values, blank text, and empty bytes produce null embeddings.
+    Pass text directly to table search. To search with media, call
     `compute_query_embeddings` with the encoded bytes and pass the resulting
     vector to table search.
 
@@ -279,7 +279,9 @@ class GeminiMultimodal(EmbeddingFunction):
         valid = [
             (index, value)
             for index, value in enumerate(values)
-            if value is not None and (not isinstance(value, str) or value.strip())
+            if value is not None
+            and not (isinstance(value, str) and not value.strip())
+            and not (isinstance(value, bytes) and not value)
         ]
         if not valid:
             return results
@@ -308,7 +310,14 @@ class GeminiMultimodal(EmbeddingFunction):
                     f"{len(chunk)} inputs"
                 )
             for (index, _), embedding in zip(chunk, embeddings):
-                vector = np.asarray(embedding.values, dtype=np.float32)
+                embedding_values = (
+                    None if embedding is None else getattr(embedding, "values", None)
+                )
+                if embedding_values is None:
+                    raise ValueError(
+                        f"Gemini returned missing embedding values at index {index}"
+                    )
+                vector = np.asarray(embedding_values, dtype=np.float32)
                 if vector.shape != (self.dim,):
                     raise ValueError(
                         f"Gemini returned an embedding with shape {vector.shape}; "
