@@ -27,14 +27,19 @@ describe("materialized views", () => {
   });
   afterEach(() => tmpDir.removeCallback());
 
+  const read = (stored: string) =>
+    definitionFromMetadata(new Map([[DEFINITION_META_KEY, stored]]), "v");
+
   it("reads stored queries and legacy layouts", () => {
-    const read = (stored: string) =>
-      definitionFromMetadata(new Map([[DEFINITION_META_KEY, stored]]), "v");
     const query =
       "SELECT id, c.chunk FROM ns.docs, UNNEST(chunks) AS c WHERE id > 1";
     expect(read(`{"format":1,"query":${JSON.stringify(query)}}`).query).toBe(
       query,
     );
+    const groupQuery = "SELECT name, count(*) AS n FROM people GROUP BY name";
+    expect(
+      read(`{"format":2,"query":${JSON.stringify(groupQuery)}}`).query,
+    ).toBe(groupQuery);
 
     // The structured layout written before the format number reads as the
     // query it described, under either of its kind tags.
@@ -50,6 +55,12 @@ describe("materialized views", () => {
     expect(read('{"kind":"select","source_table":"people"}').query).toBe(
       "SELECT * FROM people",
     );
+    expect(
+      read(
+        '{"kind":"select","source_table":"people","limit":0,' +
+          '"projections":[{"output":"col`1","expression":"`col``1`"}]}',
+      ).query,
+    ).toBe("SELECT `col``1` FROM people LIMIT 0");
 
     // A newer writer's layout is reported, never guessed at.
     for (const newer of [
@@ -57,6 +68,63 @@ describe("materialized views", () => {
       '{"kind":"select_v3","source_table":"people"}',
     ]) {
       expect(() => read(newer)).toThrow(/cannot refresh/);
+    }
+  });
+
+  it("rejects malformed stored definitions", () => {
+    for (const root of ["null", "[]", "true", "1", '"select"']) {
+      expect(() => read(root)).toThrow(/definition must be an object/);
+    }
+    for (const format of [0, -1]) {
+      expect(() =>
+        read(`{"format":${format},"query":"SELECT * FROM people"}`),
+      ).toThrow(/cannot refresh/);
+    }
+    for (const stored of [
+      '{"format":1,"query":null}',
+      '{"format":1,"query":42}',
+      '{"format":1}',
+      '{"format":1,"query":""}',
+      '{"format":1,"query":"   "}',
+      '{"format":2,"query":""}',
+    ]) {
+      expect(() => read(stored)).toThrow(/query must be a non-empty string/);
+    }
+    for (const stored of [
+      '{"kind":"select"}',
+      '{"kind":"select","source_table":null}',
+      '{"kind":"select","source_table":""}',
+    ]) {
+      expect(() => read(stored)).toThrow(
+        /source_table must be a non-empty string/,
+      );
+    }
+    for (const stored of [
+      '{"kind":"namespaced_select","source_namespace":"ns","source_table":"people"}',
+      '{"kind":"namespaced_select","source_namespace":[""],"source_table":"people"}',
+      '{"kind":"namespaced_select","source_namespace":[1],"source_table":"people"}',
+    ]) {
+      expect(() => read(stored)).toThrow(
+        /source_namespace must be an array of non-empty strings/,
+      );
+    }
+    for (const stored of [
+      '{"kind":"select","source_table":"people","projections":"bad"}',
+      '{"kind":"select","source_table":"people","projections":[null]}',
+      '{"kind":"select","source_table":"people","projections":[{"output":"id","expression":""}]}',
+      '{"kind":"select","source_table":"people","projections":[{"output":"","expression":"id"}]}',
+    ]) {
+      expect(() => read(stored)).toThrow(
+        /projections must be an array of \{expression, output\} entries/,
+      );
+    }
+    expect(() =>
+      read('{"kind":"select","source_table":"people","filter":123}'),
+    ).toThrow(/filter must be a string/);
+    for (const limit of [-1, -5]) {
+      expect(() =>
+        read(`{"kind":"select","source_table":"people","limit":${limit}}`),
+      ).toThrow(/non-negative integer/);
     }
   });
 

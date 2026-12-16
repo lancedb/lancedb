@@ -106,12 +106,24 @@ export function definitionFromJson(
 ): MaterializedViewDefinition {
   // biome-ignore lint/suspicious/noExplicitAny: raw JSON
   const value: any = JSON.parse(raw);
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`materialized view '${name}' definition must be an object`);
+  }
   if (value.format !== undefined) {
     // A newer writer's layout is reported, never guessed at.
-    if (!Number.isInteger(value.format) || value.format > DEFINITION_FORMAT) {
+    if (
+      !Number.isInteger(value.format) ||
+      value.format < 1 ||
+      value.format > DEFINITION_FORMAT
+    ) {
       throw new Error(
         `materialized view '${name}' is stored in format ${value.format}, ` +
           "which this version of lancedb cannot refresh",
+      );
+    }
+    if (typeof value.query !== "string" || value.query.trim().length === 0) {
+      throw new Error(
+        `materialized view '${name}' query must be a non-empty string`,
       );
     }
     return { query: value.query };
@@ -123,16 +135,71 @@ export function definitionFromJson(
         "which this version of lancedb cannot refresh",
     );
   }
+  if (
+    typeof value.source_table !== "string" ||
+    value.source_table.length === 0
+  ) {
+    throw new Error(
+      `materialized view '${name}' source_table must be a non-empty string`,
+    );
+  }
+  const sourceNamespace: unknown = value.source_namespace ?? [];
+  if (
+    !Array.isArray(sourceNamespace) ||
+    !sourceNamespace.every(
+      (segment): segment is string =>
+        typeof segment === "string" && segment.length > 0,
+    )
+  ) {
+    throw new Error(
+      `materialized view '${name}' source_namespace must be an array of non-empty strings`,
+    );
+  }
+  const projections: unknown = value.projections ?? [];
+  if (
+    !Array.isArray(projections) ||
+    !projections.every(
+      (projection): projection is { expression: string; output: string } =>
+        typeof projection === "object" &&
+        projection !== null &&
+        !Array.isArray(projection) &&
+        typeof (projection as { expression?: unknown }).expression ===
+          "string" &&
+        (projection as { expression: string }).expression.length > 0 &&
+        typeof (projection as { output?: unknown }).output === "string" &&
+        (projection as { output: string }).output.length > 0,
+    )
+  ) {
+    throw new Error(
+      `materialized view '${name}' projections must be an array of {expression, output} entries`,
+    );
+  }
+  if (
+    value.filter !== undefined &&
+    value.filter !== null &&
+    typeof value.filter !== "string"
+  ) {
+    throw new Error(`materialized view '${name}' filter must be a string`);
+  }
   const limit = value.limit ?? undefined;
-  // JSON.parse rounds integers past 2^53; every exact u64 parses to a safe
-  // integer and every rounded one does not, so this rejects precisely the
-  // values a number cannot carry.
-  if (limit !== undefined && !Number.isSafeInteger(limit)) {
+  // JSON.parse may have rounded a stored u64 above the safe integer range.
+  if (typeof limit === "number" && limit > Number.MAX_SAFE_INTEGER) {
     throw new Error(
       `materialized view '${name}' has a stored limit too large to represent exactly`,
     );
   }
-  return { query: legacyQuery(value, limit) };
+  validateNonNegativeInteger(limit, `materialized view '${name}' stored limit`);
+  return {
+    query: legacyQuery(
+      {
+        sourceTable: value.source_table,
+        sourceNamespace,
+        projections,
+        filter: value.filter ?? undefined,
+      },
+      limit,
+    ),
+  };
 }
 
 function legacyIdent(name: string): string {
@@ -142,25 +209,31 @@ function legacyIdent(name: string): string {
 }
 
 /** Render the pre-format structured layout as the query it described. */
-// biome-ignore lint/suspicious/noExplicitAny: raw JSON
-function legacyQuery(value: any, limit: number | undefined): string {
-  // biome-ignore lint/suspicious/noExplicitAny: raw JSON
-  const projections: any[] = value.projections ?? [];
+function legacyQuery(
+  value: {
+    sourceTable: string;
+    sourceNamespace: string[];
+    projections: { expression: string; output: string }[];
+    filter?: string;
+  },
+  limit: number | undefined,
+): string {
   const columns =
-    projections.length === 0
+    value.projections.length === 0
       ? "*"
-      : projections
+      : value.projections
           .map((p) =>
-            p.expression === p.output || p.expression === `\`${p.output}\``
+            p.expression === p.output ||
+            p.expression === quoteIdentifier(p.output)
               ? p.expression
               : `${p.expression} AS ${legacyIdent(p.output)}`,
           )
           .join(", ");
-  const table = [...(value.source_namespace ?? []), value.source_table]
+  const table = [...value.sourceNamespace, value.sourceTable]
     .map(legacyIdent)
     .join(".");
   let query = `SELECT ${columns} FROM ${table}`;
-  if (value.filter !== undefined && value.filter !== null) {
+  if (value.filter !== undefined) {
     query += ` WHERE ${value.filter}`;
   }
   if (limit !== undefined) {
