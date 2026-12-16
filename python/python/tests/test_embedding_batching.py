@@ -311,6 +311,28 @@ def test_invalid_settings_are_rejected(bad):
         make_function(**bad)
 
 
+@pytest.mark.parametrize(
+    "embedding_name",
+    ["colpali", "instructor", "open-clip", "siglip"],
+)
+@pytest.mark.parametrize("bad_batch_size", [0, -1])
+def test_subclass_batch_size_override_rejects_non_positive(
+    embedding_name, bad_batch_size
+):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="batch_size"):
+        get_registry().get(embedding_name).create(batch_size=bad_batch_size)
+
+
+@pytest.mark.parametrize("bad_batch_size", [0, -1])
+def test_slice_bounds_rejects_non_positive_batch_size(bad_batch_size):
+    from lancedb.embeddings.base import _slice_bounds
+
+    with pytest.raises(ValueError, match="batch_size must be greater than 0"):
+        _slice_bounds(["a", "b"], bad_batch_size)
+
+
 # OpenAI
 
 

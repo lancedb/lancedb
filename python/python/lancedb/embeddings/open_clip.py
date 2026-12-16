@@ -12,7 +12,7 @@ from urllib.request import url2pathname
 
 import numpy as np
 import pyarrow as pa
-from pydantic import PrivateAttr
+from pydantic import Field, PrivateAttr
 from tqdm import tqdm
 
 from ..util import attempt_import_or_raise
@@ -37,7 +37,7 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
     name: str = "ViT-B-32"
     pretrained: str = "laion2b_s34b_b79k"
     device: str = "cpu"
-    batch_size: int = 64
+    batch_size: int = Field(default=64, gt=0)
     normalize: bool = True
     _model = PrivateAttr()
     _preprocess = PrivateAttr()
