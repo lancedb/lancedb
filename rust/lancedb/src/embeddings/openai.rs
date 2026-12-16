@@ -73,9 +73,9 @@ impl TryFrom<&str> for EmbeddingModel {
 
 /// Computes source and query embeddings with the OpenAI API.
 ///
-/// Both embedding methods require an active multithreaded Tokio runtime.
-/// They return [`Error::Runtime`] if no runtime is active or if the active
-/// runtime uses the current-thread scheduler.
+/// Direct calls require an active multithreaded Tokio runtime and return
+/// [`Error::Runtime`] otherwise. Single-column embedding writes also work on
+/// a current-thread runtime because LanceDB runs them on a blocking worker.
 pub struct OpenAIEmbeddingFunction {
     model: EmbeddingModel,
     api_key: String,
@@ -208,9 +208,14 @@ impl OpenAIEmbeddingFunction {
         let handle = Handle::try_current().map_err(|e| Error::Runtime {
             message: format!("OpenAI embeddings require an active Tokio runtime: {e}"),
         })?;
-        if handle.runtime_flavor() == RuntimeFlavor::CurrentThread {
+        if handle.runtime_flavor() == RuntimeFlavor::CurrentThread
+            && crate::data::scannable::BLOCKING_EMBEDDING_WRITE
+                .try_with(|_| ())
+                .is_err()
+        {
             return Err(Error::Runtime {
-                message: "OpenAI embeddings require a multi-threaded Tokio runtime".to_string(),
+                message: "Direct OpenAI embedding calls require a multi-threaded Tokio runtime"
+                    .to_string(),
             });
         }
 
@@ -282,6 +287,27 @@ impl OpenAIEmbeddingFunction {
 mod tests {
     use super::*;
     use arrow_array::StringArray;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn single_column_write_on_current_thread_reaches_openai_client() {
+        use crate::data::scannable::{Scannable, WithEmbeddingsScannable};
+        use crate::embeddings::EmbeddingDefinition;
+        use arrow_array::RecordBatch;
+        use futures::TryStreamExt;
+
+        let input = Arc::new(StringArray::from(vec!["hello"])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("text", input)]).unwrap();
+        let def = EmbeddingDefinition::new("text", "openai", Some("vector"));
+        let func = OpenAIEmbeddingFunction::new("test").api_base("invalid://offline");
+        let mut scan =
+            WithEmbeddingsScannable::try_new(Box::new(batch), vec![(def, Arc::new(func))]).unwrap();
+
+        let err = scan.scan_as_stream().try_next().await.unwrap_err();
+        assert!(
+            err.to_string().contains("OpenAI embed request failed"),
+            "{err}"
+        );
+    }
 
     #[test]
     fn source_embeddings_without_runtime_return_error() {
