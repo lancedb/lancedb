@@ -232,6 +232,37 @@ def _table_to_rows(table: pa.Table) -> List[dict]:
     return rows
 
 
+# Columns a query adds to its results next to the table's own columns.
+_GENERATED_COLUMNS = frozenset(
+    {
+        "_rowid",
+        "_rowaddr",
+        "_rowoffset",
+        "_distance",
+        "_score",
+        "_relevance_score",
+        "query_index",
+    }
+)
+
+
+def _unread_generated_columns(model: type[T], columns: List[str]) -> set[str]:
+    """Generated columns in ``columns`` that a model forbidding extras rejects.
+
+    A search adds _distance or _score to every result, and pydantic cannot
+    declare a field under an underscore name, so such a model would reject
+    every row unless these columns are dropped.
+    """
+    if model.model_config.get("extra") != "forbid":
+        return set()
+    read = set(model.model_fields) | {
+        _top_level_alias_key(alias)
+        for field in model.model_fields.values()
+        for alias in _alias_choices(field.validation_alias or field.alias)
+    }
+    return (_GENERATED_COLUMNS & set(columns)) - read
+
+
 def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:
     """Build ``model`` instances from result rows.
 
@@ -3016,6 +3047,10 @@ class LanceQueryBuilder(ABC):
     ) -> list[T]:
         """Return the table as a list of pydantic models.
 
+        If ``model`` sets ``extra="forbid"``, columns the query adds, such as
+        ``_distance`` and ``_score``, are left out unless a field reads them, for
+        example ``distance: float = Field(default=0.0, validation_alias="_distance")``.
+
         Parameters
         ----------
         model: Type[LanceModel]
@@ -3028,7 +3063,12 @@ class LanceQueryBuilder(ABC):
         -------
         List[LanceModel]
         """
-        return _rows_to_models(model, _table_to_rows(self.to_arrow(timeout=timeout)))
+        tbl = self.to_arrow(timeout=timeout)
+        generated = _unread_generated_columns(model, tbl.column_names)
+        if generated:
+            # A table may store its own column under one of these names.
+            generated -= set(self._table.schema.names)
+        return _rows_to_models(model, _table_to_rows(tbl.drop_columns(list(generated))))
 
     def to_polars(self, *, timeout: Optional[timedelta] = None) -> "pl.DataFrame":
         """
@@ -5384,16 +5424,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         schema = pinned.schema
         columns = self._columns or schema.names
         if (
-            set(columns)
-            & {
-                "_rowid",
-                "_rowaddr",
-                "_rowoffset",
-                "_distance",
-                "_score",
-                "_relevance_score",
-                "query_index",
-            }
+            set(columns) & _GENERATED_COLUMNS
             or len(set(columns)) != len(columns)
             or any(column not in schema.names for column in columns)
         ):
@@ -7496,6 +7527,10 @@ class AsyncQueryBase(object):
         """
         Convert results to a list of pydantic models.
 
+        If ``model`` sets ``extra="forbid"``, columns the query adds, such as
+        ``_distance`` and ``_score``, are left out unless a field reads them, for
+        example ``distance: float = Field(default=0.0, validation_alias="_distance")``.
+
         Parameters
         ----------
         model : Type[LanceModel]
@@ -7508,9 +7543,12 @@ class AsyncQueryBase(object):
         -------
         list[LanceModel]
         """
-        return _rows_to_models(
-            model, _table_to_rows(await self.to_arrow(timeout=timeout))
-        )
+        tbl = await self.to_arrow(timeout=timeout)
+        generated = _unread_generated_columns(model, tbl.column_names)
+        if generated and self._table is not None:
+            # A table may store its own column under one of these names.
+            generated -= set((await self._table.schema()).names)
+        return _rows_to_models(model, _table_to_rows(tbl.drop_columns(list(generated))))
 
     async def explain_plan(self, verbose: Optional[bool] = False):
         """Return the execution plan for this query.
