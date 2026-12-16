@@ -639,6 +639,83 @@ public class LanceDbTableRTETest {
   }
 
   // ===========================================================================
+  // table identifier validation
+  // ===========================================================================
+
+  @Test
+  public void testConstructorAcceptsValidTableIdentifiersAndPreservesRouting() {
+    String maxLengthIdentifier =
+        String.join("", Collections.nCopies(64, "a"))
+            + "$"
+            + String.join("", Collections.nCopies(128, "b"));
+    String maxDepthIdentifier = String.join("$", Collections.nCopies(10, "ns")) + "$events";
+    for (String identifier :
+        Arrays.asList(
+            "my_table",
+            "analytics$events",
+            "public$events",
+            "a.b-c_1$d_2",
+            maxLengthIdentifier,
+            maxDepthIdentifier)) {
+      setUpFresh();
+      enqueue("get_rte_spec", 200, "{}");
+
+      LanceDbTableRTE tableRte = new LanceDbTableRTE(client, identifier);
+      assertFalse(tableRte.getRTESpec().isPresent());
+      assertEquals("/v1/table/" + identifier + "/get_rte_spec/", requestPaths.get(0));
+    }
+  }
+
+  @Test
+  public void testConstructorRejectsInvalidTableIdentifiers() {
+    List<String> invalidIdentifiers =
+        Arrays.asList(
+            null,
+            "",
+            "   ",
+            "../other",
+            "a/b",
+            "tbl?x=1",
+            "tbl#frag",
+            " my_table ",
+            "my_table\n",
+            "caf\u00e9",
+            "$events",
+            "analytics$",
+            "a$$b",
+            ".",
+            "..",
+            "ns$..",
+            "ns$.",
+            "..$events",
+            "public$child$events");
+    for (String identifier : invalidIdentifiers) {
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> new LanceDbTableRTE(client, identifier),
+          "identifier " + identifier + " must throw");
+    }
+
+    String tooLongNamespace = String.join("", Collections.nCopies(65, "a")) + "$events";
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new LanceDbTableRTE(client, tooLongNamespace),
+        "namespace component over 64 chars must throw");
+
+    String tooLongTable = String.join("", Collections.nCopies(129, "a"));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new LanceDbTableRTE(client, tooLongTable),
+        "table name over 128 chars must throw");
+
+    String tooManyNamespaces = String.join("$", Collections.nCopies(11, "ns")) + "$events";
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new LanceDbTableRTE(client, tooManyNamespaces),
+        "more than 10 namespace components must throw");
+  }
+
+  // ===========================================================================
   // harness
   // ===========================================================================
 
