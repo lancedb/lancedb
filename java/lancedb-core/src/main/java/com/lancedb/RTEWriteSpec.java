@@ -38,6 +38,8 @@ import java.util.Map;
 public class RTEWriteSpec {
 
   private static final String CONTEXT = "get_rte_spec response";
+  private static final int MIN_BUCKETS = 1;
+  private static final int MAX_BUCKETS = 1024;
 
   /** How writes are routed to RTE shards. */
   public enum Sharding {
@@ -95,10 +97,21 @@ public class RTEWriteSpec {
    *
    * @param column A non-nested column with a supported scalar type.
    * @param numBuckets The number of buckets, in {@code [1, 1024]}.
+   * @throws IllegalArgumentException if {@code column} is null or empty, or {@code numBuckets} is
+   *     outside {@code [1, 1024]}.
    */
   public static RTEWriteSpec bucket(String column, int numBuckets) {
     if (column == null || column.trim().isEmpty()) {
       throw new IllegalArgumentException("Column cannot be null or empty");
+    }
+    if (numBuckets < MIN_BUCKETS || numBuckets > MAX_BUCKETS) {
+      throw new IllegalArgumentException(
+          "numBuckets must be between "
+              + MIN_BUCKETS
+              + " and "
+              + MAX_BUCKETS
+              + ", got "
+              + numBuckets);
     }
     return new RTEWriteSpec(
         Sharding.BUCKET, column, numBuckets, null, new HashMap<String, String>());
