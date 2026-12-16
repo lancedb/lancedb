@@ -2108,7 +2108,8 @@ async function applyEmbeddings<T>(
     return table;
   }
 
-  let schemaMetadata = schema?.metadata || new Map<string, string>();
+  let schemaMetadata =
+    schema?.metadata ?? table.schema.metadata ?? new Map<string, string>();
 
   if (!(embeddings == null || embeddings === undefined)) {
     const registry = getRegistry();
@@ -2140,7 +2141,14 @@ async function applyEmbeddings<T>(
       // We have an empty table and it already has the embedding column so no work needs to be done
       // Note: we don't return an error like we did below because this is a common occurrence.  For example,
       // if we call convertToTable with 0 records and a schema that includes the embedding
-      return table;
+      let newTable = table;
+      if (schema != null) {
+        newTable = alignTable(newTable, schema as Schema);
+      }
+      return new ArrowTable(
+        new Schema(newTable.schema.fields, schemaMetadata),
+        newTable.batches,
+      );
     }
     const dimensions = embeddings.function.ndims();
     if (dimensions !== undefined) {
