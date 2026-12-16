@@ -112,4 +112,58 @@ describe("MergeInsertBuilder.execute timeoutMs validation", () => {
       undefined,
     );
   });
+
+  it("does not emit unhandledRejection when schema or schemaBytes rejects before early timeoutMs failure", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const execute = jest.fn<Promise<MergeResult>, unknown[]>();
+      const schemaBytesError = new Error("schemaBytes fetch failed");
+      const schemaError = new Error("schema fetch failed");
+
+      const bytesBuilder = new MergeInsertBuilder(
+        { execute } as unknown as NativeMergeInsertBuilder,
+        undefined,
+        Promise.reject(schemaBytesError),
+      );
+      const schemaBuilder = new MergeInsertBuilder(
+        { execute } as unknown as NativeMergeInsertBuilder,
+        Promise.reject(schemaError),
+      );
+
+      await expect(
+        bytesBuilder.execute([{ id: 1 }], { timeoutMs: -1 }),
+      ).rejects.toThrow(
+        "timeoutMs must be an integer between 0 and 4294967295",
+      );
+      await expect(
+        schemaBuilder.execute([{ id: 1 }], { timeoutMs: -1 }),
+      ).rejects.toThrow(
+        "timeoutMs must be an integer between 0 and 4294967295",
+      );
+
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+      expect(execute).not.toHaveBeenCalled();
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("still rejects valid execute calls with the original schemaBytes fetch error", async () => {
+    const execute = jest.fn<Promise<MergeResult>, unknown[]>();
+    const builder = new MergeInsertBuilder(
+      { execute } as unknown as NativeMergeInsertBuilder,
+      undefined,
+      Promise.reject(new Error("schemaBytes fetch failed")),
+    );
+
+    await expect(
+      builder.execute([{ id: 1 }], { timeoutMs: 10_000 }),
+    ).rejects.toThrow("schemaBytes fetch failed");
+    expect(execute).not.toHaveBeenCalled();
+  });
 });
