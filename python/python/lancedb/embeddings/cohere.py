@@ -265,10 +265,15 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
 
         embeddings = []
         for i in range(0, len(texts), batch_size):
-            rs = client.embed(
-                texts=texts[i : i + batch_size], model=self.name, **kwargs
-            )
-            embeddings.extend(rs.embeddings)
+            batch = texts[i : i + batch_size]
+            rs = client.embed(texts=batch, model=self.name, **kwargs)
+            # A wrong count would silently shift vectors onto the wrong rows.
+            vectors = getattr(rs, "embeddings", None)
+            if not isinstance(vectors, list) or len(vectors) != len(batch):
+                raise ValueError(
+                    "Cohere API v1 returned an unexpected number of vectors"
+                )
+            embeddings.extend(vectors)
 
         return embeddings
 
