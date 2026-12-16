@@ -5,13 +5,132 @@ use arrow::compute::{
     kernels::numeric::{div, sub},
     max, min,
 };
-use arrow_array::{Float32Array, RecordBatch, cast::downcast_array};
+use arrow_array::{
+    Array, Float32Array, Int32Array, RecordBatch,
+    cast::{AsArray, downcast_array},
+    types::{Float32Type, Int32Type, UInt64Type},
+};
 use arrow_schema::{DataType, Field, Schema, SortOptions};
 use lance::dataset::ROW_ID;
 use lance_index::{scalar::inverted::SCORE_COL, vector::DIST_COL};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
+
+/// Column a vector search adds when it runs more than one query vector.
+const QUERY_INDEX: &str = "query_index";
+
+/// The `_distance` and `_score` of each row before normalization.
+///
+/// Rerankers receive normalized scores. For a reranker that opts in with
+/// `Reranker::restore_original_scores`, the hybrid result reports the values the
+/// vector and FTS searches returned instead, with null where a search did not return
+/// the row. With several query vectors the same row can come back once per query
+/// vector with different distances, so distances are then keyed by
+/// `(_rowid, query_index)`.
+#[derive(Debug, Default)]
+pub struct OriginalScores {
+    batched: bool,
+    distances: HashMap<(u64, Option<i32>), Option<f32>>,
+    scores: HashMap<(u64, Option<i32>), Option<f32>>,
+}
+
+impl OriginalScores {
+    /// `batched` says whether the vector search ran more than one query vector, which
+    /// is when it adds a `query_index` column.
+    pub fn capture(vec_results: &RecordBatch, fts_results: &RecordBatch, batched: bool) -> Self {
+        Self {
+            batched,
+            distances: scores_by_key(vec_results, DIST_COL, batched),
+            scores: scores_by_key(fts_results, SCORE_COL, false),
+        }
+    }
+
+    /// Replace the Float32 `_distance` and `_score` columns of the reranked `results`,
+    /// when present, with the captured values.
+    pub fn restore(&self, results: RecordBatch) -> Result<RecordBatch> {
+        let Some(row_ids) = results
+            .column_by_name(ROW_ID)
+            .and_then(|column| column.as_primitive_opt::<UInt64Type>())
+        else {
+            return Ok(results);
+        };
+        let query_indices = query_indices(&results, self.batched);
+        let schema = results.schema();
+        let mut fields = schema.fields().to_vec();
+        let mut columns = results.columns().to_vec();
+        for (name, originals, query_indices) in [
+            (DIST_COL, &self.distances, query_indices),
+            (SCORE_COL, &self.scores, None),
+        ] {
+            let Some((idx, field)) = schema.column_with_name(name) else {
+                continue;
+            };
+            if field.data_type() != &DataType::Float32 {
+                continue;
+            }
+            let values = (0..results.num_rows())
+                .map(|i| {
+                    let row_id = row_ids.is_valid(i).then(|| row_ids.value(i))?;
+                    let query_index = query_indices
+                        .filter(|indices| indices.is_valid(i))
+                        .map(|indices| indices.value(i));
+                    originals.get(&(row_id, query_index)).copied().flatten()
+                })
+                .collect::<Float32Array>();
+            if values.null_count() > 0 && !field.is_nullable() {
+                fields[idx] = Arc::new(field.clone().with_nullable(true));
+            }
+            columns[idx] = Arc::new(values);
+        }
+        let schema = Schema::new_with_metadata(fields, schema.metadata().clone());
+        Ok(RecordBatch::try_new(Arc::new(schema), columns)?)
+    }
+}
+
+fn query_indices(results: &RecordBatch, batched: bool) -> Option<&Int32Array> {
+    if !batched {
+        return None;
+    }
+    results
+        .column_by_name(QUERY_INDEX)
+        .and_then(|column| column.as_primitive_opt::<Int32Type>())
+}
+
+/// The first value of `column` for each `_rowid` (and `query_index` when `batched`),
+/// matching the occurrence that `Reranker::merge_results` keeps.
+fn scores_by_key(
+    results: &RecordBatch,
+    column: &str,
+    batched: bool,
+) -> HashMap<(u64, Option<i32>), Option<f32>> {
+    let mut values = HashMap::new();
+    let (Some(row_ids), Some(scores)) = (
+        results
+            .column_by_name(ROW_ID)
+            .and_then(|column| column.as_primitive_opt::<UInt64Type>()),
+        results
+            .column_by_name(column)
+            .and_then(|column| column.as_primitive_opt::<Float32Type>()),
+    ) else {
+        return values;
+    };
+    let query_indices = query_indices(results, batched);
+    for i in 0..results.num_rows() {
+        if row_ids.is_null(i) {
+            continue;
+        }
+        let query_index = query_indices
+            .filter(|indices| indices.is_valid(i))
+            .map(|indices| indices.value(i));
+        let score = scores.is_valid(i).then(|| scores.value(i));
+        values
+            .entry((row_ids.value(i), query_index))
+            .or_insert(score);
+    }
+    values
+}
 
 /// Converts results's score column to a rank.
 ///
@@ -176,8 +295,49 @@ pub fn normalize_scores(
 #[cfg(test)]
 mod test {
     use super::*;
-    use arrow_array::StringArray;
+    use arrow_array::{ArrayRef, StringArray, UInt64Array};
     use arrow_schema::{DataType, Field, Schema};
+
+    fn vector_hits(query_indices: Vec<i32>, distances: Vec<f32>) -> RecordBatch {
+        RecordBatch::try_from_iter([
+            (
+                ROW_ID,
+                Arc::new(UInt64Array::from(vec![7; distances.len()])) as ArrayRef,
+            ),
+            (QUERY_INDEX, Arc::new(Int32Array::from(query_indices))),
+            (DIST_COL, Arc::new(Float32Array::from(distances))),
+        ])
+        .unwrap()
+    }
+
+    fn restored_distance(originals: &OriginalScores, results: RecordBatch) -> f32 {
+        originals.restore(results).unwrap()[DIST_COL]
+            .as_primitive::<Float32Type>()
+            .value(0)
+    }
+
+    #[test]
+    fn distance_restoration_tracks_query_index() {
+        let vector = vector_hits(vec![0, 1], vec![0.0, 4.0]);
+        let fts = RecordBatch::new_empty(Arc::new(empty_fts_schema()));
+        let originals = OriginalScores::capture(&vector, &fts, true);
+        let normalized = vector_hits(vec![0, 1], vec![0.0, 1.0]);
+
+        // A custom reranker can keep the hit produced by the second query vector.
+        assert_eq!(restored_distance(&originals, normalized.slice(1, 1)), 4.0);
+        assert_eq!(restored_distance(&originals, normalized.slice(0, 1)), 0.0);
+    }
+
+    #[test]
+    fn distance_restoration_ignores_query_index_column_for_single_vector() {
+        // A user column that happens to be named `query_index` is not a query id.
+        let vector = vector_hits(vec![5, 6], vec![2.0, 3.0]);
+        let fts = RecordBatch::new_empty(Arc::new(empty_fts_schema()));
+        let originals = OriginalScores::capture(&vector, &fts, false);
+
+        let reranked = vector_hits(vec![6], vec![0.5]);
+        assert_eq!(restored_distance(&originals, reranked), 2.0);
+    }
 
     #[test]
     fn test_rank() {

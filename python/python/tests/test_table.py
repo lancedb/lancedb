@@ -2234,6 +2234,77 @@ async def test_async_delta(tmp_path):
     assert await reader.read_all() == []
 
 
+def test_version_transaction_reads_version_one_and_survives_cleanup(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("version_transaction", [{"id": 1}])
+
+    # Version 1 has no earlier version, so delta() cannot describe it.
+    first = table.version_transaction(1)
+    assert first["version"] == 1
+    assert first["transaction"]["operation"] == "Overwrite"
+    assert set(first["transaction"]) == {
+        "read_version",
+        "uuid",
+        "operation",
+        "tag",
+        "transaction_properties",
+    }
+    assert first["timestamp"] == table.list_versions()[0]["timestamp"]
+
+    table.add([{"id": 2}])
+    append = table.version_transaction(2)
+    assert append["transaction"]["operation"] == "Append"
+    assert append["transaction"]["read_version"] == 1
+    assert append["transaction"] == table.delta(1, 2).list_transactions()[0]
+
+    table.optimize()
+    latest = table.version
+    by_version = {v: table.version_transaction(v) for v in range(3, latest + 1)}
+    assert "Rewrite" in [r["transaction"]["operation"] for r in by_version.values()]
+
+    with pytest.warns(UserWarning, match="concurrent"):
+        table.optimize(cleanup_older_than=timedelta(0), delete_unverified=True)
+    assert table.version == latest
+    assert [v["version"] for v in table.list_versions()] == [latest]
+
+    # The latest version's transaction is still readable even though delta()
+    # can no longer check out the version before it.
+    assert table.version_transaction(latest) == by_version[latest]
+    with pytest.raises(ValueError):
+        table.delta(latest - 1)
+    for missing in (0, 1, latest - 1, latest + 10):
+        with pytest.raises(ValueError, match=f"version {missing}"):
+            table.version_transaction(missing)
+
+
+def test_version_transaction_ignores_checked_out_version(mem_db: DBConnection):
+    table = mem_db.create_table("version_transaction_checkout", [{"id": 1}])
+    table.add([{"id": 2}])
+    latest = table.version_transaction(2)
+
+    table.checkout(1)
+    assert table.version_transaction(2) == latest
+    assert table.version == 1
+    assert table.version_transaction(1)["transaction"]["operation"] == "Overwrite"
+
+
+@pytest.mark.asyncio
+async def test_async_version_transaction(tmp_path):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("async_version_transaction", data=[{"id": 1}])
+    await table.add([{"id": 2}])
+
+    record = await table.version_transaction(2)
+    assert record["version"] == 2
+    assert isinstance(record["timestamp"], datetime)
+    assert record["timestamp"] == (await table.list_versions())[1]["timestamp"]
+    assert record["transaction"]["operation"] == "Append"
+    assert record["transaction"]["read_version"] == 1
+
+    with pytest.raises(ValueError, match="version 0"):
+        await table.version_transaction(0)
+
+
 def test_tags(mem_db: DBConnection):
     table = mem_db.create_table(
         "test",
@@ -4862,6 +4933,65 @@ def test_merge(tmp_db: DBConnection, tmp_path):
     other_dataset = lance.write_dataset(other_table, tmp_path / "other_table.lance")
     table.restore(1)
     table.merge(other_dataset, left_on="id")
+
+
+def test_merge_with_lancemodel_schema(tmp_path):
+    pytest.importorskip("lance")
+    from lancedb.pydantic import LanceModel, Vector
+
+    class ExtraCols(LanceModel):
+        id: int
+        extra_vec: Vector(2)
+        tag: str | None = None
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "merge_model_schema",
+        [{"id": 0, "name": "a"}, {"id": 1, "name": "b"}],
+    )
+
+    # 1. list[dict] with LanceModel schema applies Vector(2) fixed-size-list type.
+    table.merge(
+        [
+            {"id": 0, "extra_vec": [1.0, 2.0], "tag": "first"},
+            {"id": 1, "extra_vec": [3.0, 4.0], "tag": None},
+        ],
+        left_on="id",
+        schema=ExtraCols,
+    )
+    assert table.schema.field("extra_vec").type == pa.list_(pa.float32(), 2)
+    merged = table.to_arrow()
+    assert merged["tag"].to_pylist() == ["first", None]
+    assert merged["extra_vec"].to_pylist() == [[1.0, 2.0], [3.0, 4.0]]
+
+    # 2. Iterator[pa.RecordBatch] with LanceModel schema also works.
+    class MoreCols(LanceModel):
+        id: int
+        score: float
+
+    batches = iter(
+        [
+            pa.record_batch(
+                {"id": pa.array([0, 1], pa.int64()), "score": [0.5, 1.5]},
+                schema=MoreCols.to_arrow_schema(),
+            )
+        ]
+    )
+    table.merge(batches, left_on="id", schema=MoreCols)
+    assert table.to_arrow()["score"].to_pylist() == [0.5, 1.5]
+
+    # 3. Merging another LanceTable with a LanceModel schema also works.
+    class NoteCols(LanceModel):
+        id: int
+        note: str
+
+    other = db.create_table(
+        "other_notes",
+        [{"id": 0, "note": "n0"}, {"id": 1, "note": "n1"}],
+        schema=NoteCols,
+    )
+    table.merge(other, left_on="id", schema=NoteCols)
+    assert table.to_arrow()["note"].to_pylist() == ["n0", "n1"]
 
 
 @pytest.mark.parametrize("storage_version", ["legacy", "stable"])

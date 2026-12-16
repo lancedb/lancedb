@@ -18,12 +18,14 @@ pub use lance::dataset::ColumnAlteration;
 pub use lance::dataset::NewColumnTransform;
 pub use lance::dataset::ReadParams;
 pub use lance::dataset::Version;
+pub use lance::dataset::VersionTransaction;
 use lance::dataset::WriteMode;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::cleanup::RemovalStats;
 pub use lance::dataset::mem_wal::MemIndexRegistry;
 /// The traits a memtable index plugin implements; see [`MemIndexRegistry`].
 pub use lance::dataset::mem_wal::index as mem_index;
+pub use lance::dataset::transaction::Transaction;
 use lance::dataset::{InsertBuilder, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance::index::scalar::load_segment_params;
@@ -1090,6 +1092,17 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
             message: "computed output groups are not supported on this table type".into(),
         })
     }
+    /// Add several kinds of columns in one commit.
+    async fn add_mixed_columns(
+        &self,
+        _columns: add_columns::MixedColumns,
+    ) -> Result<AddColumnsResult> {
+        Err(Error::NotSupported {
+            message: "this table type cannot add several kinds of columns in one \
+                      add_columns call; add each kind in its own call"
+                .into(),
+        })
+    }
     /// Declare one immutable registered-Function binding.
     async fn add_function_columns(
         &self,
@@ -1234,6 +1247,18 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     ) -> Result<TableDelta> {
         Err(Error::NotSupported {
             message: "table.delta is only supported on LanceDB Embedded tables".into(),
+        })
+    }
+    /// Read the transaction that produced one persisted version on this
+    /// table's current branch.
+    ///
+    /// The default implementation returns [`Error::NotSupported`]; table types
+    /// without a local Lance dataset, such as remote tables, cannot read
+    /// transaction files.
+    async fn version_transaction(&self, _version: u64) -> Result<VersionTransaction> {
+        Err(Error::NotSupported {
+            message: "table.version_transaction is only supported on LanceDB Embedded tables"
+                .into(),
         })
     }
     /// Return a new table handle pinned to the exact revision currently visible.
@@ -1675,7 +1700,14 @@ impl Table {
     }
 
     /// Count published base rows for a reader that works against one snapshot.
-    pub(crate) async fn count_base_rows(&self, filter: Option<String>) -> Result<usize> {
+    ///
+    /// `use_scalar_index` applies to the filter of an Embedded count the same
+    /// way [`crate::query::QueryBase::use_scalar_index`] applies to a scan.
+    pub(crate) async fn count_base_rows(
+        &self,
+        filter: Option<String>,
+        use_scalar_index: Option<bool>,
+    ) -> Result<usize> {
         // Embedded already counts base fragments. Enterprise must explicitly
         // bypass the WAL on the count endpoint, as on the accompanying scan.
         #[cfg(feature = "remote")]
@@ -1697,6 +1729,19 @@ impl Table {
                     .count_rows_with_rte(filter.map(Filter::Sql), Some(false))
                     .await;
             }
+        }
+        if let (Some(filter), Some(enabled), Some(native)) =
+            (&filter, use_scalar_index, self.as_native())
+        {
+            let filter = crate::expr::canonicalize_sql_predicate(filter)?;
+            let dataset = native.dataset.get().await?;
+            let mut scanner = dataset.scan();
+            scanner
+                .filter(&filter)?
+                .use_scalar_index(enabled)
+                .project::<String>(&[])?
+                .with_row_id();
+            return Ok(scanner.count_rows().await? as usize);
         }
         self.count_rows(filter).await
     }
@@ -1960,6 +2005,16 @@ impl Table {
     ///
     /// * `data` data to be added to the Table
     /// * `options` options to control how data is added
+    ///
+    /// # Cancellation
+    ///
+    /// If you drop the future returned by `execute()` before it completes,
+    /// the outcome of the write is unknown. An in-flight commit can still
+    /// succeed after you read an unchanged table version. `Table::add` has
+    /// no idempotency key, so retrying an append can duplicate rows.
+    ///
+    /// For staged writes, see [`Table::begin_write`] and the retry guidance
+    /// in [`StagedWrite::commit`].
     pub fn add<T: Scannable + 'static>(&self, data: T) -> AddDataBuilder {
         AddDataBuilder::new(
             self.inner.clone(),
@@ -3333,6 +3388,32 @@ impl Table {
         to_version: Option<DeltaRef>,
     ) -> Result<TableDelta> {
         self.inner.delta(from_version.into(), to_version).await
+    }
+
+    /// Read the transaction that produced `version` on this table's current
+    /// branch, together with that version's commit time.
+    ///
+    /// Only `version`'s own manifest and transaction are read. Unlike
+    /// [`Self::delta`], no earlier version has to exist, so this works for
+    /// version 1 and after [`OptimizeAction::Prune`] has removed the versions
+    /// before `version`. The lookup does not depend on, or change,
+    /// the version this handle has checked out.
+    ///
+    /// [`VersionTransaction::transaction`] is `None` when the version recorded
+    /// no transaction. Version 0 and versions that do not exist on the current
+    /// branch (including cleaned-up versions) return [`Error::InvalidInput`].
+    /// LanceDB Enterprise tables return [`Error::NotSupported`].
+    ///
+    /// ```no_run
+    /// # async fn example(table: &lancedb::Table) -> Result<(), Box<dyn std::error::Error>> {
+    /// let record = table.version_transaction(table.version().await?).await?;
+    /// let committed_at = record.timestamp;
+    /// let operation = record.transaction.as_ref().map(|t| t.operation.name());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn version_transaction(&self, version: u64) -> Result<VersionTransaction> {
+        self.inner.version_transaction(version).await
     }
 
     /// Return a new table handle pinned to the exact revision currently visible.
@@ -5302,6 +5383,11 @@ impl BaseTable for NativeTable {
         TableDelta::from_visible_snapshot(&visible, from_version, to_version).await
     }
 
+    async fn version_transaction(&self, version: u64) -> Result<VersionTransaction> {
+        let visible = self.dataset.get().await?;
+        delta::read_version_transaction(&visible, version).await
+    }
+
     async fn checkout_current(&self) -> Result<Arc<dyn BaseTable>> {
         let dataset = self
             .dataset
@@ -5886,6 +5972,15 @@ impl BaseTable for NativeTable {
         let group = uuid::Uuid::new_v4().to_string();
         let result =
             schema_evolution::execute_declare(self, columns, options, Some(&group)).await?;
+        self.bump_freshness();
+        Ok(result)
+    }
+
+    async fn add_mixed_columns(
+        &self,
+        columns: add_columns::MixedColumns,
+    ) -> Result<AddColumnsResult> {
+        let result = schema_evolution::execute_add_mixed(self, columns).await?;
         self.bump_freshness();
         Ok(result)
     }

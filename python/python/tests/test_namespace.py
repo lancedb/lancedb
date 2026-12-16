@@ -3028,3 +3028,74 @@ async def test_async_namespace_hybrid_fts_fallback_keeps_consistent_snapshot(
     )
     assert pushdown_calls == 0
     assert set(result["id"].to_pylist()) == {1}
+
+
+def test_sync_namespace_create_table_mode_exist_ok_and_case_insensitive(tmp_path):
+    db = lancedb.connect_namespace("dir", {"root": str(tmp_path)})
+
+    # Uppercase "CREATE" must be lowercased before forwarding to Rust.
+    tbl = db.create_table("items", [{"id": 1}], mode="CREATE")
+    assert tbl.to_arrow()["id"].to_pylist() == [1]
+
+    # mode="exist_ok" and "EXIST_OK" open the existing table without adding data.
+    existing = db.create_table("items", [{"id": 99}], mode="exist_ok")
+    assert existing.to_arrow()["id"].to_pylist() == [1]
+    existing_upper = db.create_table("items", [{"id": 99}], mode="EXIST_OK")
+    assert existing_upper.to_arrow()["id"].to_pylist() == [1]
+
+    # mode="CREATE" with exist_ok=True must also open the existing table.
+    existing_flag = db.create_table("items", [{"id": 99}], mode="CREATE", exist_ok=True)
+    assert existing_flag.to_arrow()["id"].to_pylist() == [1]
+
+    # mode=None defaults to "create" (and honors exist_ok=True).
+    existing_none = db.create_table("items", [{"id": 99}], mode=None, exist_ok=True)
+    assert existing_none.to_arrow()["id"].to_pylist() == [1]
+
+    # Uppercase "OVERWRITE" replaces the table.
+    overwritten = db.create_table("items", [{"id": 2}], mode="OVERWRITE")
+    assert overwritten.to_arrow()["id"].to_pylist() == [2]
+
+    # mode="exist_ok" also creates a new table when it does not exist yet.
+    fresh = db.create_table("fresh", [{"id": 7}], mode="exist_ok")
+    assert fresh.to_arrow()["id"].to_pylist() == [7]
+
+    with pytest.raises(ValueError, match="exist_ok"):
+        db.create_table("items", [{"id": 3}], mode="invalid")
+    with pytest.raises(TypeError, match="mode must be a str or None"):
+        db.create_table("items", [{"id": 3}], mode=123)
+
+
+@pytest.mark.asyncio
+async def test_async_namespace_create_table_mode_exist_ok_and_case_insensitive(
+    tmp_path,
+):
+    db = lancedb.connect_namespace_async("dir", {"root": str(tmp_path)})
+
+    tbl = await db.create_table("items", [{"id": 1}], mode="CREATE")
+    assert (await tbl.to_arrow())["id"].to_pylist() == [1]
+
+    existing = await db.create_table("items", [{"id": 99}], mode="exist_ok")
+    assert (await existing.to_arrow())["id"].to_pylist() == [1]
+    existing_upper = await db.create_table("items", [{"id": 99}], mode="EXIST_OK")
+    assert (await existing_upper.to_arrow())["id"].to_pylist() == [1]
+
+    existing_flag = await db.create_table(
+        "items", [{"id": 99}], mode="CREATE", exist_ok=True
+    )
+    assert (await existing_flag.to_arrow())["id"].to_pylist() == [1]
+
+    existing_none = await db.create_table(
+        "items", [{"id": 99}], mode=None, exist_ok=True
+    )
+    assert (await existing_none.to_arrow())["id"].to_pylist() == [1]
+
+    overwritten = await db.create_table("items", [{"id": 2}], mode="OVERWRITE")
+    assert (await overwritten.to_arrow())["id"].to_pylist() == [2]
+
+    fresh = await db.create_table("fresh", [{"id": 7}], mode="exist_ok")
+    assert (await fresh.to_arrow())["id"].to_pylist() == [7]
+
+    with pytest.raises(ValueError, match="exist_ok"):
+        await db.create_table("items", [{"id": 3}], mode="invalid")
+    with pytest.raises(TypeError, match="mode must be a str or None"):
+        await db.create_table("items", [{"id": 3}], mode=123)

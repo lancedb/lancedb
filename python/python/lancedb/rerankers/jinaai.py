@@ -9,6 +9,7 @@ from typing import Union
 import pyarrow as pa
 
 from .base import Reranker
+from .util import validate_document_indices
 
 API_URL = "https://api.jina.ai/v1/rerank"
 
@@ -98,6 +99,7 @@ class JinaReranker(Reranker):
         indices, scores = list(
             zip(*[(result["index"], result["relevance_score"]) for result in results])
         )  # tuples
+        validate_document_indices(indices, len(result_set))
         result_set = result_set.take(list(indices))
         # add the scores
         result_set = result_set.append_column(

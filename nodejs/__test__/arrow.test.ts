@@ -16,10 +16,15 @@ import { type ApacheArrow, arrow15, arrowVersions } from "./arrow_versions";
 import {
   Duration as CurrentDuration,
   Field as CurrentField,
+  FixedSizeList as CurrentFixedSizeList,
+  Float64 as CurrentFloat64,
   LargeBinary as CurrentLargeBinary,
+  List as CurrentList,
   Schema as CurrentSchema,
+  Struct as CurrentStruct,
   TimeUnit as CurrentTimeUnit,
   Timestamp as CurrentTimestamp,
+  Utf8 as CurrentUtf8,
   Vector as CurrentVector,
   convertToTable,
   tableFromIPC as currentTableFromIPC,
@@ -28,6 +33,8 @@ import {
   fromDataToBuffer,
   fromRecordBatchToBuffer,
   fromTableToBuffer,
+  isIntoVector,
+  isMultiVector,
   makeArrowTable,
   makeArrowTableInternal,
   makeEmptyTable,
@@ -79,8 +86,144 @@ it("serializes timestamp and duration units the way Lance parses them", () => {
   ).toEqual({ type: "duration:ns" });
 });
 
+it("serializes nested field metadata as plain objects in dataTypeToJson", () => {
+  const listType = new CurrentList(
+    new CurrentField(
+      "item",
+      new CurrentFloat64(),
+      true,
+      new Map([
+        ["unit", "meters"],
+        ["__proto__", "literal-key"],
+      ]),
+    ),
+  );
+  const structType = new CurrentStruct([
+    new CurrentField(
+      "nested",
+      new CurrentFixedSizeList(
+        2,
+        new CurrentField(
+          "element",
+          new CurrentFloat64(),
+          false,
+          new Map([["scale", "1.0"]]),
+        ),
+      ),
+      true,
+      new Map([["role", "coords"]]),
+    ),
+    new CurrentField("plain", new CurrentUtf8(), true),
+  ]);
+
+  const serializedList = JSON.parse(JSON.stringify(dataTypeToJson(listType)));
+  expect(serializedList).toEqual({
+    type: "list",
+    fields: [
+      {
+        name: "item",
+        type: { type: "double" },
+        nullable: true,
+        metadata: Object.fromEntries([
+          ["unit", "meters"],
+          ["__proto__", "literal-key"],
+        ]),
+      },
+    ],
+  });
+  expect(
+    Object.prototype.hasOwnProperty.call(
+      serializedList.fields[0].metadata,
+      "__proto__",
+    ),
+  ).toBe(true);
+
+  const serializedStruct = JSON.parse(
+    JSON.stringify(dataTypeToJson(structType)),
+  );
+  expect(serializedStruct).toEqual({
+    type: "struct",
+    fields: [
+      {
+        name: "nested",
+        type: {
+          type: "fixed_size_list",
+          length: 2,
+          fields: [
+            {
+              name: "element",
+              type: { type: "double" },
+              nullable: false,
+              metadata: { scale: "1.0" },
+            },
+          ],
+        },
+        nullable: true,
+        metadata: { role: "coords" },
+      },
+      {
+        name: "plain",
+        type: { type: "string" },
+        nullable: true,
+        metadata: {},
+      },
+    ],
+  });
+
+  const invalidMetadataList = new CurrentList(
+    new CurrentField(
+      "item",
+      new CurrentFloat64(),
+      true,
+      new Map([["bad", 123 as unknown as string]]),
+    ),
+  );
+  expect(() => dataTypeToJson(invalidMetadataList)).toThrow(
+    "Expected metadata, if present, to be a Map<string, string> but it had non-string keys or values",
+  );
+});
+
 it("allows JSON fields to be non-nullable", () => {
   expect(makeJsonField("metadata", false).nullable).toBe(false);
+});
+
+it("classifies single and multi-vector inputs including promised vectors", () => {
+  const promised = Promise.resolve([1, 2]);
+  const typed = new Float32Array([1, 2]);
+
+  expect(isIntoVector([1, 2])).toBe(true);
+  expect(isIntoVector([])).toBe(true);
+  expect(isIntoVector(typed)).toBe(true);
+  expect(isIntoVector(promised)).toBe(true);
+
+  expect(isMultiVector([1, 2])).toBe(false);
+  expect(isMultiVector([])).toBe(false);
+  expect(isMultiVector(typed)).toBe(false);
+  expect(isMultiVector(promised)).toBe(false);
+
+  expect(
+    isMultiVector([
+      [1, 2],
+      [3, 4],
+    ]),
+  ).toBe(true);
+  expect(
+    isIntoVector([
+      [1, 2],
+      [3, 4],
+    ]),
+  ).toBe(false);
+
+  expect(isMultiVector([typed, new Float32Array([3, 4])])).toBe(true);
+  expect(isIntoVector([typed, new Float32Array([3, 4])])).toBe(false);
+
+  expect(isMultiVector([promised, Promise.resolve([3, 4])])).toBe(true);
+  expect(isIntoVector([promised, Promise.resolve([3, 4])])).toBe(false);
+
+  const foreignPromise = vm.runInNewContext("Promise.resolve([1, 2])");
+  expect(isIntoVector(foreignPromise)).toBe(true);
+  expect(isMultiVector([foreignPromise, [3, 4]])).toBe(true);
+  expect(isIntoVector([foreignPromise, [3, 4]])).toBe(false);
 });
 
 // biome-ignore lint/suspicious/noExplicitAny: skip

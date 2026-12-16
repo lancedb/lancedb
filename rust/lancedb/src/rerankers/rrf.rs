@@ -1,22 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::{
-    array::downcast_array,
-    compute::{SortColumn, lexsort_to_indices, take},
-};
+use arrow::compute::{SortColumn, lexsort_to_indices, take};
 use arrow_array::{Array, Float32Array, RecordBatch, UInt64Array};
-use arrow_schema::{DataType, Field, Schema, SortOptions};
+use arrow_schema::{Schema, SortOptions};
 use arrow_select::interleave::interleave_record_batch;
 use async_trait::async_trait;
 use lance::dataset::ROW_ID;
 use lance_arrow::RecordBatchExt;
 
 use crate::error::{Error, Result};
-use crate::rerankers::{RELEVANCE_SCORE, Reranker, relevance_score_field};
+use crate::rerankers::{RELEVANCE_SCORE, Reranker, extract_row_ids, relevance_score_field};
 
 /// Reranks search results using Reciprocal Rank Fusion (RRF).
 ///
@@ -166,74 +163,68 @@ impl Reranker for RRFReranker {
         self.rerank_list(fts_results)
     }
 
+    fn restore_original_scores(&self) -> bool {
+        true
+    }
+
     async fn rerank_hybrid(
         &self,
         _query: &str,
         vector_results: RecordBatch,
         fts_results: RecordBatch,
     ) -> Result<RecordBatch> {
-        let vector_ids = vector_results
-            .column_by_name(ROW_ID)
-            .ok_or(Error::InvalidInput {
-                message: format!(
-                    "expected column {} not found in vector_results. found columns {:?}",
-                    ROW_ID,
-                    vector_results
-                        .schema()
-                        .fields()
-                        .iter()
-                        .map(|f| f.name())
-                        .collect::<Vec<_>>()
-                ),
-            })?;
-        let fts_ids = fts_results
-            .column_by_name(ROW_ID)
-            .ok_or(Error::InvalidInput {
-                message: format!(
-                    "expected column {} not found in fts_results. found columns {:?}",
-                    ROW_ID,
-                    fts_results
-                        .schema()
-                        .fields()
-                        .iter()
-                        .map(|f| f.name())
-                        .collect::<Vec<_>>()
-                ),
-            })?;
+        if vector_results
+            .schema()
+            .column_with_name(RELEVANCE_SCORE)
+            .is_some()
+            || fts_results
+                .schema()
+                .column_with_name(RELEVANCE_SCORE)
+                .is_some()
+        {
+            return Err(Error::InvalidInput {
+                message: format!("input already contains {RELEVANCE_SCORE}"),
+            });
+        }
 
-        let vector_ids: UInt64Array = downcast_array(&vector_ids);
-        let fts_ids: UInt64Array = downcast_array(&fts_ids);
+        let vector_ids = extract_row_ids(&vector_results, "vector_results")?;
+        let fts_ids = extract_row_ids(&fts_results, "fts_results")?;
 
-        let mut rrf_score_map = BTreeMap::new();
-        let mut update_score_map = |(i, result_id)| {
-            let score = 1.0 / ((i + 1) as f32 + self.k);
-            rrf_score_map
-                .entry(result_id)
-                .and_modify(|e| *e += score)
-                .or_insert(score);
-        };
-        vector_ids
-            .values()
-            .iter()
-            .enumerate()
-            .for_each(&mut update_score_map);
-        fts_ids
-            .values()
-            .iter()
-            .enumerate()
-            .for_each(&mut update_score_map);
+        // Track the last contributing list alongside each score so duplicate
+        // `_rowid`s within a single list cannot vote twice or alter later ranks.
+        let mut rrf_score_map: HashMap<u64, (f32, u8)> = HashMap::new();
+        for (list_id, ids) in [(0_u8, vector_ids), (1_u8, fts_ids)] {
+            for (i, &result_id) in ids.values().iter().enumerate() {
+                let entry = rrf_score_map.entry(result_id).or_insert((0.0, u8::MAX));
+                if entry.1 != list_id {
+                    entry.0 += 1.0 / ((i + 1) as f32 + self.k);
+                    entry.1 = list_id;
+                }
+            }
+        }
 
         let combined_results = self.merge_results(vector_results, fts_results)?;
 
-        let combined_row_ids: UInt64Array =
-            downcast_array(combined_results.column_by_name(ROW_ID).unwrap());
-        let relevance_scores = Float32Array::from_iter_values(
-            combined_row_ids
-                .values()
-                .iter()
-                .map(|row_id| rrf_score_map.get(row_id).unwrap())
-                .copied(),
-        );
+        let combined_row_ids = extract_row_ids(&combined_results, "combined_results")?;
+        let relevance_scores = combined_row_ids
+            .values()
+            .iter()
+            .map(|row_id| {
+                rrf_score_map
+                    .get(row_id)
+                    .map(|(score, _)| *score)
+                    .ok_or_else(|| Error::Runtime {
+                        message: format!("missing RRF score for {ROW_ID} {row_id}"),
+                    })
+            })
+            .collect::<Result<Vec<f32>>>()?;
+        let relevance_scores = Float32Array::from(relevance_scores);
+        let combined_row_id_col = combined_results
+            .column_by_name(ROW_ID)
+            .cloned()
+            .ok_or_else(|| Error::Runtime {
+                message: format!("missing {ROW_ID} column in merged results"),
+            })?;
 
         // Sort by `_relevance_score DESC`, breaking ties deterministically by `_rowid ASC`.
         let relevance_scores_ref: Arc<dyn arrow_array::Array> = Arc::new(relevance_scores);
@@ -247,7 +238,7 @@ impl Reranker for RRFReranker {
                     }),
                 },
                 SortColumn {
-                    values: Arc::new(combined_row_ids),
+                    values: combined_row_id_col,
                     options: Some(SortOptions {
                         descending: false,
                         nulls_first: false,
@@ -269,11 +260,7 @@ impl Reranker for RRFReranker {
 
         // add relevance score to schema
         let mut fields = combined_results.schema().fields().to_vec();
-        fields.push(Arc::new(Field::new(
-            RELEVANCE_SCORE,
-            DataType::Float32,
-            false,
-        )));
+        fields.push(Arc::new(relevance_score_field()));
         let schema = Schema::new(fields);
 
         let combined_results = RecordBatch::try_new(Arc::new(schema), columns)?;
@@ -285,7 +272,9 @@ impl Reranker for RRFReranker {
 #[cfg(test)]
 pub mod test {
     use super::*;
+    use arrow::array::downcast_array;
     use arrow_array::StringArray;
+    use arrow_schema::{DataType, Field};
 
     #[test]
     fn test_multivector_fusion() {
@@ -493,5 +482,149 @@ pub mod test {
         let ids_b: UInt64Array = downcast_array(res_b.column_by_name(ROW_ID).unwrap());
         assert_eq!(ids_a.values().as_ref(), &[10, 40, 20, 30]);
         assert_eq!(ids_b.values().as_ref(), &[10, 40, 20, 30]);
+    }
+
+    #[tokio::test]
+    async fn test_rrf_hybrid_rejects_invalid_row_id_and_duplicate_relevance_score() {
+        let rrf = RRFReranker::default();
+        let valid_schema = Arc::new(Schema::new(vec![Field::new(
+            ROW_ID,
+            DataType::UInt64,
+            false,
+        )]));
+        let valid = RecordBatch::try_new(
+            valid_schema.clone(),
+            vec![Arc::new(UInt64Array::from(vec![1]))],
+        )
+        .unwrap();
+
+        let wrong_type = RecordBatch::try_from_iter([(
+            ROW_ID,
+            Arc::new(StringArray::from(vec!["1"])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let err = rrf
+            .rerank_hybrid("", wrong_type.clone(), valid.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { ref message } if message.contains("UInt64") && message.contains(ROW_ID)),
+            "unexpected error for non-UInt64 vector_results: {err}"
+        );
+        let err = rrf
+            .rerank_hybrid("", valid.clone(), wrong_type)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { ref message } if message.contains("UInt64") && message.contains(ROW_ID)),
+            "unexpected error for non-UInt64 fts_results: {err}"
+        );
+
+        let null_ids = RecordBatch::try_from_iter([(
+            ROW_ID,
+            Arc::new(UInt64Array::from(vec![Some(1), None])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let err = rrf
+            .rerank_hybrid("", null_ids.clone(), valid.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { ref message } if message.contains("null") && message.contains(ROW_ID)),
+            "unexpected error for null _rowid in vector_results: {err}"
+        );
+        let err = rrf
+            .rerank_hybrid("", valid.clone(), null_ids)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { ref message } if message.contains("null") && message.contains(ROW_ID)),
+            "unexpected error for null _rowid in fts_results: {err}"
+        );
+
+        let scored = rrf
+            .rerank_hybrid("", valid.clone(), valid.clone())
+            .await
+            .unwrap();
+        let err = rrf
+            .rerank_hybrid("", scored.clone(), scored)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { ref message } if message.contains(RELEVANCE_SCORE)),
+            "unexpected error for duplicate {RELEVANCE_SCORE}: {err}"
+        );
+
+        // Empty batches with a nullable `_rowid` field have zero nulls and must remain valid.
+        let nullable_schema = Arc::new(Schema::new(vec![Field::new(
+            ROW_ID,
+            DataType::UInt64,
+            true,
+        )]));
+        let empty = RecordBatch::new_empty(nullable_schema);
+        let res = rrf.rerank_hybrid("", empty.clone(), empty).await.unwrap();
+        assert_eq!(res.num_rows(), 0);
+        assert!(res.schema().column_with_name(RELEVANCE_SCORE).is_some());
+    }
+
+    #[tokio::test]
+    async fn test_rrf_hybrid_does_not_double_count_duplicate_row_ids_in_single_list() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new("name", DataType::Utf8, false),
+        ]));
+        let vector_results = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt64Array::from(vec![40, 40, 20])),
+                Arc::new(StringArray::from(vec!["first", "repeat", "shared"])),
+            ],
+        )
+        .unwrap();
+        let fts_results = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(UInt64Array::from(vec![10, 10, 20])),
+                Arc::new(StringArray::from(vec!["other", "other_repeat", "second"])),
+            ],
+        )
+        .unwrap();
+
+        // With k = 1.0 and 1-based ranks (duplicates do not vote twice or shift later ranks):
+        // - row 40: 1 / (1 + 1) = 0.5 (second occurrence at rank 2 ignored)
+        // - row 10: 1 / (1 + 1) = 0.5 (second occurrence at rank 2 ignored)
+        // - row 20: 1 / (3 + 1) + 1 / (3 + 1) = 0.25 + 0.25 = 0.5
+        let rrf = RRFReranker::new(1.0);
+        let result = rrf
+            .rerank_hybrid("", vector_results.clone(), fts_results)
+            .await
+            .unwrap();
+        let ids: UInt64Array = downcast_array(result.column_by_name(ROW_ID).unwrap());
+        let names: StringArray = downcast_array(result.column_by_name("name").unwrap());
+        let scores: Float32Array = downcast_array(result.column_by_name(RELEVANCE_SCORE).unwrap());
+        // All three tie at 0.5, ordered by `_rowid ASC`: 10, 20, 40.
+        assert_eq!(ids.values().as_ref(), &[10, 20, 40]);
+        assert_eq!(names, StringArray::from(vec!["other", "shared", "first"]));
+        assert_eq!(scores.values().as_ref(), &[0.5, 0.5, 0.5]);
+
+        // Now with fts_results = [10, 20], row 20 scores 1/4 + 1/3 and beats duplicated row 40 (1/2).
+        let fts_no_dup = RecordBatch::try_from_iter([
+            (
+                ROW_ID,
+                Arc::new(UInt64Array::from(vec![10, 20])) as arrow_array::ArrayRef,
+            ),
+            ("name", Arc::new(StringArray::from(vec!["other", "second"]))),
+        ])
+        .unwrap();
+        let result = rrf
+            .rerank_hybrid("", vector_results, fts_no_dup)
+            .await
+            .unwrap();
+        let ids: UInt64Array = downcast_array(result.column_by_name(ROW_ID).unwrap());
+        let names: StringArray = downcast_array(result.column_by_name("name").unwrap());
+        let scores: Float32Array = downcast_array(result.column_by_name(RELEVANCE_SCORE).unwrap());
+        assert_eq!(ids.values().as_ref(), &[20, 10, 40]);
+        assert_eq!(names, StringArray::from(vec!["shared", "other", "first"]));
+        assert_eq!(scores.values().as_ref(), &[1.0 / 4.0 + 1.0 / 3.0, 0.5, 0.5]);
     }
 }

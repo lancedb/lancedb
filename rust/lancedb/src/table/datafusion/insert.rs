@@ -229,8 +229,9 @@ impl ExecutionPlan for InsertExec {
 
         let stream = futures::stream::once(async move {
             // Source blob snapshots must outlive the final target commit, not
-            // only the consumption of the input stream.
-            let _input_plan = input_plan;
+            // only the consumption of the input stream: keep the plan alive in
+            // this future and hand it to the detached commit task below.
+            let input_plan = input_plan;
             if let Some(tracker) = tracker
                 && write_params.write_progress.is_none()
             {
@@ -268,10 +269,39 @@ impl ExecutionPlan for InsertExec {
             if let Some(transactions) = to_commit
                 && let Some(merged_txn) = merge_transactions(transactions)
             {
-                let new_dataset = CommitBuilder::new(dataset.clone())
-                    .execute(merged_txn)
-                    .await?;
-                ds_wrapper.update(new_dataset);
+                #[cfg(feature = "test-fixtures")]
+                commit_hook::before_commit(dataset.uri()).await;
+
+                // Commit and publish the new dataset version in a task that is
+                // *not* owned by the caller's future. If the caller cancels
+                // while the commit is in flight, dropping this handle detaches
+                // the task instead of aborting it, so a commit that landed on
+                // storage still refreshes the shared table handle. Without this
+                // the handle can stay stale ("committed but invisible") until
+                // the next successful write or a re-open.
+                let commit_dataset = dataset.clone();
+                let commit_wrapper = ds_wrapper.clone();
+                #[cfg(feature = "test-fixtures")]
+                let commit_uri = commit_dataset.uri().to_string();
+                let commit_task = tokio::spawn(async move {
+                    // Hold the source plan (and its blob snapshots) until the
+                    // commit finishes. The caller may drop its future mid-flight,
+                    // which would release a guard owned by that future.
+                    let _input_plan = input_plan;
+                    let new_dataset = CommitBuilder::new(commit_dataset)
+                        .execute(merged_txn)
+                        .await?;
+                    #[cfg(feature = "test-fixtures")]
+                    commit_hook::commit_before_update(&commit_uri).await;
+                    commit_wrapper.update(new_dataset);
+                    #[cfg(feature = "test-fixtures")]
+                    commit_hook::after_commit(&commit_uri).await;
+                    Ok::<(), lance::Error>(())
+                });
+                commit_task
+                    .await
+                    .map_err(|join_error| DataFusionError::External(Box::new(join_error)))?
+                    .map_err(|err| DataFusionError::External(Box::new(err)))?;
             }
 
             Ok(RecordBatch::try_new(
@@ -490,5 +520,382 @@ mod tests {
         // Verify: should have 1 + 2 + 2 + 3 = 8 rows
         table.checkout_latest().await.unwrap();
         assert_eq!(table.count_rows(None).await.unwrap(), 8);
+    }
+}
+
+/// Deterministic barriers around the commit step, for cancellation tests.
+///
+/// Enabled only with the `test-fixtures` feature: a test installs a hook, the
+/// last partition blocks before/after `CommitBuilder::execute`, and the test
+/// decides when (and whether) the commit proceeds.
+#[cfg(feature = "test-fixtures")]
+pub mod commit_hook {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use tokio::sync::Semaphore;
+
+    /// Barrier pair for one commit step.
+    ///
+    /// `*_reached` gains a permit when the writer arrives; the writer then
+    /// waits for a permit on `*_gate` before continuing.
+    pub struct CommitHook {
+        pub before_reached: Arc<Semaphore>,
+        pub before_gate: Arc<Semaphore>,
+        pub after_reached: Arc<Semaphore>,
+        pub after_gate: Arc<Semaphore>,
+        /// Between a successful commit and the in-memory wrapper update.
+        pub commit_before_update_reached: Arc<Semaphore>,
+        pub commit_before_update_gate: Arc<Semaphore>,
+    }
+
+    impl CommitHook {
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self {
+                before_reached: Arc::new(Semaphore::new(0)),
+                before_gate: Arc::new(Semaphore::new(0)),
+                after_reached: Arc::new(Semaphore::new(0)),
+                after_gate: Arc::new(Semaphore::new(0)),
+                commit_before_update_reached: Arc::new(Semaphore::new(0)),
+                commit_before_update_gate: Arc::new(Semaphore::new(0)),
+            })
+        }
+    }
+
+    /// Hooks are keyed by table URI so tests running in parallel against
+    /// different tables never observe each other's barriers. A process-wide
+    /// single slot made concurrent tests overwrite each other and hang.
+    static HOOKS: OnceLock<Mutex<HashMap<String, Arc<CommitHook>>>> = OnceLock::new();
+
+    fn slot() -> &'static Mutex<HashMap<String, Arc<CommitHook>>> {
+        HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Install a hook for the next commit of the table at `uri`.
+    pub fn install(uri: &str, hook: Arc<CommitHook>) {
+        slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(uri.to_string(), hook);
+    }
+
+    /// Remove the installed hook for the table at `uri`.
+    pub fn clear(uri: &str) {
+        slot().lock().unwrap_or_else(|e| e.into_inner()).remove(uri);
+    }
+
+    fn current(uri: &str) -> Option<Arc<CommitHook>> {
+        slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(uri)
+            .cloned()
+    }
+
+    pub(crate) async fn before_commit(uri: &str) {
+        if let Some(hook) = current(uri) {
+            hook.before_reached.add_permits(1);
+            let _ = hook.before_gate.acquire().await;
+        }
+    }
+
+    pub(crate) async fn commit_before_update(uri: &str) {
+        if let Some(hook) = current(uri) {
+            hook.commit_before_update_reached.add_permits(1);
+            let _ = hook.commit_before_update_gate.acquire().await;
+        }
+    }
+
+    pub(crate) async fn after_commit(uri: &str) {
+        if let Some(hook) = current(uri) {
+            hook.after_reached.add_permits(1);
+            let _ = hook.after_gate.acquire().await;
+        }
+    }
+}
+
+/// Regression test for the blob-snapshot lifetime: the input plan must stay
+/// alive until the detached commit finishes, not just until the caller's
+/// stream is dropped.
+#[cfg(all(test, feature = "test-fixtures"))]
+mod input_plan_lifetime_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator};
+    use futures::StreamExt;
+    use lance::dataset::{WriteMode, WriteParams};
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::table::dataset::DatasetConsistencyWrapper;
+
+    /// Wraps an input plan and records when the wrapper is dropped.
+    #[derive(Debug)]
+    struct TrackedPlan {
+        inner: Arc<dyn ExecutionPlan>,
+        dropped: Arc<AtomicBool>,
+        properties: Arc<PlanProperties>,
+    }
+
+    impl TrackedPlan {
+        fn new(inner: Arc<dyn ExecutionPlan>, dropped: Arc<AtomicBool>) -> Self {
+            let properties = Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(inner.schema()),
+                Partitioning::UnknownPartitioning(inner.output_partitioning().partition_count()),
+                EmissionType::Final,
+                Boundedness::Bounded,
+            ));
+            Self {
+                inner,
+                dropped,
+                properties,
+            }
+        }
+    }
+
+    impl Drop for TrackedPlan {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl ExecutionPlan for TrackedPlan {
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(
+                &Arc<dyn datafusion_physical_expr::PhysicalExpr>,
+            ) -> datafusion_common::Result<
+                datafusion_common::tree_node::TreeNodeRecursion,
+            >,
+        ) -> datafusion_common::Result<datafusion_common::tree_node::TreeNodeRecursion> {
+            Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+        }
+
+        fn name(&self) -> &str {
+            "TrackedPlan"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            &self.properties
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![&self.inner]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+            Ok(Arc::new(TrackedPlan::new(
+                children[0].clone(),
+                self.dropped.clone(),
+            )))
+        }
+
+        fn execute(
+            &self,
+            partition: usize,
+            ctx: Arc<TaskContext>,
+        ) -> DataFusionResult<SendableRecordBatchStream> {
+            self.inner.execute(partition, ctx)
+        }
+    }
+
+    impl DisplayAs for TrackedPlan {
+        fn fmt_as(
+            &self,
+            _t: DisplayFormatType,
+            f: &mut std::fmt::Formatter<'_>,
+        ) -> std::fmt::Result {
+            write!(f, "TrackedPlan")
+        }
+    }
+
+    /// Minimal leaf plan that yields fixed batches, so the test does not depend
+    /// on a table provider.
+    #[derive(Debug)]
+    struct StaticPlan {
+        schema: SchemaRef,
+        batches: Vec<RecordBatch>,
+        properties: Arc<PlanProperties>,
+    }
+
+    impl StaticPlan {
+        fn new(schema: SchemaRef, batches: Vec<RecordBatch>) -> Self {
+            let properties = Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(schema.clone()),
+                Partitioning::UnknownPartitioning(1),
+                EmissionType::Final,
+                Boundedness::Bounded,
+            ));
+            Self {
+                schema,
+                batches,
+                properties,
+            }
+        }
+    }
+
+    impl ExecutionPlan for StaticPlan {
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(
+                &Arc<dyn datafusion_physical_expr::PhysicalExpr>,
+            ) -> datafusion_common::Result<
+                datafusion_common::tree_node::TreeNodeRecursion,
+            >,
+        ) -> datafusion_common::Result<datafusion_common::tree_node::TreeNodeRecursion> {
+            Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+        }
+
+        fn name(&self) -> &str {
+            "StaticPlan"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            &self.properties
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            _children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+            Ok(self)
+        }
+
+        fn execute(
+            &self,
+            _partition: usize,
+            _ctx: Arc<TaskContext>,
+        ) -> DataFusionResult<SendableRecordBatchStream> {
+            let batches = self.batches.clone();
+            Ok(Box::pin(RecordBatchStreamAdapter::new(
+                self.schema.clone(),
+                futures::stream::iter(batches.into_iter().map(Ok)),
+            )))
+        }
+    }
+
+    impl DisplayAs for StaticPlan {
+        fn fmt_as(
+            &self,
+            _t: DisplayFormatType,
+            f: &mut std::fmt::Formatter<'_>,
+        ) -> std::fmt::Result {
+            write!(f, "StaticPlan")
+        }
+    }
+
+    fn schema() -> Arc<ArrowSchema> {
+        Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]))
+    }
+
+    fn batch(values: &[i64]) -> RecordBatch {
+        RecordBatch::try_new(schema(), vec![Arc::new(Int64Array::from(values.to_vec()))]).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_input_plan_survives_a_dropped_insert_stream() {
+        let tmp = tempdir().unwrap();
+        let uri = tmp.path().to_string_lossy().to_string();
+
+        let seed = batch(&[1, 2, 3]);
+        let dataset = lance::Dataset::write(
+            RecordBatchIterator::new(vec![Ok(seed)], schema()),
+            &uri,
+            Some(WriteParams::default()),
+        )
+        .await
+        .unwrap();
+
+        // The writer looks the hook up by the dataset's own uri, which may carry
+        // a scheme the plain tempdir path does not.
+        let table_uri = dataset.uri().to_string();
+
+        let input: Arc<dyn ExecutionPlan> =
+            Arc::new(StaticPlan::new(schema(), vec![batch(&[4, 5, 6])]));
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let tracked: Arc<dyn ExecutionPlan> = Arc::new(TrackedPlan::new(input, dropped.clone()));
+
+        let wrapper = DatasetConsistencyWrapper::new_latest(dataset.clone(), None);
+        // The dataset was created above, so the insert has to append to it.
+        let write_params = WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        };
+        let insert = InsertExec::new(wrapper, Arc::new(dataset), tracked, write_params);
+
+        let hook = commit_hook::CommitHook::new();
+        commit_hook::install(&table_uri, hook.clone());
+
+        let mut stream = insert
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("insert stream");
+        // Drop the plan owner: from here on the only references are the ones the
+        // insert future and the detached commit task hold.
+        drop(insert);
+
+        // Drive the stream until it blocks on the pre-commit barrier.
+        match tokio::time::timeout(Duration::from_secs(5), stream.next()).await {
+            // The expected outcome: the insert is parked on the commit barrier.
+            Err(_) => {}
+            Ok(Some(Err(err))) => panic!("insert stream failed before the commit barrier: {err}"),
+            Ok(Some(Ok(batch))) => panic!(
+                "insert finished without waiting on the commit barrier ({} rows)",
+                batch.num_rows()
+            ),
+            Ok(None) => panic!("insert stream ended before the commit barrier"),
+        }
+        assert!(
+            hook.before_reached.try_acquire().is_ok(),
+            "the writer should have reached the commit barrier"
+        );
+
+        // Let the commit run and block between the commit and the handle update.
+        // The future only advances while it is being polled, so drive the stream
+        // again after opening the gate.
+        hook.before_gate.add_permits(1);
+        let _ = tokio::time::timeout(Duration::from_secs(5), stream.next()).await;
+        assert!(
+            hook.commit_before_update_reached.try_acquire().is_ok(),
+            "the commit should have published the manifest"
+        );
+
+        // The caller cancels: drop the insert stream while the commit is in flight.
+        drop(stream);
+
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "input plan must stay alive while the detached commit is in flight"
+        );
+
+        // Finish the commit; now the plan can be released. Both remaining
+        // barriers have to be opened or the commit task parks forever.
+        hook.commit_before_update_gate.add_permits(1);
+        hook.after_gate.add_permits(1);
+        for _ in 0..50 {
+            if dropped.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "input plan should be released once the commit finishes"
+        );
+
+        commit_hook::clear(&table_uri);
     }
 }

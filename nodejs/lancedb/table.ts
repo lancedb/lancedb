@@ -21,11 +21,12 @@ import {
   Table as ArrowTable,
   Data,
   DataType,
-  Field,
+  type FieldLike,
   IntoVector,
   MultiVector,
   RecordBatch,
   Schema,
+  type SchemaLike,
   dataTypeToJson,
   fromDataToBuffer,
   fromTableToBuffer,
@@ -1096,6 +1097,10 @@ export abstract class Table {
    * @param {string} queryType - the type of the query, "vector", "fts", or "auto"
    * @param {string | string[]} ftsColumns - the columns to search in for full text search
    *    for now, only one column can be searched at a time.
+   *    When `query` is a {@link FullTextQuery}, these must match the query's own
+   *    column(s), in the same order for a {@link MultiMatchQuery}, or a
+   *    "Conflicting columns" error is thrown. Omit them to search the query's
+   *    own columns.
    *
    * when "auto" is used, if the query is a string and an embedding function is defined, it will be treated as a vector query
    * if the query is a string and no embedding function is defined, it will be treated as a full text search query
@@ -1153,9 +1158,9 @@ export abstract class Table {
   abstract addColumns(
     newColumnTransforms:
       | AddColumnsSql[]
-      | Field
-      | Field[]
-      | Schema
+      | FieldLike
+      | FieldLike[]
+      | SchemaLike
       | { computed: AddColumnsSql[]; outputGroup?: boolean },
   ): Promise<AddColumnsResult>;
 
@@ -2001,14 +2006,32 @@ export class LocalTable extends Table {
         } & Partial<UpdateOptions>),
     options?: Partial<UpdateOptions>,
   ): Promise<UpdateResult> {
-    const isValues =
-      "values" in optsOrUpdates && typeof optsOrUpdates.values !== "string";
-    const isValuesSql =
-      "valuesSql" in optsOrUpdates &&
-      typeof optsOrUpdates.valuesSql !== "string";
     const isMap = (obj: unknown): obj is Map<string, string> => {
       return obj instanceof Map;
     };
+    const isValues =
+      !isMap(optsOrUpdates) &&
+      "values" in optsOrUpdates &&
+      optsOrUpdates.values != null &&
+      typeof optsOrUpdates.values !== "string";
+    const isValuesSql =
+      !isMap(optsOrUpdates) &&
+      "valuesSql" in optsOrUpdates &&
+      optsOrUpdates.valuesSql != null &&
+      typeof optsOrUpdates.valuesSql !== "string";
+
+    if (isValues && isValuesSql) {
+      throw new Error("Only one of 'values' or 'valuesSql' can be provided");
+    }
+    if (
+      !isMap(optsOrUpdates) &&
+      !isValues &&
+      !isValuesSql &&
+      (("values" in optsOrUpdates && optsOrUpdates.values == null) ||
+        ("valuesSql" in optsOrUpdates && optsOrUpdates.valuesSql == null))
+    ) {
+      throw new Error("Either 'values' or 'valuesSql' must be provided");
+    }
 
     let predicate;
     let columns: [string, string][];
@@ -2332,14 +2355,15 @@ export class LocalTable extends Table {
   async addColumns(
     newColumnTransforms:
       | AddColumnsSql[]
-      | Field
-      | Field[]
-      | Schema
+      | FieldLike
+      | FieldLike[]
+      | SchemaLike
       | { computed: AddColumnsSql[]; outputGroup?: boolean },
   ): Promise<AddColumnsResult> {
     // Columns defined by an expression are declared, not materialized here.
     if (
       typeof newColumnTransforms === "object" &&
+      newColumnTransforms !== null &&
       !Array.isArray(newColumnTransforms) &&
       "computed" in newColumnTransforms
     ) {
@@ -2349,24 +2373,28 @@ export class LocalTable extends Table {
       );
     }
 
-    // Handle single Field -> convert to array of Fields
-    if (newColumnTransforms instanceof Field) {
-      newColumnTransforms = [newColumnTransforms];
-    }
-
-    // Handle array of Fields -> convert to Schema
-    if (
+    let schema: Schema | undefined;
+    if (isFieldLike(newColumnTransforms)) {
+      schema = sanitizeSchema({
+        fields: [newColumnTransforms],
+        metadata: new Map(),
+        names: [],
+      });
+    } else if (
       Array.isArray(newColumnTransforms) &&
       newColumnTransforms.length > 0 &&
-      newColumnTransforms[0] instanceof Field
+      isFieldLike(newColumnTransforms[0])
     ) {
-      const fields = newColumnTransforms as Field[];
-      newColumnTransforms = new Schema(fields);
+      schema = sanitizeSchema({
+        fields: newColumnTransforms as FieldLike[],
+        metadata: new Map(),
+        names: [],
+      });
+    } else if (isSchemaLike(newColumnTransforms)) {
+      schema = sanitizeSchema(newColumnTransforms);
     }
 
-    // Handle Schema -> use schema-based approach
-    if (newColumnTransforms instanceof Schema) {
-      const schema = newColumnTransforms;
+    if (schema !== undefined) {
       // Convert schema to buffer using Arrow IPC format
       const emptyTable = makeEmptyTable(schema);
       const schemaBuf = await fromTableToBuffer(emptyTable);
@@ -2909,6 +2937,27 @@ export interface CreateBranchOptions {
    * Cannot be combined with `fromRef` or `fromVersion`.
    */
   fromTag: string;
+}
+
+function isFieldLike(value: unknown): value is FieldLike {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    "name" in value &&
+    "type" in value &&
+    "nullable" in value
+  );
+}
+
+function isSchemaLike(value: unknown): value is SchemaLike {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    "fields" in value &&
+    Array.isArray((value as { fields: unknown }).fields)
+  );
 }
 
 async function addDataToBuffer(

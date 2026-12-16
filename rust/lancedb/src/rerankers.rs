@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use std::{collections::BTreeSet, str::FromStr};
-
-use arrow::{
-    array::downcast_array,
-    compute::{concat_batches, filter_record_batch},
+use std::{
+    collections::{BTreeSet, HashMap},
+    str::FromStr,
+    sync::Arc,
 };
-use arrow_array::{BooleanArray, RecordBatch, UInt64Array};
-use arrow_schema::{DataType, Field, SchemaRef};
+
+use arrow::compute::{concat_batches, filter_record_batch, take};
+use arrow_array::{Array, BooleanArray, RecordBatch, UInt32Array, UInt64Array, new_null_array};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use lance::dataset::ROW_ID;
 
@@ -21,6 +22,44 @@ pub(crate) const RELEVANCE_SCORE: &str = "_relevance_score";
 
 pub(crate) fn relevance_score_field() -> Field {
     Field::new(RELEVANCE_SCORE, DataType::Float32, false)
+}
+
+pub(crate) fn extract_row_ids<'a>(
+    batch: &'a RecordBatch,
+    context: &str,
+) -> Result<&'a UInt64Array> {
+    let column = batch
+        .column_by_name(ROW_ID)
+        .ok_or_else(|| Error::InvalidInput {
+            message: format!(
+                "expected column {} not found in {}. found columns {:?}",
+                ROW_ID,
+                context,
+                batch
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|f| f.name())
+                    .collect::<Vec<_>>()
+            ),
+        })?;
+    let row_ids = column
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .ok_or_else(|| Error::InvalidInput {
+            message: format!(
+                "expected UInt64 column {} in {}, found {}",
+                ROW_ID,
+                context,
+                column.data_type()
+            ),
+        })?;
+    if row_ids.null_count() != 0 {
+        return Err(Error::InvalidInput {
+            message: format!("{ROW_ID} in {context} must not contain nulls"),
+        });
+    }
+    Ok(row_ids)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -103,36 +142,136 @@ pub trait Reranker: std::fmt::Debug + Sync + Send {
         fts_results: RecordBatch,
     ) -> Result<RecordBatch>;
 
+    /// Whether a hybrid query puts the original `_distance` and `_score` back into
+    /// this reranker's output.
+    ///
+    /// Rerankers receive normalized `_distance` and `_score` values. When this returns
+    /// `true`, the hybrid query replaces those columns of the reranked output with the
+    /// values the vector and full-text searches returned, matched by `_rowid` (and by
+    /// `query_index` when there are several query vectors), with null where a search
+    /// did not return the row. The default, `false`, returns the reranker's output
+    /// unchanged, so a reranker that writes its own `_score` keeps it.
+    fn restore_original_scores(&self) -> bool {
+        false
+    }
+
     fn merge_results(
         &self,
         vector_results: RecordBatch,
         fts_results: RecordBatch,
     ) -> Result<RecordBatch> {
-        let combined = concat_batches(&fts_results.schema(), [vector_results, fts_results].iter())?;
+        extract_row_ids(&vector_results, "vector_results")?;
+        extract_row_ids(&fts_results, "fts_results")?;
+
+        // Line columns up by name: `_distance` only exists in the vector results and
+        // `_score` only in the FTS results.
+        let schema = merged_schema(&vector_results.schema(), &fts_results.schema())?;
+        let combined = concat_batches(
+            &schema,
+            [
+                align_to_schema(&vector_results, &schema)?,
+                align_to_schema(&fts_results, &schema)?,
+            ]
+            .iter(),
+        )?;
 
         let mut mask = BooleanArray::builder(combined.num_rows());
         let mut unique_ids = BTreeSet::new();
-        let row_ids = combined.column_by_name(ROW_ID).ok_or(Error::InvalidInput {
-            message: format!(
-                "could not find expected column {} while merging results. found columns {:?}",
-                ROW_ID,
-                combined
-                    .schema()
-                    .fields()
-                    .iter()
-                    .map(|f| f.name())
-                    .collect::<Vec<_>>()
-            ),
-        })?;
-        let row_ids: UInt64Array = downcast_array(row_ids);
+        let row_ids = extract_row_ids(&combined, "merged results")?;
         row_ids.values().iter().for_each(|id| {
             mask.append_value(unique_ids.insert(id));
         });
 
         let combined = filter_record_batch(&combined, &mask.finish())?;
 
-        Ok(combined)
+        // A row both searches returned keeps its vector copy, so take the columns
+        // only one side has from that side's row with the same `_rowid`.
+        let row_ids = extract_row_ids(&combined, "merged results")?;
+        let mut columns = combined.columns().to_vec();
+        for (side, other) in [
+            (&vector_results, &fts_results),
+            (&fts_results, &vector_results),
+        ] {
+            let positions = first_positions(side, row_ids)?;
+            for (idx, field) in schema.fields().iter().enumerate() {
+                if let (Some(column), None) = (
+                    side.column_by_name(field.name()),
+                    other.column_by_name(field.name()),
+                ) {
+                    columns[idx] = take(column, &positions, None)?;
+                }
+            }
+        }
+
+        Ok(RecordBatch::try_new(schema, columns)?)
     }
+}
+
+/// For each of `row_ids`, the position of its first row in `batch`, or null.
+fn first_positions(batch: &RecordBatch, row_ids: &UInt64Array) -> Result<UInt32Array> {
+    let mut positions = HashMap::new();
+    for (position, row_id) in extract_row_ids(batch, "rerank input")?
+        .values()
+        .iter()
+        .enumerate()
+    {
+        positions.entry(*row_id).or_insert(position as u32);
+    }
+    Ok(row_ids
+        .values()
+        .iter()
+        .map(|row_id| positions.get(row_id).copied())
+        .collect())
+}
+
+/// The vector fields followed by the FTS-only fields. A field missing from one
+/// side becomes nullable.
+fn merged_schema(vector: &Schema, fts: &Schema) -> Result<SchemaRef> {
+    let mut fields = Vec::with_capacity(vector.fields().len() + 1);
+    for field in vector.fields() {
+        match fts.field_with_name(field.name()) {
+            Ok(other) if other.data_type() != field.data_type() => {
+                return Err(Error::Schema {
+                    message: format!(
+                        "column {} has type {} in the vector results but {} in the FTS results",
+                        field.name(),
+                        field.data_type(),
+                        other.data_type()
+                    ),
+                });
+            }
+            Ok(other) => fields.push(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_nullable(field.is_nullable() || other.is_nullable()),
+            ),
+            Err(_) => fields.push(field.as_ref().clone().with_nullable(true)),
+        }
+    }
+    for field in fts.fields() {
+        if vector.field_with_name(field.name()).is_err() {
+            fields.push(field.as_ref().clone().with_nullable(true));
+        }
+    }
+    Ok(Arc::new(Schema::new_with_metadata(
+        fields,
+        fts.metadata().clone(),
+    )))
+}
+
+fn align_to_schema(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            batch
+                .column_by_name(field.name())
+                .cloned()
+                .unwrap_or_else(|| new_null_array(field.data_type(), batch.num_rows()))
+        })
+        .collect();
+    Ok(RecordBatch::try_new(schema.clone(), columns)?)
 }
 
 pub fn check_reranker_result(result: &RecordBatch) -> Result<()> {
@@ -146,4 +285,128 @@ pub fn check_reranker_result(result: &RecordBatch) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{
+        Float32Array, StringArray,
+        cast::AsArray,
+        types::{Float32Type, UInt64Type},
+    };
+    use arrow_schema::Schema;
+
+    use super::*;
+    use crate::rerankers::rrf::RRFReranker;
+
+    #[test]
+    fn test_merge_results_aligns_columns_by_name() {
+        let reranker = RRFReranker::default();
+        let vector = RecordBatch::try_from_iter([
+            (
+                "_distance",
+                Arc::new(Float32Array::from(vec![0.5, 2.0])) as arrow_array::ArrayRef,
+            ),
+            (ROW_ID, Arc::new(UInt64Array::from(vec![1, 2]))),
+        ])
+        .unwrap();
+        let fts = RecordBatch::try_from_iter([
+            (
+                "_score",
+                Arc::new(Float32Array::from(vec![7.0, 9.0])) as arrow_array::ArrayRef,
+            ),
+            (ROW_ID, Arc::new(UInt64Array::from(vec![2, 3]))),
+        ])
+        .unwrap();
+
+        let merged = reranker.merge_results(vector, fts).unwrap();
+
+        let names = merged
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["_distance", ROW_ID, "_score"]);
+        let row_ids = merged[ROW_ID].as_primitive::<UInt64Type>();
+        assert_eq!(row_ids.values().as_ref(), &[1, 2, 3]);
+        let distances = merged["_distance"].as_primitive::<Float32Type>();
+        assert_eq!(
+            distances.iter().collect::<Vec<_>>(),
+            [Some(0.5), Some(2.0), None]
+        );
+        let scores = merged["_score"].as_primitive::<Float32Type>();
+        assert_eq!(
+            scores.iter().collect::<Vec<_>>(),
+            [None, Some(7.0), Some(9.0)]
+        );
+
+        let mismatched = RecordBatch::try_from_iter([
+            (
+                "_distance",
+                Arc::new(StringArray::from(vec!["a"])) as arrow_array::ArrayRef,
+            ),
+            (ROW_ID, Arc::new(UInt64Array::from(vec![4]))),
+        ])
+        .unwrap();
+        let fts_with_distance = RecordBatch::try_from_iter([
+            (
+                "_distance",
+                Arc::new(Float32Array::from(vec![1.0])) as arrow_array::ArrayRef,
+            ),
+            (ROW_ID, Arc::new(UInt64Array::from(vec![5]))),
+        ])
+        .unwrap();
+        let err = reranker
+            .merge_results(mismatched, fts_with_distance)
+            .unwrap_err();
+        assert!(matches!(err, Error::Schema { .. }), "{err}");
+    }
+
+    #[test]
+    fn test_merge_results_validates_row_id() {
+        let reranker = RRFReranker::default();
+
+        let wrong_type = RecordBatch::try_from_iter([(
+            ROW_ID,
+            Arc::new(StringArray::from(vec!["1"])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let err = reranker
+            .merge_results(wrong_type.clone(), wrong_type)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { ref message } if message.contains("UInt64") && message.contains(ROW_ID)),
+            "unexpected error for non-UInt64 _rowid: {err}"
+        );
+
+        let null_ids = RecordBatch::try_from_iter([(
+            ROW_ID,
+            Arc::new(UInt64Array::from(vec![Some(1), None])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let valid_nullable = RecordBatch::try_from_iter([(
+            ROW_ID,
+            Arc::new(UInt64Array::from(vec![Some(2)])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let err = reranker
+            .merge_results(null_ids, valid_nullable)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { ref message } if message.contains("null") && message.contains(ROW_ID)),
+            "unexpected error for null _rowid: {err}"
+        );
+
+        let nullable_schema = Arc::new(Schema::new(vec![Field::new(
+            ROW_ID,
+            DataType::UInt64,
+            true,
+        )]));
+        let empty = RecordBatch::new_empty(nullable_schema);
+        let merged = reranker.merge_results(empty.clone(), empty).unwrap();
+        assert_eq!(merged.num_rows(), 0);
+    }
 }

@@ -251,6 +251,7 @@ pub struct BaseTableAdapter {
     blob_schema: BlobSchema,
     fts_query: Option<FullTextSearchQuery>,
     use_rte: Option<bool>,
+    use_scalar_index: Option<bool>,
     scan_memory_options: QueryExecutionOptions,
 }
 
@@ -277,6 +278,7 @@ impl BaseTableAdapter {
             blob_schema: BlobSchema::Read,
             fts_query: None,
             use_rte: None,
+            use_scalar_index: None,
             scan_memory_options: QueryExecutionOptions::default(),
         })
     }
@@ -364,6 +366,11 @@ impl BaseTableAdapter {
         self
     }
 
+    pub(crate) fn with_use_scalar_index(mut self, use_scalar_index: Option<bool>) -> Self {
+        self.use_scalar_index = use_scalar_index;
+        self
+    }
+
     pub(crate) fn with_scan_memory_options(mut self, options: &QueryExecutionOptions) -> Self {
         self.scan_memory_options
             .copy_scan_memory_bounds_from(options);
@@ -387,6 +394,7 @@ impl BaseTableAdapter {
             blob_schema: self.blob_schema,
             fts_query: Some(fts_query),
             use_rte: self.use_rte,
+            use_scalar_index: self.use_scalar_index,
             scan_memory_options: self.scan_memory_options.clone(),
         }
     }
@@ -436,6 +444,7 @@ impl TableProvider for BaseTableAdapter {
             full_text_search: self.fts_query.clone(),
             disable_scoring_autoprojection: disable_scoring,
             use_rte: self.use_rte,
+            use_scalar_index: self.use_scalar_index,
             ..Default::default()
         };
 

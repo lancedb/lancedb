@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 from typing import List, Union
+import shutil
 import unittest.mock as mock
 from datetime import timedelta
 from decimal import Decimal
@@ -2053,6 +2054,56 @@ def test_query_builder_with_prefilter(table):
     )
     assert df["id"].values[0] == 2
     assert all(df["vector"].values[0] == [3, 4])
+
+
+def test_where_keeps_postfilter_when_prefilter_omitted(table):
+    # A later where() that does not name prefilter must not switch an earlier
+    # prefilter=False back to a prefilter, on any query builder.
+    def vector_query():
+        return LanceVectorQueryBuilder(table, [0, 0], "vector")
+
+    def fts_query():
+        return LanceFtsQueryBuilder(table, "dog")
+
+    def hybrid_query():
+        builder = LanceHybridQueryBuilder(table, None, "vector").vector([0, 0])
+        return builder.text("dog")
+
+    for make in (vector_query, fts_query, hybrid_query):
+        query = make().where("id > 0", prefilter=False).where("id < 9")
+        assert query._postfilter is True, make.__name__
+        query = make().where("id > 0", prefilter=False).where("id < 9", prefilter=True)
+        assert query._postfilter is False, make.__name__
+        assert make().where("id > 0")._postfilter is None, make.__name__
+
+
+def test_fts_where_keeps_postfilter_results(tmp_path):
+    db = lancedb.connect(tmp_path)
+    # Longer texts score lower, so ids 0 to 4 are the top five matches for "dog".
+    table = db.create_table(
+        "docs", [{"id": i, "text": "dog " + "cat " * i} for i in range(20)]
+    )
+    table.create_index("text", config=FTS())
+
+    def search():
+        return table.search("dog", query_type="fts").limit(5)
+
+    filters = search().where("id >= 3", prefilter=False).where("id < 18")
+    assert sorted(row["id"] for row in filters.to_list()) == [3, 4]
+    filters = search().where("id >= 3").where("id < 18")
+    assert sorted(row["id"] for row in filters.to_list()) == [3, 4, 5, 6, 7]
+
+
+def test_hybrid_where_keeps_postfilter_for_vector_leg(table):
+    query = (
+        LanceHybridQueryBuilder(table, None, "vector")
+        .vector([0, 0])
+        .text("dog")
+        .where("id > 0", prefilter=False)
+        .where("id < 9")
+    )
+    query._create_query_builders()
+    assert query._vector_query.to_query_object().postfilter is True
 
 
 def test_vector_search_metric_mismatch_falls_back_unless_fast_search(tmp_path):
@@ -6859,3 +6910,201 @@ def test_scan_memory_bounds_v1_multifragment_and_v20_safe_degradation(
     )
     out = reader.read_all()
     assert sorted(out["id"].to_pylist()) == list(range(30))
+
+
+def _plan_uses_scalar_index(plan: str) -> bool:
+    return "ScalarIndexQuery" in plan or "MaterializeIndex" in plan
+
+
+def _scalar_index_test_data() -> pa.Table:
+    return pa.table(
+        {
+            "id": pa.array(range(1000), pa.int32()),
+            "vector": pa.FixedSizeListArray.from_arrays(
+                pa.array(
+                    [value for i in range(1000) for value in (float(i), 1.0)],
+                    pa.float32(),
+                ),
+                2,
+            ),
+        }
+    )
+
+
+SCALAR_INDEX_FILTER = "id >= 100 AND id < 150"
+
+
+def test_use_scalar_index_false_scans_filter(tmp_db):
+    table = tmp_db.create_table("use_scalar_index", _scalar_index_test_data())
+    table.create_index("id", config=BTree())
+
+    default_plan = table.search().where(SCALAR_INDEX_FILTER).explain_plan(verbose=True)
+    assert _plan_uses_scalar_index(default_plan), default_plan
+    scan_plan = (
+        table.search()
+        .where(SCALAR_INDEX_FILTER)
+        .use_scalar_index(False)
+        .explain_plan(verbose=True)
+    )
+    assert not _plan_uses_scalar_index(scan_plan), scan_plan
+
+    def ids(query):
+        return sorted(query.select(["id"]).to_arrow()["id"].to_pylist())
+
+    expected = list(range(100, 150))
+    assert ids(table.search().where(SCALAR_INDEX_FILTER)) == expected
+    assert (
+        ids(table.search().where(SCALAR_INDEX_FILTER).use_scalar_index(False))
+        == expected
+    )
+    assert (
+        ids(table.search().where(SCALAR_INDEX_FILTER).use_scalar_index(True))
+        == expected
+    )
+
+    def vector_query():
+        return table.search([120.0, 1.0]).where(SCALAR_INDEX_FILTER).limit(5)
+
+    default_vector_plan = vector_query().explain_plan(verbose=True)
+    assert _plan_uses_scalar_index(default_vector_plan), default_vector_plan
+    vector_plan = vector_query().use_scalar_index(False).explain_plan(verbose=True)
+    assert not _plan_uses_scalar_index(vector_plan), vector_plan
+    assert ids(vector_query()) == [118, 119, 120, 121, 122]
+    assert ids(vector_query().use_scalar_index(False)) == ids(vector_query())
+
+    query = table.search().where(SCALAR_INDEX_FILTER).use_scalar_index(False)
+    assert query.to_query_object().use_scalar_index is False
+    assert table.search().to_query_object().use_scalar_index is None
+
+
+def test_use_scalar_index_forces_local_namespace_execution():
+    from lancedb.query import Query
+    from lancedb.table import _requires_local_namespace_execution
+
+    assert _requires_local_namespace_execution(Query(use_scalar_index=False))
+    assert not _requires_local_namespace_execution(Query(use_scalar_index=True))
+
+
+def test_use_scalar_index_reaches_pylance_scanner_kwargs():
+    from lancedb.query import Query, _scanner_kwargs_for_query
+
+    assert "use_scalar_index" not in _scanner_kwargs_for_query(Query(), "bytes")
+    kwargs = _scanner_kwargs_for_query(Query(use_scalar_index=False), "bytes")
+    assert kwargs["use_scalar_index"] is False
+    kwargs = _scanner_kwargs_for_query(Query(use_scalar_index=True), "bytes")
+    assert kwargs["use_scalar_index"] is True
+    # An ordered scan still disables scalar indexes.
+    kwargs = _scanner_kwargs_for_query(
+        Query(use_scalar_index=True, scan_in_order=True), "bytes"
+    )
+    assert kwargs["use_scalar_index"] is False
+
+
+@pytest.mark.asyncio
+async def test_use_scalar_index_false_scans_filter_async(tmp_path):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("use_scalar_index", _scalar_index_test_data())
+    await table.create_index("id", config=BTree())
+
+    default_plan = await table.query().where(SCALAR_INDEX_FILTER).explain_plan(True)
+    assert _plan_uses_scalar_index(default_plan), default_plan
+    scan_plan = (
+        await table.query()
+        .where(SCALAR_INDEX_FILTER)
+        .use_scalar_index(False)
+        .explain_plan(True)
+    )
+    assert not _plan_uses_scalar_index(scan_plan), scan_plan
+
+    async def ids(query):
+        return sorted((await query.select(["id"]).to_arrow())["id"].to_pylist())
+
+    expected = list(range(100, 150))
+    assert await ids(table.query().where(SCALAR_INDEX_FILTER)) == expected
+    assert (
+        await ids(table.query().where(SCALAR_INDEX_FILTER).use_scalar_index(False))
+        == expected
+    )
+
+    def vector_query():
+        return (
+            table.query().nearest_to([120.0, 1.0]).where(SCALAR_INDEX_FILTER).limit(5)
+        )
+
+    default_vector_plan = await vector_query().explain_plan(True)
+    assert _plan_uses_scalar_index(default_vector_plan), default_vector_plan
+    vector_plan = await vector_query().use_scalar_index(False).explain_plan(True)
+    assert not _plan_uses_scalar_index(vector_plan), vector_plan
+    assert await ids(vector_query().use_scalar_index(False)) == [
+        118,
+        119,
+        120,
+        121,
+        122,
+    ]
+
+    query = table.query().where(SCALAR_INDEX_FILTER).use_scalar_index(False)
+    assert query.to_query_object().use_scalar_index is False
+
+
+def test_use_scalar_index_false_skips_index_in_subquery_filter(tmp_path):
+    # The SQL subquery path evaluates the outer filter in its own scan; it
+    # must honor the option too. Deleting the index files makes any index
+    # read fail, so a successful query proves the index was never opened.
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "items", pa.table({"id": pa.array(range(1000), pa.int32())})
+    )
+    db.create_table("allowed", pa.table({"id": pa.array(range(100, 150), pa.int32())}))
+    table.create_index("id", config=BTree())
+    shutil.rmtree(tmp_path / "items.lance" / "_indices")
+
+    fresh = lancedb.connect(tmp_path).open_table("items")
+    predicate = "id >= 100 AND id < 150 AND id IN (SELECT id FROM allowed)"
+    with pytest.raises(Exception):
+        fresh.search().where(predicate).to_arrow()
+    rows = fresh.search().where(predicate).use_scalar_index(False).to_arrow()
+    assert sorted(rows["id"].to_pylist()) == list(range(100, 150))
+
+
+def test_use_scalar_index_false_skips_index_of_subquery_table(tmp_path):
+    # The filter inside the subquery runs against the other table; its scalar
+    # index must be skipped too. Only that table is indexed, so the default
+    # query fails on the deleted index files and the opt-out must succeed.
+    db = lancedb.connect(tmp_path)
+    db.create_table("items", pa.table({"id": pa.array(range(1000), pa.int32())}))
+    allowed = db.create_table(
+        "allowed",
+        pa.table(
+            {
+                "id": pa.array(range(100), pa.int32()),
+                "label": ["cat" if i % 10 == 0 else "dog" for i in range(100)],
+            }
+        ),
+    )
+    allowed.create_index("label", config=BTree())
+    shutil.rmtree(tmp_path / "allowed.lance" / "_indices")
+
+    fresh = lancedb.connect(tmp_path).open_table("items")
+    predicate = "id IN (SELECT id FROM allowed WHERE label = 'cat')"
+    with pytest.raises(Exception):
+        fresh.search().where(predicate).to_arrow()
+    rows = fresh.search().where(predicate).use_scalar_index(False).to_arrow()
+    assert sorted(rows["id"].to_pylist()) == list(range(0, 100, 10))
+
+
+def test_use_scalar_index_false_with_fast_search_includes_unindexed_rows():
+    # Documented exception to "same rows": fast_search limits a filter to
+    # indexed rows only through the scalar index, so turning the index off
+    # also returns matching rows that were added after the index was built.
+    db = lancedb.connect("memory://")
+    table = db.create_table("items", pa.table({"id": pa.array(range(100))}))
+    table.create_index("id", config=BTree())
+    table.add(pa.table({"id": pa.array(range(100, 200))}))
+
+    def query():
+        return table.search().where("id >= 50").fast_search()
+
+    assert query().to_arrow().num_rows == 50
+    assert query().use_scalar_index(False).to_arrow().num_rows == 150
+    assert table.search().where("id >= 50").to_arrow().num_rows == 150

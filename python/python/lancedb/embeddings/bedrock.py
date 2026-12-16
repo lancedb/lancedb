@@ -5,6 +5,7 @@
 import base64
 import io
 import json
+from contextlib import closing
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, List, Literal, Union
@@ -33,7 +34,8 @@ class _BedrockEmbeddingFunction(EmbeddingFunction):
         # Read the body inside the retry too: a response cut off mid-body
         # fails in read(), after invoke_model() has returned.
         def invoke(**kwargs):
-            return json.loads(invoke_model(**kwargs)["body"].read())
+            with closing(invoke_model(**kwargs)["body"]) as body:
+                return json.loads(body.read())
 
         if max_retries > 0:
             invoke = retry_with_exponential_backoff(invoke, max_retries=max_retries)

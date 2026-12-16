@@ -201,6 +201,33 @@ describe("sanitize", function () {
       expect((type as arrow.Float).precision).toBe(arrow.Precision.SINGLE);
       expect(() => arrow.makeBuilder({ type })).not.toThrow();
     });
+
+    it("should rebuild an own Schema wrapping a foreign Field and an own Field wrapping a foreign DataType", function () {
+      const foreignField = new arrow21.Field(
+        "x",
+        new arrow21.Float64(),
+        true,
+      ) as unknown as arrow.Field;
+      const mixedSchema = new arrow.Schema([foreignField]);
+      const sanitizedSchema = sanitizeSchema(mixedSchema);
+      expect(sanitizedSchema).not.toBe(mixedSchema);
+      expect(sanitizedSchema.fields[0].type).toBeInstanceOf(arrow.DataType);
+      expect(() =>
+        arrow.makeBuilder({ type: sanitizedSchema.fields[0].type }),
+      ).not.toThrow();
+
+      const mixedField = new arrow.Field(
+        "y",
+        new arrow21.Int32() as unknown as arrow.DataType,
+        true,
+      );
+      const sanitizedField = sanitizeField(mixedField);
+      expect(sanitizedField).not.toBe(mixedField);
+      expect(sanitizedField.type).toBeInstanceOf(arrow.DataType);
+      expect(() =>
+        arrow.makeBuilder({ type: sanitizedField.type }),
+      ).not.toThrow();
+    });
   });
 
   describe("sanitizeField function", function () {

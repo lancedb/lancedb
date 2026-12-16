@@ -123,10 +123,8 @@ class GeminiText(TextEmbeddingFunction):
 
     def compute_source_embeddings(self, texts: TEXT, *args, **kwargs) -> List[np.array]:
         texts = self.sanitize_input(texts)
-        task_type = (
-            kwargs.get("task_type") or self.source_task_type
-        )  # assume source task type if not passed by `compute_query_embeddings`
-        return self.generate_embeddings(texts, task_type=task_type)
+        kwargs["task_type"] = kwargs.get("task_type") or self.source_task_type
+        return self.generate_embeddings(texts, **kwargs)
 
     def generate_embeddings(
         self, texts: Union[List[str], np.ndarray], *args, **kwargs

@@ -250,6 +250,10 @@ impl PyAsyncPermutationBuilder {
         slf.modify(|builder| builder.with_filter(filter))
     }
 
+    pub fn use_scalar_index(slf: PyRefMut<'_, Self>, enabled: bool) -> PyResult<Self> {
+        slf.modify(|builder| builder.with_use_scalar_index(enabled))
+    }
+
     /// Store the permutation table in a database.
     ///
     /// This is only supported for embedded databases. The destination table is

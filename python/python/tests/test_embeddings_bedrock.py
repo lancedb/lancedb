@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 import boto3
 from botocore.awsrequest import AWSResponse
 from botocore.response import StreamingBody
+from botocore.exceptions import IncompleteReadError
 from botocore.stub import ANY, Stubber
 from PIL import Image, UnidentifiedImageError
 from pydantic import ValidationError
@@ -51,6 +52,56 @@ def stub_embedding(stub, model_id, response, truncated=False):
             "accept": "application/json",
         },
     )
+
+
+@pytest.mark.parametrize("model_name", ["bedrock-text", "bedrock-image"])
+@pytest.mark.parametrize("failure", [None, "truncated", "invalid_json"])
+def test_bedrock_response_body_is_closed(bedrock_runtime, model_name, failure):
+    data = b'{"embedding": [1.0, 2.0]}'
+    if failure == "invalid_json":
+        data = b"not json"
+    raw = io.BytesIO(data[: len(data) // 2] if failure == "truncated" else data)
+    body = StreamingBody(raw, len(data))
+    model = get_registry().get(model_name).create(max_retries=0)
+    with Stubber(bedrock_runtime) as stub:
+        stub.add_response(
+            "invoke_model", {"body": body, "contentType": "application/json"}
+        )
+        if failure:
+            error = (
+                IncompleteReadError if failure == "truncated" else json.JSONDecodeError
+            )
+            with pytest.raises(error):
+                model._invoke_model("{}")
+        else:
+            assert model._invoke_model("{}") == {"embedding": [1.0, 2.0]}
+        stub.assert_no_pending_responses()
+    assert raw.closed
+
+
+def test_bedrock_closes_truncated_response_before_retry(bedrock_runtime, mocker):
+    sleep = mocker.patch("lancedb.embeddings.utils.time.sleep", autospec=True)
+    model = get_registry().get("bedrock-text").create(max_retries=1)
+    data = b'{"embedding": [1.0, 2.0]}'
+    first = io.BytesIO(data[:5])
+    second = io.BytesIO(data)
+    bodies = [StreamingBody(first, len(data)), StreamingBody(second, len(data))]
+
+    with Stubber(bedrock_runtime) as stub:
+        for body in bodies:
+            stub.add_response(
+                "invoke_model", {"body": body, "contentType": "application/json"}
+            )
+
+        def check_before_retry(*args):
+            assert first.closed
+            assert not second.closed
+
+        sleep.side_effect = check_before_retry
+        assert model.compute_source_embeddings_with_retry(["text"]) == [[1.0, 2.0]]
+        stub.assert_no_pending_responses()
+    sleep.assert_called_once()
+    assert second.closed
 
 
 def encode_image(image, image_format):

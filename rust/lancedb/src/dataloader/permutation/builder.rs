@@ -81,6 +81,8 @@ pub struct PermutationConfig {
     shuffle_strategy: ShuffleStrategy,
     /// Optional filter to apply to the base table
     filter: Option<String>,
+    /// Whether the filtered scan may use scalar indexes; `None` keeps the default
+    use_scalar_index: Option<bool>,
     /// Directory to use for temporary files
     temp_dir: TemporaryDirectory,
     /// Destination
@@ -171,6 +173,19 @@ impl PermutationBuilder {
     /// Only rows matching the filter will be included in the permutation.
     pub fn with_filter(mut self, filter: String) -> Self {
         self.config.filter = Some(filter);
+        self
+    }
+
+    /// Controls whether the filter may be evaluated with scalar indexes, both
+    /// in the scan that loads row ids and in the row count.
+    ///
+    /// By default, a scalar index on a filtered column is used when available.
+    /// Passing `false` evaluates the filter by scanning the column data instead,
+    /// which can be faster for filters that select a large share of the table.
+    /// The permutation contains the same rows either way. See
+    /// [`QueryBase::use_scalar_index`] for the limits of this option.
+    pub fn with_use_scalar_index(mut self, enabled: bool) -> Self {
+        self.config.use_scalar_index = Some(enabled);
         self
     }
 
@@ -286,6 +301,9 @@ impl PermutationBuilder {
         if let Some(filter) = &self.config.filter {
             rows = rows.only_if(filter);
         }
+        if let Some(use_scalar_index) = self.config.use_scalar_index {
+            rows = rows.use_scalar_index(use_scalar_index);
+        }
 
         let splitter = Splitter::new(
             self.config.temp_dir.clone(),
@@ -298,7 +316,7 @@ impl PermutationBuilder {
 
         let num_rows = self
             .base_table
-            .count_base_rows(self.config.filter.clone())
+            .count_base_rows(self.config.filter.clone(), self.config.use_scalar_index)
             .await? as u64;
 
         self.config.split_strategy.validate(num_rows)?;
@@ -504,6 +522,133 @@ mod tests {
             vec!["row_id", "split_id"],
             "Permutation table should only contain row_id and split_id columns, but found: {:?}",
             field_names,
+        );
+    }
+
+    #[tokio::test]
+    async fn test_permutation_builder_use_scalar_index_keeps_rows() {
+        let db = connect("memory://").execute().await.unwrap();
+        let data = lance_datagen::gen_batch()
+            .col("col_a", lance_datagen::array::step::<Int32Type>())
+            .into_ldb_stream(RowCount::from(100), BatchCount::from(10));
+        let table = db.create_table("base_tbl", data).execute().await.unwrap();
+        table
+            .create_index(&["col_a"], crate::index::Index::BTree(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let row_ids = |use_scalar_index: Option<bool>| {
+            let table = table.clone();
+            async move {
+                let mut builder =
+                    PermutationBuilder::new(table).with_filter("col_a >= 250".to_string());
+                if let Some(enabled) = use_scalar_index {
+                    builder = builder.with_use_scalar_index(enabled);
+                }
+                let permutation = builder.build().await.unwrap();
+                let mut ids = permutation
+                    .query()
+                    .execute()
+                    .await
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .flat_map(|batch| {
+                        batch[SRC_ROW_ID_COL]
+                            .as_any()
+                            .downcast_ref::<arrow_array::UInt64Array>()
+                            .unwrap()
+                            .values()
+                            .to_vec()
+                    })
+                    .collect::<Vec<_>>();
+                ids.sort_unstable();
+                ids
+            }
+        };
+
+        let indexed = row_ids(None).await;
+        assert_eq!(indexed.len(), 750);
+        assert_eq!(row_ids(Some(false)).await, indexed);
+        assert_eq!(row_ids(Some(true)).await, indexed);
+    }
+
+    #[tokio::test]
+    async fn test_count_base_rows_use_scalar_index_false_skips_index() {
+        let session = Arc::new(lance::session::Session::default());
+        let db = connect("memory://")
+            .session(session.clone())
+            .execute()
+            .await
+            .unwrap();
+        let data = lance_datagen::gen_batch()
+            .col("col_a", lance_datagen::array::step::<Int32Type>())
+            .into_ldb_stream(RowCount::from(100), BatchCount::from(10));
+        let table = db.create_table("base_tbl", data).execute().await.unwrap();
+        table
+            .create_index(&["col_a"], crate::index::Index::BTree(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let count = |use_scalar_index: Option<bool>| {
+            let table = table.clone();
+            let session = session.clone();
+            async move {
+                let before = session.index_cache_stats().await;
+                let rows = table
+                    .count_base_rows(Some("col_a >= 250".to_string()), use_scalar_index)
+                    .await
+                    .unwrap();
+                let after = session.index_cache_stats().await;
+                let lookups = (after.hits + after.misses) - (before.hits + before.misses);
+                (rows, lookups)
+            }
+        };
+
+        let (indexed_rows, indexed_lookups) = count(None).await;
+        let (scanned_rows, scanned_lookups) = count(Some(false)).await;
+        assert_eq!(indexed_rows, 750);
+        assert_eq!(scanned_rows, indexed_rows);
+        assert!(
+            scanned_lookups < indexed_lookups,
+            "a count with use_scalar_index(false) must not open the scalar index: \
+             {scanned_lookups} index cache lookups vs {indexed_lookups} by default"
+        );
+    }
+
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn test_remote_permutation_builder_forwards_use_scalar_index() {
+        // Enterprise tables reject use_scalar_index(false) before sending the
+        // query, so the error proves the builder's filtered scan carries it.
+        let table = Table::new_with_handler("remote_base", |request| match request.url().path() {
+            "/v1/table/remote_base/describe/" => http::Response::builder()
+                .status(200)
+                .body(br#"{"version":1,"schema":{"fields":[]}}"#.to_vec())
+                .unwrap(),
+            "/v1/table/remote_base/count_rows/" => http::Response::builder()
+                .status(200)
+                .body(b"1".to_vec())
+                .unwrap(),
+            path => panic!("the filtered scan must not be sent: {path}"),
+        });
+
+        let Err(err) = PermutationBuilder::new(table)
+            .with_filter("value > 0".to_string())
+            .with_use_scalar_index(false)
+            .build()
+            .await
+        else {
+            panic!("the builder's scan must carry use_scalar_index(false)");
+        };
+        assert!(
+            matches!(&err, Error::NotSupported { message }
+                if message.contains("use_scalar_index(false)")),
+            "unexpected error: {err}"
         );
     }
 

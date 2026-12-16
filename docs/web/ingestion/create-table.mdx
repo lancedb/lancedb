@@ -65,7 +65,8 @@ follow the [naming rules](/basics/naming).
 
 You can provide a list of objects to create a table. The Python and TypeScript SDKs
 support lists/arrays of records. The Rust example converts structs to Arrow batches.
-In Python, pass a list or other batch-like object; a single bare `dict` or single
+In Python, pass a list, a [columnar mapping](#from-a-columnar-dict), or another
+batch-like object; a single-row `dict` (with scalar or list values) or single
 `LanceModel` is rejected.
 
 For a Python list of dictionaries, columns are inferred from the top-level keys
@@ -158,6 +159,10 @@ nulls. Use `"drop"` to remove affected rows, or `"null"` to replace affected vec
 Use `"fill"` to replace NaN or null components with `fill_value` while preserving valid components.
 This also pads short vectors with `fill_value` and truncates long vectors to the expected dimension.
 
+Python's `on_bad_vectors` policies allow positive and negative infinity. Cosine search can omit rows
+whose vectors contain infinity, and vector search rejects query vectors with infinite components.
+Check that your embeddings contain only finite values before ingestion.
+
 TypeScript ingestion fails when a record's value for a fixed-size list column, such as a vector, has a
 different length than the column. The same applies to a fixed-size binary column and a value with a
 different number of bytes. If you want to shorten or pad a value, do it before writing. If you
@@ -182,6 +187,27 @@ Rust uses an Arrow `RecordBatchReader` for the same Arrow-native ingest flow.
     </CodeBlock>
 </CodeGroup>
 
+
+### From a columnar dict of arrays {#from-a-columnar-dict}
+<Badge color="green">Python Only</Badge>
+
+Pass a mapping of column names to equal-length 1D or 2D `numpy.ndarray`,
+`pyarrow.Array`, or `pyarrow.ChunkedArray` values. 2D NumPy arrays are converted
+to fixed-size list columns, which avoids converting embeddings into Python lists.
+Every value in the mapping must be an array; a single-row `dict` with scalar or
+Python list values is still rejected.
+
+<CodeGroup>
+```python Python icon="python"
+import numpy as np
+
+data = {
+    "id": np.array([1, 2], dtype=np.int64),
+    "vector": np.array([[1.1, 1.2], [0.2, 1.8]], dtype=np.float32),
+}
+tbl = db.create_table("columnar_table", data, mode="overwrite")
+```
+</CodeGroup>
 
 ### From a Pandas DataFrame {#from-a-pandas-dataframe}
 <Badge color="green">Python Only</Badge>
