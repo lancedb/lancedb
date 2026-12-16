@@ -36,6 +36,7 @@ from lancedb.util import (
     get_uri_location,
     get_uri_scheme,
     inf_vector_column_query,
+    infer_vector_column_dim,
     infer_vector_column_name,
     join_uri,
     value_to_sql,
@@ -2104,9 +2105,25 @@ def test_inf_vector_column_query_dim_mismatch_still_resolves():
     "outer_list", [pa.list_, pa.large_list], ids=["list", "large-list"]
 )
 def test_inf_vector_column_query_multivector_list_types(outer_list):
-    schema = pa.schema({"vector": outer_list(pa.list_(pa.float32(), 3))})
+    multivector_type = outer_list(pa.list_(pa.float32(), 3))
+    schema = pa.schema({"vector": multivector_type})
 
+    assert infer_vector_column_dim(multivector_type) == 3
     assert inf_vector_column_query(schema, dim=3) == "vector"
+
+
+def test_inf_vector_column_query_disambiguates_large_list_multivectors():
+    schema = pa.schema(
+        {
+            "vector3": pa.large_list(pa.list_(pa.float32(), 3)),
+            "vector5": pa.large_list(pa.list_(pa.float32(), 5)),
+        }
+    )
+
+    assert infer_vector_column_dim(schema.field("vector3").type) == 3
+    assert infer_vector_column_dim(schema.field("vector5").type) == 5
+    assert inf_vector_column_query(schema, dim=3) == "vector3"
+    assert inf_vector_column_query(schema, dim=5) == "vector5"
 
 
 def test_inf_vector_column_query_dim_mismatch_with_multiple_columns():
