@@ -36,6 +36,14 @@ def fake_reranker(**kwargs):
     return reranker
 
 
+@pytest.mark.parametrize(
+    "max_concurrency", [0, -1, 1.5, float("nan"), float("inf"), True, "2", None]
+)
+def test_invalid_max_concurrency(max_concurrency):
+    with pytest.raises(ValueError, match="max_concurrency must be a positive integer"):
+        TypeSafeReranker(max_concurrency=max_concurrency)
+
+
 @pytest.mark.parametrize("batch_size", [0, -1, 1.5, 40.0, True, False, "40", None])
 def test_invalid_batch_size(batch_size):
     with pytest.raises(ValueError, match="batch_size must be a positive integer"):

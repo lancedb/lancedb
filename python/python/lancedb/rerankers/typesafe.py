@@ -96,8 +96,12 @@ class TypeSafeReranker(Reranker):
         batch_size: int = 1,
     ):
         super().__init__(return_score)
-        if max_concurrency < 1:
-            raise ValueError("max_concurrency must be at least 1")
+        if (
+            isinstance(max_concurrency, bool)
+            or not isinstance(max_concurrency, int)
+            or max_concurrency < 1
+        ):
+            raise ValueError("max_concurrency must be a positive integer")
         if (
             isinstance(batch_size, bool)
             or not isinstance(batch_size, int)
