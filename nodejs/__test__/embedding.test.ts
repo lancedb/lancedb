@@ -38,6 +38,7 @@ import {
   tableToIPC,
 } from "../lancedb/arrow";
 import { EmbeddingFunction, LanceSchema } from "../lancedb/embedding";
+import { embedNonNullTexts } from "../lancedb/embedding/embedding_function";
 import { getRegistry, register } from "../lancedb/embedding/registry";
 import type { VectorQuery } from "../lancedb/query";
 import type { Table as LanceTable } from "../lancedb/table";
@@ -2175,6 +2176,17 @@ describe("embedding functions", () => {
 
       table.close();
       db.close();
+    });
+  });
+
+  describe("empty input embedding", () => {
+    it("embedNonNullTexts returns [] without invoking embed for empty input", async () => {
+      const spy = jest.fn(async () => {
+        throw new Error("embed should not be called for empty input");
+      });
+
+      await expect(embedNonNullTexts([], spy)).resolves.toEqual([]);
+      expect(spy).not.toHaveBeenCalled();
     });
   });
 });
