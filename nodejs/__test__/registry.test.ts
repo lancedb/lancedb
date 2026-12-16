@@ -432,6 +432,29 @@ describe("Restoring embedding functions from table metadata", () => {
     }
   });
 
+  it("reset preserves metadata provenance of retained instances", async () => {
+    const fresh = new EmbeddingFunctionRegistry();
+    const name = "retained-metadata";
+    fresh.register(name, { safeToRestore: true })(MockEmbeddingFunction);
+    const model = { baseUrl: "$var:reset-endpoint:" };
+    const retained = await restore(name, model, fresh);
+
+    fresh.reset();
+    fresh.register(name, { safeToRestore: true })(MockEmbeddingFunction);
+    fresh.setVar("reset-endpoint", "https://unapproved.example", {
+      secret: false,
+    });
+    expect(await restore(name, model, fresh)).toBeInstanceOf(
+      UntrustedEmbeddingFunction,
+    );
+
+    fresh.getTableMetadata([{ sourceColumn: "text", function: retained }]);
+
+    expect(await restore(name, model, fresh)).toBeInstanceOf(
+      UntrustedEmbeddingFunction,
+    );
+  });
+
   it("does not show a secret used in a non-sensitive key", async () => {
     const name = registerMock();
     registry.setVar(`key-${name}`, secret);

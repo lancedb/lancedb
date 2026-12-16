@@ -163,7 +163,7 @@ export class EmbeddingFunctionRegistry {
     this.#allowedEndpoints.clear();
     this.#allowedFunctions.clear();
     this.#trustedConfigs.clear();
-    this.#restored = new WeakSet();
+    // Keep #restored so retained metadata-derived instances cannot grant trust after reset.
     getBuiltInFunctions(this).clear();
   }
 
