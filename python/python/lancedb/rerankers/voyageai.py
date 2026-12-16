@@ -10,7 +10,7 @@ import pyarrow as pa
 
 from ..util import attempt_import_or_raise
 from .base import Reranker
-from .util import validate_document_indices
+from .util import is_valid_relevance_score, validate_document_indices
 
 
 class VoyageAIReranker(Reranker):
@@ -97,17 +97,19 @@ class VoyageAIReranker(Reranker):
             model=self.model_name,
             truncation=self.truncation,
         )
-        results = (
-            response.results
-        )  # returns list (text, idx, relevance) attributes sorted descending by score
+        # sorted descending by score
+        results = response.results
         if not results:
             return self._handle_empty_results(result_set.slice(0, 0))
-        indices, scores = list(
-            zip(*[(result.index, result.relevance_score) for result in results])
-        )  # tuples
+        indices = []
+        scores = []
+        for result in results:
+            if not is_valid_relevance_score(result.relevance_score):
+                raise ValueError("VoyageAI relevance_score must be a finite float32")
+            indices.append(result.index)
+            scores.append(float(result.relevance_score))
         validate_document_indices(indices, len(result_set))
-        result_set = result_set.take(list(indices))
-        # add the scores
+        result_set = result_set.take(indices)
         result_set = result_set.append_column(
             "_relevance_score", pa.array(scores, type=pa.float32())
         )
