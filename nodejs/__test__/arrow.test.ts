@@ -24,6 +24,7 @@ import {
   Struct as CurrentStruct,
   TimeUnit as CurrentTimeUnit,
   Timestamp as CurrentTimestamp,
+  Type as CurrentType,
   Utf8 as CurrentUtf8,
   Vector as CurrentVector,
   convertToTable,
@@ -2455,33 +2456,37 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       ]);
     });
 
-    it("materializes sliced Utf8View batches in fromRecordBatchToBuffer", async function () {
-      const arrowWithViews = arrow as unknown as {
-        // biome-ignore lint/style/useNamingConvention: Arrow constructor name
-        Utf8View?: new () => unknown;
-        vectorFromArray: (values: unknown[], type: unknown) => unknown;
-        tableFromArrays: (cols: Record<string, unknown>) => {
-          slice: (begin: number) => {
-            batches: Parameters<typeof fromRecordBatchToBuffer>[0][];
+    // View types were introduced in Arrow JS 21; older host Arrow rejects Utf8View in sanitizeTable.
+    ("Utf8View" in CurrentType ? it : it.skip)(
+      "materializes sliced Utf8View batches in fromRecordBatchToBuffer",
+      async function () {
+        const arrowWithViews = arrow as unknown as {
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Utf8View?: new () => unknown;
+          vectorFromArray: (values: unknown[], type: unknown) => unknown;
+          tableFromArrays: (cols: Record<string, unknown>) => {
+            slice: (begin: number) => {
+              batches: Parameters<typeof fromRecordBatchToBuffer>[0][];
+            };
           };
         };
-      };
-      if (typeof arrowWithViews.Utf8View !== "function") {
-        return;
-      }
-      const longText = "a string longer than twelve inline bytes";
-      const table = arrowWithViews.tableFromArrays({
-        text: arrowWithViews.vectorFromArray(
-          ["prefix", longText, "tail"],
-          new arrowWithViews.Utf8View(),
-        ),
-      });
-      const slicedBatch = table.slice(1).batches[0];
-      const buffer = await fromRecordBatchToBuffer(slicedBatch);
-      const decoded = currentTableFromIPC(buffer);
-      expect(decoded.schema.fields[0].type.toString()).toBe("Utf8");
-      expect(decoded.getChild("text")?.toArray()).toEqual([longText, "tail"]);
-    });
+        if (typeof arrowWithViews.Utf8View !== "function") {
+          return;
+        }
+        const longText = "a string longer than twelve inline bytes";
+        const table = arrowWithViews.tableFromArrays({
+          text: arrowWithViews.vectorFromArray(
+            ["prefix", longText, "tail"],
+            new arrowWithViews.Utf8View(),
+          ),
+        });
+        const slicedBatch = table.slice(1).batches[0];
+        const buffer = await fromRecordBatchToBuffer(slicedBatch);
+        const decoded = currentTableFromIPC(buffer);
+        expect(decoded.schema.fields[0].type.toString()).toBe("Utf8");
+        expect(decoded.getChild("text")?.toArray()).toEqual([longText, "tail"]);
+      },
+    );
   });
 
   describe("boolean null handling", function () {
