@@ -783,10 +783,8 @@ export class LocalConnection extends Connection {
   }
 
   listMaterializedViews(options: ListingOptions = {}): Listing<string> {
-    validateListingOptions(options);
-    return new Listing(
-      this.inner.listMaterializedViews(options.pageToken, options.pageLimit),
-    );
+    const { pageToken, pageLimit } = validateListingOptions(options);
+    return new Listing(this.inner.listMaterializedViews(pageToken, pageLimit));
   }
 
   async dropMaterializedView(
@@ -836,13 +834,9 @@ export class LocalConnection extends Connection {
     namespacePath?: string[],
     options: ListingOptions = {},
   ): Listing<string> {
-    validateListingOptions(options);
+    const { pageToken, pageLimit } = validateListingOptions(options);
     return new Listing(
-      this.inner.listViews(
-        namespacePath ?? [],
-        options.pageToken,
-        options.pageLimit,
-      ),
+      this.inner.listViews(namespacePath ?? [], pageToken, pageLimit),
     );
   }
 
@@ -850,13 +844,9 @@ export class LocalConnection extends Connection {
     namespacePath?: string[],
     options: ListingOptions = {},
   ): Listing<string> {
-    validateListingOptions(options);
+    const { pageToken, pageLimit } = validateListingOptions(options);
     return new Listing(
-      this.inner.listTables(
-        namespacePath ?? [],
-        options.pageToken,
-        options.pageLimit,
-      ),
+      this.inner.listTables(namespacePath ?? [], pageToken, pageLimit),
     );
   }
 
@@ -1072,13 +1062,9 @@ export class LocalConnection extends Connection {
     namespacePath?: string[],
     options: ListingOptions = {},
   ): Listing<string> {
-    validateListingOptions(options);
+    const { pageToken, pageLimit } = validateListingOptions(options);
     return new Listing(
-      this.inner.listNamespaces(
-        namespacePath ?? [],
-        options.pageToken,
-        options.pageLimit,
-      ),
+      this.inner.listNamespaces(namespacePath ?? [], pageToken, pageLimit),
     );
   }
 
@@ -1122,10 +1108,8 @@ export class LocalConnection extends Connection {
   }
 
   listJobs(options: ListingOptions = {}): Listing<JobInfo> {
-    validateListingOptions(options);
-    return new Listing(
-      this.inner.listJobs(options.pageToken, options.pageLimit),
-    );
+    const { pageToken, pageLimit } = validateListingOptions(options);
+    return new Listing(this.inner.listJobs(pageToken, pageLimit));
   }
 
   async cancelJob(jobId: string): Promise<boolean> {
