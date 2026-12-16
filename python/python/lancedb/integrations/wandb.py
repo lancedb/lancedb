@@ -45,7 +45,8 @@ def _is_primary_rank() -> bool:
     distributed = sys.modules.get("torch.distributed")
     if distributed is not None and distributed.is_initialized():
         return distributed.get_rank() == 0
-    if int(os.environ.get("RANK", "0")) != 0:
+    rank = os.environ.get("RANK", "").strip()
+    if rank and int(rank) != 0:
         return False
     ray_train = sys.modules.get("ray.train")
     if ray_train is not None:
