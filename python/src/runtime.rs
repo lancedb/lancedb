@@ -485,7 +485,7 @@ where
 /// signal to report through (`shutdown_timeout` itself returns nothing),
 /// so both log a warning instead of failing silently.
 pub fn shutdown(timeout: Duration) {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now().checked_add(timeout);
     let generation = GENERATION.load(Ordering::SeqCst);
     let calls = CALLS.load_full();
     let calls = calls
@@ -496,7 +496,7 @@ pub fn shutdown(timeout: Duration) {
         if outstanding == 0 {
             break;
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
             log::warn!(
                 "lancedb: runtime shutdown timed out with {outstanding} call(s) still in flight; forcing shutdown anyway, some in-flight work may be abandoned"
             );
@@ -522,9 +522,9 @@ pub fn shutdown(timeout: Duration) {
     RUNTIME.compare_and_swap(&Some(Arc::clone(&current)), None);
     match Arc::try_unwrap(current) {
         Ok(tagged) => {
-            tagged
-                .runtime
-                .shutdown_timeout(deadline.saturating_duration_since(Instant::now()));
+            tagged.runtime.shutdown_timeout(
+                deadline.map_or(timeout, |d| d.saturating_duration_since(Instant::now())),
+            );
         }
         Err(_) => {
             // Some transient `get_runtime()` caller is, at this exact
