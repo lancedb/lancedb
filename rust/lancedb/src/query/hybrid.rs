@@ -265,14 +265,20 @@ pub fn normalize_scores(
     let max = max(&scores).unwrap_or(0.0);
     let min = min(&scores).unwrap_or(0.0);
 
-    // this is equivalent to np.isclose which is used in python
-    let rng = if max - min < 10e-5 { max } else { max - min };
+    // Scale nearly equal scores by their magnitude to avoid amplifying rounding
+    // errors. The denominator must cover the full span when scores cross zero.
+    let span = max - min;
+    let denominator = if span < 10e-5 {
+        span.max(min.abs()).max(max.abs())
+    } else {
+        span
+    };
 
-    // if rng is 0, then min and max are both 0 so we just leave the scores as is
-    if rng != 0.0 {
+    // A zero denominator means every non-null score is already zero.
+    if denominator != 0.0 {
         let tmp = div(
             &sub(&scores, &Float32Array::new_scalar(min))?,
-            &Float32Array::new_scalar(rng),
+            &Float32Array::new_scalar(denominator),
         )?;
         scores = downcast_array(&tmp);
     }
@@ -505,6 +511,46 @@ mod test {
             scores.iter().map(|e| e.unwrap()).collect::<Vec<_>>(),
             vec![0.0, 0.0, 0.0, 0.0, 0.0]
         );
+    }
+
+    #[test]
+    fn test_normalize_scores_close_distances() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            DIST_COL,
+            DataType::Float32,
+            false,
+        )]));
+        let cases = [
+            ([-5.0, -4.99995], (5.0 - 4.99995) / 5.0),
+            ([-5e-5, 0.0], 1.0),
+            ([-2e-8, -1e-8], 0.5),
+            ([-2e-8, 1e-8], 1.0),
+            ([-5.0, -5.0], 0.0),
+        ];
+
+        for (input, normalized_max) in cases {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Float32Array::from_iter_values(input))],
+            )
+            .unwrap();
+
+            let result = normalize_scores(batch.clone(), DIST_COL, None).unwrap();
+            let scores: Float32Array = downcast_array(result.column(0));
+            assert_eq!(
+                scores.values().as_ref(),
+                &[0.0, normalized_max],
+                "{input:?}"
+            );
+
+            let result = normalize_scores(batch, DIST_COL, Some(true)).unwrap();
+            let scores: Float32Array = downcast_array(result.column(0));
+            assert_eq!(
+                scores.values().as_ref(),
+                &[1.0, 1.0 - normalized_max],
+                "{input:?}"
+            );
+        }
     }
 
     #[test]
