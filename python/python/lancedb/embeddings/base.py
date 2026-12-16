@@ -377,9 +377,7 @@ class EmbeddingFunction(BaseModel, ABC):
         if bounds is None:
             embeddings = list(compute(*args, **kwargs))
             if (
-                isinstance(
-                    inputs, (pa.Array, pa.ChunkedArray, list, tuple, np.ndarray)
-                )
+                isinstance(inputs, (pa.Array, pa.ChunkedArray, list, tuple, np.ndarray))
                 and not (isinstance(inputs, np.ndarray) and inputs.ndim == 0)
                 and len(embeddings) != len(inputs)
             ):

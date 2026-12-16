@@ -260,9 +260,7 @@ def test_wrong_number_of_embeddings_is_an_error():
 @pytest.mark.parametrize(
     ("batch_size", "by_keyword"), [(None, False), (None, True), (3, False)]
 )
-def test_wrong_number_of_embeddings_is_an_error_without_slicing(
-    batch_size, by_keyword
-):
+def test_wrong_number_of_embeddings_is_an_error_without_slicing(batch_size, by_keyword):
     class Short(TextEmbeddingFunction):
         def ndims(self):
             return 1
