@@ -551,7 +551,7 @@ def _maybe_add_fts_error_note(
 ) -> None:
     message = str(exception)
     if language is not None and "not support the requested language" in message:
-        supported_langs = ", ".join(lang_mapping.values())
+        supported_langs = ", ".join(dict.fromkeys(lang_mapping.values()))
         _add_unique_note(exception, f"Supported languages: {supported_langs}")
         return
 
