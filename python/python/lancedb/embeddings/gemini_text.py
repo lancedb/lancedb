@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
-import os
+from collections.abc import Sequence
 from functools import cached_property
+import os
 from typing import List, Optional, Union
 
 import numpy as np
@@ -170,7 +171,33 @@ class GeminiText(TextEmbeddingFunction):
                 contents=chunk,
                 config=config,
             )
-            embeddings.extend([np.array(e.values) for e in response.embeddings])
+            chunk_embeddings = getattr(response, "embeddings", None)
+            if chunk_embeddings is None:
+                chunk_embeddings = []
+            elif not isinstance(chunk_embeddings, Sequence) or isinstance(
+                chunk_embeddings, (str, bytes)
+            ):
+                raise ValueError(
+                    f"Gemini returned invalid embeddings payload for {len(chunk)} texts"
+                )
+            if len(chunk_embeddings) != len(chunk):
+                raise ValueError(
+                    f"Gemini returned {len(chunk_embeddings)} embeddings for "
+                    f"{len(chunk)} texts"
+                )
+            chunk_vectors = []
+            for offset, embedding in enumerate(chunk_embeddings):
+                values = (
+                    None if embedding is None else getattr(embedding, "values", None)
+                )
+                vector = None if values is None else np.array(values)
+                if vector is None or vector.size == 0:
+                    raise ValueError(
+                        "Gemini returned missing embedding values at index "
+                        f"{valid_indices[i + offset]}"
+                    )
+                chunk_vectors.append(vector)
+            embeddings.extend(chunk_vectors)
 
         if (
             self.normalize
@@ -179,11 +206,6 @@ class GeminiText(TextEmbeddingFunction):
         ):
             embeddings = [self._l2_normalize(e) for e in embeddings]
 
-        if len(embeddings) != len(valid_indices):
-            raise ValueError(
-                f"Gemini returned {len(embeddings)} embeddings for "
-                f"{len(valid_indices)} texts"
-            )
         results: List[Union[np.ndarray, None]] = [None] * len(texts)
         for idx, embedding in zip(valid_indices, embeddings):
             results[idx] = embedding
