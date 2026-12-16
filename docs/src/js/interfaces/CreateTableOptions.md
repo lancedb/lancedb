@@ -117,7 +117,10 @@ The schema of the new table.
 
 If the data is an Arrow table, its columns keep the types they have there,
 also if this schema declares others.  Build the Arrow columns with the types
-you want to store.  Arrays of records are converted to this schema.
+you want to store.  Arrays of records are converted to this schema: a
+field that no record sets is null, and a struct that a record leaves out
+gets null children.  Pass `null` for an optional struct whose children
+are not nullable.
 
 ***
 
