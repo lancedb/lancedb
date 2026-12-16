@@ -35,7 +35,12 @@ from ._lancedb import RTEWriteSpec
 from ._lancedb import tokenize as _tokenize
 from .common import URI, sanitize_uri
 from urllib.parse import urlparse
-from .db import AsyncConnection, DBConnection, LanceDBConnection
+from .db import (
+    AsyncConnection,
+    DBConnection,
+    LanceDBConnection,
+    _normalize_local_uri,
+)
 from .remote import ClientConfig
 from .remote.db import RemoteDBConnection
 from .expr import Expr, col, lit, func
@@ -675,7 +680,7 @@ async def connect_async(
 
     return AsyncConnection(
         await lancedb_connect(
-            sanitize_uri(uri),
+            sanitize_uri(_normalize_local_uri(uri)),
             api_key,
             region,
             host_override,

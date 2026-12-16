@@ -1898,6 +1898,29 @@ class DBConnection(EnforceOverrides):
         )
 
 
+def _normalize_local_uri(uri: URI) -> URI:
+    """Normalize local filesystem paths and explicit ``file:`` URIs."""
+    is_local = isinstance(uri, Path) or get_uri_scheme(uri) == "file"
+    if not is_local:
+        return uri
+
+    if isinstance(uri, str):
+        # Decode only explicit URIs; '%' in a plain filesystem path is literal.
+        # file:///path becomes file:/path after URL normalization
+        if uri.startswith("file://"):
+            uri = url2pathname(uri[7:])
+        elif uri.startswith("file:/"):
+            uri = url2pathname(uri[5:])
+
+        if sys.platform == "win32":
+            # On Windows, a path like /C:/path should become C:/path
+            if len(uri) >= 3 and uri[0] == "/" and uri[2] == ":":
+                uri = uri[1:]
+
+        uri = Path(uri)
+    return uri.expanduser().absolute()
+
+
 class LanceDBConnection(DBConnection):
     """
     A connection to a LanceDB database.
@@ -1964,26 +1987,9 @@ class LanceDBConnection(DBConnection):
             self._cached_namespace_client = None
             return
 
-        if not isinstance(uri, Path):
-            scheme = get_uri_scheme(uri)
-        is_local = isinstance(uri, Path) or scheme == "file"
-        if is_local:
-            if isinstance(uri, str):
-                # Decode only explicit URIs; '%' in a plain filesystem path is literal.
-                # file:///path becomes file:/path after URL normalization
-                if uri.startswith("file://"):
-                    uri = url2pathname(uri[7:])
-                elif uri.startswith("file:/"):
-                    uri = url2pathname(uri[5:])
-
-                if sys.platform == "win32":
-                    # On Windows, a path like /C:/path should become C:/path
-                    if len(uri) >= 3 and uri[0] == "/" and uri[2] == ":":
-                        uri = uri[1:]
-
-                uri = Path(uri)
-            uri = uri.expanduser().absolute()
-            Path(uri).mkdir(parents=True, exist_ok=True)
+        uri = _normalize_local_uri(uri)
+        if isinstance(uri, Path):
+            uri.mkdir(parents=True, exist_ok=True)
 
         if read_consistency_interval is not None:
             read_consistency_interval_secs = read_consistency_interval.total_seconds()
