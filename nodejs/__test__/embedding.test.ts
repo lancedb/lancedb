@@ -1109,16 +1109,20 @@ describe("embedding functions", () => {
     const rowsFromRecords = (await fromRecords.query().toArray()) as any[];
     expect(Array.from(rowsFromRecords[0].vector)).toEqual([1, 2, 3]);
 
-    const emptyArrow = new Table(schema);
+    const customSchema = new Schema(
+      schema.fields,
+      new Map([["custom", "keep-me"]]),
+    );
+    const emptyArrow = new Table(customSchema);
     const fromArrow = await db.createTable("empty_arrow", emptyArrow, {
       embeddingFunction: {
         function: func,
         sourceColumn: "text",
       },
     });
-    expect(
-      (await fromArrow.schema()).metadata.get("embedding_functions"),
-    ).toBeDefined();
+    const fromArrowSchema = await fromArrow.schema();
+    expect(fromArrowSchema.metadata.get("embedding_functions")).toBeDefined();
+    expect(fromArrowSchema.metadata.get("custom")).toBe("keep-me");
     await fromArrow.add([{ text: "hello arrow" }]);
     // biome-ignore lint/suspicious/noExplicitAny: test
     const rowsFromArrow = (await fromArrow.query().toArray()) as any[];
