@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import threading
 from types import SimpleNamespace
 from typing import Any, Iterator, Optional, cast
 
@@ -145,6 +146,7 @@ def _make_real_reader_table(
     use_c_stream: bool = False,
     error_on_batch_index: Optional[int] = None,
     batch_error: Optional[BaseException] = None,
+    release_tail: Optional[threading.Event] = None,
 ) -> tuple[Any, list[dict[str, int]]]:
     reader_states: list[dict[str, int]] = []
 
@@ -177,6 +179,10 @@ def _make_real_reader_table(
                         ):
                             raise batch_error
                         yield batch
+                        if idx == 0 and release_tail is not None:
+                            # Hold the background prefetch thread after batch 0 so
+                            # callers can deterministically observe open state.
+                            release_tail.wait()
                 finally:
                     state["close_calls"] += 1
 
@@ -310,18 +316,27 @@ def test_to_reader_limit_with_expression_closes_source_reader_immediately():
 @pytest.mark.parametrize("use_c_stream", [False, True])
 def test_to_reader_expression_streams_lazily_without_premature_close(use_c_stream):
     schema, batches = _sample_data()
-    table, states = _make_real_reader_table(schema, batches, use_c_stream=use_c_stream)
+    release_tail = threading.Event()
+    table, states = _make_real_reader_table(
+        schema, batches, use_c_stream=use_c_stream, release_tail=release_tail
+    )
     scanner = PyarrowScannerAdapter(table, filter=pc.field("x") > 0)
 
-    reader = scanner.to_reader()
-    assert len(states) == 1
-    assert states[0]["close_calls"] == 0
-
+    reader = None
     collected: list[Any] = []
-    for batch in reader:
-        collected.extend(batch["x"].to_pylist())
+    try:
+        reader = scanner.to_reader()
+        assert len(states) == 1
+        assert states[0]["close_calls"] == 0
 
-    reader.close()
+        release_tail.set()
+        for batch in reader:
+            collected.extend(batch["x"].to_pylist())
+    finally:
+        release_tail.set()
+        if reader is not None:
+            reader.close()
+
     assert collected == [1, 2, 3, 4]
     assert states[0]["close_calls"] == 1
 
@@ -351,15 +366,26 @@ def test_to_reader_expression_c_stream_consumer_closes_real_source_reader(
     use_c_stream,
 ):
     schema, batches = _sample_data()
-    table, states = _make_real_reader_table(schema, batches, use_c_stream=use_c_stream)
+    release_tail = threading.Event()
+    table, states = _make_real_reader_table(
+        schema, batches, use_c_stream=use_c_stream, release_tail=release_tail
+    )
     scanner = PyarrowScannerAdapter(table, filter=pc.field("x") > 1)
 
-    reader = scanner.to_reader()
-    assert states[0]["close_calls"] == 0
-    with pa.RecordBatchReader.from_stream(reader) as stream_reader:
-        out = stream_reader.read_all()
+    reader = None
+    try:
+        reader = scanner.to_reader()
+        assert len(states) == 1
+        assert states[0]["close_calls"] == 0
 
-    reader.close()
+        release_tail.set()
+        with pa.RecordBatchReader.from_stream(reader) as stream_reader:
+            out = stream_reader.read_all()
+    finally:
+        release_tail.set()
+        if reader is not None:
+            reader.close()
+
     assert out["x"].to_pylist() == [2, 3, 4]
     assert states[0]["close_calls"] == 1
 
