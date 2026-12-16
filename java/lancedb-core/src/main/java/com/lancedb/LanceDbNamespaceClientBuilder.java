@@ -96,24 +96,34 @@ public class LanceDbNamespaceClientBuilder {
 
   /**
    * Set a custom endpoint URL (optional). When set, this overrides the default LanceDB Cloud URL
-   * construction. Use this for LanceDB Enterprise deployments.
+   * construction. Use this for LanceDB Enterprise deployments. Passing {@code null} clears any
+   * previously set endpoint.
    *
-   * @param endpoint The complete base URL for your LanceDB Enterprise deployment
+   * @param endpoint The complete base URL for your LanceDB Enterprise deployment, or {@code null}
+   *     to clear
    * @return This builder
+   * @throws IllegalArgumentException if {@code endpoint} is non-null and empty or whitespace-only
    */
   public LanceDbNamespaceClientBuilder endpoint(String endpoint) {
+    if (endpoint != null && endpoint.trim().isEmpty()) {
+      throw new IllegalArgumentException("Endpoint cannot be empty");
+    }
     this.endpoint = Optional.ofNullable(endpoint);
     return this;
   }
 
   /**
    * Set the region for LanceDB Cloud (optional). Defaults to "us-east-1" if not specified. This is
-   * ignored when endpoint is set.
+   * ignored when endpoint is set. Passing {@code null} clears any previously set region.
    *
-   * @param region The AWS region (e.g., "us-east-1", "eu-west-1")
+   * @param region The AWS region (e.g., "us-east-1", "eu-west-1"), or {@code null} to clear
    * @return This builder
+   * @throws IllegalArgumentException if {@code region} is non-null and empty or whitespace-only
    */
   public LanceDbNamespaceClientBuilder region(String region) {
+    if (region != null && region.trim().isEmpty()) {
+      throw new IllegalArgumentException("Region cannot be empty");
+    }
     this.region = Optional.ofNullable(region);
     return this;
   }
@@ -124,8 +134,16 @@ public class LanceDbNamespaceClientBuilder {
    * @param key The configuration key
    * @param value The configuration value
    * @return This builder
+   * @throws IllegalArgumentException if {@code key} is null, empty, or whitespace-only, or if
+   *     {@code value} is null
    */
   public LanceDbNamespaceClientBuilder config(String key, String value) {
+    if (key == null || key.trim().isEmpty()) {
+      throw new IllegalArgumentException("Config key cannot be null or empty");
+    }
+    if (value == null) {
+      throw new IllegalArgumentException("Config value cannot be null");
+    }
     this.additionalConfig.put(key, value);
     return this;
   }
@@ -191,7 +209,7 @@ public class LanceDbNamespaceClientBuilder {
   }
 
   /** The custom endpoint when set, else the LanceDB Cloud URL for this database and region. */
-  private String resolveUri() {
+  String resolveUri() {
     if (endpoint.isPresent()) {
       return endpoint.get();
     }
