@@ -107,11 +107,17 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         if device == "mps" and dtype == "bfloat16":
             dtype = "float32"  # Avoid NaNs on MPS
 
+        load_model = self._load_model
+        if self.quantization_config is not None:
+            # BitsAndBytesConfig is mutable and unhashable. Load it without
+            # using it as an lru_cache key; keep caching unquantized models.
+            load_model = self._load_model.__wrapped__
+
         (
             self._model,
             self._processor,
             self._token_pooler,
-        ) = self._load_model(
+        ) = load_model(
             self.model_name,
             dtype,
             device,
@@ -178,6 +184,12 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         if model_class is None:
             raise ValueError(f"Unsupported model: {model_name}")
 
+        model_kwargs = {}
+        if quantization_config is not None:
+            # Place quantized weights while loading; casting them afterwards
+            # is not supported by Transformers' bitsandbytes integration.
+            model_kwargs["device_map"] = {"": device}
+
         model = model_class.from_pretrained(
             model_name,
             torch_dtype=torch_dtype,
@@ -188,9 +200,11 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             if is_flash_attn_2_available()
             else None,
             low_cpu_mem_usage=True,
+            **model_kwargs,
         ).eval()
-        model = model.to(device)
-        model = model.to(torch_dtype)  # Force cast after moving to device
+        if quantization_config is None:
+            model = model.to(device)
+            model = model.to(torch_dtype)  # Force cast after moving to device
         processor = processor_class.from_pretrained(model_name)
 
         token_pooler = None
