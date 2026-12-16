@@ -2056,6 +2056,56 @@ def test_query_builder_with_prefilter(table):
     assert all(df["vector"].values[0] == [3, 4])
 
 
+def test_where_keeps_postfilter_when_prefilter_omitted(table):
+    # A later where() that does not name prefilter must not switch an earlier
+    # prefilter=False back to a prefilter, on any query builder.
+    def vector_query():
+        return LanceVectorQueryBuilder(table, [0, 0], "vector")
+
+    def fts_query():
+        return LanceFtsQueryBuilder(table, "dog")
+
+    def hybrid_query():
+        builder = LanceHybridQueryBuilder(table, None, "vector").vector([0, 0])
+        return builder.text("dog")
+
+    for make in (vector_query, fts_query, hybrid_query):
+        query = make().where("id > 0", prefilter=False).where("id < 9")
+        assert query._postfilter is True, make.__name__
+        query = make().where("id > 0", prefilter=False).where("id < 9", prefilter=True)
+        assert query._postfilter is False, make.__name__
+        assert make().where("id > 0")._postfilter is None, make.__name__
+
+
+def test_fts_where_keeps_postfilter_results(tmp_path):
+    db = lancedb.connect(tmp_path)
+    # Longer texts score lower, so ids 0 to 4 are the top five matches for "dog".
+    table = db.create_table(
+        "docs", [{"id": i, "text": "dog " + "cat " * i} for i in range(20)]
+    )
+    table.create_index("text", config=FTS())
+
+    def search():
+        return table.search("dog", query_type="fts").limit(5)
+
+    filters = search().where("id >= 3", prefilter=False).where("id < 18")
+    assert sorted(row["id"] for row in filters.to_list()) == [3, 4]
+    filters = search().where("id >= 3").where("id < 18")
+    assert sorted(row["id"] for row in filters.to_list()) == [3, 4, 5, 6, 7]
+
+
+def test_hybrid_where_keeps_postfilter_for_vector_leg(table):
+    query = (
+        LanceHybridQueryBuilder(table, None, "vector")
+        .vector([0, 0])
+        .text("dog")
+        .where("id > 0", prefilter=False)
+        .where("id < 9")
+    )
+    query._create_query_builders()
+    assert query._vector_query.to_query_object().postfilter is True
+
+
 def test_vector_search_metric_mismatch_falls_back_unless_fast_search(tmp_path):
     db = lancedb.connect(tmp_path)
     # Query [1, 0, 0, 0]. Id 0 is nearest by L2, id 1 by cosine.
