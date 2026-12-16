@@ -491,6 +491,12 @@ class Permutations:
             raise TypeError(f"Invalid split name or index: {name}")
 
 
+def _arrow2polars(batch: pa.RecordBatch) -> "pl.DataFrame":
+    import polars as pl
+
+    return pl.from_arrow(batch)
+
+
 class Transforms:
     """
     Namespace for common transformation functions
@@ -517,10 +523,10 @@ class Transforms:
         return batch.to_pandas()
 
     @staticmethod
-    def arrow2polars(batch: pa.RecordBatch) -> "pl.DataFrame":
-        import polars as pl
+    def arrow2polars() -> Callable[[pa.RecordBatch], "pl.DataFrame"]:
+        import polars  # noqa: F401
 
-        return pl.from_arrow(batch)
+        return _arrow2polars
 
 
 # HuggingFace uses 10 which is pretty small
@@ -1521,9 +1527,7 @@ class Permutation:
         elif format == "torch_col":
             return self.with_transform(batch_to_tensor)
         elif format == "polars":
-            import polars  # noqa: F401
-
-            return self.with_transform(Transforms.arrow2polars)
+            return self.with_transform(Transforms.arrow2polars())
         else:
             raise ValueError(f"Invalid format: {format}")
 
