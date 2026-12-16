@@ -9,6 +9,7 @@ from typing import List, Optional, Dict, Union
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
+from .utils import MissingApiKeyError, MissingEmbeddingConfigError
 
 import numpy as np
 
@@ -167,7 +168,7 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
             else _non_blank(os.environ.get("WATSONX_API_KEY"))
         )
         if not api_key:
-            raise ValueError(
+            raise MissingApiKeyError(
                 "WATSONX_API_KEY not set. Either set it in your environment or "
                 "pass it as `api_key` argument to WatsonxEmbeddings."
             )
@@ -191,7 +192,7 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
         if project_id and space_id:
             raise ValueError("Provide either `project_id` or `space_id`, not both.")
         if not project_id and not space_id:
-            raise ValueError(
+            raise MissingEmbeddingConfigError(
                 "Either WATSONX_PROJECT_ID or WATSONX_SPACE_ID must be set. "
                 "Pass one as an argument to WatsonxEmbeddings or set the "
                 "corresponding environment variable."
