@@ -2836,3 +2836,105 @@ def test_cross_encoder_requires_one_finite_score_per_document(
     else:
         with pytest.raises(ValueError, match=message):
             reranker.rerank_vector("query", candidates)
+
+
+class _IdDescendingReranker(Reranker):
+    """Ranks candidates by descending id and records how many it saw."""
+
+    def __init__(self):
+        super().__init__()
+        self.seen = []
+
+    def _rerank(self, results: pa.Table) -> pa.Table:
+        self.seen.append(results.num_rows)
+        results = results.sort_by([("id", "descending")])
+        return results.append_column(
+            "_relevance_score", pc.cast(results["id"], pa.float32())
+        )
+
+    def rerank_hybrid(self, query, vector_results, fts_results):
+        raise NotImplementedError
+
+    def rerank_vector(self, query: str, vector_results: pa.Table) -> pa.Table:
+        return self._rerank(vector_results)
+
+    def rerank_fts(self, query: str, fts_results: pa.Table) -> pa.Table:
+        return self._rerank(fts_results)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("query_type", ["vector", "fts"])
+async def test_single_mode_rerank_applies_offset_after_rerank(
+    tmp_path, asynchronous, query_type
+):
+    # Retrieval ranks rows by id (nearest vector, most matching terms first);
+    # the reranker reverses that order.
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "docs",
+        [
+            {"id": i, "text": " ".join(["apple"] * (10 - i)), "vector": [i, 0.0]}
+            for i in range(10)
+        ],
+    )
+    table.create_index("text", config=FTS())
+    if asynchronous:
+        table = await (await lancedb.connect_async(tmp_path)).open_table("docs")
+
+    def build(limit=None, offset=None):
+        reranker = _IdDescendingReranker()
+        if asynchronous and query_type == "vector":
+            query = table.query().nearest_to([0.0, 0.0])
+        elif asynchronous:
+            query = table.query().nearest_to_text("apple")
+        elif query_type == "vector":
+            query = table.search([0.0, 0.0])
+        else:
+            query = table.search("apple", query_type="fts")
+        query = query.select(["id"])
+        if limit is not None:
+            query = query.limit(limit)
+        if offset is not None:
+            query = query.offset(offset)
+        if query_type == "vector":
+            query = query.rerank(reranker, query_string="apple")
+        else:
+            query = query.rerank(reranker)
+        return query, reranker
+
+    async def ids(query, method="to_arrow"):
+        result = getattr(query, method)()
+        if asynchronous:
+            result = await result
+        if method == "to_pandas":
+            return result["id"].tolist()
+        if method == "to_batches":
+            batches = await result.read_all() if asynchronous else list(result)
+            result = pa.Table.from_batches(batches)
+        return result["id"].to_pylist()
+
+    full, _ = build(limit=6)
+    assert await ids(full) == [5, 4, 3, 2, 1, 0]
+
+    # The reranker sees the skipped rows, and the page comes from its order.
+    page, reranker = build(limit=3, offset=3)
+    for method in ["to_arrow", "to_batches", "to_pandas", "to_arrow"]:
+        assert await ids(page, method) == [2, 1, 0], method
+    assert reranker.seen == [6, 6, 6, 6]
+    request = page.to_query_object()
+    assert (request.limit, request.offset) == (3, 3)
+
+    # Without a limit, the default of 10 rows applies before the offset.
+    default_limit, reranker = build(offset=2)
+    assert await ids(default_limit) == [7, 6, 5, 4, 3, 2, 1, 0]
+    assert reranker.seen == [10]
+
+    # Without an offset the scan is unchanged.
+    first_page, reranker = build(limit=3, offset=0)
+    assert await ids(first_page) == [2, 1, 0]
+    assert reranker.seen == [3]
+
+    if asynchronous:
+        empty, reranker = build(limit=0, offset=3)
+        assert await ids(empty) == []

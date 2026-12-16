@@ -943,6 +943,44 @@ def _hybrid_sub_query_limit(
     return window
 
 
+# Number of rows a vector or full-text search returns when no limit was set on
+# it (`DEFAULT_TOP_K` in the Rust query builder).
+_DEFAULT_SEARCH_LIMIT = 10
+
+
+def _single_search_rerank_page(
+    limit: Optional[int], offset: Optional[int]
+) -> Optional[slice]:
+    """Rows to keep after reranking, as Rust's prepare_single_search_rerank_candidates.
+
+    None leaves the scan unchanged (no offset, or ``limit == 0``).
+    """
+    if limit is None:
+        limit = _DEFAULT_SEARCH_LIMIT
+    if not offset or limit == 0:
+        return None
+    return slice(offset, min(limit + offset, _U32_MAX))
+
+
+def _reranked_page(results: pa.Table, page: Optional[slice]) -> pa.Table:
+    if page is None:
+        return results
+    return results.slice(page.start, page.stop - page.start)
+
+
+def _prepare_single_search_rerank_candidates(
+    query: "Query", reranker: Optional[Reranker]
+) -> Optional[slice]:
+    """Widen ``query``, built for one execution, to the rerank candidates."""
+    if reranker is None:
+        return None
+    page = _single_search_rerank_page(query.limit, query.offset)
+    if page is not None:
+        query.limit = page.stop
+        query.offset = None
+    return page
+
+
 @runtime_checkable
 class _LanceScanner(Protocol):
     projected_schema: pa.Schema | None
@@ -4456,14 +4494,15 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             )
 
         self._ensure_fragment_constraints_supported("to_arrow()")
-        results = self._execute_arrow_prepared(
-            self._query_for_scan(blob_sources, schema), timeout=timeout
-        )
+        query = self._query_for_scan(blob_sources, schema)
+        page = _prepare_single_search_rerank_candidates(query, self._reranker)
+        results = self._execute_arrow_prepared(query, timeout=timeout)
         if self._reranker is not None:
             source = results
             results = self._reranker.rerank_vector(self._str_query, results)
             check_reranker_result(results)
             results = _merge_query_snapshot(results, source)
+            results = _reranked_page(results, page)
         return self._finalize_blob_query_table(
             results,
             blob_mode=blob_mode,
@@ -4573,6 +4612,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         schema: Optional[pa.Schema],
     ) -> pa.RecordBatchReader:
         query = self._query_for_scan(blob_sources, schema)
+        page = _prepare_single_search_rerank_candidates(query, self._reranker)
         result_set = self._execute_query_prepared(
             query, batch_size=batch_size, timeout=timeout
         )
@@ -4581,6 +4621,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             result_set = self._reranker.rerank_vector(self._str_query, rs_table)
             check_reranker_result(result_set)
             result_set = _merge_query_snapshot(result_set, rs_table)
+            result_set = _reranked_page(result_set, page)
             result_set = result_set.to_reader(max_chunksize=batch_size or None)
 
         return self._batches_in_mode(result_set, blob_mode, blob_sources, schema)
@@ -4955,6 +4996,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         schema: Optional[pa.Schema],
     ) -> pa.Table:
         query = self._query_for_scan(blob_sources, schema)
+        page = _prepare_single_search_rerank_candidates(query, self._reranker)
         if blob_mode == "lazy" or (
             schema is not None and not schema_has_blob_field(schema)
         ):
@@ -4966,6 +5008,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             results = self._reranker.rerank_fts(_fts_query_text(self._query), results)
             check_reranker_result(results)
             results = _merge_query_snapshot(results, source)
+            results = _reranked_page(results, page)
         return results
 
     def to_batches(
@@ -6972,7 +7015,7 @@ class AsyncQueryBase(object):
         self._ensure_fragment_constraints_supported("to_arrow()")
         if not self._blob_row_id_prepared:
             await self._maybe_add_blob_row_id(schema=schema)
-        reader = await self._inner.execute_to_reader(None, timeout)
+        reader = await self._execution_inner().execute_to_reader(None, timeout)
         return pa.Table.from_batches(reader, schema=reader.schema)
 
     def _execute_eager_sync(
@@ -6986,7 +7029,7 @@ class AsyncQueryBase(object):
         self._ensure_fragment_constraints_supported("to_arrow()")
         if not self._blob_row_id_prepared:
             self._maybe_add_blob_row_id_sync()
-        reader = self._inner.execute_to_reader_sync(None, timeout)
+        reader = self._execution_inner().execute_to_reader_sync(None, timeout)
         return pa.Table.from_batches(reader, schema=reader.schema)
 
     async def _execute_batches(
@@ -7021,10 +7064,16 @@ class AsyncQueryBase(object):
         if prepare_blob_row_id and not self._blob_row_id_prepared:
             await self._maybe_add_blob_row_id(schema=schema)
         return AsyncRecordBatchReader(
-            await self._inner.execute(
+            await self._execution_inner().execute(
                 max_batch_length=max_batch_length, timeout=timeout
             )
         )
+
+    def _execution_inner(
+        self,
+    ) -> Union[LanceQuery, LanceVectorQuery, LanceTakeQuery, LanceFTSQuery]:
+        """Return the native query that ``_execute_*`` runs."""
+        return self._inner
 
     async def output_schema(self) -> pa.Schema:
         """
@@ -8128,6 +8177,18 @@ class _AsyncRankedResultOrder(_RankedResultOrder):
         self._inner.ordered_results(ordered or self._reranker is not None)
         return self
 
+    def _rerank_page(self) -> Optional[slice]:
+        if self._reranker is None:
+            return None
+        return _single_search_rerank_page(*self._inner._limit_offset())
+
+    def _execution_inner(self) -> Union[LanceVectorQuery, LanceFTSQuery]:
+        page = self._rerank_page()
+        if page is None:
+            return self._inner
+        # Fetch the candidates with a copy, so the builder keeps its offset.
+        return self._inner._rerank_candidates(page.stop)
+
 
 class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
     """A query for full text search for LanceDB."""
@@ -8281,6 +8342,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
             source = results
             results = self._reranker.rerank_fts(self._reranker_query_text(), results)
             results = _merge_query_snapshot(results, source)
+            results = _reranked_page(results, self._rerank_page())
         return results
 
     def _execute_eager_sync(
@@ -8297,6 +8359,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
             source = results
             results = self._reranker.rerank_fts(self._reranker_query_text(), results)
             results = _merge_query_snapshot(results, source)
+            results = _reranked_page(results, self._rerank_page())
         return results
 
     async def _execute_batches(
@@ -8324,6 +8387,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
             source = results
             results = self._reranker.rerank_fts(self._reranker_query_text(), results)
             results = _merge_query_snapshot(results, source)
+            results = _reranked_page(results, self._rerank_page())
         return AsyncRecordBatchReader(results, max_batch_length=max_batch_length)
 
     async def _stream_batches(
@@ -8777,6 +8841,7 @@ class AsyncVectorQuery(
             source = results
             results = self._reranker.rerank_vector(self._query_string, results)
             results = _merge_query_snapshot(results, source)
+            results = _reranked_page(results, self._rerank_page())
         return results
 
     def _execute_eager_sync(
@@ -8793,6 +8858,7 @@ class AsyncVectorQuery(
             source = results
             results = self._reranker.rerank_vector(self._query_string, results)
             results = _merge_query_snapshot(results, source)
+            results = _reranked_page(results, self._rerank_page())
         return results
 
     async def _execute_batches(
@@ -8819,6 +8885,7 @@ class AsyncVectorQuery(
         source = results
         results = self._reranker.rerank_vector(self._query_string, results)
         results = _merge_query_snapshot(results, source)
+        results = _reranked_page(results, self._rerank_page())
         return AsyncRecordBatchReader(results, max_batch_length=max_batch_length)
 
 
