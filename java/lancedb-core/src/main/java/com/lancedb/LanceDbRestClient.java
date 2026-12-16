@@ -13,6 +13,7 @@
  */
 package com.lancedb;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.hc.client5.http.classic.methods.HttpPost;
@@ -38,7 +39,8 @@ import java.io.UncheckedIOException;
  * <p>Obtain one from {@link LanceDbNamespaceClientBuilder#buildRestClient()}.
  */
 public class LanceDbRestClient implements Closeable {
-  private static final ObjectMapper MAPPER = new ObjectMapper();
+  private static final ObjectMapper MAPPER =
+      new ObjectMapper().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
   private final String baseUri;
   private final String apiKey;

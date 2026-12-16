@@ -19,6 +19,7 @@ from lancedb.pydantic import (
     LanceModel,
     MultiVector,
     Vector,
+    model_to_dict,
     pydantic_to_schema,
 )
 from packaging.version import Version
@@ -131,6 +132,31 @@ def test_optional_structs():
         ]
     )
     assert schema == expect_schema
+
+
+def test_nested_root_models_use_their_root_type():
+    class Tags(pydantic.RootModel[list[str]]):
+        pass
+
+    class MaybeTags(pydantic.RootModel[Optional[list[str]]]):
+        pass
+
+    class TestModel(LanceModel):
+        tags: Tags
+        maybe_tags: MaybeTags
+
+    row = TestModel(tags=["news", "python"], maybe_tags=None)
+    schema = pydantic_to_schema(TestModel)
+
+    assert schema == pa.schema(
+        [
+            pa.field("tags", pa.list_(pa.utf8()), False),
+            pa.field("maybe_tags", pa.list_(pa.utf8()), True),
+        ]
+    )
+    assert pa.Table.from_pylist([model_to_dict(row)], schema=schema).to_pylist() == [
+        {"tags": ["news", "python"], "maybe_tags": None}
+    ]
 
 
 def test_optional_struct_list_py310():
