@@ -103,12 +103,23 @@ export class Scannable {
       if (iter === null) {
         iter = normalizeIterator(factory());
       }
-      const result = await iter.next();
-      if (result.done) {
+      try {
+        const result = await iter.next();
+        if (result.done) {
+          iter = null;
+          return null;
+        }
+        return await fromRecordBatchToStreamBuffer(result.value);
+      } catch (error) {
+        const active = iter;
         iter = null;
-        return null;
+        try {
+          await active?.return?.();
+        } catch {
+          // Preserve the original scan error if cleanup also fails.
+        }
+        throw error;
       }
-      return fromRecordBatchToStreamBuffer(result.value);
     };
 
     const schemaBuf = await fromTableToBuffer(makeEmptyTable(schema));
