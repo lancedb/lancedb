@@ -172,7 +172,10 @@ def test_storage_tiers_round_trip(tmp_path):
         (4, _marked(DEDICATED_MIN + 1, 44), 2),
     ]
     db = lancedb.connect(tmp_path)
-    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
+    schema = pa.schema(
+        [pa.field("id", pa.int64()), lancedb.blob("image")],
+        metadata={"lance.blob.managed": "false"},
+    )
     tbl = db.create_table(
         "tiers",
         data=[{"id": row_id, "image": payload} for row_id, payload, _kind in cases],

@@ -1475,6 +1475,19 @@ def test_query_builder(table):
     assert all(np.array(rs[0]["vector"]) == [1, 2])
 
 
+def test_query_builder_iteration(table):
+    query = table.search([0, 0]).limit(2).select(["id"])
+    assert isinstance(query, LanceVectorQueryBuilder)
+    assert [row["id"] for row in query] == [1, 2]
+    assert [row["id"] for row in query] == [row["id"] for row in query.to_list()]
+
+    scan = table.search().where("id = 2").select(["id"])
+    assert list(scan) == [{"id": 2}]
+
+    take = table.take_offsets([1]).select(["id"])
+    assert list(take) == [{"id": 2}]
+
+
 def test_query_multiple_vectors(table):
     results = table.search([np.array([1, 2]), np.array([4, 5])]).limit(1).to_list()
 

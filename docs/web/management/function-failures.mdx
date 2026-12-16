@@ -93,18 +93,16 @@ Upgrade the existing Function binding and choose which values to recompute:
 ```python Python
 upgrade_job = table.upgrade_column("embedding", version="2", recompute="failed")
 upgrade_job.wait()
-provenance = table.function_provenance("embedding")
-if not provenance.truncated:
-    print(provenance.records)
+provenance = table.function_provenance("embedding", row_ids=[7, 8])
+for record in provenance.records:
+    print(record.row_id, record.status, record.version)
 ```
 
 ```typescript TypeScript
 const upgradeJob = await table.upgradeColumn("embedding", { version: "2", recompute: "failed" });
 await upgradeJob.wait();
-const provenance = await table.functionProvenance("embedding");
-if (!provenance.truncated) {
-  console.log(provenance.records);
-}
+const provenance = await table.functionProvenance("embedding", { rowIds: [7n, 8n] });
+console.log(provenance.records);
 ```
 
 </CodeGroup>
@@ -112,9 +110,27 @@ if (!provenance.truncated) {
 The immutable target version must already exist for the same Function.
 `recompute="failed"` selects current failures; `"all"` recomputes all live rows;
 `"none"` changes the binding while preserving existing values. The default is
-`"all"`. New and changed inputs use the new version. Producing-version records
-identify successful values written by this workflow; older values without
-recorded provenance do not acquire an invented producing version.
+`"all"`. New and changed inputs use the new version.
+
+Use stable row IDs to identify who produced each stored value. Pass a table
+`version` to read a retained snapshot. The default is the table handle's read
+version. Each requested ID gets a result in request order. A `known` result
+identifies the Function object, manifest digest, Function version, job, source
+snapshot and published snapshot. A live row without recorded evidence returns
+`unknown`. An ID absent from the selected snapshot returns `row_not_found`.
+
+Omit IDs to inspect all live rows of a small table. Requests exceeding
+100,000 rows fail. On larger tables, request specific IDs in batches of up to
+100,000. Tables without stable row IDs cannot answer provenance queries.
+
+Updating an input leaves the stored output and its producer unchanged until
+refresh replaces that value. LanceDB rejects direct writes to computed outputs.
+Use LanceDB to modify these tables. Writes through lower-level storage APIs can
+bypass these checks and leave stale producer information.
+
+For a shallow clone, retain the source snapshot for as long as you need the
+clone. Its producer records depend on the source files, just like its data.
+If cleanup removes a required file, the lookup fails.
 
 Quarantine failures that need input repair, then explicitly include them when
 they are ready to retry:
@@ -173,11 +189,9 @@ async fn recover(table: &Table) -> lancedb::Result<()> {
         },
     ).await?;
     let provenance = table.function_provenance(
-        "embedding", FunctionProvenanceOptions::default(),
+        "embedding", FunctionProvenanceOptions { version: None, row_ids: Some(vec![7, 8]) },
     ).await?;
-    if !provenance.truncated {
-        println!("{:?}", provenance.records);
-    }
+    println!("{:?}", provenance.records);
     Ok(())
 }
 ```

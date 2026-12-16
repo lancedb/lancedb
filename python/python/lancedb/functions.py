@@ -1303,23 +1303,29 @@ class FunctionErrorGroup(_RemoteValue):
 
 
 class FunctionValueProvenance(_RemoteValue):
-    """The Function version and job that produced one stored value."""
+    """Stable row ID and status, with producer details for known values."""
 
-    column: str
-    job_id: str
-    function_name: str
-    function_version: str
-    row_id: Optional[_UInt64] = None
-    row_address: Optional[_UInt64] = None
-    source_version: _UInt64
-    published_version: _UInt64
+    row_id: _UInt64
+    status: Literal["known", "unknown", "row_not_found"]
+    object_id: Optional[str] = None
+    manifest_digest: Optional[str] = None
+    version: Optional[str] = None
+    job_id: Optional[str] = None
+    source_version: Optional[_UInt64] = None
+    published_version: Optional[_UInt64] = None
+
+    @field_validator("row_id", mode="before")
+    @classmethod
+    def _parse_decimal_row_id(cls, value: Any) -> Any:
+        if isinstance(value, str) and value.isascii() and value.isdecimal():
+            return int(value)
+        return value
 
 
 class FunctionProvenance(_RemoteValue):
-    """A bounded per-row producing-version listing for a table snapshot."""
+    """Complete answers for the selected rows at a table snapshot."""
 
     records: tuple[FunctionValueProvenance, ...]
-    truncated: bool = False
 
 
 class _FunctionErrors:

@@ -414,8 +414,11 @@ impl Database for LanceNamespaceDatabase {
                     .map_err(|e| Error::Schema {
                         message: e.to_string(),
                     })?;
+                    let request_schema = request.data.arrow_schema();
+                    let request_schema =
+                        super::inherit_managed_blob_policy(&request_schema, &table_schema);
                     let request_lance_schema = lance_core::datatypes::Schema::try_from(
-                        request.data.arrow_schema().as_ref(),
+                        request_schema.as_ref(),
                     )
                     .map_err(|e| Error::Schema {
                         message: e.to_string(),

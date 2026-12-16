@@ -2994,6 +2994,13 @@ class LanceQueryBuilder(ABC):
         validate_blob_mode(blob_mode)
         return _to_pylist(self._to_arrow_in_mode(timeout, blob_mode), parse_json)
 
+    def __iter__(self):
+        """Iterate over the query results as row dictionaries.
+
+        This is equivalent to iterating over :meth:`to_list`.
+        """
+        return iter(self.to_list())
+
     def _uses_builtin_to_arrow(self) -> bool:
         return (
             "to_arrow" not in self.__dict__
@@ -9535,6 +9542,13 @@ class BaseQueryBuilder(object):
         return LOOP.run(
             self._inner.to_list(timeout, blob_mode=blob_mode, parse_json=parse_json)
         )
+
+    def __iter__(self):
+        """Iterate over the query results as row dictionaries.
+
+        This is equivalent to iterating over :meth:`to_list`.
+        """
+        return iter(self.to_list())
 
     def to_pandas(
         self,
