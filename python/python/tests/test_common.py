@@ -121,24 +121,16 @@ def test_casts_empty_batch_with_nested_extension_and_union_types():
     union_type = pa.sparse_union(
         [pa.field("a", pa.int32()), pa.field("b", pa.string())]
     )
-    nested_ext = pa.list_(pa.uuid(), 2)
-    nested_json = pa.struct([("doc", pa.json_())])
-    target = pa.schema(
-        [
-            pa.field("id", pa.int32()),
-            pa.field("uids", nested_ext),
-            pa.field("meta", nested_json),
-            pa.field("u", union_type),
-        ]
-    )
-    source = pa.schema(
-        [
-            pa.field("id", pa.int64()),
-            pa.field("uids", nested_ext),
-            pa.field("meta", nested_json),
-            pa.field("u", union_type),
-        ]
-    )
+    extra_fields: list[pa.Field[Any]] = [pa.field("u", union_type)]
+    uuid_type = getattr(pa, "uuid", None)
+    if uuid_type is not None:
+        extra_fields.append(pa.field("uids", pa.list_(uuid_type(), 2)))
+    json_type = getattr(pa, "json_", None)
+    if json_type is not None:
+        extra_fields.append(pa.field("meta", pa.struct([("doc", json_type())])))
+
+    target = pa.schema([pa.field("id", pa.int32()), *extra_fields])
+    source = pa.schema([pa.field("id", pa.int64()), *extra_fields])
     empty = pa.record_batch(
         [pa.nulls(0, type=field.type) for field in source],
         schema=source,
