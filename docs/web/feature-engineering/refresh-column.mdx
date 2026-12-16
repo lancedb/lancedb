@@ -34,16 +34,16 @@ REFRESH COLUMN doubled ON my_table
 </CodeGroup>
 
 <Note>
-`table.refresh_column(...)` (sync) is also a local, blocking form, but it
+`table.refresh_column(...)` is the blocking form for LanceDB Embedded. It
 raises on an Enterprise connection -- use `refresh_column_async`, shown
 above, or the SQL form instead. See
 [Run a refresh on Enterprise](#async) below for what the returned job
 supports.
 </Note>
 
-The refresh commits ordinary table versions (the values, then a
-metadata-only record of the inputs they were computed from), so
-[versioning](/management/table#versioning) applies to it like any other write.
+Use one unfiltered refresh to backfill the entire column. You don't need to
+loop over row ranges. Each commit creates an ordinary
+[table version](/management/table#versioning).
 
 <Note>
 The SQL form is [`REFRESH COLUMN`](/sql/dml/refresh-column), with the same resource options.
@@ -653,8 +653,19 @@ release. TypeScript does not expose GPU class discovery; pass `gpuClass`
 and `totalGpuCount` in the `refreshColumnAsync` options.
 </Note>
 
-Completed Function outputs publish with their fragment by default. To opt into
-a row-count publication threshold, set `publication_interval_rows` in Python,
+### When Function results become visible {#publication}
+
+In Python, `job.progress()` can report both `rows_computed` (rows the Function
+has processed) and `rows_published` (rows committed to the table). A missing
+counter means the count is unknown.
+
+By default, Enterprise waits for a whole fragment to finish before publishing
+its results. To reduce the number of table versions, Enterprise can group
+several completed fragments into one later commit. `rows_computed` can grow
+while `rows_published` stays at zero, then several fragments can become
+visible together before the job finishes. A short job may publish only once.
+
+To opt into a row-count publication threshold, set `publication_interval_rows` in Python,
 `publicationIntervalRows` in TypeScript, or `publication_interval_rows()` in Rust:
 
 <CodeGroup>
@@ -693,6 +704,8 @@ whole-fragment publication.
 In TypeScript, the threshold must be a positive safe integer, at most
 `Number.MAX_SAFE_INTEGER`. This option requires a supporting LanceDB Enterprise
 server and Function outputs without Blob types; Blob inputs are allowed.
+
+### Filter rows and handle errors {#refresh-options}
 
 The job APIs also take the row filter and failure handling of the SQL
 `REFRESH COLUMN ... WHERE ... WITH (...)` form, so a refresh can be narrowed
@@ -747,19 +760,15 @@ and `total_gpu_count`; in particular, it rejects `total_cpu_millis` and
 
 ## When a refresh fails {#failures}
 
-What a failure keeps depends on where the refresh ran. The local, blocking
-`refresh_column` writes the column in one commit, so a failure leaves the
-column as it was. A refresh job in LanceDB Enterprise -- always
-`refresh_column_async` or `REFRESH COLUMN` there, never the blocking form --
-commits finished batches as it goes, so some values can remain after a
-failure.
+In LanceDB Embedded, the blocking `refresh_column` writes the column in one
+commit, so a failure leaves the column unchanged. In LanceDB Enterprise, a
+failed refresh keeps any results already published. A completed Function
+batch may still be waiting for [publication](#publication) when the job fails.
 
-Either way, recover by fixing the cause and refreshing again. The new refresh
-fills rows that are still empty or whose inputs changed, and normally skips
-values that were kept. That is not guaranteed: a refresh can recompute values
-that were already written (for example when the record of the inputs they
-were computed from was not saved), so do not count on a retry costing only the
-rows that did not complete.
+Fix the cause and run an unfiltered refresh again. It fills unassigned rows
+and recomputes values whose inputs changed. It can repeat unpublished work
+and even recompute published values if the job failed before recording their
+inputs. [Retrying with a filter](#partial) recomputes every matching live row.
 
 For a column filled by a [function](/management/function), the usual cause is
 the worker environment rather than the data. See
