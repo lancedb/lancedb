@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import concurrent.futures
+import numpy as np
 import pytest
 import time
 import threading
@@ -122,7 +123,17 @@ class TestOAuthProvider:
         assert provider._token_expires_at is None
 
     @pytest.mark.parametrize(
-        "buffer", [float("nan"), float("inf"), -float("inf"), -1, True, "5", 10**400]
+        "buffer",
+        [
+            float("nan"),
+            float("inf"),
+            -float("inf"),
+            -1,
+            True,
+            "5",
+            10**400,
+            np.timedelta64(1, "s"),
+        ],
     )
     def test_rejects_invalid_refresh_buffer(self, buffer):
         with pytest.raises(ValueError, match="refresh_buffer_seconds"):
@@ -136,7 +147,18 @@ class TestOAuthProvider:
 
     @pytest.mark.parametrize(
         "expires_in",
-        [float("nan"), float("inf"), True, "soon", "NaN", "-inf", [], 10**400],
+        [
+            float("nan"),
+            float("inf"),
+            True,
+            "soon",
+            "NaN",
+            "-inf",
+            [],
+            10**400,
+            np.timedelta64(1, "s"),
+            np.timedelta64(1_000_000_000, "ns"),
+        ],
     )
     def test_invalid_expiry_preserves_cached_token(self, mocker, expires_in):
         clock = mocker.patch(
@@ -181,7 +203,9 @@ class TestOAuthProvider:
         assert provider._current_token == "old"
         assert provider._token_expires_at == 120
 
-    @pytest.mark.parametrize("expires_in", [3599, "3599"])
+    @pytest.mark.parametrize(
+        "expires_in", [3599, 3599.0, "3599", np.int64(3599), np.float32(3599)]
+    )
     def test_get_headers_first_time(self, mocker, expires_in):
         """Test get_headers fetches token on first call."""
         mocker.patch("lancedb.remote.header._token_expiry_time", return_value=100)
@@ -189,7 +213,7 @@ class TestOAuthProvider:
         def fetcher():
             return {"access_token": "token123", "expires_in": expires_in}
 
-        provider = OAuthProvider(fetcher)
+        provider = OAuthProvider(fetcher, refresh_buffer_seconds=np.int64(300))
         headers = provider.get_headers()
 
         assert headers == {

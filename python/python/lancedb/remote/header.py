@@ -20,20 +20,26 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from typing import Dict, Optional, Callable, Any
 import math
+import numbers
 import time
 import threading
+
+import numpy as np
 
 
 def _as_finite_float(
     value: object, message: str, *, allow_string: bool = False
 ) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+    # NumPy registers timedelta64 as an integer, but it is not a plain number.
+    if isinstance(value, (bool, np.timedelta64)) or not isinstance(
+        value, (numbers.Real, str)
+    ):
         raise ValueError(message)
     if isinstance(value, str) and not allow_string:
         raise ValueError(message)
     try:
         numeric = float(value)
-    except (ValueError, OverflowError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError(message) from None
     if not math.isfinite(numeric):
         raise ValueError(message)
