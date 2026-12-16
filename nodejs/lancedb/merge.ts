@@ -164,13 +164,22 @@ export class MergeInsertBuilder {
     data: Data,
     execOptions?: Partial<WriteExecutionOptions>,
   ): Promise<MergeResult> {
+    const retries = execOptions?.retries;
+    const timeoutMs = execOptions?.timeoutMs;
+    const allowExternalBlobOutsideBases =
+      execOptions?.allowExternalBlobOutsideBases;
+
     if (
-      execOptions?.retries !== undefined &&
-      (!Number.isInteger(execOptions.retries) ||
-        execOptions.retries < 0 ||
-        execOptions.retries > 255)
+      retries !== undefined &&
+      (!Number.isInteger(retries) || retries < 0 || retries > 255)
     ) {
       throw new Error("retries must be an integer between 0 and 255");
+    }
+    if (
+      timeoutMs !== undefined &&
+      (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 0xffffffff)
+    ) {
+      throw new Error("timeoutMs must be an integer between 0 and 4294967295");
     }
     let schema: Schema;
     let schemaTrusted = false;
@@ -194,9 +203,9 @@ export class MergeInsertBuilder {
     );
     return await this.#native.execute(
       buffer,
-      execOptions?.retries,
-      execOptions?.timeoutMs,
-      execOptions?.allowExternalBlobOutsideBases,
+      retries,
+      timeoutMs,
+      allowExternalBlobOutsideBases,
     );
   }
 }
