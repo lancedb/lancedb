@@ -41,6 +41,7 @@ use crate::remote::{
     },
 };
 use crate::secrets::SecretInfo;
+use crate::table::read_params::CacheSizeOverrides;
 use crate::utils::{
     validate_namespace, validate_property_graph_reference, validate_secret_reference,
     validate_view_reference,
@@ -232,6 +233,7 @@ impl TableNamesBuilder {
 pub struct OpenTableBuilder {
     parent: Arc<dyn Database>,
     request: OpenTableRequest,
+    caches: CacheSizeOverrides,
     base_store_params: HashMap<String, ObjectStoreParams>,
     embedding_registry: Arc<dyn EmbeddingRegistry>,
     source_collect_threshold_bytes: usize,
@@ -244,6 +246,7 @@ impl std::fmt::Debug for OpenTableBuilder {
         f.debug_struct("OpenTableBuilder")
             .field("parent", &self.parent)
             .field("request", &self.request)
+            .field("caches", &self.caches)
             .field(
                 "base_store_params",
                 &self.base_store_params.keys().collect::<Vec<_>>(),
@@ -276,6 +279,7 @@ impl OpenTableBuilder {
                 namespace_client: None,
                 managed_versioning: None,
             },
+            caches: CacheSizeOverrides::default(),
             base_store_params: HashMap::new(),
             embedding_registry,
             source_collect_threshold_bytes:
@@ -313,6 +317,12 @@ impl OpenTableBuilder {
     /// If set, these will take precedence over any overlapping `OpenTableOptions` options
     pub fn lance_read_params(mut self, params: ReadParams) -> Self {
         self.request.lance_read_params = Some(params);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn cache_size_bytes(mut self, index: Option<usize>, metadata: Option<usize>) -> Self {
+        self.caches.merge(index, metadata);
         self
     }
 
@@ -508,7 +518,9 @@ impl OpenTableBuilder {
     }
 
     /// Open the table
-    pub async fn execute(self) -> Result<Table> {
+    pub async fn execute(mut self) -> Result<Table> {
+        self.caches
+            .apply(&mut self.request, self.parent.session().as_deref());
         // "main" is the default branch, so treat it as no branch.
         let branch = self.branch.filter(|b| b.as_str() != MAIN_BRANCH);
         let table = if branch.is_some() || self.version.is_some() {

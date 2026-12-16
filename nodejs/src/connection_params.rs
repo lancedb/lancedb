@@ -90,43 +90,30 @@ pub fn parse_write_options(
     Ok(Some(write_options))
 }
 
-fn parse_read_params(
+fn parse_read_cache_sizes(
     read_params: LanceReadParams,
-    index_cache_size: Option<u32>,
-) -> napi::Result<Option<lancedb::table::ReadParams>> {
-    if read_params.index_cache_size_bytes.is_none()
-        && read_params.metadata_cache_size_bytes.is_none()
-    {
-        return Ok(None);
-    }
-
-    let mut lance_params = lancedb::table::ReadParams::default();
-    if let Some(index_cache_size) = index_cache_size {
-        #[allow(deprecated)]
-        lance_params.index_cache_size(index_cache_size as usize);
-    }
-    if let Some(index_cache_size_bytes) = read_params.index_cache_size_bytes {
-        lance_params.index_cache_size_bytes(parse_safe_usize(
-            index_cache_size_bytes,
-            "readParams.indexCacheSizeBytes",
-            MAX_SAFE_INTEGER,
-            true,
-        )?);
-    }
-    if let Some(metadata_cache_size_bytes) = read_params.metadata_cache_size_bytes {
-        lance_params.metadata_cache_size_bytes(parse_safe_usize(
-            metadata_cache_size_bytes,
-            "readParams.metadataCacheSizeBytes",
-            MAX_SAFE_INTEGER,
-            true,
-        )?);
-    }
-    Ok(Some(lance_params))
+) -> napi::Result<(Option<usize>, Option<usize>)> {
+    let index = read_params
+        .index_cache_size_bytes
+        .map(|v| parse_safe_usize(v, "readParams.indexCacheSizeBytes", MAX_SAFE_INTEGER, true))
+        .transpose()?;
+    let metadata = read_params
+        .metadata_cache_size_bytes
+        .map(|v| {
+            parse_safe_usize(
+                v,
+                "readParams.metadataCacheSizeBytes",
+                MAX_SAFE_INTEGER,
+                true,
+            )
+        })
+        .transpose()?;
+    Ok((index, metadata))
 }
 
 /// Applies `read_params`, `index_cache_size`, `storage_options`, `base_store_params`,
 /// and `allow_external_blob_outside_bases` to an `OpenTableBuilder` in an order
-/// that preserves store options and blob policy when `lance_read_params` is set.
+/// that preserves store options and blob policy when explicit cache overrides are set.
 pub fn apply_open_table_params(
     mut builder: OpenTableBuilder,
     read_params: Option<LanceReadParams>,
@@ -135,14 +122,13 @@ pub fn apply_open_table_params(
     base_store_params: Option<HashMap<String, HashMap<String, String>>>,
     allow_external_blob_outside_bases: Option<bool>,
 ) -> napi::Result<OpenTableBuilder> {
-    if let Some(parsed_read_params) = read_params
-        .map(|params| parse_read_params(params, index_cache_size))
-        .transpose()?
-        .flatten()
-    {
-        builder = builder.lance_read_params(parsed_read_params);
-    } else if let Some(index_cache_size) = index_cache_size {
+    if let Some(index_cache_size) = index_cache_size {
         builder = builder.index_cache_size(index_cache_size);
+    }
+    if let Some((index, metadata)) = read_params.map(parse_read_cache_sizes).transpose()?
+        && (index.is_some() || metadata.is_some())
+    {
+        builder = builder.cache_size_bytes(index, metadata);
     }
 
     if let Some(storage_options) = storage_options {
