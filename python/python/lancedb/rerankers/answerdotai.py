@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import math
+import numbers
+import struct
 import pyarrow as pa
 from .base import Reranker
 from ..util import attempt_import_or_raise
@@ -14,6 +17,9 @@ class AnswerdotaiRerankers(Reranker):
     - https://github.com/AnswerDotAI/rerankers
 
     Rows with null values in ``column`` are omitted from the reranked results.
+    Reranking raises ``ValueError`` if the underlying AnswerDotAI reranker omits
+    a submitted document id or returns a missing, non-real, boolean, non-finite,
+    or float32-overflowing score.
 
 
     Parameters
@@ -68,7 +74,30 @@ class AnswerdotaiRerankers(Reranker):
         result = self.reranker.rank(query, docs, doc_ids=doc_ids)
 
         # get the scores of each document in the same order as the input
-        scores = [result.get_result_by_docid(i).score for i in doc_ids]
+        scores: list[float] = []
+        for i in doc_ids:
+            ranked = result.get_result_by_docid(i)
+            if ranked is None:
+                raise ValueError(
+                    f"Answerdotai reranker returned no result for document id {i}"
+                )
+            score = getattr(ranked, "score", None)
+            if isinstance(score, numbers.Real) and not isinstance(score, bool):
+                try:
+                    score_float = float(score)
+                    packed_float = struct.unpack("!f", struct.pack("!f", score_float))[
+                        0
+                    ]
+                except OverflowError:
+                    pass
+                else:
+                    if math.isfinite(packed_float):
+                        scores.append(score_float)
+                        continue
+            raise ValueError(
+                f"Answerdotai reranker returned invalid score {score!r} "
+                f"for document id {i}"
+            )
 
         # add the scores
         result_set = result_set.append_column(
@@ -94,14 +123,14 @@ class AnswerdotaiRerankers(Reranker):
 
     def rerank_vector(self, query: str, vector_results: pa.Table):
         vector_results = self._rerank(vector_results, query)
-        if self.score == "relevance":
+        if self.score == "relevance" and "_distance" in vector_results.column_names:
             vector_results = vector_results.drop_columns(["_distance"])
         vector_results = self._sort_by_relevance_score(vector_results)
         return vector_results
 
     def rerank_fts(self, query: str, fts_results: pa.Table):
         fts_results = self._rerank(fts_results, query)
-        if self.score == "relevance":
+        if self.score == "relevance" and "_score" in fts_results.column_names:
             fts_results = fts_results.drop_columns(["_score"])
         fts_results = self._sort_by_relevance_score(fts_results)
         return fts_results
