@@ -289,7 +289,10 @@ def test_local_schema_restores_blob_extensions(tmp_path, use_async, with_pylance
             b"lance-encoding:blob-inline-size-threshold": b"8192"
         }
         assert schema.field("id") == pa.field("id", pa.int64())
-        assert schema.metadata == {b"schema-key": b"schema-value"}
+        assert schema.metadata == {
+            b"schema-key": b"schema-value",
+            b"lance.blob.managed": b"true",
+        }
         """
     )
     result = subprocess.run(
@@ -4096,7 +4099,10 @@ def test_namespace_refresh_layers_caller_scoped_options(tmp_path):
 @pytest.mark.parametrize("use_namespace", [False, True])
 def test_create_table_initial_bases_exist_ok_reuses_authority(tmp_path, use_namespace):
     base_dir, clip, payload = _initial_base_payloads(tmp_path)
-    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("video")])
+    schema = pa.schema(
+        [pa.field("id", pa.int64()), lancedb.blob("video")],
+        metadata={"owner": "media"},
+    )
     videos = lancedb.blob_uri_array([clip.as_uri()], positions=[0], sizes=[6])
     rows = pa.RecordBatch.from_arrays(
         [pa.array([1], pa.int64()), videos], schema=schema
@@ -4124,6 +4130,22 @@ def test_create_table_initial_bases_exist_ok_reuses_authority(tmp_path, use_name
     hits = retried.search().with_row_id(True).to_arrow()
     assert hits["id"].to_pylist() == [1]
     assert retried.fetch_blobs("video", hits).to_pylist() == [payload[:6]]
+    assert retried.schema.metadata == {
+        b"owner": b"media",
+        b"lance.blob.managed": b"true",
+    }
+
+    for metadata in [
+        {b"owner": b"other"},
+        {b"owner": b"media", b"lance.blob.managed": b"false"},
+    ]:
+        with pytest.raises(ValueError, match="schema"):
+            db.create_table(
+                "videos",
+                schema=schema.with_metadata(metadata),
+                initial_bases=bases,
+                exist_ok=True,
+            )
 
     bad_schema = pa.schema([pa.field("different", pa.int64())])
     with pytest.raises(ValueError, match="schema"):
