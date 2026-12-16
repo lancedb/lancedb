@@ -145,17 +145,17 @@ class OAuthProvider(HeaderProvider):
             if self._needs_refresh():
                 token_data = self._token_fetcher()
 
-                self._current_token = token_data.get("access_token")
-                if not self._current_token:
+                access_token = token_data.get("access_token")
+                if not isinstance(access_token, str) or not access_token:
                     raise ValueError("Token fetcher did not return 'access_token'")
 
-                # Set expiration if provided
                 expires_in = token_data.get("expires_in")
-                if expires_in is not None:
-                    self._token_expires_at = _token_expiry_time() + expires_in
-                else:
-                    # Token doesn't expire or expiration unknown
-                    self._token_expires_at = None
+                self._token_expires_at = (
+                    _token_expiry_time() + expires_in
+                    if expires_in is not None
+                    else None
+                )
+                self._current_token = access_token
 
     def _needs_refresh(self) -> bool:
         """Check if token needs refresh."""
