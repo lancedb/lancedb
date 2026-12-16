@@ -517,13 +517,10 @@ class Transforms:
         return batch.to_pandas()
 
     @staticmethod
-    def arrow2polars() -> "pl.DataFrame":
+    def arrow2polars(batch: pa.RecordBatch) -> "pl.DataFrame":
         import polars as pl
 
-        def impl(batch: pa.RecordBatch) -> pl.DataFrame:
-            return pl.from_arrow(batch)
-
-        return impl
+        return pl.from_arrow(batch)
 
 
 # HuggingFace uses 10 which is pretty small
@@ -1524,7 +1521,9 @@ class Permutation:
         elif format == "torch_col":
             return self.with_transform(batch_to_tensor)
         elif format == "polars":
-            return self.with_transform(Transforms.arrow2polars())
+            import polars  # noqa: F401
+
+            return self.with_transform(Transforms.arrow2polars)
         else:
             raise ValueError(f"Invalid format: {format}")
 
