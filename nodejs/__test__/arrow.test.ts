@@ -32,7 +32,9 @@ import {
   fromBufferToRecordBatch,
   fromDataToBuffer,
   fromRecordBatchToBuffer,
+  fromRecordBatchToStreamBuffer,
   fromTableToBuffer,
+  fromTableToStreamBuffer,
   isIntoVector,
   isMultiVector,
   makeArrowTable,
@@ -2407,6 +2409,78 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
     it("converting from buffer returns null if buffer has no record batches", async function () {
       const result = await fromBufferToRecordBatch(Buffer.from([0x01, 0x02])); // bad data
       expect(result).toEqual(null);
+    });
+
+    it("sanitizes cross-copy tables and batches for stream and file buffers", async function () {
+      const table = arrow.tableFromArrays({
+        id: [1, 2],
+        text: ["alpha", "beta"],
+      });
+      const batch = table.batches[0];
+
+      const batchStream = await fromRecordBatchToStreamBuffer(
+        batch as Parameters<typeof fromRecordBatchToStreamBuffer>[0],
+      );
+      expect(
+        currentTableFromIPC(batchStream)
+          .toArray()
+          .map((row) => row.toJSON()),
+      ).toEqual([
+        { id: 1, text: "alpha" },
+        { id: 2, text: "beta" },
+      ]);
+
+      const tableStream = await fromTableToStreamBuffer(
+        table as Parameters<typeof fromTableToStreamBuffer>[0],
+      );
+      expect(
+        currentTableFromIPC(tableStream)
+          .toArray()
+          .map((row) => row.toJSON()),
+      ).toEqual([
+        { id: 1, text: "alpha" },
+        { id: 2, text: "beta" },
+      ]);
+
+      const tableBuf = await fromTableToBuffer(
+        table as Parameters<typeof fromTableToBuffer>[0],
+      );
+      expect(
+        currentTableFromIPC(tableBuf)
+          .toArray()
+          .map((row) => row.toJSON()),
+      ).toEqual([
+        { id: 1, text: "alpha" },
+        { id: 2, text: "beta" },
+      ]);
+    });
+
+    it("materializes sliced Utf8View batches in fromRecordBatchToBuffer", async function () {
+      const arrowWithViews = arrow as unknown as {
+        // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+        Utf8View?: new () => unknown;
+        vectorFromArray: (values: unknown[], type: unknown) => unknown;
+        tableFromArrays: (cols: Record<string, unknown>) => {
+          slice: (begin: number) => {
+            batches: Parameters<typeof fromRecordBatchToBuffer>[0][];
+          };
+        };
+      };
+      if (typeof arrowWithViews.Utf8View !== "function") {
+        return;
+      }
+      const longText = "a string longer than twelve inline bytes";
+      const table = arrowWithViews.tableFromArrays({
+        text: arrowWithViews.vectorFromArray(
+          ["prefix", longText, "tail"],
+          new arrowWithViews.Utf8View(),
+        ),
+      });
+      const slicedBatch = table.slice(1).batches[0];
+      const buffer = await fromRecordBatchToBuffer(slicedBatch);
+      const decoded = currentTableFromIPC(buffer);
+      expect(decoded.schema.fields[0].type.toString()).toBe("Utf8");
+      expect(decoded.getChild("text")?.toArray()).toEqual([longText, "tail"]);
     });
   });
 

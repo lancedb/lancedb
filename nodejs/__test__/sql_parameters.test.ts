@@ -4,6 +4,7 @@
 import { Int32, Table, tableFromIPC, vectorFromArray } from "../lancedb/arrow";
 import { toParameterBuffer } from "../lancedb/sql";
 import { LocalTable } from "../lancedb/table";
+import { arrow21 } from "./arrow_versions";
 
 describe("SQL parameter encoding", () => {
   test.each([false, true])(
@@ -95,6 +96,19 @@ describe("SQL parameter encoding", () => {
       const decoded = tableFromIPC(await toParameterBuffer(parameters));
       expect(decoded.schema.fields[0].type.toString()).toBe("Int32");
       expect(decoded.getChildAt(0)?.get(0)).toBe(42);
+    }
+  });
+
+  test("materializes sliced Utf8View Arrow parameters", async () => {
+    const longValue = "a parameter longer than twelve inline bytes";
+    const full = new arrow21.Table({
+      tag: arrow21.vectorFromArray(["skip", longValue], new arrow21.Utf8View()),
+    });
+    const sliced = full.slice(1, 2);
+    for (const parameters of [sliced, sliced.batches[0]]) {
+      const decoded = tableFromIPC(await toParameterBuffer(parameters));
+      expect(decoded.schema.fields[0].type.toString()).toBe("Utf8");
+      expect(decoded.getChildAt(0)?.get(0)).toBe(longValue);
     }
   });
 
