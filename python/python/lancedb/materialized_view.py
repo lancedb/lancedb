@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple, Union
 
 import json
+import re
 from dataclasses import dataclass
 
 from .background_loop import LOOP
@@ -76,16 +77,33 @@ def _definition_from_json(raw: str, name: str = "") -> MaterializedViewDefinitio
     return _definition_from_value(json.loads(raw), name)
 
 
-def _definition_from_value(value: dict, name: str) -> MaterializedViewDefinition:
-    fmt = value.get("format")
-    if fmt is not None:
+_LEGACY_IDENT_RE = re.compile(r"[a-z_][a-z0-9_]*", re.ASCII)
+
+
+def _definition_from_value(value: object, name: str) -> MaterializedViewDefinition:
+    if not isinstance(value, dict):
+        raise ValueError(
+            f"materialized view '{name}' has invalid definition: expected a JSON object"
+        )
+    if "format" in value:
+        fmt = value["format"]
         # A newer writer's layout is reported, never guessed at.
         if type(fmt) is not int or fmt > DEFINITION_FORMAT:
             raise NotImplementedError(
                 f"materialized view '{name}' is stored in format {fmt}, which "
                 "this version of lancedb cannot refresh"
             )
-        return MaterializedViewDefinition(query=value["query"])
+        if fmt < 1:
+            raise ValueError(
+                f"materialized view '{name}' has invalid format {fmt}; "
+                "expected an integer >= 1"
+            )
+        query = value.get("query")
+        if not isinstance(query, str):
+            raise ValueError(
+                f"materialized view '{name}' definition is missing a string 'query'"
+            )
+        return MaterializedViewDefinition(query=query)
     # The structured layout written before the format number.
     kind = value.get("kind")
     if kind not in ("select", "namespaced_select"):
@@ -97,18 +115,31 @@ def _definition_from_value(value: dict, name: str) -> MaterializedViewDefinition
 
 
 def _legacy_ident(name: str) -> str:
-    if name and all(c == "_" or c.islower() or c.isdigit() for c in name):
+    if _LEGACY_IDENT_RE.fullmatch(name):
         return name
     return _quote_identifier(name)
 
 
 def _legacy_query(value: dict) -> str:
     """Render the pre-format structured layout as the query it described."""
-    projections = value.get("projections", [])
+    projections = value.get("projections")
+    if projections is None:
+        projections = []
+    elif not isinstance(projections, list):
+        raise ValueError("materialized view definition 'projections' must be a list")
+
     if projections:
         items = []
         for p in projections:
-            output, expression = p["output"], p["expression"]
+            if not isinstance(p, dict):
+                raise ValueError("materialized view projection must be an object")
+            output = p.get("output")
+            expression = p.get("expression")
+            if not isinstance(output, str) or not isinstance(expression, str):
+                raise ValueError(
+                    "materialized view projection requires string "
+                    "'output' and 'expression'"
+                )
             if expression in (output, _quote_identifier(output)):
                 items.append(expression)
             else:
@@ -116,15 +147,40 @@ def _legacy_query(value: dict) -> str:
         columns = ", ".join(items)
     else:
         columns = "*"
-    table = ".".join(
-        _legacy_ident(part)
-        for part in [*value.get("source_namespace", []), value["source_table"]]
-    )
+
+    source_namespace = value.get("source_namespace")
+    if source_namespace is None:
+        source_namespace = []
+    elif not isinstance(source_namespace, list) or not all(
+        isinstance(part, str) for part in source_namespace
+    ):
+        raise ValueError(
+            "materialized view definition 'source_namespace' must be a list of strings"
+        )
+
+    source_table = value.get("source_table")
+    if not isinstance(source_table, str):
+        raise ValueError(
+            "materialized view definition is missing a string 'source_table'"
+        )
+
+    table = ".".join(_legacy_ident(part) for part in [*source_namespace, source_table])
     query = f"SELECT {columns} FROM {table}"
-    if value.get("filter") is not None:
-        query += f" WHERE {value['filter']}"
-    if value.get("limit") is not None:
-        query += f" LIMIT {value['limit']}"
+
+    filter_expr = value.get("filter")
+    if filter_expr is not None:
+        if not isinstance(filter_expr, str):
+            raise ValueError("materialized view definition 'filter' must be a string")
+        query += f" WHERE {filter_expr}"
+
+    limit = value.get("limit")
+    if limit is not None:
+        if type(limit) is not int or limit < 0:
+            raise ValueError(
+                "materialized view definition 'limit' must be a non-negative integer"
+            )
+        query += f" LIMIT {limit}"
+
     return query
 
 
