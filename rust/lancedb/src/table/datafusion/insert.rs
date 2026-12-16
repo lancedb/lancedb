@@ -20,7 +20,7 @@ use datafusion_physical_plan::{
 use futures::StreamExt;
 use lance::Dataset;
 use lance::dataset::transaction::{Operation, Transaction};
-use lance::dataset::{CommitBuilder, InsertBuilder, WriteParams, WriteProgressFn};
+use lance::dataset::{CommitBuilder, InsertBuilder, WriteMode, WriteParams, WriteProgressFn};
 use lance::io::exec::utils::InstrumentedRecordBatchStreamAdapter;
 use lance_table::format::Fragment;
 
@@ -106,7 +106,13 @@ impl InsertExec {
         tracker: Option<Arc<WriteProgressTracker>>,
     ) -> Self {
         let schema = COUNT_SCHEMA.clone();
-        let num_partitions = input.output_partitioning().partition_count();
+        let input_partitions = input.output_partitioning().partition_count();
+        let num_partitions =
+            if input_partitions == 0 && matches!(write_params.mode, WriteMode::Overwrite) {
+                1
+            } else {
+                input_partitions
+            };
         let properties = PlanProperties::new(
             EquivalenceProperties::new(schema),
             Partitioning::UnknownPartitioning(num_partitions),
@@ -194,12 +200,20 @@ impl ExecutionPlan for InsertExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let input_stream = self.input.execute(partition, context)?;
+        let input_partitions = self.input.output_partitioning().partition_count();
+        let total_partitions = self.properties.output_partitioning().partition_count();
+        let input_stream: SendableRecordBatchStream = if input_partitions == 0 {
+            Box::pin(RecordBatchStreamAdapter::new(
+                self.input.schema(),
+                futures::stream::empty(),
+            ))
+        } else {
+            self.input.execute(partition, context)?
+        };
         let input_plan = self.input.clone();
         let dataset = self.dataset.clone();
         let mut write_params = self.write_params.clone();
         let partial_transactions = self.partial_transactions.clone();
-        let total_partitions = self.input.output_partitioning().partition_count();
         let ds_wrapper = self.ds_wrapper.clone();
         let tracker = self.tracker.clone();
 
@@ -520,6 +534,172 @@ mod tests {
         // Verify: should have 1 + 2 + 2 + 3 = 8 rows
         table.checkout_latest().await.unwrap();
         assert_eq!(table.count_rows(None).await.unwrap(), 8);
+    }
+
+    #[tokio::test]
+    async fn test_insert_into_read_only_checked_out_table_rejected() {
+        let tmp_dir = tempdir().unwrap();
+        let uri = tmp_dir.path().to_str().unwrap();
+
+        let db = connect(uri).execute().await.unwrap();
+        let batch1 = record_batch!(("id", Int32, [1, 2])).unwrap();
+        let table = db.create_table("test_ro", batch1).execute().await.unwrap();
+        let v1 = table.version().await.unwrap();
+
+        let batch2 = record_batch!(("id", Int32, [3, 4])).unwrap();
+        table.add(batch2).execute().await.unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), 4);
+
+        // Check out historical version (read-only)
+        table.checkout(v1).await.unwrap();
+
+        let ctx = SessionContext::new();
+        let provider =
+            crate::table::datafusion::BaseTableAdapter::try_new(table.base_table().clone())
+                .await
+                .unwrap();
+        ctx.register_table("test_ro", Arc::new(provider)).unwrap();
+
+        for sql in [
+            "INSERT INTO test_ro VALUES (99)",
+            "INSERT OVERWRITE INTO test_ro VALUES (99)",
+        ] {
+            let err = match ctx.sql(sql).await {
+                Ok(df) => df
+                    .collect()
+                    .await
+                    .expect_err("SQL insert on checked-out historical version must fail"),
+                Err(err) => err,
+            };
+            let msg = err.to_string().to_lowercase();
+            assert!(
+                msg.contains("read-only")
+                    || msg.contains("checked out")
+                    || msg.contains("checkout"),
+                "unexpected error for `{sql}`: {err}"
+            );
+        }
+
+        // Underlying latest version must remain completely untouched
+        table.checkout_latest().await.unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), 4);
+    }
+
+    #[tokio::test]
+    async fn test_insert_overwrite_zero_partition_source_clears_table() {
+        #[derive(Debug)]
+        struct ZeroPartitionExec {
+            properties: Arc<PlanProperties>,
+        }
+
+        impl ZeroPartitionExec {
+            fn new(schema: SchemaRef) -> Self {
+                Self {
+                    properties: Arc::new(PlanProperties::new(
+                        EquivalenceProperties::new(schema),
+                        Partitioning::UnknownPartitioning(0),
+                        EmissionType::Final,
+                        Boundedness::Bounded,
+                    )),
+                }
+            }
+        }
+
+        impl DisplayAs for ZeroPartitionExec {
+            fn fmt_as(
+                &self,
+                _t: DisplayFormatType,
+                f: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                write!(f, "ZeroPartitionExec")
+            }
+        }
+
+        impl ExecutionPlan for ZeroPartitionExec {
+            fn apply_expressions(
+                &self,
+                _f: &mut dyn FnMut(
+                    &Arc<dyn datafusion_physical_expr::PhysicalExpr>,
+                ) -> datafusion_common::Result<
+                    datafusion_common::tree_node::TreeNodeRecursion,
+                >,
+            ) -> datafusion_common::Result<datafusion_common::tree_node::TreeNodeRecursion>
+            {
+                Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+            }
+
+            fn name(&self) -> &str {
+                "ZeroPartitionExec"
+            }
+
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.properties
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![]
+            }
+
+            fn with_new_children(
+                self: Arc<Self>,
+                _children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+                Ok(self)
+            }
+
+            fn execute(
+                &self,
+                partition: usize,
+                _context: Arc<TaskContext>,
+            ) -> DataFusionResult<SendableRecordBatchStream> {
+                Err(DataFusionError::Internal(format!(
+                    "ZeroPartitionExec has 0 partitions, cannot execute partition {partition}"
+                )))
+            }
+        }
+
+        let tmp_dir = tempdir().unwrap();
+        let uri = tmp_dir.path().to_str().unwrap();
+
+        let db = connect(uri).execute().await.unwrap();
+        let batch = record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+        let schema = batch.schema();
+        let table = db
+            .create_table("test_zero_part", batch)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), 3);
+
+        let insert_plan = table
+            .base_table()
+            .create_insert_exec(
+                Arc::new(ZeroPartitionExec::new(schema)),
+                WriteParams {
+                    mode: WriteMode::Overwrite,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(insert_plan.output_partitioning().partition_count(), 1);
+
+        let ctx = SessionContext::new();
+        let out = datafusion_physical_plan::collect(insert_plan, ctx.task_ctx())
+            .await
+            .unwrap();
+        let inserted = out
+            .iter()
+            .map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap()
+                    .value(0)
+            })
+            .sum::<u64>();
+        assert_eq!(inserted, 0);
+        assert_eq!(table.count_rows(None).await.unwrap(), 0);
     }
 }
 

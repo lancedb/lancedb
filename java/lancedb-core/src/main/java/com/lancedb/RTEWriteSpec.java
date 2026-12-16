@@ -260,10 +260,26 @@ public class RTEWriteSpec {
 
     Map<String, String> defaults = new HashMap<String, String>();
     JsonNode defaultsNode = node.get("writer_config_defaults");
-    if (defaultsNode != null && defaultsNode.isObject()) {
+    if (defaultsNode != null) {
+      if (!defaultsNode.isObject()) {
+        throw new IllegalStateException(
+            CONTEXT + " field 'writer_config_defaults' is not a JSON object: " + defaultsNode);
+      }
       defaultsNode
           .fieldNames()
-          .forEachRemaining(name -> defaults.put(name, defaultsNode.get(name).asText()));
+          .forEachRemaining(
+              name -> {
+                JsonNode value = defaultsNode.get(name);
+                if (value == null || !value.isTextual()) {
+                  throw new IllegalStateException(
+                      CONTEXT
+                          + " field 'writer_config_defaults' entry '"
+                          + name
+                          + "' is not a string: "
+                          + value);
+                }
+                defaults.put(name, value.asText());
+              });
     }
 
     return new RTEWriteSpec(sharding, column, numBuckets, maintainedIndexes, defaults);
