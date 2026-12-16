@@ -26,6 +26,8 @@ import org.apache.hc.core5.http.io.entity.StringEntity;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.URI;
+import java.util.Objects;
 
 /**
  * Minimal HTTP client for LanceDB Enterprise routes that the Lance Namespace specification does not
@@ -43,12 +45,26 @@ public class LanceDbRestClient implements Closeable {
       new ObjectMapper().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
   private final String baseUri;
+  private final URI parsedBaseUri;
   private final String apiKey;
   private final String database;
   private final CloseableHttpClient http;
 
   LanceDbRestClient(String baseUri, String apiKey, String database) {
-    this.baseUri = baseUri.endsWith("/") ? baseUri.substring(0, baseUri.length() - 1) : baseUri;
+    if (baseUri == null) {
+      throw new IllegalArgumentException("Base URI cannot be null");
+    }
+    String normalized = stripTrailingSlashes(baseUri);
+    URI parsed = URI.create(normalized);
+    if (parsed.getScheme() == null || parsed.getHost() == null || parsed.getHost().isEmpty()) {
+      throw new IllegalArgumentException("Base URI must include scheme and host: " + baseUri);
+    }
+    if (parsed.getRawQuery() != null || parsed.getRawFragment() != null) {
+      throw new IllegalArgumentException(
+          "Base URI must not include a query or fragment: " + baseUri);
+    }
+    this.baseUri = normalized;
+    this.parsedBaseUri = parsed;
     this.apiKey = apiKey;
     this.database = database;
     // Automatic retries off, deliberately. The default strategy retries 429 and 503 —
@@ -66,13 +82,16 @@ public class LanceDbRestClient implements Closeable {
   /**
    * POST {@code path}, sending {@code body} as JSON when it is non-null.
    *
-   * @param path Absolute request path, beginning with {@code /}.
+   * @param path Absolute request path (optionally followed by a query string), beginning with
+   *     {@code /}.
    * @param body Object to serialize as the request body, or null to send no body.
    * @return The parsed response body, or null when the response carried no content.
+   * @throws IllegalArgumentException if {@code path} is null, empty, does not start with {@code /},
+   *     starts with {@code //}, contains a fragment, or alters the target URI.
    * @throws HttpException if the server returned a non-2xx status.
    */
   public JsonNode post(String path, Object body) {
-    HttpPost request = new HttpPost(baseUri + path);
+    HttpPost request = new HttpPost(resolveRequestUri(path));
     request.setHeader("x-api-key", apiKey);
     request.setHeader("x-lancedb-database", database);
     try {
@@ -99,6 +118,40 @@ public class LanceDbRestClient implements Closeable {
   @Override
   public void close() throws IOException {
     http.close();
+  }
+
+  private URI resolveRequestUri(String path) {
+    if (path == null || path.isEmpty() || !path.startsWith("/") || path.startsWith("//")) {
+      throw new IllegalArgumentException(
+          "Request path must be non-empty, start with '/', and not start with '//': " + path);
+    }
+    final URI resolved;
+    try {
+      resolved = URI.create(baseUri + path);
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException("Malformed request path: " + path, e);
+    }
+    if (resolved.getRawFragment() != null) {
+      throw new IllegalArgumentException("Request path must not include a fragment: " + path);
+    }
+    if (!Objects.equals(resolved.getScheme(), parsedBaseUri.getScheme())
+        || !Objects.equals(resolved.getAuthority(), parsedBaseUri.getAuthority())
+        || !Objects.equals(resolved.getRawAuthority(), parsedBaseUri.getRawAuthority())
+        || !Objects.equals(resolved.getUserInfo(), parsedBaseUri.getUserInfo())
+        || !Objects.equals(resolved.getRawUserInfo(), parsedBaseUri.getRawUserInfo())
+        || !Objects.equals(resolved.getHost(), parsedBaseUri.getHost())
+        || resolved.getPort() != parsedBaseUri.getPort()) {
+      throw new IllegalArgumentException("Request path must not alter target authority: " + path);
+    }
+    return resolved;
+  }
+
+  private static String stripTrailingSlashes(String uri) {
+    int end = uri.length();
+    while (end > 0 && uri.charAt(end - 1) == '/') {
+      end--;
+    }
+    return uri.substring(0, end);
   }
 
   /**
