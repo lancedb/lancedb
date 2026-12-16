@@ -34,6 +34,8 @@ def _slice_bounds(inputs, batch_size: Optional[int]) -> Optional[List[Tuple[int,
         inputs, (pa.Array, pa.ChunkedArray, list, tuple, np.ndarray)
     ):
         return None
+    if batch_size <= 0:
+        raise ValueError("batch_size must be greater than 0")
     if isinstance(inputs, np.ndarray) and inputs.ndim == 0:
         return None
     num_rows = len(inputs)

@@ -11,7 +11,7 @@ import warnings
 import numpy as np
 import pyarrow as pa
 from tqdm import tqdm
-from pydantic import PrivateAttr
+from pydantic import Field, PrivateAttr
 
 from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
@@ -28,7 +28,7 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
     # Deprecated: prefer CLIP embeddings via `open-clip`.
     model_name: str = "google/siglip-base-patch16-224"
     device: str = "cpu"
-    batch_size: int = 64
+    batch_size: int = Field(default=64, gt=0)
     normalize: bool = True
 
     _model = PrivateAttr()
