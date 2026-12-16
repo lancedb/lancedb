@@ -27,6 +27,7 @@ from typing import (
     Union,
 )
 from uuid import UUID
+from urllib.parse import urlparse
 from urllib.request import url2pathname
 
 if sys.version_info >= (3, 12):
@@ -1898,27 +1899,40 @@ class DBConnection(EnforceOverrides):
         )
 
 
-def _normalize_local_uri(uri: URI) -> URI:
-    """Normalize local filesystem paths and explicit ``file:`` URIs."""
-    is_local = isinstance(uri, Path) or get_uri_scheme(uri) == "file"
-    if not is_local:
-        return uri
+def _normalize_local_uri(uri: URI) -> Tuple[URI, Optional[Path]]:
+    """Normalize local filesystem paths and explicit ``file:`` URIs.
 
-    if isinstance(uri, str):
-        # Decode only explicit URIs; '%' in a plain filesystem path is literal.
-        # file:///path becomes file:/path after URL normalization
-        if uri.startswith("file://"):
-            uri = url2pathname(uri[7:])
-        elif uri.startswith("file:/"):
-            uri = url2pathname(uri[5:])
+    Returns ``(normalized_uri, local_dir)``. Explicit ``file:`` URIs are decoded
+    case-insensitively with authority and query-string preservation; plain
+    filesystem paths keep literal percent sequences.
+    """
+    if isinstance(uri, Path):
+        path = uri.expanduser().absolute()
+        return path, path
 
+    if get_uri_scheme(uri) != "file":
+        return uri, None
+
+    parsed = urlparse(uri)
+    if parsed.scheme.lower() == "file":
+        # Preserve non-local authorities (e.g. UNC / remote hosts) intact.
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            return uri, None
+
+        raw_path = url2pathname(parsed.path)
         if sys.platform == "win32":
             # On Windows, a path like /C:/path should become C:/path
-            if len(uri) >= 3 and uri[0] == "/" and uri[2] == ":":
-                uri = uri[1:]
+            if len(raw_path) >= 3 and raw_path[0] == "/" and raw_path[2] == ":":
+                raw_path = raw_path[1:]
 
-        uri = Path(uri)
-    return uri.expanduser().absolute()
+        local_path = Path(raw_path).expanduser().absolute()
+        if parsed.query:
+            return f"{local_path.as_uri()}?{parsed.query}", local_path
+        return local_path, local_path
+
+    # Plain filesystem path: '%' and '?' are literal characters.
+    local_path = Path(uri).expanduser().absolute()
+    return local_path, local_path
 
 
 class LanceDBConnection(DBConnection):
@@ -1987,9 +2001,9 @@ class LanceDBConnection(DBConnection):
             self._cached_namespace_client = None
             return
 
-        uri = _normalize_local_uri(uri)
-        if isinstance(uri, Path):
-            uri.mkdir(parents=True, exist_ok=True)
+        uri, local_dir = _normalize_local_uri(uri)
+        if local_dir is not None:
+            local_dir.mkdir(parents=True, exist_ok=True)
 
         if read_consistency_interval is not None:
             read_consistency_interval_secs = read_consistency_interval.total_seconds()

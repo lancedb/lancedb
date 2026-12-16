@@ -64,7 +64,9 @@ def test_plain_path_keeps_literal_percent_encoding(tmp_path):
     "directory", ["data with spaces", "data%20literal", "café#data"]
 )
 @pytest.mark.parametrize("create_with_uri", [False, True])
-@pytest.mark.parametrize("uri_prefix", ["file://", "file:"])
+@pytest.mark.parametrize(
+    "uri_prefix", ["file://", "file:", "FILE://", "File:", "file://localhost"]
+)
 async def test_connect_async_file_uri_and_path_open_the_same_database(
     tmp_path, directory, create_with_uri, uri_prefix
 ):
@@ -79,6 +81,27 @@ async def test_connect_async_file_uri_and_path_open_the_same_database(
     assert reopened.uri == str(path)
     tbl = await reopened.open_table("items")
     assert (await tbl.to_arrow()).to_pylist() == [{"id": 1}]
+
+
+@pytest.mark.asyncio
+async def test_connect_file_uri_preserves_query_string(tmp_path):
+    path = tmp_path / "query_db"
+    uri = f"{path.as_uri()}?foo=bar"
+
+    db_async = await lancedb.connect_async(uri)
+    tbl_async = await db_async.create_table("items", data=[{"id": 1}])
+    assert (path / "items.lance").is_dir()
+    assert [p.name for p in tmp_path.iterdir()] == ["query_db"]
+    assert (await tbl_async.uri()).endswith("/items.lance?foo=bar")
+
+    reopened_async = await lancedb.connect_async(uri)
+    assert (
+        await (await reopened_async.open_table("items")).to_arrow()
+    ).to_pylist() == [{"id": 1}]
+
+    reopened_sync = lancedb.connect(uri)
+    assert reopened_sync.open_table("items").to_arrow().to_pylist() == [{"id": 1}]
+    assert [p.name for p in tmp_path.iterdir()] == ["query_db"]
 
 
 @pytest.mark.asyncio

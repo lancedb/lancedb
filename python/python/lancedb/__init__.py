@@ -200,8 +200,10 @@ def connect(
     Parameters
     ----------
     uri: str or Path, optional
-        The uri of the database. When ``namespace_client_impl`` is provided you may
-        omit ``uri`` and connect through a namespace client instead.
+        The uri of the database. Explicit ``file:`` URIs are percent-decoded,
+        while percent sequences in plain filesystem paths stay literal. When
+        ``namespace_client_impl`` is provided you may omit ``uri`` and connect
+        through a namespace client instead.
     api_key: str, optional
         If presented, connect to LanceDB Enterprise or LanceDB Cloud (legacy).
         Otherwise, connect to a database on file system or cloud storage.
@@ -582,7 +584,8 @@ async def connect_async(
     Parameters
     ----------
     uri: str or Path
-        The uri of the database.
+        The uri of the database. Explicit ``file:`` URIs are percent-decoded,
+        while percent sequences in plain filesystem paths stay literal.
     api_key: str, optional
         If present, connect to LanceDB Enterprise or LanceDB Cloud (legacy).
         Otherwise, connect to a database on file system or cloud storage.
@@ -678,9 +681,10 @@ async def connect_async(
 
     _check_s3_bucket_with_dots(str(uri), storage_options)
 
+    normalized_uri, _ = _normalize_local_uri(uri)
     return AsyncConnection(
         await lancedb_connect(
-            sanitize_uri(_normalize_local_uri(uri)),
+            sanitize_uri(normalized_uri),
             api_key,
             region,
             host_override,
