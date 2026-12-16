@@ -22,6 +22,12 @@ pub enum BedrockEmbeddingModel {
     CohereLarge,
 }
 
+#[derive(Clone, Copy)]
+enum EmbeddingInput {
+    Document,
+    Query,
+}
+
 impl BedrockEmbeddingModel {
     fn ndims(&self) -> usize {
         match self {
@@ -35,6 +41,22 @@ impl BedrockEmbeddingModel {
             Self::TitanEmbedding => "amazon.titan-embed-text-v1",
             Self::CohereLarge => "cohere.embed-english-v3",
         }
+    }
+
+    fn request_body(&self, text: &str, input: EmbeddingInput) -> Result<Vec<u8>> {
+        let body = match self {
+            Self::TitanEmbedding => json!({"inputText": text}),
+            Self::CohereLarge => {
+                let input_type = match input {
+                    EmbeddingInput::Document => "search_document",
+                    EmbeddingInput::Query => "search_query",
+                };
+                json!({"texts": [text], "input_type": input_type})
+            }
+        };
+        serde_json::to_vec(&body).map_err(|e| Error::Runtime {
+            message: format!("Failed to serialize Bedrock request: {e}"),
+        })
     }
 }
 
@@ -91,7 +113,7 @@ impl EmbeddingFunction for BedrockEmbeddingFunction {
     fn compute_source_embeddings(&self, source: ArrayRef) -> Result<ArrayRef> {
         let len = source.len();
         let n_dims = self.model.ndims();
-        let inner = self.compute_inner(source)?;
+        let inner = self.compute_inner(source, EmbeddingInput::Document)?;
 
         let fsl = DataType::new_fixed_size_list(DataType::Float32, n_dims as i32, false);
 
@@ -104,7 +126,7 @@ impl EmbeddingFunction for BedrockEmbeddingFunction {
     }
 
     fn compute_query_embeddings(&self, input: Arc<dyn Array>) -> Result<Arc<dyn Array>> {
-        let arr = self.compute_inner(input)?;
+        let arr = self.compute_inner(input, EmbeddingInput::Query)?;
         Ok(Arc::new(arr))
     }
 }
@@ -119,7 +141,7 @@ impl std::fmt::Debug for BedrockEmbeddingFunction {
 }
 
 impl BedrockEmbeddingFunction {
-    fn compute_inner(&self, source: Arc<dyn Array>) -> Result<Float32Array> {
+    fn compute_inner(&self, source: Arc<dyn Array>, input: EmbeddingInput) -> Result<Float32Array> {
         if source.is_nullable() {
             return Err(Error::InvalidInput {
                 message: "Expected non-nullable data type".to_string(),
@@ -155,26 +177,7 @@ impl BedrockEmbeddingFunction {
         let handle = current_multi_thread_handle()?;
 
         for text in texts {
-            let request_body = match self.model {
-                BedrockEmbeddingModel::TitanEmbedding => {
-                    json!({
-                        "inputText": text
-                    })
-                }
-                BedrockEmbeddingModel::CohereLarge => {
-                    json!({
-                        "texts": [text],
-                        "input_type": "search_document"
-                    })
-                }
-            };
-
-            // Serialize before entering the blocking section so a serialization
-            // failure surfaces as a typed error rather than an `unwrap` panic.
-            let body = serde_json::to_vec(&request_body).map_err(|e| Error::Runtime {
-                message: format!("Failed to serialize Bedrock request: {e}"),
-            })?;
-
+            let body = self.model.request_body(&text, input)?;
             let client = self.client.clone();
             let model_id = self.model.model_id().to_string();
 
@@ -253,6 +256,41 @@ fn json_array_to_f32(value: &Value, field: &str) -> Result<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cohere_document_request_uses_search_document() {
+        let body = BedrockEmbeddingModel::CohereLarge
+            .request_body("test", EmbeddingInput::Document)
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"texts": ["test"], "input_type": "search_document"})
+        );
+    }
+
+    #[test]
+    fn cohere_query_request_uses_search_query() {
+        let body = BedrockEmbeddingModel::CohereLarge
+            .request_body("test", EmbeddingInput::Query)
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"texts": ["test"], "input_type": "search_query"})
+        );
+    }
+
+    #[test]
+    fn titan_requests_contain_only_input_text() {
+        for input in [EmbeddingInput::Document, EmbeddingInput::Query] {
+            let body = BedrockEmbeddingModel::TitanEmbedding
+                .request_body("test", input)
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({"inputText": "test"})
+            );
+        }
+    }
 
     #[test]
     fn json_array_to_f32_parses_numbers() {
