@@ -51,10 +51,22 @@ public class SsTableStats {
 
   static SsTableStats fromJson(JsonNode node) {
     JsonFields.requiredObject(node, CONTEXT);
-    return new SsTableStats(
-        JsonFields.requiredLong(node, "generation", CONTEXT),
-        JsonFields.requiredLong(node, "bytes", CONTEXT),
-        JsonFields.optionalLong(node, "rows", CONTEXT));
+    long generation =
+        requireNonNegative(JsonFields.requiredLong(node, "generation", CONTEXT), "generation");
+    long bytes = requireNonNegative(JsonFields.requiredLong(node, "bytes", CONTEXT), "bytes");
+    Long rows = JsonFields.optionalLong(node, "rows", CONTEXT);
+    if (rows != null) {
+      requireNonNegative(rows, "rows");
+    }
+    return new SsTableStats(generation, bytes, rows);
+  }
+
+  private static long requireNonNegative(long value, String field) {
+    if (value < 0) {
+      throw new IllegalStateException(
+          CONTEXT + " field '" + field + "' must be non-negative: " + value);
+    }
+    return value;
   }
 
   @Override
