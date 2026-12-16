@@ -3,11 +3,13 @@
 
 
 import os
+from collections.abc import Sequence
 from functools import cached_property
+from numbers import Real
 from typing import Any, List, Literal, Optional, Union
 
 import numpy as np
-from pydantic import ConfigDict
+from pydantic import ConfigDict, Field, field_validator
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
@@ -148,9 +150,16 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
     truncate: Literal["NONE", "START", "END"] = "END"
     source_input_type: str = "SEARCH_DOCUMENT"
     query_input_type: str = "SEARCH_QUERY"
-    output_dimensions: Optional[int] = None
+    output_dimensions: Optional[int] = Field(default=None, gt=0)
 
     model_config = ConfigDict(ignored_types=(cached_property,))
+
+    @field_validator("output_dimensions", mode="before")
+    @classmethod
+    def _reject_bool_output_dimensions(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("output_dimensions must be an integer, not bool")
+        return value
 
     @staticmethod
     def model_names() -> List[str]:
@@ -178,7 +187,39 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
             return self.output_dimensions
         # embed-v4.0 is variable-width and the catalog changes, so probe the
         # service once instead of hardcoding a model -> dimensions table.
-        return len(self._embed_batch(["lancedb"], self.query_input_type)[0])
+        embeddings = self._embed_batch(["lancedb"], self.query_input_type)
+        if len(embeddings) != 1:
+            raise ValueError(f"OCI returned {len(embeddings)} embeddings for 1 input")
+        return self._validate_embedding(embeddings[0], 0, None)
+
+    @staticmethod
+    def _validate_embedding(
+        embedding: Any, idx: int, expected_dims: Optional[int]
+    ) -> int:
+        if isinstance(embedding, np.ndarray):
+            if embedding.ndim != 1 or embedding.dtype.kind not in ("i", "u", "f"):
+                raise ValueError(f"OCI returned invalid embedding at index {idx}")
+            dims = int(embedding.shape[0])
+        elif isinstance(embedding, Sequence) and not isinstance(
+            embedding, (str, bytes, bytearray)
+        ):
+            if not all(
+                not isinstance(value, (bool, np.bool_, np.timedelta64))
+                and isinstance(value, (Real, np.integer, np.floating))
+                for value in embedding
+            ):
+                raise ValueError(f"OCI returned invalid embedding at index {idx}")
+            dims = len(embedding)
+        else:
+            raise ValueError(f"OCI returned invalid embedding at index {idx}")
+        if expected_dims is not None and dims != expected_dims:
+            raise ValueError(
+                f"OCI returned embedding at index {idx} with {dims} "
+                f"dimensions, expected {expected_dims}"
+            )
+        if dims <= 0:
+            raise ValueError(f"OCI returned empty embedding at index {idx}")
+        return dims
 
     def compute_query_embeddings(
         self, query: str, *args, **kwargs
@@ -214,6 +255,11 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
         texts = list(texts)
         valid = [(idx, text) for idx, text in enumerate(texts) if text]
         results: List[Union[List[float], None]] = [None] * len(texts)
+        expected_dims = (
+            self.output_dimensions
+            if self.output_dimensions is not None
+            else self.__dict__.get("_resolved_ndims")
+        )
         for start in range(0, len(valid), EMBEDDING_BATCH_SIZE):
             batch = valid[start : start + EMBEDDING_BATCH_SIZE]
             embeddings = self._embed_batch([text for _, text in batch], input_type)
@@ -222,7 +268,16 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
                     f"OCI returned {len(embeddings)} embeddings for {len(batch)} inputs"
                 )
             for (idx, _), embedding in zip(batch, embeddings):
+                dims = self._validate_embedding(embedding, idx, expected_dims)
+                if expected_dims is None:
+                    expected_dims = dims
                 results[idx] = embedding
+        if (
+            self.output_dimensions is None
+            and expected_dims is not None
+            and "_resolved_ndims" not in self.__dict__
+        ):
+            self.__dict__["_resolved_ndims"] = expected_dims
         return results
 
     def _embed_batch(self, texts: List[str], input_type: str) -> List[List[float]]:
