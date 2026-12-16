@@ -2649,3 +2649,39 @@ def test_permutation_builder_forwards_use_scalar_index_to_scan():
 
         permutation_builder(table).filter("id >= 2").execute()
         assert len(server.scans) == 1
+
+
+def test_with_format_polars_is_picklable(tmp_path):
+    import pickle
+
+    pl = pytest.importorskip("polars")
+
+    db = connect(tmp_path)
+    tbl = db.create_table("items", pa.table({"id": [1, 2, 3]}))
+    perm = Permutation.identity(tbl).with_format("polars")
+
+    restored = pickle.loads(pickle.dumps(perm))
+    batches = list(restored.iter(2))
+    assert len(batches) == 2
+    assert all(isinstance(batch, pl.DataFrame) for batch in batches)
+    assert [v for batch in batches for v in batch["id"].to_list()] == [1, 2, 3]
+
+    # Direct callers of the zero-argument Transforms.arrow2polars() factory
+    # also receive a picklable converter.
+    converter = pickle.loads(pickle.dumps(Transforms.arrow2polars()))
+    df = converter(pa.record_batch([pa.array([10, 20])], names=["id"]))
+    assert isinstance(df, pl.DataFrame)
+    assert df["id"].to_list() == [10, 20]
+
+
+def test_with_format_polars_missing_dependency_raises_eagerly(tmp_path, monkeypatch):
+    import sys
+
+    db = connect(tmp_path)
+    tbl = db.create_table("items", pa.table({"id": [1]}))
+    monkeypatch.setitem(sys.modules, "polars", None)
+
+    with pytest.raises(ModuleNotFoundError):
+        Transforms.arrow2polars()
+    with pytest.raises(ModuleNotFoundError):
+        Permutation.identity(tbl).with_format("polars")
