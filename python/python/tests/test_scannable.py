@@ -414,11 +414,12 @@ def test_columnar_dict_sync_table_operations(tmp_db):
     assert iter_table.to_arrow().sort_by("id")["id"].to_pylist() == [6, 7]
 
 
-def test_columnar_dict_sync_merge(tmp_db):
+def test_columnar_dict_legacy_merge(tmp_db):
     pytest.importorskip("lance")
-    table = tmp_db.create_table(
-        "col_merge", data={"id": np.array([1, 2, 3], dtype=np.int64)}
-    )
+
+    schema, initial, appended, _, _ = _columnar_fixture_inputs()
+    table = tmp_db.create_table("col_legacy_merge", data=initial, schema=schema)
+    table.add(appended)
     table.merge(
         {
             "id": np.array([1, 2], dtype=np.int64),
@@ -426,7 +427,7 @@ def test_columnar_dict_sync_merge(tmp_db):
         },
         left_on="id",
     )
-    assert table.to_arrow().sort_by("id")["extra"].to_pylist() == [100, 200, None]
+    assert table.to_arrow().sort_by("id")["extra"].to_pylist() == [100, 200, None, None]
 
 
 @pytest.mark.asyncio
