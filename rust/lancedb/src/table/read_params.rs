@@ -5,8 +5,19 @@ use std::sync::Arc;
 
 use lance::dataset::ReadParams;
 
-/// Applies a connection [`lance::session::Session`] to `read_params`, preserving
-/// custom cache sizes unless an explicit `session` was already provided.
+fn resolved_cache_capacity(changed: bool, requested: usize, parent_capacity: Option<u64>) -> usize {
+    if changed {
+        requested
+    } else {
+        parent_capacity
+            .map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX))
+            .unwrap_or(requested)
+    }
+}
+
+/// Applies a connection [`lance::session::Session`] to `read_params`, deriving
+/// an isolated table-scoped session when custom cache sizes are requested while
+/// retaining the connection session's resource limits and runtime configuration.
 pub fn apply_session_to_read_params(
     read_params: &mut ReadParams,
     session: Arc<lance::session::Session>,
@@ -15,19 +26,29 @@ pub fn apply_session_to_read_params(
         return;
     }
     let defaults = ReadParams::default();
-    if read_params.index_cache_size_bytes != defaults.index_cache_size_bytes
-        || read_params.metadata_cache_size_bytes != defaults.metadata_cache_size_bytes
-    {
-        let mut table_session = lance::session::Session::new(
+    let index_changed = read_params.index_cache_size_bytes != defaults.index_cache_size_bytes;
+    let metadata_changed =
+        read_params.metadata_cache_size_bytes != defaults.metadata_cache_size_bytes;
+    if index_changed || metadata_changed {
+        let parent_diag = session.cache_diagnostics();
+        let index_capacity = resolved_cache_capacity(
+            index_changed,
             read_params.index_cache_size_bytes,
+            parent_diag.index.backend.capacity_bytes,
+        );
+        let metadata_capacity = resolved_cache_capacity(
+            metadata_changed,
             read_params.metadata_cache_size_bytes,
-            session.store_registry(),
-        )
-        .with_unregistered_external_blob_policy(session.unregistered_external_blob_policy());
-        if let Some(df_session) = session.datafusion_session() {
-            table_session = table_session.with_datafusion_session(df_session.clone());
+            parent_diag.metadata.backend.capacity_bytes,
+        );
+        let scoped = session.with_cache_identity(None);
+        if let Err(err) = scoped.set_index_cache_capacity(index_capacity) {
+            log::warn!("failed to set scoped index cache capacity: {err}");
         }
-        read_params.session(Arc::new(table_session));
+        if let Err(err) = scoped.set_metadata_cache_capacity(metadata_capacity) {
+            log::warn!("failed to set scoped metadata cache capacity: {err}");
+        }
+        read_params.session(Arc::new(scoped));
     } else {
         read_params.session(session);
     }
@@ -66,6 +87,20 @@ mod tests {
             custom_session.unregistered_external_blob_policy(),
             UnregisteredExternalBlobPolicy::Deny
         );
+        let custom_diag = custom_session.cache_diagnostics();
+        assert_eq!(custom_diag.index.backend.capacity_bytes, Some(0));
+        assert_eq!(custom_diag.index.backend.enabled, Some(false));
+        assert_eq!(custom_diag.metadata.backend.capacity_bytes, Some(2048));
+        assert_eq!(custom_diag.metadata.backend.enabled, Some(true));
+
+        let mut enabled_params = ReadParams::default();
+        enabled_params.index_cache_size_bytes(4096);
+        apply_session_to_read_params(&mut enabled_params, base_session.clone());
+        let enabled_diag = enabled_params.session.as_ref().unwrap().cache_diagnostics();
+        assert_eq!(enabled_diag.index.backend.capacity_bytes, Some(4096));
+        assert_eq!(enabled_diag.index.backend.enabled, Some(true));
+        assert_eq!(enabled_diag.metadata.backend.capacity_bytes, Some(2048));
+        assert_eq!(enabled_diag.metadata.backend.enabled, Some(true));
 
         let explicit_session = Arc::new(Session::default());
         let mut explicit_params = ReadParams::default();
@@ -76,5 +111,37 @@ mod tests {
             explicit_params.session.as_ref().unwrap(),
             &explicit_session
         ));
+    }
+
+    #[tokio::test]
+    async fn scoped_cache_retains_connection_resource_limits() {
+        use tokio::io::AsyncWriteExt;
+
+        let original = Arc::new(
+            Session::default()
+                .with_read_memory_limit(1024)
+                .with_spill_store(Arc::new(
+                    lance_io::spill::LocalSpillStore::with_cap(0).unwrap(),
+                ))
+                .with_datafusion_session(datafusion::execution::context::SessionContext::new()),
+        );
+        let mut params = ReadParams::default();
+        params.index_cache_size_bytes(0);
+        apply_session_to_read_params(&mut params, original.clone());
+        let scoped = params.session.unwrap();
+
+        let (mut parent_writer, _parent_spill) = original.spill_store().new_spill().await.unwrap();
+        assert!(parent_writer.write_all(b"x").await.is_err());
+        let (mut scoped_writer, _scoped_spill) = scoped.spill_store().new_spill().await.unwrap();
+        let scoped_spill_is_capped = scoped_writer.write_all(b"x").await.is_err();
+        assert_eq!(
+            (scoped.read_budget().is_some(), scoped_spill_is_capped),
+            (true, true),
+        );
+        assert!(Arc::ptr_eq(
+            scoped.read_budget().unwrap(),
+            original.read_budget().unwrap(),
+        ));
+        assert!(scoped.datafusion_session().is_some());
     }
 }

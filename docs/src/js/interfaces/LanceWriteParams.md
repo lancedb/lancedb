@@ -8,8 +8,8 @@
 
 Lance write parameters for table creation on LanceDB Embedded connections.
 
-Configures file and row group sizing for the initial write during `createTable`.
-Does not persist to later `table.add` calls or `createEmptyTable` writes, and
+Configures file sizing for the initial write during `createTable` or
+`createEmptyTable`. Does not persist to later `table.add` calls, and
 throws an unsupported error when set on LanceDB Enterprise connections.
 
 ## Properties
@@ -40,4 +40,4 @@ Maximum number of rows per Lance data file. Must be a positive integer up to 429
 optional maxRowsPerGroup: number;
 ```
 
-Maximum number of rows per row group within a data file. Must be a positive integer.
+Maximum number of rows per row group within a legacy v1 Lance data file. Ignored for v2 writes, including the default format. Must be a positive integer.
