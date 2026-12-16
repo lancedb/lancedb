@@ -493,6 +493,7 @@ pub struct PyQueryRequest {
     pub norm: Option<String>,
     pub order_by: Option<Vec<PyColumnOrdering>>,
     pub scan_in_order: Option<bool>,
+    pub use_scalar_index: Option<bool>,
     pub ordered_results: bool,
     pub page_size: Option<usize>,
     pub page_token: Option<String>,
@@ -558,6 +559,7 @@ impl From<AnyQuery> for PyQueryRequest {
                         .order_by
                         .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
                     scan_in_order: query_request.scan_in_order,
+                    use_scalar_index: query_request.use_scalar_index,
                     ordered_results: query_request.ordered_results,
                     page_size,
                     page_token,
@@ -613,6 +615,7 @@ impl From<AnyQuery> for PyQueryRequest {
                         .order_by
                         .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
                     scan_in_order: vector_query.base.scan_in_order,
+                    use_scalar_index: vector_query.base.use_scalar_index,
                     ordered_results: vector_query.base.ordered_results,
                     page_size,
                     page_token,
@@ -861,6 +864,10 @@ impl Query {
 
     pub fn use_rte(&mut self, enable: bool) {
         self.inner = self.inner.clone().use_rte(enable);
+    }
+
+    pub fn use_scalar_index(&mut self, enabled: bool) {
+        self.inner = self.inner.clone().use_scalar_index(enabled);
     }
 
     pub fn with_row_id(&mut self) {
@@ -1392,6 +1399,10 @@ impl FTSQuery {
         self.inner = self.inner.clone().use_rte(enable);
     }
 
+    pub fn use_scalar_index(&mut self, enabled: bool) {
+        self.inner = self.inner.clone().use_scalar_index(enabled);
+    }
+
     pub fn with_row_id(&mut self) {
         self.inner = self.inner.clone().with_row_id();
     }
@@ -1703,6 +1714,10 @@ impl VectorQuery {
 
     pub fn use_rte(&mut self, enable: bool) {
         self.inner = self.inner.clone().use_rte(enable);
+    }
+
+    pub fn use_scalar_index(&mut self, enabled: bool) {
+        self.inner = self.inner.clone().use_scalar_index(enabled);
     }
 
     pub fn with_row_id(&mut self) {
@@ -2022,6 +2037,11 @@ impl HybridQuery {
     pub fn use_rte(&mut self, enable: bool) {
         self.inner_vec.use_rte(enable);
         self.inner_fts.use_rte(enable);
+    }
+
+    pub fn use_scalar_index(&mut self, enabled: bool) {
+        self.inner_vec.use_scalar_index(enabled);
+        self.inner_fts.use_scalar_index(enabled);
     }
 
     pub fn io_buffer_size(&mut self, size: Option<u64>) -> PyResult<()> {

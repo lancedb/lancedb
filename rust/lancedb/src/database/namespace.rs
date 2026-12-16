@@ -258,6 +258,10 @@ impl Database for LanceNamespaceDatabase {
         &self.uri
     }
 
+    fn session(&self) -> Option<Arc<lance::session::Session>> {
+        self.session.clone()
+    }
+
     async fn read_consistency(&self) -> Result<ReadConsistency> {
         if let Some(interval) = self.read_consistency_interval {
             if interval.is_zero() {

@@ -179,13 +179,20 @@ impl Query {
         rerank_vector: Option<Function<RerankVectorCallbackArgs, Promise<Buffer>>>,
         output_schema: Option<Function<Buffer, Promise<Buffer>>>,
         rerank_fts: Option<Function<RerankFtsCallbackArgs, Promise<Buffer>>>,
+        restore_original_scores: Option<bool>,
     ) -> napi::Result<()> {
         if self.inner.current_request().full_text_search.is_none() {
             return Err(convert_error(&lancedb::Error::InvalidInput {
                 message: "call fullTextSearch or nearestToText before rerank".to_string(),
             }));
         }
-        let reranker = Reranker::new(rerank_hybrid, rerank_vector, output_schema, rerank_fts)?;
+        let reranker = Reranker::new(
+            rerank_hybrid,
+            rerank_vector,
+            output_schema,
+            rerank_fts,
+            restore_original_scores.unwrap_or(false),
+        )?;
         self.inner = self.inner.clone().rerank(Arc::new(reranker));
         Ok(())
     }
@@ -257,6 +264,11 @@ impl Query {
     #[napi(js_name = "useRTE")]
     pub fn use_rte(&mut self, enable: bool) {
         self.inner = self.inner.clone().use_rte(enable);
+    }
+
+    #[napi]
+    pub fn use_scalar_index(&mut self, enabled: bool) {
+        self.inner = self.inner.clone().use_scalar_index(enabled);
     }
 
     #[napi]
@@ -541,14 +553,26 @@ impl VectorQuery {
     }
 
     #[napi]
+    pub fn use_scalar_index(&mut self, enabled: bool) {
+        self.inner = self.inner.clone().use_scalar_index(enabled);
+    }
+
+    #[napi]
     pub fn rerank(
         &mut self,
         rerank_hybrid: Function<RerankHybridCallbackArgs, Promise<Buffer>>,
         rerank_vector: Option<Function<RerankVectorCallbackArgs, Promise<Buffer>>>,
         output_schema: Option<Function<Buffer, Promise<Buffer>>>,
         rerank_fts: Option<Function<RerankFtsCallbackArgs, Promise<Buffer>>>,
+        restore_original_scores: Option<bool>,
     ) -> napi::Result<()> {
-        let reranker = Reranker::new(rerank_hybrid, rerank_vector, output_schema, rerank_fts)?;
+        let reranker = Reranker::new(
+            rerank_hybrid,
+            rerank_vector,
+            output_schema,
+            rerank_fts,
+            restore_original_scores.unwrap_or(false),
+        )?;
         self.inner = self.inner.clone().rerank(Arc::new(reranker));
         Ok(())
     }

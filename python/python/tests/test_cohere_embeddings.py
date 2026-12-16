@@ -203,6 +203,17 @@ def test_foundry_cohere_add_with_null_text(foundry_cohere, mem_db):
     assert [v and v[:2] for v in vectors] == [[1.0, 0.0], None, [0.0, 1.0]]
 
 
+def test_cohere_empty_batch_skips_client(monkeypatch):
+    def unexpected_client(self):
+        pytest.fail("An empty batch should not initialize the Cohere client")
+
+    monkeypatch.setattr(CohereEmbeddingFunction, "_init_client", unexpected_client)
+    func = CohereEmbeddingFunction.create(max_retries=0)
+    assert func.generate_embeddings([]) == []
+    empty = pa.array([], type=pa.string())
+    assert func.compute_source_embeddings_with_retry(empty) == []
+
+
 def test_cohere_source_embeddings_skip_null_texts(monkeypatch):
     requests = []
 

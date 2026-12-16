@@ -163,6 +163,10 @@ impl Reranker for RRFReranker {
         self.rerank_list(fts_results)
     }
 
+    fn restore_original_scores(&self) -> bool {
+        true
+    }
+
     async fn rerank_hybrid(
         &self,
         _query: &str,

@@ -45,7 +45,7 @@ import {
   QueryResult,
   normalizeTrackTotalHits,
 } from "./query_result";
-import { Reranker } from "./rerankers";
+import { RRFReranker, Reranker } from "./rerankers";
 
 export async function* RecordBatchIterator(
   promisedInner: Promise<NativeBatchIterator>,
@@ -1389,6 +1389,40 @@ export class StandardQueryBase<
     this.doCall((inner: NativeQueryType) => inner.useRTE(enable));
     return this;
   }
+
+  /**
+   * Control whether the filter may be evaluated with scalar indexes.
+   *
+   * By default, an Embedded query uses a scalar index on a filtered column
+   * when one is available. `useScalarIndex(false)` evaluates the filter by
+   * scanning the column data instead, which can be faster for reads that
+   * select a large share of the table, such as training-data loaders. The
+   * query returns the same rows either way, with one exception: with
+   * `fastSearch()` on a table that is only partly indexed, the scalar index
+   * also limits results to indexed rows, so turning it off makes matching
+   * unindexed rows visible as well. Turn off `fastSearch()` when comparing
+   * the index with a scan. Vector and full-text search
+   * indexes are not affected.
+   *
+   * LanceDB Enterprise tables do not support `useScalarIndex(false)` yet and
+   * raise an error. Queries routed through the RTE scanner (see
+   * {@link StandardQueryBase#useRTE}) ignore it.
+   *
+   * @param enabled - `false` evaluates the filter without scalar indexes.
+   * `true` (the default) keeps the default behavior.
+   * @example
+   * ```ts
+   * const rows = await table
+   *   .query()
+   *   .where("label = 'cat'")
+   *   .useScalarIndex(false)
+   *   .toArray();
+   * ```
+   */
+  useScalarIndex(enabled: boolean = true): this {
+    this.doCall((inner: NativeQueryType) => inner.useScalarIndex(enabled));
+    return this;
+  }
 }
 
 /**
@@ -1779,6 +1813,9 @@ function nativeRerankerCallbacks(
           return fromRecordBatchToBuffer(await rerankFts(args.query, results));
         }
       : undefined,
+    // The built-in RRF reranker passes `_distance` and `_score` through, so the
+    // hybrid query reports their original values. Other rerankers keep their output.
+    reranker instanceof RRFReranker,
   ];
 }
 
@@ -1866,6 +1903,28 @@ function createEmbeddingCache() {
   };
 }
 
+function createPreparationDeadlineCheck(deadlineMs?: number): () => void {
+  return () => {
+    if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+      throw new LanceTimeoutError("Query timeout exceeded during preparation");
+    }
+  };
+}
+
+async function snapshotEmbeddingRoute(
+  table: NativeTable,
+  checkDeadline: () => void,
+): Promise<{ table: NativeTable; embeddingMetadata: string | undefined }> {
+  const snapshot = await table.querySnapshot();
+  checkDeadline();
+  const schema = tableFromIPC(await snapshot.schema()).schema;
+  checkDeadline();
+  return {
+    table: snapshot,
+    embeddingMetadata: schema.metadata.get("embedding_functions"),
+  };
+}
+
 export function createAutoQuery(
   table: NativeTable,
   query: string,
@@ -1875,34 +1934,14 @@ export function createAutoQuery(
     checkDeadline?: () => void,
   ) => Promise<QueryEmbedding>,
 ): AutoQuery {
-  type RouteSnapshot = {
-    table: NativeTable;
-    embeddingMetadata: string | undefined;
-  };
-
   const getCachedEmbedding = createEmbeddingCache();
-
-  const snapshotRoute = async (): Promise<RouteSnapshot> => {
-    const snapshot = await table.querySnapshot();
-    const schema = tableFromIPC(await snapshot.schema()).schema;
-    return {
-      table: snapshot,
-      embeddingMetadata: schema.metadata.get("embedding_functions"),
-    };
-  };
 
   const createInner = async (
     trackTotalHits: boolean,
     hasPageToken = false,
     deadlineMs?: number,
   ): Promise<NativeQuery | NativeVectorQuery> => {
-    const checkDeadline = () => {
-      if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
-        throw new LanceTimeoutError(
-          "Query timeout exceeded during preparation",
-        );
-      }
-    };
+    const checkDeadline = createPreparationDeadlineCheck(deadlineMs);
     if (trackTotalHits && !table.isNative()) {
       throw new UnsupportedMetadataError(
         "total_hits is unavailable on Enterprise tables",
@@ -1918,8 +1957,7 @@ export function createAutoQuery(
       inner.fullTextSearch({ query, columns });
       return inner;
     }
-    const route = await snapshotRoute();
-    checkDeadline();
+    const route = await snapshotEmbeddingRoute(table, checkDeadline);
     if (route.embeddingMetadata === undefined) {
       const inner = route.table.query();
       inner.fullTextSearch({ query, columns });
@@ -1950,26 +1988,33 @@ function unsupportedVectorMetadata(): UnsupportedMetadataError {
 /** @hidden */
 export function createEmbeddingQuery(
   table: NativeTable,
-  getEmbedding: (checkDeadline?: () => void) => Promise<QueryEmbedding>,
+  getEmbedding: (
+    metadata: string,
+    checkDeadline?: () => void,
+  ) => Promise<QueryEmbedding>,
+  fullTextQuery?: { query: string; columns: string[] | null },
 ): VectorQuery {
   const getCachedEmbedding = createEmbeddingCache();
   return new VectorQuery(
     async (_trackTotalHits, _hasPageToken, deadlineMs) => {
-      const checkDeadline = () => {
-        if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
-          throw new LanceTimeoutError(
-            "Query timeout exceeded during preparation",
-          );
-        }
-      };
+      const checkDeadline = createPreparationDeadlineCheck(deadlineMs);
       checkDeadline();
+      const route = await snapshotEmbeddingRoute(table, checkDeadline);
+      if (route.embeddingMetadata === undefined) {
+        throw new Error("No embedding functions are defined in the table");
+      }
+      const metadata = route.embeddingMetadata;
       const resolved = await getCachedEmbedding(
-        undefined,
+        metadata,
         deadlineMs,
-        (checkEntryDeadline) => getEmbedding(checkEntryDeadline),
+        (checkEntryDeadline) => getEmbedding(metadata, checkEntryDeadline),
       );
       checkDeadline();
-      return nearestToEmbedding(table.query(), resolved);
+      const inner = nearestToEmbedding(route.table.query(), resolved);
+      if (fullTextQuery) {
+        inner.fullTextSearch(fullTextQuery);
+      }
+      return inner;
     },
     { table, withRowId: false },
   );
