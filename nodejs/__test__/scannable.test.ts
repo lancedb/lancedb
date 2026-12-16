@@ -399,6 +399,65 @@ describe("Scannable", () => {
       }
     });
 
+    test.each([
+      { source: "iterator", cleanupFails: false },
+      { source: "serialization", cleanupFails: false },
+      { source: "iterator", cleanupFails: true },
+      { source: "serialization", cleanupFails: true },
+    ])(
+      "closes after a $source error (cleanup fails: $cleanupFails)",
+      async ({ source, cleanupFails }) => {
+        const table = makeTable();
+        const failure = new Error(`${source} failed`);
+        const invalidBatch = {
+          get schema(): Schema {
+            throw failure;
+          },
+        } as RecordBatch;
+        const close = jest.fn(async () => {
+          if (cleanupFails) {
+            throw new Error("cleanup failed");
+          }
+          return { done: true as const, value: undefined };
+        });
+        const next = jest
+          .fn<Promise<IteratorResult<RecordBatch>>, []>()
+          .mockResolvedValueOnce({ done: false, value: table.batches[0] });
+        if (source === "iterator") {
+          next.mockRejectedValueOnce(failure);
+        } else {
+          next.mockResolvedValueOnce({ done: false, value: invalidBatch });
+        }
+        const factory = jest
+          .fn<AsyncIterator<RecordBatch> | Iterable<RecordBatch>, []>(
+            () => table.batches,
+          )
+          .mockReturnValueOnce({ next, return: close });
+
+        const native = jest.requireActual<
+          typeof import("../lancedb/native.js")
+        >("../lancedb/native.js");
+        const { NapiScannable } = native;
+        const nativeSpy = jest
+          .spyOn(native, "NapiScannable")
+          .mockImplementation((...args) => new NapiScannable(...args));
+        try {
+          await Scannable.fromFactory(table.schema, factory);
+          const getNextBatch = nativeSpy.mock.calls[0][3];
+          expect(await getNextBatch(true)).toBeInstanceOf(Buffer);
+          await expect(getNextBatch(false)).rejects.toBe(failure);
+          expect(close).toHaveBeenCalledTimes(1);
+
+          expect(await getNextBatch(true)).toBeInstanceOf(Buffer);
+          expect(await getNextBatch(false)).toBeNull();
+          expect(factory).toHaveBeenCalledTimes(2);
+          expect(close).toHaveBeenCalledTimes(1);
+        } finally {
+          nativeSpy.mockRestore();
+        }
+      },
+    );
+
     test("defaults rescannable=true and does not invoke the factory eagerly", async () => {
       const table = makeTable();
       const factory = jest.fn(() => table.batches);
