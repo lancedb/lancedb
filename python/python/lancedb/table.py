@@ -2836,6 +2836,8 @@ def _schema_from_hf(data, schema) -> pa.Schema:
         elif schema != dataset.features.arrow_schema:
             msg = "All datasets in a HuggingFace DatasetDict must have the same schema"
             raise TypeError(msg)
+    if schema is None:
+        raise ValueError("Cannot create table from empty DatasetDict")
     return schema
 
 
