@@ -400,6 +400,8 @@ def _pydantic_type_to_arrow_type(tp: Any, field: FieldInfo) -> pa.DataType:
 
     tp = _resolve_named_type(tp)
     if inspect.isclass(tp):
+        if _safe_issubclass(tp, pydantic.RootModel):
+            return _pydantic_to_arrow_type(tp.model_fields["root"])
         if _safe_issubclass(tp, pydantic.BaseModel):
             # Struct
             fields = _pydantic_model_to_fields(tp)
@@ -575,6 +577,8 @@ def is_nullable(field: FieldInfo) -> bool:
     if _is_embedding_vector_annotation(field):
         return True
     annotation = _resolve_named_type(field.annotation)
+    if inspect.isclass(annotation) and issubclass(annotation, pydantic.RootModel):
+        return is_nullable(annotation.model_fields["root"])
     if _unwrap_optional_annotation(annotation) is not None:
         return True
     if isinstance(annotation, (_GenericAlias, GenericAlias)):
