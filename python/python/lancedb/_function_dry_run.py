@@ -131,7 +131,17 @@ def _dry_run(
             f"unsupported Function adapter {adapter.kind!r}/{adapter.version}"
         )
     inputs, outputs = _function_schemas(request.signature)
-    initialization = _initialization_batch(request.signature.initialization, values)
+    signature = request.signature
+    fixed = signature._fixed_values()
+    overrides = fixed.keys() & values.keys()
+    if overrides:
+        raise ValueError(
+            f"cannot override fixed initialization fields: {sorted(overrides)!r}"
+        )
+    fields = tuple(item.field for item in signature.fixed_initialization)
+    initialization = _initialization_batch(
+        fields + signature.initialization, fixed | values
+    )
     with tempfile.TemporaryDirectory(prefix="lancedb-dry-run-") as temporary:
         root = Path(temporary).resolve()
         artifact = root / "artifact"
