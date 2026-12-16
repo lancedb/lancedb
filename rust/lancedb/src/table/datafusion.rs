@@ -32,6 +32,7 @@ use lance_core::{
     ROW_ID_FIELD, ROW_LAST_UPDATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION_FIELD,
     datatypes::{Projection, Schema as LanceSchema},
 };
+use lance_file::version::ConcreteFileVersion;
 
 use super::{AnyQuery, BaseTable, NativeTableExt};
 use crate::{
@@ -246,7 +247,7 @@ pub enum BlobSchema {
 #[derive(Debug)]
 pub struct BaseTableAdapter {
     table: Arc<dyn BaseTable>,
-    has_stable_row_ids: bool,
+    supports_row_versions: bool,
     // Only the read schema includes opted-in system/FTS columns.
     schema: Arc<ArrowSchema>,
     write_schema: Arc<ArrowSchema>,
@@ -262,12 +263,12 @@ impl BaseTableAdapter {
     ///
     /// Deriving the descriptor schema does not execute a query or read blob payloads.
     pub async fn try_new(table: Arc<dyn BaseTable>) -> Result<Self> {
-        let (write_schema, has_stable_row_ids) = match table.as_native() {
+        let (write_schema, supports_row_versions) = match table.as_native() {
             Some(native) => {
                 let dataset = native.dataset.get().await?;
                 (
                     Arc::new(ArrowSchema::from(dataset.schema())),
-                    dataset.manifest().uses_stable_row_ids(),
+                    supports_row_version_columns(&dataset),
                 )
             }
             None => (table.schema().await?, false),
@@ -284,7 +285,7 @@ impl BaseTableAdapter {
 
         Ok(Self {
             table,
-            has_stable_row_ids,
+            supports_row_versions,
             schema: Arc::new(schema),
             write_schema,
             blob_schema: BlobSchema::Read,
@@ -335,8 +336,9 @@ impl BaseTableAdapter {
     ///
     /// Supports [`ROW_ID`], [`ROW_ADDR`], [`ROW_CREATED_AT_VERSION`], and
     /// [`ROW_LAST_UPDATED_AT_VERSION`], all nullable `UInt64` fields. Row versions
-    /// require an Embedded table with stable row IDs and a base-table scan.
-    /// Construct a new adapter if the table's stable row ID setting changes.
+    /// require an Embedded table with stable row IDs, Lance V2 storage, and a
+    /// base-table scan. Construct a new adapter after changing the table's
+    /// stable row IDs or storage format.
     /// Columns are appended in request order, skipping duplicates. Other names
     /// return [`Error::InvalidInput`].
     ///
@@ -358,9 +360,11 @@ impl BaseTableAdapter {
         let mut fields = self.schema.fields().to_vec();
         for column in columns {
             let column = column.as_ref();
-            if is_row_version_column(column) && !self.has_stable_row_ids {
+            if is_row_version_column(column) && !self.supports_row_versions {
                 return Err(Error::InvalidInput {
-                    message: format!("{column} requires an Embedded table with stable row IDs"),
+                    message: format!(
+                        "{column} requires an Embedded table with stable row IDs and Lance V2 storage"
+                    ),
                 });
             }
             let field = match column {
@@ -411,7 +415,7 @@ impl BaseTableAdapter {
 
         Self {
             table: self.table.clone(),
-            has_stable_row_ids: self.has_stable_row_ids,
+            supports_row_versions: self.supports_row_versions,
             schema,
             write_schema: self.write_schema.clone(),
             blob_schema: self.blob_schema,
@@ -432,6 +436,13 @@ fn blob_scan_error() -> DataFusionError {
 
 pub(super) fn is_row_version_column(name: &str) -> bool {
     matches!(name, ROW_CREATED_AT_VERSION | ROW_LAST_UPDATED_AT_VERSION)
+}
+
+pub(super) fn supports_row_version_columns(dataset: &lance::Dataset) -> bool {
+    let manifest = dataset.manifest();
+    // Legacy indexed reads and search can use a take that drops lineage.
+    manifest.uses_stable_row_ids()
+        && manifest.data_storage_format.lance_file_format() != ConcreteFileVersion::V1
 }
 
 pub(super) fn references_row_version(expr: &Expr) -> bool {
@@ -1418,6 +1429,11 @@ pub mod tests {
             .await
             .unwrap();
         let updated_at = table.version().await.unwrap();
+        table
+            .create_index(&["indexed"], Index::BTree(BTreeIndexBuilder::default()))
+            .execute()
+            .await
+            .unwrap();
         let adapter = BaseTableAdapter::try_new(table.base_table().clone())
             .await
             .unwrap();
@@ -1481,6 +1497,105 @@ pub mod tests {
             .with_system_columns(&[ROW_CREATED_AT_VERSION])
             .unwrap_err();
         assert!(error.to_string().contains("stable row IDs"));
+    }
+
+    #[tokio::test]
+    async fn test_row_version_columns_reject_legacy_storage() {
+        use crate::connection::LanceFileVersion;
+        use lance_index::scalar::FullTextSearchQuery;
+
+        let dir = tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let batch = arrow_array::record_batch!(
+            ("i", Int32, [0, 1]),
+            ("category", Int32, [0, 1]),
+            ("text", Utf8, ["alpha", "beta"])
+        )
+        .unwrap();
+        let table = db
+            .create_table("legacy", batch)
+            .storage_option("new_table_data_storage_version", "legacy")
+            .execute()
+            .await
+            .unwrap();
+        let wrapper = table.dataset().unwrap();
+        let mut dataset = (*wrapper.get().await.unwrap()).clone();
+        dataset.migrate_to_stable_row_ids().await.unwrap();
+        assert!(dataset.manifest().uses_stable_row_ids());
+        assert_eq!(
+            dataset
+                .manifest()
+                .data_storage_format
+                .lance_file_format()
+                .to_selector(),
+            LanceFileVersion::Legacy
+        );
+        wrapper.update(dataset);
+        table
+            .create_index(&["category"], Index::BTree(BTreeIndexBuilder::default()))
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["text"], Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let adapter = BaseTableAdapter::try_new(table.base_table().clone())
+            .await
+            .unwrap();
+        let fts = FullTextSearchQuery::new("beta".into());
+        for column in [ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION] {
+            let error = adapter
+                .with_fts_query(fts.clone())
+                .with_system_columns(&[column])
+                .unwrap_err();
+            assert!(error.to_string().contains("Lance V2 storage"), "{error}");
+        }
+        for query in [
+            table
+                .query()
+                .only_if("category = 1")
+                .select(Select::columns(&[
+                    "i",
+                    ROW_CREATED_AT_VERSION,
+                    ROW_LAST_UPDATED_AT_VERSION,
+                ])),
+            table
+                .query()
+                .full_text_search(fts)
+                .select(Select::columns(&[ROW_LAST_UPDATED_AT_VERSION])),
+        ] {
+            let error = query
+                .execute()
+                .await
+                .err()
+                .expect("legacy lineage scan must fail");
+            assert!(error.to_string().contains("Lance V2 storage"), "{error}");
+        }
+
+        let ctx = SessionContext::new();
+        let adapter = adapter.with_system_columns(&[ROW_ID, ROW_ADDR]).unwrap();
+        ctx.register_table("legacy", Arc::new(adapter)).unwrap();
+        let batches = ctx
+            .sql("SELECT _rowid, _rowaddr FROM legacy WHERE category = 1")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        for sql in [
+            "SELECT i, _row_created_at_version FROM legacy WHERE category = 1",
+            "SELECT i FROM legacy WHERE category = 1 AND _row_last_updated_at_version > 0",
+        ] {
+            let error = ctx.sql(sql).await.unwrap_err();
+            assert!(error.to_string().contains("No field named"), "{error}");
+        }
     }
 
     #[tokio::test]

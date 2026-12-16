@@ -15,7 +15,9 @@ mod tokenizer_models;
 pub(crate) use subquery_filter::PreparedSubquery;
 
 use super::NativeTable;
-use super::datafusion::{is_row_version_column, references_row_version};
+use super::datafusion::{
+    is_row_version_column, references_row_version, supports_row_version_columns,
+};
 use crate::connection::NamespaceClientPushdownOperation;
 use crate::error::{Error, Result};
 use crate::expr::expr_to_sql_string;
@@ -606,6 +608,21 @@ async fn create_plan_canonical(
         Some(prepared) => prepared.dataset.clone(),
         None => table.dataset.get().await?,
     };
+    let requests_row_version = match &base.select {
+        Select::Columns(columns) => columns.iter().any(|column| is_row_version_column(column)),
+        Select::Expr(expressions) => expressions
+            .iter()
+            .any(|(_, expr)| references_row_version(expr)),
+        _ => false,
+    } || matches!(&base.filter, Some(QueryFilter::Datafusion(expr)) if references_row_version(expr));
+    if requests_row_version && !supports_row_version_columns(&ds_ref) {
+        return Err(Error::InvalidInput {
+            message: format!(
+                "Row version columns require stable row IDs and Lance V2 storage at table version {}",
+                ds_ref.version_id()
+            ),
+        });
+    }
     if let Some(fts) = &query.base().full_text_search {
         tokenizer_models::prepare(&ds_ref, &fts.query).await?;
     }
@@ -628,21 +645,6 @@ async fn create_plan_canonical(
         Some(enable) => enable,
         None => has_spec,
     };
-    let requests_row_version = match &base.select {
-        Select::Columns(columns) => columns.iter().any(|column| is_row_version_column(column)),
-        Select::Expr(expressions) => expressions
-            .iter()
-            .any(|(_, expr)| references_row_version(expr)),
-        _ => false,
-    } || matches!(&base.filter, Some(QueryFilter::Datafusion(expr)) if references_row_version(expr));
-    if requests_row_version && !ds_ref.manifest().uses_stable_row_ids() {
-        return Err(Error::InvalidInput {
-            message: format!(
-                "Row version columns require stable row IDs, which are disabled at table version {}",
-                ds_ref.version_id()
-            ),
-        });
-    }
     if requests_row_version && use_rte {
         return Err(Error::NotSupported {
             message: "Row version columns require a base-table scan. Use use_rte(false) to read only the base table.".into(),
