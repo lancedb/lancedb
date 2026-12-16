@@ -257,6 +257,28 @@ def test_wrong_number_of_embeddings_is_an_error():
         Short(batch_size=3).compute_source_embeddings_with_retry(pa.array(TEXTS))
 
 
+@pytest.mark.parametrize(
+    ("batch_size", "by_keyword"), [(None, False), (None, True), (3, False)]
+)
+def test_wrong_number_of_embeddings_is_an_error_without_slicing(
+    batch_size, by_keyword
+):
+    class Short(TextEmbeddingFunction):
+        def ndims(self):
+            return 1
+
+        def generate_embeddings(self, texts, *args, **kwargs):
+            return [np.zeros(1) for _ in texts[:-1]]
+
+    kwargs = {"texts": pa.array(TEXTS[:3])} if by_keyword else {}
+    args = () if by_keyword else (pa.array(TEXTS[:3]),)
+
+    with pytest.raises(ValueError, match="returned 2 embeddings for 3 inputs"):
+        Short(batch_size=batch_size).compute_source_embeddings_with_retry(
+            *args, **kwargs
+        )
+
+
 def test_null_texts_are_not_embedded_and_keep_their_position():
     func, calls, _ = make_function()
     result = func.compute_source_embeddings(pa.array(["a", None, "bb", None]))

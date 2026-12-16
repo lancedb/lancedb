@@ -358,7 +358,7 @@ class EmbeddingFunction(BaseModel, ABC):
             self.compute_source_embeddings, max_retries=self.max_retries
         )
         input_key = None
-        if not args and kwargs and self.batch_size is not None:
+        if not args and kwargs:
             # Providers name the first argument differently (texts, images, inputs).
             try:
                 parameters = inspect.signature(
@@ -375,7 +375,19 @@ class EmbeddingFunction(BaseModel, ABC):
         inputs = args[0] if args else kwargs.get(input_key)
         bounds = _slice_bounds(inputs, self.batch_size)
         if bounds is None:
-            return compute(*args, **kwargs)
+            embeddings = list(compute(*args, **kwargs))
+            if (
+                isinstance(
+                    inputs, (pa.Array, pa.ChunkedArray, list, tuple, np.ndarray)
+                )
+                and not (isinstance(inputs, np.ndarray) and inputs.ndim == 0)
+                and len(embeddings) != len(inputs)
+            ):
+                raise ValueError(
+                    f"{type(self).__name__} returned {len(embeddings)} embeddings "
+                    f"for {len(inputs)} inputs"
+                )
+            return embeddings
 
         def embed_slice(start: int, stop: int) -> list:
             batch = _slice(inputs, start, stop)
