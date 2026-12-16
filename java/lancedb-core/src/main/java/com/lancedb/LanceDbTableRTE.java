@@ -193,8 +193,9 @@ public class LanceDbTableRTE {
   }
 
   private static Optional<RTEStats> parseRteStats(JsonNode response) {
-    JsonNode stats = response.path("rte_stats");
-    return stats.isMissingNode() || stats.isNull()
+    JsonFields.requiredObject(response, "get_rte_stats response");
+    JsonNode stats = response.get("rte_stats");
+    return stats == null || stats.isNull()
         ? Optional.empty()
         : Optional.of(RTEStats.fromJson(stats));
   }
