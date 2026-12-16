@@ -54,6 +54,60 @@ def stub_embedding(stub, model_id, response, truncated=False):
     )
 
 
+@pytest.mark.parametrize(
+    "response, message",
+    [
+        ({"message": "throttled"}, "^throttled$"),
+        ({}, "^Bedrock Titan response must contain"),
+        ({"embedding": None}, "^Bedrock Titan response must contain"),
+        (None, "^Bedrock Titan returned an unexpected response"),
+    ],
+)
+@pytest.mark.parametrize("model_name", ["bedrock-text", "bedrock-image"])
+def test_bedrock_titan_rejects_malformed_responses(
+    bedrock_runtime, model_name, response, message
+):
+    model = get_registry().get(model_name).create(max_retries=0)
+    with Stubber(bedrock_runtime) as stub:
+        stub_embedding(stub, model.name, response)
+        with pytest.raises(ValueError, match=message):
+            model.compute_query_embeddings("query")
+        stub.assert_no_pending_responses()
+
+
+@pytest.mark.parametrize(
+    "vector",
+    [[], ["1"], [True], [float("nan")], [float("inf")]],
+    ids=["empty", "non-numeric", "bool", "nan", "infinity"],
+)
+def test_bedrock_titan_rejects_invalid_vectors(bedrock_runtime, vector):
+    model = get_registry().get("bedrock-text").create(max_retries=0)
+    with Stubber(bedrock_runtime) as stub:
+        stub_embedding(stub, model.name, {"embedding": vector})
+        with pytest.raises(ValueError, match="^Bedrock Titan response must contain"):
+            model.compute_query_embeddings("query")
+        stub.assert_no_pending_responses()
+
+
+@pytest.mark.parametrize(
+    "model_name, model_id, embeddings",
+    [
+        ("bedrock-text", "cohere.embed-multilingual-v3", [None]),
+        ("bedrock-text", "cohere.embed-multilingual-v3", [[]]),
+        ("bedrock-image", COHERE_IMAGE, {"float": [None]}),
+    ],
+)
+def test_bedrock_cohere_rejects_invalid_vectors(
+    bedrock_runtime, model_name, model_id, embeddings
+):
+    model = get_registry().get(model_name).create(name=model_id, max_retries=0)
+    with Stubber(bedrock_runtime) as stub:
+        stub_embedding(stub, model_id, {"embeddings": embeddings})
+        with pytest.raises(ValueError, match="^Bedrock Cohere response must contain"):
+            model.compute_query_embeddings("query")
+        stub.assert_no_pending_responses()
+
+
 @pytest.mark.parametrize("model_name", ["bedrock-text", "bedrock-image"])
 @pytest.mark.parametrize("failure", [None, "truncated", "invalid_json"])
 def test_bedrock_response_body_is_closed(bedrock_runtime, model_name, failure):
