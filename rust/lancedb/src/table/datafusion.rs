@@ -1436,6 +1436,8 @@ pub mod tests {
 
     #[tokio::test]
     async fn test_row_version_columns_sql() {
+        use crate::query::{MetadataRequest, TrackTotalHits};
+
         let dir = tempdir().unwrap();
         let db = connect(dir.path().to_str().unwrap())
             .execute()
@@ -1512,6 +1514,24 @@ pub mod tests {
                 .as_ref(),
             &[3],
         );
+
+        let exact = MetadataRequest::new().track_total_hits(TrackTotalHits::Exact);
+        let mut result = table
+            .query()
+            .only_if("indexed = 100")
+            .select(Select::dynamic(&[("updated", ROW_LAST_UPDATED_AT_VERSION)]))
+            .execute_with_metadata(Default::default(), exact)
+            .await
+            .unwrap();
+        let batch = result.try_next().await.unwrap().unwrap();
+        assert_eq!(
+            batch["updated"]
+                .as_primitive::<arrow_array::types::UInt64Type>()
+                .values()
+                .as_ref(),
+            &[updated_at]
+        );
+        assert_eq!(result.finish().await.unwrap().total_hits.unwrap().value, 1);
     }
 
     #[tokio::test]
@@ -1529,6 +1549,7 @@ pub mod tests {
     #[tokio::test]
     async fn test_row_version_columns_reject_legacy_storage() {
         use crate::connection::LanceFileVersion;
+        use crate::query::{MetadataRequest, TrackTotalHits};
         use lance_index::scalar::FullTextSearchQuery;
 
         let dir = tempdir().unwrap();
@@ -1583,7 +1604,27 @@ pub mod tests {
                 .unwrap_err();
             assert!(error.to_string().contains("Lance V2 storage"), "{error}");
         }
+        let metadata = MetadataRequest::new().track_total_hits(TrackTotalHits::Exact);
         for query in [
+            table
+                .query()
+                .select(Select::columns(&[ROW_CREATED_AT_VERSION])),
+            table.query().select(Select::columns(&[
+                "`_row_created_at_version`",
+                "`_row_last_updated_at_version`",
+            ])),
+            table.query().select(Select::dynamic(&[(
+                "created",
+                "CAST(`_row_created_at_version` AS BIGINT)",
+            )])),
+            table
+                .query()
+                .only_if("_row_last_updated_at_version == 1")
+                .select(Select::columns(&["i"])),
+            table
+                .query()
+                .only_if_expr(col(ROW_CREATED_AT_VERSION).eq(lit(1_u64)))
+                .select(Select::columns(&["i"])),
             table
                 .query()
                 .only_if("category = 1")
@@ -1603,7 +1644,38 @@ pub mod tests {
                 .err()
                 .expect("legacy lineage scan must fail");
             assert!(error.to_string().contains("Lance V2 storage"), "{error}");
+            let error = query
+                .execute_with_metadata(Default::default(), metadata)
+                .await
+                .err()
+                .expect("legacy lineage scan with exact hit count must fail");
+            assert!(error.to_string().contains("Lance V2 storage"), "{error}");
         }
+        let page = table
+            .query()
+            .select(Select::columns(&["`_row_last_updated_at_version`"]))
+            .paginate(1);
+        for error in [
+            page.output_schema().await.unwrap_err(),
+            page.execute_page().await.unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("Lance V2 storage"), "{error}");
+        }
+
+        let ordinary = table
+            .query()
+            .only_if("text <> '_row_last_updated_at_version'")
+            .select(Select::dynamic(&[
+                ("i", "i"),
+                (ROW_LAST_UPDATED_AT_VERSION, "'_row_created_at_version'"),
+            ]))
+            .execute_with_metadata(Default::default(), metadata)
+            .await
+            .unwrap();
+        assert_eq!(
+            ordinary.finish().await.unwrap().total_hits.unwrap().value,
+            2
+        );
 
         let ctx = SessionContext::new();
         let adapter = adapter.with_system_columns(&[ROW_ID, ROW_ADDR]).unwrap();
