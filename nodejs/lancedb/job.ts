@@ -381,8 +381,15 @@ export class Job<T = void> {
    * `updated_by`, `emitted_from`, `emitted_by`, and `claim_entity` columns.
    */
   async events(options?: JobEventsOptions): Promise<ArrowTable> {
+    const limit = options?.limit;
+    if (
+      limit !== undefined &&
+      (!Number.isInteger(limit) || limit < 0 || limit > 0xffffffff)
+    ) {
+      throw new RangeError("limit must be an integer between 0 and 4294967295");
+    }
     const buf = await this.inner.events(
-      options?.limit,
+      limit,
       options?.filter,
       options?.pageToken,
     );
@@ -396,7 +403,11 @@ export class Job<T = void> {
   async *history(options?: JobEventsOptions): AsyncGenerator<ArrowTable> {
     let pageToken = options?.pageToken;
     for (;;) {
-      const page = await this.events({ ...options, pageToken });
+      const page = await this.events({
+        limit: options?.limit,
+        filter: options?.filter,
+        pageToken,
+      });
       yield page;
       const next = page.schema.metadata.get(
         "lancedb.job_coordinator.page_token",
