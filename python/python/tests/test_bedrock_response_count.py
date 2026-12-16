@@ -1,0 +1,127 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright The LanceDB Authors
+
+import io
+
+from PIL import Image
+import pytest
+
+from lancedb.embeddings import get_registry
+
+
+def _png_bytes() -> bytes:
+    with io.BytesIO() as buf:
+        Image.new("RGB", (8, 8), "red").save(buf, format="PNG")
+        return buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {},
+        {"embeddings": None},
+        {"embeddings": "not-a-list"},
+        {"embeddings": {0: [0.1, 0.2]}},
+        {"embeddings": {"float": [[0.1, 0.2]]}},
+        {"embeddings": []},
+        {"embeddings": [[0.1, 0.2], [0.3, 0.4]]},
+    ],
+)
+def test_bedrock_text_cohere_rejects_invalid_embedding_counts(monkeypatch, response):
+    model = (
+        get_registry()
+        .get("bedrock-text")
+        .create(name="cohere.embed-multilingual-v3", max_retries=0)
+    )
+    monkeypatch.setattr(
+        type(model), "_invoke_model", lambda self, body, *, max_retries=0: response
+    )
+
+    with pytest.raises(ValueError, match="Bedrock Cohere"):
+        model.compute_source_embeddings(["hello"])
+
+    with pytest.raises(ValueError, match="Bedrock Cohere"):
+        model.compute_query_embeddings("hello")
+
+
+def test_bedrock_text_cohere_preserves_valid_and_skipped_inputs(monkeypatch):
+    model = (
+        get_registry()
+        .get("bedrock-text")
+        .create(name="cohere.embed-english-v3", max_retries=0)
+    )
+    calls = []
+
+    def fake_invoke(self, body, *, max_retries=0):
+        calls.append(body)
+        return {"embeddings": [[1.0, 2.0]]}
+
+    monkeypatch.setattr(type(model), "_invoke_model", fake_invoke)
+
+    assert model.compute_source_embeddings(["alpha", "", None, "beta"]) == [
+        [1.0, 2.0],
+        None,
+        None,
+        [1.0, 2.0],
+    ]
+    assert model.compute_query_embeddings("query") == [[1.0, 2.0]]
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {},
+        {"embeddings": None},
+        {"embeddings": [[0.1, 0.2]]},
+        {"embeddings": {}},
+        {"embeddings": {"float": None}},
+        {"embeddings": {"float": "not-a-list"}},
+        {"embeddings": {"float": {0: [0.1, 0.2]}}},
+        {"embeddings": {"float": []}},
+        {"embeddings": {"float": [[0.1, 0.2], [0.3, 0.4]]}},
+    ],
+)
+def test_bedrock_image_cohere_rejects_invalid_embedding_counts(monkeypatch, response):
+    model = (
+        get_registry()
+        .get("bedrock-image")
+        .create(name="cohere.embed-v4:0", max_retries=0)
+    )
+    monkeypatch.setattr(
+        type(model), "_invoke_model", lambda self, body, *, max_retries=0: response
+    )
+
+    with pytest.raises(ValueError, match="Bedrock Cohere"):
+        model.compute_source_embeddings([_png_bytes()])
+
+    with pytest.raises(ValueError, match="Bedrock Cohere"):
+        model.compute_query_embeddings("sunset")
+
+    with pytest.raises(ValueError, match="Bedrock Cohere"):
+        model.compute_query_embeddings(Image.new("RGB", (8, 8), "blue"))
+
+
+def test_bedrock_image_cohere_preserves_valid_and_skipped_inputs(monkeypatch):
+    model = (
+        get_registry()
+        .get("bedrock-image")
+        .create(name="cohere.embed-v4:0", max_retries=0)
+    )
+    calls = []
+
+    def fake_invoke(self, body, *, max_retries=0):
+        calls.append(body)
+        return {"embeddings": {"float": [[0.5, 0.25]]}}
+
+    monkeypatch.setattr(type(model), "_invoke_model", fake_invoke)
+
+    assert model.compute_source_embeddings([_png_bytes(), None]) == [
+        [0.5, 0.25],
+        None,
+    ]
+    assert model.compute_query_embeddings("sunset") == [[0.5, 0.25]]
+    assert model.compute_query_embeddings(Image.new("RGB", (8, 8), "blue")) == [
+        [0.5, 0.25]
+    ]
+    assert len(calls) == 3

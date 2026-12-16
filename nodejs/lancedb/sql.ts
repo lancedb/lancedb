@@ -14,6 +14,7 @@ import {
   type TableLike,
   TimestampMillisecond,
   Utf8,
+  materializeViewColumns,
   vectorFromArray,
 } from "./arrow";
 import { sanitizeTable } from "./sanitize";
@@ -99,6 +100,8 @@ export async function toParameterBuffer(
     );
   }
   return Buffer.from(
-    await RecordBatchFileWriter.writeAll(table).toUint8Array(),
+    await RecordBatchFileWriter.writeAll(
+      materializeViewColumns(table),
+    ).toUint8Array(),
   );
 }
