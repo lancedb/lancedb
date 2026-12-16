@@ -41,6 +41,10 @@ MODELS_DIMS: dict[str, int] = {
 }
 
 
+def _non_blank(val: Optional[str]) -> Optional[str]:
+    return val if isinstance(val, str) and val.strip() else None
+
+
 @register("watsonx", safe_to_restore=True)
 class WatsonxEmbeddings(TextEmbeddingFunction):
     """
@@ -122,13 +126,31 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
         *args,
         **kwargs,
     ) -> List[List[float]]:
-        if len(texts) == 0:
+        text_list = list(texts)
+        if not text_list:
             return []
-        return self._watsonx_client.embed_documents(
-            texts=list(texts),
-            *args,
-            **kwargs,
-        )
+        if args:
+            embeddings = self._watsonx_client.embed_documents(
+                text_list,
+                *args,
+                **kwargs,
+            )
+        else:
+            embeddings = self._watsonx_client.embed_documents(
+                texts=text_list,
+                **kwargs,
+            )
+        if not isinstance(embeddings, list):
+            raise ValueError(
+                f"Expected watsonx embed_documents to return a list, "
+                f"got {type(embeddings).__name__}."
+            )
+        if len(embeddings) != len(text_list):
+            raise ValueError(
+                f"Expected {len(text_list)} embeddings from watsonx, "
+                f"got {len(embeddings)}."
+            )
+        return embeddings
 
     @cached_property
     def _watsonx_client(self):
@@ -139,7 +161,11 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
 
         # --- credentials ---
         # Explicit field takes priority; env var is the fallback.
-        api_key = self.api_key or os.environ.get("WATSONX_API_KEY")
+        api_key = (
+            _non_blank(self.api_key)
+            if self.api_key is not None
+            else _non_blank(os.environ.get("WATSONX_API_KEY"))
+        )
         if not api_key:
             raise ValueError(
                 "WATSONX_API_KEY not set. Either set it in your environment or "
@@ -154,12 +180,13 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
         # Explicit field always wins; env var is consulted only when the
         # corresponding field was not set, so passing project_id= never
         # conflicts with a stray WATSONX_SPACE_ID env var and vice-versa.
-        space_id, project_id = self.space_id, self.project_id
-
-        if project_id is None and space_id is None:
+        if self.project_id is None and self.space_id is None:
             # Neither was passed explicitly — fall back to env vars.
-            project_id = os.environ.get("WATSONX_PROJECT_ID")
-            space_id = os.environ.get("WATSONX_SPACE_ID")
+            project_id = _non_blank(os.environ.get("WATSONX_PROJECT_ID"))
+            space_id = _non_blank(os.environ.get("WATSONX_SPACE_ID"))
+        else:
+            project_id = _non_blank(self.project_id)
+            space_id = _non_blank(self.space_id)
 
         if project_id and space_id:
             raise ValueError("Provide either `project_id` or `space_id`, not both.")

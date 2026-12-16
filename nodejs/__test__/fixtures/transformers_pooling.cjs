@@ -269,6 +269,42 @@ async function main() {
       assert.equal(getMissingForwardCalls(), 0);
       return;
     }
+    case "empty-input": {
+      const transformers = await import("@huggingface/transformers");
+      transformers.env.allowRemoteModels = false;
+      transformers.env.allowLocalModels = false;
+
+      let tokenizerCalls = 0;
+      let forwardCalls = 0;
+      transformers.AutoTokenizer.from_pretrained = async () => {
+        return async (texts) => {
+          tokenizerCalls += 1;
+          if (texts.length === 0) {
+            throw new Error("tokenizer must not be called with []");
+          }
+          throw new Error(
+            `unexpected tokenizer texts: ${JSON.stringify(texts)}`,
+          );
+        };
+      };
+      transformers.AutoModel.from_pretrained = async () => ({
+        config: {
+          // biome-ignore lint/style/useNamingConvention: Transformers model config.
+          hidden_size: 2,
+        },
+        async forward() {
+          forwardCalls += 1;
+          throw new Error("model.forward must not be called for []");
+        },
+      });
+
+      const embedding = new TransformersEmbeddingFunction();
+      await embedding.init();
+      assert.deepEqual(await embedding.computeSourceEmbeddings([]), []);
+      assert.equal(tokenizerCalls, 0);
+      assert.equal(forwardCalls, 0);
+      return;
+    }
     default:
       throw new Error(`Unknown test case: ${testCase}`);
   }

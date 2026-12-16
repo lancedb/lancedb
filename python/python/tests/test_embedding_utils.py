@@ -1,0 +1,328 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright The LanceDB Authors
+
+import time
+
+import pytest
+from lancedb.embeddings.utils import RateLimiter
+
+
+class FakeClock:
+    def __init__(self, initial: float = 1000.0, oversleep: float = 0.0):
+        self.now = initial
+        self.oversleep = oversleep
+        self.sleep_calls: list[float] = []
+        self.fail_on_sleep: BaseException | None = None
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, duration: float) -> None:
+        self.sleep_calls.append(duration)
+        if self.fail_on_sleep is not None:
+            exc = self.fail_on_sleep
+            self.fail_on_sleep = None
+            raise exc
+        self.now += duration + self.oversleep
+
+
+def _install_fake_clock(
+    monkeypatch: pytest.MonkeyPatch, initial: float = 1000.0, oversleep: float = 0.0
+) -> FakeClock:
+    clock = FakeClock(initial=initial, oversleep=oversleep)
+    monkeypatch.setattr(time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(time, "sleep", clock.sleep)
+    return clock
+
+
+def test_rate_limiter_uses_monotonic_clock(monkeypatch: pytest.MonkeyPatch):
+    clock = _install_fake_clock(monkeypatch, initial=500.0)
+    monkeypatch.setattr(
+        time,
+        "time",
+        lambda: pytest.fail("RateLimiter must use time.monotonic(), not time.time()"),
+    )
+
+    limiter = RateLimiter(max_calls=1, period=1.0)
+    call_times: list[float] = []
+
+    @limiter
+    def record() -> None:
+        call_times.append(clock.monotonic())
+
+    record()
+    record()
+
+    assert call_times == [500.0, 501.0]
+    assert clock.sleep_calls == [1.0]
+
+
+def test_rate_limiter_single_call_per_period_no_rollover_burst(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    clock = _install_fake_clock(monkeypatch, initial=1000.0)
+    limiter = RateLimiter(max_calls=1, period=1.0)
+    call_times: list[float] = []
+
+    @limiter
+    def record() -> None:
+        call_times.append(clock.monotonic())
+
+    for _ in range(5):
+        record()
+
+    assert call_times == [1000.0, 1001.0, 1002.0, 1003.0, 1004.0]
+    for prev, curr in zip(call_times, call_times[1:]):
+        assert curr - prev >= 1.0
+
+
+def test_rate_limiter_multiple_calls_per_period_sliding_window(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    clock = _install_fake_clock(monkeypatch, initial=1000.0)
+    limiter = RateLimiter(max_calls=2, period=1.0)
+    call_times: list[float] = []
+
+    @limiter
+    def record() -> None:
+        call_times.append(clock.monotonic())
+
+    for _ in range(6):
+        record()
+
+    assert call_times == [1000.0, 1000.0, 1001.0, 1001.0, 1002.0, 1002.0]
+    for start in call_times:
+        in_window = [t for t in call_times if start <= t < start + 1.0]
+        assert len(in_window) <= 2
+
+
+def test_rate_limiter_oversleep_jitter_no_premature_burst(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    clock = _install_fake_clock(monkeypatch, initial=1000.0, oversleep=0.25)
+    limiter = RateLimiter(max_calls=2, period=1.0)
+    call_times: list[float] = []
+
+    @limiter
+    def record() -> None:
+        call_times.append(clock.monotonic())
+
+    for _ in range(6):
+        record()
+
+    assert call_times == [1000.0, 1000.0, 1001.25, 1001.25, 1002.5, 1002.5]
+    for start in call_times:
+        in_window = [t for t in call_times if start <= t < start + 1.0]
+        assert len(in_window) <= 2
+
+
+def test_rate_limiter_partial_elapsed_time_in_window(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    clock = _install_fake_clock(monkeypatch, initial=1000.0)
+    limiter = RateLimiter(max_calls=2, period=1.0)
+    call_times: list[float] = []
+
+    @limiter
+    def record() -> None:
+        call_times.append(clock.monotonic())
+
+    record()
+    clock.now += 0.4
+    record()
+    record()
+    record()
+    record()
+
+    assert clock.sleep_calls == [pytest.approx(0.6), pytest.approx(1.0)]
+    assert call_times == pytest.approx([1000.0, 1000.4, 1001.0, 1001.0, 1002.0])
+
+
+@pytest.mark.parametrize("period", [0.0, -1.0])
+def test_rate_limiter_non_positive_period_never_sleeps(
+    monkeypatch: pytest.MonkeyPatch, period: float
+):
+    clock = _install_fake_clock(monkeypatch, initial=1000.0)
+    limiter = RateLimiter(max_calls=1, period=period)
+    calls = 0
+
+    @limiter
+    def record() -> None:
+        nonlocal calls
+        calls += 1
+
+    for _ in range(5):
+        record()
+
+    assert calls == 5
+    assert clock.sleep_calls == []
+
+
+def test_rate_limiter_keyboard_interrupt_in_sleep_does_not_wedge_or_consume_slot(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    clock = _install_fake_clock(monkeypatch, initial=1000.0)
+    limiter = RateLimiter(max_calls=2, period=1.0)
+    call_times: list[float] = []
+
+    @limiter
+    def record() -> None:
+        call_times.append(clock.monotonic())
+
+    record()
+    record()
+
+    clock.fail_on_sleep = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        record()
+
+    # Interrupt occurred mid-window; next call finishes remaining 0.7s wait and
+    # starts the new window with a full allowance of 2 calls.
+    clock.now += 0.3
+    record()
+    record()
+    record()
+
+    assert clock.sleep_calls == [
+        pytest.approx(1.0),
+        pytest.approx(0.7),
+        pytest.approx(1.0),
+    ]
+    assert call_times == pytest.approx([1000.0, 1000.0, 1001.0, 1001.0, 1002.0])
+
+
+def test_rate_limiter_keyboard_interrupt_after_window_elapsed_keeps_full_window(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    clock = _install_fake_clock(monkeypatch, initial=1000.0)
+    limiter = RateLimiter(max_calls=2, period=1.0)
+    call_times: list[float] = []
+
+    @limiter
+    def record() -> None:
+        call_times.append(clock.monotonic())
+
+    record()
+    record()
+
+    clock.fail_on_sleep = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        record()
+
+    # Window elapses before retry; neither slot in the new window was consumed.
+    clock.now = 1001.0
+    record()
+    record()
+    record()
+
+    assert clock.sleep_calls == [pytest.approx(1.0), pytest.approx(1.0)]
+    assert call_times == [1000.0, 1000.0, 1001.0, 1001.0, 1002.0]
+
+
+def test_rate_limiter_rejects_nan_period(monkeypatch: pytest.MonkeyPatch):
+    _install_fake_clock(monkeypatch, initial=1000.0)
+    with pytest.raises(ValueError, match="NaN"):
+        RateLimiter(max_calls=1, period=float("nan"))
+
+    limiter = RateLimiter(max_calls=1, period=1.0)
+    limiter.period = float("nan")
+
+    @limiter
+    def record() -> None:
+        pass
+
+    with pytest.raises(ValueError, match="NaN"):
+        record()
+
+
+def test_rate_limiter_rechecks_deadline_after_early_wakeup(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    clock = FakeClock(initial=1000.0)
+    sleeps: list[float] = []
+
+    def early_wake_sleep(duration: float) -> None:
+        sleeps.append(duration)
+        if len(sleeps) == 1:
+            clock.now += duration * 0.75
+        else:
+            clock.now += duration
+
+    monkeypatch.setattr(time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(time, "sleep", early_wake_sleep)
+
+    limiter = RateLimiter(max_calls=2, period=1.0)
+    call_times: list[float] = []
+
+    @limiter
+    def record() -> None:
+        call_times.append(clock.monotonic())
+
+    for _ in range(3):
+        record()
+
+    assert sleeps == [pytest.approx(1.0), pytest.approx(0.25)]
+    assert call_times == pytest.approx([1000.0, 1000.0, 1001.0])
+
+
+def test_rate_limiter_reentrant_signal_and_interrupt_preserves_window(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    clock = FakeClock(initial=1000.0)
+    sleep_calls: list[float] = []
+
+    outer_sleep_entered = False
+
+    def reentrant_sleep(duration: float) -> None:
+        nonlocal outer_sleep_entered
+        sleep_calls.append(duration)
+        if not outer_sleep_entered:
+            outer_sleep_entered = True
+            clock.now += 0.035
+            # Nested call while outer caller is waiting must still wait out the window.
+            record()
+            raise KeyboardInterrupt()
+        clock.now += duration
+
+    monkeypatch.setattr(time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(time, "sleep", reentrant_sleep)
+
+    limiter = RateLimiter(max_calls=2, period=0.3)
+    call_times: list[float] = []
+
+    @limiter
+    def record() -> None:
+        call_times.append(clock.monotonic())
+
+    record()
+    record()
+    with pytest.raises(KeyboardInterrupt):
+        record()
+
+    # After the nested call consumed 1 slot at t=1000.3, only 1 slot remains in
+    # [1000.3, 1000.6); the next call runs immediately and the following sleeps.
+    record()
+    record()
+
+    assert sleep_calls == [
+        pytest.approx(0.3),
+        pytest.approx(0.265),
+        pytest.approx(0.3),
+    ]
+    assert call_times == pytest.approx([1000.0, 1000.0, 1000.3, 1000.3, 1000.6])
+    for start in call_times:
+        in_window = [t for t in call_times if start - 1e-12 <= t < start + 0.3 - 1e-12]
+        assert len(in_window) <= 2
+
+
+def test_rate_limiter_check_sleep_idempotent_while_window_exhausted(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    clock = _install_fake_clock(monkeypatch, initial=1000.0)
+    limiter = RateLimiter(max_calls=2, period=1.0)
+
+    results = [limiter._check_sleep() for _ in range(5)]
+    assert results == [0.0, 0.0, 1.0, 1.0, 1.0]
+
+    clock.now += 1.0
+    assert [limiter._check_sleep() for _ in range(3)] == [0.0, 0.0, 1.0]

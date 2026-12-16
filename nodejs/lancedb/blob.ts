@@ -348,14 +348,35 @@ export interface BlobDescriptor {
   source: BlobDescriptorSource;
 }
 
+const UINT8_MAX = 255;
+const UINT32_MAX = 0xffff_ffff;
+const UINT64_MAX = 0xffff_ffff_ffff_ffffn;
+
+function descriptorUint(value: unknown, field: string, max: number): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < 0 ||
+    value > max
+  ) {
+    throw new TypeError(
+      `blob descriptor ${field} must be an integer between 0 and ${max}`,
+    );
+  }
+  return value === 0 ? 0 : value;
+}
+
 function descriptorBigInt(value: bigint | number, field: string): bigint {
   if (typeof value === "bigint") {
     if (value < 0n) {
       throw new TypeError(`blob descriptor ${field} cannot be negative`);
     }
+    if (value > UINT64_MAX) {
+      throw new TypeError(`blob descriptor ${field} cannot exceed uint64 max`);
+    }
     return value;
   }
-  if (!Number.isSafeInteger(value) || value < 0) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
     throw new TypeError(
       `blob descriptor ${field} must be a non-negative safe integer or bigint`,
     );
@@ -365,26 +386,56 @@ function descriptorBigInt(value: bigint | number, field: string): bigint {
 
 /** @ignore */
 export function toNativeBlobDescriptor(descriptor: BlobDescriptor) {
+  if (descriptor == null || typeof descriptor !== "object") {
+    throw new TypeError("blob descriptor must be an object");
+  }
+  const kind = descriptor.kind;
+  const position = descriptor.position;
+  const size = descriptor.size;
+  const blobId = descriptor.blob_id;
+  const blobUri = descriptor.blob_uri;
+  const source = descriptor.source;
+  const sourceFields =
+    source != null && typeof source === "object"
+      ? {
+          uri: source.uri,
+          version: source.version,
+          committedAtMicros: source.committed_at_micros,
+          branch: source.branch,
+          column: source.column,
+          rowReference: source.row_reference,
+          rowIsAddress: source.row_is_address,
+        }
+      : null;
+
+  const validatedKind = descriptorUint(kind, "kind", UINT8_MAX);
+  const validatedPosition = descriptorBigInt(position, "position");
+  const validatedSize = descriptorBigInt(size, "size");
+  const validatedBlobId = descriptorUint(blobId, "blob_id", UINT32_MAX);
+  if (sourceFields === null) {
+    throw new TypeError("blob descriptor source must be an object");
+  }
+
   return {
-    kind: descriptor.kind,
-    position: descriptorBigInt(descriptor.position, "position"),
-    size: descriptorBigInt(descriptor.size, "size"),
-    blobId: descriptor.blob_id,
-    blobUri: descriptor.blob_uri,
+    kind: validatedKind,
+    position: validatedPosition,
+    size: validatedSize,
+    blobId: validatedBlobId,
+    blobUri,
     source: {
-      uri: descriptor.source.uri,
-      version: descriptorBigInt(descriptor.source.version, "source.version"),
+      uri: sourceFields.uri,
+      version: descriptorBigInt(sourceFields.version, "source.version"),
       committedAtMicros: descriptorBigInt(
-        descriptor.source.committed_at_micros,
+        sourceFields.committedAtMicros,
         "source.committed_at_micros",
       ),
-      branch: descriptor.source.branch ?? undefined,
-      column: descriptor.source.column,
+      branch: sourceFields.branch ?? undefined,
+      column: sourceFields.column,
       rowReference: descriptorBigInt(
-        descriptor.source.row_reference,
+        sourceFields.rowReference,
         "source.row_reference",
       ),
-      rowIsAddress: descriptor.source.row_is_address,
+      rowIsAddress: sourceFields.rowIsAddress,
     },
   };
 }

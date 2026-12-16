@@ -73,6 +73,7 @@ class TransformersEmbeddingFunction(EmbeddingFunction):
             self.name, trust_remote_code=self.trust_remote_code, revision=self.revision
         )
         self._model.to(self.device)
+        self._model.eval()
 
     def remote_code_model(self) -> Optional[Tuple[str, Optional[str]]]:
         return (self.name, self.revision)
@@ -91,15 +92,19 @@ class TransformersEmbeddingFunction(EmbeddingFunction):
     ) -> List[Union[np.array, None]]:
         texts = self.sanitize_input(texts)
         embedding = []
+        torch = None
         for text in texts:
             # A null row has no embedding (the tokenizer rejects None).
             if text is None:
                 embedding.append(None)
                 continue
+            if torch is None:
+                torch = attempt_import_or_raise("torch")
             encoding = self._tokenizer(
                 text, return_tensors="pt", padding=True, truncation=True
             ).to(self.device)
-            emb = self._model(**encoding).last_hidden_state.mean(dim=1).squeeze()
+            with torch.no_grad():
+                emb = self._model(**encoding).last_hidden_state.mean(dim=1).squeeze()
             embedding.append(emb.tolist())
 
         return embedding

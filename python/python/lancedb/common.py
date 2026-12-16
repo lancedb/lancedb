@@ -58,17 +58,32 @@ def _casting_recordbatch_iter(
     for batch in input_iter:
         if not isinstance(batch, pa.RecordBatch):
             raise TypeError(f"Expected RecordBatch, got {type(batch)}")
-        if batch.schema != schema:
+        if not batch.schema.equals(schema, check_metadata=True):
             try:
                 # RecordBatch doesn't have a cast method, but table does.
-                batch = pa.Table.from_batches([batch]).cast(schema).to_batches()[0]
-            except pa.lib.ArrowInvalid:
+                table = pa.Table.from_batches([batch]).cast(schema)
+            except (
+                pa.ArrowInvalid,
+                pa.ArrowNotImplementedError,
+                pa.ArrowTypeError,
+            ):
                 raise ValueError(
                     f"Input RecordBatch iterator yielded a batch with schema that "
                     f"does not match the expected schema.\nExpected:\n{schema}\n"
                     f"Got:\n{batch.schema}"
                 )
-        yield batch
+            batches = table.to_batches()
+            if batches:
+                yield from batches
+            else:
+                # Casting a zero-row batch yields no batches, so build an empty
+                # batch for the target schema instead.
+                yield pa.RecordBatch.from_arrays(
+                    [pa.nulls(0, type=field.type) for field in schema],
+                    schema=schema,
+                )
+        else:
+            yield batch
 
 
 def data_to_reader(

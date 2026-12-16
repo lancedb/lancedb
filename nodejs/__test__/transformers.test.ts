@@ -54,3 +54,11 @@ describe("Transformers embedding dimension validation", () => {
     );
   });
 });
+
+test("TransformersEmbeddingFunction.computeSourceEmbeddings([]) resolves to [] without calling tokenizer", () => {
+  execFileSync(
+    process.execPath,
+    [resolve(__dirname, "fixtures", "transformers_pooling.cjs"), "empty-input"],
+    { stdio: "pipe", timeout: 15_000 },
+  );
+});

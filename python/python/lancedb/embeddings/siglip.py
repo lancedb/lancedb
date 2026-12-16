@@ -150,22 +150,31 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
         if isinstance(image, PIL_Image.Image):
             return image.convert("RGB") if image.mode != "RGB" else image
-        elif isinstance(image, bytes):
-            return PIL_Image.open(io.BytesIO(image)).convert("RGB")
+
+        source: Union[str, io.BytesIO]
+        if isinstance(image, bytes):
+            source = io.BytesIO(image)
         elif isinstance(image, str):
             # On Windows a drive prefix can look like a URI scheme.
             if os.path.splitdrive(image)[0]:
-                return PIL_Image.open(image).convert("RGB")
-            parsed = urlparse.urlparse(image)
-            if not parsed.scheme:
-                return PIL_Image.open(image).convert("RGB")
-            if parsed.scheme == "file":
-                return PIL_Image.open(url2pathname(parsed.path)).convert("RGB")
-            if parsed.scheme in ("http", "https"):
-                image_bytes = self._fetch_image_url(image)
-                return PIL_Image.open(io.BytesIO(image_bytes)).convert("RGB")
-            raise NotImplementedError(
-                "Only filesystem paths and HTTP(S) URLs are supported"
-            )
+                source = image
+            else:
+                parsed = urlparse.urlparse(image)
+                if not parsed.scheme:
+                    source = image
+                elif parsed.scheme == "file":
+                    source = url2pathname(parsed.path)
+                elif parsed.scheme in ("http", "https"):
+                    source = io.BytesIO(self._fetch_image_url(image))
+                else:
+                    raise NotImplementedError(
+                        "Only filesystem paths and HTTP(S) URLs are supported"
+                    )
         else:
             raise ValueError(f"Unsupported image type: {type(image)}")
+
+        if isinstance(source, io.BytesIO):
+            with source, PIL_Image.open(source) as opened:
+                return opened.convert("RGB")
+        with PIL_Image.open(source) as opened:
+            return opened.convert("RGB")

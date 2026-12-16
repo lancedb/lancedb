@@ -110,7 +110,9 @@ def to_parameter_batch(
             [_parameter_array(value) for value in parameters.values()],
             names=[str(name) for name in parameters.keys()],
         )
-    elif isinstance(parameters, Sequence) and not isinstance(parameters, (str, bytes)):
+    elif isinstance(parameters, Sequence) and not isinstance(
+        parameters, (str, bytes, bytearray, memoryview)
+    ):
         batch = pa.RecordBatch.from_arrays(
             [_parameter_array(value) for value in parameters],
             names=[str(position + 1) for position in range(len(parameters))],

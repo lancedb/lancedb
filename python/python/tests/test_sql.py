@@ -273,9 +273,12 @@ def test_parameters_are_exactly_one_row(parameters):
         to_parameter_batch(parameters)
 
 
-def test_parameters_must_be_a_collection():
+@pytest.mark.parametrize(
+    "parameters", ["SELECT 1", b"abc", bytearray(b"abc"), memoryview(b"abc")]
+)
+def test_parameters_must_be_a_collection(parameters):
     with pytest.raises(TypeError, match="query parameters"):
-        to_parameter_batch("SELECT 1")
+        to_parameter_batch(parameters)
 
 
 @pytest.mark.asyncio

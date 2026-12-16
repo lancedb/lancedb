@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import contextlib
 import logging
 from typing import Any, List, Optional, Tuple, Union, Literal
 
@@ -21,6 +22,30 @@ JoinType = Literal[
     "right outer",
     "full outer",
 ]
+
+
+def _close_on_error(reader: Any, primary_error: BaseException) -> None:
+    """Close a reader after an error without masking the primary exception."""
+    try:
+        reader.close()
+    except Exception as close_err:
+        logging.debug(
+            "Failed to close PyArrow reader during error cleanup: %s",
+            close_err,
+        )
+        primary_error.add_note(f"Cleanup close() also failed: {close_err!r}")
+
+
+@contextlib.contextmanager
+def _closing_preserving_error(reader: Any):
+    """Close a reader on exit without masking an active primary exception."""
+    try:
+        yield reader
+    except BaseException as exc:
+        _close_on_error(reader, exc)
+        raise
+    else:
+        reader.close()
 
 
 class PyarrowScannerAdapter(pa.dataset.Scanner):
@@ -142,7 +167,8 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
         """
         if isinstance(self.filter, pa.compute.Expression):
             # stream the batches so memory does not grow with the matching rows
-            return sum(batch.num_rows for batch in self.to_reader())
+            with _closing_preserving_error(self.to_reader()) as reader:
+                return sum(batch.num_rows for batch in reader)
         return self.table.count_rows(self.filter)
 
     def from_batches(self, **kwargs):
@@ -174,24 +200,21 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
     def head(self, num_rows: int):
         if num_rows == 0:
             if isinstance(self.filter, pa.compute.Expression):
-                source_reader = pa.RecordBatchReader.from_batches(
-                    self._expression_source_schema(), iter(())
-                )
-                try:
+                with _closing_preserving_error(
+                    pa.RecordBatchReader.from_batches(
+                        self._expression_source_schema(), iter(())
+                    )
+                ) as source_reader:
                     scanner = pa.dataset.Scanner.from_batches(
                         source_reader,
                         columns=self.columns,
                         filter=self.filter,
                     )
                     return scanner.projected_schema.empty_table()
-                finally:
-                    source_reader.close()
-            reader = self.to_reader(limit=1)
-            try:
+            with _closing_preserving_error(self.to_reader(limit=1)) as reader:
                 return reader.schema.empty_table()
-            finally:
-                reader.close()
-        return self.to_reader(limit=num_rows).read_all()
+        with _closing_preserving_error(self.to_reader(limit=num_rows)) as reader:
+            return reader.read_all()
 
     @property
     def projected_schema(self):
@@ -207,7 +230,8 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
         return self.to_reader()
 
     def to_table(self):
-        return self.to_reader().read_all()
+        with _closing_preserving_error(self.to_reader()) as reader:
+            return reader.read_all()
 
     def to_reader(self, *, limit: Optional[int] = None):
         if isinstance(self.filter, pa.compute.Expression):
@@ -257,18 +281,24 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
                 source_reader,
                 **from_batches_kwargs,
             )
-        except Exception:
-            source_reader.close()
+        except BaseException as exc:
+            _close_on_error(source_reader, exc)
             raise
         return scanner, source_reader
 
     def _to_reader_with_expression(self, *, limit: Optional[int] = None):
         if limit is not None and limit <= 0:
             raise ValueError("limit must be positive")
-        scanner, _ = self._scanner_with_expression()
-        if limit is None:
+        scanner, source_reader = self._scanner_with_expression()
+        if limit is not None:
+            with _closing_preserving_error(source_reader):
+                table = scanner.head(limit)
+            return table.to_reader()
+        try:
             return scanner.to_reader()
-        return scanner.head(limit).to_reader()
+        except BaseException as exc:
+            _close_on_error(source_reader, exc)
+            raise
 
 
 class PyarrowDatasetAdapter(pa.dataset.Dataset):
