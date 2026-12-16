@@ -855,6 +855,10 @@ impl Query {
         self.inner = self.inner.clone().ordered_results(ordered);
     }
 
+    pub fn _disable_namespace_pushdown(&mut self) {
+        self.inner = self.inner.clone().disable_namespace_pushdown();
+    }
+
     #[pyo3(signature = (enabled=None))]
     pub fn fast_search(&mut self, enabled: Option<bool>) {
         self.inner
@@ -1336,6 +1340,10 @@ impl FTSQuery {
         self.inner = self.inner.clone().ordered_results(ordered);
     }
 
+    pub fn _disable_namespace_pushdown(&mut self) {
+        self.inner = self.inner.clone().disable_namespace_pushdown();
+    }
+
     pub fn r#where(&mut self, predicate: String) {
         self.inner = self.inner.clone().only_if(predicate);
     }
@@ -1644,6 +1652,10 @@ pub struct VectorQuery {
 impl VectorQuery {
     pub fn ordered_results(&mut self, ordered: bool) {
         self.inner = self.inner.clone().ordered_results(ordered);
+    }
+
+    pub fn _disable_namespace_pushdown(&mut self) {
+        self.inner = self.inner.clone().disable_namespace_pushdown();
     }
 
     pub fn r#where(&mut self, predicate: String) {
@@ -2118,15 +2130,33 @@ impl HybridQuery {
     }
 
     pub fn to_vector_query(&mut self) -> PyResult<VectorQuery> {
+        let mut inner = self.inner_vec.inner.clone().ordered_results(true);
+        let fts_requires_local = self
+            .inner_fts
+            .inner
+            .clone()
+            .full_text_search(self.inner_fts.fts_query_for_execution())
+            .requires_local_namespace_execution();
+        if fts_requires_local || inner.requires_local_namespace_execution() {
+            inner = inner.disable_namespace_pushdown();
+        }
         Ok(VectorQuery {
-            inner: self.inner_vec.inner.clone().ordered_results(true),
+            inner,
             scan_memory: self.inner_vec.scan_memory,
         })
     }
 
     pub fn to_fts_query(&mut self) -> PyResult<FTSQuery> {
+        let mut inner = self.inner_fts.inner.clone().ordered_results(true);
+        let fts_requires_local = inner
+            .clone()
+            .full_text_search(self.inner_fts.fts_query_for_execution())
+            .requires_local_namespace_execution();
+        if fts_requires_local || self.inner_vec.inner.requires_local_namespace_execution() {
+            inner = inner.disable_namespace_pushdown();
+        }
         Ok(FTSQuery {
-            inner: self.inner_fts.inner.clone().ordered_results(true),
+            inner,
             fts_query: self.inner_fts.fts_query.clone(),
             export_fts_query: self.inner_fts.export_fts_query.clone(),
             scan_memory: self.inner_fts.scan_memory,

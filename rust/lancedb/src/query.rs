@@ -1315,6 +1315,10 @@ pub struct QueryRequest {
 
     /// Whether [`QueryBase::offset`] was explicitly called by the caller.
     pub(crate) explicit_offset: bool,
+
+    /// Internal guard set when a sibling hybrid leg requires local execution so
+    /// both legs read from the same Embedded snapshot.
+    pub(crate) disable_namespace_pushdown: bool,
 }
 
 #[derive(Clone)]
@@ -1358,6 +1362,7 @@ impl Default for QueryRequest {
             pagination: None,
             explicit_limit: false,
             explicit_offset: false,
+            disable_namespace_pushdown: false,
         }
     }
 }
@@ -1660,6 +1665,19 @@ impl Query {
 
     pub fn current_request(&self) -> &QueryRequest {
         &self.request
+    }
+
+    #[doc(hidden)]
+    pub fn disable_namespace_pushdown(mut self) -> Self {
+        self.request.disable_namespace_pushdown = true;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn requires_local_namespace_execution(&self) -> bool {
+        crate::table::query::requires_local_namespace_execution(&AnyQuery::Query(
+            self.request.clone(),
+        ))
     }
 
     fn single_search_rerank(&self) -> Option<SingleSearchRerank<'_>> {
@@ -2009,6 +2027,19 @@ impl VectorQuery {
 
     pub fn current_request(&self) -> &VectorQueryRequest {
         &self.request
+    }
+
+    #[doc(hidden)]
+    pub fn disable_namespace_pushdown(mut self) -> Self {
+        self.request.base.disable_namespace_pushdown = true;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn requires_local_namespace_execution(&self) -> bool {
+        crate::table::query::requires_local_namespace_execution(&AnyQuery::VectorQuery(
+            self.request.clone(),
+        ))
     }
 
     fn single_search_rerank(&self) -> Option<SingleSearchRerank<'_>> {
@@ -2419,6 +2450,15 @@ impl VectorQuery {
         vector_query
             .share_subquery_filter_with_options(&mut fts_query, &internal_options)
             .await?;
+        // Keep both hybrid legs on the same local snapshot whenever either leg
+        // requires local execution instead of mixing server-latest pushdown
+        // results with a local snapshot.
+        if fts_query.requires_local_namespace_execution()
+            || vector_query.requires_local_namespace_execution()
+        {
+            fts_query = fts_query.disable_namespace_pushdown();
+            vector_query = vector_query.disable_namespace_pushdown();
+        }
         let (fts_results, vec_results) = try_join!(
             fts_query.inner_execute_with_options(internal_options.clone()),
             vector_query.inner_execute_with_options(internal_options)
@@ -2670,15 +2710,11 @@ impl VectorQuery {
         &self,
         options: QueryExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
-        let plan = self.create_plan(options.clone()).await?;
-        let inner = execute_plan(plan, Default::default())?;
-        let inner = MaxBatchLengthStream::new_boxed(inner, options.max_batch_length as usize);
-        let inner = if let Some(timeout) = options.timeout {
-            TimeoutStream::new_boxed(inner, timeout)
-        } else {
-            inner
-        };
-        Ok(DatasetRecordBatchStream::new(inner).into())
+        Ok(self
+            .parent
+            .query(&AnyQuery::VectorQuery(self.request.clone()), options)
+            .await?
+            .into())
     }
 }
 

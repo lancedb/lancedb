@@ -11760,7 +11760,10 @@ class AsyncTable:
                 async_query = async_query.wand_factor(query.full_text_query.wand_factor)
 
         if getattr(query, "_force_local_namespace", False):
-            async_query._force_local_namespace = True
+            if hasattr(async_query, "_force_local_namespace_execution"):
+                async_query._force_local_namespace_execution()
+            else:
+                async_query._force_local_namespace = True
 
         if query.with_row_address and isinstance(async_query, AsyncQuery):
             async_query = async_query.with_row_address()

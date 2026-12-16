@@ -14,6 +14,59 @@ from .registry import register
 from .utils import TEXT, weak_lru
 
 
+def _validate_group_embeddings(
+    cls_name: str, res: object, expected_count: int
+) -> List[List[float]]:
+    """Validate that a group response is a 2D numeric matrix matching expected_count."""
+    if isinstance(res, np.ndarray):
+        if res.ndim != 2 or res.shape[1] == 0 or res.dtype.kind not in ("i", "u", "f"):
+            raise ValueError(
+                f"{cls_name} returned invalid {res.ndim}D embeddings with "
+                f"shape {res.shape} and dtype {res.dtype} for {expected_count} texts"
+            )
+        if res.shape[0] != expected_count:
+            raise ValueError(
+                f"{cls_name} returned {res.shape[0]} embeddings for "
+                f"{expected_count} texts"
+            )
+        return res.tolist()
+
+    encoded = res.tolist() if hasattr(res, "tolist") else res
+    if not isinstance(encoded, list):
+        raise ValueError(
+            f"{cls_name} returned a non-2D embeddings payload for "
+            f"{expected_count} texts"
+        )
+    if len(encoded) != expected_count:
+        raise ValueError(
+            f"{cls_name} returned {len(encoded)} embeddings for {expected_count} texts"
+        )
+    expected_width: Optional[int] = None
+    for row in encoded:
+        if not isinstance(row, list) or len(row) == 0:
+            raise ValueError(
+                f"{cls_name} returned invalid non-2D embeddings for "
+                f"{expected_count} texts"
+            )
+        if expected_width is None:
+            expected_width = len(row)
+        elif len(row) != expected_width:
+            raise ValueError(
+                f"{cls_name} returned inconsistent embedding widths for "
+                f"{expected_count} texts"
+            )
+        if not all(
+            isinstance(value, (int, float, np.integer, np.floating))
+            and not isinstance(value, (bool, np.bool_, np.timedelta64))
+            for value in row
+        ):
+            raise ValueError(
+                f"{cls_name} returned non-numeric embedding values for "
+                f"{expected_count} texts"
+            )
+    return encoded
+
+
 @register("instructor")
 class InstructorEmbeddingFunction(TextEmbeddingFunction):
     """
@@ -149,7 +202,10 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
                 show_progress_bar=self.show_progress_bar,
                 normalize_embeddings=self.normalize_embeddings,
             )
-            for i, embedding in zip(indices, res.tolist()):
+            # A group must return one 2D numeric embedding per text. Otherwise
+            # 1D outputs or zip() can drop embeddings or store scalars.
+            encoded = _validate_group_embeddings(type(self).__name__, res, len(indices))
+            for i, embedding in zip(indices, encoded):
                 embeddings[i] = embedding
         return embeddings
 

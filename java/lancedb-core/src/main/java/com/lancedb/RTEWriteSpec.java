@@ -231,15 +231,27 @@ public class RTEWriteSpec {
    * none.
    */
   static RTEWriteSpec fromJson(JsonNode node) {
+    JsonFields.requiredObject(node, CONTEXT);
     JsonNode shardingNode = node.get("sharding");
-    if (shardingNode == null || shardingNode.get("mode") == null) {
-      throw new IllegalStateException("get_rte_spec response has no sharding mode");
+    if (shardingNode == null || shardingNode.isNull()) {
+      throw new IllegalStateException(CONTEXT + " is missing required field 'sharding'");
     }
-    Sharding sharding = Sharding.fromWireName(shardingNode.get("mode").asText());
+    if (!shardingNode.isObject()) {
+      throw new IllegalStateException(
+          CONTEXT + " field 'sharding' is not a JSON object: " + shardingNode);
+    }
 
-    String column = shardingNode.hasNonNull("column") ? shardingNode.get("column").asText() : null;
-    Integer numBuckets =
-        shardingNode.hasNonNull("num_buckets") ? shardingNode.get("num_buckets").asInt() : null;
+    JsonNode modeNode = shardingNode.get("mode");
+    if (modeNode == null || modeNode.isNull()) {
+      throw new IllegalStateException(CONTEXT + " has no sharding mode");
+    }
+    if (!modeNode.isTextual()) {
+      throw new IllegalStateException(
+          CONTEXT + " field 'sharding.mode' is not a string: " + modeNode);
+    }
+    final Sharding sharding = Sharding.fromWireName(modeNode.asText());
+    final String column = optionalShardingText(shardingNode, "column");
+    final Integer numBuckets = optionalShardingInt(shardingNode, "num_buckets");
 
     // Absent or null is the automatic selection; anything else has to be an
     // array of names. Reading a string or an object as automatic would turn a
@@ -283,6 +295,30 @@ public class RTEWriteSpec {
     }
 
     return new RTEWriteSpec(sharding, column, numBuckets, maintainedIndexes, defaults);
+  }
+
+  private static String optionalShardingText(JsonNode shardingNode, String field) {
+    JsonNode value = shardingNode.get(field);
+    if (value == null || value.isNull()) {
+      return null;
+    }
+    if (!value.isTextual()) {
+      throw new IllegalStateException(
+          CONTEXT + " field 'sharding." + field + "' is not a string: " + value);
+    }
+    return value.asText();
+  }
+
+  private static Integer optionalShardingInt(JsonNode shardingNode, String field) {
+    JsonNode value = shardingNode.get(field);
+    if (value == null || value.isNull()) {
+      return null;
+    }
+    if (!value.isIntegralNumber() || !value.canConvertToInt()) {
+      throw new IllegalStateException(
+          CONTEXT + " field 'sharding." + field + "' is not a 32-bit integer: " + value);
+    }
+    return value.intValue();
   }
 
   @Override

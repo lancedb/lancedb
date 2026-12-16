@@ -8586,6 +8586,8 @@ class AsyncVectorQuery(
             self
         """
         self._force_local_namespace = True
+        if hasattr(self._inner, "_disable_namespace_pushdown"):
+            self._inner._disable_namespace_pushdown()
         return self
 
     def rerank(
