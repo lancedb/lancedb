@@ -527,6 +527,15 @@ public class LanceDbTableRTETest {
   public void testCheckpointRejectsMalformedStats() {
     Map<String, String> malformed = new LinkedHashMap<String, String>();
     malformed.put("no response body at all", "");
+    malformed.put("array response envelope", "[]");
+    malformed.put("string response envelope", "\"not an object\"");
+    malformed.put("number response envelope", "42");
+    malformed.put("boolean response envelope", "true");
+    malformed.put("top-level null response envelope", "null");
+    malformed.put("array rte_stats field", "{\"rte_stats\":[]}");
+    malformed.put("string rte_stats field", "{\"rte_stats\":\"not an object\"}");
+    malformed.put("number rte_stats field", "{\"rte_stats\":42}");
+    malformed.put("boolean rte_stats field", "{\"rte_stats\":true}");
     malformed.put("stats object with no table shards", "{\"rte_stats\":{}}");
     malformed.put(
         "table shard missing its required fields", "{\"rte_stats\":{\"table_shards\":[{}]}}");
@@ -556,15 +565,56 @@ public class LanceDbTableRTETest {
     }
   }
 
-  /** The one shape that legitimately means "this table has no RTE write path". */
+  /**
+   * A non-object envelope during drain polling must also throw rather than reporting checkpoint
+   * completion.
+   */
+  @Test
+  public void testCheckpointRejectsMalformedStatsDuringDrain() {
+    for (String envelope : Arrays.asList("[]", "\"not an object\"", "42", "true", "null")) {
+      setUpFresh();
+      enqueue("flush_rte", 200, "");
+      enqueue("get_rte_stats", 200, stats(tableShard("shard-0", false, 7L)));
+      enqueue("get_rte_stats", 200, envelope);
+
+      assertThrows(
+          IllegalStateException.class,
+          () -> rte.checkpointRTE(),
+          "drain envelope " + envelope + " must not report convergence");
+      assertEquals(0, countCalls("compact_rte"));
+    }
+  }
+
+  /** Object envelopes with null or absent {@code rte_stats} mean RTE is not enabled. */
   @Test
   public void testCheckpointTreatsNullStatsAsNotWalBacked() {
-    enqueue("flush_rte", 200, "");
-    enqueue("get_rte_stats", 200, "{\"rte_stats\":null}");
+    for (String body : Arrays.asList("{\"rte_stats\":null}", "{}")) {
+      setUpFresh();
+      enqueue("flush_rte", 200, "");
+      enqueue("get_rte_stats", 200, body);
 
-    rte.checkpointRTE();
+      rte.checkpointRTE();
 
-    assertEquals(1, countCalls("get_rte_stats"));
+      assertEquals(1, countCalls("get_rte_stats"));
+      assertEquals(0, countCalls("compact_rte"));
+    }
+  }
+
+  @Test
+  public void testGetRTEStatsRejectsNonObjectEnvelopesAndAcceptsAbsentStats() {
+    for (String envelope : Arrays.asList("[]", "\"not an object\"", "42", "true", "null")) {
+      setUpFresh();
+      enqueue("get_rte_stats", 200, envelope);
+
+      assertThrows(
+          IllegalStateException.class,
+          () -> rte.getRTEStats(),
+          "envelope " + envelope + " must throw");
+    }
+
+    setUpFresh();
+    enqueue("get_rte_stats", 200, "{}");
+    assertFalse(rte.getRTEStats().isPresent());
   }
 
   // ===========================================================================
