@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 import base64
-import os
-from typing import ClassVar, TYPE_CHECKING, List, Union, Any, Generator, Optional
-
-from pathlib import Path
-from urllib.parse import urlparse
+from contextlib import closing
 from io import BytesIO
+import os
+from pathlib import Path
+from typing import ClassVar, TYPE_CHECKING, List, Union, Any, Generator, Optional, cast
+from urllib.parse import urlparse
 
 import numpy as np
 import pyarrow as pa
@@ -17,7 +17,7 @@ from .registry import register
 from .utils import api_key_not_found_help, IMAGES, TEXT
 
 if TYPE_CHECKING:
-    import PIL
+    import PIL.Image
 
 # Token limits for different VoyageAI models
 VOYAGE_TOTAL_TOKEN_LIMITS = {
@@ -71,7 +71,23 @@ def is_video_path(path: Path) -> bool:
     return path.suffix.lower() in VIDEO_EXTENSIONS
 
 
-def transform_input(input_data: Union[str, bytes, Path]):
+def _encode_pil_image(image: "PIL.Image.Image") -> dict[str, str]:
+    """Encode a PIL image as a base64 RGB JPEG payload without closing the input."""
+    converted = image.convert("RGB")
+    try:
+        with BytesIO() as buffered:
+            converted.save(buffered, format="JPEG")
+            img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
+    finally:
+        if converted is not image:
+            converted.close()
+    return {
+        "type": "image_base64",
+        "image_base64": "data:image/jpeg;base64," + img_str,
+    }
+
+
+def transform_input(input_data: Union[str, bytes, Path, "PIL.Image.Image"]):
     PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
     if isinstance(input_data, str):
         if is_valid_url(input_data):
@@ -82,22 +98,10 @@ def transform_input(input_data: Union[str, bytes, Path]):
         else:
             content = {"type": "text", "text": input_data}
     elif isinstance(input_data, PIL_Image.Image):
-        buffered = BytesIO()
-        input_data.convert("RGB").save(buffered, format="JPEG")
-        img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
-        content = {
-            "type": "image_base64",
-            "image_base64": "data:image/jpeg;base64," + img_str,
-        }
+        content = _encode_pil_image(cast("PIL.Image.Image", input_data))
     elif isinstance(input_data, bytes):
-        img = PIL_Image.open(BytesIO(input_data))
-        buffered = BytesIO()
-        img.convert("RGB").save(buffered, format="JPEG")
-        img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
-        content = {
-            "type": "image_base64",
-            "image_base64": "data:image/jpeg;base64," + img_str,
-        }
+        with BytesIO(input_data) as stream, PIL_Image.open(stream) as img, closing(img):
+            content = _encode_pil_image(img)
     elif isinstance(input_data, Path):
         if is_video_path(input_data):
             # Read video file and encode as base64
@@ -109,14 +113,8 @@ def transform_input(input_data: Union[str, bytes, Path]):
                 "video_base64": video_str,
             }
         else:
-            img = PIL_Image.open(input_data)
-            buffered = BytesIO()
-            img.convert("RGB").save(buffered, format="JPEG")
-            img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
-            content = {
-                "type": "image_base64",
-                "image_base64": "data:image/jpeg;base64," + img_str,
-            }
+            with PIL_Image.open(input_data) as img, closing(img):
+                content = _encode_pil_image(img)
     else:
         raise ValueError("Each input should be either str, bytes, Path or Image.")
 
@@ -132,6 +130,10 @@ def sanitize_multimodal_input(inputs: Union[TEXT, IMAGES]) -> List[Any]:
         inputs = [inputs]
     elif isinstance(inputs, list):
         pass  # Already a list, use as-is
+    elif isinstance(inputs, np.ndarray):
+        if inputs.ndim != 1:
+            raise ValueError("Each input should be either str, bytes, Path or Image.")
+        inputs = inputs.tolist()
     elif isinstance(inputs, pa.Array):
         inputs = inputs.to_pylist()
     elif isinstance(inputs, pa.ChunkedArray):
@@ -159,7 +161,11 @@ def _estimate_multimodal_tokens(multimodal_input: dict) -> int:
             tokens += len(segment["text"])
         elif segment["type"] == "image_base64":
             data = base64.b64decode(segment["image_base64"].split(",", 1)[1])
-            with PIL_Image.open(BytesIO(data)) as image:
+            with (
+                BytesIO(data) as stream,
+                PIL_Image.open(stream) as image,
+                closing(image),
+            ):
                 pixels = image.width * image.height
             pixels = min(max(pixels, MIN_IMAGE_PIXELS), MAX_IMAGE_PIXELS)
             tokens += pixels // PIXELS_PER_TOKEN
@@ -435,6 +441,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
                         input_type="document",
                         **kwargs,
                     )
+                    self._check_batch_size(batch, result.embeddings)
                     embeddings.extend(result.embeddings)
                 return embeddings
             # Extract texts for batching
@@ -554,6 +561,14 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
 
             return embed_batch
 
+    @staticmethod
+    def _check_batch_size(batch, embeddings):
+        if len(embeddings) != len(batch):
+            raise ValueError(
+                f"VoyageAI returned {len(embeddings)} embeddings "
+                f"for {len(batch)} inputs"
+            )
+
     def _embed_with_batching(
         self, client, texts: List[str], input_type: str = "document", **kwargs
     ) -> List[np.array]:
@@ -585,6 +600,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         all_embeddings = []
         for batch in self._build_batches(client, texts):
             batch_embeddings = embed_fn(batch)
+            self._check_batch_size(batch, batch_embeddings)
             all_embeddings.extend(batch_embeddings)
 
         return all_embeddings

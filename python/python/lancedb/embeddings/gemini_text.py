@@ -2,15 +2,16 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
-import os
+from collections.abc import Sequence
 from functools import cached_property
+import os
 from typing import List, Optional, Union
 
 import numpy as np
-from pydantic import ConfigDict
+from pydantic import ConfigDict, Field
 
 from ..util import attempt_import_or_raise
-from .base import TextEmbeddingFunction
+from .base import EmbeddingFunction, TextEmbeddingFunction
 from .registry import register
 from .utils import TEXT, api_key_not_found_help
 
@@ -18,6 +19,21 @@ EMBEDDING_BATCH_SIZE = 100
 # Only the full 3072-dimensional output of gemini-embedding-001 is returned
 # L2-normalized by the API; truncated outputs have to be normalized by the caller.
 FULL_EMBEDDING_DIMS = 3072
+
+
+def _gemini_client():
+    attempt_import_or_raise("google.genai", "google-genai")
+
+    if not os.environ.get("GOOGLE_API_KEY"):
+        api_key_not_found_help("google")
+
+    from google import genai as genai_module
+    from lancedb import __version__
+
+    return genai_module.Client(
+        api_key=os.environ.get("GOOGLE_API_KEY"),
+        http_options={"headers": {"x-goog-api-client": f"lancedb/{__version__}"}},
+    )
 
 
 @register("gemini-text")
@@ -108,10 +124,8 @@ class GeminiText(TextEmbeddingFunction):
 
     def compute_source_embeddings(self, texts: TEXT, *args, **kwargs) -> List[np.array]:
         texts = self.sanitize_input(texts)
-        task_type = (
-            kwargs.get("task_type") or self.source_task_type
-        )  # assume source task type if not passed by `compute_query_embeddings`
-        return self.generate_embeddings(texts, task_type=task_type)
+        kwargs["task_type"] = kwargs.get("task_type") or self.source_task_type
+        return self.generate_embeddings(texts, **kwargs)
 
     def generate_embeddings(
         self, texts: Union[List[str], np.ndarray], *args, **kwargs
@@ -157,7 +171,38 @@ class GeminiText(TextEmbeddingFunction):
                 contents=chunk,
                 config=config,
             )
-            embeddings.extend([np.array(e.values) for e in response.embeddings])
+            chunk_embeddings = getattr(response, "embeddings", None)
+            if chunk_embeddings is None:
+                chunk_embeddings = []
+            elif not isinstance(chunk_embeddings, Sequence) or isinstance(
+                chunk_embeddings, (str, bytes)
+            ):
+                raise ValueError(
+                    f"Gemini returned invalid embeddings payload for {len(chunk)} texts"
+                )
+            if len(chunk_embeddings) != len(chunk):
+                raise ValueError(
+                    f"Gemini returned {len(chunk_embeddings)} embeddings for "
+                    f"{len(chunk)} texts"
+                )
+            chunk_vectors = []
+            for offset, embedding in enumerate(chunk_embeddings):
+                values = (
+                    None if embedding is None else getattr(embedding, "values", None)
+                )
+                vector = None if values is None else np.array(values)
+                if vector is None or vector.size == 0:
+                    raise ValueError(
+                        "Gemini returned missing embedding values at index "
+                        f"{valid_indices[i + offset]}"
+                    )
+                if vector.shape != (self.ndims(),):
+                    raise ValueError(
+                        f"Gemini returned shape {vector.shape} at index "
+                        f"{valid_indices[i + offset]}, expected ({self.ndims()},)"
+                    )
+                chunk_vectors.append(vector)
+            embeddings.extend(chunk_vectors)
 
         if (
             self.normalize
@@ -166,11 +211,6 @@ class GeminiText(TextEmbeddingFunction):
         ):
             embeddings = [self._l2_normalize(e) for e in embeddings]
 
-        if len(embeddings) != len(valid_indices):
-            raise ValueError(
-                f"Gemini returned {len(embeddings)} embeddings for "
-                f"{len(valid_indices)} texts"
-            )
         results: List[Union[np.ndarray, None]] = [None] * len(texts)
         for idx, embedding in zip(valid_indices, embeddings):
             results[idx] = embedding
@@ -183,19 +223,116 @@ class GeminiText(TextEmbeddingFunction):
 
     @cached_property
     def client(self):
-        attempt_import_or_raise("google.genai", "google-genai")
+        return _gemini_client()
 
-        if not os.environ.get("GOOGLE_API_KEY"):
-            api_key_not_found_help("google")
 
-        from google import genai as genai_module
-        from lancedb import __version__
+@register("gemini-multimodal")
+class GeminiMultimodal(EmbeddingFunction):
+    """Embed text and binary media with the Gemini Embedding 2 API.
 
-        return genai_module.Client(
-            api_key=os.environ.get("GOOGLE_API_KEY"),
-            http_options={
-                "headers": {
-                    "x-goog-api-client": f"lancedb/{__version__}",
-                }
-            },
-        )
+    Install `google-genai` and set `GOOGLE_API_KEY`. Use a string source column
+    for text, or a binary column containing encoded media of the configured
+    MIME type. Null values, blank text, and empty bytes produce null embeddings.
+    Pass text directly to table search. To search with media, call
+    `compute_query_embeddings` with the encoded bytes and pass the resulting
+    vector to table search.
+
+    Parameters
+    ----------
+    dim : int, default 3072
+        Number of dimensions per vector, between 128 and 3072.
+    mime_type : str, default "image/png"
+        MIME type for binary inputs. Use a type supported by the model, such
+        as `image/jpeg`, `audio/mpeg` or `application/pdf`.
+
+    Examples
+    --------
+    ```python
+    from pathlib import Path
+
+    import lancedb
+    from lancedb.embeddings import get_registry
+    from lancedb.pydantic import LanceModel, Vector
+
+    model = get_registry().get("gemini-multimodal").create(dim=768)
+
+    class Photo(LanceModel):
+        image: bytes = model.SourceField()
+        vector: Vector(model.ndims()) = model.VectorField()
+
+    table = lancedb.connect("photos").create_table("images", schema=Photo)
+    table.add([{"image": Path("sunset.png").read_bytes()}])
+    matches = table.search("a sunset over the ocean").limit(5).to_list()
+    ```
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    dim: int = Field(default=FULL_EMBEDDING_DIMS, ge=128, le=FULL_EMBEDDING_DIMS)
+    mime_type: str = "image/png"
+
+    @cached_property
+    def client(self):
+        return _gemini_client()
+
+    def ndims(self) -> int:
+        return self.dim
+
+    def compute_source_embeddings(self, inputs) -> list[np.ndarray | None]:
+        values = [inputs] if isinstance(inputs, bytes) else self.sanitize_input(inputs)
+        results: list[np.ndarray | None] = [None] * len(values)
+        valid = [
+            (index, value)
+            for index, value in enumerate(values)
+            if value is not None
+            and not (isinstance(value, str) and not value.strip())
+            and not (isinstance(value, bytes) and not value)
+        ]
+        if not valid:
+            return results
+        if any(not isinstance(value, (str, bytes)) for _, value in valid):
+            raise TypeError("Gemini Embedding 2 inputs must be text or media bytes")
+        types = attempt_import_or_raise("google.genai.types", "google-genai")
+        config = types.EmbedContentConfig(output_dimensionality=self.dim)
+        for start in range(0, len(valid), EMBEDDING_BATCH_SIZE):
+            chunk = valid[start : start + EMBEDDING_BATCH_SIZE]
+            contents = []
+            for _, value in chunk:
+                part = (
+                    types.Part.from_text(text=value)
+                    if isinstance(value, str)
+                    else types.Part.from_bytes(data=value, mime_type=self.mime_type)
+                )
+                # A separate Content for each row prevents Gemini aggregating rows.
+                contents.append(types.Content(parts=[part]))
+            response = self.client.models.embed_content(
+                model="gemini-embedding-2", contents=contents, config=config
+            )
+            embeddings = response.embeddings or []
+            if len(embeddings) != len(chunk):
+                raise ValueError(
+                    f"Gemini returned {len(embeddings)} embeddings for "
+                    f"{len(chunk)} inputs"
+                )
+            for (index, _), embedding in zip(chunk, embeddings):
+                embedding_values = (
+                    None if embedding is None else getattr(embedding, "values", None)
+                )
+                if embedding_values is None:
+                    raise ValueError(
+                        f"Gemini returned missing embedding values at index {index}"
+                    )
+                vector = np.asarray(embedding_values, dtype=np.float32)
+                if vector.shape != (self.dim,):
+                    raise ValueError(
+                        f"Gemini returned an embedding with shape {vector.shape}; "
+                        f"expected ({self.dim},)"
+                    )
+                results[index] = vector
+        return results
+
+    def compute_query_embeddings(self, query: str | bytes) -> list[np.ndarray]:
+        [embedding] = self.compute_source_embeddings([query])
+        if embedding is None:
+            raise ValueError("Gemini Embedding 2 requires a non-empty query")
+        return [embedding]

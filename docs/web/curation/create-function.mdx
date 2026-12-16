@@ -202,13 +202,53 @@ class scale:
 ```
 </CodeGroup>
 
-Constructor parameters are **initialization fields**, bound once per binding
-rather than read per row -- mixed with per-row columns in the same call:
-`version(value=col("value"), factor=2.0)`. Load models, open clients, and
-build rate limiters in `__init__`; every batch the instance serves then
-reuses them, since an instance's state is shared across its own batches but
-never across other instances or workers. This is the pattern GPU inference
-and remote-API Functions both build on below.
+Constructor parameters are **initialization fields**. By default, each column
+binding supplies its own values, as in `version(value=col("value"), factor=2.0)`.
+Use `__init__` to load models, open clients, or build rate limiters. Every batch
+served by that instance reuses its state.
+
+### Fix constructor arguments for a version {#fixed-initialization}
+
+Use `init=` when a value must stay the same for every column using a Function
+version. For example, the width of an embedding determines both its Arrow type
+and the length of the zero vector returned for a missing input.
+
+<Note>
+Before registering a Function with `init=`, make sure your Python SDK, LanceDB
+Enterprise server, and Function worker images all support fixed constructor
+arguments. Before downgrading to a deployment without this support, move
+affected workloads to Function versions without fixed arguments.
+</Note>
+
+<CodeGroup>
+```python Python icon="python"
+import pyarrow as pa
+from lancedb import function
+
+class Embed:
+    def __init__(self, width: int, scale: float = 1.0):
+        self.width = width
+        self.scale = scale
+
+    def __call__(self, x: float | None) -> list[float]:
+        return [0.0 if x is None else x * self.scale] * self.width
+
+def embedding(width):
+    return function(
+        Embed, init={"width": width}, output_schema=pa.list_(pa.float32(), width)
+    )
+
+small = embedding(384)
+large = embedding(512)
+assert len(small(scale=2.0)(None)) == 384
+assert len(large()(None)) == 512
+```
+</CodeGroup>
+
+`@function` and `FunctionDefinition.from_module` also accept `init=`.
+Only `scale` remains available for local construction, `dry_run` and column
+binding. Passing `width` again raises an error. Fixed values are visible in
+version metadata. Use Secrets for credentials.
 
 ## GPU: batch inference, loaded once {#gpu}
 
@@ -292,6 +332,46 @@ must be at least the Function's per-worker count. Set it through
 The model loads once per worker instance, in `__init__`; `__call__` only
 encodes the batch it was handed. Registering the same logic as a plain
 function instead would reload the model on every single row.
+
+## Return a table: many rows per call {#table}
+
+A generator Function returns a table: each `yield` is one output row, zero or
+more per input row. Annotate its return as `Table`, with the row's columns in
+`output_schema`, or as `Table[<struct type>]`:
+
+<CodeGroup>
+```python Python icon="python"
+import pyarrow as pa
+from lancedb.functions import Table, function
+
+@function(
+    output_schema=pa.schema([
+        pa.field("chunk_index", pa.int64(), nullable=False),
+        pa.field("chunk_text", pa.utf8(), nullable=False),
+    ]),
+)
+def split_into_passages(text: str) -> Table:
+    size = 200
+    for index, start in enumerate(range(0, len(text), size)):
+        yield {"chunk_index": index, "chunk_text": text[start : start + size]}
+```
+
+```sql SQL icon="database"
+SELECT d.doc_id, p.chunk_index, p.chunk_text
+FROM documents AS d, split_into_passages(d.text) AS p
+```
+</CodeGroup>
+
+Rows are streamed as they are yielded, so one input row's output is never
+held in memory whole, unlike a Function that returns a `list`. A
+table-returning Function is called in `FROM`; it cannot be bound as a
+computed column. It runs once per row, is not retried after a failure, and
+does not support async generators, Blob inputs or `BlobWriter` rows.
+
+Table-returning Functions need a LanceDB Enterprise server and Function
+worker images that support them; an SDK upgrade alone does not enable them.
+On other deployments, return a `list` and expand it with
+[`UNNEST`](/curation/chunking#explode).
 
 ## Calling a remote service {#remote}
 
@@ -526,7 +606,7 @@ as `bytes`; this feature does not add streamed outputs.
     Bind a credential by reference instead of putting it in the function's source.
   </Card>
   <Card title="Chunk records into multiple rows" icon="diagram-subtask" href="/curation/chunking">
-    A Function whose output is a list, exploded into one row per element.
+    A Function that returns a list or yields rows, expanded into one row each.
   </Card>
   <Card title="Refresh a computed column" icon="arrows-rotate" href="/feature-engineering/refresh-column">
     Filling the column a Function is bound to, and re-filling it as inputs change.

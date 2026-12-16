@@ -15,10 +15,12 @@ import pytest
 import collections.abc
 from typing import Mapping, Sequence
 from lancedb.conftest import MockTextEmbeddingFunction
+from lancedb.index import FTS
 from lancedb.pydantic import (
     LanceModel,
     MultiVector,
     Vector,
+    model_to_dict,
     pydantic_to_schema,
 )
 from packaging.version import Version
@@ -131,6 +133,31 @@ def test_optional_structs():
         ]
     )
     assert schema == expect_schema
+
+
+def test_nested_root_models_use_their_root_type():
+    class Tags(pydantic.RootModel[list[str]]):
+        pass
+
+    class MaybeTags(pydantic.RootModel[Optional[list[str]]]):
+        pass
+
+    class TestModel(LanceModel):
+        tags: Tags
+        maybe_tags: MaybeTags
+
+    row = TestModel(tags=["news", "python"], maybe_tags=None)
+    schema = pydantic_to_schema(TestModel)
+
+    assert schema == pa.schema(
+        [
+            pa.field("tags", pa.list_(pa.utf8()), False),
+            pa.field("maybe_tags", pa.list_(pa.utf8()), True),
+        ]
+    )
+    assert pa.Table.from_pylist([model_to_dict(row)], schema=schema).to_pylist() == [
+        {"tags": ["news", "python"], "maybe_tags": None}
+    ]
 
 
 def test_optional_struct_list_py310():
@@ -991,6 +1018,27 @@ def test_pydantic_vector_rejects_invalid_dimensions(factory):
         factory(2**31)
 
 
+@pytest.mark.parametrize("factory", [Vector, MultiVector])
+@pytest.mark.parametrize("nullable", ["false", "", 0, 1, None, object()])
+def test_pydantic_vector_rejects_non_boolean_nullable(factory, nullable):
+    with pytest.raises(
+        TypeError,
+        match=f"nullable must be a bool, got {type(nullable).__name__}",
+    ):
+        factory(2, nullable=nullable)
+
+
+@pytest.mark.parametrize("factory", [Vector, MultiVector])
+@pytest.mark.parametrize(
+    "nullable,expected", [(True, True), (False, False), (np.bool_(True), True)]
+)
+def test_pydantic_vector_accepts_boolean_nullable(factory, nullable, expected):
+    class TestModel(LanceModel):
+        vector: factory(2, nullable=nullable)
+
+    assert TestModel.to_arrow_schema().field("vector").nullable is expected
+
+
 def test_schema_vector_rejects_invalid_dimensions():
     import lancedb
 
@@ -1341,117 +1389,43 @@ def test_aliased_lance_model_reads_back_its_own_table(mem_db):
     assert item.user_id == 1
 
 
-class _Street(BaseModel):
-    street_name: str = Field(alias="streetName")
+def test_to_pydantic_with_forbidden_extra_skips_search_columns(mem_db):
+    class Item(LanceModel):
+        model_config = pydantic.ConfigDict(extra="forbid")
+        text: str
+        vector: Vector(2)
 
+    item = Item(text="red fox", vector=[1.0, 2.0])
+    tbl = mem_db.create_table("items", data=[item])
+    tbl.create_index("text", config=FTS())
 
-class _Address(BaseModel):
-    zip_code: Optional[str] = Field(default=None, alias="zipCode")
-    street: Optional[_Street] = None
+    assert tbl.search([1.0, 2.0]).limit(1).to_pydantic(Item) == [item]
+    assert tbl.search("fox", query_type="fts").to_pydantic(Item) == [item]
+    assert tbl.search().with_row_id(True).to_pydantic(Item) == [item]
 
+    class ScoredItem(Item):
+        distance: float = Field(alias="_distance")
 
-class _Person(LanceModel):
-    person_id: int = Field(alias="personId")
-    home: _Address
-    work: Optional[_Address] = None
-    previous: List[_Address] = []
-    addresses: dict[str, _Address] = {}
-    optional_addresses: Optional[dict[str, _Address]] = None
-    address_lists: list[dict[str, _Address]] = []
-    vector: Vector(2)
-
-
-_PERSON = _Person(
-    personId=1,
-    home=_Address(zipCode="12345", street=_Street(streetName="Main St")),
-    previous=[_Address(zipCode="111"), _Address(street=_Street(streetName="Old"))],
-    addresses={"home": _Address(zipCode="12345")},
-    optional_addresses={"work": _Address(zipCode="999")},
-    address_lists=[{"old": _Address(zipCode="111")}],
-    vector=[0.5, 0.25],
-)
-
-
-def test_aliased_nested_models_read_back_their_own_table(mem_db):
-    # Nested models are stored under field names too, like the top level.
-    tbl = mem_db.create_table("nested_aliased", schema=_Person)
-    tbl.add([_PERSON])
-    assert tbl.to_arrow()["home"].type.names == ["zip_code", "street"]
-
-    assert tbl.search([0.5, 0.25]).limit(1).to_pydantic(_Person) == [_PERSON]
-    assert tbl.search().to_pydantic(_Person) == [_PERSON]
+    [scored] = tbl.search([1.0, 2.0]).limit(1).to_pydantic(ScoredItem)
+    assert scored.distance == 0.0
 
 
 @pytest.mark.asyncio
-async def test_aliased_nested_models_read_back_their_own_table_async(mem_db_async):
-    tbl = await mem_db_async.create_table("nested_aliased", schema=_Person)
-    await tbl.add([_PERSON])
+async def test_to_pydantic_with_forbidden_extra_rejects_stored_query_index(
+    mem_db, mem_db_async
+):
+    class Item(LanceModel):
+        model_config = pydantic.ConfigDict(extra="forbid")
+        id: int
 
-    assert await tbl.query().to_pydantic(_Person) == [_PERSON]
+    data = pa.table({"id": [1], "query_index": [7]})
+    tbl = mem_db.create_table("items", data=data)
+    with pytest.raises(pydantic.ValidationError, match="query_index"):
+        tbl.search().select(["id", "query_index"]).to_pydantic(Item)
 
-
-def test_to_pydantic_leaves_aliased_dict_inputs_alone(mem_db):
-    # A flat alias on another field can share a nested model's field name.
-    # Conversion must not rewrite that field's dict as if it were the model.
-    class Child(BaseModel):
-        user_id: int = Field(alias="userId")
-
-    class Row(LanceModel):
-        nested: Optional[Child] = Field(None, alias="other")
-        record: dict[str, int] = Field(alias="nested")
-
-    tbl = mem_db.create_table("collision", data=[{"nested": {"user_id": 42}}])
-    assert Row(**tbl.to_arrow().to_pylist()[0]).record == {"user_id": 42}
-    assert tbl.search().to_pydantic(Row)[0].record == {"user_id": 42}
-
-
-@pytest.mark.asyncio
-async def test_to_pydantic_leaves_aliased_dict_inputs_alone_async(mem_db_async):
-    class Child(BaseModel):
-        user_id: int = Field(alias="userId")
-
-    class Row(LanceModel):
-        nested: Optional[Child] = Field(None, alias="other")
-        record: dict[str, int] = Field(alias="nested")
-
-    tbl = await mem_db_async.create_table(
-        "collision", data=[{"nested": {"user_id": 42}}]
-    )
-    assert (await tbl.query().to_pydantic(Row))[0].record == {"user_id": 42}
-
-
-def test_to_pydantic_preserves_aliaspath_inputs(mem_db):
-    # Rewriting nested keys in place must not drop a parent AliasPath value.
-    from pydantic import AliasPath
-
-    class Address(BaseModel):
-        zip_code: int = Field(0, alias="zipCode")
-
-    class Order(LanceModel):
-        home: Address
-        saved_zip: int = Field(0, validation_alias=AliasPath("home", "zip_code"))
-
-    tbl = mem_db.create_table("path", data=[{"home": {"zip_code": 42}}])
-    [result] = tbl.search().to_pydantic(Order)
-    assert result.saved_zip == 42
-    assert result.home.zip_code == 42
-
-
-@pytest.mark.asyncio
-async def test_to_pydantic_preserves_aliaspath_inputs_async(mem_db_async):
-    from pydantic import AliasPath
-
-    class Address(BaseModel):
-        zip_code: int = Field(0, alias="zipCode")
-
-    class Order(LanceModel):
-        home: Address
-        saved_zip: int = Field(0, validation_alias=AliasPath("home", "zip_code"))
-
-    tbl = await mem_db_async.create_table("path", data=[{"home": {"zip_code": 42}}])
-    [result] = await tbl.query().to_pydantic(Order)
-    assert result.saved_zip == 42
-    assert result.home.zip_code == 42
+    async_tbl = await mem_db_async.create_table("items", data=data)
+    with pytest.raises(pydantic.ValidationError, match="query_index"):
+        await async_tbl.query().select(["id", "query_index"]).to_pydantic(Item)
 
 
 @pytest.mark.skipif(

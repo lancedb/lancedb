@@ -25,6 +25,7 @@ import pytest
 
 from lancedb import blob, col
 from lancedb.functions import (
+    Table,
     BlobWriter,
     FunctionDefinition,
     FunctionVersion,
@@ -61,7 +62,7 @@ def helper_package(tmp_path, monkeypatch):
         for path, source in files.items():
             target = root / path
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(textwrap.dedent(source))
+            target.write_bytes(textwrap.dedent(source).encode("utf-8"))
         monkeypatch.syspath_prepend(str(tmp_path))
         for module in [
             module for module in sys.modules if module.split(".")[0] == name
@@ -127,6 +128,96 @@ def test_class_function_declares_inputs_output_and_initialization():
     assert "class scale:" in source and "@function" not in source
 
 
+class Embed:
+    def __init__(self, width: int, scale: float, *, bias: float = 0.0):
+        self.width = width
+        self.scale = scale
+        self.bias = bias
+
+    def __call__(self, x: float | None) -> list[float]:
+        return [0.0 if x is None else x * self.scale + self.bias] * self.width
+
+
+@function(init={"bias": None, "offsets": [2, 3]})
+class Shift:
+    def __init__(self, offsets: list[int], bias: int = 4):
+        self.delta = offsets.pop() + bias
+
+    def __call__(self, x: int) -> int:
+        return x + self.delta
+
+
+def test_definition_fixes_embedding_width_across_instances_and_dry_runs():
+    def embedding(width):
+        return function(
+            Embed, init={"width": width}, output_schema=pa.list_(pa.float32(), width)
+        )
+
+    versions = [embedding(384), embedding(512)]
+    batch = pa.record_batch({"x": [None, 3.0]})
+    for width, definition in zip((384, 512), versions):
+        request = definition.registration_request
+        assert [f.name for f in request.signature.initialization] == ["scale", "bias"]
+        signature = json.loads(request.to_canonical_json())["signature"]
+        assert signature["fixed_initialization"] == [
+            {
+                "field": {"name": "width", "arrow_type": "int64", "nullable": False},
+                "value": width,
+            }
+        ]
+        payload = json.loads(
+            (FIXTURES / "remote_function_version.canonical.json").read_text()
+        )
+        version = FunctionVersion.from_json(
+            json.dumps({**payload, "signature": signature})
+        )
+        assert version.signature == request.signature
+        assert version(x=col("x"), scale=2).initialization == {"scale": 2}
+        with pytest.raises(TypeError, match="width"):
+            version(x=col("x"), scale=2, width=width)
+        with pytest.raises(TypeError, match="width"):
+            definition(2, width=width)
+        with pytest.raises(TypeError):
+            definition(2, 1)
+        with pytest.raises(ValueError, match="width"):
+            definition.dry_run(batch, init={"scale": 2, "width": width})
+        instance = definition(2, bias=1)
+        assert instance(None) == [0.0] * width
+        assert instance(3) == [7.0] * width
+        result = definition.dry_run(batch, init={"scale": 2, "bias": 1})
+        assert result.values.to_pylist() == [[0.0] * width, [7.0] * width]
+
+
+def test_fixed_initialization_snapshots_values_and_applies_defaults():
+    assert Shift()(1) == Shift()(1) == 8
+    request = json.loads(Shift.registration_request.to_canonical_json())
+    assert "initialization" not in request["signature"]
+    assert [p["value"] for p in request["signature"]["fixed_initialization"]] == [
+        [2, 3],
+        None,
+    ]
+    schema = pa.schema([pa.field("x", pa.int64(), nullable=False)])
+    result = Shift.dry_run(pa.record_batch([[1]], schema=schema))
+    assert result.values.to_pylist() == [8]
+
+
+def test_fixed_initialization_is_checked_at_definition():
+    with pytest.raises(TypeError, match="class"):
+        function(lambda x: x, init={"width": 1})
+    with pytest.raises(ValueError, match="unknown"):
+        function(Embed, init={"unknown": 1})
+    with pytest.raises(TypeError, match="width"):
+        function(Embed, init={"width": True})
+    with pytest.raises(TypeError, match="constant"):
+        function(Embed, init={"width": col("x")})
+    with pytest.raises(ValueError, match="width"):
+        function(Embed, init={"width": None})
+    assert (
+        function(Embed, init={}).registration_request
+        == function(Embed).registration_request
+    )
+
+
 def test_function_without_initialization_keeps_its_wire_form():
     @function
     def double(value: int) -> int:
@@ -134,45 +225,119 @@ def test_function_without_initialization_keeps_its_wire_form():
 
     request = json.loads(double.registration_request.to_canonical_json())
     assert "initialization" not in request["signature"]
+    assert "fixed_initialization" not in request["signature"]
     assert request["artifact"]["kind"] == "python_callable"
 
 
-@pytest.mark.filterwarnings("ignore:lancedb.udf is deprecated:DeprecationWarning")
-@pytest.mark.parametrize("decorator", [function, udf])
-@pytest.mark.parametrize("explicit_schemas", [False, True])
+_CHUNK = pa.struct([pa.field("text", pa.string(), False), ("ordinal", pa.int64())])
+_CHUNK_FIELDS = [
+    {"name": "text", "arrow_type": "utf8", "nullable": False},
+    {"name": "ordinal", "arrow_type": "int64", "nullable": True},
+]
+
+
 @pytest.mark.parametrize("class_function", [False, True])
+def test_generator_function_registers_a_table_output(helper_package, class_function):
+    signature = "__call__(self, body: str)" if class_function else "chunk(body: str)"
+    source = (
+        f"def {signature} -> Table[Chunk]:\n    yield {{'text': body, 'ordinal': 0}}\n"
+    )
+    if class_function:
+        source = "class chunk:\n" + textwrap.indent(source, "    ")
+    header = (
+        "from typing import Annotated\n"
+        "import pyarrow as pa\n"
+        "from lancedb.functions import Table\n"
+        "Chunk = Annotated[dict, pa.struct([pa.field('text', pa.string(), False), "
+        "('ordinal', pa.int64())])]\n"
+    )
+    module = helper_package("fx_table", {"__init__.py": header + source})
+    request = json.loads(
+        function(module.chunk).registration_request.to_canonical_json()
+    )
+    assert request["signature"]["output"] == {"kind": "table", "fields": _CHUNK_FIELDS}
+
+
+@pytest.mark.parametrize("output_schema", [pa.schema(_CHUNK), _CHUNK])
+def test_generator_function_takes_its_rows_from_output_schema(output_schema):
+    @function(
+        input_schema=pa.schema([pa.field("body", pa.string(), nullable=False)]),
+        output_schema=output_schema,
+    )
+    def chunk(body) -> Table:
+        yield {"text": body, "ordinal": 0}
+
+    output = json.loads(chunk.registration_request.to_canonical_json())["signature"][
+        "output"
+    ]
+    assert output == {"kind": "table", "fields": _CHUNK_FIELDS}
+
+
 @pytest.mark.parametrize(
-    ("declaration", "statement"),
+    ("source", "options", "message"),
     [
-        ("def", "yield value"),
-        ("def", "yield from [value]"),
-        ("async def", "yield value"),
+        ("async def f(value: int) -> int:\n    yield value\n", {}, "async generator"),
+        ("def f(value: int) -> int:\n    yield value\n", {}, "returns a table"),
+        (
+            "def f(value: int) -> Iterator[Chunk]:\n    yield value\n",
+            {},
+            "returns a table",
+        ),
+        (
+            "def f(value):\n    yield value\n",
+            {
+                "input_schema": pa.schema([pa.field("value", pa.int64(), False)]),
+                "output_schema": pa.schema(_CHUNK),
+            },
+            "returns a table",
+        ),
+        ("def f(value: int) -> Table:\n    yield value\n", {}, "needs its columns"),
+        (
+            "def f(value: int) -> Table[Chunk]:\n    return value\n",
+            {},
+            "must be a generator",
+        ),
+        (
+            "def f(value: int) -> Table[int]:\n    yield value\n",
+            {},
+            "rows of a struct type",
+        ),
+        (
+            "def f(value: int) -> Table[Optional[Chunk]]:\n    yield None\n",
+            {},
+            "cannot yield None rows",
+        ),
+        (
+            "def f(value) -> Table:\n    yield value\n",
+            {
+                "input_schema": pa.schema([pa.field("value", pa.int64(), False)]),
+                "output_schema": pa.int64(),
+            },
+            "rows of a struct type",
+        ),
+        (
+            "def f(value: pa.Array) -> Table:\n    yield value\n",
+            {
+                "input_schema": pa.schema([pa.field("value", pa.int64(), False)]),
+                "output_schema": pa.schema(_CHUNK),
+            },
+            "one row per call",
+        ),
     ],
 )
-def test_generator_functions_are_rejected_at_decoration(
-    helper_package, decorator, explicit_schemas, class_function, declaration, statement
+def test_generator_function_rejects_a_non_table_declaration(
+    helper_package, source, options, message
 ):
-    signature = (
-        "__call__(self, value: int)" if class_function else "generates(value: int)"
+    header = (
+        "from collections.abc import Iterator\n"
+        "from typing import Annotated, Optional\n"
+        "import pyarrow as pa\n"
+        "from lancedb.functions import Table\n"
+        "Chunk = Annotated[dict, pa.struct([('text', pa.string())])]\n"
     )
-    source = f"{declaration} {signature} -> int:\n    {statement}\n"
-    if class_function:
-        source = "class generates:\n" + textwrap.indent(source, "    ")
-    module = helper_package("fx_generator", {"__init__.py": source})
-    options = (
-        {
-            "input_schema": pa.schema([pa.field("value", pa.int64(), nullable=False)]),
-            "output_schema": pa.int64(),
-        }
-        if explicit_schemas
-        else {}
-    )
-    with pytest.raises(TypeError) as error:
-        decorator(**options)(module.generates)
-    message = str(error.value)
-    assert "generator Functions are not supported" in message
-    assert "return a value" in message
-    assert "return a list" in message
+    module = helper_package("fx_generator", {"__init__.py": header + source})
+    with pytest.raises(TypeError, match=message):
+        function(**options)(module.f)
 
 
 @pytest.mark.filterwarnings("ignore:lancedb.udf is deprecated:DeprecationWarning")
@@ -1364,6 +1529,331 @@ def test_vendored_package_resources_survive_an_isolated_import(
         ).registration_request.artifact.digest
         != first_digest
     )
+
+
+def module_batch(values, name="value"):
+    array = pa.array(values)
+    schema = pa.schema([pa.field(name, array.type, nullable=False)])
+    return pa.record_batch([array], schema=schema)
+
+
+def test_module_entry_runs_authored_decorator_and_preserves_traceback(helper_package):
+    source = textwrap.dedent("""\
+        from functools import wraps
+
+        def increment(fn):
+            @wraps(fn)
+            def wrapped(*args, **kwargs):
+                return fn(*args, **kwargs) + 1
+            return wrapped
+
+        # Keep this comment and blank line in the shipped source.
+
+        @increment
+        def score(value: int) -> int:
+            if value < 0:
+                raise ValueError("negative input")
+            return 2 * value
+    """).replace("\n", "\r\n")
+    package = helper_package(
+        "fx_scoring",
+        {
+            "__init__.py": "from . import scoring",
+            "scoring.py": source,
+        },
+    )
+    score = package.scoring.score
+    fn = FunctionDefinition.from_module(score, code=[package])
+    request = fn.registration_request
+    assert request.name == "score"
+    assert request.artifact.entrypoint == "entry"
+    assert bundle_files(fn)["user_function.py"] == (
+        "from fx_scoring.scoring import score as entry\n"
+    )
+    assert bundle_files(fn)["fx_scoring/scoring.py"] == source
+    assert fn(2) == 5
+    result = fn.dry_run(module_batch([2, -1]), error_policy="skip")
+    assert result.values is not None, result
+    assert result.values.to_pylist() == [5, None]
+    (error,) = result.row_errors
+    line = next(i for i, text in enumerate(source.splitlines(), 1) if "raise" in text)
+    assert f'scoring.py", line {line}, in score' in error.traceback
+    with pytest.raises(TypeError, match="decorated wrappers"):
+        function(score)
+
+
+def test_module_entry_keeps_callable_decorator_state_private(helper_package):
+    package = helper_package(
+        "fx_decorated",
+        {
+            "__init__.py": """
+        from functools import update_wrapper
+
+        class Increment:
+            def __init__(self, fn):
+                self._function = fn
+                update_wrapper(self, fn)
+
+            def __call__(self, value):
+                return self._function(value) + 1
+
+        @Increment
+        def score(value: int) -> int:
+            return 2 * value
+        """
+        },
+    )
+    fn = FunctionDefinition.from_module(package.score, code=[package])
+    assert fn(2) == 5
+    result = fn.dry_run(module_batch([2]))
+    assert result.values is not None, result
+    assert result.values.to_pylist() == [5]
+
+
+def test_decorated_class_keeps_explicit_batch_signature(helper_package):
+    helper_package("fx_signature", {"__init__.py": "from inspect import signature"})
+    package = helper_package(
+        "fx_batch",
+        {
+            "__init__.py": """
+        import fx_signature
+        import pyarrow as arrow
+        from lancedb import function
+
+        @function(
+            code=[fx_signature],
+            input_schema=arrow.schema([arrow.field("value", arrow.int64(), False)]),
+            output_schema=arrow.int64(),
+        )
+        class BatchSize:
+            def __init__(self):
+                self.__wrapped__ = len
+                self.__signature__ = fx_signature.signature(self.__call__)
+
+            def __call__(self, value: 'arrow.Array') -> arrow.Array:
+                if isinstance(value, arrow.Array):
+                    return arrow.array([len(value)] * len(value))
+                return 1
+        """
+        },
+    )
+    result = package.BatchSize.dry_run(module_batch([2, 7]))
+    assert result.values is not None, result
+    assert result.values.to_pylist() == [2, 2]
+
+
+def test_module_entry_checks_decorated_arrow_inputs_before_shipping(helper_package):
+    package = helper_package(
+        "fx_arrays",
+        {
+            "decorators.py": """
+        from functools import update_wrapper
+
+        class Forward:
+            def __init__(self, fn):
+                update_wrapper(self, fn)
+
+            def __call__(self, value):
+                return self.__wrapped__(value)
+        """,
+            "__init__.py": """
+        from __future__ import annotations
+        import pyarrow as pa
+        from pyarrow import Array as Values
+        from .decorators import Forward
+
+        @Forward
+        def aliased(value: Values) -> Values:
+            return value.slice(0)
+
+        @Forward
+        def score(value: pa.Array) -> pa.Array:
+            return value.slice(0)
+        """,
+        },
+    )
+    batch = module_batch([2, 7])
+    options = dict(code=[package], input_schema=batch.schema, output_schema=pa.int64())
+    with pytest.raises(TypeError, match="worker.*value.*pyarrow.Array"):
+        FunctionDefinition.from_module(package.aliased, **options)
+    fn = FunctionDefinition.from_module(package.score, **options)
+    result = fn.dry_run(batch)
+    assert result.values is not None, result
+    assert result.values.to_pylist() == [2, 7]
+
+
+def test_module_entry_requires_object_identity_or_explicit_export(helper_package):
+    module = helper_package(
+        "fx_exports",
+        {
+            "__init__.py": """
+        def build(offset):
+            def score(value: int) -> int:
+                return value + offset
+            return score
+
+        score = build(1)
+        other = build(10)
+    """
+        },
+    )
+    with pytest.raises(ValueError, match="from_module.*attr"):
+        FunctionDefinition.from_module(module.other, code=[module])
+    with pytest.raises(ValueError, match="fx_exports.*missing"):
+        FunctionDefinition.from_module(module, "missing", code=[module])
+    fn = FunctionDefinition.from_module(module, "other", code=[module])
+    assert fn.registration_request.name == "other"
+    result = fn.dry_run(module_batch([2]))
+    assert result.values is not None, result
+    assert result.values.to_pylist() == [12]
+    assert set(bundle_files(FunctionDefinition.from_module(module.score))) == {
+        "user_function.py"
+    }
+
+
+def test_module_entry_imports_installed_wheel_without_bundling_it():
+    from packaging.utils import is_normalized_name
+
+    fn = FunctionDefinition.from_module(is_normalized_name, pip=["packaging>=24"])
+    assert fn.registration_request.runtime.environment.packages == ("packaging>=24",)
+    assert bundle_files(fn) == {
+        "user_function.py": "from packaging.utils import is_normalized_name as entry\n"
+    }
+    result = fn.dry_run(module_batch(["my-package", "My_Package"], name="name"))
+    assert result.values is not None, result
+    assert result.values.to_pylist() == [True, False]
+
+
+def test_module_entry_class_and_cached_call(helper_package):
+    module = helper_package(
+        "fx_model",
+        {
+            "__init__.py": """
+        from functools import cache
+
+        class Scale:
+            def __init__(self, factor: int):
+                self.factor = factor
+
+            @cache
+            def __call__(self, value: int) -> int:
+                return self.factor * value
+    """
+        },
+    )
+    fn = FunctionDefinition.from_module(module.Scale, name="scale", code=[module])
+    assert fn.registration_request.name == "scale"
+    assert fn(3)(4) == 12
+    result = fn.dry_run(module_batch([4]), init={"factor": 3})
+    assert result.values is not None, result
+    assert result.values.to_pylist() == [12]
+
+    init = {"factor": 5}
+    fixed = FunctionDefinition.from_module(
+        module.Scale, name="scale", code=[module], init=init
+    )
+    init["factor"] = 9
+    assert fixed.registration_request.signature.initialization == ()
+    assert fixed.registration_request.runtime == fn.registration_request.runtime
+    assert fixed.registration_request.artifact == fn.registration_request.artifact
+    assert fixed()(4) == 20
+    assert fixed.dry_run(module_batch([4])).values.to_pylist() == [20]
+
+
+@pytest.mark.parametrize("wrapper", ["async def wrapped(value)", "def wrapped()"])
+def test_module_entry_checks_actual_wrapper(helper_package, wrapper):
+    module = helper_package(
+        "fx_bad_wrapper",
+        {
+            "__init__.py": f"""
+        from functools import wraps
+        def score(value: int) -> int:
+            return value
+        @wraps(score)
+        {wrapper}:
+            return 1
+    """
+        },
+    )
+    with pytest.raises(TypeError, match="synchronous|declared parameters"):
+        FunctionDefinition.from_module(module, "wrapped", code=[module])
+
+
+def test_module_entry_checks_callable_instance_signature(helper_package):
+    module = helper_package(
+        "fx_instance",
+        {
+            "__init__.py": """
+        from functools import update_wrapper
+
+        class ZeroArgs:
+            def __init__(self, fn):
+                update_wrapper(self, fn)
+
+            def __call__(self):
+                return 42
+
+        @ZeroArgs
+        def score(value: int) -> int:
+            return value
+        """
+        },
+    )
+    with pytest.raises(TypeError, match="declared parameters"):
+        FunctionDefinition.from_module(module.score, code=[module])
+
+
+@pytest.mark.parametrize("bad_name", ["not-valid.py", "bad-dir/helper.py", "class.py"])
+def test_module_entry_rejects_unshippable_source(helper_package, bad_name):
+    module = helper_package(
+        "fx_invalid",
+        {
+            "__init__.py": "def score(value: int) -> int: return value",
+            bad_name: "",
+        },
+    )
+    with pytest.raises(ValueError, match="cannot ship") as exc:
+        FunctionDefinition.from_module(module.score, code=[module])
+    assert bad_name in str(exc.value)
+
+
+def test_module_entry_rejects_symlink(helper_package, tmp_path):
+    module = helper_package(
+        "fx_link",
+        {
+            "__init__.py": "def score(value: int) -> int: return value",
+        },
+    )
+    (tmp_path / "fx_link/alias.py").symlink_to("__init__.py")
+    with pytest.raises(ValueError, match="symlink.*alias.py"):
+        FunctionDefinition.from_module(module.score, code=[module])
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        "def score(value: BlobReader | None) -> int: ...",
+        "def score(value: BlobWriter) -> int: ...",
+        "def score(value: Table[int]) -> int: ...",
+        "def score(value: int) -> BlobWriter: ...",
+        "def score(value: int) -> Table[int]: yield value",
+        "class score:\n    def __init__(self, data: BlobReader): ...\n"
+        "    def __call__(self, value: int) -> int: ...",
+    ],
+)
+def test_module_entry_rejects_worker_only_types(helper_package, definition):
+    module = helper_package(
+        "fx_runtime",
+        {
+            "__init__.py": (
+                "from __future__ import annotations\n"
+                "from lancedb.functions import BlobReader, BlobWriter, Table\n"
+                + definition
+            )
+        },
+    )
+    with pytest.raises(TypeError, match="@lancedb.function.*code="):
+        FunctionDefinition.from_module(module.score, code=[module])
 
 
 def test_code_packages_ship_as_a_bundle_and_version_with_their_source(

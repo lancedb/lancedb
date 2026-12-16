@@ -10,6 +10,8 @@ import re
 from datetime import timedelta
 from importlib import resources
 import os
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import lancedb
@@ -18,11 +20,161 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 from lance_namespace.errors import NamespaceNotEmptyError, TableNotFoundError
+from lancedb.namespace_utils import (
+    _normalize_create_namespace_mode,
+    _normalize_drop_namespace_behavior,
+    _normalize_drop_namespace_mode,
+)
 from lancedb.pydantic import LanceModel, Vector
 
 
 def test_package_includes_pep_561_marker():
     assert resources.files(lancedb).joinpath("py.typed").is_file()
+
+
+@pytest.mark.parametrize(
+    "directory", ["data with spaces", "data%20literal", "café#data"]
+)
+@pytest.mark.parametrize("create_with_uri", [False, True])
+@pytest.mark.parametrize("uri_prefix", ["file://", "file:"])
+def test_file_uri_and_path_open_the_same_database(
+    tmp_path, directory, create_with_uri, uri_prefix
+):
+    path = tmp_path / directory
+    uri = uri_prefix + path.as_uri()[len("file://") :]
+    db = lancedb.connect(uri if create_with_uri else path)
+    db.create_table("items", data=[{"id": 1}])
+
+    assert (path / "items.lance").is_dir()
+    reopened = lancedb.connect(path if create_with_uri else uri)
+    assert reopened.open_table("items").to_arrow().to_pylist() == [{"id": 1}]
+
+
+def test_plain_path_keeps_literal_percent_encoding(tmp_path):
+    path = tmp_path / "data%20literal"
+    db = lancedb.connect(str(path))
+    db.create_table("items", data=[{"id": 1}])
+
+    assert (path / "items.lance").is_dir()
+    assert not (tmp_path / "data literal").exists()
+    assert lancedb.connect(path).open_table("items").count_rows() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "directory", ["data with spaces", "data%20literal", "café#data"]
+)
+@pytest.mark.parametrize("create_with_uri", [False, True])
+@pytest.mark.parametrize(
+    "uri_prefix", ["file://", "file:", "FILE://", "File:", "file://localhost"]
+)
+async def test_connect_async_file_uri_and_path_open_the_same_database(
+    tmp_path, directory, create_with_uri, uri_prefix
+):
+    path = tmp_path / directory
+    uri = uri_prefix + path.as_uri()[len("file://") :]
+    db = await lancedb.connect_async(uri if create_with_uri else path)
+    await db.create_table("items", data=[{"id": 1}])
+
+    assert (path / "items.lance").is_dir()
+    assert [p.name for p in tmp_path.iterdir()] == [directory]
+    reopened = await lancedb.connect_async(path if create_with_uri else uri)
+    assert reopened.uri == str(path)
+    tbl = await reopened.open_table("items")
+    assert (await tbl.to_arrow()).to_pylist() == [{"id": 1}]
+
+
+@pytest.mark.asyncio
+async def test_connect_file_uri_preserves_query_string(tmp_path):
+    path = tmp_path / "query_db"
+    uri = f"{path.as_uri()}?foo=bar"
+
+    db_async = await lancedb.connect_async(uri)
+    tbl_async = await db_async.create_table("items", data=[{"id": 1}])
+    assert (path / "items.lance").is_dir()
+    assert [p.name for p in tmp_path.iterdir()] == ["query_db"]
+    assert (await tbl_async.uri()).endswith("/items.lance?foo=bar")
+
+    reopened_async = await lancedb.connect_async(uri)
+    assert (
+        await (await reopened_async.open_table("items")).to_arrow()
+    ).to_pylist() == [{"id": 1}]
+
+    reopened_sync = lancedb.connect(uri)
+    assert reopened_sync.open_table("items").to_arrow().to_pylist() == [{"id": 1}]
+    assert [p.name for p in tmp_path.iterdir()] == ["query_db"]
+
+
+@pytest.mark.asyncio
+async def test_connect_async_plain_path_keeps_literal_percent_encoding(tmp_path):
+    path = tmp_path / "data%20literal"
+    db = await lancedb.connect_async(str(path))
+    await db.create_table("items", data=[{"id": 1}])
+
+    assert (path / "items.lance").is_dir()
+    assert not (tmp_path / "data literal").exists()
+    reopened = await lancedb.connect_async(path)
+    assert await (await reopened.open_table("items")).count_rows() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_path", [False, True])
+async def test_connect_async_expands_tilde_home(tmp_path, monkeypatch, as_path):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.chdir(work_dir)
+
+    raw_uri = Path("~/async_db") if as_path else "~/async_db"
+    db = await lancedb.connect_async(raw_uri)
+    await db.create_table("items", data=[{"id": 1}])
+
+    expected = (fake_home / "async_db").resolve()
+    assert Path(db.uri).resolve() == expected
+    assert (expected / "items.lance").is_dir()
+    assert not (work_dir / "~").exists()
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Non-local file URI authorities represent UNC paths on Windows",
+)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scheme", ["file", "FILE"])
+async def test_connect_rejects_non_local_file_uri_authority_on_unix(
+    tmp_path, monkeypatch, scheme
+):
+    existing = tmp_path / "existing"
+    db = lancedb.connect(existing)
+    db.create_table("items", data=[{"id": 1}])
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    monkeypatch.chdir(work_dir)
+
+    uri = f"{scheme}://server{existing.as_posix()}"
+    with pytest.raises(ValueError, match="Unsupported non-local authority"):
+        lancedb.connect(uri)
+    with pytest.raises(ValueError, match="Unsupported non-local authority"):
+        await lancedb.connect_async(uri)
+    assert not (work_dir / "server").exists()
+
+
+def test_normalize_local_uri_non_local_authority_platform_handling(monkeypatch):
+    from lancedb.db import _normalize_local_uri
+
+    monkeypatch.setattr(lancedb.db.sys, "platform", "win32")
+    assert _normalize_local_uri("file://server/share/db") == (
+        "file://server/share/db",
+        None,
+    )
+
+    monkeypatch.setattr(lancedb.db.sys, "platform", "linux")
+    with pytest.raises(ValueError, match="Unsupported non-local authority"):
+        _normalize_local_uri("file://server/tmp/db")
 
 
 def test_basic(tmp_path):
@@ -1376,6 +1528,69 @@ def test_drop_namespace_invalid_behavior_raises(tmp_path):
         db.drop_namespace(["child"], behavior="frobnicate")
 
 
+@pytest.mark.parametrize(
+    ("normalizer", "value", "expected"),
+    [
+        (_normalize_create_namespace_mode, "CrEaTe", "create"),
+        (_normalize_drop_namespace_mode, "sKiP", "SKIP"),
+        (_normalize_drop_namespace_behavior, "cAsCaDe", "CASCADE"),
+    ],
+)
+def test_namespace_normalizers_are_case_insensitive(normalizer, value, expected):
+    assert normalizer(value) == expected
+
+
+@pytest.mark.parametrize(
+    "normalizer",
+    [
+        _normalize_create_namespace_mode,
+        _normalize_drop_namespace_mode,
+        _normalize_drop_namespace_behavior,
+    ],
+)
+def test_namespace_normalizers_allow_none(normalizer):
+    assert normalizer(None) is None
+
+
+@pytest.mark.parametrize(
+    ("normalizer", "message"),
+    [
+        (_normalize_create_namespace_mode, "Invalid create namespace mode"),
+        (_normalize_drop_namespace_mode, "Invalid drop namespace mode"),
+        (_normalize_drop_namespace_behavior, "Invalid drop namespace behavior"),
+    ],
+)
+def test_namespace_normalizers_reject_invalid_strings(normalizer, message):
+    with pytest.raises(ValueError, match=message):
+        normalizer("frobnicate")
+
+
+@pytest.mark.parametrize(
+    ("normalizer", "parameter"),
+    [
+        (_normalize_create_namespace_mode, "mode"),
+        (_normalize_drop_namespace_mode, "mode"),
+        (_normalize_drop_namespace_behavior, "behavior"),
+    ],
+)
+def test_namespace_normalizers_reject_non_strings(normalizer, parameter):
+    with pytest.raises(TypeError, match=rf"{parameter} must be a str or None, got int"):
+        normalizer(1)
+
+
+def test_embedded_namespace_modes_reject_non_strings(tmp_path):
+    db = lancedb.connect(tmp_path)
+
+    with pytest.raises(TypeError, match="mode must be a str or None, got int"):
+        db.create_namespace(["child"], mode=1)
+
+    db.create_namespace(["child"])
+    with pytest.raises(TypeError, match="mode must be a str or None, got int"):
+        db.drop_namespace(["child"], mode=1)
+    with pytest.raises(TypeError, match="behavior must be a str or None, got int"):
+        db.drop_namespace(["child"], behavior=1)
+
+
 def test_clone_table_latest_version(tmp_path):
     """Test cloning a table with the latest version (default behavior)"""
     import os
@@ -1498,10 +1713,10 @@ def test_clone_table_deep_clone_fails(tmp_path):
 
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.asyncio
-async def test_clone_table_external_source_requires_base_store_params_on_reopen(
+async def test_clone_table_same_authority_and_cross_authority_reopen(
     tmp_path, use_async
 ):
-    """Cross-store shallow clones keep bound handles and fail closed on reopen."""
+    """Same-authority clones reopen directly; cross-authority bases fail closed."""
     lance = pytest.importorskip("lance")
     assert lance is not None
     source_db = lancedb.connect(tmp_path / "source_db")
@@ -1513,6 +1728,7 @@ async def test_clone_table_external_source_requires_base_store_params_on_reopen(
         ],
     )
     source_uri = str(tmp_path / "source_db" / "source.lance")
+    cross_authority_base = "s3://external-bucket/media"
 
     if use_async:
         target_db = await lancedb.connect_async(tmp_path / "target_db")
@@ -1520,24 +1736,60 @@ async def test_clone_table_external_source_requires_base_store_params_on_reopen(
         assert set((await cloned.to_arrow())["id"].to_pylist()) == {1, 2}
         assert set((await cloned.to_lance()).to_table()["id"].to_pylist()) == {1, 2}
 
-        with pytest.raises(ValueError, match="base_store_params"):
-            await target_db.open_table("cloned")
+        # Both source_db and target_db use local file:// (same storage authority).
+        reopened = await target_db.open_table("cloned")
+        assert set((await reopened.to_arrow())["id"].to_pylist()) == {1, 2}
 
-        reopened = await target_db.open_table(
+        reopened_explicit = await target_db.open_table(
             "cloned", base_store_params={source_uri: {}}
         )
-        assert set((await reopened.to_arrow())["id"].to_pylist()) == {1, 2}
+        assert set((await reopened_explicit.to_arrow())["id"].to_pylist()) == {1, 2}
+
+        await cloned.add_bases(cross_authority_base)
+        with pytest.raises(ValueError, match="base_store_params"):
+            await target_db.open_table("cloned")
+        reopened_cross = await target_db.open_table(
+            "cloned", base_store_params={cross_authority_base: {}}
+        )
+        assert set((await reopened_cross.to_arrow())["id"].to_pylist()) == {1, 2}
     else:
         target_db = lancedb.connect(tmp_path / "target_db")
         cloned = target_db.clone_table("cloned", source_uri)
         assert set(cloned.to_arrow()["id"].to_pylist()) == {1, 2}
         assert set(cloned.to_lance().to_table()["id"].to_pylist()) == {1, 2}
 
+        reopened = target_db.open_table("cloned")
+        assert set(reopened.to_arrow()["id"].to_pylist()) == {1, 2}
+
+        reopened_explicit = target_db.open_table(
+            "cloned", base_store_params={source_uri: {}}
+        )
+        assert set(reopened_explicit.to_arrow()["id"].to_pylist()) == {1, 2}
+
+        cloned.add_bases(cross_authority_base)
         with pytest.raises(ValueError, match="base_store_params"):
             target_db.open_table("cloned")
+        reopened_cross = target_db.open_table(
+            "cloned", base_store_params={cross_authority_base: {}}
+        )
+        assert set(reopened_cross.to_arrow()["id"].to_pylist()) == {1, 2}
 
-        reopened = target_db.open_table("cloned", base_store_params={source_uri: {}})
-        assert set(reopened.to_arrow()["id"].to_pylist()) == {1, 2}
+
+@pytest.mark.parametrize("namespace", [False, True])
+def test_cross_authority_initial_bases_exist_ok(tmp_path, namespace):
+    """Idempotent create_table with cross-authority initial_bases reopens cleanly."""
+    root = tmp_path / "db"
+    db = (
+        lancedb.connect_namespace("dir", {"root": str(root)})
+        if namespace
+        else lancedb.connect(root)
+    )
+    kwargs = {
+        "initial_bases": [lancedb.BasePath("s3://other-authority/media")],
+        "exist_ok": True,
+    }
+    assert db.create_table("t", [{"id": 1}], **kwargs).count_rows() == 1
+    assert db.create_table("t", [{"id": 1}], **kwargs).count_rows() == 1
 
 
 def test_namespace_client_native_storage(tmp_path):

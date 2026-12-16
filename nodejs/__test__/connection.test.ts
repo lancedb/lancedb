@@ -702,7 +702,7 @@ describe("clone table functionality", () => {
     expect(await clonedTable.countRows()).toBe(2);
   });
 
-  it("should require baseStoreParams when reopening a cross-store shallow clone", async () => {
+  it("should reopen same-authority clones directly and require baseStoreParams for cross-authority bases", async () => {
     const sourceTmpDir = tmp.dirSync({ unsafeCleanup: true });
     try {
       const sourceDb = await connect(sourceTmpDir.name);
@@ -715,14 +715,25 @@ describe("clone table functionality", () => {
       const clonedTable = await db.cloneTable("ext_cloned", sourceUri);
       expect(await clonedTable.countRows()).toBe(2);
 
+      // Both sourceDb and db use local file:// (same storage authority).
+      const reopened = await db.openTable("ext_cloned");
+      expect(await reopened.countRows()).toBe(2);
+
+      const reopenedExplicit = await db.openTable("ext_cloned", undefined, {
+        baseStoreParams: { [sourceUri]: {} },
+      });
+      expect(await reopenedExplicit.countRows()).toBe(2);
+
+      const crossAuthorityBase = "s3://external-bucket/media";
+      await clonedTable.addBases(crossAuthorityBase);
       await expect(db.openTable("ext_cloned")).rejects.toThrow(
         "base_store_params",
       );
 
-      const reopened = await db.openTable("ext_cloned", undefined, {
-        baseStoreParams: { [sourceUri]: {} },
+      const reopenedCross = await db.openTable("ext_cloned", undefined, {
+        baseStoreParams: { [crossAuthorityBase]: {} },
       });
-      expect(await reopened.countRows()).toBe(2);
+      expect(await reopenedCross.countRows()).toBe(2);
     } finally {
       sourceTmpDir.removeCallback();
     }
@@ -984,6 +995,79 @@ describe("connectNamespace", () => {
       await expect(db.tableNames()).resolves.toEqual(["moved_root"]);
     } finally {
       manifestDir.removeCallback();
+    }
+  });
+});
+
+describe("duration and timeout validation", () => {
+  let tmpDir: tmp.DirResult;
+  beforeEach(() => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+  });
+  afterEach(() => tmpDir.removeCallback());
+
+  it("rejects invalid readConsistencyInterval without panicking", async () => {
+    for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY, 1e30]) {
+      const err = await connect("memory://invalid-interval", {
+        readConsistencyInterval: bad,
+      }).catch((e) => e);
+      expect(typeof err?.message).toBe("string");
+      expect(err.message).not.toContain("Panic");
+      expect(err.message).toMatch(/readConsistencyInterval/i);
+
+      const nsErr = await connectNamespace(
+        "dir",
+        { root: tmpDir.name },
+        { readConsistencyInterval: bad },
+      ).catch((e) => e);
+      expect(typeof nsErr?.message).toBe("string");
+      expect(nsErr.message).not.toContain("Panic");
+      expect(nsErr.message).toMatch(/readConsistencyInterval/i);
+    }
+  });
+
+  it("rejects invalid client timeoutConfig durations without panicking", async () => {
+    for (const field of [
+      "timeout",
+      "connectTimeout",
+      "readTimeout",
+      "poolIdleTimeout",
+    ] as const) {
+      for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+        const err = await connect("db://test", {
+          apiKey: "test-key",
+          region: "us-east-1",
+          clientConfig: {
+            timeoutConfig: { [field]: bad },
+          },
+        }).catch((e) => e);
+        expect(typeof err?.message).toBe("string");
+        expect(err.message).not.toContain("Panic");
+        expect(err.message).toMatch(new RegExp(field, "i"));
+      }
+    }
+  });
+
+  it("rejects negative or non-integer index wait timeouts without panicking", async () => {
+    const db = await connect(tmpDir.name);
+    const table = await db.createTable("idx_timeouts", [{ id: 1 }, { id: 2 }]);
+
+    for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY, 1.5]) {
+      const ciErr = await table
+        .createIndex("id", { waitTimeoutSeconds: bad })
+        .catch((e) => e);
+      expect(typeof ciErr?.message).toBe("string");
+      expect(ciErr.message).not.toContain("Panic");
+
+      const ciaErr = await table
+        .createIndexAsync("id", { waitTimeoutSeconds: bad })
+        .catch((e) => e);
+      expect(typeof ciaErr?.message).toBe("string");
+      expect(ciaErr.message).not.toContain("Panic");
+
+      const wfErr = await table.waitForIndex(["id_idx"], bad).catch((e) => e);
+      expect(typeof wfErr?.message).toBe("string");
+      expect(wfErr.message).not.toContain("Panic");
     }
   });
 });

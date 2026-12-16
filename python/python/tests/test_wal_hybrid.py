@@ -8,9 +8,15 @@ from unittest import mock
 import lancedb
 import pyarrow as pa
 import pytest
-from lancedb._wal_hybrid import WAL_ROW_ID_UNSUPPORTED, with_pk_fallback
+from lancedb._wal_hybrid import (
+    _PK_MARKER,
+    _PK_POSITION_MARKER,
+    WAL_ROW_ID_UNSUPPORTED,
+    _pk_columns,
+    with_pk_fallback,
+)
 from lancedb.expr import col
-from lancedb.index import FTS
+from lancedb.index import FTS, IvfFlat
 from lancedb.query import AsyncQueryBase, LanceHybridQueryBuilder, LanceQueryBuilder
 from lancedb.rerankers import RRFReranker
 from lancedb.table import AsyncTable
@@ -286,6 +292,71 @@ def test_sync_wal_hybrid_batches_omit_internal_ids(tmp_path, monkeypatch):
     assert reader.read_all().equals(query.to_arrow())
 
 
+def test_sync_native_wal_hybrid_uses_eager_path_unless_bypassed(tmp_path, monkeypatch):
+    table = lancedb.connect(tmp_path).create_table("native_wal", _pk_hybrid_data())
+    table.create_index("text", config=FTS())
+    table.enable_rte(lancedb.RTEWriteSpec.unsharded())
+    query = (
+        table.search(query_type="hybrid")
+        .vector([1.0, 0.0])
+        .text("alpha")
+        .select(["text"])
+        .limit(2)
+    )
+
+    handles = []
+    execute_arrow = LanceQueryBuilder._execute_arrow_prepared
+
+    def record_handle(builder, *args, **kwargs):
+        handles.append(builder._table)
+        return execute_arrow(builder, *args, **kwargs)
+
+    monkeypatch.setattr(LanceQueryBuilder, "_execute_arrow_prepared", record_handle)
+    with mock.patch.object(type(table), "take_row_ids") as take:
+        with pytest.raises(NotImplementedError, match="fresh tier"):
+            query.with_row_id(True).to_arrow()
+    assert handles and all(handle is table for handle in handles)
+    take.assert_not_called()
+
+    take_row_ids = type(table).take_row_ids
+    with mock.patch.object(type(table), "take_row_ids", autospec=True) as take:
+        take.side_effect = take_row_ids
+        result = query.use_rte(False).to_arrow()
+    assert take.call_args.args[0] is not table
+    assert result.num_rows > 0
+    assert result["_rowid"].to_pylist() == take.call_args.args[1]
+
+
+def _native_rte_hybrid_table(path):
+    table = lancedb.connect(path).create_table("native_wal", _pk_hybrid_data())
+    table.create_index("text", config=FTS(with_position=True), name="text_idx")
+    table.create_index("vector", config=IvfFlat(num_partitions=1), name="vector_idx")
+    table.enable_rte(
+        lancedb.RTEWriteSpec.unsharded().with_maintained_indexes(
+            ["text_idx", "vector_idx"]
+        )
+    )
+    return table
+
+
+@pytest.mark.parametrize("use_rte", [None, True, False])
+@pytest.mark.parametrize("terminal", ["explain_plan", "analyze_plan"])
+def test_sync_native_wal_hybrid_plans_keep_rte_routing(tmp_path, use_rte, terminal):
+    table = _native_rte_hybrid_table(tmp_path)
+    query = (
+        table.search(query_type="hybrid", fts_columns=["text"])
+        .vector([1.0, 0.0])
+        .text("alpha")
+        .select(["text"])
+        .limit(2)
+    )
+    if use_rte is not None:
+        query.use_rte(use_rte)
+
+    plan = getattr(query, terminal)()
+    assert ("Final ordered take" in plan) == (use_rte is False)
+
+
 @pytest.mark.asyncio
 async def test_async_wal_hybrid_to_arrow_schema_count_learned_and_retry(
     tmp_path, monkeypatch
@@ -348,9 +419,7 @@ async def test_wal_hybrid_to_pandas_schema_count_learned_and_retry(
     pytest.importorskip("pandas")
 
     # Sync LanceTable path
-    sync_db = lancedb.connect(tmp_path / "sync_wal")
-    sync_table = sync_db.create_table("wal_sync_pandas", _pk_hybrid_data())
-    sync_table.create_index("text", config=FTS(with_position=True))
+    sync_table = _native_rte_hybrid_table(tmp_path / "sync_wal")
     _install_learned_hooks(monkeypatch, sync_table)
 
     orig_exec_arrow = LanceQueryBuilder._execute_arrow_prepared
@@ -375,7 +444,9 @@ async def test_wal_hybrid_to_pandas_schema_count_learned_and_retry(
     monkeypatch.setattr(AsyncTable, "_schema_sync", counted_schema_sync)
 
     sync_first = (
-        sync_table.search(query_type="hybrid", vector_column_name="vector")
+        sync_table.search(
+            query_type="hybrid", vector_column_name="vector", fts_columns=["text"]
+        )
         .vector([1.0, 0.0])
         .text("alpha")
         .select(["text"])
@@ -390,7 +461,9 @@ async def test_wal_hybrid_to_pandas_schema_count_learned_and_retry(
 
     sync_schema_calls = 0
     sync_second = (
-        sync_table.search(query_type="hybrid", vector_column_name="vector")
+        sync_table.search(
+            query_type="hybrid", vector_column_name="vector", fts_columns=["text"]
+        )
         .vector([1.0, 0.0])
         .text("alpha")
         .select(["text"])
@@ -593,3 +666,156 @@ async def test_async_wal_hybrid_blob_table_avoids_to_query_request(
     assert "id" not in result.column_names
     assert "_rowid" not in result.column_names
     assert unprojected_proxy.to_query_request_calls == 0
+
+
+@pytest.mark.parametrize(
+    "raw_position",
+    [
+        b"-1",
+        b"4294967296",
+        b"9" * 5000,
+        b" 1 ",
+        b"+",
+        b"++1",
+        b"1_0",
+        b"\xc2\xb2",
+        b"\xd9\xa2",
+        b"",
+        b"\xff",
+    ],
+    ids=[
+        "negative",
+        "u32_overflow",
+        "long_overflow",
+        "whitespace",
+        "bare_plus",
+        "double_plus",
+        "underscore",
+        "superscript_digit",
+        "unicode_digit",
+        "empty",
+        "invalid_utf8",
+    ],
+)
+def test_pk_columns_rejects_invalid_positions_and_falls_back(raw_position: bytes):
+    without_legacy = pa.schema(
+        [pa.field("id", pa.string(), metadata={_PK_POSITION_MARKER: raw_position})]
+    )
+    assert _pk_columns(without_legacy) == []
+
+    false_legacy = pa.schema(
+        [
+            pa.field(
+                "id",
+                pa.string(),
+                metadata={
+                    _PK_POSITION_MARKER: raw_position,
+                    _PK_MARKER: b"false",
+                },
+            )
+        ]
+    )
+    assert _pk_columns(false_legacy) == []
+
+    with_legacy = pa.schema(
+        [
+            pa.field(
+                "fallback",
+                pa.string(),
+                metadata={
+                    _PK_POSITION_MARKER: raw_position,
+                    _PK_MARKER: b"true",
+                },
+            ),
+            pa.field(
+                "second",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"2"},
+            ),
+            pa.field(
+                "first",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"1"},
+            ),
+        ]
+    )
+    assert _pk_columns(with_legacy) == ["first", "second", "fallback"]
+
+
+def test_pk_columns_accepts_u32_bounds():
+    schema = pa.schema(
+        [
+            pa.field(
+                "zero",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"0"},
+            ),
+            pa.field(
+                "max_u32",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"4294967295"},
+            ),
+        ]
+    )
+    assert _pk_columns(schema) == ["max_u32", "zero"]
+
+
+def test_pk_columns_matches_rust_u32_plus_and_long_leading_zeros():
+    schema = pa.schema(
+        [
+            pa.field(
+                "legacy",
+                pa.string(),
+                metadata={_PK_MARKER: b"true"},
+            ),
+            pa.field(
+                "plus_zero",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"+0"},
+            ),
+            pa.field(
+                "long_zero",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"0" * 5000},
+            ),
+            pa.field(
+                "second",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"2"},
+            ),
+            pa.field(
+                "plus_one",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"+1"},
+            ),
+            pa.field(
+                "long_zero_one",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"0" * 5000 + b"1"},
+            ),
+            pa.field(
+                "plus_long_zero_one",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"+" + b"0" * 5000 + b"1"},
+            ),
+        ]
+    )
+    assert _pk_columns(schema) == [
+        "plus_one",
+        "long_zero_one",
+        "plus_long_zero_one",
+        "second",
+        "legacy",
+        "plus_zero",
+        "long_zero",
+    ]
+
+
+def test_pk_columns_ignores_invalid_utf8_legacy_marker():
+    schema = pa.schema(
+        [
+            pa.field("bad_legacy", pa.string(), metadata={_PK_MARKER: b"\xff"}),
+            pa.field("good_legacy", pa.string(), metadata={_PK_MARKER: b"true"}),
+        ]
+    )
+    assert _pk_columns(schema) == ["good_legacy"]

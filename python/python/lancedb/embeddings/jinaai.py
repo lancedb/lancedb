@@ -115,12 +115,19 @@ class JinaEmbeddings(ImageEmbeddingFunction):
                     inputs = [inputs]
         return inputs
 
+    @staticmethod
+    def _encode_pil_image(pil_image: Any) -> Dict[str, str]:
+        with io.BytesIO() as buffered:
+            pil_image.save(buffered, format="PNG")
+            image_bytes = buffered.getvalue()
+        return {"image": base64.b64encode(image_bytes).decode("utf-8")}
+
     def _generate_image_input_dict(
         self, image: Union[str, bytes, "PIL.Image.Image"]
     ) -> Dict:
         if isinstance(image, bytes):
-            image_dict = {"image": base64.b64encode(image).decode("utf-8")}
-        elif isinstance(image, (str, Path)):
+            return {"image": base64.b64encode(image).decode("utf-8")}
+        if isinstance(image, (str, Path)):
             parsed = urlparse(image) if isinstance(image, str) else None
             PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
             if (
@@ -130,33 +137,26 @@ class JinaEmbeddings(ImageEmbeddingFunction):
             ):
                 # A Windows drive letter parses as a one-character scheme
                 # ("C:\\img.png" -> scheme="c"), so treat it as a local path.
-                pil_image = PIL_Image.open(image)
-            elif parsed.scheme == "file":
-                pil_image = PIL_Image.open(url2pathname(parsed.path))
-            elif parsed.scheme in ("http", "https"):
-                pil_image = PIL_Image.open(
-                    io.BytesIO(self._fetch_image_url(str(image)))
-                )
-            else:
-                raise NotImplementedError("Only local and http(s) urls are supported")
-            buffered = io.BytesIO()
-            pil_image.save(buffered, format="PNG")
-            image_bytes = buffered.getvalue()
-            image_dict = {"image": base64.b64encode(image_bytes).decode("utf-8")}
-        else:
-            PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
+                with PIL_Image.open(image) as pil_image:
+                    return self._encode_pil_image(pil_image)
+            if parsed.scheme == "file":
+                with PIL_Image.open(url2pathname(parsed.path)) as pil_image:
+                    return self._encode_pil_image(pil_image)
+            if parsed.scheme in ("http", "https"):
+                with (
+                    io.BytesIO(self._fetch_image_url(str(image))) as buf,
+                    PIL_Image.open(buf) as pil_image,
+                ):
+                    return self._encode_pil_image(pil_image)
+            raise NotImplementedError("Only local and http(s) urls are supported")
 
-            if isinstance(image, PIL_Image.Image):
-                buffered = io.BytesIO()
-                image.save(buffered, format="PNG")
-                image_bytes = buffered.getvalue()
-                image_dict = {"image": base64.b64encode(image_bytes).decode("utf-8")}
-            else:
-                raise TypeError(
-                    f"JinaEmbeddingFunction supports str, Path, bytes or PIL Image"
-                    f" as query, but {type(image)} is given"
-                )
-        return image_dict
+        PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
+        if isinstance(image, PIL_Image.Image):
+            return self._encode_pil_image(image)
+        raise TypeError(
+            f"JinaEmbeddingFunction supports str, Path, bytes or PIL Image"
+            f" as query, but {type(image)} is given"
+        )
 
     def compute_query_embeddings(
         self, query: Union[str, bytes, "Path", "PIL.Image.Image"], *args, **kwargs
@@ -262,19 +262,40 @@ class JinaEmbeddings(ImageEmbeddingFunction):
         texts: list[str] or np.ndarray (of str)
             The texts to embed
         """
-        resp = self._session.post(
+        if len(input) == 0:
+            return []
+
+        response = self._session.post(
             API_URL, json={"input": input, "model": self.name}
-        ).json()
-        if "data" not in resp:
-            raise RuntimeError(resp["detail"])
+        )
+        response.raise_for_status()
+        try:
+            resp = response.json()
+        except ValueError as exc:
+            raise RuntimeError(
+                "Jina API returned a malformed embeddings response"
+            ) from exc
+        if not isinstance(resp, dict) or not isinstance(resp.get("data"), list):
+            detail = resp.get("detail") if isinstance(resp, dict) else None
+            if isinstance(detail, str) and detail.strip():
+                raise RuntimeError(detail)
+            raise RuntimeError("Jina API returned a malformed embeddings response")
 
         embeddings = {}
         for item in resp["data"]:
+            if not isinstance(item, dict):
+                raise ValueError(
+                    "Jina API returned a malformed embedding item: expected dict"
+                )
             index = item.get("index")
             if type(index) is not int or not 0 <= index < len(input):
                 raise ValueError(f"Jina returned an invalid embedding index: {index!r}")
             if index in embeddings:
                 raise ValueError(f"Jina returned a duplicate embedding index: {index}")
+            if "embedding" not in item:
+                raise ValueError(
+                    f"Jina embedding item at index {index} is missing 'embedding'"
+                )
             embeddings[index] = item["embedding"]
         if len(embeddings) != len(input):
             raise ValueError(
@@ -286,9 +307,16 @@ class JinaEmbeddings(ImageEmbeddingFunction):
     def _session(self):
         import requests
 
-        if self.api_key is None and os.environ.get("JINA_API_KEY") is None:
+        api_key = next(
+            (
+                k
+                for k in (self.api_key, os.environ.get("JINA_API_KEY"))
+                if isinstance(k, str) and k.strip()
+            ),
+            None,
+        )
+        if api_key is None:
             api_key_not_found_help("jina")
-        api_key = self.api_key or os.environ.get("JINA_API_KEY")
         session = requests.Session()
         session.headers.update(
             {"Authorization": f"Bearer {api_key}", "Accept-Encoding": "identity"}

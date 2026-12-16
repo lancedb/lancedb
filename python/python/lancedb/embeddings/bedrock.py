@@ -5,6 +5,8 @@
 import base64
 import io
 import json
+import math
+from contextlib import closing
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, List, Literal, Union
@@ -21,19 +23,68 @@ if TYPE_CHECKING:
     from PIL.Image import Image
 
 
+def _validate_embedding(embedding: object, provider: str) -> List[float]:
+    if (
+        not isinstance(embedding, list)
+        or not embedding
+        or any(
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or (isinstance(value, float) and not math.isfinite(value))
+            for value in embedding
+        )
+    ):
+        raise ValueError(
+            f"Bedrock {provider} response must contain a non-empty numeric embedding"
+            " with finite values"
+        )
+    return embedding
+
+
+def _extract_single_titan_embedding(response: object) -> List[float]:
+    if not isinstance(response, dict):
+        raise ValueError("Bedrock Titan returned an unexpected response")
+    if response.get("message"):
+        raise ValueError(response["message"])
+    return _validate_embedding(response.get("embedding"), "Titan")
+
+
+def _extract_single_cohere_embedding(
+    response: object, *, nested_float: bool = False
+) -> List[float]:
+    """Validate and extract the single vector from a Bedrock Cohere response."""
+    if not isinstance(response, dict):
+        raise ValueError("Bedrock Cohere returned an unexpected response")
+    embeddings = response.get("embeddings")
+    if nested_float:
+        if not isinstance(embeddings, dict):
+            raise ValueError(
+                "Bedrock Cohere returned an unexpected 'embeddings' payload"
+            )
+        embeddings = embeddings.get("float")
+    if not isinstance(embeddings, list):
+        raise ValueError("Bedrock Cohere response is missing an embeddings list")
+    if len(embeddings) != 1:
+        raise ValueError(
+            f"Bedrock Cohere returned {len(embeddings)} embeddings for 1 input"
+        )
+    return _validate_embedding(embeddings[0], "Cohere")
+
+
 class _BedrockEmbeddingFunction(EmbeddingFunction):
     name: str
     region: str = "us-east-1"
 
     model_config = ConfigDict(ignored_types=(cached_property,))
 
-    def _invoke_model(self, body: str, *, max_retries: int = 0) -> dict:
+    def _invoke_model(self, body: str, *, max_retries: int = 0) -> object:
         invoke_model = self.client.invoke_model
 
         # Read the body inside the retry too: a response cut off mid-body
         # fails in read(), after invoke_model() has returned.
         def invoke(**kwargs):
-            return json.loads(invoke_model(**kwargs)["body"].read())
+            with closing(invoke_model(**kwargs)["body"]) as body:
+                return json.loads(body.read())
 
         if max_retries > 0:
             invoke = retry_with_exponential_backoff(invoke, max_retries=max_retries)
@@ -250,11 +301,6 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
 
         try:
             response_body = self._invoke_model(body, max_retries=max_retries)
-            if provider == "cohere":
-                return response_body.get("embeddings")[0]
-            else:
-                # includes common provider == "amazon"
-                return response_body.get("embedding")
         except Exception as e:
             help_txt = """
                 boto3 client failed to invoke the bedrock API. In case of
@@ -264,6 +310,10 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
                     verify by running `aws sts get-caller-identity` in your terminal.
                 """
             raise ValueError(f"Error raised by boto3 client: {e}. \n {help_txt}")
+
+        if provider == "cohere":
+            return _extract_single_cohere_embedding(response_body)
+        return _extract_single_titan_embedding(response_body)
 
 
 @register("bedrock-image")
@@ -413,7 +463,5 @@ class BedrockImage(_BedrockEmbeddingFunction):
 
         response = self._invoke_model(json.dumps(payload), max_retries=max_retries)
         if is_cohere:
-            return response["embeddings"]["float"][0]
-        if response.get("message"):
-            raise ValueError(response["message"])
-        return response["embedding"]
+            return _extract_single_cohere_embedding(response, nested_float=True)
+        return _extract_single_titan_embedding(response)

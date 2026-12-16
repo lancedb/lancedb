@@ -85,35 +85,41 @@ AUDIO = Union[str, bytes, List[str], List[bytes], pa.Array, pa.ChunkedArray, np.
 
 class RateLimiter:
     def __init__(self, max_calls: int = 1, period: float = 1.0):
+        if math.isnan(period):
+            raise ValueError("period must not be NaN")
         self.period = period
         self.max_calls = max(1, min(sys.maxsize, math.floor(max_calls)))
 
-        self._last_reset = time.time()
+        self._last_reset = time.monotonic()
         self._num_calls = 0
         self._lock = threading.RLock()
 
     def _check_sleep(self) -> float:
-        current_time = time.time()
-        elapsed = current_time - self._last_reset
-        period_remaining = self.period - elapsed
+        if math.isnan(self.period):
+            raise ValueError("period must not be NaN")
+        current_time = time.monotonic()
+        period_remaining = (self._last_reset + self.period) - current_time
 
         # If the time window has elapsed then reset.
         if period_remaining <= 0:
             self._num_calls = 0
             self._last_reset = current_time
 
-        self._num_calls += 1
-
-        if self._num_calls > self.max_calls:
+        if self._num_calls >= self.max_calls:
             return period_remaining
 
+        self._num_calls += 1
         return 0.0
 
     def __call__(self, func):
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
             with self._lock:
-                time.sleep(self._check_sleep())
+                while True:
+                    sleep_time = self._check_sleep()
+                    if sleep_time <= 0:
+                        break
+                    time.sleep(sleep_time)
             return func(*args, **kwargs)
 
         return wrapper
@@ -384,9 +390,11 @@ def _is_non_retryable_error(error: Exception) -> bool:
     if error_type == "AuthenticationError":
         return True
 
-    # Missing credentials/dependencies and image download policy failures will
+    # Missing configuration/dependencies and image download policy failures will
     # fail the same way on every attempt.
-    if isinstance(error, (MissingApiKeyError, ImportError, _ImageDownloadError)):
+    if isinstance(
+        error, (MissingEmbeddingConfigError, ImportError, _ImageDownloadError)
+    ):
         return True
 
     status = _get_http_status(error)
@@ -519,7 +527,11 @@ def url_retrieve(
         raise ConnectionError("Could not download image") from err
 
 
-class MissingApiKeyError(ValueError):
+class MissingEmbeddingConfigError(ValueError):
+    """Raised when a required embedding provider setting is missing."""
+
+
+class MissingApiKeyError(MissingEmbeddingConfigError):
     """Raised when an embedding provider's API key is not set."""
 
 

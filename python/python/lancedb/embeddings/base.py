@@ -3,6 +3,7 @@
 
 from abc import ABC, abstractmethod
 import copy
+import inspect
 from concurrent.futures import ThreadPoolExecutor, wait
 import re
 import threading
@@ -33,6 +34,8 @@ def _slice_bounds(inputs, batch_size: Optional[int]) -> Optional[List[Tuple[int,
         inputs, (pa.Array, pa.ChunkedArray, list, tuple, np.ndarray)
     ):
         return None
+    if batch_size <= 0:
+        raise ValueError("batch_size must be greater than 0")
     if isinstance(inputs, np.ndarray) and inputs.ndim == 0:
         return None
     num_rows = len(inputs)
@@ -356,13 +359,42 @@ class EmbeddingFunction(BaseModel, ABC):
         compute = retry_with_exponential_backoff(
             self.compute_source_embeddings, max_retries=self.max_retries
         )
-        bounds = _slice_bounds(args[0], self.batch_size) if args else None
+        input_key = None
+        if not args and kwargs:
+            # Providers name the first argument differently (texts, images, inputs).
+            try:
+                parameters = inspect.signature(
+                    self.compute_source_embeddings
+                ).parameters
+            except (TypeError, ValueError):
+                return compute(**kwargs)
+            first = next(iter(parameters.values()), None)
+            if first is not None and first.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            ):
+                input_key = first.name
+        inputs = args[0] if args else kwargs.get(input_key)
+        bounds = _slice_bounds(inputs, self.batch_size)
         if bounds is None:
-            return compute(*args, **kwargs)
-        inputs, rest = args[0], args[1:]
+            embeddings = list(compute(*args, **kwargs))
+            if (
+                isinstance(inputs, (pa.Array, pa.ChunkedArray, list, tuple, np.ndarray))
+                and not (isinstance(inputs, np.ndarray) and inputs.ndim == 0)
+                and len(embeddings) != len(inputs)
+            ):
+                raise ValueError(
+                    f"{type(self).__name__} returned {len(embeddings)} embeddings "
+                    f"for {len(inputs)} inputs"
+                )
+            return embeddings
 
         def embed_slice(start: int, stop: int) -> list:
-            embeddings = list(compute(_slice(inputs, start, stop), *rest, **kwargs))
+            batch = _slice(inputs, start, stop)
+            if input_key is None:
+                embeddings = list(compute(batch, *args[1:], **kwargs))
+            else:
+                embeddings = list(compute(**{**kwargs, input_key: batch}))
             if len(embeddings) != stop - start:
                 raise ValueError(
                     f"{type(self).__name__} returned {len(embeddings)} embeddings "
@@ -370,6 +402,14 @@ class EmbeddingFunction(BaseModel, ABC):
                 )
             return embeddings
 
+        return self._run_slices(bounds, embed_slice)
+
+    def _run_slices(
+        self,
+        bounds: List[Tuple[int, int]],
+        embed_slice: Callable[[int, int], list],
+    ) -> list:
+        """Run embedding slices with bounded concurrency and preserve input order."""
         results: list = []
         workers = min(self.max_concurrency, len(bounds))
         if workers <= 1:

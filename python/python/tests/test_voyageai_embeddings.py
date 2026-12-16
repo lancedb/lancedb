@@ -324,3 +324,49 @@ def test_linked_media_source_embeddings_are_batched(url, expected_batch_sizes):
 
     assert _batch_sizes(client) == expected_batch_sizes
     assert len(embeddings) == 100
+
+
+def test_multimodal_source_embeddings_accept_ndarray():
+    pytest.importorskip("PIL.Image")
+    client = _multimodal_client()
+    client.tokenize.side_effect = lambda texts, model: [[1] for _ in texts]
+    func = get_registry().get("voyageai").create(name="voyage-multimodal-3")
+
+    text_embeddings = func.compute_source_embeddings(np.array(["first", "second"]))
+    assert text_embeddings == [[0.0], [1.0]]
+
+    image_bytes = np.array([_png(16, 16), _png(16, 16)])
+    image_embeddings = func.compute_source_embeddings(image_bytes)
+    assert image_embeddings == [[2.0], [3.0]]
+
+    with pytest.raises(ValueError, match="str, bytes, Path or Image"):
+        func.compute_source_embeddings(np.array([["first"], ["second"]]))
+
+
+@pytest.mark.parametrize("count", [1, 3])
+@pytest.mark.parametrize("multimodal", [False, True])
+def test_voyageai_checks_each_response_before_combining_batches(
+    monkeypatch, count, multimodal
+):
+    from lancedb.embeddings import voyageai
+
+    monkeypatch.setattr(voyageai, "BATCH_SIZE", 2)
+    client = MagicMock()
+    monkeypatch.setattr(voyageai.VoyageAIEmbeddingFunction, "client", client)
+    if multimodal:
+        pytest.importorskip("PIL.Image")
+        model = "voyage-multimodal-3"
+        inputs = ["https://example.com/image.jpg"] * 3
+        request = client.multimodal_embed
+    else:
+        model = "voyage-3"
+        inputs = ["one", "two", "three"]
+        client.tokenize.return_value = [[1], [2], [3]]
+        request = client.embed
+    request.return_value.embeddings = [[0.5]] * count
+    func = get_registry().get("voyageai").create(name=model)
+    with pytest.raises(
+        ValueError, match=f"VoyageAI returned {count} embeddings for 2 inputs"
+    ):
+        func.compute_source_embeddings(inputs)
+    request.assert_called_once()

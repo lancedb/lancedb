@@ -6,17 +6,17 @@
 
 # Interface: FunctionProvenanceOptions
 
-Snapshot and record limit for a producing-version listing.
+Table snapshot and stable row IDs to look up.
 
 ## Properties
 
-### limit?
+### rowIds?
 
 ```ts
-optional limit: number;
+optional rowIds: bigint[];
 ```
 
-Maximum records to return (server default 10000, cap 100000).
+Stable IDs in request order. Omit for all live rows on a small table.
 
 ***
 

@@ -14,7 +14,7 @@ import {
   type ConnectionOptions,
   Connection as LanceDbConnection,
   JsHeaderProvider as NativeJsHeaderProvider,
-  type Session,
+  Session,
   tokenize as nativeTokenize,
 } from "./native.js";
 
@@ -119,6 +119,7 @@ export {
   DescribeNamespaceResponse,
   RenameTableOptions,
 } from "./connection";
+export { LanceReadParams, LanceWriteParams } from "./connection_params";
 
 export type {
   FunctionErrorRowsOptions,
@@ -454,6 +455,14 @@ export async function connect(
     | (() => Record<string, string>)
     | (() => Promise<Record<string, string>>),
 ): Promise<Connection>;
+export async function connect(
+  uri: string,
+  session: Session,
+  headerProvider?:
+    | HeaderProvider
+    | (() => Record<string, string>)
+    | (() => Promise<Record<string, string>>),
+): Promise<Connection>;
 /**
  * Connect to a LanceDB instance at the given URI.
  *
@@ -499,6 +508,7 @@ export async function connect(
 ): Promise<Connection> {
   let uri: string | undefined;
   let finalOptions: Partial<ConnectionOptions> = {};
+  let finalSession: Session | undefined;
   let finalHeaderProvider:
     | HeaderProvider
     | (() => Record<string, string>)
@@ -515,9 +525,10 @@ export async function connect(
     uri = uriOrOptions;
 
     // Handle optionsOrSession parameter
-    if (optionsOrSession && "inner" in optionsOrSession) {
+    if (optionsOrSession instanceof Session) {
       // Second param is session, so no options provided
       finalOptions = {};
+      finalSession = optionsOrSession;
     } else {
       // Second param is options
       finalOptions = (optionsOrSession as Partial<ConnectionOptions>) || {};
@@ -536,6 +547,9 @@ export async function connect(
         | (() => Promise<Record<string, string>>);
     } else {
       // Third param is session, header provider is fourth param
+      if (sessionOrHeaderProvider !== undefined) {
+        finalSession = sessionOrHeaderProvider as Session;
+      }
       finalHeaderProvider = headerProvider;
     }
   }
@@ -544,9 +558,12 @@ export async function connect(
     throw new Error("uri is required");
   }
 
+  const storageOptions = cleanseStorageOptions(finalOptions.storageOptions);
+  const session = finalSession ?? finalOptions.session;
   finalOptions = {
     ...finalOptions,
-    storageOptions: cleanseStorageOptions(finalOptions.storageOptions),
+    ...(session !== undefined ? { session } : {}),
+    storageOptions,
   };
 
   // Create native header provider if one was provided

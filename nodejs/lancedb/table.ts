@@ -21,11 +21,12 @@ import {
   Table as ArrowTable,
   Data,
   DataType,
-  Field,
+  type FieldLike,
   IntoVector,
   MultiVector,
   RecordBatch,
   Schema,
+  type SchemaLike,
   dataTypeToJson,
   fromDataToBuffer,
   fromTableToBuffer,
@@ -43,10 +44,7 @@ import {
   runWithSignal,
   toNativeBlobDescriptor,
 } from "./blob";
-import {
-  type ResolvedEmbeddingFunctionConfig,
-  getRegistry,
-} from "./embedding/registry";
+import { getRegistry } from "./embedding/registry";
 import { bindErrorTranslator } from "./errors";
 import {
   type FunctionErrorRowsOptions,
@@ -933,6 +931,7 @@ export abstract class Table {
    * Create a query that returns a subset of the rows in the table.
    * @param offsets The offsets of the rows to return.
    * @returns A builder that can be used to parameterize the query.
+   * @throws If an offset is not a non-negative safe integer.
    */
   abstract takeOffsets(offsets: number[]): TakeQuery;
 
@@ -1092,12 +1091,17 @@ export abstract class Table {
    * Create a search query to find the nearest neighbors
    * of the given query
    * @param {string | IntoVector} query - the query, a vector or string
-   * @param {string} queryType - the type of the query, "vector", "fts", or "auto"
+   * @param {string} queryType - the type of the query, "vector", "fts", "hybrid", or "auto"
    * @param {string | string[]} ftsColumns - the columns to search in for full text search
    *    for now, only one column can be searched at a time.
+   *    When `query` is a {@link FullTextQuery}, these must match the query's own
+   *    column(s), in the same order for a {@link MultiMatchQuery}, or a
+   *    "Conflicting columns" error is thrown. Omit them to search the query's
+   *    own columns.
    *
    * when "auto" is used, if the query is a string and an embedding function is defined, it will be treated as a vector query
    * if the query is a string and no embedding function is defined, it will be treated as a full text search query
+   * when "hybrid" is used, `query` must be a string; an embedding function is used to embed `query` for vector search alongside full text search on `ftsColumns`
    */
   abstract search(
     query: string | IntoVector | MultiVector | FullTextQuery,
@@ -1152,9 +1156,9 @@ export abstract class Table {
   abstract addColumns(
     newColumnTransforms:
       | AddColumnsSql[]
-      | Field
-      | Field[]
-      | Schema
+      | FieldLike
+      | FieldLike[]
+      | SchemaLike
       | { computed: AddColumnsSql[]; outputGroup?: boolean },
   ): Promise<AddColumnsResult>;
 
@@ -1303,9 +1307,9 @@ export abstract class Table {
   }
 
   /**
-   * Read the producing Function version and job for each returned value.
-   * Check `truncated` before treating the result as a complete listing.
-   * Requires LanceDB Enterprise Function failure workflow version 1 or later.
+   * Look up stored Function values in LanceDB Enterprise by stable row ID.
+   * For example, use `table.functionProvenance("embedding", { rowIds: [7n] })`.
+   * Omitting IDs selects all live rows. Requests over 100,000 rows fail.
    */
   async functionProvenance(
     _column: string,
@@ -1922,15 +1926,6 @@ export class LocalTable extends Table {
     return this.inner.display();
   }
 
-  private async getEmbeddingFunctions(
-    inner: _NativeTable = this.inner,
-  ): Promise<Map<string, ResolvedEmbeddingFunctionConfig>> {
-    const schemaBuf = await inner.schema();
-    const schema = tableFromIPC(schemaBuf).schema;
-    const registry = getRegistry();
-    return registry.parseFunctions(schema.metadata);
-  }
-
   /** Get the schema of the table. */
   async schema(): Promise<Schema> {
     const schemaBuf = await this.inner.schema();
@@ -2000,14 +1995,32 @@ export class LocalTable extends Table {
         } & Partial<UpdateOptions>),
     options?: Partial<UpdateOptions>,
   ): Promise<UpdateResult> {
-    const isValues =
-      "values" in optsOrUpdates && typeof optsOrUpdates.values !== "string";
-    const isValuesSql =
-      "valuesSql" in optsOrUpdates &&
-      typeof optsOrUpdates.valuesSql !== "string";
     const isMap = (obj: unknown): obj is Map<string, string> => {
       return obj instanceof Map;
     };
+    const isValues =
+      !isMap(optsOrUpdates) &&
+      "values" in optsOrUpdates &&
+      optsOrUpdates.values != null &&
+      typeof optsOrUpdates.values !== "string";
+    const isValuesSql =
+      !isMap(optsOrUpdates) &&
+      "valuesSql" in optsOrUpdates &&
+      optsOrUpdates.valuesSql != null &&
+      typeof optsOrUpdates.valuesSql !== "string";
+
+    if (isValues && isValuesSql) {
+      throw new Error("Only one of 'values' or 'valuesSql' can be provided");
+    }
+    if (
+      !isMap(optsOrUpdates) &&
+      !isValues &&
+      !isValuesSql &&
+      (("values" in optsOrUpdates && optsOrUpdates.values == null) ||
+        ("valuesSql" in optsOrUpdates && optsOrUpdates.valuesSql == null))
+    ) {
+      throw new Error("Either 'values' or 'valuesSql' must be provided");
+    }
 
     let predicate;
     let columns: [string, string][];
@@ -2058,6 +2071,12 @@ export class LocalTable extends Table {
   }
 
   async createIndex(column: string, options?: Partial<IndexOptions>) {
+    if (options?.waitTimeoutSeconds !== undefined) {
+      validateNonNegativeInteger(
+        options.waitTimeoutSeconds,
+        "waitTimeoutSeconds",
+      );
+    }
     // Bit of a hack to get around the fact that TS has no package-scope.
     // biome-ignore lint/suspicious/noExplicitAny: skip
     const nativeIndex = (options?.config as any)?.inner;
@@ -2075,6 +2094,12 @@ export class LocalTable extends Table {
     column: string,
     options?: Partial<IndexOptions>,
   ): Promise<Job> {
+    if (options?.waitTimeoutSeconds !== undefined) {
+      validateNonNegativeInteger(
+        options.waitTimeoutSeconds,
+        "waitTimeoutSeconds",
+      );
+    }
     // biome-ignore lint/suspicious/noExplicitAny: skip
     const nativeIndex = (options?.config as any)?.inner;
     return new Job(
@@ -2134,10 +2159,18 @@ export class LocalTable extends Table {
     indexNames: string[],
     timeoutSeconds: number,
   ): Promise<void> {
+    validateNonNegativeInteger(timeoutSeconds, "timeoutSeconds");
     await this.inner.waitForIndex(indexNames, timeoutSeconds);
   }
 
   takeOffsets(offsets: number[]): TakeQuery {
+    offsets.forEach((offset, index) => {
+      if (!(Number.isSafeInteger(offset) && offset >= 0)) {
+        throw new Error(
+          `Offset at index ${index} must be a non-negative safe integer, got ${String(offset)}`,
+        );
+      }
+    });
     return new TakeQuery(this.inner.takeOffsets(offsets), {
       table: this.inner,
       withRowId: false,
@@ -2233,65 +2266,74 @@ export class LocalTable extends Table {
     queryType: string = "auto",
     ftsColumns?: string | string[],
   ): VectorQuery | Query | AutoQuery {
+    if (!["auto", "vector", "fts", "hybrid"].includes(queryType)) {
+      throw new Error(`Invalid queryType "${queryType}"`);
+    }
     if (typeof query !== "string" && !instanceOfFullTextQuery(query)) {
       if (queryType === "fts") {
         throw new Error("Cannot perform full text search on a vector query");
       }
+      if (queryType === "hybrid") {
+        throw new Error("Hybrid search requires a text query");
+      }
       return this.vectorSearch(query);
     }
-
-    // If the query is a string, we need to determine if it is a vector query or a full text search query
-    if (queryType === "fts") {
-      return this.query().fullTextSearch(query, {
-        columns: ftsColumns,
-      });
-    }
-
-    if (queryType === "auto") {
-      if (instanceOfFullTextQuery(query)) {
-        return this.query().fullTextSearch(query, {
-          columns: ftsColumns,
-        });
+    if (queryType === "fts" || instanceOfFullTextQuery(query)) {
+      if (queryType === "vector") {
+        throw new Error("Cannot perform vector search on a FullTextQuery");
       }
-
-      const columns =
-        typeof ftsColumns === "string" ? [ftsColumns] : (ftsColumns ?? null);
-      return createAutoQuery(
-        this.inner,
-        query,
-        columns,
-        async (metadata, checkDeadline) => {
-          const functions = await getRegistry().parseFunctions(
-            new Map([["embedding_functions", metadata]]),
-          );
-          checkDeadline?.();
-          // TODO: Support multiple embedding functions
-          const embeddingFunc = functions.values().next().value;
-          // The route only calls this callback when embedding metadata exists.
-          // parseFunctions either yields a provider or reports malformed metadata.
-          if (!embeddingFunc)
-            throw new Error("Invalid embedding function metadata");
-          return {
-            column: embeddingFunc.vectorColumn,
-            vector: await embeddingFunc.function.computeQueryEmbeddings(query),
-          };
-        },
-      );
+      if (queryType === "hybrid") {
+        throw new Error("Hybrid search requires a text query");
+      }
+      return this.query().fullTextSearch(query, { columns: ftsColumns });
     }
+    const columns =
+      typeof ftsColumns === "string" ? [ftsColumns] : (ftsColumns ?? null);
 
-    return createEmbeddingQuery(this.inner, async (checkDeadline) => {
-      const functions = await this.getEmbeddingFunctions();
+    const resolveEmbedding = async (
+      metadata: string,
+      emptyError: string,
+      checkDeadline?: () => void,
+    ) => {
+      const functions = await getRegistry().parseFunctions(
+        new Map([["embedding_functions", metadata]]),
+      );
       checkDeadline?.();
       // TODO: Support multiple embedding functions
       const embeddingFunc = functions.values().next().value;
       if (!embeddingFunc) {
-        throw new Error("No embedding functions are defined in the table");
+        throw new Error(emptyError);
       }
       return {
         column: embeddingFunc.vectorColumn,
         vector: await embeddingFunc.function.computeQueryEmbeddings(query),
       };
-    });
+    };
+
+    if (queryType === "auto") {
+      return createAutoQuery(
+        this.inner,
+        query,
+        columns,
+        (metadata, checkDeadline) =>
+          resolveEmbedding(
+            metadata,
+            "Invalid embedding function metadata",
+            checkDeadline,
+          ),
+      );
+    }
+
+    return createEmbeddingQuery(
+      this.inner,
+      (metadata, checkDeadline) =>
+        resolveEmbedding(
+          metadata,
+          "No embedding functions are defined in the table",
+          checkDeadline,
+        ),
+      queryType === "hybrid" ? { query, columns } : undefined,
+    );
   }
 
   vectorSearch(vector: IntoVector | MultiVector): VectorQuery {
@@ -2311,14 +2353,15 @@ export class LocalTable extends Table {
   async addColumns(
     newColumnTransforms:
       | AddColumnsSql[]
-      | Field
-      | Field[]
-      | Schema
+      | FieldLike
+      | FieldLike[]
+      | SchemaLike
       | { computed: AddColumnsSql[]; outputGroup?: boolean },
   ): Promise<AddColumnsResult> {
     // Columns defined by an expression are declared, not materialized here.
     if (
       typeof newColumnTransforms === "object" &&
+      newColumnTransforms !== null &&
       !Array.isArray(newColumnTransforms) &&
       "computed" in newColumnTransforms
     ) {
@@ -2328,24 +2371,28 @@ export class LocalTable extends Table {
       );
     }
 
-    // Handle single Field -> convert to array of Fields
-    if (newColumnTransforms instanceof Field) {
-      newColumnTransforms = [newColumnTransforms];
-    }
-
-    // Handle array of Fields -> convert to Schema
-    if (
+    let schema: Schema | undefined;
+    if (isFieldLike(newColumnTransforms)) {
+      schema = sanitizeSchema({
+        fields: [newColumnTransforms],
+        metadata: new Map(),
+        names: [],
+      });
+    } else if (
       Array.isArray(newColumnTransforms) &&
       newColumnTransforms.length > 0 &&
-      newColumnTransforms[0] instanceof Field
+      isFieldLike(newColumnTransforms[0])
     ) {
-      const fields = newColumnTransforms as Field[];
-      newColumnTransforms = new Schema(fields);
+      schema = sanitizeSchema({
+        fields: newColumnTransforms as FieldLike[],
+        metadata: new Map(),
+        names: [],
+      });
+    } else if (isSchemaLike(newColumnTransforms)) {
+      schema = sanitizeSchema(newColumnTransforms);
     }
 
-    // Handle Schema -> use schema-based approach
-    if (newColumnTransforms instanceof Schema) {
-      const schema = newColumnTransforms;
+    if (schema !== undefined) {
       // Convert schema to buffer using Arrow IPC format
       const emptyTable = makeEmptyTable(schema);
       const schemaBuf = await fromTableToBuffer(emptyTable);
@@ -2428,7 +2475,11 @@ export class LocalTable extends Table {
     column: string,
     options?: FunctionProvenanceOptions,
   ): Promise<FunctionProvenance> {
-    validateNonNegativeInteger(options?.limit, "limit");
+    if (options && "limit" in options) {
+      throw new Error(
+        "functionProvenance no longer accepts limit. Use rowIds instead.",
+      );
+    }
     return this.inner.functionProvenance(column, options);
   }
 
@@ -2888,6 +2939,27 @@ export interface CreateBranchOptions {
    * Cannot be combined with `fromRef` or `fromVersion`.
    */
   fromTag: string;
+}
+
+function isFieldLike(value: unknown): value is FieldLike {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    "name" in value &&
+    "type" in value &&
+    "nullable" in value
+  );
+}
+
+function isSchemaLike(value: unknown): value is SchemaLike {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    "fields" in value &&
+    Array.isArray((value as { fields: unknown }).fields)
+  );
 }
 
 async function addDataToBuffer(

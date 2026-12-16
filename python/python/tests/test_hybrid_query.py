@@ -6,7 +6,17 @@ from unittest import mock
 
 import lancedb
 
-from lancedb.query import AsyncFTSQuery, AsyncVectorQuery, LanceHybridQueryBuilder
+from lancedb.query import (
+    AsyncFTSQuery,
+    AsyncVectorQuery,
+    LanceHybridQueryBuilder,
+    LanceQueryBuilder,
+    _hybrid_sub_query_limit,
+)
+from lancedb.embeddings import get_registry
+from lancedb.embeddings.base import TextEmbeddingFunction
+from lancedb.embeddings.registry import EmbeddingFunctionConfig
+from lancedb.rerankers import LinearCombinationReranker
 from lancedb.rerankers.base import Reranker
 from lancedb.rerankers.rrf import RRFReranker
 import numpy as np
@@ -15,8 +25,9 @@ import pyarrow.compute as pc
 import pytest
 import pytest_asyncio
 
+from lancedb.arrow import AsyncRecordBatchReader
 from lancedb.index import BTree, FTS, IvfFlat, IvfPq
-from lancedb.table import AsyncTable, Table
+from lancedb.table import AsyncTable, LanceTable, Table
 
 
 @pytest.fixture
@@ -68,6 +79,60 @@ async def test_async_hybrid_query(table: AsyncTable):
 
     # ensure there is no rowid by default
     assert "_rowid" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query_type", ["hybrid", "reranked_fts"])
+async def test_async_to_batches_without_row_cap(table: AsyncTable, query_type: str):
+    if query_type == "hybrid":
+        query = table.query().nearest_to([0.0, 0.4]).nearest_to_text("dog")
+    else:
+        query = table.query().nearest_to_text("dog").rerank(RRFReranker())
+    query = query.limit(4)
+    expected = (await query.to_arrow()).num_rows
+
+    reader = await query.to_batches(max_batch_length=0)
+    batches = [batch async for batch in reader]
+
+    assert expected > 0
+    assert sum(batch.num_rows for batch in batches) == expected
+
+
+@pytest.mark.asyncio
+async def test_async_record_batch_reader_without_row_cap():
+    reader = AsyncRecordBatchReader(pa.table({"id": [1, 2, 3]}), max_batch_length=0)
+
+    batches = [batch async for batch in reader]
+
+    assert len(batches) == 1
+    assert batches[0]["id"].to_pylist() == [1, 2, 3]
+
+
+@pytest.mark.parametrize("reranker", [None, LinearCombinationReranker()])
+@pytest.mark.parametrize(
+    ("limit", "offset", "expected"),
+    [
+        (2**32 - 1, 1, ["a", "cat", "b"]),
+        (10, 2**32 - 1, []),
+    ],
+)
+@pytest.mark.asyncio
+async def test_async_hybrid_query_large_limit_with_offset(
+    table: AsyncTable, reranker, limit, offset, expected
+):
+    query = (
+        table.query()
+        .nearest_to([0.0, 0.4])
+        .nearest_to_text("dog")
+        .limit(limit)
+        .offset(offset)
+    )
+    if reranker is not None:
+        query = query.rerank(reranker)
+
+    result = await query.to_arrow()
+
+    assert result["text"].to_pylist() == expected
 
 
 @pytest.mark.asyncio
@@ -157,6 +222,17 @@ def test_hybrid_rerank_return_score_all_omits_unrequested_rowid(sync_table: Tabl
     assert "_distance" in requested
     assert "_score" in requested
     assert "_relevance_score" in requested
+
+
+@pytest.mark.parametrize("method", ["distance_type", "metric"])
+@pytest.mark.parametrize("value", [None, 5])
+def test_sync_hybrid_distance_type_requires_string(sync_table: Table, method, value):
+    query = sync_table.search(query_type="hybrid")
+
+    with pytest.raises(
+        TypeError, match=rf"distance_type must be a str, got {type(value).__name__}"
+    ):
+        getattr(query, method)(value)
 
 
 @pytest.mark.asyncio
@@ -440,6 +516,298 @@ def test_hybrid_query_offset(sync_table: Table):
         .to_arrow()
     )
     assert offset_result["_rowid"].to_pylist() == full["_rowid"].to_pylist()[2:]
+
+
+@pytest.fixture
+def wide_hybrid_table(tmp_path):
+    ids = list(range(240))
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False),
+            pa.field("text", pa.string()),
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+            pa.field("payload", pa.binary(), metadata={b"role": b"document"}),
+        ],
+        metadata={b"fixture": b"wide"},
+    )
+    data = pa.Table.from_arrays(
+        [
+            ids,
+            ["alpha" if row % 2 == 0 else "beta" for row in ids],
+            [[float(row), 0.0] for row in ids],
+            [None if row % 5 == 0 else bytes([row]) * 8192 for row in ids],
+        ],
+        schema=schema,
+    )
+    table = lancedb.connect(tmp_path).create_table("wide_hybrid", data)
+    table.create_index("text", config=FTS())
+    return table
+
+
+@pytest.mark.parametrize(
+    "offset, predicate, prefilter, all_scores, projection",
+    [
+        (0, None, True, False, None),
+        (200, None, True, True, ["payload", "id"]),
+        (0, "id > 30", True, True, None),
+        (0, "id > 30", False, False, None),
+        (0, "id < 0", True, True, None),
+        (300, None, True, False, None),
+    ],
+)
+def test_hybrid_rrf_fetches_only_the_final_page(
+    wide_hybrid_table, monkeypatch, offset, predicate, prefilter, all_scores, projection
+):
+    query = (
+        wide_hybrid_table.search(query_type="hybrid")
+        .vector([0.0, 0.0])
+        .text("alpha")
+        .limit(10)
+        .offset(offset)
+        .with_row_id(True)
+    )
+    if all_scores:
+        query.rerank(RRFReranker(K=31, return_score="all"), normalize="rank")
+    if predicate is not None:
+        query.where(predicate, prefilter=prefilter)
+    if projection is not None:
+        query.select(projection)
+    with monkeypatch.context() as eager:
+        eager.setattr(query, "_late_materialization_snapshot", lambda: None)
+        expected = query.to_arrow()
+
+    takes = []
+    candidate_columns = []
+    take_row_ids = LanceTable.take_row_ids
+    execute_candidates = LanceQueryBuilder._execute_arrow_prepared
+
+    def record_take(table, row_ids, **kwargs):
+        takes.append(row_ids)
+        return take_row_ids(table, row_ids, **kwargs)
+
+    def record_candidates(builder, query, **kwargs):
+        assert query.with_row_id
+        candidate_columns.append(tuple(query.columns))
+        return execute_candidates(builder, query, **kwargs)
+
+    monkeypatch.setattr(LanceTable, "take_row_ids", record_take)
+    monkeypatch.setattr(LanceQueryBuilder, "_execute_arrow_prepared", record_candidates)
+    result = query.to_arrow()
+    assert result.equals(expected, check_metadata=True)
+    assert takes == [expected["_rowid"].to_pylist()]
+    assert sorted(candidate_columns) == [("_distance",), ("_score",)]
+
+
+def test_hybrid_rrf_tied_scores_keep_row_id_order(tmp_path):
+    data = pa.table(
+        {
+            "text": ["keyword", "different"],
+            "vector": pa.array(
+                [[10.0, 0.0], [1.0, 0.0]], type=pa.list_(pa.float32(), 2)
+            ),
+            "payload": ["fts", "vector"],
+        }
+    )
+    table = lancedb.connect(tmp_path).create_table("tied_hybrid", data)
+    table.create_index("text", config=FTS())
+    result = (
+        table.search(query_type="hybrid")
+        .vector([1.0, 0.0])
+        .text("keyword")
+        .distance_range(0.0, 0.5)
+        .limit(2)
+        .to_arrow()
+    )
+    assert result["payload"].to_pylist() == ["fts", "vector"]
+    assert result["_relevance_score"].to_pylist() == pytest.approx([1 / 61, 1 / 61])
+
+
+def test_hybrid_rrf_late_take_rejects_different_row_order():
+    table = mock.Mock()
+    ranked = pa.table({"_rowid": [2, 1], "_relevance_score": [1.0, 0.5]})
+    take = table.take_row_ids.return_value
+    take.to_arrow.return_value = pa.table(
+        {"_rowid": [1, 2], "text": ["first", "second"]}
+    )
+
+    with pytest.raises(RuntimeError, match="could not fetch the ranked rows"):
+        LanceHybridQueryBuilder(table)._materialize_hybrid_page(ranked, None)
+
+
+@pytest.mark.parametrize(
+    ("terminal", "table_method"),
+    [("explain_plan", "_explain_plan"), ("analyze_plan", "_analyze_plan")],
+)
+def test_hybrid_rrf_plan_uses_execution_projection(
+    wide_hybrid_table, monkeypatch, terminal, table_method
+):
+    table_query = (
+        wide_hybrid_table.search(query_type="hybrid")
+        .vector([0.0, 0.0])
+        .text("alpha")
+        .select(["payload", "id"])
+        .where("id > 20", prefilter=False)
+        .limit(3)
+    )
+    planned_columns = []
+    plan_leg = getattr(LanceTable, table_method)
+
+    def record_leg(table, query, **kwargs):
+        planned_columns.append(tuple(query.columns))
+        assert query.with_row_id
+        return plan_leg(table, query, **kwargs)
+
+    monkeypatch.setattr(LanceTable, table_method, record_leg)
+    plan = getattr(table_query, terminal)()
+    assert planned_columns == [("_distance",), ("_score",)]
+    assert "Final ordered take after RRF offset and limit" in plan
+    if terminal == "analyze_plan":
+        assert "(unprofiled)" in plan
+
+
+def test_hybrid_rrf_retains_the_ranked_snapshot(wide_hybrid_table, monkeypatch):
+    table = wide_hybrid_table
+    query = table.search(query_type="hybrid").vector([1.0, 0.0]).text("alpha").limit(3)
+    with monkeypatch.context() as eager:
+        eager.setattr(query, "_late_materialization_snapshot", lambda: None)
+        expected = query.to_arrow()
+    version = table.version
+    take_row_ids = LanceTable.take_row_ids
+    calls = []
+
+    def advance_table(pinned, row_ids, **kwargs):
+        calls.append(row_ids)
+        table.update(
+            where=f"id = {expected['id'][0].as_py()}", values={"text": "changed"}
+        )
+        assert table.version > version
+        assert pinned.version == version
+        return take_row_ids(pinned, row_ids, **kwargs)
+
+    monkeypatch.setattr(LanceTable, "take_row_ids", advance_table)
+    result = query.to_arrow()
+    assert result.equals(expected, check_metadata=True)
+    assert len(calls) == 1
+
+
+def test_hybrid_rrf_subclass_keeps_payload_candidates(wide_hybrid_table, monkeypatch):
+    class PayloadReranker(RRFReranker):
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            assert vector_results["payload"].null_count < len(vector_results)
+            assert fts_results["payload"].null_count < len(fts_results)
+            return super().rerank_hybrid(query, vector_results, fts_results)
+
+    with mock.patch.object(LanceTable, "take_row_ids") as take:
+        result = (
+            wide_hybrid_table.search(query_type="hybrid")
+            .vector([1.0, 0.0])
+            .text("alpha")
+            .limit(5)
+            .rerank(PayloadReranker())
+            .to_arrow()
+        )
+    assert len(result) == 5
+    take.assert_not_called()
+
+
+def test_hybrid_rrf_reuses_embedding_cache_for_pinned_metadata(tmp_path, monkeypatch):
+    registry = get_registry()
+
+    @registry.register("test-hybrid-rrf-cache")
+    class CountingEmbedding(TextEmbeddingFunction):
+        coordinate: float
+
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            return [[self.coordinate, 0.0] for _ in texts]
+
+    def embedding_metadata(coordinate):
+        return registry.get_table_metadata(
+            [
+                EmbeddingFunctionConfig(
+                    source_column="text",
+                    vector_column="vector",
+                    function=CountingEmbedding.create(coordinate=coordinate),
+                )
+            ]
+        )
+
+    data = pa.table(
+        {
+            "text": ["alpha", "beta"],
+            "vector": pa.array([[0.0, 0.0], [10.0, 0.0]], pa.list_(pa.float32(), 2)),
+        }
+    )
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "hybrid_model", data.replace_schema_metadata(embedding_metadata(0))
+    )
+    table.create_index("text", config=FTS())
+    query = table.search("unmatched", query_type="hybrid").limit(1)
+    explicit = (
+        table.search(query_type="hybrid").vector("unmatched").text("unmatched").limit(1)
+    )
+    original = registry._restore
+    loaded = []
+
+    def restore(name, args):
+        loaded.append(args["coordinate"])
+        return original(name, args)
+
+    monkeypatch.setattr(registry, "_restore", restore)
+    assert query.to_arrow()["text"].to_pylist() == ["alpha"]
+    assert explicit.to_arrow()["text"].to_pylist() == ["alpha"]
+    assert explicit.to_batches().read_all()["text"].to_pylist() == ["alpha"]
+    assert loaded == [0]
+
+    pin = table._pin_current_snapshot
+
+    def pin_before_metadata_change():
+        pinned = pin()
+        updated = db.create_table(
+            "hybrid_model",
+            data.replace_schema_metadata(embedding_metadata(10)),
+            mode="overwrite",
+        )
+        updated.create_index("text", config=FTS())
+        table.checkout_latest()
+        return pinned
+
+    with monkeypatch.context() as concurrent_update:
+        concurrent_update.setattr(
+            table, "_pin_current_snapshot", pin_before_metadata_change
+        )
+        assert explicit.to_arrow()["text"].to_pylist() == ["alpha"]
+    assert query.to_arrow()["text"].to_pylist() == ["beta"]
+    assert loaded == [0, 10]
+
+
+@pytest.mark.parametrize("reranker", [None, LinearCombinationReranker()])
+@pytest.mark.parametrize(
+    ("limit", "offset", "expected"),
+    [
+        (2**32 - 1, 1, ["a", "cat", "b"]),
+        (10, 2**32 - 1, []),
+    ],
+)
+def test_hybrid_query_large_limit_with_offset(
+    sync_table: Table, reranker, limit, offset, expected
+):
+    query = (
+        sync_table.search(query_type="hybrid")
+        .vector([0.0, 0.4])
+        .text("dog")
+        .limit(limit)
+        .offset(offset)
+    )
+    if reranker is not None:
+        query = query.rerank(reranker)
+
+    result = query.to_arrow()
+
+    assert result["text"].to_pylist() == expected
 
 
 @pytest.mark.parametrize("kind", ["fts", "reranked_fts", "hybrid"])
@@ -1014,6 +1382,22 @@ def test_hybrid_tied_fts_matches_share_fts_weight(tmp_path, normalize):
     assert results["text"].to_pylist()[-1] == "cherry plum"
 
 
+@pytest.mark.parametrize("column", ["_score", "_distance"])
+@pytest.mark.parametrize("ascending", [True, False])
+def test_rank_excludes_null_scores(column, ascending):
+    scores = pa.chunked_array([[None, 2.0], [1.0, None, 2.0]])
+    table = pa.table({column: scores})
+    ranked = LanceHybridQueryBuilder._rank(table, column, ascending=ascending)
+    expected = [None, 2.5, 1.0, None, 2.5] if ascending else [None, 1.5, 3.0, None, 1.5]
+    assert ranked[column].to_pylist() == expected
+
+
+def test_rank_preserves_all_null_scores():
+    table = pa.table({"_score": pa.nulls(2, type=pa.float32())})
+    ranked = LanceHybridQueryBuilder._rank(table, "_score")
+    assert ranked["_score"].null_count == 2
+
+
 def test_rank_gives_tied_scores_the_same_rank():
     table = pa.table({"_score": pa.array([0.5, 0.9, 0.5, 0.1], pa.float32())})
     ranked = LanceHybridQueryBuilder._rank(table, "_score")
@@ -1046,6 +1430,16 @@ class _RecordingReranker(Reranker):
         combined = self.merge_results(vector_results, fts_results)
         scores = pa.array([1.0] * len(combined), type=pa.float32())
         return combined.append_column("_relevance_score", scores)
+
+
+@pytest.mark.parametrize("reranker", [None, RRFReranker(), _RecordingReranker()])
+def test_hybrid_sub_query_limit_caps_window_at_uint32_max(reranker):
+    assert _hybrid_sub_query_limit(2**32 - 2, 1, reranker) == 2**32 - 1
+    assert _hybrid_sub_query_limit(2**32 - 1, 1, reranker) == 2**32 - 1
+    assert _hybrid_sub_query_limit(10, 2**32 - 1, reranker) == 2**32 - 1
+    assert _hybrid_sub_query_limit(2**32 - 1, 2**32 - 1, reranker) == 2**32 - 1
+
+    assert _hybrid_sub_query_limit(1, 2**32 - 1, RRFReranker()) == 2**32 - 1
 
 
 def _candidate_rows():

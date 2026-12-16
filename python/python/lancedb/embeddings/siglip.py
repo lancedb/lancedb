@@ -6,12 +6,13 @@ import io
 import os
 from typing import TYPE_CHECKING, List, Optional, Union
 import urllib.parse as urlparse
+from urllib.request import url2pathname
 import warnings
 
 import numpy as np
 import pyarrow as pa
 from tqdm import tqdm
-from pydantic import PrivateAttr
+from pydantic import Field, PrivateAttr
 
 from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
@@ -28,7 +29,7 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
     # Deprecated: prefer CLIP embeddings via `open-clip`.
     model_name: str = "google/siglip-base-patch16-224"
     device: str = "cpu"
-    batch_size: int = 64
+    batch_size: int = Field(default=64, gt=0)
     normalize: bool = True
 
     _model = PrivateAttr()
@@ -146,20 +147,31 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
         if isinstance(image, PIL_Image.Image):
             return image.convert("RGB") if image.mode != "RGB" else image
-        elif isinstance(image, bytes):
-            return PIL_Image.open(io.BytesIO(image)).convert("RGB")
+
+        source: Union[str, io.BytesIO]
+        if isinstance(image, bytes):
+            source = io.BytesIO(image)
         elif isinstance(image, str):
-            parsed = urlparse.urlparse(image)
-            if parsed.scheme == "file":
-                return PIL_Image.open(parsed.path).convert("RGB")
-            elif parsed.scheme == "" or (os.name == "nt" and len(parsed.scheme) == 1):
-                # A Windows drive letter parses as a one-character URL scheme.
-                path = image if os.name == "nt" else parsed.path
-                return PIL_Image.open(path).convert("RGB")
-            elif parsed.scheme in ("http", "https"):
-                image_bytes = self._fetch_image_url(image)
-                return PIL_Image.open(io.BytesIO(image_bytes)).convert("RGB")
+            # On Windows a drive prefix can look like a URI scheme.
+            if os.path.splitdrive(image)[0]:
+                source = image
             else:
-                raise NotImplementedError("Only local and http(s) urls are supported")
+                parsed = urlparse.urlparse(image)
+                if not parsed.scheme:
+                    source = image
+                elif parsed.scheme == "file":
+                    source = url2pathname(parsed.path)
+                elif parsed.scheme in ("http", "https"):
+                    source = io.BytesIO(self._fetch_image_url(image))
+                else:
+                    raise NotImplementedError(
+                        "Only filesystem paths and HTTP(S) URLs are supported"
+                    )
         else:
             raise ValueError(f"Unsupported image type: {type(image)}")
+
+        if isinstance(source, io.BytesIO):
+            with source, PIL_Image.open(source) as opened:
+                return opened.convert("RGB")
+        with PIL_Image.open(source) as opened:
+            return opened.convert("RGB")

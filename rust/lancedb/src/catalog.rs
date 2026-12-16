@@ -14,6 +14,7 @@
 //! # }
 //! ```
 
+use std::collections::HashSet;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -22,10 +23,10 @@ use std::task::{Context, Poll};
 use futures::future::BoxFuture;
 use futures::{FutureExt, Stream};
 
-use crate::Result;
 use crate::connection::Connection;
 use crate::database::Database;
 use crate::embeddings::{EmbeddingRegistry, MemoryRegistry};
+use crate::{Error, Result};
 
 /// Options for creating a database. By default an existing name is an error.
 #[derive(Clone, Debug)]
@@ -145,6 +146,7 @@ pub struct DatabaseNames {
     page_token: Option<String>,
     page_limit: Option<u32>,
     done: bool,
+    seen_tokens: HashSet<String>,
     pending: Option<BoxFuture<'static, Result<ListDatabasesResponse>>>,
 }
 
@@ -187,7 +189,17 @@ impl Stream for DatabaseNames {
             this.pending = None;
             match response {
                 Ok(response) => {
-                    this.page_token = response.page_token.filter(|token| !token.is_empty());
+                    let next_token = response.page_token.filter(|token| !token.is_empty());
+                    if next_token
+                        .as_ref()
+                        .is_some_and(|token| !this.seen_tokens.insert(token.clone()))
+                    {
+                        this.done = true;
+                        return Poll::Ready(Some(Err(Error::Runtime {
+                            message: "Database listing response repeated a page_token".into(),
+                        })));
+                    }
+                    this.page_token = next_token;
                     this.done = this.page_token.is_none();
                     this.names = response.databases.into_iter();
                 }
@@ -303,12 +315,18 @@ impl CatalogConnection {
         page_token: Option<String>,
         page_limit: Option<u32>,
     ) -> DatabaseNames {
+        let seen_tokens = page_token
+            .iter()
+            .filter(|t| !t.is_empty())
+            .cloned()
+            .collect();
         DatabaseNames {
             catalog: self.catalog.clone(),
             names: Vec::new().into_iter(),
             page_token,
             page_limit,
             done: false,
+            seen_tokens,
             pending: None,
         }
     }
@@ -384,5 +402,225 @@ impl ConnectCatalogBuilder {
         Ok(CatalogConnection::new(Arc::new(
             crate::remote::RemoteCatalog::try_new(&self.endpoint, self.options)?,
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use futures::StreamExt;
+
+    use super::*;
+
+    type ListDatabasesHandler =
+        Box<dyn Fn(&ListDatabasesRequest) -> Result<ListDatabasesResponse> + Send + Sync>;
+
+    struct MockCatalog {
+        requests: Mutex<Vec<ListDatabasesRequest>>,
+        handler: ListDatabasesHandler,
+    }
+
+    impl MockCatalog {
+        fn new(
+            handler: impl Fn(&ListDatabasesRequest) -> Result<ListDatabasesResponse>
+            + Send
+            + Sync
+            + 'static,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                requests: Mutex::new(Vec::new()),
+                handler: Box::new(handler),
+            })
+        }
+
+        fn requests(&self) -> Vec<Option<String>> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|req| req.page_token.clone())
+                .collect()
+        }
+    }
+
+    impl fmt::Debug for MockCatalog {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("MockCatalog").finish_non_exhaustive()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Catalog for MockCatalog {
+        fn uri(&self) -> &str {
+            "mock://catalog"
+        }
+
+        async fn create_database(
+            &self,
+            _request: CreateDatabaseRequest,
+        ) -> Result<Arc<dyn Database>> {
+            unreachable!("not used in list_databases tests")
+        }
+
+        async fn drop_database(&self, _request: DropDatabaseRequest) -> Result<()> {
+            unreachable!("not used in list_databases tests")
+        }
+
+        async fn list_databases(
+            &self,
+            request: ListDatabasesRequest,
+        ) -> Result<ListDatabasesResponse> {
+            self.requests.lock().unwrap().push(request.clone());
+            (self.handler)(&request)
+        }
+
+        async fn connect_database(&self, _name: &str) -> Result<Arc<dyn Database>> {
+            unreachable!("not used in list_databases tests")
+        }
+    }
+
+    #[tokio::test]
+    async fn normal_multi_page_pagination() {
+        let mock = MockCatalog::new(|request| {
+            let (databases, page_token) = match request.page_token.as_deref() {
+                None => (vec!["db1".into(), "db2".into()], Some("tok1".into())),
+                Some("tok1") => (vec![], Some("tok2".into())),
+                Some("tok2") => (vec!["db3".into()], Some(String::new())),
+                other => panic!("unexpected page_token: {other:?}"),
+            };
+            Ok(ListDatabasesResponse {
+                databases,
+                page_token,
+            })
+        });
+        let catalog = CatalogConnection::new(mock.clone());
+        let mut names = catalog.list_databases(None, None);
+
+        let mut collected = Vec::new();
+        while let Some(item) = names.next().await {
+            collected.push(item.unwrap());
+        }
+        assert_eq!(collected, vec!["db1", "db2", "db3"]);
+        assert_eq!(names.page_token(), None);
+        assert_eq!(names.num_page_results(), 0);
+        assert!(names.next().await.is_none());
+        assert_eq!(
+            mock.requests(),
+            vec![None, Some("tok1".into()), Some("tok2".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_initial_token_is_not_treated_as_seen() {
+        let mock = MockCatalog::new(|request| {
+            let (databases, page_token) = match request.page_token.as_deref() {
+                Some("") => (vec!["db1".into()], Some(String::new())),
+                other => panic!("unexpected page_token: {other:?}"),
+            };
+            Ok(ListDatabasesResponse {
+                databases,
+                page_token,
+            })
+        });
+        let catalog = CatalogConnection::new(mock.clone());
+        let mut names = catalog.list_databases(Some(String::new()), None);
+
+        assert_eq!(names.next().await.unwrap().unwrap(), "db1");
+        assert_eq!(names.page_token(), None);
+        assert!(names.next().await.is_none());
+        assert_eq!(mock.requests(), vec![Some(String::new())]);
+    }
+
+    #[tokio::test]
+    async fn echoed_initial_token_is_rejected() {
+        let mock = MockCatalog::new(|request| {
+            assert_eq!(request.page_token.as_deref(), Some("tok1"));
+            Ok(ListDatabasesResponse {
+                databases: vec!["db1".into()],
+                page_token: Some("tok1".into()),
+            })
+        });
+        let catalog = CatalogConnection::new(mock.clone());
+        let mut names = catalog.list_databases(Some("tok1".into()), None);
+
+        let err = names.next().await.unwrap().unwrap_err();
+        assert!(
+            matches!(err, Error::Runtime { ref message } if message == "Database listing response repeated a page_token"),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(names.page_token(), Some("tok1"));
+        assert_eq!(names.num_page_results(), 0);
+        assert!(names.next().await.is_none());
+        assert_eq!(mock.requests(), vec![Some("tok1".into())]);
+    }
+
+    #[tokio::test]
+    async fn repeated_token_on_empty_page_is_rejected() {
+        let mock = MockCatalog::new(|request| match request.page_token.as_deref() {
+            None => Ok(ListDatabasesResponse {
+                databases: vec!["db1".into()],
+                page_token: Some("tok1".into()),
+            }),
+            Some("tok1") => Ok(ListDatabasesResponse {
+                databases: vec![],
+                page_token: Some("tok1".into()),
+            }),
+            other => panic!("unexpected page_token: {other:?}"),
+        });
+        let catalog = CatalogConnection::new(mock.clone());
+        let mut names = catalog.list_databases(None, None);
+
+        assert_eq!(names.next().await.unwrap().unwrap(), "db1");
+        assert_eq!(names.page_token(), Some("tok1"));
+
+        let err = names.next().await.unwrap().unwrap_err();
+        assert!(
+            matches!(err, Error::Runtime { ref message } if message == "Database listing response repeated a page_token"),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(names.page_token(), Some("tok1"));
+        assert_eq!(names.num_page_results(), 0);
+        assert!(names.next().await.is_none());
+        assert_eq!(mock.requests(), vec![None, Some("tok1".into())]);
+    }
+
+    #[tokio::test]
+    async fn multi_page_token_cycle_is_rejected() {
+        let mock = MockCatalog::new(|request| match request.page_token.as_deref() {
+            None => Ok(ListDatabasesResponse {
+                databases: vec!["db1".into()],
+                page_token: Some("A".into()),
+            }),
+            Some("A") => Ok(ListDatabasesResponse {
+                databases: vec!["db2".into()],
+                page_token: Some("B".into()),
+            }),
+            Some("B") => Ok(ListDatabasesResponse {
+                databases: vec!["db3".into()],
+                page_token: Some("A".into()),
+            }),
+            other => panic!("unexpected page_token: {other:?}"),
+        });
+        let catalog = CatalogConnection::new(mock.clone());
+        let mut names = catalog.list_databases(None, None);
+
+        assert_eq!(names.next().await.unwrap().unwrap(), "db1");
+        assert_eq!(names.page_token(), Some("A"));
+        assert_eq!(names.next().await.unwrap().unwrap(), "db2");
+        assert_eq!(names.page_token(), Some("B"));
+
+        let err = names.next().await.unwrap().unwrap_err();
+        assert!(
+            matches!(err, Error::Runtime { ref message } if message == "Database listing response repeated a page_token"),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(names.page_token(), Some("B"));
+        assert_eq!(names.num_page_results(), 0);
+        assert!(names.next().await.is_none());
+        assert_eq!(
+            mock.requests(),
+            vec![None, Some("A".into()), Some("B".into())]
+        );
     }
 }

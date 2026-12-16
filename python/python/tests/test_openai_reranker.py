@@ -97,6 +97,53 @@ def test_all_null_text_skips_request():
     assert result["_relevance_score"].type == pa.float32()
 
 
+@pytest.mark.parametrize("choices", [[], "choice", b"choice", bytearray(b"abc")])
+def test_invalid_completion_choices_are_rejected(choices):
+    reranker = reranker_with_completion(lambda **_: SimpleNamespace(choices=choices))
+
+    with pytest.raises(ValueError, match="non-empty sequence of choices"):
+        reranker.rerank_vector("question", vector_results())
+
+
+@pytest.mark.parametrize(
+    "content, error",
+    [
+        pytest.param(None, "text content", id="no-content"),
+        pytest.param("{", "invalid JSON", id="invalid-json"),
+        pytest.param("[]", "JSON object", id="non-object"),
+        pytest.param("{}", "documents.*array", id="no-documents"),
+        pytest.param('{"documents": {}}', "documents.*array", id="non-array"),
+        pytest.param(
+            '{"documents": [null]}', "documents.*array", id="non-object-entry"
+        ),
+    ],
+)
+def test_invalid_completion_content_is_rejected(content, error):
+    def create(**kwargs):
+        message = SimpleNamespace(content=content)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    with pytest.raises(ValueError, match=error):
+        reranker_with_completion(create).rerank_vector("question", vector_results())
+
+
+@pytest.mark.parametrize(
+    "method, score_column", [("rerank_vector", "_distance"), ("rerank_fts", "_score")]
+)
+@pytest.mark.parametrize("include_score", [False, True])
+def test_rerank_keeps_relevance_with_optional_search_score(
+    method, score_column, include_score
+):
+    rows = pa.table({"text": ["dogs bark"]})
+    if include_score:
+        rows = rows.append_column(score_column, pa.array([0.5]))
+    reranker = reranker_replying([{"index": 0, "relevance_score": 1.0}])
+
+    result = getattr(reranker, method)("question", rows)
+
+    assert result.to_pydict() == {"text": ["dogs bark"], "_relevance_score": [1.0]}
+
+
 def test_a_row_the_model_leaves_out_raises():
     reranker = reranker_replying(
         [

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-import { isAnyArrayBuffer, isFloat32Array } from "node:util/types";
+import { isAnyArrayBuffer, isDate, isFloat32Array } from "node:util/types";
 
 export type IntoSql =
   | string
@@ -61,8 +61,8 @@ function toSqlLiteral(value: IntoSql): string {
     return value ? "TRUE" : "FALSE";
   } else if (value === null) {
     return "NULL";
-  } else if (value instanceof Date) {
-    return `'${value.toISOString()}'`;
+  } else if (isDate(value)) {
+    return `'${Date.prototype.toISOString.call(value)}'`;
   } else if (Array.isArray(value)) {
     const elements = value.map(toSqlLiteral).join(", ");
     // Lance only accepts literals inside brackets. Nested arrays and casts

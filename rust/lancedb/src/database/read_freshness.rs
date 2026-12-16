@@ -37,7 +37,7 @@ fn compute_min_timestamp(
     let interval_based = match interval {
         None => None,
         Some(d) if d.is_zero() => Some(now),
-        Some(d) => Some(now.checked_sub(d).unwrap_or(now)),
+        Some(d) => now.checked_sub(d).filter(|t| *t >= SystemTime::UNIX_EPOCH),
     };
     match (interval_based, baseline) {
         (None, None) => None,
@@ -109,11 +109,15 @@ impl DynamicContextProvider for ReadFreshnessContextProvider {
         }
 
         let baseline = self.baselines.lock().unwrap().get(&info.object_id).copied();
-        match compute_min_timestamp(baseline, self.read_consistency_interval, SystemTime::now()) {
-            Some(ts) => {
-                let dt: chrono::DateTime<chrono::Utc> = ts.into();
-                HashMap::from([(MIN_TIMESTAMP_CONTEXT_KEY.to_string(), dt.to_rfc3339())])
-            }
+        // SystemTime can exceed Chrono's range. Omit an unrepresentable floor.
+        let timestamp =
+            compute_min_timestamp(baseline, self.read_consistency_interval, SystemTime::now())
+                .and_then(|ts| ts.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .and_then(|d| {
+                    chrono::DateTime::from_timestamp(d.as_secs().try_into().ok()?, d.subsec_nanos())
+                });
+        match timestamp {
+            Some(dt) => HashMap::from([(MIN_TIMESTAMP_CONTEXT_KEY.to_string(), dt.to_rfc3339())]),
             None => HashMap::new(),
         }
     }
@@ -179,6 +183,33 @@ mod tests {
     }
 
     #[test]
+    fn test_interval_floor_stops_at_unix_epoch() {
+        let epoch = SystemTime::UNIX_EPOCH;
+        let now = epoch + Duration::from_secs(120);
+        let earlier = now - Duration::from_secs(60);
+        let since_epoch = now.duration_since(epoch).unwrap();
+        // Windows SystemTime has 100 ns resolution.
+        let tick = Duration::from_nanos(if cfg!(windows) { 100 } else { 1 });
+
+        for baseline in [None, Some(earlier)] {
+            assert_eq!(
+                compute_min_timestamp(baseline, Some(since_epoch), now),
+                baseline.or(Some(epoch))
+            );
+            for interval in [
+                since_epoch + tick,
+                Duration::from_secs(10_000_000_000_000),
+                Duration::MAX,
+            ] {
+                assert_eq!(
+                    compute_min_timestamp(baseline, Some(interval), now),
+                    baseline
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_next_freshness_baseline_is_monotonic() {
         let now = SystemTime::now();
         let earlier = now - Duration::from_secs(30);
@@ -199,6 +230,36 @@ mod tests {
         let map: HashMap<String, SystemTime> =
             entries.iter().map(|(k, v)| (k.to_string(), *v)).collect();
         ReadFreshnessContextProvider::new(Arc::new(Mutex::new(map)), interval)
+    }
+
+    #[test]
+    fn test_provider_preserves_only_baseline_for_pre_epoch_intervals() {
+        let info = OperationInfo::new("describe_table", "ns$tbl");
+        let now = SystemTime::now();
+        let earlier = now - Duration::from_secs(60);
+        let since_epoch = now.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        for interval in [
+            Duration::MAX,
+            Duration::from_secs(10_000_000_000_000),
+            since_epoch + Duration::from_secs(1),
+        ] {
+            let provider = provider_with(&[], Some(interval));
+            assert!(provider.provide_context(&info).is_empty());
+
+            let provider = provider_with(&[("ns$tbl", earlier)], Some(interval));
+            assert_eq!(parse_header_ts(&provider.provide_context(&info)), earlier);
+        }
+    }
+
+    #[test]
+    fn test_provider_omits_baseline_beyond_chrono_range() {
+        if let Some(future) =
+            SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(10_000_000_000_000))
+        {
+            let provider = provider_with(&[("ns$tbl", future)], None);
+            let info = OperationInfo::new("describe_table", "ns$tbl");
+            assert!(provider.provide_context(&info).is_empty());
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import * as vm from "node:vm";
 import * as tmp from "tmp";
 
 import {
@@ -285,6 +286,59 @@ describe("vectorSearch with promised additional vectors", () => {
         [1, "second"],
       ]),
     );
+  });
+
+  it("handles a MultiVector starting with a promised vector", async () => {
+    const bothPromised = await table
+      .vectorSearch([Promise.resolve([1, 2]), Promise.resolve([3, 4])])
+      .limit(1)
+      .toArray();
+    expect(bothPromised).toHaveLength(2);
+    expect(
+      bothPromised.map(({ query_index, label }) => [query_index, label]),
+    ).toEqual(
+      expect.arrayContaining([
+        [0, "first"],
+        [1, "second"],
+      ]),
+    );
+
+    const firstPromised = await table
+      .vectorSearch([Promise.resolve(new Float32Array([1, 2])), [3, 4]])
+      .limit(1)
+      .toArray();
+    expect(firstPromised).toHaveLength(2);
+    expect(
+      firstPromised.map(({ query_index, label }) => [query_index, label]),
+    ).toEqual(
+      expect.arrayContaining([
+        [0, "first"],
+        [1, "second"],
+      ]),
+    );
+
+    const foreignPromise = vm.runInNewContext("Promise.resolve([1, 2])");
+    const foreignResults = await table
+      .vectorSearch([foreignPromise, [3, 4]])
+      .limit(1)
+      .toArray();
+    expect(foreignResults).toHaveLength(2);
+    expect(
+      foreignResults.map(({ query_index, label }) => [query_index, label]),
+    ).toEqual(
+      expect.arrayContaining([
+        [0, "first"],
+        [1, "second"],
+      ]),
+    );
+  });
+
+  it("rejects with the original error when the first promised vector fails", async () => {
+    const failure = new Error("first vector rejected");
+    const query = table.vectorSearch([Promise.reject(failure), [3, 4]]);
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await expect(query.toArray()).rejects.toBe(failure);
   });
 });
 
@@ -893,4 +947,50 @@ describe("Query result metadata", () => {
       ).rejects.toThrow(RangeError);
     },
   );
+});
+
+describe("useScalarIndex", () => {
+  let tmpDir: tmp.DirResult;
+
+  beforeEach(() => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+  });
+
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it("scans instead of using a scalar index without changing results", async () => {
+    const db = await connect(tmpDir.name);
+    const table = await db.createTable(
+      "items",
+      Array.from({ length: 1000 }, (_, id) => ({ id, vector: [id, 1] })),
+    );
+    await table.createIndex("id", { config: Index.btree() });
+    const filter = "id >= 100 AND id < 150";
+    const usesScalarIndex = (plan: string) =>
+      plan.includes("ScalarIndexQuery") || plan.includes("MaterializeIndex");
+    const ids = (rows: Array<{ id: number }>) =>
+      rows.map((row) => row.id).sort((a, b) => a - b);
+
+    const indexed = table.query().where(filter);
+    const scanned = table.query().where(filter).useScalarIndex(false);
+    expect(usesScalarIndex(await indexed.explainPlan(true))).toBe(true);
+    expect(usesScalarIndex(await scanned.explainPlan(true))).toBe(false);
+    const expected = Array.from({ length: 50 }, (_, i) => 100 + i);
+    expect(ids(await indexed.toArray())).toEqual(expected);
+    expect(ids(await scanned.toArray())).toEqual(expected);
+
+    const vectorSearch = () =>
+      table.vectorSearch([120, 1]).where(filter).limit(5);
+    expect(usesScalarIndex(await vectorSearch().explainPlan(true))).toBe(true);
+    expect(
+      usesScalarIndex(
+        await vectorSearch().useScalarIndex(false).explainPlan(true),
+      ),
+    ).toBe(false);
+    expect(ids(await vectorSearch().useScalarIndex(false).toArray())).toEqual(
+      ids(await vectorSearch().toArray()),
+    );
+  });
 });

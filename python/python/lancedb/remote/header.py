@@ -17,9 +17,43 @@ refreshed, rotated, or computed on-demand.
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import Dict, Optional, Callable, Any
+import math
+import numbers
 import time
 import threading
+
+import numpy as np
+
+
+def _as_finite_float(
+    value: object, message: str, *, allow_string: bool = False
+) -> float:
+    # NumPy registers timedelta64 as an integer, but it is not a plain number.
+    if isinstance(value, (bool, np.timedelta64)) or not isinstance(
+        value, (numbers.Real, str)
+    ):
+        raise ValueError(message)
+    if isinstance(value, str) and not allow_string:
+        raise ValueError(message)
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(message) from None
+    if not math.isfinite(numeric):
+        raise ValueError(message)
+    return numeric
+
+
+def _token_expiry_time() -> float:
+    """Use a suspend-aware monotonic clock where available."""
+    clock_id = getattr(time, "CLOCK_BOOTTIME", None)
+    if clock_id is not None:
+        return time.clock_gettime(clock_id)
+    # Keep wall-clock expiry on platforms without CLOCK_BOOTTIME: their
+    # monotonic clock may exclude suspend time, unlike a token's lifetime.
+    return time.time()
 
 
 class HeaderProvider(ABC):
@@ -101,29 +135,36 @@ class OAuthProvider(HeaderProvider):
 
     Parameters
     ----------
-    token_fetcher : Callable[[], Dict[str, Any]]
-        Function that fetches a new token. Should return a dict with
-        'access_token' and optionally 'expires_in' (seconds until expiration).
-    refresh_buffer_seconds : int, optional
-        Number of seconds before expiration to trigger refresh. Default is 300
-        (5 minutes).
+    token_fetcher : Callable[[], Mapping[str, Any]]
+        Return a mapping with 'access_token' and optionally 'expires_in'.
+        Supply 'expires_in' as a finite number of seconds or a numeric string
+        such as "3599". If omitted or None, the token has no known expiry.
+    refresh_buffer_seconds : int or float, optional
+        Finite, non-negative number of seconds before expiration to trigger
+        refresh. Default is 300 (5 minutes).
     """
 
     def __init__(
-        self, token_fetcher: Callable[[], Any], refresh_buffer_seconds: int = 300
+        self,
+        token_fetcher: Callable[[], Any],
+        refresh_buffer_seconds: int | float = 300,
     ):
         """Initialize the OAuth provider.
 
         Parameters
         ----------
         token_fetcher : Callable[[], Any]
-            Function to fetch new tokens. Should return dict with
-            'access_token' and optionally 'expires_in'.
-        refresh_buffer_seconds : int, optional
+            Return a mapping with 'access_token' and optionally 'expires_in'
+            as a finite number of seconds, a numeric string, or None.
+        refresh_buffer_seconds : int or float, optional
             Seconds before expiry to refresh token. Default 300.
         """
+        buffer_error = "refresh_buffer_seconds must be a finite, non-negative number"
+        self._refresh_buffer = _as_finite_float(refresh_buffer_seconds, buffer_error)
+        if self._refresh_buffer < 0:
+            raise ValueError(buffer_error)
+
         self._token_fetcher = token_fetcher
-        self._refresh_buffer = refresh_buffer_seconds
         self._current_token: Optional[str] = None
         self._token_expires_at: Optional[float] = None
         self._refresh_lock = threading.Lock()
@@ -134,18 +175,29 @@ class OAuthProvider(HeaderProvider):
             # Check again inside the lock in case another thread refreshed
             if self._needs_refresh():
                 token_data = self._token_fetcher()
+                if not isinstance(token_data, Mapping):
+                    raise ValueError("Token fetcher must return a mapping")
 
-                self._current_token = token_data.get("access_token")
-                if not self._current_token:
+                access_token = token_data.get("access_token")
+                if not isinstance(access_token, str) or not access_token:
                     raise ValueError("Token fetcher did not return 'access_token'")
 
-                # Set expiration if provided
                 expires_in = token_data.get("expires_in")
+                token_expires_at = None
                 if expires_in is not None:
-                    self._token_expires_at = time.time() + expires_in
-                else:
-                    # Token doesn't expire or expiration unknown
-                    self._token_expires_at = None
+                    expiry_error = (
+                        "'expires_in' must be a finite number of seconds, "
+                        "a numeric string, or None"
+                    )
+                    seconds = _as_finite_float(
+                        expires_in, expiry_error, allow_string=True
+                    )
+                    token_expires_at = _token_expiry_time() + seconds
+                    if not math.isfinite(token_expires_at):
+                        raise ValueError(expiry_error)
+
+                self._token_expires_at = token_expires_at
+                self._current_token = access_token
 
     def _needs_refresh(self) -> bool:
         """Check if token needs refresh."""
@@ -157,7 +209,7 @@ class OAuthProvider(HeaderProvider):
             return False
 
         # Refresh if we're within the buffer time of expiration
-        return time.time() >= (self._token_expires_at - self._refresh_buffer)
+        return _token_expiry_time() >= (self._token_expires_at - self._refresh_buffer)
 
     def get_headers(self) -> Dict[str, str]:
         """Get OAuth headers, refreshing token if needed.

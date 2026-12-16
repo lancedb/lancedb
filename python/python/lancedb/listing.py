@@ -157,7 +157,10 @@ class Listing(Iterator[T], Generic[T]):
 def validate_page_limit(limit: Optional[int]) -> None:
     """Validate the legacy limit argument before passing it to the bindings."""
     if limit is not None and (
-        not isinstance(limit, int) or limit < 0 or limit > 2**31 - 1
+        isinstance(limit, bool)
+        or not isinstance(limit, int)
+        or limit < 0
+        or limit > 2**31 - 1
     ):
         raise ValueError("limit must be between 0 and 2147483647")
 

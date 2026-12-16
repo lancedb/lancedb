@@ -8,7 +8,7 @@ import deprecation
 
 from . import __version__
 from .exceptions import MissingColumnError, MissingValueError
-from .dependencies import pandas as pd
+from .dependencies import numpy as np, pandas as pd
 
 
 def contextualize(raw_df: "pd.DataFrame") -> Contextualizer:
@@ -199,28 +199,24 @@ class Contextualizer:
         if self._text_col not in self._raw_df.columns.tolist():
             raise MissingColumnError(self._text_col)
 
-        if self._window is None or self._window < 1:
-            raise MissingValueError(
-                "The value of window is None or less than 1. Specify the "
-                "window size (number of rows to include in each window)"
-            )
+        def positive_int(name: str, value: object) -> int:
+            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+                raise MissingValueError(f"{name} must be a positive integer")
+            return value
 
-        if self._stride is None or self._stride < 1:
-            raise MissingValueError(
-                "The value of stride is None or less than 1. Specify the "
-                "stride (number of rows to skip between each window)"
-            )
+        window = positive_int("window", self._window)
+        stride = positive_int("stride", self._stride)
+        min_window_size = positive_int("min_window_size", self._min_window_size)
 
         def process_group(grp):
             # For each group, create the text rolling window
             # with values of size >= min_window_size
             text = grp[self._text_col].values
-            contexts = grp.iloc[:: self._stride, :].copy()
+            contexts = grp.iloc[::stride, :].copy()
             windows = [
-                " ".join(text[start_i : min(start_i + self._window, len(grp))])
-                for start_i in range(0, len(grp), self._stride)
-                if start_i + self._window <= len(grp)
-                or len(grp) - start_i >= self._min_window_size
+                " ".join(text[start_i : min(start_i + window, len(grp))])
+                for start_i in range(0, len(grp), stride)
+                if start_i + window <= len(grp) or len(grp) - start_i >= min_window_size
             ]
             # if last few rows dropped
             if len(windows) < len(contexts):
@@ -228,9 +224,58 @@ class Contextualizer:
             contexts[self._text_col] = windows
             return contexts
 
-        if self._groupby is None:
+        groupby = self._groupby
+        if groupby is None:
             return process_group(self._raw_df)
-        groups = [process_group(grp) for _, grp in self._raw_df.groupby(self._groupby)]
+
+        def has_label(label) -> bool:
+            return label in self._raw_df.columns or label in self._raw_df.index.names
+
+        def is_label_like(val) -> bool:
+            return isinstance(val, (str, tuple)) or (
+                val is not None and bool(pd.api.types.is_scalar(val))
+            )
+
+        def validate_grouper(grouper: pd.Grouper) -> None:
+            if grouper.key is not None and grouper.key not in self._raw_df.columns:
+                raise MissingColumnError(grouper.key)
+
+        if isinstance(groupby, pd.Grouper):
+            validate_grouper(groupby)
+        else:
+            keys = groupby if isinstance(groupby, list) else [groupby]
+            match_axis_length = isinstance(groupby, list) and len(keys) == len(
+                self._raw_df.index
+            )
+            any_callable = any(callable(g) or isinstance(g, dict) for g in keys)
+            any_groupers = any(isinstance(g, pd.Grouper) for g in keys)
+            arraylike_types = (
+                (list, tuple, pd.Series, pd.Index, np.ndarray)
+                if np is not None
+                else (list, tuple, pd.Series, pd.Index)
+            )
+            any_arraylike = any(isinstance(g, arraylike_types) for g in keys)
+            if not (
+                not any_callable
+                and not any_arraylike
+                and not any_groupers
+                and match_axis_length
+                and not all(has_label(g) for g in keys)
+            ):
+                for g in keys:
+                    if isinstance(g, pd.Grouper):
+                        validate_grouper(g)
+                    elif is_label_like(g):
+                        try:
+                            hash(g)
+                        except TypeError:
+                            continue
+                        if not has_label(g):
+                            raise MissingColumnError(g)
+
+        # pandas distinguishes lists of column labels from row-aligned group labels.
+        grouped = self._raw_df.groupby(groupby, sort=False)
+        groups = [process_group(grp) for _, grp in grouped]
         if not groups:
             # No rows left to group (pandas drops null keys): window zero rows
             return process_group(self._raw_df.iloc[0:0])
