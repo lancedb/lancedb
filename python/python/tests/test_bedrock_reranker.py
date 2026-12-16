@@ -298,3 +298,19 @@ def test_hybrid_rejects_null_row_ids_before_scoring(client, return_score, side):
             invalid if side == "fts" else fts,
         )
     client.rerank.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "score", [None, True, "0.5", float("nan"), float("inf"), 1e100]
+)
+def test_bedrock_rejects_invalid_scores(client, score):
+    client.rerank.return_value.results = [{"index": 0, "relevance_score": score}]
+    with pytest.raises(ValueError, match="relevance score"):
+        BedrockReranker(MODEL).rerank_vector("query", candidates())
+
+
+@pytest.mark.parametrize("results", [None, {}, [None], [{"index": 0}]])
+def test_bedrock_rejects_malformed_results(client, results):
+    client.rerank.return_value.results = results
+    with pytest.raises(ValueError, match="Bedrock"):
+        BedrockReranker(MODEL).rerank_vector("query", candidates())
