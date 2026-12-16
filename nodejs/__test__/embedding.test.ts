@@ -8,7 +8,7 @@ import {
 } from "apache-arrow";
 import * as tmp from "tmp";
 
-import { blob, connect } from "../lancedb";
+import { blob, connect, embedding } from "../lancedb";
 import {
   Binary,
   Bool,
@@ -22,12 +22,14 @@ import {
   Float32,
   Float64,
   Int32,
+  Int64,
   LargeBinary,
   List,
   Schema,
   Struct,
   Table,
   TimestampMicrosecond,
+  Uint8,
   Utf8,
   convertToTable,
   fromDataToBuffer,
@@ -36,6 +38,7 @@ import {
   tableToIPC,
 } from "../lancedb/arrow";
 import { EmbeddingFunction, LanceSchema } from "../lancedb/embedding";
+import { embedNonNullTexts } from "../lancedb/embedding/embedding_function";
 import { getRegistry, register } from "../lancedb/embedding/registry";
 import type { VectorQuery } from "../lancedb/query";
 import type { Table as LanceTable } from "../lancedb/table";
@@ -196,6 +199,349 @@ describe("embedding functions", () => {
     );
     expect(await table.countRows()).toBe(1);
   });
+
+  it.each([
+    "add",
+    "merge insert",
+    "Arrow add",
+    "explicit embedding",
+    "explicit Arrow create",
+    "Float16 add",
+  ])("fills only null vectors during %s", async (mode) => {
+    const calls: string[][] = [];
+    @register("mixed-vector-length")
+    class TextLength extends EmbeddingFunction<string> {
+      ndims() {
+        return 2;
+      }
+
+      embeddingDataType() {
+        return mode === "Float16 add" ? new Float16() : new Float32();
+      }
+
+      async computeSourceEmbeddings(texts: string[]) {
+        calls.push(Array.from(texts));
+        return Array.from(texts, (text) => [text.length, 1]);
+      }
+    }
+
+    const func = new TextLength();
+    const schema = LanceSchema({
+      id: new Int32(),
+      text: func.sourceField(new Utf8()),
+      vector: func.vectorField(
+        mode === "Float16 add" ? new Float16() : new Float32(),
+      ),
+    });
+    const records = [
+      { id: 1, text: "cached", vector: [100.5, 1] },
+      { id: 2, text: "embed-me", vector: null },
+      { id: 3, text: "cached", vector: [90.25, 1] },
+      { id: 4, text: "also", vector: null },
+    ];
+    const expected = [
+      [100.5, 1],
+      [8, 1],
+      [90.25, 1],
+      [4, 1],
+    ];
+
+    if (mode === "explicit embedding") {
+      const arrow = await convertToTable(
+        records,
+        { function: func, sourceColumn: "text" },
+        { schema: new Schema(schema.fields) },
+      );
+      expect(
+        Array.from(arrow.getChild("vector")!, (vector) =>
+          vector == null ? null : Array.from(vector),
+        ),
+      ).toEqual(expected);
+    } else {
+      const db = await connect(tmpDir.name);
+      const arrowBatches = () => {
+        const first = makeArrowTable(records.slice(0, 2), { schema });
+        const last = makeArrowTable(records.slice(2), { schema });
+        return new Table([...first.batches, ...last.batches]);
+      };
+      const table =
+        mode === "explicit Arrow create"
+          ? await db.createTable("mixed_vectors", arrowBatches(), {
+              schema: new Schema(schema.fields),
+              embeddingFunction: { function: func, sourceColumn: "text" },
+            })
+          : await db.createEmptyTable("mixed_vectors", schema);
+      if (mode === "merge insert") {
+        await table
+          .mergeInsert("id")
+          .whenNotMatchedInsertAll()
+          .execute(records);
+      } else if (mode === "Arrow add") {
+        await table.add(arrowBatches());
+      } else if (mode !== "explicit Arrow create") {
+        await table.add(records);
+      }
+      const vectorType = (await table.schema()).fields.find(
+        ({ name }) => name === "vector",
+      )?.type as FixedSizeList;
+      expect(vectorType.valueType).toEqual(
+        mode === "Float16 add" ? new Float16() : new Float32(),
+      );
+      const rows = await table.query().toArray();
+      expect(
+        rows
+          .sort((a, b) => a.id - b.id)
+          .map(({ vector }) => (vector == null ? null : Array.from(vector))),
+      ).toEqual(expected);
+      const nearest = await table.vectorSearch([8, 1]).limit(1).toArray();
+      expect(nearest[0].id).toBe(2);
+    }
+    expect(calls).toEqual([["embed-me", "also"]]);
+  });
+
+  it.each(["explicit", "metadata"] as const)(
+    "preserves mixed Arrow Float64 vectors when creating with %s embeddings",
+    async (mode) => {
+      @register()
+      class Float32Embedding extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+
+        embeddingDataType() {
+          return new Float32();
+        }
+
+        async computeSourceEmbeddings(texts: string[]) {
+          return texts.map((text) => [text.length, 1]);
+        }
+      }
+
+      const func = new Float32Embedding();
+      const schema = LanceSchema({
+        text: func.sourceField(new Utf8()),
+        vector: func.vectorField(new Float32()),
+      });
+      const input = makeArrowTable(
+        [
+          { text: "cached precision", vector: [16777217, 1] },
+          { text: "missing", vector: null },
+          { text: "cached range", vector: [1e40, 1] },
+        ],
+        {
+          schema: new Schema([
+            new Field("text", new Utf8()),
+            new Field(
+              "vector",
+              new FixedSizeList(2, new Field("item", new Float64(), true)),
+              true,
+            ),
+          ]),
+        },
+      );
+
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable(
+        "mixed_float64",
+        input,
+        mode === "metadata"
+          ? { schema }
+          : {
+              schema: new Schema(schema.fields),
+              embeddingFunction: { function: func, sourceColumn: "text" },
+            },
+      );
+      const vectors = (await table.schema()).fields.find(
+        ({ name }) => name === "vector",
+      )?.type as FixedSizeList;
+      const rows = await table.query().toArray();
+      expect(rows.map(({ vector }) => Array.from(vector))).toEqual([
+        [16777217, 1],
+        [7, 1],
+        [1e40, 1],
+      ]);
+      expect(vectors.valueType).toEqual(new Float64());
+      expect(vectors.listSize).toBe(2);
+    },
+  );
+
+  it.each([
+    { operation: "add", inputType: "Float32 fixed-size list" },
+    { operation: "add", inputType: "Float64 variable-size list" },
+    { operation: "merge insert", inputType: "Float32 fixed-size list" },
+    { operation: "merge insert", inputType: "Float64 variable-size list" },
+  ])(
+    "uses the destination vector type for a mixed Arrow $inputType on $operation",
+    async ({ operation, inputType }) => {
+      @register()
+      class WideEmbedding extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+
+        embeddingDataType() {
+          return new Float64();
+        }
+
+        async computeSourceEmbeddings(texts: string[]) {
+          return texts.map(() => [16777217, 1]);
+        }
+      }
+
+      const fixedSize = inputType === "Float32 fixed-size list";
+      const func = new WideEmbedding();
+      const targetPrecision = fixedSize ? new Float64() : new Float32();
+      const schema = LanceSchema({
+        id: new Int32(),
+        text: func.sourceField(new Utf8()),
+        vector: func.vectorField(targetPrecision),
+      });
+      const inputSchema = new Schema([
+        new Field("id", new Int32()),
+        new Field("text", new Utf8()),
+        new Field(
+          "vector",
+          fixedSize
+            ? new FixedSizeList(2, new Field("item", new Float32(), true))
+            : new List(new Field("item", new Float64(), true)),
+          true,
+        ),
+      ]);
+
+      const db = await connect(tmpDir.name);
+      const table = await db.createEmptyTable("mixed_append", schema);
+      const write = async (rows: Table) => {
+        if (operation === "merge insert") {
+          await table.mergeInsert("id").whenNotMatchedInsertAll().execute(rows);
+        } else {
+          await table.add(rows);
+        }
+      };
+      await write(
+        makeArrowTable([{ id: 3, text: "uncached alone", vector: null }], {
+          schema: inputSchema,
+        }),
+      );
+      await write(
+        makeArrowTable(
+          [
+            { id: 1, text: "cached", vector: [4.5, 1] },
+            { id: 2, text: "uncached", vector: null },
+          ],
+          { schema: inputSchema },
+        ),
+      );
+
+      const rows = await table.query().toArray();
+      const computed = fixedSize ? 16777217 : 16777216;
+      expect(
+        rows
+          .sort((a, b) => a.id - b.id)
+          .map(({ vector }) => Array.from(vector)),
+      ).toEqual([
+        [4.5, 1],
+        [computed, 1],
+        [computed, 1],
+      ]);
+      const vectorType = (await table.schema()).fields.find(
+        ({ name }) => name === "vector",
+      )?.type as FixedSizeList;
+      expect(vectorType.valueType).toEqual(targetPrecision);
+      expect(vectorType.listSize).toBe(2);
+
+      if (!fixedSize) {
+        await expect(
+          write(
+            makeArrowTable(
+              [
+                { id: 4, text: "invalid length", vector: [1, 2, 3] },
+                { id: 5, text: "uncached", vector: null },
+              ],
+              { schema: inputSchema },
+            ),
+          ),
+        ).rejects.toThrow("Expected a vector of length 2 for column 'vector'");
+        expect(await table.countRows()).toBe(3);
+      }
+    },
+  );
+
+  it.each([
+    { operation: "add", overflow: false },
+    { operation: "mergeInsert", overflow: false },
+    { operation: "add", overflow: true },
+    { operation: "mergeInsert", overflow: true },
+  ])(
+    "applies strict casts to cached Arrow vectors on $operation (overflow=$overflow)",
+    async ({ operation, overflow }) => {
+      @register()
+      class FixedEmbedding extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+
+        embeddingDataType() {
+          return new Float32();
+        }
+
+        async computeSourceEmbeddings(texts: string[]) {
+          return texts.map(() => [1, 2]);
+        }
+      }
+      const func = new FixedEmbedding();
+      const field = (type: DataType) => new Field("item", type, true);
+      const schema = LanceSchema({
+        id: new Int32(),
+        text: func.sourceField(new Utf8()),
+        vector: func.vectorField(
+          new FixedSizeList(2, field(overflow ? new Uint8() : new Float32())),
+        ),
+      });
+      const inputSchema = new Schema([
+        new Field("id", new Int32()),
+        new Field("text", new Utf8()),
+        new Field(
+          "vector",
+          new List(field(overflow ? new Int32() : new Int64())),
+          true,
+        ),
+      ]);
+      const input = makeArrowTable(
+        [
+          {
+            id: 0,
+            text: "outside the slice",
+            vector: overflow ? [9, 8] : [9n, 8n],
+          },
+          { id: 1, text: "cached", vector: overflow ? [256, -1] : [4n, 1n] },
+          { id: 2, text: "embed", vector: null },
+        ],
+        { schema: inputSchema },
+      ).slice(1);
+
+      const db = await connect(tmpDir.name);
+      const table = await db.createEmptyTable("strict_cast", schema);
+      const write =
+        operation === "mergeInsert"
+          ? table.mergeInsert("id").whenNotMatchedInsertAll().execute(input)
+          : table.add(input);
+      if (overflow) {
+        await expect(write).rejects.toThrow("Failed to cast supplied vectors");
+        expect(await table.countRows()).toBe(0);
+      } else {
+        await write;
+        const rows = await table.query().toArray();
+        expect(
+          rows
+            .sort((a, b) => a.id - b.id)
+            .map(({ vector }) => Array.from(vector)),
+        ).toEqual([
+          [4, 1],
+          [1, 2],
+        ]);
+      }
+    },
+  );
 
   it.each(["embedding", "`alternate`"])(
     "searches the column %s bound to the query embedding function",
@@ -718,6 +1064,72 @@ describe("embedding functions", () => {
     const vector0 = JSON.parse(JSON.stringify(arr[0].vector));
     expect(vector0).toEqual([1, 2, 3]);
   });
+
+  it("preserves embedding_functions metadata on empty createTable when vector column exists", async () => {
+    @register("empty-create-table-mock")
+    class EmptyCreateTableMockEmbedding extends EmbeddingFunction<string> {
+      ndims() {
+        return 3;
+      }
+      embeddingDataType(): Float {
+        return new Float32();
+      }
+      async computeQueryEmbeddings(_data: string) {
+        return [1, 2, 3];
+      }
+      async computeSourceEmbeddings(data: string[]) {
+        return Array.from({ length: data.length }).fill([
+          1, 2, 3,
+        ]) as number[][];
+      }
+    }
+
+    const schema = new Schema([
+      new Field("text", new Utf8(), true),
+      new Field(
+        "vector",
+        new FixedSizeList(3, new Field("item", new Float32(), true)),
+        true,
+      ),
+    ]);
+    const func = new EmptyCreateTableMockEmbedding();
+    const db = await connect(tmpDir.name);
+
+    const fromRecords = await db.createTable("empty_records", [], {
+      schema,
+      embeddingFunction: {
+        function: func,
+        sourceColumn: "text",
+      },
+    });
+    expect(
+      (await fromRecords.schema()).metadata.get("embedding_functions"),
+    ).toBeDefined();
+    await fromRecords.add([{ text: "hello world" }]);
+    // biome-ignore lint/suspicious/noExplicitAny: test
+    const rowsFromRecords = (await fromRecords.query().toArray()) as any[];
+    expect(Array.from(rowsFromRecords[0].vector)).toEqual([1, 2, 3]);
+
+    const customSchema = new Schema(
+      schema.fields,
+      new Map([["custom", "keep-me"]]),
+    );
+    const emptyArrow = new Table(customSchema);
+    const fromArrow = await db.createTable("empty_arrow", emptyArrow, {
+      embeddingFunction: {
+        function: func,
+        sourceColumn: "text",
+      },
+    });
+    const fromArrowSchema = await fromArrow.schema();
+    expect(fromArrowSchema.metadata.get("embedding_functions")).toBeDefined();
+    expect(fromArrowSchema.metadata.get("custom")).toBe("keep-me");
+    await fromArrow.add([{ text: "hello arrow" }]);
+    // biome-ignore lint/suspicious/noExplicitAny: test
+    const rowsFromArrow = (await fromArrow.query().toArray()) as any[];
+    expect(Array.from(rowsFromArrow[0].vector)).toEqual([1, 2, 3]);
+  });
+
   it("should append multiple Python embeddings with the same alias", async () => {
     @register("python-mock", { safeToRestore: true })
     // biome-ignore lint/correctness/noUnusedVariables: the decorator registers this class
@@ -894,6 +1306,78 @@ describe("embedding functions", () => {
     expect(await table.countRows()).toBe(1);
   });
 
+  it("createTable with LanceSchema preserves omitted nested struct fields and rejects unknown Arrow columns", async () => {
+    @register()
+    class CreateTableLengthEmbedding extends EmbeddingFunction<string> {
+      ndims() {
+        return 1;
+      }
+      embeddingDataType() {
+        return new Float32();
+      }
+      async computeSourceEmbeddings(texts: string[]) {
+        return Array.from(texts, (text) => [text.length]);
+      }
+    }
+    const func = new CreateTableLengthEmbedding();
+    const db = await connect(tmpDir.name);
+    const metaType = new Struct([
+      new Field("a", new Int32(), true),
+      new Field("b", new Utf8(), true),
+    ]);
+    const schema = LanceSchema({
+      id: new Int32(),
+      text: func.sourceField(new Utf8()),
+      vector: func.vectorField(),
+      meta: metaType,
+    });
+
+    // Omitted nested struct fields in initial JS records must be preserved in schema
+    const table = await db.createTable(
+      "create_nested_struct",
+      [{ id: 1, text: "hello", meta: { a: 1 } }],
+      { schema },
+    );
+    const createdSchema = await table.schema();
+    const metaField = createdSchema.fields.find((f) => f.name === "meta");
+    expect(metaField).toBeDefined();
+    expect(
+      (metaField!.type as Struct).children.map((child) => child.name),
+    ).toEqual(["a", "b"]);
+    await table.add([{ id: 2, text: "hi", meta: { a: 2, b: "present" } }]);
+    const rows = (await table.query().toArray()).sort((x, y) => x.id - y.id);
+    expect(rows[0].meta.a).toBe(1);
+    expect(rows[0].meta.b).toBeNull();
+    expect(rows[1].meta.a).toBe(2);
+    expect(rows[1].meta.b).toBe("present");
+
+    // Arrow Table with an unknown column must be rejected rather than silently dropped
+    const arrowWithExtra = new Table({
+      id: pinnedVectorFromArray([1], new Int32()),
+      text: pinnedVectorFromArray(["hello"], new Utf8()),
+      subtitle: pinnedVectorFromArray(["extra"], new Utf8()),
+    });
+    await expect(
+      db.createTable("create_unknown_arrow", arrowWithExtra, { schema }),
+    ).rejects.toThrow("Found field not in schema: subtitle");
+
+    // JS records with unknown top-level or nested struct fields must also be rejected
+    await expect(
+      db.createTable(
+        "create_unknown_record",
+        [{ id: 1, text: "hello", subtitle: "extra" }],
+        { schema },
+      ),
+    ).rejects.toThrow("Found field not in schema: subtitle at row 0");
+    await expect(
+      db.createTable(
+        "create_unknown_nested",
+        [{ id: 1, text: "hello", meta: { a: 1, extra: 2 } }],
+        { schema },
+      ),
+    ).rejects.toThrow("Found field not in schema: meta.extra at row 0");
+  });
+
   it("should error when appending to a table with an unregistered embedding function", async () => {
     @register("mock")
     class MockEmbeddingFunction extends EmbeddingFunction<string> {
@@ -944,7 +1428,7 @@ describe("embedding functions", () => {
 
   testOpenAIInteg("propagates variables through all methods", async () => {
     delete process.env.OPENAI_API_KEY;
-    const registry = getRegistry();
+    const registry = embedding.getRegistry();
     registry.setVar("openai_api_key", "sk-...");
     const func = registry.get("openai")?.create({
       model: "text-embedding-ada-002",
@@ -1176,6 +1660,101 @@ describe("embedding functions", () => {
       expect(stringSchema3).toEqual(stringExpectedSchema);
     },
   );
+  test("vectorField accepts partial FieldOptions without datatype", async () => {
+    class MockWithNdims extends EmbeddingFunction<string> {
+      ndims() {
+        return 3;
+      }
+      embeddingDataType(): Float {
+        return new Float32();
+      }
+      async computeSourceEmbeddings(data: string[]) {
+        return data.map(() => [1, 2, 3]);
+      }
+    }
+
+    class MockWithoutNdims extends EmbeddingFunction<string> {
+      embeddingDataType(): Float {
+        return new Float32();
+      }
+      async computeSourceEmbeddings(data: string[]) {
+        return data.map(() => [1, 2, 3]);
+      }
+    }
+
+    const withNdims = new MockWithNdims();
+    const withoutNdims = new MockWithoutNdims();
+    const expectedVectorType = new FixedSizeList(
+      3,
+      new Field("item", new Float32(), true),
+    );
+
+    const [dimsOnlyType] = withoutNdims.vectorField({ dims: 3 });
+    expect(dimsOnlyType).toEqual(expectedVectorType);
+
+    const [undefinedDatatypeType] = withoutNdims.vectorField({
+      datatype: undefined,
+      dims: 3,
+    });
+    expect(undefinedDatatypeType).toEqual(expectedVectorType);
+
+    const [emptyOptsType] = withNdims.vectorField({});
+    expect(emptyOptsType).toEqual(expectedVectorType);
+
+    // Structural Partial<FieldOptions> compatibility: extra keys and class instances.
+    const optsWithExtraKey = {
+      datatype: new Float32(),
+      dims: 3,
+      name: "embedding",
+    };
+    const [extraKeyType] = withoutNdims.vectorField(optsWithExtraKey);
+    expect(extraKeyType).toEqual(expectedVectorType);
+
+    const dimsWithExtraKey = { dims: 3, name: "embedding" };
+    const [dimsExtraKeyType] = withoutNdims.vectorField(dimsWithExtraKey);
+    expect(dimsExtraKeyType).toEqual(expectedVectorType);
+
+    class CustomFieldOptions {
+      datatype = new Float32();
+      dims = 3;
+    }
+    const [classOptsType] = withoutNdims.vectorField(new CustomFieldOptions());
+    expect(classOptsType).toEqual(expectedVectorType);
+
+    expect(() => withoutNdims.vectorField({})).toThrow(
+      "ndims is required for vector field",
+    );
+
+    // Non-FieldOptions objects and null are still rejected clearly instead of throwing
+    // an internal `in`-operator TypeError.
+    expect(() =>
+      // biome-ignore lint/suspicious/noExplicitAny: runtime validation test
+      withNdims.vectorField({ unexpected: true } as any),
+    ).toThrow("Expected a Type to have a typeId property");
+    expect(() =>
+      // biome-ignore lint/suspicious/noExplicitAny: runtime validation test
+      withNdims.vectorField([] as any),
+    ).toThrow("Expected a Type to have a typeId property");
+    expect(() =>
+      // biome-ignore lint/suspicious/noExplicitAny: runtime validation test
+      withNdims.vectorField(new Date() as any),
+    ).toThrow("Expected a Type to have a typeId property");
+    expect(() =>
+      // biome-ignore lint/suspicious/noExplicitAny: runtime validation test
+      withNdims.vectorField(null as any),
+    ).toThrow("Expected a Type but object was null/undefined");
+    expect(() =>
+      // biome-ignore lint/suspicious/noExplicitAny: runtime validation test
+      withNdims.sourceField(null as any),
+    ).toThrow("Datatype is required");
+
+    // End-to-end table creation via LanceSchema with `{ dims: 3 }`.
+    const schema = LanceSchema({
+      text: withoutNdims.sourceField(new Utf8()),
+      vector: withoutNdims.vectorField({ dims: 3 }),
+    });
+    expect(schema.fields[1].type).toEqual(expectedVectorType);
+  });
   test("parses one function writing several vector columns", async () => {
     class MockEmbeddingFunction extends EmbeddingFunction<string> {
       ndims() {
@@ -1223,6 +1802,87 @@ describe("embedding functions", () => {
     expect(
       [...parsed.values()].map(({ vectorColumn }) => vectorColumn).sort(),
     ).toEqual(["vector_a", "vector_b"]);
+  });
+
+  test("LanceSchema preserves multiple vector columns and pairs multi-source columns for one function", async () => {
+    @register("lanceschema_multi_col_mock")
+    class MultiColEmbedding extends EmbeddingFunction<string> {
+      ndims() {
+        return 2;
+      }
+      embeddingDataType(): Float {
+        return new Float32();
+      }
+      async computeSourceEmbeddings(data: string[]) {
+        return data.map((text) => [text.length, 1]);
+      }
+    }
+
+    const func = new MultiColEmbedding();
+
+    // One source feeding two vector columns
+    const oneSourceSchema = LanceSchema({
+      id: new Int32(),
+      text: func.sourceField(new Utf8()),
+      vector: func.vectorField(),
+      vector2: func.vectorField({ datatype: new Float32(), dims: 2 }),
+    });
+    const oneSourceMeta = JSON.parse(
+      oneSourceSchema.metadata.get("embedding_functions")!,
+    );
+    expect(oneSourceMeta).toHaveLength(2);
+    expect(
+      oneSourceMeta.map((m: { sourceColumn: string; vectorColumn: string }) => [
+        m.sourceColumn,
+        m.vectorColumn,
+      ]),
+    ).toEqual([
+      ["text", "vector"],
+      ["text", "vector2"],
+    ]);
+
+    const tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    try {
+      const db = await connect(tmpDir.name);
+      const tbl = await db.createTable(
+        "multi_vec",
+        [{ id: 1, text: "hello" }],
+        { schema: oneSourceSchema },
+      );
+      await tbl.add([{ id: 2, text: "hi" }]);
+      const rows = (await tbl.query().toArray()).sort((a, b) => a.id - b.id);
+      expect(Array.from(rows[0].vector)).toEqual([5, 1]);
+      expect(Array.from(rows[0].vector2)).toEqual([5, 1]);
+      expect(Array.from(rows[1].vector)).toEqual([2, 1]);
+      expect(Array.from(rows[1].vector2)).toEqual([2, 1]);
+
+      // Two sources paired with two vectors in declaration order
+      const pairedSchema = LanceSchema({
+        title: func.sourceField(new Utf8()),
+        body: func.sourceField(new Utf8()),
+        titleVec: func.vectorField(),
+        bodyVec: func.vectorField(),
+      });
+      const pairedTbl = await db.createTable(
+        "paired_vecs",
+        [{ title: "abc", body: "abcdefg" }],
+        { schema: pairedSchema },
+      );
+      const [pairedRow] = await pairedTbl.query().toArray();
+      expect(Array.from(pairedRow.titleVec)).toEqual([3, 1]);
+      expect(Array.from(pairedRow.bodyVec)).toEqual([7, 1]);
+    } finally {
+      tmpDir.removeCallback();
+    }
+
+    // Ambiguous multi-source with mismatched vector count raises an error
+    expect(() =>
+      LanceSchema({
+        title: func.sourceField(new Utf8()),
+        body: func.sourceField(new Utf8()),
+        vector: func.vectorField(),
+      }),
+    ).toThrow(/multiple source columns.*title, body/);
   });
 
   describe("provider vector boundary regressions", () => {
@@ -1516,6 +2176,17 @@ describe("embedding functions", () => {
 
       table.close();
       db.close();
+    });
+  });
+
+  describe("empty input embedding", () => {
+    it("embedNonNullTexts returns [] without invoking embed for empty input", async () => {
+      const spy = jest.fn(async () => {
+        throw new Error("embed should not be called for empty input");
+      });
+
+      await expect(embedNonNullTexts([], spy)).resolves.toEqual([]);
+      expect(spy).not.toHaveBeenCalled();
     });
   });
 });

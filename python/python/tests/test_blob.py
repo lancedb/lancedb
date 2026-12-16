@@ -289,7 +289,10 @@ def test_local_schema_restores_blob_extensions(tmp_path, use_async, with_pylance
             b"lance-encoding:blob-inline-size-threshold": b"8192"
         }
         assert schema.field("id") == pa.field("id", pa.int64())
-        assert schema.metadata == {b"schema-key": b"schema-value"}
+        assert schema.metadata == {
+            b"schema-key": b"schema-value",
+            b"lance.blob.managed": b"true",
+        }
         """
     )
     result = subprocess.run(
@@ -949,13 +952,13 @@ def test_to_batches_blob_modes(tmp_path, monkeypatch, blob_mode, with_row_id):
     if with_row_id is not None:
         query.with_row_id(with_row_id)
     fetched = []
-    fetch_blobs = table.fetch_blobs
+    fetch_blobs = type(table).fetch_blobs
 
-    def fetch(column, row_ids):
+    def fetch(handle, column, row_ids):
         fetched.append(row_ids)
-        return fetch_blobs(column, row_ids)
+        return fetch_blobs(handle, column, row_ids)
 
-    monkeypatch.setattr(table, "fetch_blobs", fetch)
+    monkeypatch.setattr(type(table), "fetch_blobs", fetch)
     reader = query.to_batches(batch_size=1, blob_mode=blob_mode)
     assert fetched == []
     first = reader.read_next_batch()
@@ -2286,6 +2289,16 @@ def test_legacy_v1_query_omits_auto_row_id():
     assert "_rowid" not in hits.column_names
 
 
+def test_legacy_blob_batches_fetch_at_query_snapshot():
+    table = _legacy_v1_table("legacy_batches")
+    old_version = table.version
+    table.add([{"id": 2, "legacy": b"new"}])
+    reader = table.search().where("id = 2").to_batches(blob_mode="bytes")
+
+    table.checkout(old_version)
+    assert reader.read_all().to_pylist() == [{"id": 2, "legacy": b"new"}]
+
+
 def test_fetch_legacy_v1_blobs():
     table = _legacy_v1_table("legacy_fetch")
     table.add(
@@ -2486,8 +2499,8 @@ def _blob_query_shape(table, shape):
     return table.search(query_type="hybrid").vector([1.0, 0.0]).text("hello")
 
 
-@pytest.mark.parametrize("kind", ["fts", "reranked_fts", "hybrid"])
-def test_sync_ranked_blob_batches_fetch_at_query_snapshot(tmp_path, monkeypatch, kind):
+@pytest.mark.parametrize("kind", ["scan", "vector", "fts", "reranked_fts", "hybrid"])
+def test_sync_blob_batches_fetch_at_query_snapshot(tmp_path, monkeypatch, kind):
     db = lancedb.connect(
         tmp_path, storage_options={"new_table_enable_stable_row_ids": "true"}
     )
@@ -2501,7 +2514,7 @@ def test_sync_ranked_blob_batches_fetch_at_query_snapshot(tmp_path, monkeypatch,
     assert row_ids[1] == row_id
     table.create_index("text", config=FTS(with_position=False), replace=True)
     query_version = table.version
-    query = _blob_query_shape(table, "hybrid" if kind == "hybrid" else "fts")
+    query = _blob_query_shape(table, "fts" if kind == "reranked_fts" else kind)
     if kind == "reranked_fts":
         query = query.rerank(RRFReranker())
     query = query.where("id < 3").select(["id", "image"]).limit(2)
@@ -4086,7 +4099,10 @@ def test_namespace_refresh_layers_caller_scoped_options(tmp_path):
 @pytest.mark.parametrize("use_namespace", [False, True])
 def test_create_table_initial_bases_exist_ok_reuses_authority(tmp_path, use_namespace):
     base_dir, clip, payload = _initial_base_payloads(tmp_path)
-    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("video")])
+    schema = pa.schema(
+        [pa.field("id", pa.int64()), lancedb.blob("video")],
+        metadata={"owner": "media"},
+    )
     videos = lancedb.blob_uri_array([clip.as_uri()], positions=[0], sizes=[6])
     rows = pa.RecordBatch.from_arrays(
         [pa.array([1], pa.int64()), videos], schema=schema
@@ -4114,6 +4130,22 @@ def test_create_table_initial_bases_exist_ok_reuses_authority(tmp_path, use_name
     hits = retried.search().with_row_id(True).to_arrow()
     assert hits["id"].to_pylist() == [1]
     assert retried.fetch_blobs("video", hits).to_pylist() == [payload[:6]]
+    assert retried.schema.metadata == {
+        b"owner": b"media",
+        b"lance.blob.managed": b"true",
+    }
+
+    for metadata in [
+        {b"owner": b"other"},
+        {b"owner": b"media", b"lance.blob.managed": b"false"},
+    ]:
+        with pytest.raises(ValueError, match="schema"):
+            db.create_table(
+                "videos",
+                schema=schema.with_metadata(metadata),
+                initial_bases=bases,
+                exist_ok=True,
+            )
 
     bad_schema = pa.schema([pa.field("different", pa.int64())])
     with pytest.raises(ValueError, match="schema"):
@@ -4858,3 +4890,137 @@ def test_direct_branch_open_rejects_malformed_branch_names(tmp_path):
     ]:
         with pytest.raises(ValueError):
             _open_lance_dataset_at_branch(lance, table.uri, bad_branch, 1)
+
+
+def _reference_blob_paths(schema, is_blob):
+    # The per-predicate walk that the single cached pass must reproduce.
+    paths = []
+
+    def walk(fields, prefix, has_list_ancestor):
+        for field in fields:
+            path = f"{prefix}.{field.name}" if prefix else field.name
+            if is_blob(field):
+                paths.append((path, has_list_ancestor))
+            elif pa.types.is_struct(field.type):
+                walk(field.type, path, has_list_ancestor)
+            elif (
+                pa.types.is_list(field.type)
+                or pa.types.is_large_list(field.type)
+                or pa.types.is_fixed_size_list(field.type)
+            ):
+                walk([field.type.value_field], path, True)
+
+    walk(schema, "", False)
+    return paths
+
+
+def test_blob_paths_single_walk_matches_per_predicate_walks():
+    from lancedb.schema import (
+        row_addressable_blob_paths,
+        row_addressable_blob_v2_paths,
+    )
+
+    v2_metadata = {"ARROW:extension:name": "lance.blob.v2"}
+    legacy = {"lance-encoding:blob": "true"}
+    storage = schema_module._BLOB_V2_STORAGE_TYPE
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            schema_module.blob("ext"),
+            pa.field("meta", storage, metadata=v2_metadata),
+            pa.field("legacy", pa.large_binary(), metadata=legacy),
+            pa.field(
+                "info", pa.struct([schema_module.blob("b"), pa.field("x", pa.int32())])
+            ),
+            pa.field(
+                "items", pa.list_(pa.field("item", storage, metadata=v2_metadata))
+            ),
+            pa.field(
+                "fixed",
+                pa.list_(pa.field("item", pa.large_binary(), metadata=legacy), 2),
+            ),
+            # A legacy-marked struct ends the blob-like walk but not the v2 walk.
+            pa.field(
+                "legacy_struct",
+                pa.struct([pa.field("inner", storage, metadata=v2_metadata)]),
+                metadata=legacy,
+            ),
+        ]
+    )
+
+    like = _reference_blob_paths(schema, schema_module.is_blob_like_field)
+    v2 = _reference_blob_paths(schema, schema_module.is_blob_v2_field)
+    unrestored = _reference_blob_paths(
+        schema,
+        lambda field: (
+            not isinstance(field.type, pa.ExtensionType)
+            and schema_module._metadata_marks_blob_v2(field.metadata or {})
+        ),
+    )
+    assert ("legacy_struct", False) in like
+    assert ("legacy_struct.inner", False) in v2
+
+    assert blob_column_paths(schema) == [path for path, _ in like]
+    assert blob_v2_column_paths(schema) == [path for path, _ in v2]
+    assert row_addressable_blob_paths(schema) == [
+        path for path, in_list in like if not in_list
+    ]
+    assert row_addressable_blob_v2_paths(schema) == [
+        path for path, in_list in v2 if not in_list
+    ]
+    assert list(schema_module._walk_blob_paths(schema).unrestored_v2) == unrestored
+    assert schema_module.schema_has_blob_field(schema)
+
+
+def test_blob_paths_cache_is_keyed_by_schema_object():
+    plain = pa.schema([pa.field("payload", pa.large_binary())])
+    marked = pa.schema(
+        [
+            pa.field(
+                "payload", pa.large_binary(), metadata={"lance-encoding:blob": "true"}
+            )
+        ]
+    )
+    # Schema equality ignores field metadata, so a cache keyed by value would
+    # answer for the wrong schema.
+    assert plain.equals(marked)
+    assert not schema_module.schema_has_blob_field(plain)
+    assert schema_module.schema_has_blob_field(marked)
+    assert not schema_module.schema_has_blob_field(plain)
+    assert blob_column_paths(marked) == ["payload"]
+
+    for i in range(schema_module._BLOB_PATHS_CACHE_SIZE * 2):
+        schema_module.schema_has_blob_field(pa.schema([pa.field(f"c{i}", pa.int32())]))
+    assert len(schema_module._BLOB_PATHS_CACHE) <= schema_module._BLOB_PATHS_CACHE_SIZE
+
+
+def test_restore_blob_extensions_caches_blob_paths_of_unchanged_schema():
+    schema = pa.schema([pa.field("id", pa.int64())])
+    assert schema_module._restore_blob_extensions(schema) is schema
+    cached = schema_module._BLOB_PATHS_CACHE.get(id(schema))
+    assert cached is not None and cached[0] is schema
+    assert not schema_module.schema_has_blob_field(schema)
+
+
+def test_blob_paths_reused_only_for_schema_with_same_nested_metadata():
+    def make(metadata):
+        return pa.schema(
+            [
+                pa.field(
+                    "info",
+                    pa.struct(
+                        [pa.field("payload", pa.large_binary(), metadata=metadata)]
+                    ),
+                )
+            ]
+        )
+
+    assert not schema_module.schema_has_blob_field(make(None))
+    # A new but equal schema object reuses the walk of the previous one.
+    assert not schema_module.schema_has_blob_field(make(None))
+    marked = make({"lance-encoding:blob": "true"})
+    # Only nested field metadata differs, and that is part of the comparison.
+    assert schema_module.schema_has_blob_field(marked)
+    assert blob_column_paths(marked) == ["info.payload"]
+    assert blob_column_paths(make({"lance-encoding:blob": "true"})) == ["info.payload"]
+    assert not schema_module.schema_has_blob_field(make(None))

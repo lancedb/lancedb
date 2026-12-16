@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
-import os
+from collections.abc import Sequence
 from functools import cached_property
+import os
 from typing import List, Optional, Union
 
 import numpy as np
@@ -123,10 +124,8 @@ class GeminiText(TextEmbeddingFunction):
 
     def compute_source_embeddings(self, texts: TEXT, *args, **kwargs) -> List[np.array]:
         texts = self.sanitize_input(texts)
-        task_type = (
-            kwargs.get("task_type") or self.source_task_type
-        )  # assume source task type if not passed by `compute_query_embeddings`
-        return self.generate_embeddings(texts, task_type=task_type)
+        kwargs["task_type"] = kwargs.get("task_type") or self.source_task_type
+        return self.generate_embeddings(texts, **kwargs)
 
     def generate_embeddings(
         self, texts: Union[List[str], np.ndarray], *args, **kwargs
@@ -172,7 +171,38 @@ class GeminiText(TextEmbeddingFunction):
                 contents=chunk,
                 config=config,
             )
-            embeddings.extend([np.array(e.values) for e in response.embeddings])
+            chunk_embeddings = getattr(response, "embeddings", None)
+            if chunk_embeddings is None:
+                chunk_embeddings = []
+            elif not isinstance(chunk_embeddings, Sequence) or isinstance(
+                chunk_embeddings, (str, bytes)
+            ):
+                raise ValueError(
+                    f"Gemini returned invalid embeddings payload for {len(chunk)} texts"
+                )
+            if len(chunk_embeddings) != len(chunk):
+                raise ValueError(
+                    f"Gemini returned {len(chunk_embeddings)} embeddings for "
+                    f"{len(chunk)} texts"
+                )
+            chunk_vectors = []
+            for offset, embedding in enumerate(chunk_embeddings):
+                values = (
+                    None if embedding is None else getattr(embedding, "values", None)
+                )
+                vector = None if values is None else np.array(values)
+                if vector is None or vector.size == 0:
+                    raise ValueError(
+                        "Gemini returned missing embedding values at index "
+                        f"{valid_indices[i + offset]}"
+                    )
+                if vector.shape != (self.ndims(),):
+                    raise ValueError(
+                        f"Gemini returned shape {vector.shape} at index "
+                        f"{valid_indices[i + offset]}, expected ({self.ndims()},)"
+                    )
+                chunk_vectors.append(vector)
+            embeddings.extend(chunk_vectors)
 
         if (
             self.normalize
@@ -181,11 +211,6 @@ class GeminiText(TextEmbeddingFunction):
         ):
             embeddings = [self._l2_normalize(e) for e in embeddings]
 
-        if len(embeddings) != len(valid_indices):
-            raise ValueError(
-                f"Gemini returned {len(embeddings)} embeddings for "
-                f"{len(valid_indices)} texts"
-            )
         results: List[Union[np.ndarray, None]] = [None] * len(texts)
         for idx, embedding in zip(valid_indices, embeddings):
             results[idx] = embedding
@@ -207,8 +232,8 @@ class GeminiMultimodal(EmbeddingFunction):
 
     Install `google-genai` and set `GOOGLE_API_KEY`. Use a string source column
     for text, or a binary column containing encoded media of the configured
-    MIME type. Null values and blank text produce null embeddings. Pass text
-    directly to table search. To search with media, call
+    MIME type. Null values, blank text, and empty bytes produce null embeddings.
+    Pass text directly to table search. To search with media, call
     `compute_query_embeddings` with the encoded bytes and pass the resulting
     vector to table search.
 
@@ -259,7 +284,9 @@ class GeminiMultimodal(EmbeddingFunction):
         valid = [
             (index, value)
             for index, value in enumerate(values)
-            if value is not None and (not isinstance(value, str) or value.strip())
+            if value is not None
+            and not (isinstance(value, str) and not value.strip())
+            and not (isinstance(value, bytes) and not value)
         ]
         if not valid:
             return results
@@ -288,7 +315,14 @@ class GeminiMultimodal(EmbeddingFunction):
                     f"{len(chunk)} inputs"
                 )
             for (index, _), embedding in zip(chunk, embeddings):
-                vector = np.asarray(embedding.values, dtype=np.float32)
+                embedding_values = (
+                    None if embedding is None else getattr(embedding, "values", None)
+                )
+                if embedding_values is None:
+                    raise ValueError(
+                        f"Gemini returned missing embedding values at index {index}"
+                    )
+                vector = np.asarray(embedding_values, dtype=np.float32)
                 if vector.shape != (self.dim,):
                     raise ValueError(
                         f"Gemini returned an embedding with shape {vector.shape}; "

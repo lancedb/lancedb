@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 from functools import cached_property
-from typing import TYPE_CHECKING, List, Optional, Union
+from typing import TYPE_CHECKING, Any, List, Optional, Union
 import logging
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
@@ -50,7 +50,7 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
     """
 
     name: str = "text-embedding-ada-002"
-    dim: Optional[int] = None
+    dim: Optional[int] = Field(default=None, gt=0)
     # The API takes at most 2048 inputs per request. Data is sent in requests of
     # this many texts, and `max_concurrency` of them can be in flight at once.
     # Lower it for deployments with a smaller limit.
@@ -64,6 +64,13 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
     use_azure: bool = False
     azure_endpoint: Optional[str] = None
     api_version: Optional[str] = None
+
+    @field_validator("dim", mode="before")
+    @classmethod
+    def _reject_bool_dim(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("dim must be an integer, not bool")
+        return value
 
     def ndims(self):
         return self._ndims
@@ -138,6 +145,8 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
                 kwargs["extra_body"] = {"dimensions": self.dim}
 
             rs = self._openai_client.embeddings.create(**kwargs)
+            if rs.data is None:
+                raise ValueError("OpenAI response is missing data")
             embeddings = {}
             for item in rs.data:
                 index = item.index
@@ -149,6 +158,10 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
                 if row_index in embeddings:
                     raise ValueError(
                         f"OpenAI returned a duplicate embedding index: {index}"
+                    )
+                if item.embedding is None:
+                    raise ValueError(
+                        f"OpenAI returned a missing embedding at index {index}"
                     )
                 embeddings[row_index] = item.embedding
             return embeddings

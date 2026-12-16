@@ -564,8 +564,11 @@ pub trait QueryBase {
     /// [`Reranker`] method. A vector query must produce one ranked list.
     /// Independent vector queries batched into one request are unsupported.
     /// Reranking a single list uses the requested projection, including row IDs
-    /// when selected. Use [`ExecutableQuery::execute`] to collect candidates
-    /// and apply the reranker.
+    /// when selected. When an `offset` is configured with a positive `limit`,
+    /// the candidate scan fetches `limit + offset` rows without an offset and
+    /// applies `offset` after reranking (with `limit == 0`, the zero-limit scan
+    /// behavior is preserved). Use [`ExecutableQuery::execute`] to collect
+    /// candidates and apply the reranker.
     ///
     /// ```
     /// use std::sync::Arc;
@@ -627,6 +630,47 @@ pub trait QueryBase {
     /// `use_rte(false)` is set, because a base-only read would silently
     /// exclude un-compacted RTE data.
     fn use_rte(self, enable: bool) -> Self;
+
+    /// Control whether the filter may be evaluated with scalar indexes.
+    ///
+    /// By default, an Embedded query uses a scalar index on a filtered column
+    /// when one is available. `use_scalar_index(false)` evaluates the filter
+    /// by scanning the column data instead, which can be faster for reads that
+    /// select a large share of the table, such as training-data loaders. The
+    /// query returns the same rows either way, with one exception: with
+    /// `fast_search` on a table that is only partly indexed, the scalar index
+    /// also limits results to indexed rows, so turning it off makes matching
+    /// unindexed rows visible as well. Turn off `fast_search` when comparing
+    /// the index with a scan. Vector and full-text search indexes are not
+    /// affected; see [`VectorQuery::bypass_vector_index`] for the vector-index
+    /// switch.
+    ///
+    /// LanceDB Enterprise does not support this option yet, so queries against
+    /// Enterprise tables that set `use_scalar_index(false)` return an error.
+    /// Queries routed through the RTE scanner (see [`QueryBase::use_rte`])
+    /// ignore it.
+    ///
+    /// ```
+    /// use lancedb::query::{ExecutableQuery, QueryBase};
+    ///
+    /// # use lancedb::Table;
+    /// # async fn query(table: &Table) -> Result<(), Box<dyn std::error::Error>> {
+    /// let results = table
+    ///     .query()
+    ///     .only_if("label = 'cat'")
+    ///     .use_scalar_index(false)
+    ///     .execute()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn use_scalar_index(mut self, enabled: bool) -> Self
+    where
+        Self: HasQuery + Sized,
+    {
+        self.mut_query().use_scalar_index = Some(enabled);
+        self
+    }
 
     /// Enable snapshot-bound cursor pagination returning at most `page_size` rows per page.
     ///
@@ -1242,6 +1286,11 @@ pub struct QueryRequest {
     /// boundaries.
     pub scan_in_order: Option<bool>,
 
+    /// Allow (`Some(true)`), forbid (`Some(false)`), or leave to the
+    /// planner (`None`, the default) the use of scalar indexes when
+    /// evaluating the filter. See [`QueryBase::use_scalar_index`].
+    pub use_scalar_index: Option<bool>,
+
     /// Controls RTE read routing. When unset (the default), a query against a
     /// table that carries an RTE write spec (see
     /// [`crate::Table::enable_rte`]) is routed through the LSM scanner so
@@ -1266,6 +1315,10 @@ pub struct QueryRequest {
 
     /// Whether [`QueryBase::offset`] was explicitly called by the caller.
     pub(crate) explicit_offset: bool,
+
+    /// Internal guard set when a sibling hybrid leg requires local execution so
+    /// both legs read from the same Embedded snapshot.
+    pub(crate) disable_namespace_pushdown: bool,
 }
 
 #[derive(Clone)]
@@ -1304,10 +1357,12 @@ impl Default for QueryRequest {
             order_by: None,
             ordered_results: true,
             scan_in_order: None,
+            use_scalar_index: None,
             use_rte: None,
             pagination: None,
             explicit_limit: false,
             explicit_offset: false,
+            disable_namespace_pushdown: false,
         }
     }
 }
@@ -1612,21 +1667,32 @@ impl Query {
         &self.request
     }
 
+    #[doc(hidden)]
+    pub fn disable_namespace_pushdown(mut self) -> Self {
+        self.request.disable_namespace_pushdown = true;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn requires_local_namespace_execution(&self) -> bool {
+        crate::table::query::requires_local_namespace_execution(&AnyQuery::Query(
+            self.request.clone(),
+        ))
+    }
+
     fn single_search_rerank(&self) -> Option<SingleSearchRerank<'_>> {
         Some(SingleSearchRerank {
             reranker: self.request.reranker.as_deref()?,
             search: SingleSearch::FullText(self.request.full_text_search.as_ref()?),
             limit: self.request.limit,
+            offset: self.request.offset,
         })
     }
 
     fn candidate_request(&self) -> AnyQuery {
         let mut request = self.request.clone();
         if self.single_search_rerank().is_some() {
-            // The SDK reranks these candidates after backend dispatch. Rerankers
-            // can use input rank to compute relevance, so preserve it here.
-            request.ordered_results = true;
-            request.reranker = None;
+            prepare_single_search_rerank_candidates(&mut request, None, true);
         }
         AnyQuery::Query(request)
     }
@@ -1963,6 +2029,19 @@ impl VectorQuery {
         &self.request
     }
 
+    #[doc(hidden)]
+    pub fn disable_namespace_pushdown(mut self) -> Self {
+        self.request.base.disable_namespace_pushdown = true;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn requires_local_namespace_execution(&self) -> bool {
+        crate::table::query::requires_local_namespace_execution(&AnyQuery::VectorQuery(
+            self.request.clone(),
+        ))
+    }
+
     fn single_search_rerank(&self) -> Option<SingleSearchRerank<'_>> {
         let base = &self.request.base;
         if base.full_text_search.is_some() || self.request.query_vector.is_empty() {
@@ -1972,6 +2051,7 @@ impl VectorQuery {
             reranker: base.reranker.as_deref()?,
             search: SingleSearch::Vector,
             limit: Some(base.limit.unwrap_or(DEFAULT_TOP_K)),
+            offset: base.offset,
         })
     }
 
@@ -2347,9 +2427,11 @@ impl VectorQuery {
 
         let limit = self.request.base.limit.unwrap_or(DEFAULT_TOP_K);
         let offset = self.request.base.offset.unwrap_or(0);
-        // RRF and custom rerankers consume each leg in rank order.
+        // RRF and custom rerankers consume each leg in rank order and require `_distance` / `_score`.
         fts_query.request.ordered_results = true;
+        fts_query.request.disable_scoring_autoprojection = false;
         vector_query.request.base.ordered_results = true;
+        vector_query.request.base.disable_scoring_autoprojection = false;
         vector_query.request.base.full_text_search = None;
         vector_query.request.base.reranker = None;
         // For positive limits, offset must be applied after fusion/reranking rather
@@ -2368,6 +2450,15 @@ impl VectorQuery {
         vector_query
             .share_subquery_filter_with_options(&mut fts_query, &internal_options)
             .await?;
+        // Keep both hybrid legs on the same local snapshot whenever either leg
+        // requires local execution instead of mixing server-latest pushdown
+        // results with a local snapshot.
+        if fts_query.requires_local_namespace_execution()
+            || vector_query.requires_local_namespace_execution()
+        {
+            fts_query = fts_query.disable_namespace_pushdown();
+            vector_query = vector_query.disable_namespace_pushdown();
+        }
         let (fts_results, vec_results) = try_join!(
             fts_query.inner_execute_with_options(internal_options.clone()),
             vector_query.inner_execute_with_options(internal_options)
@@ -2409,6 +2500,21 @@ impl VectorQuery {
             (vec_results, fts_results) = pk_fusion.stamp(vec_results, fts_results)?;
         }
 
+        let reranker = self
+            .request
+            .base
+            .reranker
+            .clone()
+            .unwrap_or(Arc::new(RRFReranker::default()));
+
+        let original_scores = reranker.restore_original_scores().then(|| {
+            hybrid::OriginalScores::capture(
+                &vec_results,
+                &fts_results,
+                self.request.query_vector.len() > 1,
+            )
+        });
+
         if matches!(self.request.base.norm, Some(NormalizeMethod::Rank)) {
             vec_results = hybrid::rank(vec_results, DIST_COL, None)?;
             fts_results = hybrid::rank(fts_results, SCORE_COL, None)?;
@@ -2416,13 +2522,6 @@ impl VectorQuery {
 
         vec_results = hybrid::normalize_scores(vec_results, DIST_COL, None)?;
         fts_results = hybrid::normalize_scores(fts_results, SCORE_COL, None)?;
-
-        let reranker = self
-            .request
-            .base
-            .reranker
-            .clone()
-            .unwrap_or(Arc::new(RRFReranker::default()));
 
         let fts_query = self
             .request
@@ -2438,6 +2537,9 @@ impl VectorQuery {
             .await?;
 
         check_reranker_result(&results)?;
+        if let Some(original_scores) = &original_scores {
+            results = original_scores.restore(results)?;
+        }
 
         if self.parent.as_native().is_none() {
             let metadata = results.schema_metadata_mut();
@@ -2523,7 +2625,9 @@ impl VectorQuery {
         let limit = self.request.base.limit.unwrap_or(DEFAULT_TOP_K);
         let offset = self.request.base.offset.unwrap_or(0);
         fts_query.request.ordered_results = true;
+        fts_query.request.disable_scoring_autoprojection = false;
         vector_query.request.base.ordered_results = true;
+        vector_query.request.base.disable_scoring_autoprojection = false;
         vector_query.request.base.full_text_search = None;
         vector_query.request.base.reranker = None;
         if limit > 0 {
@@ -2606,15 +2710,11 @@ impl VectorQuery {
         &self,
         options: QueryExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
-        let plan = self.create_plan(options.clone()).await?;
-        let inner = execute_plan(plan, Default::default())?;
-        let inner = MaxBatchLengthStream::new_boxed(inner, options.max_batch_length as usize);
-        let inner = if let Some(timeout) = options.timeout {
-            TimeoutStream::new_boxed(inner, timeout)
-        } else {
-            inner
-        };
-        Ok(DatasetRecordBatchStream::new(inner).into())
+        Ok(self
+            .parent
+            .query(&AnyQuery::VectorQuery(self.request.clone()), options)
+            .await?
+            .into())
     }
 }
 
@@ -2623,10 +2723,34 @@ enum SingleSearch<'a> {
     FullText(&'a FullTextSearchQuery),
 }
 
+fn prepare_single_search_rerank_candidates(
+    request: &mut QueryRequest,
+    default_limit: Option<usize>,
+    clear_reranker: bool,
+) {
+    // The SDK reranks these candidates after backend dispatch. Rerankers
+    // can use input rank to compute relevance, so preserve it here.
+    request.ordered_results = true;
+    if clear_reranker {
+        request.reranker = None;
+    }
+    let effective_limit = request.limit.or(default_limit);
+    let offset = request.offset.unwrap_or(0);
+    if effective_limit != Some(0) {
+        request.offset = None;
+        if offset > 0
+            && let Some(limit) = effective_limit
+        {
+            request.limit = Some(limit.saturating_add(offset));
+        }
+    }
+}
+
 struct SingleSearchRerank<'a> {
     reranker: &'a dyn Reranker,
     search: SingleSearch<'a>,
     limit: Option<usize>,
+    offset: Option<usize>,
 }
 
 impl SingleSearchRerank<'_> {
@@ -2687,10 +2811,26 @@ impl SingleSearchRerank<'_> {
             results
                 .schema_metadata_mut()
                 .clone_from(output_schema.metadata());
-            if let Some(limit) = self.limit
-                && results.num_rows() > limit
-            {
-                results = results.slice(0, limit);
+            let offset = self.offset.unwrap_or(0);
+            let start = if self.limit == Some(0) {
+                0
+            } else {
+                offset.min(results.num_rows())
+            };
+            let len = match self.limit {
+                Some(limit) => (results.num_rows() - start).min(limit),
+                None => results.num_rows() - start,
+            };
+            if len == 0 {
+                results = RecordBatch::new_empty(results.schema());
+            } else if start > 0 || results.num_rows() > len {
+                if results.num_columns() == 0 {
+                    results = results.slice(start, len);
+                } else {
+                    results = crate::dataloader::permutation::sort::compact_batch_sliced(
+                        &results.slice(start, len),
+                    )?;
+                }
             }
             Ok(single_batch_stream(
                 results,
@@ -2753,8 +2893,14 @@ impl ExecutableQuery for VectorQuery {
         }
 
         if let Some(rerank) = self.single_search_rerank() {
-            let candidates =
-                self.inner_execute_with_options(options.without_output_batch_length_limit());
+            let mut candidate_query = self.clone();
+            prepare_single_search_rerank_candidates(
+                &mut candidate_query.request.base,
+                Some(DEFAULT_TOP_K),
+                false,
+            );
+            let candidates = candidate_query
+                .inner_execute_with_options(options.without_output_batch_length_limit());
             return rerank.execute(candidates, options).await;
         }
         self.inner_execute_with_options(options).await
@@ -5465,6 +5611,336 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_hybrid_search_returns_original_distances_and_scores() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let dims = 2;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("text", DataType::Utf8, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    dims,
+                ),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                Arc::new(StringArray::from(vec![
+                    "apple apple apple",
+                    "apple banana",
+                    "apple cherry kiwi mango",
+                    "banana",
+                ])),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        vec![
+                            Some(vec![Some(1.0), Some(0.0)]),
+                            Some(vec![Some(0.9), Some(0.1)]),
+                            Some(vec![Some(0.0), Some(1.0)]),
+                            Some(vec![Some(0.5), Some(0.5)]),
+                        ],
+                        dims,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let by_id = |batches: Vec<RecordBatch>, column: &str| {
+            let mut values = HashMap::new();
+            for batch in batches {
+                let ids = batch["id"].as_primitive::<Int32Type>();
+                let column = batch[column].as_primitive::<Float32Type>();
+                for i in 0..batch.num_rows() {
+                    values.insert(ids.value(i), column.is_valid(i).then(|| column.value(i)));
+                }
+            }
+            values
+        };
+        let distances = by_id(
+            table
+                .query()
+                .nearest_to(&[1.0_f32, 0.0])
+                .unwrap()
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap(),
+            "_distance",
+        );
+        let scores = by_id(
+            table
+                .query()
+                .full_text_search(FullTextSearchQuery::new("apple".to_string()))
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap(),
+            "_score",
+        );
+        assert_eq!(distances.len(), 4);
+        assert_eq!(scores.len(), 3);
+
+        for norm in [NormalizeMethod::Score, NormalizeMethod::Rank] {
+            let query = table
+                .query()
+                .nearest_to(&[1.0_f32, 0.0])
+                .unwrap()
+                .full_text_search(FullTextSearchQuery::new("apple".to_string()))
+                .norm(norm);
+            let planned = query.output_schema().await.unwrap();
+            let results = query
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(planned.fields(), results[0].schema().fields());
+
+            let hybrid_distances = by_id(results.clone(), "_distance");
+            let hybrid_scores = by_id(results, "_score");
+            assert_eq!(hybrid_distances, distances);
+            for id in 1..=4 {
+                assert_eq!(
+                    hybrid_scores[&id],
+                    scores.get(&id).copied().flatten(),
+                    "id {id}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_search_keeps_scores_written_by_custom_reranker() {
+        #[derive(Debug)]
+        struct CalibratedScore {
+            data_type: DataType,
+        }
+
+        #[async_trait::async_trait]
+        impl Reranker for CalibratedScore {
+            async fn rerank_hybrid(
+                &self,
+                query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                let batch = RRFReranker::default()
+                    .rerank_hybrid(query, vector_results, fts_results)
+                    .await?;
+                let score: arrow_array::ArrayRef = match self.data_type {
+                    DataType::Float64 => Arc::new(Float64Array::from(vec![0.0; batch.num_rows()])),
+                    _ => Arc::new(Float32Array::from(vec![0.0; batch.num_rows()])),
+                };
+                let (idx, _) = batch.schema().column_with_name("_score").unwrap();
+                let mut fields = batch.schema().fields().to_vec();
+                fields[idx] = Arc::new(ArrowField::new("_score", self.data_type.clone(), false));
+                let mut columns = batch.columns().to_vec();
+                columns[idx] = score;
+                Ok(RecordBatch::try_new(
+                    Arc::new(ArrowSchema::new(fields)),
+                    columns,
+                )?)
+            }
+        }
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let dims = 2;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("text", DataType::Utf8, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    dims,
+                ),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["apple", "banana"])),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        vec![
+                            Some(vec![Some(1.0), Some(0.0)]),
+                            Some(vec![Some(0.0), Some(1.0)]),
+                        ],
+                        dims,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        for data_type in [DataType::Float64, DataType::Float32] {
+            let query = table
+                .query()
+                .nearest_to(&[1.0_f32, 0.0])
+                .unwrap()
+                .full_text_search(FullTextSearchQuery::new("apple".to_string()))
+                .with_row_id()
+                .rerank(Arc::new(CalibratedScore {
+                    data_type: data_type.clone(),
+                }));
+            let planned = query.output_schema().await.unwrap();
+            let results = query
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let batch = concat_batches(&results[0].schema(), &results).unwrap();
+            assert_eq!(planned.fields(), batch.schema().fields());
+            assert_eq!(batch.num_rows(), 2);
+
+            let field = batch.schema().field_with_name("_score").unwrap().clone();
+            assert_eq!(field.data_type(), &data_type);
+            assert!(!field.is_nullable());
+            let scores = arrow::compute::cast(&batch["_score"], &DataType::Float64).unwrap();
+            let scores = scores.as_primitive::<arrow_array::types::Float64Type>();
+            assert_eq!(scores.null_count(), 0);
+            assert!(scores.values().iter().all(|score| *score == 0.0));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_search_restores_distances_per_query_vector() {
+        #[derive(Debug)]
+        struct KeepVectorHits;
+
+        #[async_trait::async_trait]
+        impl Reranker for KeepVectorHits {
+            fn restore_original_scores(&self) -> bool {
+                true
+            }
+
+            async fn rerank_hybrid(
+                &self,
+                _query: &str,
+                vector_results: RecordBatch,
+                _fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                let relevance = Float32Array::from(vec![1.0; vector_results.num_rows()]);
+                Ok(vector_results.try_with_column(
+                    ArrowField::new("_relevance_score", DataType::Float32, false),
+                    Arc::new(relevance),
+                )?)
+            }
+        }
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let dims = 2;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("text", DataType::Utf8, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    dims,
+                ),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["apple", "banana"])),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        vec![
+                            Some(vec![Some(1.0), Some(0.0)]),
+                            Some(vec![Some(0.0), Some(1.0)]),
+                        ],
+                        dims,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let by_id_and_query = |batches: Vec<RecordBatch>| {
+            let mut distances = HashMap::new();
+            for batch in batches {
+                let ids = batch["id"].as_primitive::<Int32Type>();
+                let query_indices = batch["query_index"].as_primitive::<Int32Type>();
+                let values = batch["_distance"].as_primitive::<Float32Type>();
+                for i in 0..batch.num_rows() {
+                    distances.insert((ids.value(i), query_indices.value(i)), values.value(i));
+                }
+            }
+            distances
+        };
+        let expected = by_id_and_query(
+            table
+                .query()
+                .nearest_to(&[1.0_f32, 0.0])
+                .unwrap()
+                .add_query_vector(&[0.0_f32, 1.0])
+                .unwrap()
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap(),
+        );
+        assert_eq!(expected.len(), 4);
+        assert_ne!(expected[&(1, 0)], expected[&(1, 1)]);
+
+        for norm in [NormalizeMethod::Score, NormalizeMethod::Rank] {
+            let results = table
+                .query()
+                .nearest_to(&[1.0_f32, 0.0])
+                .unwrap()
+                .add_query_vector(&[0.0_f32, 1.0])
+                .unwrap()
+                .full_text_search(FullTextSearchQuery::new("apple".to_string()))
+                .rerank(Arc::new(KeepVectorHits))
+                .norm(norm)
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(by_id_and_query(results), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn test_hybrid_search_offset_matches_same_window_slice_and_handles_edges() {
         #[derive(Debug)]
         struct ExtraColReranker;
@@ -6345,7 +6821,13 @@ mod tests {
             .unwrap();
         let batch = &results[0];
         assert_eq!(0, batch.num_rows());
-        assert_eq!(2, batch.num_columns());
+        let columns = batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(columns, ["_distance", "_score", "_relevance_score"]);
     }
 
     #[tokio::test]
@@ -7299,6 +7781,150 @@ mod tests {
         assert_eq!(
             actual["id"].as_primitive::<Int32Type>().values().as_ref(),
             &[5, 5]
+        );
+    }
+
+    #[derive(Debug, Default)]
+    struct ReverseOrderReranker {
+        seen_rows: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Reranker for ReverseOrderReranker {
+        async fn rerank_vector(
+            &self,
+            _query: &str,
+            vector_results: RecordBatch,
+        ) -> Result<RecordBatch> {
+            let n = vector_results.num_rows();
+            self.seen_rows
+                .store(n, std::sync::atomic::Ordering::Relaxed);
+            let indices = arrow_array::UInt32Array::from_iter_values((0..n as u32).rev());
+            let mut batch = arrow::compute::take_record_batch(&vector_results, &indices)?;
+            let scores = Float32Array::from_iter_values((0..n).map(|i| (n - i) as f32));
+            batch = batch.try_with_column(relevance_score_field(), Arc::new(scores))?;
+            Ok(batch)
+        }
+
+        async fn rerank_fts(&self, _query: &str, fts_results: RecordBatch) -> Result<RecordBatch> {
+            let n = fts_results.num_rows();
+            self.seen_rows
+                .store(n, std::sync::atomic::Ordering::Relaxed);
+            let indices = arrow_array::UInt32Array::from_iter_values((0..n as u32).rev());
+            let mut batch = arrow::compute::take_record_batch(&fts_results, &indices)?;
+            let scores = Float32Array::from_iter_values((0..n).map(|i| (n - i) as f32));
+            batch = batch.try_with_column(relevance_score_field(), Arc::new(scores))?;
+            Ok(batch)
+        }
+
+        async fn rerank_hybrid(
+            &self,
+            _query: &str,
+            _vector_results: RecordBatch,
+            _fts_results: RecordBatch,
+        ) -> Result<RecordBatch> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_single_search_rerank_applies_offset_after_rerank() {
+        let tmp_dir = tempdir().unwrap();
+        let conn = connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("text", DataType::Utf8, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    2,
+                ),
+                false,
+            ),
+        ]));
+        let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            vec![
+                Some(vec![Some(0.0), Some(0.0)]),
+                Some(vec![Some(1.0), Some(0.0)]),
+                Some(vec![Some(2.0), Some(0.0)]),
+                Some(vec![Some(3.0), Some(0.0)]),
+            ],
+            2,
+        );
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+                Arc::new(StringArray::from(vec![
+                    "apple apple apple apple",
+                    "apple apple apple",
+                    "apple apple",
+                    "apple",
+                ])),
+                Arc::new(vectors),
+            ],
+        )
+        .unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let reverse = Arc::new(ReverseOrderReranker::default());
+        let reranker: Arc<dyn Reranker> = reverse.clone();
+
+        // Vector search: top 3 candidates are [0, 1, 2], reversed to [2, 1, 0], then offset(1).limit(2) -> [1, 0].
+        let vec_batches = table
+            .query()
+            .nearest_to(&[0.0f32, 0.0])
+            .unwrap()
+            .limit(2)
+            .offset(1)
+            .rerank(reranker.clone())
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let vec_res = concat_batches(&vec_batches[0].schema(), &vec_batches).unwrap();
+        assert_eq!(
+            reverse.seen_rows.load(std::sync::atomic::Ordering::Relaxed),
+            3
+        );
+        assert_eq!(
+            vec_res["id"].as_primitive::<Int32Type>().values().as_ref(),
+            &[1, 0]
+        );
+
+        // FTS search: top 3 candidates are [0, 1, 2], reversed to [2, 1, 0], then offset(1).limit(2) -> [1, 0].
+        let fts_batches = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("apple".to_string()))
+            .limit(2)
+            .offset(1)
+            .rerank(reranker)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let fts_res = concat_batches(&fts_batches[0].schema(), &fts_batches).unwrap();
+        assert_eq!(
+            reverse.seen_rows.load(std::sync::atomic::Ordering::Relaxed),
+            3
+        );
+        assert_eq!(
+            fts_res["id"].as_primitive::<Int32Type>().values().as_ref(),
+            &[1, 0]
         );
     }
 }

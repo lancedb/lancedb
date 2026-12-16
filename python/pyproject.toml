@@ -72,7 +72,7 @@ tests = [
     "polars>=0.19, <=1.32.3",
     "pyarrow>=16",
     "pyarrow-stubs>=16.0",
-    "pylance==16.0.0b18",
+    "pylance==16.1.0b1",
     "requests>=2.31.0",
     "datafusion>=55,<56",
     "opentelemetry-sdk>=1.30.0",
@@ -157,6 +157,7 @@ include = [
     "python/type_tests/connect.py",
     "python/type_tests/embeddings.py",
     "python/type_tests/table_search.py",
+    "python/type_tests/columnar_dict.py",
 ]
 exclude = ["python/tests/"]
 pythonVersion = "3.13"

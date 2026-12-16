@@ -162,8 +162,13 @@ def attempt_import_or_raise(module: str, mitigation=None):
     """
     try:
         return importlib.import_module(module)
-    except ImportError:
-        raise ImportError(f"Please install {mitigation or module}")
+    except ModuleNotFoundError as exc:
+        missing = exc.name
+        if missing == module or (
+            missing is not None and module.startswith(f"{missing}.")
+        ):
+            raise ImportError(f"Please install {mitigation or module}") from None
+        raise
 
 
 def flatten_columns(tbl: pa.Table, flatten: Optional[Union[int, bool]] = None):
@@ -289,6 +294,8 @@ def is_vector_column(data_type: pa.DataType) -> bool:
         or pa.types.is_uint8(data_type.value_type)
     ):
         return True
+    # LargeList can carry a discoverable vector dimension, but Lance does not
+    # currently accept it as a vector column for query execution.
     elif pa.types.is_list(data_type):
         return is_vector_column(data_type.value_type)
     return False
@@ -298,7 +305,7 @@ def infer_vector_column_dim(data_type: pa.DataType) -> Optional[int]:
     data_type = _unwrap_rank1_tensor_type(data_type)
     if pa.types.is_fixed_size_list(data_type):
         return data_type.list_size
-    if pa.types.is_list(data_type):
+    if pa.types.is_list(data_type) or pa.types.is_large_list(data_type):
         return infer_vector_column_dim(data_type.value_type)
     return None
 
@@ -601,6 +608,12 @@ def _(value: pydantic.BaseModel):
 @value_to_sql.register(pa.Scalar)
 def _(value: pa.Scalar):
     return value_to_sql(value.as_py())
+
+
+@value_to_sql.register(pa.DictionaryScalar)
+def _(value: pa.DictionaryScalar):
+    # Decode to an Arrow scalar so the typed serializers keep its precision.
+    return value_to_sql(value.value if value.is_valid else None)
 
 
 @value_to_sql.register(pa.ListScalar)

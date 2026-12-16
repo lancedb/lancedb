@@ -172,10 +172,10 @@ test("storage tiers round-trip", async () => {
   const directory = mkdtempSync(join(tmpdir(), "blob-v2-tiers-"));
   try {
     const db = await lancedb.connect(directory);
-    const schema = new arrow.Schema([
-      new arrow.Field("id", new arrow.Int64()),
-      lancedb.blob("image"),
-    ]);
+    const schema = new arrow.Schema(
+      [new arrow.Field("id", new arrow.Int64()), lancedb.blob("image")],
+      new Map([["lance.blob.managed", "false"]]),
+    );
     const table = await db.createEmptyTable("tiers", schema);
     await table.add(cases.map(({ id, image }) => ({ id, image })));
 

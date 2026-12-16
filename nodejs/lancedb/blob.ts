@@ -2,6 +2,11 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import {
+  isArrayBuffer,
+  isSharedArrayBuffer,
+  isUint8Array,
+} from "node:util/types";
+import {
   DataType,
   Field,
   LargeBinary,
@@ -111,6 +116,8 @@ export type BlobOptions = {
  * Blobs inside lists can be written and queried as descriptors, but cannot
  * currently be fetched because a row ID does not identify a list element.
  *
+ * @throws If `options.nullable` is set to a non-boolean value.
+ *
  * @example
  * ```ts
  * import { readFile } from "node:fs/promises";
@@ -140,6 +147,9 @@ export type BlobOptions = {
  * ```
  */
 export function blob(name: string, options: BlobOptions = {}): Field {
+  if (options.nullable !== undefined && typeof options.nullable !== "boolean") {
+    throw new TypeError("nullable must be a boolean");
+  }
   const metadata = new Map<string, string>([
     ["ARROW:extension:name", BLOB_V2_EXTENSION_NAME],
   ]);
@@ -343,14 +353,35 @@ export interface BlobDescriptor {
   source: BlobDescriptorSource;
 }
 
+const UINT8_MAX = 255;
+const UINT32_MAX = 0xffff_ffff;
+const UINT64_MAX = 0xffff_ffff_ffff_ffffn;
+
+function descriptorUint(value: unknown, field: string, max: number): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < 0 ||
+    value > max
+  ) {
+    throw new TypeError(
+      `blob descriptor ${field} must be an integer between 0 and ${max}`,
+    );
+  }
+  return value === 0 ? 0 : value;
+}
+
 function descriptorBigInt(value: bigint | number, field: string): bigint {
   if (typeof value === "bigint") {
     if (value < 0n) {
       throw new TypeError(`blob descriptor ${field} cannot be negative`);
     }
+    if (value > UINT64_MAX) {
+      throw new TypeError(`blob descriptor ${field} cannot exceed uint64 max`);
+    }
     return value;
   }
-  if (!Number.isSafeInteger(value) || value < 0) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
     throw new TypeError(
       `blob descriptor ${field} must be a non-negative safe integer or bigint`,
     );
@@ -360,26 +391,56 @@ function descriptorBigInt(value: bigint | number, field: string): bigint {
 
 /** @ignore */
 export function toNativeBlobDescriptor(descriptor: BlobDescriptor) {
+  if (descriptor == null || typeof descriptor !== "object") {
+    throw new TypeError("blob descriptor must be an object");
+  }
+  const kind = descriptor.kind;
+  const position = descriptor.position;
+  const size = descriptor.size;
+  const blobId = descriptor.blob_id;
+  const blobUri = descriptor.blob_uri;
+  const source = descriptor.source;
+  const sourceFields =
+    source != null && typeof source === "object"
+      ? {
+          uri: source.uri,
+          version: source.version,
+          committedAtMicros: source.committed_at_micros,
+          branch: source.branch,
+          column: source.column,
+          rowReference: source.row_reference,
+          rowIsAddress: source.row_is_address,
+        }
+      : null;
+
+  const validatedKind = descriptorUint(kind, "kind", UINT8_MAX);
+  const validatedPosition = descriptorBigInt(position, "position");
+  const validatedSize = descriptorBigInt(size, "size");
+  const validatedBlobId = descriptorUint(blobId, "blob_id", UINT32_MAX);
+  if (sourceFields === null) {
+    throw new TypeError("blob descriptor source must be an object");
+  }
+
   return {
-    kind: descriptor.kind,
-    position: descriptorBigInt(descriptor.position, "position"),
-    size: descriptorBigInt(descriptor.size, "size"),
-    blobId: descriptor.blob_id,
-    blobUri: descriptor.blob_uri,
+    kind: validatedKind,
+    position: validatedPosition,
+    size: validatedSize,
+    blobId: validatedBlobId,
+    blobUri,
     source: {
-      uri: descriptor.source.uri,
-      version: descriptorBigInt(descriptor.source.version, "source.version"),
+      uri: sourceFields.uri,
+      version: descriptorBigInt(sourceFields.version, "source.version"),
       committedAtMicros: descriptorBigInt(
-        descriptor.source.committed_at_micros,
+        sourceFields.committedAtMicros,
         "source.committed_at_micros",
       ),
-      branch: descriptor.source.branch ?? undefined,
-      column: descriptor.source.column,
+      branch: sourceFields.branch ?? undefined,
+      column: sourceFields.column,
       rowReference: descriptorBigInt(
-        descriptor.source.row_reference,
+        sourceFields.rowReference,
         "source.row_reference",
       ),
-      rowIsAddress: descriptor.source.row_is_address,
+      rowIsAddress: sourceFields.rowIsAddress,
     },
   };
 }
@@ -436,8 +497,8 @@ export type BlobRange = {
 };
 
 /**
- * Rewrites the synchronous-only widenings of {@link BlobInput} (`ArrayBuffer`,
- * `URL`) into `Uint8Array` and URI strings, keeping the value's shape. Other
+ * Rewrites `ArrayBuffer` and cross-realm `Uint8Array` into byte views that
+ * Arrow can serialize, and `URL` into URI strings. It keeps the input shape. Other
  * values are returned unchanged and validated later by {@link coerceBlobValue}.
  *
  * Throws on `Blob` / `File`, which must be read into bytes first.
@@ -450,8 +511,9 @@ export function normalizeBlobInput(value: unknown): unknown {
         "`new Uint8Array(await value.arrayBuffer())`",
     );
   }
-  if (value instanceof ArrayBuffer) {
-    return new Uint8Array(value);
+  const bytes = normalizedBlobBytes(value);
+  if (bytes !== undefined) {
+    return bytes;
   }
   if (value instanceof URL) {
     return value.href;
@@ -467,8 +529,9 @@ export function normalizeBlobInput(value: unknown): unknown {
       size: value.size,
     };
     let changed = false;
-    if (value.data instanceof ArrayBuffer) {
-      out.data = new Uint8Array(value.data);
+    const bytes = normalizedBlobBytes(out.data);
+    if (bytes !== undefined) {
+      out.data = bytes;
       changed = true;
     }
     if (value.uri instanceof URL) {
@@ -520,7 +583,7 @@ export function coerceBlobValue(
   if (value == null) {
     return null;
   }
-  if (isBlobBytes(value)) {
+  if (isUint8Array(value)) {
     return { data: value, uri: null };
   }
   if (ArrayBuffer.isView(value)) {
@@ -561,7 +624,7 @@ export function coerceBlobValue(
       );
     }
     const data = record.data;
-    if (data != null && !isBlobBytes(data)) {
+    if (data != null && !isUint8Array(data)) {
       throw new Error(
         "Blob data must be Buffer, Uint8Array, ArrayBuffer, Blob, or null",
       );
@@ -645,9 +708,8 @@ function isBlobStruct(value: unknown): value is Record<string, unknown> {
     value === null ||
     Array.isArray(value) ||
     ArrayBuffer.isView(value) ||
-    value instanceof ArrayBuffer ||
-    (typeof SharedArrayBuffer !== "undefined" &&
-      value instanceof SharedArrayBuffer) ||
+    isArrayBuffer(value) ||
+    isSharedArrayBuffer(value) ||
     isBlobLike(value) ||
     value instanceof URL
   ) {
@@ -662,8 +724,17 @@ function isBlobStruct(value: unknown): value is Record<string, unknown> {
   );
 }
 
-function isBlobBytes(value: unknown): value is Buffer | Uint8Array {
-  return Buffer.isBuffer(value) || value instanceof Uint8Array;
+function normalizedBlobBytes(value: unknown): Uint8Array | undefined {
+  if (isArrayBuffer(value)) {
+    return new Uint8Array(value);
+  }
+  if (
+    !(value instanceof Uint8Array) &&
+    !Buffer.isBuffer(value) &&
+    isUint8Array(value)
+  ) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
 }
 
 function setThreshold(

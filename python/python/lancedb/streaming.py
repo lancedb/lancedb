@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import random
+import re
 import threading
 import time
 import warnings
@@ -49,10 +50,13 @@ from .permutation import (
     Transforms,
     permutation_builder,
     _drop_base_version,
+    _extract_plan_base_pin,
     _is_persisted_plan,
     _table_from_pickle_state,
     _table_to_pickle_state,
 )
+from .query import _U32_MAX
+from .schema import schema_has_blob_field
 from .table import LanceTable, Table
 
 logger = logging.getLogger(__name__)
@@ -130,6 +134,17 @@ _CHECKPOINT_PROVENANCE_KEYS = (
     "on_transform_error",
     "policy_fingerprint",
 )
+# Lance operation names (``Operation::name()``) that never change table rows.
+# Compaction (``Rewrite``) and index builds still have to keep the row count.
+_ROW_PRESERVING_MAINTENANCE_OPERATIONS = frozenset({"Rewrite", "CreateIndex"})
+# Bookkeeping operations that must also leave every summary count unchanged.
+_SUMMARY_PRESERVING_MAINTENANCE_OPERATIONS = frozenset(
+    {"ReserveFragments", "UpdateBases"}
+)
+# Physical row-identity columns. Compaction rewrites row addresses (and row
+# ids, unless the table uses stable row ids), so a filter on them can select
+# different rows after a Rewrite.
+_PHYSICAL_ROW_ID_COLUMN = re.compile(r"\b_row(?:id|addr)\b", re.IGNORECASE)
 _COMPACTION_NOOP_METADATA_KEYS = (
     "total_rows",
     "total_data_file_rows",
@@ -179,17 +194,37 @@ def _normalize_checkpoint_columns(
 
 
 def _resolve_output_schema(
-    table, columns: Optional[list[str] | dict[str, str]]
+    table, columns: Optional[list[str] | dict[str, str]], *, base_only: bool = False
 ) -> pa.Schema:
-    """Resolve the projected Arrow schema without scanning table rows."""
+    """Resolve the projected Arrow schema."""
     if columns is None:
         return table.schema
-    if isinstance(columns, dict):
-        return table.search().select(columns).limit(1).output_schema()
-    try:
-        return pa.schema([table.schema.field(name) for name in columns])
-    except KeyError:
-        return table.search().select(list(columns)).limit(1).output_schema()
+    if not isinstance(columns, dict):
+        try:
+            return pa.schema([table.schema.field(name) for name in columns])
+        except KeyError:
+            pass
+    query = table.search().select(columns).limit(1)
+    if base_only:
+        query = query.use_rte(False)
+    return query.output_schema()
+
+
+def _validate_packing_field(field: pa.Field) -> None:
+    if not (
+        pa.types.is_list(field.type)
+        or pa.types.is_large_list(field.type)
+        or pa.types.is_fixed_size_list(field.type)
+    ):
+        raise ValueError(
+            f"pack_sequences requires a list-typed token column; "
+            f"{field.name} has type {field.type}"
+        )
+    if not pa.types.is_integer(field.type.value_type):
+        raise ValueError(
+            f"pack_sequences requires a token column with integer values; "
+            f"{field.name} has value type {field.type.value_type}"
+        )
 
 
 def _sanitize_uri_for_identity(uri: str) -> str:
@@ -205,23 +240,25 @@ def _sanitize_uri_for_identity(uri: str) -> str:
     return f"{parsed.scheme}://{host}{port}{parsed.path}"
 
 
-def _generation_for_version(table, version: int) -> Optional[str]:
-    """Return an immutable generation token for ``version`` on ``table``.
+def _is_memory_table(table) -> bool:
+    conn_uri = getattr(getattr(table, "_conn", None), "uri", None) or ""
+    return str(conn_uri).startswith("memory://")
 
-    On Embedded Lance tables (non-``memory://``), prefers the transaction UUID
-    for ``version`` (survives retention cleanup of older manifests) and falls
-    back to ``table.list_versions()`` timestamps when optional ``pylance`` is
-    not installed. On ``memory://`` and Enterprise tables, uses the manifest
-    timestamp for ``version`` from ``table.list_versions()``.
+
+def _version_transaction(table, version: int) -> Optional[dict]:
+    """Return the transaction recorded for ``version``, or None.
+
+    None means the version recorded no transaction or it could not be read,
+    for example on Enterprise tables or after the version was cleaned up.
     """
-    conn = getattr(table, "_conn", None)
-    raw_uri = getattr(conn, "uri", None) or getattr(table, "_dataset_uri", "") or ""
-    if isinstance(table, LanceTable) and not str(raw_uri).startswith("memory://"):
-        try:
-            lance_ds = table.to_lance()
-            return f"tx:{version}:{lance_ds.read_transaction(version).uuid}"
-        except Exception:
-            pass
+    try:
+        return table.version_transaction(version).get("transaction")
+    except Exception:
+        return None
+
+
+def _timestamp_generation_for_version(table, version: int) -> Optional[str]:
+    """Return the ``ts:`` generation token for ``version`` from its commit time."""
     try:
         for entry in table.list_versions():
             if entry.get("version") == version:
@@ -235,6 +272,23 @@ def _generation_for_version(table, version: int) -> Optional[str]:
     except Exception:
         return None
     return None
+
+
+def _generation_for_version(table, version: int) -> Optional[str]:
+    """Return an immutable generation token for ``version`` on ``table``.
+
+    On Embedded tables (non-``memory://``), uses the UUID of the transaction
+    that produced ``version`` (``tx:``), read with
+    ``Table.version_transaction``. It survives retention cleanup of older
+    manifests. On ``memory://`` and Enterprise tables, or when ``version``
+    recorded no transaction, uses the commit time for ``version`` from
+    ``table.list_versions()`` (``ts:``).
+    """
+    if isinstance(table, LanceTable) and not _is_memory_table(table):
+        transaction = _version_transaction(table, version)
+        if transaction is not None and transaction.get("uuid"):
+            return f"tx:{version}:{transaction['uuid']}"
+    return _timestamp_generation_for_version(table, version)
 
 
 def _compute_table_identity(
@@ -321,37 +375,16 @@ def _compute_table_identity(
     return uri_fp, generation
 
 
-def _extract_plan_base_pin(
-    perm_table: Optional[LanceTable],
-) -> tuple[Optional[int], Optional[str]]:
-    """Read ``base_version`` and ``base_branch`` pinned in a permutation table."""
-    if perm_table is None:
-        return None, None
-    metadata = dict(perm_table.schema.metadata or {})
-    raw_version = metadata.get(b"base_version")
-    base_version: Optional[int] = None
-    if raw_version is not None:
-        try:
-            base_version = int(raw_version.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
-            base_version = None
-    raw_branch = metadata.get(b"base_branch")
-    base_branch: Optional[str] = None
-    if raw_branch is not None:
-        try:
-            decoded = raw_branch.decode("utf-8")
-            base_branch = decoded or None
-        except UnicodeDecodeError:
-            base_branch = None
-    return base_version, base_branch
-
-
-def _checkout_private_snapshot(table, version: Optional[int], branch: Optional[str]):
+def _checkout_private_snapshot(
+    table, version: Optional[int], branch: Optional[str], *, strict: bool = False
+):
     """Return a private table handle pinned to ``(version, branch)`` without
     mutating the caller's ``table`` handle.
     """
     if version is None:
         return table
+    if strict:
+        return table.branches.checkout(branch or "main", version)
     conn_uri = getattr(getattr(table, "_conn", None), "uri", "")
     if str(conn_uri).startswith("memory://"):
         return table
@@ -408,22 +441,31 @@ def _parse_checkpoint_version(state: dict, source: str) -> int:
     return version
 
 
+def _filter_uses_physical_row_ids(filter) -> bool:
+    """Whether a dataset filter references ``_rowid`` or ``_rowaddr``.
+
+    Such a filter may select different rows after compaction, so a saved
+    position would no longer point at the same samples.
+    """
+    return isinstance(filter, str) and bool(_PHYSICAL_ROW_ID_COLUMN.search(filter))
+
+
 def _is_compaction_only_version_advance(
     table, saved_version: int, current_version: int
 ) -> bool:
     """Return True if every version in (saved_version, current_version] on an
-    Embedded LanceTable is a non-data-mutating maintenance operation (compaction,
-    index creation, or fragment reservation).
+    Embedded, non-``memory://`` LanceTable is a non-data-mutating maintenance
+    operation (compaction, index creation, or fragment reservation).
+
+    Each version's operation is read with ``Table.version_transaction``. A
+    version with no recorded transaction, or one that cannot be read, counts
+    as a data change.
     """
     if not isinstance(table, LanceTable) or current_version <= saved_version:
         return False
-    conn_uri = getattr(getattr(table, "_conn", None), "uri", "")
-    if conn_uri.startswith("memory://"):
+    if _is_memory_table(table):
         return False
     try:
-        from lance._dataset.transaction import LanceOperation
-
-        lance_ds = table.to_lance()
         version_meta = {
             entry["version"]: entry.get("metadata") or {}
             for entry in table.list_versions()
@@ -433,17 +475,17 @@ def _is_compaction_only_version_advance(
 
     saved_rows = version_meta.get(saved_version, {}).get("total_rows")
     for version in range(saved_version + 1, current_version + 1):
-        try:
-            tx = lance_ds.read_transaction(version)
-        except Exception:
+        transaction = _version_transaction(table, version)
+        if transaction is None:
+            # No recorded (or readable) transaction: treat it as a data change.
             return False
-        op = tx.operation
+        operation = transaction.get("operation")
         cur_meta = version_meta.get(version, {})
-        if isinstance(op, (LanceOperation.Rewrite, LanceOperation.CreateIndex)):
+        if operation in _ROW_PRESERVING_MAINTENANCE_OPERATIONS:
             if saved_rows is not None and cur_meta.get("total_rows") != saved_rows:
                 return False
             continue
-        if type(op) is LanceOperation.BaseOperation:
+        if operation in _SUMMARY_PRESERVING_MAINTENANCE_OPERATIONS:
             prev_meta = version_meta.get(version - 1)
             if prev_meta is None:
                 return False
@@ -1292,7 +1334,11 @@ class StreamingDataset(IterableDataset):
     Parameters
     ----------
     table:
-        LanceDB table to stream from.
+        LanceDB table to stream from. Row-level plans on RTE tables read
+        one published base snapshot. Pending WAL writes become visible to a new
+        plan once they reach the base table. When ingest is active, ranks should
+        reuse the same persisted plan or build against the same explicit checkout.
+        To use an RTE table with spawned workers, use reopenable storage.
     num_splits:
         Number of fixed splits to partition the table into.  Must be divisible
         by ``world_size``.  When used with DataLoader workers it must also be
@@ -1434,6 +1480,13 @@ class StreamingDataset(IterableDataset):
         that satisfy the predicate are included in the permutation.  The filter
         is applied during permutation construction so split sizes reflect the
         filtered row count.
+    use_scalar_index:
+        Whether ``filter`` may be evaluated with scalar indexes.  ``None``
+        (the default) uses a scalar index on a filtered column when one is
+        available.  ``False`` evaluates the filter by scanning the column data
+        instead, which can be faster for filters that select a large share of
+        the table.  The selected rows are the same either way.  LanceDB
+        Enterprise tables do not support ``False`` yet and raise an error.
     transform:
         Optional callable applied to each ``pyarrow.RecordBatch`` before rows
         are yielded.  Receives one batch at a time and must return an iterable
@@ -1607,6 +1660,7 @@ class StreamingDataset(IterableDataset):
         max_shuffle_distance: Optional[int] = None,
         reshuffle_blocks_per_epoch: Optional[bool] = None,
         filter: Optional[str] = None,
+        use_scalar_index: Optional[bool] = None,
         transform: Optional[Callable] = None,
         transform_parallelism: Optional[int] = None,
         pack_sequences: Optional[int] = None,
@@ -1779,25 +1833,15 @@ class StreamingDataset(IterableDataset):
                     "pack_sequences requires columns to name exactly one "
                     "list-typed column of token ids"
                 )
-            field = (
-                table.search().select(columns).limit(1).output_schema().field(0)
-                if isinstance(columns, dict)
-                else table.schema.field(columns[0])
-            )
-            if not (
-                pa.types.is_list(field.type)
-                or pa.types.is_large_list(field.type)
-                or pa.types.is_fixed_size_list(field.type)
+            if block_size is not None or (
+                pinned_external_plan is not None and plan_base_version is None
             ):
-                raise ValueError(
-                    f"pack_sequences requires a list-typed token column; "
-                    f"{field.name} has type {field.type}"
+                field = (
+                    _resolve_output_schema(table, columns).field(0)
+                    if isinstance(columns, dict)
+                    else table.schema.field(columns[0])
                 )
-            if not pa.types.is_integer(field.type.value_type):
-                raise ValueError(
-                    "pack_sequences requires a token column with integer values; "
-                    f"{field.name} has value type {field.type.value_type}"
-                )
+                _validate_packing_field(field)
         elif blocks_per_epoch is not None:
             raise ValueError("blocks_per_epoch requires pack_sequences")
         if on_transform_error not in ("raise", "skip", "warn", "fill") and not callable(
@@ -1852,6 +1896,7 @@ class StreamingDataset(IterableDataset):
         self._shuffle_clump_size = shuffle_clump_size
         self._block_size = block_size
         self._filter = filter
+        self._use_scalar_index = use_scalar_index
         self._transform = transform
         self._transform_parallelism = transform_parallelism
         self._pack_sequences = pack_sequences
@@ -1946,6 +1991,7 @@ class StreamingDataset(IterableDataset):
         # this instance has never iterated have no entry.
         self._resume_positions: dict[int, int] = {}
 
+        base_only = False
         if pinned_external_plan is not None:
             self._perm_table = pinned_external_plan
             self._uses_split_strategy = False
@@ -1959,8 +2005,9 @@ class StreamingDataset(IterableDataset):
                 if plan_base_version is not None
                 else table.current_branch()
             )
+            base_only = plan_base_version is not None
             provenance_table = _checkout_private_snapshot(
-                table, self._table_version, self._table_branch
+                table, self._table_version, self._table_branch, strict=base_only
             )
             self._perm_fingerprint_cache: Optional[str] = plan_fingerprint
             self._plan_version: Optional[int] = plan_version
@@ -1997,12 +2044,8 @@ class StreamingDataset(IterableDataset):
             # An RTE write spec means some acknowledged writes only exist in
             # the MemWAL, not yet flushed into the base table that the native
             # scanner/take paths below read; a version pin can't see them, so
-            # reads here would silently omit them with no error.  1-phase
-            # already refuses this for the same reason (unflushed rows have
-            # no row id -- see PermutationBuilder); block_size mode has no
-            # row ids in its read path either, but reads positionally, so it
-            # fails differently (stale values, not a missing-row-id error)
-            # and needs its own explicit check.
+            # block reads here could omit them. The row-level permutation
+            # path explicitly reads a published base snapshot.
             if table.get_rte_spec() is not None:
                 raise ValueError(
                     "block_size does not yet support a table with an RTE "
@@ -2033,8 +2076,15 @@ class StreamingDataset(IterableDataset):
             pinned_for_setup = self._open_pinned_table()
             # An ordered take needs explicit output names to hide its internal
             # ordering column. Resolve the default projection once per dataset.
-            self._all_columns = (
-                pinned_for_setup.schema.names if columns is None else None
+            setup_schema = pinned_for_setup.schema
+            self._all_columns = setup_schema.names if columns is None else None
+            # Unfiltered blocks of an Embedded table without blob columns skip the
+            # sync query builder's per-call preparation (see _read_block). Blob
+            # columns need that preparation, so those tables keep the builder.
+            self._native_block_scan = (
+                filter is None
+                and isinstance(pinned_for_setup, LanceTable)
+                and not schema_has_blob_field(setup_schema)
             )
             self._live_offsets: Optional[np.ndarray] = None
             if filter is None:
@@ -2109,6 +2159,8 @@ class StreamingDataset(IterableDataset):
             builder = permutation_builder(table)
             if filter is not None:
                 builder = builder.filter(filter)
+            if use_scalar_index is not None:
+                builder = builder.use_scalar_index(use_scalar_index)
             if split_strategy is not None:
                 # Escape hatch: lets any PermutationBuilder split strategy drive
                 # this dataset without a bespoke parameter for each strategy.
@@ -2169,6 +2221,7 @@ class StreamingDataset(IterableDataset):
             pinned_plan_version, pinned_plan_branch = _extract_plan_base_pin(
                 self._perm_table
             )
+            base_only = pinned_plan_version is not None
             if pinned_plan_version is not None:
                 self._table_version = pinned_plan_version
                 self._table_branch = pinned_plan_branch
@@ -2176,7 +2229,7 @@ class StreamingDataset(IterableDataset):
                 self._table_version = pre_plan_version
                 self._table_branch = pre_plan_branch
             provenance_table = _checkout_private_snapshot(
-                table, self._table_version, self._table_branch
+                table, self._table_version, self._table_branch, strict=base_only
             )
             self._perm_fingerprint_cache: Optional[str] = None
             self._plan_version = plan_version
@@ -2184,26 +2237,34 @@ class StreamingDataset(IterableDataset):
             self._plan_base_version = None
             self._plan_base_branch = None
 
-        # Derive backend/source identity from the caller's original table (so
-        # private memory:// snapshot copies don't mint fresh connection IDs or
-        # timestamps), while reading version, branch, generation, and output
-        # schema from the pinned snapshot handle on non-memory backends.
-        is_memory_table = str(
-            getattr(getattr(table, "_conn", None), "uri", "")
-        ).startswith("memory://")
+        # Keep the original connection identity and use the selected snapshot
+        # for generation and projected schema.
+        # Block reads can reconstruct a memory table from Arrow, which gives
+        # that copy a new generation. Use the original handle for that mode.
+        generation_table = provenance_table
+        if (
+            not base_only
+            and isinstance(table, LanceTable)
+            and table._conn.uri.startswith("memory://")
+        ):
+            generation_table = table
         self._table_uri_fingerprint, self._table_generation = _compute_table_identity(
-            table,
-            self._table_version,
-            generation_table=table if is_memory_table else provenance_table,
+            table, self._table_version, generation_table=generation_table
         )
+        self._output_schema_fingerprint: Optional[str] = None
         try:
-            self._output_schema_fingerprint: Optional[str] = _schema_fingerprint(
-                _resolve_output_schema(provenance_table, self._columns)
+            output_schema = _resolve_output_schema(
+                provenance_table, self._columns, base_only=base_only
             )
+            fingerprint = _schema_fingerprint(output_schema)
         except Exception:
-            # Defer invalid-column errors to iteration or checkpointing so
-            # construction preserves existing lazy-validation behavior.
-            self._output_schema_fingerprint = None
+            if base_only and pack_sequences is not None:
+                raise
+            # Defer invalid-column errors to iteration or checkpointing.
+        else:
+            if base_only and pack_sequences is not None:
+                _validate_packing_field(output_schema.field(0))
+            self._output_schema_fingerprint = fingerprint
 
         if self._blocks_per_epoch == "auto":
             self._blocks_per_epoch = self._estimate_blocks_per_epoch()
@@ -2287,8 +2348,14 @@ class StreamingDataset(IterableDataset):
     def _pinned_lance_dataset(self, pinned_table):
         """Native pylance handle for ``pinned_table``, if it's an on-disk table.
 
-        ``to_lance()`` raises ``NotImplementedError`` on ``RemoteTable``, and
-        -- for a different reason -- also fails on a reopened ``memory://``
+        Only filtered block reads use it, for pylance's ordered ``take()``;
+        unfiltered blocks of an Embedded table read through the table's own
+        ordered scan instead (see ``_read_block``).
+
+        ``to_lance()`` raises ``NotImplementedError`` on ``RemoteTable`` and
+        ``ImportError`` when the optional pylance package is not installed;
+        both fall back to the query builder. It also fails,
+        for a different reason, on a reopened ``memory://``
         table: ``_open_pinned_table`` rebuilds it as an isolated store (see
         its docstring), which pylance's raw ``lance.dataset()`` open (what
         ``to_lance()`` uses) cannot resolve; only the table's own connection
@@ -2311,7 +2378,7 @@ class StreamingDataset(IterableDataset):
             else:
                 try:
                     self._pinned_lance_ds_cache = pinned_table.to_lance()
-                except NotImplementedError:
+                except (NotImplementedError, ImportError):
                     self._pinned_lance_ds_cache = None
         return self._pinned_lance_ds_cache
 
@@ -2324,14 +2391,10 @@ class StreamingDataset(IterableDataset):
         exactly its live rows. Goes through the table's own query builder
         rather than pylance, so this also works against a remote table.
         """
-        live_offsets = (
-            pinned_table.search()
-            .where(self._filter)
-            .select(["_rowoffset"])
-            .to_arrow()
-            .column("_rowoffset")
-            .to_numpy()
-        )
+        query = pinned_table.search().where(self._filter).select(["_rowoffset"])
+        if self._use_scalar_index is not None:
+            query = query.use_scalar_index(self._use_scalar_index)
+        live_offsets = query.to_arrow().column("_rowoffset").to_numpy()
         # Block and row semantics assume ascending order, which scan
         # execution order doesn't guarantee.
         if live_offsets.size and not np.all(live_offsets[:-1] <= live_offsets[1:]):
@@ -2345,23 +2408,39 @@ class StreamingDataset(IterableDataset):
         columns: Optional[list[str] | dict[str, str]],
     ) -> pa.Table:
         """Read one 2-phase block slice's live rows, in natural (ascending) order."""
-        lance_ds = self._pinned_lance_dataset(pinned_table)
         block_start = block.block_id * self._block_size
         row_start = block_start + block.start
         row_end = block_start + block.stop
         if self._filter is None:
-            if lance_ds is not None:
-                # Local table: pylance's positional range scan returns rows in
-                # storage order and is much faster than a take.
-                return lance_ds.scanner(
-                    offset=row_start, limit=row_end - row_start, columns=columns
-                ).to_table()
-            # Remote offset/limit pages don't guarantee a consistent row order
-            # across requests, so independent pages can overlap or skip rows;
-            # explicit offsets name exactly this block's rows.
+            if isinstance(pinned_table, LanceTable) and row_start <= _U32_MAX:
+                # Embedded table: an ordered offset/limit scan of the pinned
+                # version. Lance pushes the range down to a metadata-pruned scan
+                # of only this block's rows, in storage order, which is the
+                # _rowoffset order the block plan counts in. use_rte(False) reads
+                # the base table, which is all a version pin can see (block mode
+                # rejects RTE tables up front anyway).
+                if self._native_block_scan:
+                    return self._read_block_native(
+                        pinned_table, columns, row_start, row_end - row_start
+                    )
+                query = (
+                    pinned_table.search()
+                    .offset(row_start)
+                    .limit(row_end - row_start)
+                    .scan_in_order(True)
+                    .use_rte(False)
+                )
+                if columns is not None:
+                    query = query.select(columns)
+                return query.to_arrow()
+            # Enterprise offset/limit pages don't guarantee a consistent row
+            # order across requests, so independent pages can overlap or skip
+            # rows; explicit offsets name exactly this block's rows. Embedded
+            # offsets beyond the query builder's u32 bound take this path too.
             offsets = np.arange(row_start, row_end, dtype=np.int64)
         else:
             offsets = self._live_offsets[row_start:row_end]
+            lance_ds = self._pinned_lance_dataset(pinned_table)
             if lance_ds is not None:
                 # Local table: pylance's native take() preserves the requested
                 # offset order already, so no sort-and-rebuild pass is needed.
@@ -2372,6 +2451,33 @@ class StreamingDataset(IterableDataset):
             .select(self._all_columns if columns is None else columns)
             .to_arrow()
         )
+
+    @staticmethod
+    def _read_block_native(
+        pinned_table: LanceTable,
+        columns: Optional[list[str] | dict[str, str]],
+        offset: int,
+        limit: int,
+    ) -> pa.Table:
+        """Read one unfiltered block of a blob-free Embedded table.
+
+        Runs the same ordered offset/limit scan as ``search().to_arrow()`` but
+        builds the native query directly. The sync builder spends roughly
+        0.1-0.15 ms per call on preparation a block read doesn't need (reading
+        the schema to look for blob columns, validating and translating its own
+        query object, finalising blob output), which is 10-15% of a 512-row
+        block. The table was checked for blob columns once at construction, so
+        that work can be skipped. Each block starts from a fresh native query
+        rather than reusing one, because query objects are mutable and block
+        reads run concurrently on the prefetch threads.
+        """
+        query = pinned_table._table.query()
+        if columns is not None:
+            query = query.select(columns)
+        query = query.scan_in_order(True).use_rte(False).offset(offset).limit(limit)
+        # No blob columns, so there is no blob row id to add.
+        query._blob_row_id_prepared = True
+        return query._execute_eager_sync()
 
     def _shuffled_block_order(self) -> list[int]:
         """The epoch's block permutation, derived only from scalar config."""
@@ -3438,7 +3544,9 @@ class StreamingDataset(IterableDataset):
         if self._connection_factory is not None:
             table_state = None
         else:
-            table_state = _table_to_pickle_state(self._table)
+            table_state = _table_to_pickle_state(
+                self._table, permutation_table=self._perm_table
+            )
         state["_table"] = table_state
 
         base_is_memory = table_state is not None and table_state.get("kind") == "memory"
@@ -3513,6 +3621,7 @@ class StreamingDataset(IterableDataset):
         self._plan_branch = getattr(self, "_plan_branch", None)
         self._plan_base_version = getattr(self, "_plan_base_version", None)
         self._plan_base_branch = getattr(self, "_plan_base_branch", None)
+        self._use_scalar_index = getattr(self, "_use_scalar_index", None)
         self._consumer_iterator_lock = threading.Lock()
         self._metrics_callback = getattr(self, "_metrics_callback", None)
         self._metrics_history_size = getattr(
@@ -3725,13 +3834,33 @@ class StreamingDataset(IterableDataset):
 
     def _ensure_output_schema_fingerprint(self) -> str:
         if self._output_schema_fingerprint is None:
+            base_version, _ = _extract_plan_base_pin(self._perm_table)
+            base_only = base_version is not None
             provenance_table = _checkout_private_snapshot(
-                self._table, self._table_version, self._table_branch
+                self._table, self._table_version, self._table_branch, strict=base_only
             )
             self._output_schema_fingerprint = _schema_fingerprint(
-                _resolve_output_schema(provenance_table, self._columns)
+                _resolve_output_schema(
+                    provenance_table, self._columns, base_only=base_only
+                )
             )
         return self._output_schema_fingerprint
+
+    def _timestamp_generation(self, version: Optional[int]) -> Optional[str]:
+        """Return the ``ts:`` generation of ``version`` on this dataset's table.
+
+        ``None`` selects the pinned snapshot, read on its own branch.
+        """
+        if version is not None:
+            return _timestamp_generation_for_version(self._table, version)
+        base_version, _ = _extract_plan_base_pin(self._perm_table)
+        snapshot = _checkout_private_snapshot(
+            self._table,
+            self._table_version,
+            self._table_branch,
+            strict=base_version is not None,
+        )
+        return _timestamp_generation_for_version(snapshot, self._table_version)
 
     def _checkpoint_provenance(self) -> dict:
         """Versioned provenance metadata binding a checkpoint to its dataset."""
@@ -3819,6 +3948,10 @@ class StreamingDataset(IterableDataset):
                     and self._plan_mode == "default"
                     and isinstance(saved_val, int)
                     and not isinstance(saved_val, bool)
+                    # Whether the table uses stable row ids is not readable
+                    # through the table API, so a filter on physical row ids
+                    # always blocks a resume across compaction.
+                    and not _filter_uses_physical_row_ids(self._filter)
                     and _is_compaction_only_version_advance(
                         self._table, saved_val, cur_val
                     )
@@ -3835,6 +3968,18 @@ class StreamingDataset(IterableDataset):
                     if compaction_advanced
                     else cur_val
                 )
+                if (
+                    isinstance(saved_val, str)
+                    and saved_val.startswith("ts:")
+                    and isinstance(expected_gen, str)
+                    and expected_gen.startswith("tx:")
+                ):
+                    # Checkpoints saved before transaction-based generations
+                    # (or where they were unavailable) carry commit-time
+                    # tokens; compare those in the same form.
+                    expected_gen = self._timestamp_generation(
+                        state["table_version"] if compaction_advanced else None
+                    )
                 if require_identity and (saved_val is None or expected_gen is None):
                     raise ValueError(
                         "table_generation is unavailable; cannot verify "
@@ -4030,7 +4175,9 @@ class StreamingDataset(IterableDataset):
         non-data-mutating maintenance versions (such as ``table.optimize()``
         compaction or index creation) are accepted while data mutations
         (``add``, ``delete``, ``update``, ``overwrite``, or older checkouts)
-        are rejected.
+        are rejected. Maintenance versions are also rejected when ``filter``
+        references ``_rowid`` or ``_rowaddr``, because compaction can
+        renumber them.
 
         Legacy v1 checkpoints (saved without ``checkpoint_version``) remain
         backward-compatible: fields present in the legacy dict are validated,

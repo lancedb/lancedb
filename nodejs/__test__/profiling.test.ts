@@ -7,6 +7,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Connection, type FunctionProfileKind, connect } from "../lancedb";
+import { decodeFunctionProfile } from "../lancedb/profiling";
 
 type Response = { body: unknown; status?: number };
 
@@ -330,5 +331,66 @@ describe("Function worker profiles", () => {
         ).rejects.toThrow("poll interval");
       },
     );
+  });
+
+  it("normalizes omitted nullable FunctionProfile fields to null", () => {
+    const base = {
+      ["profile_id"]: "profile-1",
+      ["job_id"]: "job-1",
+      ["worker_id"]: "worker-1",
+      ["execution_epoch"]: 3,
+      ["session_slot"]: 0,
+      kind: "cpu",
+      ["duration_seconds"]: 2,
+      status: "pending",
+      ["requested_at_millis"]: 1000,
+      ["deadline_at_millis"]: 46000,
+      ["expires_at_millis"]: 3601000,
+    };
+
+    const omitted = decodeFunctionProfile(JSON.stringify(base));
+    expect(omitted.completedAtMillis).toBeNull();
+    expect(omitted.completedAtMillis === null).toBe(true);
+    expect(omitted.error).toBeNull();
+    expect(omitted.error === null).toBe(true);
+    expect(omitted.artifactId).toBeNull();
+    expect(omitted.artifactId === null).toBe(true);
+
+    const explicitNull = decodeFunctionProfile(
+      JSON.stringify({
+        ...base,
+        ["completed_at_millis"]: null,
+        error: null,
+        ["artifact_id"]: null,
+      }),
+    );
+    expect(explicitNull.completedAtMillis === null).toBe(true);
+    expect(explicitNull.error === null).toBe(true);
+    expect(explicitNull.artifactId === null).toBe(true);
+
+    const populated = decodeFunctionProfile(
+      JSON.stringify({
+        ...base,
+        status: "complete",
+        ["completed_at_millis"]: 12345,
+        error: "gpu_unavailable",
+        ["artifact_id"]: "artifact-1",
+      }),
+    );
+    expect(populated.completedAtMillis).toBe(12345);
+    expect(populated.error).toBe("gpu_unavailable");
+    expect(populated.artifactId).toBe("artifact-1");
+
+    const falsy = decodeFunctionProfile(
+      JSON.stringify({
+        ...base,
+        ["completed_at_millis"]: 0,
+        error: "",
+        ["artifact_id"]: "",
+      }),
+    );
+    expect(falsy.completedAtMillis).toBe(0);
+    expect(falsy.error).toBe("");
+    expect(falsy.artifactId).toBe("");
   });
 });

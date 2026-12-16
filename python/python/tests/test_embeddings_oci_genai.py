@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import lancedb
+import numpy as np
 import pytest
 from lancedb.embeddings import OCIGenAIEmbeddings, get_registry
 from lancedb.embeddings.oci_genai import EMBEDDING_BATCH_SIZE, OCIGenAIServiceError
@@ -36,7 +37,8 @@ class FakeServiceError(Exception):
 def _fake_embed_text(details):
     # Deterministic embeddings: first component encodes len(text) so ordering
     # and nearest-neighbour behaviour can be asserted.
-    embeddings = [[float(len(text))] + [0.0] * (DIMS - 1) for text in details.inputs]
+    dims = getattr(details, "output_dimensions", None) or DIMS
+    embeddings = [[float(len(text))] + [0.0] * (dims - 1) for text in details.inputs]
     return SimpleNamespace(data=SimpleNamespace(embeddings=embeddings))
 
 
@@ -188,6 +190,14 @@ def test_oci_genai_rejects_invalid_config():
         _create(auth_type="PASSWORD")
     with pytest.raises(ValidationError, match="truncate"):
         _create(truncate="MIDDLE")
+    with pytest.raises(ValidationError, match="output_dimensions"):
+        _create(output_dimensions=0)
+    with pytest.raises(ValidationError, match="output_dimensions"):
+        _create(output_dimensions=-8)
+    with pytest.raises(ValidationError, match="output_dimensions"):
+        _create(output_dimensions=True)
+    with pytest.raises(ValidationError, match="output_dimensions"):
+        _create(output_dimensions=False)
 
 
 def test_oci_genai_compartment_id_required(fake_oci, monkeypatch):
@@ -291,9 +301,111 @@ def test_oci_genai_output_dimensions(fake_oci):
     assert func.ndims() == 512
     assert _embed_requests(fake_oci) == []  # no probe request needed
 
-    func.compute_source_embeddings(["hello"])
-    (details,) = _embed_requests(fake_oci)
-    assert details.output_dimensions == 512
+    embeddings = func.compute_source_embeddings(["hello"])
+    query_embeddings = func.compute_query_embeddings("hello")
+    source, query = _embed_requests(fake_oci)
+    assert source.output_dimensions == 512
+    assert query.output_dimensions == 512
+    assert len(embeddings[0]) == 512
+    assert len(query_embeddings[0]) == 512
+
+
+def test_oci_genai_rejects_mismatched_output_dimensions_source(fake_oci):
+    response = SimpleNamespace(
+        data=SimpleNamespace(embeddings=[[1.0] * 512, [1.0] * DIMS])
+    )
+    _client(fake_oci).embed_text.side_effect = [response]
+    func = _create(output_dimensions=512)
+    with pytest.raises(
+        ValueError,
+        match=f"index 2.*{DIMS} dimensions, expected 512",
+    ):
+        func.compute_source_embeddings(["first", "", "last"])
+    requests = _embed_requests(fake_oci)
+    assert len(requests) == 1
+    assert requests[0].input_type == "SEARCH_DOCUMENT"
+    assert requests[0].output_dimensions == 512
+
+
+def test_oci_genai_rejects_mismatched_output_dimensions_query(fake_oci):
+    response = SimpleNamespace(data=SimpleNamespace(embeddings=[[1.0] * DIMS]))
+    _client(fake_oci).embed_text.side_effect = [response]
+    func = _create(output_dimensions=512)
+    with pytest.raises(
+        ValueError,
+        match=f"index 0.*{DIMS} dimensions, expected 512",
+    ):
+        func.compute_query_embeddings("hello")
+    requests = _embed_requests(fake_oci)
+    assert len(requests) == 1
+    assert requests[0].input_type == "SEARCH_QUERY"
+    assert requests[0].output_dimensions == 512
+
+
+def test_oci_genai_rejects_mismatched_cached_ndims(fake_oci):
+    func = _create()
+    assert func.ndims() == DIMS
+    _client(fake_oci).embed_text.side_effect = [
+        SimpleNamespace(data=SimpleNamespace(embeddings=[[1.0] * (DIMS + 1)]))
+    ]
+    with pytest.raises(
+        ValueError,
+        match=f"index 0.*{DIMS + 1} dimensions, expected {DIMS}",
+    ):
+        func.compute_query_embeddings("hello")
+    assert len(_embed_requests(fake_oci)) == 2
+
+
+def test_oci_genai_unconfigured_validates_without_extra_probe(fake_oci):
+    func = _create()
+    _client(fake_oci).embed_text.side_effect = [
+        SimpleNamespace(
+            data=SimpleNamespace(embeddings=[[1.0] * DIMS, [1.0] * (DIMS + 1)])
+        )
+    ]
+    with pytest.raises(
+        ValueError,
+        match=f"index 1.*{DIMS + 1} dimensions, expected {DIMS}",
+    ):
+        func.compute_source_embeddings(["first", "second"])
+    assert len(_embed_requests(fake_oci)) == 1
+    assert "_resolved_ndims" not in func.__dict__
+
+
+@pytest.mark.parametrize(
+    "bad_embedding",
+    [
+        [[1.0, 2.0, 3.0]],
+        {"a": 1.0},
+        {1.0, 2.0},
+        np.array([[1.0, 2.0]]),
+        np.array(1.0),
+        np.array([1, 2], dtype="timedelta64[D]"),
+        [np.timedelta64(1, "D")],
+        [True, False],
+        ["bad"],
+    ],
+)
+def test_oci_genai_rejects_malformed_embeddings_without_poisoning_cache(
+    fake_oci, bad_embedding
+):
+    bad_response = SimpleNamespace(data=SimpleNamespace(embeddings=[bad_embedding]))
+    valid_response = SimpleNamespace(data=SimpleNamespace(embeddings=[[1.0, 2.0]]))
+
+    probe_func = _create()
+    _client(fake_oci).embed_text.side_effect = [bad_response, valid_response]
+    with pytest.raises(ValueError, match="invalid embedding"):
+        probe_func.ndims()
+    assert "_resolved_ndims" not in probe_func.__dict__
+    assert probe_func.ndims() == 2
+
+    query_func = _create()
+    _client(fake_oci).embed_text.side_effect = [bad_response, valid_response]
+    with pytest.raises(ValueError, match="invalid embedding"):
+        query_func.compute_query_embeddings("hello")
+    assert "_resolved_ndims" not in query_func.__dict__
+    assert query_func.compute_source_embeddings(["hello"]) == [[1.0, 2.0]]
+    assert query_func.ndims() == 2
 
 
 @patch("time.sleep")

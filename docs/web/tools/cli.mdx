@@ -239,8 +239,9 @@ lancedb --profile production --file queries.sql
 
 Quoted strings and comments in SQL files are preserved when statements are
 split. The last statement doesn't need a trailing semicolon. A backslash command,
-such as `\dt`, ends at the end of its line. `--command` and `--file` are
-mutually exclusive.
+such as `\dt`, ends at the end of its line. `\q` or `\quit` stops the script,
+so the statements after it don't run. `--command` and `--file` are mutually
+exclusive.
 
 When standard input isn't a terminal, the CLI runs it the same way as a file,
 without opening the shell. Use `--file -` to read standard input explicitly:

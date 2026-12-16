@@ -27,6 +27,28 @@ impl std::fmt::Debug for Session {
     }
 }
 
+fn parse_cache_size(size: BigInt, name: &str) -> napi::Result<usize> {
+    let (negative, value, lossless) = size.get_u64();
+    if negative {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("{name} cannot be negative"),
+        ));
+    }
+    if !lossless {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("{name} is too large to fit in a 64-bit unsigned integer"),
+        ));
+    }
+    usize::try_from(value).map_err(|_| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("{name} exceeds platform usize maximum"),
+        )
+    })
+}
+
 #[napi]
 impl Session {
     /// Create a new session with custom cache sizes.
@@ -46,11 +68,13 @@ impl Session {
         metadata_cache_size_bytes: Option<BigInt>,
     ) -> napi::Result<Self> {
         let index_cache_size = index_cache_size_bytes
-            .map(|size| size.get_u64().1 as usize)
+            .map(|size| parse_cache_size(size, "indexCacheSizeBytes"))
+            .transpose()?
             .unwrap_or(6 * 1024 * 1024 * 1024); // 6GB default
 
         let metadata_cache_size = metadata_cache_size_bytes
-            .map(|size| size.get_u64().1 as usize)
+            .map(|size| parse_cache_size(size, "metadataCacheSizeBytes"))
+            .transpose()?
             .unwrap_or(1024 * 1024 * 1024); // 1GB default
 
         let session = LanceSession::new(

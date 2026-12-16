@@ -411,6 +411,47 @@ def test_local_images_still_work_when_downloads_disabled(
 
 @pytest.mark.parametrize("cls", [OpenClipEmbeddings, SigLipEmbeddings])
 @pytest.mark.parametrize(
+    ("filename", "as_uri"),
+    [
+        ("test image.png", True),
+        ("image #1.png", False),
+        pytest.param(
+            "image?query=1.png",
+            False,
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="'?' is not valid in Windows filenames"
+            ),
+        ),
+        pytest.param(
+            "image #1?query=1.png",
+            False,
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="'?' is not valid in Windows filenames"
+            ),
+        ),
+        pytest.param(
+            "image #1?query=1.png",
+            True,
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="'?' is not valid in Windows filenames"
+            ),
+        ),
+    ],
+)
+def test_image_paths_and_file_uris_preserve_special_characters(
+    cls, filename, as_uri, image_bytes, tmp_path
+):
+    provider = cls.model_construct(allow_image_downloads=False)
+    image_path = tmp_path / filename
+    image_path.write_bytes(image_bytes)
+    source = image_path.as_uri() if as_uri else str(image_path)
+
+    with provider._to_pil(source) as image:
+        assert image.size == (4, 4)
+
+
+@pytest.mark.parametrize("cls", [OpenClipEmbeddings, SigLipEmbeddings])
+@pytest.mark.parametrize(
     "path", [r"C:\images\photo #1%.png", "D:/images/photo #1%.png", r"C:photo.png"]
 )
 @pytest.mark.parametrize("allow_image_downloads", [True, False])
@@ -529,3 +570,28 @@ def test_colpali_retries_transient_download_failures(
     ]
     assert requests == [path, path]
     sleep.assert_called_once()
+
+
+@pytest.mark.parametrize("download", [False, True])
+def test_colpali_detaches_images_from_owned_streams(image_bytes, monkeypatch, download):
+    Image = pytest.importorskip("PIL.Image")
+    provider = ColPaliEmbeddings.model_construct()
+    monkeypatch.setattr(
+        ColPaliEmbeddings, "_fetch_image_url", lambda self, url: image_bytes
+    )
+    streams = []
+    original_open = Image.open
+
+    def record(stream):
+        streams.append(stream)
+        return original_open(stream)
+
+    monkeypatch.setattr(Image, "open", record)
+    source = "https://example.com/image.png" if download else image_bytes
+    with Image.new("RGB", (1, 1)) as supplied:
+        prepared, existing = provider._prepare_images([source, supplied])
+        with prepared:
+            assert streams[0].closed
+            assert prepared.getpixel((0, 0)) == (255, 0, 0)
+        assert existing is supplied
+        assert supplied.getpixel((0, 0)) == (0, 0, 0)

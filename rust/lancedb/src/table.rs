@@ -18,12 +18,14 @@ pub use lance::dataset::ColumnAlteration;
 pub use lance::dataset::NewColumnTransform;
 pub use lance::dataset::ReadParams;
 pub use lance::dataset::Version;
+pub use lance::dataset::VersionTransaction;
 use lance::dataset::WriteMode;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::cleanup::RemovalStats;
 pub use lance::dataset::mem_wal::MemIndexRegistry;
 /// The traits a memtable index plugin implements; see [`MemIndexRegistry`].
 pub use lance::dataset::mem_wal::index as mem_index;
+pub use lance::dataset::transaction::Transaction;
 use lance::dataset::{InsertBuilder, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance::index::scalar::load_segment_params;
@@ -100,9 +102,11 @@ mod prewarm;
 pub use prewarm::{PrewarmDataOptions, PrewarmDataPlan, PrewarmDataResult, PrewarmPruningSummary};
 pub(crate) mod primary_key;
 pub mod query;
+pub(crate) mod read_params;
 pub mod refresh;
 pub mod rte_stats;
 pub mod schema_evolution;
+mod tags;
 pub mod update;
 pub mod write_progress;
 use crate::index::waiter::wait_for_index;
@@ -145,6 +149,7 @@ pub use schema_evolution::{
 pub use staged_write::StagedWriteId;
 pub use staged_write::{StagedAddBuilder, StagedWrite};
 pub use stats::{FragmentStatistics, FragmentSummaryStats, TableStatistics};
+pub use tags::{NativeTags, Tags};
 pub use update::{UpdateBuilder, UpdateResult};
 
 /// Walk a boxed error chain to find the innermost `NamespaceError`.
@@ -339,24 +344,6 @@ impl<'a> From<&'a Expr> for Predicate<'a> {
     fn from(e: &'a Expr) -> Self {
         Predicate::Expr(e)
     }
-}
-
-#[async_trait]
-pub trait Tags: Send + Sync {
-    /// List the tags of the table.
-    async fn list(&self) -> Result<HashMap<String, TagContents>>;
-
-    /// Get the version of the table referenced by a tag.
-    async fn get_version(&self, tag: &str) -> Result<u64>;
-
-    /// Create a new tag for the given version of the table.
-    async fn create(&mut self, tag: &str, version: u64) -> Result<()>;
-
-    /// Delete a tag from the table.
-    async fn delete(&mut self, tag: &str) -> Result<()>;
-
-    /// Update an existing tag to point to a new version of the table.
-    async fn update(&mut self, tag: &str, version: u64) -> Result<()>;
 }
 
 pub use self::merge::MergeResult;
@@ -1106,6 +1093,17 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
             message: "computed output groups are not supported on this table type".into(),
         })
     }
+    /// Add several kinds of columns in one commit.
+    async fn add_mixed_columns(
+        &self,
+        _columns: add_columns::MixedColumns,
+    ) -> Result<AddColumnsResult> {
+        Err(Error::NotSupported {
+            message: "this table type cannot add several kinds of columns in one \
+                      add_columns call; add each kind in its own call"
+                .into(),
+        })
+    }
     /// Declare one immutable registered-Function binding.
     async fn add_function_columns(
         &self,
@@ -1250,6 +1248,18 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     ) -> Result<TableDelta> {
         Err(Error::NotSupported {
             message: "table.delta is only supported on LanceDB Embedded tables".into(),
+        })
+    }
+    /// Read the transaction that produced one persisted version on this
+    /// table's current branch.
+    ///
+    /// The default implementation returns [`Error::NotSupported`]; table types
+    /// without a local Lance dataset, such as remote tables, cannot read
+    /// transaction files.
+    async fn version_transaction(&self, _version: u64) -> Result<VersionTransaction> {
+        Err(Error::NotSupported {
+            message: "table.version_transaction is only supported on LanceDB Embedded tables"
+                .into(),
         })
     }
     /// Return a new table handle pinned to the exact revision currently visible.
@@ -1690,6 +1700,53 @@ impl Table {
         self.inner.count_rows(filter).await
     }
 
+    /// Count published base rows for a reader that works against one snapshot.
+    ///
+    /// `use_scalar_index` applies to the filter of an Embedded count the same
+    /// way [`crate::query::QueryBase::use_scalar_index`] applies to a scan.
+    pub(crate) async fn count_base_rows(
+        &self,
+        filter: Option<String>,
+        use_scalar_index: Option<bool>,
+    ) -> Result<usize> {
+        // Embedded already counts base fragments. Enterprise must explicitly
+        // bypass the WAL on the count endpoint, as on the accompanying scan.
+        #[cfg(feature = "remote")]
+        {
+            use crate::remote::table::RemoteTable;
+
+            if let Some(table) = self.inner.as_any().downcast_ref::<RemoteTable>() {
+                return table
+                    .count_rows_with_rte(filter.map(Filter::Sql), Some(false))
+                    .await;
+            }
+            #[cfg(test)]
+            if let Some(table) = self
+                .inner
+                .as_any()
+                .downcast_ref::<RemoteTable<crate::remote::client::test_utils::MockSender>>()
+            {
+                return table
+                    .count_rows_with_rte(filter.map(Filter::Sql), Some(false))
+                    .await;
+            }
+        }
+        if let (Some(filter), Some(enabled), Some(native)) =
+            (&filter, use_scalar_index, self.as_native())
+        {
+            let filter = crate::expr::canonicalize_sql_predicate(filter)?;
+            let dataset = native.dataset.get().await?;
+            let mut scanner = dataset.scan();
+            scanner
+                .filter(&filter)?
+                .use_scalar_index(enabled)
+                .project::<String>(&[])?
+                .with_row_id();
+            return Ok(scanner.count_rows().await? as usize);
+        }
+        self.count_rows(filter).await
+    }
+
     /// Names of the row-addressable blob v1 and v2 columns, in declaration order.
     ///
     /// Blobs nested in structs use dotted paths (e.g. `info.blob`). Blobs
@@ -1949,6 +2006,16 @@ impl Table {
     ///
     /// * `data` data to be added to the Table
     /// * `options` options to control how data is added
+    ///
+    /// # Cancellation
+    ///
+    /// If you drop the future returned by `execute()` before it completes,
+    /// the outcome of the write is unknown. An in-flight commit can still
+    /// succeed after you read an unchanged table version. `Table::add` has
+    /// no idempotency key, so retrying an append can duplicate rows.
+    ///
+    /// For staged writes, see [`Table::begin_write`] and the retry guidance
+    /// in [`StagedWrite::commit`].
     pub fn add<T: Scannable + 'static>(&self, data: T) -> AddDataBuilder {
         AddDataBuilder::new(
             self.inner.clone(),
@@ -3324,6 +3391,32 @@ impl Table {
         self.inner.delta(from_version.into(), to_version).await
     }
 
+    /// Read the transaction that produced `version` on this table's current
+    /// branch, together with that version's commit time.
+    ///
+    /// Only `version`'s own manifest and transaction are read. Unlike
+    /// [`Self::delta`], no earlier version has to exist, so this works for
+    /// version 1 and after [`OptimizeAction::Prune`] has removed the versions
+    /// before `version`. The lookup does not depend on, or change,
+    /// the version this handle has checked out.
+    ///
+    /// [`VersionTransaction::transaction`] is `None` when the version recorded
+    /// no transaction. Version 0 and versions that do not exist on the current
+    /// branch (including cleaned-up versions) return [`Error::InvalidInput`].
+    /// LanceDB Enterprise tables return [`Error::NotSupported`].
+    ///
+    /// ```no_run
+    /// # async fn example(table: &lancedb::Table) -> Result<(), Box<dyn std::error::Error>> {
+    /// let record = table.version_transaction(table.version().await?).await?;
+    /// let committed_at = record.timestamp;
+    /// let operation = record.transaction.as_ref().map(|t| t.operation.name());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn version_transaction(&self, version: u64) -> Result<VersionTransaction> {
+        self.inner.version_transaction(version).await
+    }
+
     /// Return a new table handle pinned to the exact revision currently visible.
     ///
     /// This is used when asynchronous preparation must remain consistent with
@@ -3838,40 +3931,6 @@ impl Table {
     /// statistics for the latest version of the selected branch.
     pub async fn stats(&self) -> Result<TableStatistics> {
         self.inner.stats().await
-    }
-}
-
-pub struct NativeTags {
-    dataset: dataset::DatasetConsistencyWrapper,
-}
-#[async_trait]
-impl Tags for NativeTags {
-    async fn list(&self) -> Result<HashMap<String, TagContents>> {
-        let dataset = self.dataset.get().await?;
-        Ok(dataset.tags().list().await?)
-    }
-
-    async fn get_version(&self, tag: &str) -> Result<u64> {
-        let dataset = self.dataset.get().await?;
-        Ok(dataset.tags().get_version(tag).await?)
-    }
-
-    async fn create(&mut self, tag: &str, version: u64) -> Result<()> {
-        let dataset = self.dataset.get().await?;
-        dataset.tags().create(tag, version).await?;
-        Ok(())
-    }
-
-    async fn delete(&mut self, tag: &str) -> Result<()> {
-        let dataset = self.dataset.get().await?;
-        dataset.tags().delete(tag).await?;
-        Ok(())
-    }
-
-    async fn update(&mut self, tag: &str, version: u64) -> Result<()> {
-        let dataset = self.dataset.get().await?;
-        dataset.tags().update(tag, version).await?;
-        Ok(())
     }
 }
 
@@ -4593,7 +4652,7 @@ impl NativeTable {
 
         // Set the session in read params
         if let Some(sess) = session {
-            params.session(sess);
+            read_params::apply_session_to_read_params(&mut params, sess);
         }
 
         // patch the params if we have a write store wrapper
@@ -5325,6 +5384,11 @@ impl BaseTable for NativeTable {
         TableDelta::from_visible_snapshot(&visible, from_version, to_version).await
     }
 
+    async fn version_transaction(&self, version: u64) -> Result<VersionTransaction> {
+        let visible = self.dataset.get().await?;
+        delta::read_version_transaction(&visible, version).await
+    }
+
     async fn checkout_current(&self) -> Result<Arc<dyn BaseTable>> {
         let dataset = self
             .dataset
@@ -5913,6 +5977,15 @@ impl BaseTable for NativeTable {
         Ok(result)
     }
 
+    async fn add_mixed_columns(
+        &self,
+        columns: add_columns::MixedColumns,
+    ) -> Result<AddColumnsResult> {
+        let result = schema_evolution::execute_add_mixed(self, columns).await?;
+        self.bump_freshness();
+        Ok(result)
+    }
+
     async fn refresh_column(&self, column: &str) -> Result<RefreshColumnResult> {
         let result = refresh::execute_refresh_column(self, column).await?;
         self.bump_freshness();
@@ -6173,13 +6246,12 @@ impl BaseTable for NativeTable {
         input: Arc<dyn datafusion_physical_plan::ExecutionPlan>,
         write_params: WriteParams,
     ) -> Result<Arc<dyn datafusion_physical_plan::ExecutionPlan>> {
-        let ds = self.dataset.get().await?;
+        let dataset = self.dataset.writable_dataset().await?;
         crate::materialized_view::ensure_not_a_view(
             &self.name,
-            &ds.schema().metadata,
+            &dataset.schema().metadata,
             "insert into",
         )?;
-        let dataset = Arc::new((*ds).clone());
         Ok(Arc::new(datafusion::insert::InsertExec::new(
             self.dataset.clone(),
             dataset,
@@ -7136,60 +7208,6 @@ mod tests {
     fn make_test_batches() -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, false)]));
         RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from_iter_values(0..10))]).unwrap()
-    }
-
-    #[tokio::test]
-    async fn test_tags() {
-        let tmp_dir = tempdir().unwrap();
-        let uri = tmp_dir.path().to_str().unwrap();
-
-        let conn = ConnectBuilder::new(uri)
-            .read_consistency_interval(Duration::from_secs(0))
-            .execute()
-            .await
-            .unwrap();
-        let table = conn
-            .create_table("my_table", some_sample_data())
-            .execute()
-            .await
-            .unwrap();
-        assert_eq!(table.version().await.unwrap(), 1);
-        table.add(some_sample_data()).execute().await.unwrap();
-        assert_eq!(table.version().await.unwrap(), 2);
-        let mut tags_manager = table.tags().await.unwrap();
-        let tags = tags_manager.list().await.unwrap();
-        assert!(tags.is_empty(), "Tags should be empty initially");
-        let tag1 = "tag1";
-        tags_manager.create(tag1, 1).await.unwrap();
-        assert_eq!(tags_manager.get_version(tag1).await.unwrap(), 1);
-        let tags = tags_manager.list().await.unwrap();
-        assert_eq!(tags.len(), 1);
-        assert!(tags.contains_key(tag1));
-        assert_eq!(tags.get(tag1).unwrap().version, 1);
-        tags_manager.create("tag2", 2).await.unwrap();
-        assert_eq!(tags_manager.get_version("tag2").await.unwrap(), 2);
-        let tags = tags_manager.list().await.unwrap();
-        assert_eq!(tags.len(), 2);
-        assert!(tags.contains_key(tag1));
-        assert_eq!(tags.get(tag1).unwrap().version, 1);
-        assert!(tags.contains_key("tag2"));
-        assert_eq!(tags.get("tag2").unwrap().version, 2);
-        // Test update and delete
-        table.add(some_sample_data()).execute().await.unwrap();
-        tags_manager.update(tag1, 3).await.unwrap();
-        assert_eq!(tags_manager.get_version(tag1).await.unwrap(), 3);
-        tags_manager.delete("tag2").await.unwrap();
-        let tags = tags_manager.list().await.unwrap();
-        assert_eq!(tags.len(), 1);
-        assert!(tags.contains_key(tag1));
-        assert_eq!(tags.get(tag1).unwrap().version, 3);
-        // Test checkout tag
-        table.add(some_sample_data()).execute().await.unwrap();
-        assert_eq!(table.version().await.unwrap(), 4);
-        table.checkout_tag(tag1).await.unwrap();
-        assert_eq!(table.version().await.unwrap(), 3);
-        table.checkout_latest().await.unwrap();
-        assert_eq!(table.version().await.unwrap(), 4);
     }
 
     #[rstest::rstest]

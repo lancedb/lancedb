@@ -837,6 +837,8 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.functions.RefreshColumnResult
 
+::: lancedb.functions.Table
+
 ::: lancedb.functions.FunctionErrorGroup
 
 ::: lancedb.functions.FunctionProvenance
@@ -1336,6 +1338,8 @@ so the fetch APIs cannot read their bytes yet.
 ::: lancedb.merge.LanceMergeInsertBuilder
 
 ::: lancedb.otel.instrument_lancedb_metrics
+
+::: lancedb.background_loop.reset_background_loop
 
 ## Exceptions
 

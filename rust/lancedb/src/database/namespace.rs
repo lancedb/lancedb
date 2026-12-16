@@ -32,7 +32,9 @@ use crate::connection::{
     LayeredStorageOptionsProvider, NamespaceClientPushdownOperation, merge_storage_options,
 };
 use crate::database::ReadConsistency;
-use crate::database::listing::{NewTableConfig, take_request_creation_overrides};
+use crate::database::listing::{
+    ListingDatabaseOptions, NewTableConfig, take_request_creation_overrides,
+};
 use crate::database::read_freshness::{
     FreshnessBaselines, ReadFreshnessContextProvider, TableFreshness,
 };
@@ -135,14 +137,15 @@ impl LanceNamespaceDatabase {
         session: Option<Arc<lance::session::Session>>,
         pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
     ) -> Result<Self> {
+        let options = ListingDatabaseOptions::parse_from_map(&storage_options)?;
         Self::connect_with_new_table_config(
             ns_impl,
             ns_properties,
-            storage_options,
+            options.storage_options,
             read_consistency_interval,
             session,
             pushdown_operations,
-            NewTableConfig::default(),
+            options.new_table_config,
         )
         .await
     }
@@ -253,6 +256,10 @@ impl std::fmt::Display for LanceNamespaceDatabase {
 impl Database for LanceNamespaceDatabase {
     fn uri(&self) -> &str {
         &self.uri
+    }
+
+    fn session(&self) -> Option<Arc<lance::session::Session>> {
+        self.session.clone()
     }
 
     async fn read_consistency(&self) -> Result<ReadConsistency> {
@@ -407,8 +414,11 @@ impl Database for LanceNamespaceDatabase {
                     .map_err(|e| Error::Schema {
                         message: e.to_string(),
                     })?;
+                    let request_schema = request.data.arrow_schema();
+                    let request_schema =
+                        super::inherit_managed_blob_policy(&request_schema, &table_schema);
                     let request_lance_schema = lance_core::datatypes::Schema::try_from(
-                        request.data.arrow_schema().as_ref(),
+                        request_schema.as_ref(),
                     )
                     .map_err(|e| Error::Schema {
                         message: e.to_string(),
@@ -608,12 +618,16 @@ impl Database for LanceNamespaceDatabase {
         branch: Option<String>,
         version: Option<u64>,
     ) -> Result<Arc<dyn BaseTable>> {
+        let read_params = crate::table::read_params::resolve_open_table_read_params(
+            request.lance_read_params,
+            request.index_cache_size,
+        );
         let native_table = NativeTable::open_from_namespace_at_snapshot_with_base_store_params(
             self.namespace.clone(),
             &request.name,
             request.namespace_path.clone(),
             None, // write_store_wrapper not used for namespace connections
-            request.lance_read_params,
+            Some(read_params),
             self.read_consistency_interval,
             self.pushdown_operations.clone(),
             self.session.clone(),
@@ -1009,6 +1023,85 @@ mod tests {
                 .storage_options_accessor
                 .unwrap()
                 .has_provider()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_connect_namespace_parses_and_sanitizes_new_table_config() {
+        use crate::database::listing::{
+            OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS, OPT_NEW_TABLE_STORAGE_VERSION,
+            OPT_NEW_TABLE_V2_MANIFEST_PATHS,
+        };
+
+        let tmp_dir = tempdir().unwrap();
+        let root_path = tmp_dir.path().to_str().unwrap().to_string();
+        let properties = HashMap::from([("root".to_string(), root_path.clone())]);
+
+        // Public `connect_namespace` entrypoint must apply `new_table_*` options
+        // to created tables instead of dropping them.
+        let conn = connect_namespace("dir", properties.clone())
+            .storage_option(OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS, "true")
+            .storage_option(OPT_NEW_TABLE_V2_MANIFEST_PATHS, "false")
+            .storage_option(OPT_NEW_TABLE_STORAGE_VERSION, "2.0")
+            .storage_option("region", "us-west-2")
+            .execute()
+            .await
+            .unwrap();
+
+        let table = conn
+            .create_table("items", create_test_data())
+            .execute()
+            .await
+            .unwrap();
+        let native = table.as_native().unwrap();
+        let dataset = native.dataset.get().await.unwrap();
+        assert!(dataset.manifest.uses_stable_row_ids());
+        assert!(!native.uses_v2_manifest_paths().await.unwrap());
+        assert_eq!(
+            dataset.manifest.data_storage_format.version.to_string(),
+            "2.0"
+        );
+
+        // `LanceNamespaceDatabase::connect` must also strip `new_table_*` keys
+        // from `storage_options` while preserving genuine storage options.
+        let ns_db = LanceNamespaceDatabase::connect(
+            "dir",
+            properties.clone(),
+            HashMap::from([
+                (
+                    OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS.to_string(),
+                    "true".to_string(),
+                ),
+                ("region".to_string(), "us-west-2".to_string()),
+            ]),
+            None,
+            None,
+            HashSet::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ns_db.new_table_config.enable_stable_row_ids, Some(true));
+        assert!(
+            !ns_db
+                .storage_options
+                .contains_key(OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS)
+        );
+        assert_eq!(
+            ns_db.storage_options.get("region").map(String::as_str),
+            Some("us-west-2")
+        );
+
+        // Invalid `new_table_*` option values must fail fast at connect time.
+        let Err(err) = connect_namespace("dir", properties)
+            .storage_option(OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS, "notabool")
+            .execute()
+            .await
+        else {
+            panic!("expected invalid enable_stable_row_ids to fail");
+        };
+        assert!(
+            matches!(err, Error::InvalidInput { ref message } if message.contains("enable_stable_row_ids")),
+            "expected InvalidInput for invalid enable_stable_row_ids, got: {err}"
         );
     }
 
@@ -2947,6 +3040,67 @@ mod tests {
         assert!(
             err.to_string().contains("base_store_params"),
             "expected cross-authority rejection for unrelated base, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_namespace_open_table_honors_index_cache_size() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let mut props = HashMap::new();
+        props.insert(
+            "root".to_string(),
+            tmp_dir.path().to_str().unwrap().to_string(),
+        );
+        let conn = crate::connect_namespace("dir", props)
+            .execute()
+            .await
+            .unwrap();
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1]))]).unwrap();
+        conn.create_table("items", batch).execute().await.unwrap();
+
+        let disabled = conn
+            .open_table("items")
+            .index_cache_size(0)
+            .execute()
+            .await
+            .unwrap();
+        let disabled_diag = disabled
+            .as_native()
+            .unwrap()
+            .dataset
+            .get()
+            .await
+            .unwrap()
+            .session()
+            .cache_diagnostics();
+        assert_eq!(disabled_diag.index.backend.capacity_bytes, Some(0));
+        assert_eq!(disabled_diag.index.backend.enabled, Some(false));
+
+        let mut expected_params = lance::dataset::ReadParams::default();
+        #[allow(deprecated)]
+        expected_params.index_cache_size(2);
+        let sized = conn
+            .open_table("items")
+            .storage_option("table_opt", "true")
+            .index_cache_size(2)
+            .execute()
+            .await
+            .unwrap();
+        let sized_diag = sized
+            .as_native()
+            .unwrap()
+            .dataset
+            .get()
+            .await
+            .unwrap()
+            .session()
+            .cache_diagnostics();
+        assert_eq!(
+            sized_diag.index.backend.capacity_bytes,
+            Some(expected_params.index_cache_size_bytes as u64)
         );
     }
 }

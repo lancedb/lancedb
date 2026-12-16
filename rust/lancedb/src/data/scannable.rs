@@ -415,6 +415,11 @@ impl StreamingWriteSource for Box<dyn Scannable> {
     }
 }
 
+tokio::task_local! {
+    // A blocking worker inherits the runtime flavor even though it can block.
+    pub(crate) static BLOCKING_EMBEDDING_WRITE: ();
+}
+
 /// A scannable that applies embeddings to the stream.
 pub struct WithEmbeddingsScannable {
     inner: Box<dyn Scannable>,
@@ -489,7 +494,9 @@ impl Scannable for WithEmbeddingsScannable {
             async move {
                 let batch = batch_result?;
                 let result = tokio::task::spawn_blocking(move || {
-                    compute_embeddings_for_batch(batch, &embeddings)
+                    BLOCKING_EMBEDDING_WRITE.sync_scope((), || {
+                        compute_embeddings_for_batch(batch, &embeddings)
+                    })
                 })
                 .await
                 .map_err(|e| Error::Runtime {

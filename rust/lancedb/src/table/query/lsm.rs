@@ -129,8 +129,6 @@ pub(super) async fn create_lsm_plan(
         .await?
     };
 
-    let plan = super::normalize_unbounded_xtr_tokens(plan).await?;
-
     // Lance appends the primary-key columns internally for dedup and keeps them in
     // the output; drop the ones the user did not request (and auto-projected score
     // columns when `disable_scoring_autoprojection` is set) so the projection matches.

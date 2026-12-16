@@ -50,7 +50,7 @@ from lancedb.query import (
     Query,
 )
 from lancedb.index import BTree
-from lancedb.remote import ClientConfig
+from lancedb.remote import ClientConfig, TimeoutConfig
 from lancedb.remote.errors import (
     AlreadyExistsError,
     ConflictError,
@@ -2050,6 +2050,20 @@ async def test_remote_drop_all_tables(method, kwargs, list_path, table_prefix):
         ("POST", f"/v1/table/{table_prefix}table2/drop/"),
     ]
     assert requests == expected_requests * 2
+
+
+def test_version_transaction_not_supported():
+    requests = []
+
+    def handler(request):
+        requests.append(request.path)
+        send_json(request, {})
+
+    with mock_lancedb_connection(handler) as db:
+        table = db.open_table("test")
+        with pytest.raises(NotImplementedError, match="LanceDB Embedded"):
+            table.version_transaction(1)
+    assert requests == ["/v1/table/test/describe/"]
 
 
 def test_table_to_pandas_not_supported():
@@ -4665,6 +4679,21 @@ def test_remote_fragment_constraints_fail_before_query():
     assert query_calls == 0
 
 
+def test_remote_use_scalar_index_false_fails_before_query():
+    query_calls = 0
+
+    def query_handler(body):
+        nonlocal query_calls
+        query_calls += 1
+        return pa.table({"id": [1]})
+
+    with query_test_table(query_handler) as table:
+        with pytest.raises(NotImplementedError, match=r"use_scalar_index\(false\)"):
+            table.search().where("id > 1").use_scalar_index(False).to_arrow()
+
+    assert query_calls == 0
+
+
 def test_remote_sync_query_limit_offset_fail_before_query():
     query_calls = 0
 
@@ -6084,6 +6113,73 @@ def test_create_client():
 
     with pytest.warns(DeprecationWarning):
         lancedb.connect(**mandatory_args, request_thread_pool=10)
+
+    none_timeout_config = ClientConfig(timeout_config=None)
+    with pytest.warns(DeprecationWarning):
+        db = lancedb.connect(
+            **mandatory_args,
+            client_config=none_timeout_config,
+            connection_timeout=5,
+            read_timeout=10,
+        )
+    assert db.client_config is not none_timeout_config
+    assert none_timeout_config.timeout_config is None
+    assert db.client_config.timeout_config is not None
+    assert db.client_config.timeout_config.connect_timeout == timedelta(seconds=5)
+    assert db.client_config.timeout_config.read_timeout == timedelta(seconds=10)
+
+    with pytest.warns(DeprecationWarning):
+        db = lancedb.connect(
+            **mandatory_args,
+            client_config={"timeout_config": None},
+            read_timeout=12,
+        )
+    assert db.client_config.timeout_config is not None
+    assert db.client_config.timeout_config.read_timeout == timedelta(seconds=12)
+
+    shared_config = ClientConfig(
+        timeout_config=TimeoutConfig(
+            timeout=timedelta(seconds=60),
+            connect_timeout=timedelta(seconds=30),
+        )
+    )
+    with pytest.warns(DeprecationWarning):
+        db = lancedb.connect(
+            **mandatory_args,
+            client_config=shared_config,
+            connection_timeout=7,
+        )
+    assert db.client_config is not shared_config
+    assert db.client_config.timeout_config is not shared_config.timeout_config
+    assert db.client_config.timeout_config.timeout == timedelta(seconds=60)
+    assert db.client_config.timeout_config.connect_timeout == timedelta(seconds=7)
+    assert shared_config.timeout_config.connect_timeout == timedelta(seconds=30)
+
+    catalog_args = {
+        "uri": "db://test",
+        "api_key": "sk_localtest",
+        "host_override": "http://127.0.0.1:1",
+    }
+    catalog_none_config = ClientConfig(timeout_config=None)
+    with pytest.warns(DeprecationWarning):
+        lancedb.connect_catalog(
+            **catalog_args,
+            client_config=catalog_none_config,
+            connection_timeout=5,
+            read_timeout=10,
+        )
+    assert catalog_none_config.timeout_config is None
+
+    catalog_shared_config = ClientConfig(
+        timeout_config=TimeoutConfig(connect_timeout=timedelta(seconds=30))
+    )
+    with pytest.warns(DeprecationWarning):
+        lancedb.connect_catalog(
+            **catalog_args,
+            client_config=catalog_shared_config,
+            connection_timeout=7,
+        )
+    assert catalog_shared_config.timeout_config.connect_timeout == timedelta(seconds=30)
 
 
 @pytest.mark.asyncio
@@ -8613,6 +8709,147 @@ async def test_remote_add_function_columns_forwards_auto_refresh_resource_budget
             assert body[key] == value
         assert "total_gpu_count" not in body
         assert body["new_columns"] == [{"name": "embedding", "all_null": True}]
+
+
+def test_remote_table_forwards_gpu_class_and_gpu_count():
+    add_bodies = []
+    backfill_bodies = []
+    application = FunctionApplication.from_json(
+        json.dumps(
+            {
+                "function": {
+                    "name": "embed",
+                    "version": "1",
+                    "object_id": "fixture",
+                    "location": "memory:///fixture",
+                    "manifest_digest": (
+                        "sha256:7e22f815b6648e14f093a3979a8e5a2082"
+                        "fa773ebe1ec84b135cae7e84d6f8e6"
+                    ),
+                },
+                "inputs": [
+                    {
+                        "parameter": "text",
+                        "kind": "column",
+                        "value": {"path": "text"},
+                    }
+                ],
+                "output": {
+                    "kind": "scalar",
+                    "arrow_type": "float32",
+                    "nullable": False,
+                },
+            }
+        )
+    )
+    terminal_result = {
+        "rows_assigned": 4,
+        "rows_failed": 0,
+        "rows_remaining": 0,
+        "source_version": 2,
+        "published_version": 3,
+    }
+
+    def handler(request):
+        content_len = int(request.headers.get("Content-Length", 0))
+        raw = request.rfile.read(content_len) if content_len > 0 else b""
+        if request.path == "/v1/table/test/describe/":
+            response = {
+                "version": 1,
+                "schema": {
+                    "fields": [
+                        {
+                            "name": "text",
+                            "type": {"type": "string"},
+                            "nullable": True,
+                        }
+                    ]
+                },
+            }
+            payload = json.dumps(response).encode()
+        elif request.path == "/v1/table/test/add_columns/":
+            add_bodies.append(json.loads(raw))
+            payload = b'{"version": 2}'
+        elif request.path == "/v1/table/test/backfill_column":
+            backfill_bodies.append(json.loads(raw))
+            payload = json.dumps(
+                {
+                    "job_id": f"job-{len(backfill_bodies)}",
+                    "job_type": "backfill_column",
+                    "status": "SUCCEEDED",
+                    "result": terminal_result,
+                }
+            ).encode()
+        elif request.path == "/v1/table/test/errors":
+            payload = json.dumps(
+                {
+                    "records": [],
+                    "fragments": [],
+                    "truncated": False,
+                    "workflow_version": 1,
+                }
+            ).encode()
+        elif request.path.startswith("/v1/job/"):
+            payload = json.dumps(
+                {
+                    "job_id": "job-1",
+                    "job_type": "backfill_column",
+                    "status": "SUCCEEDED",
+                    "result": terminal_result,
+                }
+            ).encode()
+        else:
+            request.send_response(404)
+            request.end_headers()
+            return
+        request.send_response(200)
+        request.send_header("Content-Type", "application/json")
+        request.end_headers()
+        request.wfile.write(payload)
+
+    with mock_lancedb_connection(handler) as db:
+        table = db.open_table("test")
+        table.add_columns(
+            {"embedding": application},
+            gpu_class="a10g",
+            gpu_count=2,
+            total_gpu_count=4,
+        )
+        job = table.refresh_column_async(
+            "embedding",
+            gpu_class="h100",
+            gpu_count=2,
+            total_gpu_count=8,
+        )
+        assert job.id() == "job-1"
+        with pytest.raises(ValueError, match="gpu_count"):
+            table.refresh_column("embedding", gpu_count=0)
+        with pytest.raises(NotImplementedError):
+            table.refresh_column(
+                "embedding",
+                gpu_class="h100",
+                gpu_count=2,
+                total_gpu_count=8,
+            )
+        retry_job = table.retry_failed(
+            "embedding",
+            gpu_class="a10g",
+            gpu_count=1,
+        )
+        assert retry_job.id() == "job-2"
+
+    assert len(add_bodies) == 1
+    assert add_bodies[0]["gpu_class"] == "a10g"
+    assert add_bodies[0]["gpu_count"] == 2
+    assert add_bodies[0]["total_gpu_count"] == 4
+
+    assert len(backfill_bodies) == 2
+    assert backfill_bodies[0]["gpu_class"] == "h100"
+    assert backfill_bodies[0]["gpu_count"] == 2
+    assert backfill_bodies[0]["total_gpu_count"] == 8
+    assert backfill_bodies[1]["gpu_class"] == "a10g"
+    assert backfill_bodies[1]["gpu_count"] == 1
+    assert backfill_bodies[1]["retry_errors"] is True
 
 
 @pytest.mark.asyncio

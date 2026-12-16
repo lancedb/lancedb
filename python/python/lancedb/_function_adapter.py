@@ -28,6 +28,10 @@ MODE_RECORD_BATCH = "record_batch"
 MODE_ARROW_ARRAYS = "arrow_arrays"
 MODE_ROWS = "rows"
 DEFAULT_ASYNC_CALL_LIMIT = 32
+TABLE_INPUT_ROW = "input_row"
+DEFAULT_TABLE_CHUNK_ROWS = 1024
+DEFAULT_TABLE_CHUNK_BYTES = 8 << 20
+_TABLE_END = object()
 MAX_ASYNC_CALL_LIMIT = 128
 CANCELLATION_POLL_SECONDS = 0.05
 EXECUTION_MODES = {
@@ -961,12 +965,18 @@ def _validate_arrow_nullability(array, field, path):
         _validate_arrow_nullability(array.flatten(), data_type.value_field, f"{path}[]")
     elif pa.types.is_map(data_type):
         active = array.filter(array.is_valid()) if array.null_count else array
-        _validate_arrow_nullability(active.keys, data_type.key_field, f"{path}.key")
-        _validate_arrow_nullability(active.items, data_type.item_field, f"{path}.value")
+        offsets = active.offsets
+        span = slice(offsets[0].as_py(), offsets[-1].as_py())
+        _validate_arrow_nullability(
+            active.keys[span], data_type.key_field, f"{path}.key"
+        )
+        _validate_arrow_nullability(
+            active.items[span], data_type.item_field, f"{path}.value"
+        )
 
 
 def _same_arrow_value_type(actual, expected):
-    if actual == expected:
+    if actual.equals(expected, check_metadata=True):
         return True
     if actual.id != expected.id:
         return False
@@ -988,7 +998,15 @@ def _same_arrow_value_type(actual, expected):
         return len(actual) == len(expected) and all(
             _same_arrow_field(a, e) for a, e in zip(actual, expected, strict=True)
         )
-    return False
+    return (
+        pa.types.is_map(expected)
+        and actual.keys_sorted == expected.keys_sorted
+        and actual.field(0).metadata == expected.field(0).metadata
+        and actual.key_field.metadata == expected.key_field.metadata
+        and actual.item_field.metadata == expected.item_field.metadata
+        and _same_arrow_value_type(actual.key_type, expected.key_type)
+        and _same_arrow_value_type(actual.item_type, expected.item_type)
+    )
 
 
 def _same_arrow_field(actual, expected):
@@ -998,15 +1016,13 @@ def _same_arrow_field(actual, expected):
 
 
 def _normalize_arrow_output(array, field):
-    if array.type == field.type:
+    if array.type.equals(field.type, check_metadata=True):
         return array
     if not _same_arrow_value_type(array.type, field.type):
         raise InvalidOutputError(
             f"returned Arrow type {array.type} does not match declared "
             f"type {field.type}"
         )
-    # List constructors default to nullable elements. Check the actual values
-    # against the declaration before adopting its field representation.
     _validate_arrow_nullability(array, field, field.name)
     return array.cast(field.type)
 
@@ -1237,6 +1253,9 @@ class Udf:
                 "callable class changed its async signature during initialization"
             )
         self.entry = obj
+        is_generator = inspect.isgeneratorfunction(
+            obj if inspect.isfunction(obj) else getattr(type(obj), "__call__", None)
+        )
         if self.is_async or (initialization is not None and inspect.isclass(entry)):
             self._close_instance = getattr(obj, "close", None)
         try:
@@ -1247,6 +1266,89 @@ class Udf:
             raise InitializationError(
                 f"cannot inspect callable contract: {_format_exception(exc)}"
             ) from exc
+        # A row-mode generator returns a table: each yielded value is a row.
+        # A batch-mode generator yields the values of its one batch.
+        self.is_table = is_generator and self.mode == MODE_ROWS
+
+    def table_schema(self):
+        """Schema of `apply_table` chunks: the input row, then its output row."""
+        return pa.schema(
+            [
+                pa.field(TABLE_INPUT_ROW, pa.uint32(), nullable=False),
+                self.output_schema.field(0),
+            ]
+        )
+
+    def apply_table(
+        self,
+        batch,
+        *,
+        chunk_rows=DEFAULT_TABLE_CHUNK_ROWS,
+        chunk_bytes=DEFAULT_TABLE_CHUNK_BYTES,
+    ):
+        """Yield the rows a table-returning Function produces for `batch`.
+
+        Each chunk holds at most `chunk_rows` rows and pairs every output row
+        with the index of its input row, which never decreases. A chunk that
+        exceeds `chunk_bytes` halves the row count of those after it, so one
+        input row's output is never held whole.
+        """
+        if not self.is_table or self.is_async:
+            raise ExecutionError("Function does not return a table")
+        if not batch.schema.equals(self.input_schema, check_metadata=True):
+            raise ExecutionError(
+                "input schema mismatch: expected "
+                f"{self.input_schema}, got {batch.schema}"
+            )
+        field = self.output_schema.field(0)
+        schema = self.table_schema()
+        rows, values = array("I"), []
+
+        def flush():
+            nonlocal chunk_rows
+            try:
+                output = _python_values_to_array(values, field, field.name)
+            except InvalidOutputError as exc:
+                # Name the input row of the first value that fails on its own.
+                exc.row = rows[-1]
+                for row, value in zip(rows, values):
+                    try:
+                        _python_value_to_array(value, field, field.name)
+                    except InvalidOutputError as first:
+                        first.row = row
+                        raise first from None
+                raise
+            chunk = pa.RecordBatch.from_arrays(
+                [pa.array(rows, type=pa.uint32()), output], schema=schema
+            )
+            if chunk.nbytes > chunk_bytes:
+                chunk_rows = max(1, chunk_rows // 2)
+            del rows[:], values[:]
+            return chunk
+
+        columns = [batch.column(name).to_pylist() for name in self.params]
+        with self._blob_prefetch_scope(columns, batch.num_rows) as prefetcher:
+            for row in range(batch.num_rows):
+                self._active_blob_row = row
+                try:
+                    with self._blob_row():
+                        args = [column[row] for column in columns]
+                        for value in self._attempt_table(lambda: self.call(*args)):
+                            rows.append(row)
+                            values.append(value)
+                            if len(values) >= chunk_rows:
+                                yield flush()
+                except (GeneratorExit, InvalidOutputError):
+                    raise
+                except BaseException as exc:
+                    self._reraise_control(exc)
+                    raise ExecutionError(_format_exception(exc), row=row) from exc
+                finally:
+                    self._active_blob_row = None
+                    if prefetcher is not None:
+                        prefetcher.release_row(row)
+        if values:
+            yield flush()
 
     def _run(self, coroutine):
         # Each batch call inherits its caller's context.
@@ -1445,6 +1547,8 @@ class Udf:
         return values
 
     def apply(self, batch, *, async_call_limit=None):
+        if self.is_table:
+            raise ExecutionError("a table-returning Function is called in FROM")
         self._begin_replay_stats()
         if not batch.schema.equals(self.input_schema, check_metadata=True):
             raise ExecutionError(
@@ -1556,6 +1660,8 @@ class Udf:
         reported as `(row, "Type: message", traceback, attempts)`.
         Returns `(RecordBatch, errors)`.
         Batch-level contract violations still raise."""
+        if self.is_table:
+            raise ExecutionError("a table-returning Function is called in FROM")
         self._begin_replay_stats()
         if not batch.schema.equals(self.input_schema, check_metadata=True):
             raise ExecutionError(
@@ -2510,6 +2616,27 @@ class Udf:
     @staticmethod
     def _attempt(call):
         return call()
+
+    def _attempt_table(self, call):
+        """Yield the rows of one table call, each advancement an `_attempt`.
+
+        A runtime that admits once per call overrides this, and must still
+        supervise every advancement.
+        """
+        rows = None
+
+        def advance():
+            nonlocal rows
+            if rows is None:
+                rows = iter(call())
+            return next(rows, _TABLE_END)
+
+        while True:
+            if self.cancelled():
+                raise InvocationCancelled("Function invocation cancelled")
+            if (value := self._attempt(advance)) is _TABLE_END:
+                return
+            yield value
 
     @staticmethod
     def _reraise_control(error):

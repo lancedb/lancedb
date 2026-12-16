@@ -14,7 +14,7 @@
 optional numRows: number;
 ```
 
-Hint about the number of rows. Not validated against the stream.
+Non-negative safe integer row count hint. Not checked against the stream.
 
 ***
 

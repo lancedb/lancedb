@@ -103,6 +103,19 @@ impl Default for TlsConfig {
     }
 }
 
+impl TlsConfig {
+    /// Validate TLS configuration consistency before opening connections.
+    pub fn validate(&self) -> Result<()> {
+        match (&self.cert_file, &self.key_file) {
+            (Some(_), None) | (None, Some(_)) => Err(Error::InvalidInput {
+                message: "TLS configuration requires both cert_file and key_file for mTLS"
+                    .to_string(),
+            }),
+            (Some(_), Some(_)) | (None, None) => Ok(()),
+        }
+    }
+}
+
 /// Trait for providing custom headers for each request
 #[async_trait::async_trait]
 pub trait HeaderProvider: Send + Sync + std::fmt::Debug {
@@ -597,6 +610,9 @@ impl ClientConfig {
         if let Some(delimiter) = &self.id_delimiter {
             validate_id_delimiter(delimiter)?;
         }
+        if let Some(tls_config) = &self.tls_config {
+            tls_config.validate()?;
+        }
         Ok(())
     }
 }
@@ -663,23 +679,32 @@ impl RestfulLanceDbClient<Sender> {
         // Configure mTLS if TlsConfig is provided
         if let Some(tls_config) = &client_config.tls_config {
             // Load client certificate and key for mTLS
-            if let (Some(cert_file), Some(key_file)) = (&tls_config.cert_file, &tls_config.key_file)
-            {
-                let cert = std::fs::read(cert_file).map_err(|err| Error::Other {
-                    message: format!("Failed to read certificate file: {}", cert_file),
-                    source: Some(Box::new(err)),
-                })?;
-                let key = std::fs::read(key_file).map_err(|err| Error::Other {
-                    message: format!("Failed to read key file: {}", key_file),
-                    source: Some(Box::new(err)),
-                })?;
-
-                let identity = reqwest::Identity::from_pem(&[&cert[..], &key[..]].concat())
-                    .map_err(|err| Error::Other {
-                        message: "Failed to create client identity from certificate and key".into(),
+            match (&tls_config.cert_file, &tls_config.key_file) {
+                (Some(cert_file), Some(key_file)) => {
+                    let cert = std::fs::read(cert_file).map_err(|err| Error::Other {
+                        message: format!("Failed to read certificate file: {}", cert_file),
                         source: Some(Box::new(err)),
                     })?;
-                client_builder = client_builder.identity(identity);
+                    let key = std::fs::read(key_file).map_err(|err| Error::Other {
+                        message: format!("Failed to read key file: {}", key_file),
+                        source: Some(Box::new(err)),
+                    })?;
+
+                    let identity = reqwest::Identity::from_pem(&[&cert[..], &key[..]].concat())
+                        .map_err(|err| Error::Other {
+                            message: "Failed to create client identity from certificate and key"
+                                .into(),
+                            source: Some(Box::new(err)),
+                        })?;
+                    client_builder = client_builder.identity(identity);
+                }
+                (None, None) => {}
+                (Some(_), None) | (None, Some(_)) => {
+                    return Err(Error::InvalidInput {
+                        message: "TLS configuration requires both cert_file and key_file for mTLS"
+                            .to_string(),
+                    });
+                }
             }
 
             // Load CA certificate for server verification
@@ -2403,6 +2428,82 @@ mod tests {
         assert_eq!(config_tls.key_file, Some("/path/to/key.pem".to_string()));
         assert!(config_tls.ssl_ca_cert.is_none());
         assert!(!config_tls.assert_hostname);
+    }
+
+    #[tokio::test]
+    async fn test_partial_mtls_tls_config_rejected() {
+        for (cert_file, key_file) in [
+            (Some("/path/to/cert.pem".to_string()), None),
+            (None, Some("/path/to/key.pem".to_string())),
+        ] {
+            let client_config = ClientConfig {
+                tls_config: Some(TlsConfig {
+                    cert_file: cert_file.clone(),
+                    key_file: key_file.clone(),
+                    ssl_ca_cert: None,
+                    assert_hostname: true,
+                }),
+                ..Default::default()
+            };
+
+            let err = client_config
+                .validate()
+                .expect_err("partial mTLS config must fail ClientConfig::validate");
+            assert!(
+                matches!(err, Error::InvalidInput { .. }),
+                "expected InvalidInput, got {err:?}"
+            );
+            assert!(err.to_string().contains("cert_file"));
+            assert!(err.to_string().contains("key_file"));
+
+            let err = RestfulLanceDbClient::try_new(
+                &super::parse_db_url("db://test").unwrap(),
+                "us-east-2",
+                Some("http://localhost".into()),
+                HeaderMap::new(),
+                client_config.clone(),
+                None,
+            )
+            .expect_err("partial mTLS config must fail RestfulLanceDbClient::try_new");
+            assert!(
+                matches!(err, Error::InvalidInput { .. }),
+                "expected InvalidInput, got {err:?}"
+            );
+            assert!(err.to_string().contains("cert_file"));
+            assert!(err.to_string().contains("key_file"));
+
+            let err = crate::connect("db://test")
+                .api_key("test-key")
+                .region("us-east-2")
+                .host_override("http://localhost")
+                .client_config(client_config)
+                .execute()
+                .await
+                .err()
+                .expect("partial mTLS config must fail connect()");
+            assert!(
+                matches!(err, Error::InvalidInput { .. }),
+                "expected InvalidInput, got {err:?}"
+            );
+            assert!(err.to_string().contains("cert_file"));
+            assert!(err.to_string().contains("key_file"));
+        }
+
+        // TLS config without client cert/key remains valid.
+        let non_mtls_config = ClientConfig {
+            tls_config: Some(TlsConfig::default()),
+            ..Default::default()
+        };
+        non_mtls_config.validate().unwrap();
+        RestfulLanceDbClient::try_new(
+            &super::parse_db_url("db://test").unwrap(),
+            "us-east-2",
+            Some("http://localhost".into()),
+            HeaderMap::new(),
+            non_mtls_config,
+            None,
+        )
+        .unwrap();
     }
 
     #[test]

@@ -349,11 +349,18 @@ a default `limit` of 10 will be used.
 nearestToText(query, columns?): Query
 ```
 
+Add a full text search to this query.
+
 #### Parameters
 
 * **query**: `string` \| [`FullTextQuery`](../interfaces/FullTextQuery.md)
+    the text to search for, or a structured [FullTextQuery](../interfaces/FullTextQuery.md)
 
 * **columns?**: `string`[]
+    the columns to search. For a [FullTextQuery](../interfaces/FullTextQuery.md) these
+    must match the query's own column(s), in the same order for a
+    [MultiMatchQuery](MultiMatchQuery.md), or a "Conflicting columns" error is thrown.
+    Omit them to search the query's own columns.
 
 #### Returns
 
@@ -752,6 +759,55 @@ reads the base table.
 #### Inherited from
 
 `StandardQueryBase.useRTE`
+
+***
+
+### useScalarIndex()
+
+```ts
+useScalarIndex(enabled): this
+```
+
+Control whether the filter may be evaluated with scalar indexes.
+
+By default, an Embedded query uses a scalar index on a filtered column
+when one is available. `useScalarIndex(false)` evaluates the filter by
+scanning the column data instead, which can be faster for reads that
+select a large share of the table, such as training-data loaders. The
+query returns the same rows either way, with one exception: with
+`fastSearch()` on a table that is only partly indexed, the scalar index
+also limits results to indexed rows, so turning it off makes matching
+unindexed rows visible as well. Turn off `fastSearch()` when comparing
+the index with a scan. Vector and full-text search
+indexes are not affected.
+
+LanceDB Enterprise tables do not support `useScalarIndex(false)` yet and
+raise an error. Queries routed through the RTE scanner (see
+StandardQueryBase#useRTE) ignore it.
+
+#### Parameters
+
+* **enabled**: `boolean` = `true`
+    `false` evaluates the filter without scalar indexes.
+    `true` (the default) keeps the default behavior.
+
+#### Returns
+
+`this`
+
+#### Example
+
+```ts
+const rows = await table
+  .query()
+  .where("label = 'cat'")
+  .useScalarIndex(false)
+  .toArray();
+```
+
+#### Inherited from
+
+`StandardQueryBase.useScalarIndex`
 
 ***
 
