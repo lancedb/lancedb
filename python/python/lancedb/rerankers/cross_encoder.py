@@ -34,7 +34,7 @@ class CrossEncoderReranker(Reranker):
         If True, will trust the remote code to be safe. If False, will not trust
         the remote code and will not run it
     batch_size : int, default 32
-        The number of query-passage pairs scored per forward pass.
+        The positive number of query-passage pairs scored per forward pass.
     **kwargs
         Additional keyword arguments passed to
         ``sentence_transformers.CrossEncoder``, for example ``max_length`` or
@@ -52,6 +52,12 @@ class CrossEncoderReranker(Reranker):
         **kwargs,
     ):
         super().__init__(return_score)
+        if (
+            isinstance(batch_size, bool)
+            or not isinstance(batch_size, int)
+            or batch_size < 1
+        ):
+            raise ValueError("batch_size must be a positive integer")
         torch = attempt_import_or_raise("torch")
         self.model_name = model_name
         self.column = column
