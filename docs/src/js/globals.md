@@ -180,6 +180,8 @@
 - [JobProgress](interfaces/JobProgress.md)
 - [JobWaitOptions](interfaces/JobWaitOptions.md)
 - [LanceErrorOptions](interfaces/LanceErrorOptions.md)
+- [LanceReadParams](interfaces/LanceReadParams.md)
+- [LanceWriteParams](interfaces/LanceWriteParams.md)
 - [ListedBranchContents](interfaces/ListedBranchContents.md)
 - [ListingOptions](interfaces/ListingOptions.md)
 - [MaterializedViewDefinition](interfaces/MaterializedViewDefinition.md)

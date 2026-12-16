@@ -432,6 +432,101 @@ def test_overwrite_fills_null_vectors_with_fractional_embeddings(
     assert table.schema.metadata == schema.metadata
 
 
+@pytest.mark.parametrize("write", ["add", "merge_insert"])
+def test_append_fills_null_vectors_next_to_provided_ones(
+    tmp_db, overwrite_embedder, write
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = tmp_db.create_table("docs", schema=schema)
+    rows = [{"text": "first", "vector": [6.0, 7.0]}, {"text": "second", "vector": None}]
+
+    if write == "add":
+        table.add(rows)
+    else:
+        table.merge_insert("text").when_not_matched_insert_all().execute(rows)
+
+    result = table.to_arrow().sort_by("text")
+    assert result["vector"].to_pylist() == [[6.0, 7.0], [1.0, 6.0]]
+
+
+@pytest.mark.asyncio
+async def test_async_append_fills_null_vectors_next_to_provided_ones(
+    tmp_db_async, overwrite_embedder
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = await tmp_db_async.create_table("docs", schema=schema)
+
+    await table.add(
+        [{"text": "first", "vector": [6.0, 7.0]}, {"text": "second", "vector": None}]
+    )
+
+    assert (await table.to_arrow())["vector"].to_pylist() == [[6.0, 7.0], [1.0, 6.0]]
+
+
+@pytest.mark.parametrize(
+    "on_bad_vectors,expected",
+    [
+        ("drop", [{"text": "second", "vector": [1.0, 6.0]}]),
+        (
+            "fill",
+            [
+                {"text": "first", "vector": [6.0, 7.0]},
+                {"text": "second", "vector": [1.0, 6.0]},
+            ],
+        ),
+    ],
+)
+def test_append_embeds_null_rows_next_to_wrong_width_vectors(
+    tmp_db, overwrite_embedder, on_bad_vectors, expected
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = tmp_db.create_table("docs", schema=schema)
+    vectors = pa.array([[6.0, 7.0, 8.0], None], type=pa.list_(pa.float32(), 3))
+
+    table.add(
+        pa.table({"text": ["first", "second"], "vector": vectors}),
+        on_bad_vectors=on_bad_vectors,
+    )
+
+    assert table.to_arrow().to_pylist() == expected
+
+
+@pytest.mark.parametrize(
+    "on_bad_vectors,expected",
+    [
+        ("drop", [[1.0, 6.0]]),
+        ("fill", [[0.0, 0.0], [1.0, 6.0]]),
+        ("null", [None, [1.0, 6.0]]),
+    ],
+)
+def test_append_embeds_null_rows_next_to_empty_vectors(
+    tmp_db, overwrite_embedder, on_bad_vectors, expected
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = tmp_db.create_table("docs", schema=schema)
+
+    table.add(
+        [{"text": "first", "vector": []}, {"text": "second", "vector": None}],
+        on_bad_vectors=on_bad_vectors,
+    )
+
+    assert table.to_arrow()["vector"].to_pylist() == expected
+
+
+def test_inferred_integer_vectors_reject_fractional_embeddings(
+    tmp_db, overwrite_embedder
+):
+    config = EmbeddingFunctionConfig(
+        source_column="text",
+        vector_column="vector",
+        function=overwrite_embedder.create(value=0.25),
+    )
+    rows = [{"text": "manual", "vector": [300, 400]}, {"text": "new", "vector": None}]
+
+    with pytest.raises(pa.ArrowInvalid, match="truncated"):
+        tmp_db.create_table("docs", rows, embedding_functions=[config])
+
+
 @pytest.mark.parametrize(
     "target_scalar,input_scalar",
     [
@@ -914,12 +1009,101 @@ def test_instructor_ndims_uses_instruction():
         assert instructor.ndims() == 384
 
     model.encode.assert_called_once_with(
-        [[instructor.source_instruction, "foo"]],
+        ["foo"],
+        prompt=instructor.source_instruction,
         batch_size=instructor.batch_size,
         show_progress_bar=instructor.show_progress_bar,
         normalize_embeddings=instructor.normalize_embeddings,
-        device=instructor.device,
     )
+
+
+def _fake_instructor(monkeypatch):
+    from lancedb.embeddings import instructor as instructor_module
+
+    class FakeSentenceTransformer:
+        def __init__(self, name, device):
+            self.name = name
+            self.device = device
+            self.include_prompt = True
+            self.calls = []
+
+        def set_pooling_include_prompt(self, include_prompt):
+            self.include_prompt = include_prompt
+
+        def encode(self, texts, prompt, **kwargs):
+            self.calls.append((texts, prompt))
+            return np.array([[len(text)] for text in texts], dtype=float)
+
+    modules = {
+        "sentence_transformers": SimpleNamespace(
+            SentenceTransformer=FakeSentenceTransformer
+        ),
+        "torch": None,
+    }
+    monkeypatch.setattr(
+        instructor_module, "attempt_import_or_raise", lambda name, *_: modules[name]
+    )
+    return (
+        get_registry()
+        .get("instructor")
+        .create(
+            name="org/instructor-model",
+            source_instruction="Represent the document: ",
+            query_instruction="Represent the question: ",
+        )
+    )
+
+
+def test_instructor_passes_instruction_as_prompt(monkeypatch):
+    instructor = _fake_instructor(monkeypatch)
+
+    instructor.compute_source_embeddings(pa.array([" first", "second "]))
+    instructor.compute_query_embeddings("third")
+
+    model = instructor.get_model()
+    assert (model.name, model.device) == ("org/instructor-model", "cpu")
+    assert model.include_prompt is False
+    assert model.calls == [
+        (["first", "second"], "Represent the document: "),
+        (["third"], "Represent the question: "),
+    ]
+
+
+def test_instructor_accepts_instruction_text_pairs(monkeypatch):
+    instructor = _fake_instructor(monkeypatch)
+
+    embeddings = instructor.generate_embeddings(
+        [
+            ["Represent the question: ", "a"],
+            ["Represent the document: ", " bb"],
+            ["Represent the question: ", "ccc "],
+        ]
+    )
+
+    assert instructor.get_model().calls == [
+        (["a", "ccc"], "Represent the question: "),
+        (["bb"], "Represent the document: "),
+    ]
+    assert embeddings == [[1.0], [2.0], [3.0]]
+
+
+def test_instructor_skips_null_source_texts(monkeypatch):
+    instructor = _fake_instructor(monkeypatch)
+
+    embeddings = instructor.compute_source_embeddings(
+        pa.array([" first", None, "second "])
+    )
+
+    assert instructor.get_model().calls == [
+        (["first", "second"], "Represent the document: "),
+    ]
+    assert embeddings == [[5.0], None, [6.0]]
+
+    all_null = instructor.compute_source_embeddings(
+        pa.array([None, None], type=pa.string())
+    )
+    assert all_null == [None, None]
+    assert len(instructor.get_model().calls) == 1
 
 
 def test_embedding_function_variables():
@@ -2393,8 +2577,9 @@ def fake_imagebind(monkeypatch):
     from lancedb.embeddings import imagebind
 
     class FakeFeatures:
-        def __init__(self, inputs):
-            self.array = np.array([[len(value), 0.0] for value in inputs])
+        def __init__(self, inputs, modality):
+            code = {"text": 0.0, "vision": 1.0, "audio": 2.0}[modality]
+            self.array = np.array([[len(value), code] for value in inputs])
 
         def cpu(self):
             return self
@@ -2408,7 +2593,9 @@ def fake_imagebind(monkeypatch):
 
     modality = SimpleNamespace(VISION="vision", AUDIO="audio", TEXT="text")
     model = MagicMock()
-    model.side_effect = lambda inputs: {k: FakeFeatures(v) for k, v in inputs.items()}
+    model.side_effect = lambda inputs: {
+        k: FakeFeatures(v, k) for k, v in inputs.items()
+    }
     modules = {
         "torch": SimpleNamespace(no_grad=nullcontext),
         "imagebind": SimpleNamespace(
@@ -2430,7 +2617,7 @@ def fake_imagebind(monkeypatch):
     return embedder
 
 
-@pytest.mark.parametrize("suffix", ["", ".png", ".wav"])
+@pytest.mark.parametrize("suffix, modality", [("", 0.0), (".png", 1.0), (".wav", 2.0)])
 @pytest.mark.parametrize(
     "source, expected",
     [
@@ -2441,19 +2628,35 @@ def fake_imagebind(monkeypatch):
         ([None, None], [None, None]),
     ],
 )
-def test_imagebind_source_embeddings(fake_imagebind, suffix, source, expected):
+def test_imagebind_source_embeddings(
+    fake_imagebind, suffix, modality, source, expected
+):
     source = [None if value is None else value + suffix for value in source]
 
     embeddings = fake_imagebind.compute_source_embeddings(pa.array(source, pa.string()))
 
     assert [None if e is None else e.tolist() for e in embeddings] == [
-        None if length is None else [length + len(suffix), 0.0] for length in expected
+        None if length is None else [length + len(suffix), modality]
+        for length in expected
     ]
 
 
 @pytest.mark.parametrize(
     "texts, expected",
-    [(["a"], [[1.0, 0.0]]), (["a", None], [[1.0, 0.0], None])],
+    [
+        (["a"], [[1.0, 0.0]]),
+        (["a", None], [[1.0, 0.0], None]),
+        pytest.param(
+            ["cat", "cat.jpg", None, "purr.wav", "kitten.png"],
+            [[3.0, 0.0], [7.0, 1.0], None, [8.0, 2.0], [10.0, 1.0]],
+            id="mixed-text-first",
+        ),
+        pytest.param(
+            ["bark.wav", "dog.jpg"],
+            [[8.0, 2.0], [7.0, 1.0]],
+            id="mixed-audio-first",
+        ),
+    ],
 )
 def test_imagebind_add(tmp_path, fake_imagebind, texts, expected):
     class Docs(LanceModel):
@@ -2466,6 +2669,27 @@ def test_imagebind_add(tmp_path, fake_imagebind, texts, expected):
         table.add([{"text": text} for text in texts], on_bad_vectors="null")
 
     assert table.to_arrow()["vector"].to_pylist() == expected
+
+
+@pytest.mark.parametrize(
+    "value, modality",
+    [
+        ("cat.png", "vision"),
+        ("DSC_0001.JPG", "vision"),
+        ("scan.Png", "vision"),
+        ("bark.wav", "audio"),
+        ("ZOOM0001.WAV", "audio"),
+        ("a dog playing fetch", "text"),
+    ],
+)
+def test_imagebind_file_extension_case(fake_imagebind, value, modality):
+    model = fake_imagebind.embedding_model
+
+    fake_imagebind.compute_source_embeddings(pa.array([value]))
+    assert list(model.call_args.args[0]) == [modality]
+
+    fake_imagebind.compute_query_embeddings(value)
+    assert list(model.call_args.args[0]) == [modality]
 
 
 def test_colpali_source_embeddings_skip_null_rows(monkeypatch):
@@ -2481,6 +2705,7 @@ def test_colpali_source_embeddings_skip_null_rows(monkeypatch):
     monkeypatch.setattr(cls, "generate_image_embeddings", generate_image_embeddings)
     embedder = get_registry().get("colpali").create(device="cpu", max_retries=0)
 
+    assert embedder.compute_source_embeddings(b"abc") == [[[3.0, 0.0]]]
     images = pa.array([b"a", None, b"bb"], type=pa.binary())
     assert embedder.compute_source_embeddings(images) == [
         [[1.0, 0.0]],

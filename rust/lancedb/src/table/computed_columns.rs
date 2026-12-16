@@ -1921,6 +1921,14 @@ fn plan_function_outputs(
                 }
             }
         }
+        "table" => {
+            return Err(Error::NotSupported {
+                message: format!(
+                    "Function '{}' returns a table; call it in FROM, not as a column",
+                    application.function().name
+                ),
+            });
+        }
         kind => {
             return Err(Error::NotSupported {
                 message: format!(
@@ -4571,6 +4579,25 @@ mod tests {
             .to_string(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_table_function_is_refused_as_a_column() {
+        let mut value = serde_json::to_value(single_input_application("value")).unwrap();
+        value["output"] = serde_json::json!({
+            "kind": "table",
+            "fields": [{"name": "text", "arrow_type": "string", "nullable": false}]
+        });
+        let application = FunctionApplication::from_json(&value.to_string()).unwrap();
+        assert_eq!(application.output().kind, "table");
+        let schema = ArrowSchema::new(vec![ArrowField::new("value", DataType::Int64, false)]);
+        let error = plan_function_outputs(&schema, &application, Some("out")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("call it in FROM, not as a column"),
+            "{error}"
+        );
     }
 
     fn nullable_scalar_application() -> FunctionApplication {

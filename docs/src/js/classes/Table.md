@@ -115,9 +115,9 @@ server, and the refresh runs as a server job -- see
 #### Parameters
 
 * **newColumnTransforms**:
-    \| `Field`&lt;`any`&gt;
-    \| `Field`&lt;`any`&gt;[]
-    \| `Schema`&lt;`any`&gt;
+    \| [`SchemaLike`](../type-aliases/SchemaLike.md)
+    \| [`FieldLike`](../type-aliases/FieldLike.md)
+    \| [`FieldLike`](../type-aliases/FieldLike.md)[]
     \| [`AddColumnsSql`](../interfaces/AddColumnsSql.md)[]
     \| `object`
     Either:
@@ -1074,9 +1074,9 @@ console.log(errors.records, errors.errorGroups);
 functionProvenance(_column, _options?): Promise<FunctionProvenance>
 ```
 
-Read the producing Function version and job for each returned value.
-Check `truncated` before treating the result as a complete listing.
-Requires LanceDB Enterprise Function failure workflow version 1 or later.
+Look up stored Function values in LanceDB Enterprise by stable row ID.
+For example, use `table.functionProvenance("embedding", { rowIds: [7n] })`.
+Omitting IDs selects all live rows. Requests over 100,000 rows fail.
 
 #### Parameters
 
@@ -1873,13 +1873,18 @@ of the given query
     the query, a vector or string
 
 * **queryType?**: `string`
-    the type of the query, "vector", "fts", or "auto"
+    the type of the query, "vector", "fts", "hybrid", or "auto"
 
 * **ftsColumns?**: `string` \| `string`[]
     the columns to search in for full text search
     for now, only one column can be searched at a time.
+    When `query` is a [FullTextQuery](../interfaces/FullTextQuery.md), these must match the query's own
+    column(s), in the same order for a [MultiMatchQuery](MultiMatchQuery.md), or a
+    "Conflicting columns" error is thrown. Omit them to search the query's
+    own columns.
     when "auto" is used, if the query is a string and an embedding function is defined, it will be treated as a vector query
     if the query is a string and no embedding function is defined, it will be treated as a full text search query
+    when "hybrid" is used, `query` must be a string; an embedding function is used to embed `query` for vector search alongside full text search on `ftsColumns`
 
 #### Returns
 

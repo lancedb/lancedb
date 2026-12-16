@@ -2,16 +2,55 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
-import os
+from collections.abc import Mapping
 from functools import cached_property
+import math
+import os
+import struct
 from typing import Dict, Optional
 
 import pyarrow as pa
 
 from ..util import attempt_import_or_raise
 from .base import Reranker
+from .util import validate_document_indices
 
 DEFAULT_WATSONX_URL = "https://us-south.ml.cloud.ibm.com"
+
+
+def _validate_positive_int(value: Optional[int], name: str) -> Optional[int]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _require_non_blank_str(value: object, name: str, hint: Optional[str] = None) -> str:
+    if not isinstance(value, str) or not value.strip():
+        message = f"`{name}` must be a non-empty string."
+        if hint:
+            message = f"{message} {hint}"
+        raise ValueError(message)
+    return value.strip()
+
+
+def _non_blank_env(name: str) -> Optional[str]:
+    value = os.environ.get(name)
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _parse_finite_score(value: object) -> float:
+    if not isinstance(value, bool) and isinstance(value, (int, float)):
+        try:
+            score = float(value)
+            if math.isfinite(struct.unpack("!f", struct.pack("!f", score))[0]):
+                return score
+        except OverflowError:
+            pass
+    raise ValueError("Each watsonx.ai rerank result must have a finite numeric 'score'")
 
 
 class WatsonxReranker(Reranker):
@@ -72,12 +111,14 @@ class WatsonxReranker(Reranker):
         super().__init__(return_score)
         self.model_name = model_name
         self.column = column
-        self.top_n = top_n
+        self.top_n = _validate_positive_int(top_n, "top_n")
         self.api_key = api_key
         self.project_id = project_id
         self.space_id = space_id
         self.url = url
-        self.truncate_input_tokens = truncate_input_tokens
+        self.truncate_input_tokens = _validate_positive_int(
+            truncate_input_tokens, "truncate_input_tokens"
+        )
 
     def __str__(self) -> str:
         return f"WatsonxReranker(model_name={self.model_name})"
@@ -90,28 +131,55 @@ class WatsonxReranker(Reranker):
         )
 
         # --- credentials ---
-        api_key = self.api_key or os.environ.get("WATSONX_API_KEY")
-        if not api_key:
-            raise ValueError(
-                "WATSONX_API_KEY not set. Either set it in your environment or "
-                "pass it as `api_key` argument to WatsonxReranker."
+        if self.api_key is not None:
+            api_key = _require_non_blank_str(
+                self.api_key,
+                "api_key",
+                "Pass a valid `api_key` or omit it to use WATSONX_API_KEY.",
             )
-        credentials = ibm_watsonx_ai.Credentials(
-            api_key=api_key,
-            url=self.url or DEFAULT_WATSONX_URL,
+        else:
+            api_key = _non_blank_env("WATSONX_API_KEY")
+            if not api_key:
+                raise ValueError(
+                    "WATSONX_API_KEY not set. Either set it in your environment or "
+                    "pass it as `api_key` argument to WatsonxReranker."
+                )
+
+        url = (
+            _require_non_blank_str(self.url, "url")
+            if self.url is not None
+            else DEFAULT_WATSONX_URL
         )
 
         # --- project_id / space_id (exactly one required) ---
         # Explicit field always wins; env vars are consulted only when neither
         # was passed explicitly, so a stray WATSONX_SPACE_ID never overrides an
         # explicit project_id and vice-versa.
-        project_id = self.project_id
-        space_id = self.space_id
-
-        if project_id is None and space_id is None:
-            # Neither was passed explicitly — fall back to env vars.
-            project_id = os.environ.get("WATSONX_PROJECT_ID")
-            space_id = os.environ.get("WATSONX_SPACE_ID")
+        if self.project_id is None and self.space_id is None:
+            # Neither was passed explicitly; fall back to env vars.
+            project_id = _non_blank_env("WATSONX_PROJECT_ID")
+            space_id = _non_blank_env("WATSONX_SPACE_ID")
+        else:
+            project_id = (
+                _require_non_blank_str(
+                    self.project_id,
+                    "project_id",
+                    "Pass a valid `project_id` or omit it to use "
+                    "WATSONX_PROJECT_ID or WATSONX_SPACE_ID.",
+                )
+                if self.project_id is not None
+                else None
+            )
+            space_id = (
+                _require_non_blank_str(
+                    self.space_id,
+                    "space_id",
+                    "Pass a valid `space_id` or omit it to use "
+                    "WATSONX_PROJECT_ID or WATSONX_SPACE_ID.",
+                )
+                if self.space_id is not None
+                else None
+            )
 
         if project_id and space_id:
             raise ValueError("Provide either `project_id` or `space_id`, not both.")
@@ -121,6 +189,11 @@ class WatsonxReranker(Reranker):
                 "Pass one as an argument to WatsonxReranker or set the corresponding "
                 "environment variable."
             )
+
+        credentials = ibm_watsonx_ai.Credentials(
+            api_key=api_key,
+            url=url,
+        )
 
         kwargs: Dict = dict(model_id=self.model_name, credentials=credentials)
         if project_id:
@@ -154,14 +227,29 @@ class WatsonxReranker(Reranker):
             inputs=docs,
             params=self._build_params(),
         )
-        results = response["results"]
+        if not isinstance(response, Mapping):
+            raise ValueError(
+                "watsonx.ai rerank response must be a mapping with a 'results' list"
+            )
+        results = response.get("results")
+        if not isinstance(results, list):
+            raise ValueError("watsonx.ai rerank response must contain a 'results' list")
         if not results:
             return self._handle_empty_results(result_set.slice(0, 0))
 
-        indices, scores = zip(
-            *[(result["index"], result["score"]) for result in results]
-        )
-        result_set = result_set.take(list(indices))
+        indices = []
+        scores = []
+        for item in results:
+            if not isinstance(item, Mapping):
+                raise ValueError("Each watsonx.ai rerank result must be a mapping")
+            index = item.get("index")
+            if isinstance(index, bool) or not isinstance(index, int):
+                raise ValueError("Reranker returned an invalid document index")
+            scores.append(_parse_finite_score(item.get("score")))
+            indices.append(index)
+
+        validate_document_indices(indices, len(result_set))
+        result_set = result_set.take(indices)
         result_set = result_set.append_column(
             "_relevance_score", pa.array(scores, type=pa.float32())
         )
@@ -178,18 +266,10 @@ class WatsonxReranker(Reranker):
         else:
             combined_results = self.merge_results(vector_results, fts_results)
         combined_results = self._rerank(combined_results, query)
-        if self.score == "relevance":
-            combined_results = self._keep_relevance_score(combined_results)
-        return combined_results
+        return self._keep_relevance_score(combined_results)
 
     def rerank_vector(self, query: str, vector_results: pa.Table) -> pa.Table:
-        vector_results = self._rerank(vector_results, query)
-        if self.score == "relevance":
-            vector_results = vector_results.drop_columns(["_distance"])
-        return vector_results
+        return self._keep_relevance_score(self._rerank(vector_results, query))
 
     def rerank_fts(self, query: str, fts_results: pa.Table) -> pa.Table:
-        fts_results = self._rerank(fts_results, query)
-        if self.score == "relevance":
-            fts_results = fts_results.drop_columns(["_score"])
-        return fts_results
+        return self._keep_relevance_score(self._rerank(fts_results, query))

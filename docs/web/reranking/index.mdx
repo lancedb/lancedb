@@ -150,6 +150,27 @@ input result sets is missing the `_rowid` column. Therefore, it's recommended to
 - `RRFReranker.rerank_multivector(...)` always requires `_rowid` on its inputs, regardless of
 the `deduplicate` flag.
 
+{/*
+Draft for the Rust and TypeScript multi-vector RRF release.
+
+### Fuse independent vector searches with RRF {#fuse-vector-searches}
+
+Use `RRFReranker.rerankMultivector()` in TypeScript or
+`RRFReranker::rerank_multivector` in Rust to combine ranked lists from
+the same table snapshot. Request row IDs in each search and select the same
+fields. Pass each search as one Arrow table or record batch in TypeScript,
+or one record batch in Rust.
+
+For example, a title search returns A then C, and a body search returns B
+then C. With the default `k = 60`, C ranks first because its two second-place
+hits contribute `2 / 62`, while A and B each receive `1 / 61`.
+
+Each row ID contributes only its first rank in each list. Ties are ordered by
+ascending row ID. With deduplication enabled, the first occurrence supplies
+the original columns, including any distance. Disable deduplication to keep
+all occurrences with their shared `_relevance_score`.
+*/}
+
 ## Implement a custom ranking policy {#creating-custom-rerankers}
 
 Python custom rerankers implement `rerank_hybrid()` and can optionally implement
@@ -208,6 +229,12 @@ query builder, supply the text with `.rerank(reranker, query_string=query)`.
 For independent searches against a single-vector column, submit one query
 vector per search. A multivector column combines multiple query vectors into
 one ranked list.
+
+In Rust and TypeScript, single-mode reranked queries with a positive `limit` and
+`offset` fetch `limit + offset` candidates without applying `offset` in the
+scan, then apply `offset` after reranking (preserving zero-limit behavior when
+`limit == 0`). Python's separate single-mode reranking path still applies
+`offset` in the underlying scan before reranking.
 */}
 
 

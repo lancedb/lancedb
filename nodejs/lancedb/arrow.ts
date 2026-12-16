@@ -41,6 +41,7 @@ import {
   vectorFromArray as badVectorFromArray,
   makeBuilder,
   makeData,
+  tableFromIPC,
 } from "apache-arrow";
 import { Buffers } from "apache-arrow/data";
 import { isLargeList, typedArrayToArrowType } from "./arrow_type";
@@ -56,9 +57,10 @@ import {
   getRegistry,
   parseEmbeddingMetadata,
 } from "./embedding/registry";
-import { validateArrowExtensionSchemas } from "./native";
+import { castEmbeddingColumn, validateArrowExtensionSchemas } from "./native";
 import {
   sanitizeField,
+  sanitizeMetadata,
   sanitizeSchema,
   sanitizeTable,
   sanitizeType,
@@ -175,7 +177,9 @@ export function isIntoVector(value: unknown): value is IntoVector {
     value instanceof Float64Array ||
     value instanceof Uint8Array ||
     (float16ArrayCtor !== undefined && value instanceof float16ArrayCtor) ||
-    (Array.isArray(value) && !Array.isArray(value[0]))
+    utilTypes.isPromise(value) ||
+    (Array.isArray(value) &&
+      (value.length === 0 || typeof value[0] === "number"))
   );
 }
 
@@ -1909,10 +1913,95 @@ function makeVector(
   }
 }
 
+/** Cast supplied vectors with Arrow's strict write semantics before merging. */
+function castSuppliedVectors(
+  supplied: Vector,
+  type: FixedSizeList,
+  column: string,
+): Vector {
+  checkFixedSizeListLengths(Array.from(supplied), type.listSize, column);
+  const input = new ArrowTable({ [column]: supplied });
+  const target = new ArrowTable(new Schema([new Field(column, type, true)]));
+  const ipc = (table: ArrowTable) =>
+    bufferView(RecordBatchFileWriter.writeAll(table).toUint8Array(true));
+  return tableFromIPC(castEmbeddingColumn(ipc(input), ipc(target))).getChild(
+    column,
+  )!;
+}
+
+/** Compute embeddings only for rows that lack a vector. */
+async function embedMissingRows<T>(
+  source: Vector,
+  existing: Vector | undefined,
+  embedding: EmbeddingFunction<T>,
+  destination?: { type: FixedSizeList; column: string },
+) {
+  let supplied =
+    existing !== undefined && existing.nullCount < existing.length
+      ? existing
+      : undefined;
+  const suppliedType = supplied?.type;
+  if (
+    suppliedType !== undefined &&
+    !isFixedSizeList(suppliedType) &&
+    !(destination && (isList(suppliedType) || isLargeList(suppliedType)))
+  ) {
+    throw new Error(
+      "Expected FixedSizeList as datatype for vector field, instead got: " +
+        suppliedType,
+    );
+  }
+
+  if (
+    supplied !== undefined &&
+    destination !== undefined &&
+    !arrowUtil.compareTypes(destination.type, supplied.type)
+  ) {
+    supplied = castSuppliedVectors(
+      supplied,
+      destination.type,
+      destination.column,
+    );
+  }
+  const vectorType =
+    destination?.type ??
+    (isFixedSizeList(suppliedType) ? suppliedType : undefined);
+  let inputs: T[];
+  if (supplied !== undefined) {
+    inputs = [];
+    for (let i = 0; i < supplied.length; i++) {
+      if (!supplied.isValid(i)) {
+        inputs.push(source.get(i));
+      }
+    }
+  } else {
+    inputs = source.toArray() as T[];
+  }
+
+  const vectors = await embedding.computeSourceEmbeddings(inputs);
+  if (vectors.length !== inputs.length) {
+    throw new Error(
+      "Embedding function did not return an embedding for each input element",
+    );
+  }
+  if (supplied === undefined) {
+    return { vectors, vectorType };
+  }
+
+  let next = 0;
+  return {
+    vectors: Array.from(supplied, (vector) =>
+      vector == null ? vectors[next++] : Array.from(vector as Iterable<number>),
+    ),
+    vectorType,
+  };
+}
+
 /** Helper function to apply embeddings from metadata to an input table */
 async function applyEmbeddingsFromMetadata(
   table: ArrowTable,
   schema: Schema,
+  useDestinationVectorType: boolean,
 ): Promise<ArrowTable> {
   const registry = getRegistry();
   const functions = parseEmbeddingMetadata(
@@ -1926,12 +2015,10 @@ async function applyEmbeddingsFromMetadata(
     ]),
   );
 
-  for (const { name, model, sourceColumn, vectorColumn } of functions) {
+  for (const entry of functions) {
+    const { sourceColumn, vectorColumn } = entry;
     const existingColumn = columns[vectorColumn];
-    if (
-      table.numRows === 0 ||
-      (existingColumn && existingColumn.nullCount !== existingColumn.length)
-    ) {
+    if (table.numRows === 0 || existingColumn?.nullCount === 0) {
       continue;
     }
 
@@ -1941,26 +2028,24 @@ async function applyEmbeddingsFromMetadata(
         `Cannot apply embedding function because the source column '${sourceColumn}' was not present in the data`,
       );
     }
-    const provider = registry.get(name);
-    if (!provider) {
-      throw new Error(`Function "${name}" not found in registry`);
-    }
-    const embedding = await provider.create(model);
-    const values = source.toArray();
-    const vectors = await embedding.computeSourceEmbeddings(values);
-    if (vectors.length !== values.length) {
-      throw new Error(
-        "Embedding function did not return an embedding for each input element",
-      );
-    }
-    let destType: DataType;
-    const dtype = schema.fields.find((f) => f.name === vectorColumn)!.type;
-    if (isFixedSizeList(dtype)) {
-      destType = sanitizeType(dtype);
-    } else {
+    const resolved = await registry.parseFunctions(
+      new Map([["embedding_functions", JSON.stringify([entry])]]),
+    );
+    const embedding = resolved.get(vectorColumn)!.function;
+    const schemaType = schema.fields.find((f) => f.name === vectorColumn)!.type;
+    const { vectors, vectorType } = await embedMissingRows(
+      source,
+      existingColumn,
+      embedding,
+      useDestinationVectorType && isFixedSizeList(schemaType)
+        ? { type: schemaType, column: vectorColumn }
+        : undefined,
+    );
+    const destType = vectorType ?? schemaType;
+    if (!isFixedSizeList(destType)) {
       throw new Error(
         "Expected FixedSizeList as datatype for vector field, instead got: " +
-          dtype,
+          destType,
       );
     }
     columns[vectorColumn] = makeVector(
@@ -1995,6 +2080,7 @@ async function applyEmbeddings<T>(
   table: ArrowTable,
   embeddings?: EmbeddingFunctionConfig,
   schema?: SchemaLike,
+  options?: { useDestinationVectorType: boolean },
 ): Promise<ArrowTable> {
   if (schema !== undefined && schema !== null) {
     const target = sanitizeSchema(schema);
@@ -2013,12 +2099,17 @@ async function applyEmbeddings<T>(
     }
   }
   if (schema?.metadata.has("embedding_functions")) {
-    return applyEmbeddingsFromMetadata(table, schema! as Schema);
+    return applyEmbeddingsFromMetadata(
+      table,
+      schema as Schema,
+      options?.useDestinationVectorType ?? false,
+    );
   } else if (embeddings == null || embeddings === undefined) {
     return table;
   }
 
-  let schemaMetadata = schema?.metadata || new Map<string, string>();
+  let schemaMetadata =
+    schema?.metadata ?? table.schema.metadata ?? new Map<string, string>();
 
   if (!(embeddings == null || embeddings === undefined)) {
     const registry = getRegistry();
@@ -2050,7 +2141,14 @@ async function applyEmbeddings<T>(
       // We have an empty table and it already has the embedding column so no work needs to be done
       // Note: we don't return an error like we did below because this is a common occurrence.  For example,
       // if we call convertToTable with 0 records and a schema that includes the embedding
-      return table;
+      let newTable = table;
+      if (schema != null) {
+        newTable = alignTable(newTable, schema as Schema);
+      }
+      return new ArrowTable(
+        new Schema(newTable.schema.fields, schemaMetadata),
+        newTable.batches,
+      );
     }
     const dimensions = embeddings.function.ndims();
     if (dimensions !== undefined) {
@@ -2076,48 +2174,36 @@ async function applyEmbeddings<T>(
       );
     }
   } else {
-    // Check if destination column exists and handle accordingly
-    if (Object.prototype.hasOwnProperty.call(newColumns, destColumn)) {
-      const existingColumn = newColumns[destColumn];
-      // If the column exists but is all null, we can fill it with embeddings
-      if (existingColumn.nullCount !== existingColumn.length) {
-        // Column has non-null values, skip embedding application and return table as-is
-        let newTable = new ArrowTable(newColumns);
-        if (schema != null) {
-          newTable = alignTable(newTable, schema as Schema);
-        }
-        return new ArrowTable(
-          new Schema(newTable.schema.fields, schemaMetadata),
-          newTable.batches,
-        );
+    const existingColumn = newColumns[destColumn];
+    if (existingColumn?.nullCount === 0) {
+      let newTable = new ArrowTable(newColumns);
+      if (schema != null) {
+        newTable = alignTable(newTable, schema as Schema);
       }
+      return new ArrowTable(
+        new Schema(newTable.schema.fields, schemaMetadata),
+        newTable.batches,
+      );
     }
 
-    if (table.batches.length > 1) {
-      throw new Error(
-        "Internal error: `makeArrowTable` unexpectedly created a table with more than one batch",
-      );
-    }
-    const values = sourceColumn.toArray();
-    const vectors = await embeddings.function.computeSourceEmbeddings(
-      values as T[],
+    const { vectors, vectorType } = await embedMissingRows<T>(
+      sourceColumn,
+      existingColumn,
+      embeddings.function,
     );
-    if (vectors.length !== values.length) {
-      throw new Error(
-        "Embedding function did not return an embedding for each input element",
-      );
-    }
     // A function may return null for a row it has no embedding for.
     const dimensions =
+      vectorType?.listSize ??
       (vectors as (ArrayLike<number> | null | undefined)[]).find(
         (vector) => vector != null,
-      )?.length ?? embeddings.function.ndims();
+      )?.length ??
+      embeddings.function.ndims();
     if (dimensions === undefined) {
       throw new Error(
         "Cannot infer the vector dimension because the embedding function returned no embeddings and does not implement `ndims`",
       );
     }
-    const destType = newVectorType(dimensions, innerDestType);
+    const destType = vectorType ?? newVectorType(dimensions, innerDestType);
     newColumns[destColumn] = makeVector(
       vectors,
       destType,
@@ -2153,6 +2239,9 @@ async function applyEmbeddings<T>(
  * This function calls `makeArrowTable` first to create the Arrow Table.
  * Any provided `makeTableOptions` (e.g. a schema) will be passed on to
  * that call.
+ *
+ * Existing vectors are kept. The embedding function only receives source
+ * values for rows that are missing a vector.
  *
  * The embedding function will be passed a column of values (based on the
  * `sourceColumn` of the embedding function) and expects to receive back
@@ -2284,7 +2373,8 @@ function materializeViewData(child: ArrowData, type: DataType): ArrowData {
  *
  * Tables without view columns are returned as-is.
  */
-function materializeViewColumns(table: ArrowTable): ArrowTable {
+/** @internal */
+export function materializeViewColumns(table: ArrowTable): ArrowTable {
   const replacements = new Map<number, DataType>();
   table.schema.fields.forEach((field, i) => {
     if (field.type.typeId === UTF8_VIEW_TYPE_ID) {
@@ -2335,11 +2425,16 @@ export async function fromTableToBuffer(
   if (schema !== undefined && schema !== null) {
     schema = sanitizeSchema(schema);
   }
-  const tableWithEmbeddings = materializeViewColumns(
-    await applyEmbeddings(table, embeddings, schema),
+  const sanitized = sanitizeTable(table);
+  return serializeTableToBuffer(
+    await applyEmbeddings(sanitized, embeddings, schema),
   );
-  validateBlobSchema(tableWithEmbeddings.schema);
-  const writer = RecordBatchFileWriter.writeAll(tableWithEmbeddings);
+}
+
+async function serializeTableToBuffer(table: ArrowTable): Promise<Buffer> {
+  table = materializeViewColumns(table);
+  validateBlobSchema(table.schema);
+  const writer = RecordBatchFileWriter.writeAll(table);
   return bufferView(await writer.toUint8Array());
 }
 
@@ -2372,7 +2467,13 @@ export async function fromDataToBuffer(
         throw new Error(`Found field not in schema: ${unknown.name}`);
       }
       const alignedTable = alignTableToSchema(table, schema);
-      return fromTableToBuffer(alignedTable, embeddings, schema);
+      // Backfill in the write schema's type so new embeddings do not lose
+      // precision in the input column's type before the native write.
+      return serializeTableToBuffer(
+        await applyEmbeddings(alignedTable, embeddings, schema, {
+          useDestinationVectorType: true,
+        }),
+      );
     } else {
       return fromTableToBuffer(table, embeddings, schema);
     }
@@ -2408,7 +2509,9 @@ export async function fromRecordBatchToBuffer(
   batch: RecordBatch,
 ): Promise<Buffer> {
   // Arrow writers require data types from their own library instance.
-  const table = sanitizeTable({ schema: batch.schema, batches: [batch] });
+  const table = materializeViewColumns(
+    sanitizeTable({ schema: batch.schema, batches: [batch] }),
+  );
   const writer = new RecordBatchFileWriter().writeAll(table);
   return bufferView(await writer.toUint8Array());
 }
@@ -2421,7 +2524,10 @@ export async function fromRecordBatchToBuffer(
 export async function fromRecordBatchToStreamBuffer(
   batch: RecordBatch,
 ): Promise<Buffer> {
-  const table = materializeViewColumns(new ArrowTable([batch]));
+  // Arrow writers require data types from their own library instance.
+  const table = materializeViewColumns(
+    sanitizeTable({ schema: batch.schema, batches: [batch] }),
+  );
   const writer = RecordBatchStreamWriter.writeAll(table);
   return bufferView(await writer.toUint8Array());
 }
@@ -2439,8 +2545,12 @@ export async function fromTableToStreamBuffer(
   embeddings?: EmbeddingFunctionConfig,
   schema?: SchemaLike,
 ): Promise<Buffer> {
+  if (schema !== undefined && schema !== null) {
+    schema = sanitizeSchema(schema);
+  }
+  const sanitized = sanitizeTable(table);
   const tableWithEmbeddings = materializeViewColumns(
-    await applyEmbeddings(table, embeddings, schema),
+    await applyEmbeddings(sanitized, embeddings, schema),
   );
   const writer = RecordBatchStreamWriter.writeAll(tableWithEmbeddings);
   return bufferView(await writer.toUint8Array());
@@ -2694,7 +2804,7 @@ interface JsonField {
   name: string;
   type: JsonDataType;
   nullable: boolean;
-  metadata: Map<string, string>;
+  metadata: Record<string, string>;
 }
 
 // Lance spells time units as "s", "ms", "us" and "ns", not as arrow's
@@ -2826,11 +2936,12 @@ export function dataTypeToJson(dataType: DataType): JsonDataType {
 }
 
 function fieldToJson(field: Field): JsonField {
+  const metadata = sanitizeMetadata(field.metadata);
   return {
     name: field.name,
     type: dataTypeToJson(field.type),
     nullable: field.nullable,
-    metadata: field.metadata,
+    metadata: metadata ? Object.fromEntries(metadata) : {},
   };
 }
 

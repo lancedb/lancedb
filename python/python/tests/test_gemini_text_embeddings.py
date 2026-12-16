@@ -10,7 +10,7 @@ import pytest
 
 import lancedb
 from lancedb.embeddings import get_registry
-from lancedb.embeddings.gemini_text import GeminiText
+from lancedb.embeddings.gemini_text import EMBEDDING_BATCH_SIZE, GeminiText
 from lancedb.pydantic import LanceModel, Vector
 
 # Leading components of the unnormalized vector returned for each text
@@ -114,3 +114,153 @@ def test_source_embeddings_skip_null_and_empty_texts(fake_genai, monkeypatch):
     sent.clear()
     assert model.compute_source_embeddings([None, ""]) == [None, None]
     assert sent == []
+
+
+def test_source_embeddings_forward_document_title(fake_genai, monkeypatch):
+    model = get_registry().get("gemini-text").create()
+    configs = []
+    embed = model.client.models.embed_content
+
+    def record(model, contents, config):
+        configs.append(config)
+        return embed(model, contents, config)
+
+    monkeypatch.setattr(model.client.models, "embed_content", record)
+    model.compute_source_embeddings(["a"], title="Field notes")
+    model.compute_source_embeddings(["b"], title="Ignored", task_type="retrieval_query")
+    assert configs[0].title == "Field notes"
+    assert not hasattr(configs[1], "title")
+
+
+@pytest.mark.parametrize(
+    ("response_counts", "expected_message"),
+    [
+        ([99, 2], "99 embeddings for 100 texts"),
+        ([101, 0], "101 embeddings for 100 texts"),
+    ],
+)
+def test_source_embeddings_reject_compensating_chunk_counts(
+    fake_genai, monkeypatch, response_counts, expected_message
+):
+    model = get_registry().get("gemini-text").create()
+    calls = []
+    counts = iter(response_counts)
+
+    def embed_content(model, contents, config):
+        calls.append(len(contents))
+        count = next(counts)
+        values = RAW["a"] + [0.0] * (config.output_dimensionality - len(RAW["a"]))
+        return SimpleNamespace(
+            embeddings=[SimpleNamespace(values=values) for _ in range(count)]
+        )
+
+    monkeypatch.setattr(model.client.models, "embed_content", embed_content)
+    texts = ["a"] * EMBEDDING_BATCH_SIZE + ["b"]
+
+    with pytest.raises(ValueError, match=expected_message):
+        model.compute_source_embeddings(texts)
+
+    assert calls == [EMBEDDING_BATCH_SIZE]
+
+
+@pytest.mark.parametrize(
+    ("response", "expected_message"),
+    [
+        (SimpleNamespace(embeddings=None), "0 embeddings for 2 texts"),
+        (SimpleNamespace(embeddings=[]), "0 embeddings for 2 texts"),
+        (
+            SimpleNamespace(embeddings=[SimpleNamespace(values=[0.25, 0.0]), None]),
+            "missing embedding",
+        ),
+        (
+            SimpleNamespace(
+                embeddings=[
+                    SimpleNamespace(values=[0.25, 0.0]),
+                    SimpleNamespace(values=None),
+                ]
+            ),
+            "missing embedding",
+        ),
+        (
+            SimpleNamespace(
+                embeddings=[
+                    SimpleNamespace(values=[0.25, 0.0]),
+                    SimpleNamespace(values=[]),
+                ]
+            ),
+            "missing embedding",
+        ),
+        (
+            SimpleNamespace(embeddings=(x for x in [])),
+            "invalid embeddings payload",
+        ),
+    ],
+)
+def test_source_embeddings_reject_missing_embeddings(
+    fake_genai, monkeypatch, response, expected_message
+):
+    model = get_registry().get("gemini-text").create(dim=2)
+    monkeypatch.setattr(
+        model.client.models,
+        "embed_content",
+        lambda model, contents, config: response,
+    )
+
+    with pytest.raises(ValueError, match=expected_message):
+        model.compute_source_embeddings(["a", "b"])
+
+
+def test_source_embeddings_preserve_null_and_empty_positions_across_chunks(
+    fake_genai, monkeypatch
+):
+    model = get_registry().get("gemini-text").create()
+    chunk_sizes = []
+    embed_content = model.client.models.embed_content
+
+    def record(model, contents, config):
+        chunk_sizes.append(len(contents))
+        return embed_content(model=model, contents=contents, config=config)
+
+    monkeypatch.setattr(model.client.models, "embed_content", record)
+    texts = [None] + ["a"] * 50 + [""] + ["a"] * 50 + [None, "b", ""]
+    out = model.compute_source_embeddings(texts)
+
+    assert chunk_sizes == [EMBEDDING_BATCH_SIZE, 1]
+    assert len(out) == len(texts)
+    assert [idx for idx, vec in enumerate(out) if vec is None] == [0, 51, 102, 104]
+    for idx in list(range(1, 51)) + list(range(52, 102)):
+        assert out[idx] is not None
+        assert out[idx][:2].tolist() == RAW["a"]
+    assert out[103] is not None
+    assert out[103][:2].tolist() == RAW["b"]
+
+
+def test_source_embeddings_missing_value_reports_caller_index(fake_genai, monkeypatch):
+    model = get_registry().get("gemini-text").create(dim=2)
+    monkeypatch.setattr(
+        model.client.models,
+        "embed_content",
+        lambda model, contents, config: SimpleNamespace(
+            embeddings=[
+                SimpleNamespace(values=[0.25, 0.0]),
+                SimpleNamespace(values=None),
+            ]
+        ),
+    )
+
+    with pytest.raises(ValueError, match="missing embedding values at index 3"):
+        model.compute_source_embeddings([None, "a", "", "b"])
+
+
+@pytest.mark.parametrize("values", [[0.1], [0.1, 0.2, 0.3], [[0.1, 0.2]], 0.1])
+def test_gemini_text_checks_vector_shape_before_normalization(
+    fake_genai, monkeypatch, values
+):
+    model = get_registry().get("gemini-text").create(dim=2, normalize=True)
+    response = SimpleNamespace(
+        embeddings=[SimpleNamespace(values=RAW["a"]), SimpleNamespace(values=values)]
+    )
+    monkeypatch.setattr(model.client.models, "embed_content", lambda **kwargs: response)
+
+    with pytest.raises(ValueError, match=r"shape .* at index 3, expected"):
+        model.compute_source_embeddings([None, "a", "", "b"])

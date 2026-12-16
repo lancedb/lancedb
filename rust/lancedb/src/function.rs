@@ -249,9 +249,11 @@ pub enum BlobWriterListItem {
     Item,
 }
 
-/// Scalar or named-struct Function output.
+/// Scalar, named-struct or table Function output.
 ///
 /// `kind` remains a string so unknown future result shapes can be decoded.
+/// A `table` output's `fields` are the columns of the rows the Function
+/// yields, zero or more per input row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionOutput {
     pub kind: String,
@@ -1831,33 +1833,28 @@ impl Default for FunctionQuarantineOptions {
     }
 }
 
-/// Which snapshot and how much producing-version metadata to read.
+/// Select a table snapshot and the stable IDs to look up.
+#[serde_with::serde_as]
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct FunctionProvenanceOptions {
+    /// Defaults to the table handle's read version.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<u64>,
+    /// Omit to read all live rows on a small table. An empty list selects no rows.
+    #[serde_as(as = "Option<Vec<serde_with::DisplayFromStr>>")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub limit: Option<usize>,
+    pub row_ids: Option<Vec<u64>>,
 }
 
-/// The Function and job that produced one stored value.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FunctionValueProvenance {
-    pub job_id: String,
-    pub column: String,
-    pub function_name: String,
-    pub function_version: String,
-    pub row_id: Option<u64>,
-    pub row_address: Option<u64>,
-    pub source_version: u64,
-    pub published_version: u64,
-}
+pub use crate::table::function_provenance::{
+    Attribution, Producer, Record as FunctionValueProvenance,
+};
 
-/// A bounded set of per-row producing-version records.
+/// Complete answers for the selected rows, in request order.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FunctionProvenance {
     pub records: Vec<FunctionValueProvenance>,
-    pub truncated: bool,
 }
 
 impl RefreshColumnResult {

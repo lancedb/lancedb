@@ -163,6 +163,14 @@ class RemoteDBConnection(DBConnection):
                 stacklevel=2,
             )
 
+        if connection_timeout is not None or read_timeout is not None:
+            timeout_config = (
+                replace(client_config.timeout_config)
+                if client_config.timeout_config is not None
+                else TimeoutConfig()
+            )
+            client_config = replace(client_config, timeout_config=timeout_config)
+
         if connection_timeout is not None:
             warnings.warn(
                 "connection_timeout is deprecated and will be removed in a future "

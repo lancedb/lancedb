@@ -22,6 +22,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.regex.Pattern;
 
 /**
  * The RTE write path for one LanceDB Enterprise table.
@@ -71,6 +72,11 @@ public class LanceDbTableRTE {
   private static final long RETRY_BACKOFF_BASE_MS = 100L;
   private static final long RETRY_BACKOFF_MAX_MS = 5_000L;
 
+  private static final int MAX_TABLE_NAME_CHARS = 128;
+  private static final int MAX_NAMESPACE_NAME_CHARS = 64;
+  private static final int MAX_NAMESPACE_COMPONENTS = 10;
+  private static final Pattern IDENTIFIER_SEGMENT_PATTERN = Pattern.compile("[A-Za-z0-9._-]+");
+
   private final LanceDbRestClient client;
   private final String tableIdentifier;
 
@@ -85,11 +91,49 @@ public class LanceDbTableRTE {
     if (client == null) {
       throw new IllegalArgumentException("Client cannot be null");
     }
+    validateTableIdentifier(tableIdentifier);
+    this.client = client;
+    this.tableIdentifier = tableIdentifier;
+  }
+
+  private static void validateTableIdentifier(String tableIdentifier) {
     if (tableIdentifier == null || tableIdentifier.trim().isEmpty()) {
       throw new IllegalArgumentException("Table identifier cannot be null or empty");
     }
-    this.client = client;
-    this.tableIdentifier = tableIdentifier;
+    String[] segments = tableIdentifier.split("\\$", -1);
+    int namespaceCount = segments.length - 1;
+    if (namespaceCount > MAX_NAMESPACE_COMPONENTS) {
+      throw new IllegalArgumentException(
+          "Table identifier cannot have more than "
+              + MAX_NAMESPACE_COMPONENTS
+              + " namespace components");
+    }
+    if (namespaceCount > 1 && "public".equals(segments[0])) {
+      throw new IllegalArgumentException("Multi-component namespace cannot start with 'public'");
+    }
+    for (int i = 0; i < segments.length; i++) {
+      String segment = segments[i];
+      boolean isTableSegment = i == segments.length - 1;
+      int maxLen = isTableSegment ? MAX_TABLE_NAME_CHARS : MAX_NAMESPACE_NAME_CHARS;
+      String kind = isTableSegment ? "table name" : "namespace component";
+      if (segment.isEmpty() || ".".equals(segment) || "..".equals(segment)) {
+        throw new IllegalArgumentException(
+            "Invalid "
+                + kind
+                + " segment in table identifier: must be non-empty and not '.' or '..'");
+      }
+      if (segment.length() > maxLen) {
+        throw new IllegalArgumentException(
+            "Invalid " + kind + " segment in table identifier: exceeds " + maxLen + " characters");
+      }
+      if (!IDENTIFIER_SEGMENT_PATTERN.matcher(segment).matches()) {
+        throw new IllegalArgumentException(
+            "Invalid "
+                + kind
+                + " segment in table identifier: only ASCII alphanumeric characters, '-', '_', and"
+                + " '.' are allowed");
+      }
+    }
   }
 
   /**
@@ -193,8 +237,9 @@ public class LanceDbTableRTE {
   }
 
   private static Optional<RTEStats> parseRteStats(JsonNode response) {
-    JsonNode stats = response.path("rte_stats");
-    return stats.isMissingNode() || stats.isNull()
+    JsonFields.requiredObject(response, "get_rte_stats response");
+    JsonNode stats = response.get("rte_stats");
+    return stats == null || stats.isNull()
         ? Optional.empty()
         : Optional.of(RTEStats.fromJson(stats));
   }

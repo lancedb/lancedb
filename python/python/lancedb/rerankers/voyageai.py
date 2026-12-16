@@ -10,6 +10,7 @@ import pyarrow as pa
 
 from ..util import attempt_import_or_raise
 from .base import Reranker
+from .util import validate_document_indices
 
 
 class VoyageAIReranker(Reranker):
@@ -29,7 +30,8 @@ class VoyageAIReranker(Reranker):
     column : str, default "text"
         The name of the column to use as input to the cross encoder model.
     top_n : int, default None
-        The number of results to return. If None, will return all results.
+        The number of results to return. Must be a positive, non-boolean
+        integer or None. If None, will return all results.
     return_score : str, default "relevance"
         options are "relevance" or "all".
     api_key : str, default None
@@ -49,6 +51,10 @@ class VoyageAIReranker(Reranker):
         truncation: Optional[bool] = True,
     ):
         super().__init__(return_score)
+        if top_n is not None and (
+            isinstance(top_n, bool) or not isinstance(top_n, int) or top_n <= 0
+        ):
+            raise ValueError("top_n must be a positive integer or None")
         self.model_name = model_name
         self.column = column
         self.top_n = top_n
@@ -61,14 +67,20 @@ class VoyageAIReranker(Reranker):
     @cached_property
     def _client(self):
         voyageai = attempt_import_or_raise("voyageai")
-        if os.environ.get("VOYAGE_API_KEY") is None and self.api_key is None:
+        api_key = next(
+            (
+                key
+                for key in (self.api_key, os.environ.get("VOYAGE_API_KEY"))
+                if isinstance(key, str) and key.strip()
+            ),
+            None,
+        )
+        if api_key is None:
             raise ValueError(
                 "VOYAGE_API_KEY not set. Either set it in your environment or "
                 "pass it as `api_key` argument to the VoyageAIReranker."
             )
-        return voyageai.Client(
-            api_key=self.api_key or os.environ.get("VOYAGE_API_KEY"),
-        )
+        return voyageai.Client(api_key=api_key)
 
     def _rerank(self, result_set: pa.Table, query: str):
         if len(result_set) > 0 and result_set[self.column].null_count:
@@ -93,6 +105,7 @@ class VoyageAIReranker(Reranker):
         indices, scores = list(
             zip(*[(result.index, result.relevance_score) for result in results])
         )  # tuples
+        validate_document_indices(indices, len(result_set))
         result_set = result_set.take(list(indices))
         # add the scores
         result_set = result_set.append_column(
@@ -119,13 +132,7 @@ class VoyageAIReranker(Reranker):
         return combined_results
 
     def rerank_vector(self, query: str, vector_results: pa.Table):
-        vector_results = self._rerank(vector_results, query)
-        if self.score == "relevance":
-            vector_results = vector_results.drop_columns(["_distance"])
-        return vector_results
+        return self._keep_relevance_score(self._rerank(vector_results, query))
 
     def rerank_fts(self, query: str, fts_results: pa.Table):
-        fts_results = self._rerank(fts_results, query)
-        if self.score == "relevance":
-            fts_results = fts_results.drop_columns(["_score"])
-        return fts_results
+        return self._keep_relevance_score(self._rerank(fts_results, query))

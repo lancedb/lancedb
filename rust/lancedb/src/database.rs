@@ -14,11 +14,13 @@
 //!  * Tables may be managed by a database system (e.g. Postgres)
 //!  * A custom table implementation (e.g. remote table, etc.) may be used
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
+use arrow_schema::Schema;
 use lance::dataset::ReadParams;
 use lance_io::object_store::ObjectStoreParams;
 use lance_namespace::LanceNamespace;
@@ -27,6 +29,7 @@ use lance_namespace::models::{
     DescribeNamespaceResponse, DropNamespaceRequest, DropNamespaceResponse, ListNamespacesRequest,
     ListNamespacesResponse, ListTablesRequest, ListTablesResponse,
 };
+use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 
 use crate::data::scannable::Scannable;
 use crate::docs::DocLink;
@@ -527,6 +530,10 @@ pub trait Database:
 {
     /// Get the uri of the database
     fn uri(&self) -> &str;
+    /// Return the connection's shared Lance session, if any.
+    fn session(&self) -> Option<Arc<lance::session::Session>> {
+        None
+    }
     /// Get the read consistency of the database
     async fn read_consistency(&self) -> Result<ReadConsistency>;
     /// List immediate child namespace names in the given namespace
@@ -1019,115 +1026,63 @@ pub trait Database:
     async fn namespace_client_config(&self) -> Result<(String, HashMap<String, String>)>;
 }
 
-/// Build bare exact-path read grants for `initial_bases` on an `ExistOk` retry
-/// without guessing manifest base IDs from request order.
-///
-/// - Preserves all pre-existing `caller_grants` intact.
-/// - Checks only pre-existing `caller_grants` (never entries added in this
-///   loop) so nested `initial_bases` in the same request stay independently
-///   authorized.
-/// - Leaves `base_<id>.*` credential resolution to post-load manifest binding,
-///   which resolves strictly by the existing manifest's authoritative `(id, path)`.
-pub(crate) fn authorize_initial_base_paths(
-    caller_grants: &HashMap<String, ObjectStoreParams>,
-    initial_bases: Option<&[lance_table::format::BasePath]>,
-) -> HashMap<String, ObjectStoreParams> {
-    let mut grants = caller_grants.clone();
-    let Some(initial_bases) = initial_bases else {
-        return grants;
-    };
-
-    for base in initial_bases {
-        // Respect pre-existing caller prefix grants, but never let a generated
-        // entry for an earlier base in this same request shadow a nested base.
-        let already_granted = caller_grants.iter().any(|(prefix, params)| {
-            lance_io::object_store::storage_prefix_match(
-                prefix,
-                &base.path,
-                params.storage_options(),
-            )
-            .ok()
-            .flatten()
-            .is_some()
-        });
-        if !already_granted {
-            grants.entry(base.path.clone()).or_default();
-        }
+/// Inherit the committed Managed Blob policy when an exist-ok request omits it.
+fn inherit_managed_blob_policy<'a>(requested: &'a Schema, existing: &Schema) -> Cow<'a, Schema> {
+    if let (None, Some(policy)) = (
+        requested.metadata().get(MANAGED_BLOBS_META_KEY),
+        existing.metadata().get(MANAGED_BLOBS_META_KEY),
+    ) {
+        let mut schema = requested.clone();
+        schema
+            .metadata
+            .insert(MANAGED_BLOBS_META_KEY.to_owned(), policy.clone());
+        Cow::Owned(schema)
+    } else {
+        Cow::Borrowed(requested)
     }
-
-    grants
 }
 
-#[cfg(test)]
-mod initial_base_tests {
-    use super::*;
-
-    #[test]
-    fn authorize_initial_base_paths_keeps_nested_independent_and_preserves_caller_grants() {
-        let parent = "file:///tmp/nested-root";
-        let child = "file:///tmp/nested-root/child";
-        let explicit = "file:///tmp/explicit-base";
-        let caller_covered = "file:///tmp/caller-root/sub";
-        let caller_grants = HashMap::from([(
-            "file:///tmp/caller-root".to_string(),
-            ObjectStoreParams {
-                storage_options_accessor: Some(Arc::new(
-                    lance_io::object_store::StorageOptionsAccessor::with_static_options(
-                        HashMap::from([("opt".to_string(), "from-caller".to_string())]),
-                    ),
-                )),
-                ..Default::default()
-            },
-        )]);
-
-        let initial_bases = vec![
-            lance_table::format::BasePath {
-                id: 2,
-                name: Some("explicit".to_string()),
-                path: explicit.to_string(),
-                is_dataset_root: false,
-            },
-            lance_table::format::BasePath {
-                id: 0,
-                name: Some("parent".to_string()),
-                path: parent.to_string(),
-                is_dataset_root: false,
-            },
-            lance_table::format::BasePath {
-                id: 0,
-                name: Some("child".to_string()),
-                path: child.to_string(),
-                is_dataset_root: false,
-            },
-            lance_table::format::BasePath {
-                id: 0,
-                name: Some("covered".to_string()),
-                path: caller_covered.to_string(),
-                is_dataset_root: false,
-            },
-        ];
-
-        let grants = authorize_initial_base_paths(&caller_grants, Some(&initial_bases));
-
-        for path in [parent, child, explicit] {
-            let params = grants.get(path).expect("bare path grant must exist");
-            assert!(
-                params.storage_options().is_none(),
-                "bare path grant must defer option binding to manifest resolution: {path}"
-            );
+/// Build base-store grants for idempotent `create_table(..., exist_ok=True)` retries.
+///
+/// Preserves explicit caller `base_store_params` (including parent-prefix grants) and
+/// authorizes any cross-authority `initial_bases` requested by the caller without adding
+/// empty bindings for same-authority bases (which use primary / `base_<id>.*` options).
+pub(crate) fn exist_ok_base_store_params(
+    table_uri: &str,
+    storage_options: Option<&HashMap<String, String>>,
+    write_params: Option<&lance::dataset::WriteParams>,
+) -> HashMap<String, ObjectStoreParams> {
+    let Some(write_params) = write_params else {
+        return HashMap::new();
+    };
+    let mut grants = write_params.base_store_params.clone().unwrap_or_default();
+    let Some(initial_bases) = write_params.initial_bases.as_ref() else {
+        return grants;
+    };
+    for base in initial_bases {
+        if base.path.is_empty() {
+            continue;
         }
-        assert!(
-            !grants.contains_key(caller_covered),
-            "pre-existing caller prefix grant must not be shadowed"
-        );
-        assert_eq!(
-            grants
-                .get("file:///tmp/caller-root")
-                .and_then(ObjectStoreParams::storage_options),
-            Some(&HashMap::from([(
-                "opt".to_string(),
-                "from-caller".to_string()
-            )]))
-        );
+        if grants.contains_key(&base.path)
+            || grants.keys().any(|prefix| {
+                lance_io::object_store::storage_prefix_match(prefix, &base.path)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })
+        {
+            continue;
+        }
+        if lance_io::object_store::is_same_registered_base_authority(
+            table_uri,
+            storage_options,
+            &base.path,
+        )
+        .unwrap_or(false)
+        {
+            continue;
+        }
+        grants.insert(base.path.clone(), ObjectStoreParams::default());
     }
+    grants
 }

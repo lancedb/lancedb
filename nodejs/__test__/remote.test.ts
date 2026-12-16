@@ -677,6 +677,61 @@ describe("remote connection", () => {
     expect(requests).toEqual(["/v1/table/test/describe/"]);
   });
 
+  it("rejects empty raw query vectors before sending an Enterprise query", async () => {
+    const requests: string[] = [];
+    const scanResponse = tableToIPC(tableFromArrays({ id: [42] }), "stream");
+    const float16ArrayCtor = (globalThis as unknown as Record<string, unknown>)
+      .Float16Array as (new (values: number[]) => unknown) | undefined;
+
+    await withMockDatabase(
+      (req, res) => {
+        requests.push(req.url ?? "");
+        if (req.url === "/v1/table/test/describe/") {
+          res
+            .writeHead(200, { "Content-Type": "application/json" })
+            .end(JSON.stringify({ version: 1, schema: { fields: [] } }));
+        } else {
+          req.resume();
+          res
+            .writeHead(200, {
+              "Content-Type": "application/vnd.apache.arrow.stream",
+            })
+            .end(scanResponse);
+        }
+      },
+      async (db) => {
+        const table = await db.openTable("test");
+        expect(() => table.vectorSearch(new Float64Array([]))).toThrow(
+          "Query vector must not be empty",
+        );
+        expect(() =>
+          table
+            .vectorSearch(new Float64Array([1.0, 0.0]))
+            .addQueryVector(new Float64Array([])),
+        ).toThrow("Query vector must not be empty");
+        await expect(
+          table.vectorSearch(Promise.resolve(new Float64Array([]))).toArray(),
+        ).rejects.toThrow("Query vector must not be empty");
+        expect(() => table.vectorSearch(new Uint8Array([]))).toThrow(
+          "Query vector must not be empty",
+        );
+        if (float16ArrayCtor !== undefined) {
+          expect(() =>
+            table.vectorSearch(new float16ArrayCtor([]) as Float32Array),
+          ).toThrow("Query vector must not be empty");
+          await expect(
+            table
+              .vectorSearch(
+                Promise.resolve(new float16ArrayCtor([]) as Float32Array),
+              )
+              .toArray(),
+          ).rejects.toThrow("Query vector must not be empty");
+        }
+      },
+    );
+    expect(requests).toEqual(["/v1/table/test/describe/"]);
+  });
+
   it.each([false, true])(
     "preserves an empty query's schema with an empty batch: %s",
     async (withEmptyBatch) => {
@@ -816,6 +871,14 @@ describe("remote connection", () => {
       },
       async (db) => {
         const table = await db.openTable("items");
+
+        await expect(
+          db.createTable("new_items", [{ id: 1n }], {
+            allowExternalBlobOutsideBases: true,
+          }),
+        ).rejects.toThrow(
+          "allow_external_blob_outside_bases is not supported for table creation in LanceDB Enterprise",
+        );
 
         await expect(
           table.add([{ id: 1n }], {
@@ -1534,9 +1597,9 @@ describe("remote connection", () => {
           } else if (path === "/v1/table/docs/errors/quarantine") {
             res.writeHead(200).end('{"rows_affected":2}');
           } else if (path === "/v1/table/docs/function_provenance") {
-            res.writeHead(200).end(`{"truncated":true,"records":[{
-              "column":"embedding", "job_id":"refresh-1", "function_name":"embed",
-              "function_version":"2", "row_id":${stableId}, "row_address":null,
+            res.writeHead(200).end(`{"records":[{
+              "status":"known", "job_id":"refresh-1", "object_id":"model",
+              "version":"2", "row_id":"${stableId}", "manifest_digest":"digest-2",
               "source_version":7, "published_version":8
             }]}`);
           } else {
@@ -1590,15 +1653,20 @@ describe("remote connection", () => {
         await expect(
           table.quarantineFailed("embedding", { quarantined: false }),
         ).resolves.toBe(2);
+        const legacy = { version: 8n, limit: 1 };
+        await expect(
+          table.functionProvenance("embedding", legacy),
+        ).rejects.toThrow("Use rowIds");
         const provenance = await table.functionProvenance("embedding", {
           version: 8n,
-          limit: 1,
+          rowIds: [stableId],
         });
-        expect(provenance.truncated).toBe(true);
         expect(provenance.records[0]).toMatchObject({
           jobId: "refresh-1",
-          functionName: "embed",
-          functionVersion: "2",
+          status: "known",
+          objectId: "model",
+          manifestDigest: "digest-2",
+          version: "2",
           rowId: stableId,
           sourceVersion: 7n,
           publishedVersion: 8n,
@@ -1670,7 +1738,7 @@ describe("remote connection", () => {
       probe,
       [
         "/v1/table/docs/function_provenance",
-        { column: "embedding", version: 8, limit: 1 },
+        { column: "embedding", version: 8, ["row_ids"]: [stableId.toString()] },
       ],
       ["/v1/table/docs/backfill_column", { column: "embedding" }],
       ["/v1/jobs/wait", { ["job_id"]: "refresh-1", ["timeout_seconds"]: 20 }],

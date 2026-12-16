@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { isDate, isMap, isRegExp, isSet } from "node:util/types";
+import { bindErrorTranslator } from "./errors";
+
 /** Pagination controls for lazy resource listings. */
 export interface ListingOptions {
   /** Starting continuation token; omitted starts at the beginning. */
@@ -9,18 +12,43 @@ export interface ListingOptions {
   pageLimit?: number;
 }
 
+function isListingOptionsObject(value: unknown): value is ListingOptions {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    !isDate(value) &&
+    !isMap(value) &&
+    !isSet(value) &&
+    !isRegExp(value)
+  );
+}
+
 /** @internal */
-export function validateListingOptions(options: ListingOptions): void {
+export function validateListingOptions(
+  options?: ListingOptions,
+): ListingOptions {
+  if (options !== undefined && !isListingOptionsObject(options)) {
+    throw new Error("Listing options must be an object");
+  }
+  const pageLimit = options?.pageLimit;
   if (
-    options.pageLimit !== undefined &&
-    (!Number.isInteger(options.pageLimit) ||
-      options.pageLimit <= 0 ||
-      options.pageLimit > 2147483647)
+    pageLimit !== undefined &&
+    (!Number.isInteger(pageLimit) || pageLimit <= 0 || pageLimit > 2147483647)
   ) {
     throw new Error(
       "Listing page limit must be an integer between 1 and 2147483647",
     );
   }
+  const pageToken = options?.pageToken;
+  const normalized: ListingOptions = {};
+  if (pageToken !== undefined) {
+    normalized.pageToken = pageToken;
+  }
+  if (pageLimit !== undefined) {
+    normalized.pageLimit = pageLimit;
+  }
+  return normalized;
 }
 
 /**
@@ -42,7 +70,9 @@ export class Listing<T> implements AsyncIterableIterator<T> {
       numPageResults(): number;
       pageToken(): string | null | undefined;
     },
-  ) {}
+  ) {
+    bindErrorTranslator(inner);
+  }
 
   [Symbol.asyncIterator](): AsyncIterableIterator<T> {
     return this;

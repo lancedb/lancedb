@@ -237,6 +237,46 @@ async def test_write_selected_hf_splits(tmp_path, asynchronous, operation):
     assert actual.schema.equals(schema, check_metadata=True)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("operation", ["create", "add"])
+async def test_write_empty_hf_dataset_dict_raises_value_error(
+    tmp_path: Path, asynchronous: bool, operation: str
+):
+    data = datasets.DatasetDict()
+    existing = pa.table({"id": [1, 2], "split": ["train", "test"]})
+    if asynchronous:
+        db = await lancedb.connect_async(tmp_path)
+        if operation == "create":
+            with pytest.raises(
+                ValueError, match="Cannot create table from empty DatasetDict"
+            ):
+                await db.create_table("empty_splits", data)
+        else:
+            table = await db.create_table("empty_splits", existing)
+            with pytest.raises(
+                ValueError, match="Cannot create table from empty DatasetDict"
+            ):
+                await table.add(data)
+            assert await table.count_rows() == 2
+            assert (await table.to_arrow()).to_pylist() == existing.to_pylist()
+    else:
+        db = lancedb.connect(tmp_path)
+        if operation == "create":
+            with pytest.raises(
+                ValueError, match="Cannot create table from empty DatasetDict"
+            ):
+                db.create_table("empty_splits", data)
+        else:
+            table = db.create_table("empty_splits", existing)
+            with pytest.raises(
+                ValueError, match="Cannot create table from empty DatasetDict"
+            ):
+                table.add(data)
+            assert table.count_rows() == 2
+            assert table.to_arrow().to_pylist() == existing.to_pylist()
+
+
 @pytest.mark.parametrize("format_type", [None, "numpy", "pandas", "arrow"])
 @pytest.mark.parametrize("empty", [False, True])
 def test_selected_hf_reader_is_rescannable(format_type, empty):

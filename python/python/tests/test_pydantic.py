@@ -15,10 +15,12 @@ import pytest
 import collections.abc
 from typing import Mapping, Sequence
 from lancedb.conftest import MockTextEmbeddingFunction
+from lancedb.index import FTS
 from lancedb.pydantic import (
     LanceModel,
     MultiVector,
     Vector,
+    model_to_dict,
     pydantic_to_schema,
 )
 from packaging.version import Version
@@ -131,6 +133,31 @@ def test_optional_structs():
         ]
     )
     assert schema == expect_schema
+
+
+def test_nested_root_models_use_their_root_type():
+    class Tags(pydantic.RootModel[list[str]]):
+        pass
+
+    class MaybeTags(pydantic.RootModel[Optional[list[str]]]):
+        pass
+
+    class TestModel(LanceModel):
+        tags: Tags
+        maybe_tags: MaybeTags
+
+    row = TestModel(tags=["news", "python"], maybe_tags=None)
+    schema = pydantic_to_schema(TestModel)
+
+    assert schema == pa.schema(
+        [
+            pa.field("tags", pa.list_(pa.utf8()), False),
+            pa.field("maybe_tags", pa.list_(pa.utf8()), True),
+        ]
+    )
+    assert pa.Table.from_pylist([model_to_dict(row)], schema=schema).to_pylist() == [
+        {"tags": ["news", "python"], "maybe_tags": None}
+    ]
 
 
 def test_optional_struct_list_py310():
@@ -1360,6 +1387,45 @@ def test_aliased_lance_model_reads_back_its_own_table(mem_db):
     assert item.user_id == 1
     [item] = tbl.search().to_pydantic(Item)
     assert item.user_id == 1
+
+
+def test_to_pydantic_with_forbidden_extra_skips_search_columns(mem_db):
+    class Item(LanceModel):
+        model_config = pydantic.ConfigDict(extra="forbid")
+        text: str
+        vector: Vector(2)
+
+    item = Item(text="red fox", vector=[1.0, 2.0])
+    tbl = mem_db.create_table("items", data=[item])
+    tbl.create_index("text", config=FTS())
+
+    assert tbl.search([1.0, 2.0]).limit(1).to_pydantic(Item) == [item]
+    assert tbl.search("fox", query_type="fts").to_pydantic(Item) == [item]
+    assert tbl.search().with_row_id(True).to_pydantic(Item) == [item]
+
+    class ScoredItem(Item):
+        distance: float = Field(alias="_distance")
+
+    [scored] = tbl.search([1.0, 2.0]).limit(1).to_pydantic(ScoredItem)
+    assert scored.distance == 0.0
+
+
+@pytest.mark.asyncio
+async def test_to_pydantic_with_forbidden_extra_rejects_stored_query_index(
+    mem_db, mem_db_async
+):
+    class Item(LanceModel):
+        model_config = pydantic.ConfigDict(extra="forbid")
+        id: int
+
+    data = pa.table({"id": [1], "query_index": [7]})
+    tbl = mem_db.create_table("items", data=data)
+    with pytest.raises(pydantic.ValidationError, match="query_index"):
+        tbl.search().select(["id", "query_index"]).to_pydantic(Item)
+
+    async_tbl = await mem_db_async.create_table("items", data=data)
+    with pytest.raises(pydantic.ValidationError, match="query_index"):
+        await async_tbl.query().select(["id", "query_index"]).to_pydantic(Item)
 
 
 @pytest.mark.skipif(

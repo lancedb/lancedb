@@ -129,11 +129,10 @@ pub(super) async fn create_lsm_plan(
         .await?
     };
 
-    let plan = super::normalize_unbounded_xtr_tokens(plan).await?;
-
     // Lance appends the primary-key columns internally for dedup and keeps them in
-    // the output; drop the ones the user did not request so the projection matches.
-    restore_projection(plan, &query, &pk_columns)
+    // the output; drop the ones the user did not request (and auto-projected score
+    // columns when `disable_scoring_autoprojection` is set) so the projection matches.
+    restore_projection(plan, &query, &pk_columns, ds_ref.schema())
 }
 
 /// Reject query shapes the RTE read path does not implement. On an RTE table
@@ -675,34 +674,69 @@ fn resolve_single_index(
         .filter(|name| spec_maintains(details, name)))
 }
 
+fn selects_top_level(selected: &[String], name: &str) -> bool {
+    selected.iter().any(|c| {
+        c == name
+            || lance_core::datatypes::parse_field_path(c)
+                .is_ok_and(|parts| parts.as_slice() == [name])
+    })
+}
+
 /// Drop the primary-key columns Lance appends internally for dedup when the user's
-/// explicit projection did not request them, restoring the requested output schema.
-/// `Select::All` legitimately includes the pk columns and is left untouched.
+/// explicit projection did not request them, and drop unrequested auto-projected
+/// scoring columns (`_distance` / `_score`) when `disable_scoring_autoprojection` is set.
 fn restore_projection(
     plan: Arc<dyn ExecutionPlan>,
     query: &VectorQueryRequest,
     pk_columns: &[String],
+    table_schema: &lance_core::datatypes::Schema,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let Select::Columns(selected) = &query.base.select else {
-        return Ok(plan);
-    };
+    let drop_distance = query.base.disable_scoring_autoprojection
+        && !query.query_vector.is_empty()
+        && table_schema.field("_distance").is_none();
+    let drop_score = query.base.disable_scoring_autoprojection
+        && query.base.full_text_search.is_some()
+        && table_schema.field("_score").is_none();
+
     let schema = plan.schema();
-    // Keep a column unless it is a pk column the user did not select (this preserves
-    // user columns and score columns like `_distance`, dropping only leaked pk).
-    let keep: Vec<(Arc<dyn PhysicalExpr>, String)> = schema
-        .fields()
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| {
-            selected.iter().any(|c| c == f.name()) || !pk_columns.iter().any(|pk| pk == f.name())
-        })
-        .map(|(i, f)| {
-            (
-                Arc::new(Column::new(f.name(), i)) as Arc<dyn PhysicalExpr>,
-                f.name().clone(),
-            )
-        })
-        .collect();
+    let keep: Vec<(Arc<dyn PhysicalExpr>, String)> = match &query.base.select {
+        Select::Columns(selected) => schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| {
+                let name = f.name();
+                if selects_top_level(selected, name) {
+                    return true;
+                }
+                let is_leaked_pk = pk_columns.iter().any(|pk| pk == name);
+                let is_unrequested_scoring =
+                    (drop_distance && name == "_distance") || (drop_score && name == "_score");
+                !is_leaked_pk && !is_unrequested_scoring
+            })
+            .map(|(i, f)| {
+                (
+                    Arc::new(Column::new(f.name(), i)) as Arc<dyn PhysicalExpr>,
+                    f.name().clone(),
+                )
+            })
+            .collect(),
+        Select::All if drop_distance || drop_score => schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| {
+                !(drop_distance && f.name() == "_distance") && !(drop_score && f.name() == "_score")
+            })
+            .map(|(i, f)| {
+                (
+                    Arc::new(Column::new(f.name(), i)) as Arc<dyn PhysicalExpr>,
+                    f.name().clone(),
+                )
+            })
+            .collect(),
+        _ => return Ok(plan),
+    };
     if keep.len() == schema.fields().len() {
         return Ok(plan);
     }
@@ -1074,5 +1108,226 @@ mod tests {
             resolve_single_index(vec!["fts_idx".to_string()], &none, "full-text", "text").unwrap(),
             None,
         );
+    }
+
+    #[tokio::test]
+    async fn disable_scoring_autoprojection_is_honored_on_rte_queries() {
+        use arrow_array::{FixedSizeListArray, Int32Array, RecordBatch, StringArray};
+        use arrow_schema::Field;
+        use futures::TryStreamExt;
+        use lance_index::scalar::FullTextSearchQuery;
+
+        use crate::connect;
+        use crate::index::Index;
+        use crate::query::{ExecutableQuery, HasQuery, QueryBase, Select};
+        use crate::table::RTEWriteSpec;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                false,
+            ),
+        ]));
+        let vectors = FixedSizeListArray::from_iter_primitive::<
+            arrow_array::types::Float32Type,
+            _,
+            _,
+        >((0..8).map(|i| Some(vec![Some(i as f32), Some(0.0)])), 2);
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..8)),
+                Arc::new(StringArray::from_iter_values(
+                    (0..8).map(|i| format!("doc {i} alpha")),
+                )),
+                Arc::new(vectors),
+            ],
+        )
+        .unwrap();
+
+        let table = db.create_table("items", batch).execute().await.unwrap();
+        table
+            .create_index(&["text"], Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["vector"], Index::IvfFlat(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+        // Vector search with Select::Columns and disable_scoring_autoprojection
+        let mut vec_query = table
+            .vector_search(&[1.0_f32, 0.0])
+            .unwrap()
+            .select(Select::columns(&["text"]))
+            .limit(3);
+        vec_query.mut_query().disable_scoring_autoprojection = true;
+        let vec_batches: Vec<RecordBatch> = vec_query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(!vec_batches.is_empty());
+        let vec_schema = vec_batches[0].schema();
+        let vec_cols: Vec<&str> = vec_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(vec_cols, vec!["text"]);
+
+        // FTS search with Select::Columns and disable_scoring_autoprojection
+        let mut fts_query = table
+            .query()
+            .full_text_search(
+                FullTextSearchQuery::new("alpha".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
+            )
+            .select(Select::columns(&["text"]))
+            .limit(3);
+        fts_query.mut_query().disable_scoring_autoprojection = true;
+        let fts_batches: Vec<RecordBatch> = fts_query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(!fts_batches.is_empty());
+        let fts_schema = fts_batches[0].schema();
+        let fts_cols: Vec<&str> = fts_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(fts_cols, vec!["text"]);
+
+        // Explicit _distance selection still works when disable_scoring_autoprojection is set.
+        let mut explicit_vec = table
+            .vector_search(&[1.0_f32, 0.0])
+            .unwrap()
+            .select(Select::columns(&["text", "_distance"]))
+            .limit(3);
+        explicit_vec.mut_query().disable_scoring_autoprojection = true;
+        let explicit_batches: Vec<RecordBatch> = explicit_vec
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let explicit_schema = explicit_batches[0].schema();
+        let explicit_cols: Vec<&str> = explicit_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(explicit_cols, vec!["text", "_distance"]);
+
+        // Select::All with disable_scoring_autoprojection omits _distance / _score.
+        let mut all_vec = table.vector_search(&[1.0_f32, 0.0]).unwrap().limit(3);
+        all_vec.mut_query().disable_scoring_autoprojection = true;
+        let all_batches: Vec<RecordBatch> = all_vec
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let all_schema = all_batches[0].schema();
+        assert!(all_schema.field_with_name("_distance").is_err());
+
+        // Backtick-quoted _score still survives when explicitly selected with opt-out.
+        let mut quoted_fts = table
+            .query()
+            .full_text_search(
+                FullTextSearchQuery::new("alpha".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
+            )
+            .select(Select::columns(&["text", "`_score`"]))
+            .limit(3);
+        quoted_fts.mut_query().disable_scoring_autoprojection = true;
+        let quoted_batches: Vec<RecordBatch> = quoted_fts
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let quoted_schema = quoted_batches[0].schema();
+        let quoted_cols: Vec<&str> = quoted_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(quoted_cols, vec!["text", "_score"]);
+    }
+
+    #[test]
+    fn nested_projection_and_doc_index_survive_scoring_suppression() {
+        use crate::query::QueryRequest;
+        use arrow_schema::Field;
+        use datafusion_physical_plan::empty::EmptyExec;
+        use lance_index::scalar::FullTextSearchQuery;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "meta",
+                DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into()),
+                true,
+            ),
+            Field::new("_doc_index", DataType::UInt32, true),
+            Field::new("_score", DataType::Float32, true),
+        ]));
+        let table_schema = lance_core::datatypes::Schema::try_from(&ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "meta",
+                DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into()),
+                true,
+            ),
+        ]))
+        .unwrap();
+        let query = VectorQueryRequest {
+            base: QueryRequest {
+                select: Select::columns(&["meta.a"]),
+                full_text_search: Some(FullTextSearchQuery::new("alpha".to_string())),
+                disable_scoring_autoprojection: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let plan = restore_projection(
+            Arc::new(EmptyExec::new(schema)),
+            &query,
+            &["id".into()],
+            &table_schema,
+        )
+        .unwrap();
+        let out_schema = plan.schema();
+        let cols: Vec<&str> = out_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(cols, vec!["meta", "_doc_index"]);
     }
 }

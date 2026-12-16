@@ -13,6 +13,8 @@ use napi_derive::*;
 mod blob;
 mod catalog;
 mod connection;
+mod connection_params;
+mod embedding;
 mod error;
 mod expr;
 mod header;

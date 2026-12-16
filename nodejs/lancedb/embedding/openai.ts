@@ -7,8 +7,103 @@ import { Float, Float32 } from "../arrow";
 import { EmbeddingFunction, embedNonNullTexts } from "./embedding_function";
 import { registerBuiltIn } from "./registry";
 
-// Maximum number of inputs the OpenAI embeddings API accepts per request.
+// https://developers.openai.com/api/reference/resources/embeddings/methods/create/
 const MAX_INPUTS_PER_REQUEST = 2048;
+const MAX_TOKENS_PER_REQUEST = 300_000;
+const MAX_TOKENS_PER_INPUT = 8192;
+
+interface OpenAIEmbeddingItem {
+  embedding?: number[] | null;
+  index?: unknown;
+}
+
+function extractOrderedEmbeddings(
+  data: readonly (OpenAIEmbeddingItem | null | undefined)[] | undefined,
+  expectedCount: number,
+): number[][] {
+  if (!Array.isArray(data)) {
+    throw new Error("OpenAI returned invalid embedding response data");
+  }
+  if (data.length !== expectedCount) {
+    throw new Error(
+      `OpenAI returned ${data.length} embeddings for ${expectedCount} inputs`,
+    );
+  }
+  if (expectedCount === 0) {
+    return [];
+  }
+
+  const unindexed: number[][] = [];
+  let indexedCount = 0;
+  for (const item of data) {
+    if (item == null || !Array.isArray(item.embedding)) {
+      throw new Error("OpenAI returned a missing embedding");
+    }
+    if (item.index !== undefined) {
+      indexedCount++;
+    }
+    unindexed.push(item.embedding);
+  }
+
+  if (indexedCount === 0) {
+    return unindexed;
+  }
+  if (indexedCount !== data.length) {
+    throw new Error("OpenAI returned a partially indexed embedding response");
+  }
+
+  const ordered = new Array<number[] | undefined>(expectedCount);
+  for (let i = 0; i < data.length; i++) {
+    const index = data[i]?.index;
+    if (
+      typeof index !== "number" ||
+      !Number.isInteger(index) ||
+      index < 0 ||
+      index >= expectedCount
+    ) {
+      throw new Error(
+        `OpenAI returned an invalid embedding index: ${String(index)}`,
+      );
+    }
+    if (ordered[index] !== undefined) {
+      throw new Error(`OpenAI returned a duplicate embedding index: ${index}`);
+    }
+    ordered[index] = unindexed[i];
+  }
+
+  const result: number[][] = [];
+  for (let i = 0; i < expectedCount; i++) {
+    const embedding = ordered[i];
+    if (embedding === undefined) {
+      throw new Error(`OpenAI returned a missing embedding for index: ${i}`);
+    }
+    result.push(embedding);
+  }
+  return result;
+}
+
+function* embeddingBatches(texts: string[]) {
+  let batch: string[] = [];
+  let tokens = 0;
+  for (const text of texts) {
+    // Each token covers at least one UTF-8 byte. No valid input can exceed
+    // the per-input limit, even when its byte length is much larger.
+    const upperBound = Math.min(Buffer.byteLength(text), MAX_TOKENS_PER_INPUT);
+    if (
+      batch.length === MAX_INPUTS_PER_REQUEST ||
+      tokens + upperBound > MAX_TOKENS_PER_REQUEST
+    ) {
+      yield batch;
+      batch = [];
+      tokens = 0;
+    }
+    batch.push(text);
+    tokens += upperBound;
+  }
+  if (batch.length > 0) {
+    yield batch;
+  }
+}
 
 export type OpenAIOptions = {
   apiKey: string;
@@ -83,14 +178,16 @@ export class OpenAIEmbeddingFunction extends EmbeddingFunction<
 
   async #embed(data: string[]): Promise<number[][]> {
     const embeddings: number[][] = [];
-    // The OpenAI embeddings endpoint accepts at most 2048 inputs per request.
-    for (let start = 0; start < data.length; start += MAX_INPUTS_PER_REQUEST) {
+    for (const input of embeddingBatches(data)) {
       const response = await this.#openai.embeddings.create({
         model: this.#modelName,
-        input: data.slice(start, start + MAX_INPUTS_PER_REQUEST),
+        input,
       });
-      for (let i = 0; i < response.data.length; i++) {
-        embeddings.push(response.data[i].embedding);
+      for (const embedding of extractOrderedEmbeddings(
+        response?.data,
+        input.length,
+      )) {
+        embeddings.push(embedding);
       }
     }
     return embeddings;
@@ -105,7 +202,7 @@ export class OpenAIEmbeddingFunction extends EmbeddingFunction<
       input: data,
     });
 
-    return response.data[0].embedding;
+    return extractOrderedEmbeddings(response?.data, 1)[0];
   }
 }
 

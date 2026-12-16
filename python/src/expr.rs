@@ -14,8 +14,13 @@ use datafusion_common::ScalarValue;
 use lancedb::expr::{
     DfExpr, col as ldb_col, contains, expr_cast, is_in, lit as df_lit, lower, upper,
 };
-use pyo3::types::{PyBytes, PyDate, PyDateTime};
-use pyo3::{Bound, PyAny, PyResult, exceptions::PyValueError, prelude::*, pyfunction};
+use pyo3::types::{PyBytes, PyDate, PyDateTime, PyInt};
+use pyo3::{
+    Bound, PyAny, PyResult,
+    exceptions::{PyOverflowError, PyValueError},
+    prelude::*,
+    pyfunction,
+};
 
 /// A type-safe DataFusion expression.
 ///
@@ -179,6 +184,16 @@ pub fn expr_lit(value: Bound<'_, PyAny>) -> PyResult<PyExpr> {
     }
     if let Ok(i) = value.extract::<u64>() {
         return Ok(PyExpr(df_lit(i)));
+    }
+    // Reject out-of-range Python ints before falling through to f64, which
+    // would silently round large integers to inexact floats (or fail with a
+    // misleading "unsupported literal type: int" error above f64::MAX).
+    if value.is_instance_of::<PyInt>() {
+        return Err(PyOverflowError::new_err(format!(
+            "integer literal is outside the supported 64-bit integer range [{}, {}]",
+            i64::MIN,
+            u64::MAX
+        )));
     }
     // Decimal must be checked before f64: Python's Decimal implements __float__,
     // so value.extract::<f64>() would succeed and silently truncate the value to

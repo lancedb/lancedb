@@ -320,15 +320,13 @@ than copying them, so it is fast and cheap regardless of table size. It is the
 practical way to branch an experiment off a known version, or to pin a training
 set to the exact version a model saw.
 
-Reads are **default-deny** for external storage prefixes. If a shallow clone's
-source table lives under the same database root, reopening it works
-automatically via the database root grant. If the source lives outside the
-database root (for example, another bucket or directory), grant that external
-prefix explicitly with independent storage options when reopening — primary
-table credentials are never inherited into external bases. Local table reads
-also stay confined beneath the table directory and reject symlinks pointing
-outside the table root (such as local Hugging Face blob-cache symlink
-snapshots; use `hf://` URIs or materialized local files instead):
+Cross-store base reads are **default-deny**. If a shallow clone's source table
+lives within the same storage authority (for example, the same bucket or local
+filesystem), reopening it works automatically. If the source lives in a
+different storage authority (for example, another bucket or scheme), grant that
+external prefix explicitly with independent storage options when reopening —
+primary table credentials are never inherited across storage authorities, and
+tables in object storage cannot read the local filesystem:
 
 <CodeGroup>
 ```python Python icon="python"
@@ -534,9 +532,9 @@ instead of the Embedded connection to run the SQL copy later:
 
 ##### 3. Define the schema and insert the images {#photo-ingest}
 
-The explicit schema makes `image` a Blob v2 field. The table metadata opts into
-ordinary Blob storage. Table creation fails if `photos` already exists; use a
-new database for another run.
+The schema makes `image` a Blob v2 field and sets `lance.blob.managed` to
+`"false"` to select file-relative storage. Table creation fails if `photos`
+already exists. Use a new database for another run.
 
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">
@@ -665,18 +663,21 @@ so query them again instead of reusing the source's `_rowid` values:
 #### Blob storage layouts {#blob-storage-layouts}
 
 When you write raw bytes, Lance chooses a storage layout based on the payload
-size. A descriptor's `kind` tells you which one was used:
+size and the table's storage policy. New Blob v2 tables using file format 2.2
+or later use Managed storage by default. With Managed storage, out-of-line byte
+writes use Managed descriptors for both shared and dedicated payload objects.
 
 | Storage mode | `kind` | Default placement | Storage behavior |
 | --- | --- | --- | --- |
 | `Inline` | `0` | Up to 64 KiB | Stored in the main data file. |
-| `Packed` | `1` | Above 64 KiB, up to 4 MiB | Packed with other blobs into a shared sidecar file, up to 1 GiB per file by default. |
-| `Dedicated` | `2` | Above 4 MiB | Stored in its own raw sidecar file. |
-| `Managed` | `4` or `5` | Out-of-line values when managed storage is enabled | Stored in a Lance-owned object independently of the data file. |
+| `Packed` | `1` | Above 64 KiB, up to 4 MiB, with file-relative storage | Packed with other blobs into a shared sidecar file, up to 1 GiB per file by default. |
+| `Dedicated` | `2` | Above 4 MiB with file-relative storage | Stored in its own raw sidecar file. |
+| `Managed` | `4` or `5` | Out-of-line values with Managed storage | Stored in a Lance-owned object independently of the data file. |
 
-Managed storage must be enabled separately. See
-[Managed blobs](#managed-blobs) for details. `kind=5` identifies a Managed
-object using an explicitly registered base.
+Code that inspects raw descriptors should accept `kind=4` (relative to the
+file's table base) and `kind=5` (relative to an explicit base identified by
+`blob_id`). Both use `blob_uri` and the byte range in `position` and `size`.
+See [Managed blobs](#managed-blobs) for how to select the storage policy.
 
 Lance uses the default thresholds unless you customize them. Explicitly
 configured thresholds are stored in the table schema and preserved on append.
@@ -991,10 +992,16 @@ See the Lance [blob guide](https://lance.org/guide/blob/) for the storage format
 
 ### Managed blobs (Blob v2) {#managed-blobs}
 
-Set the table schema metadata `lance.blob.managed` to `true` on a table with
-[`lancedb.blob()`](#multimodal-blob-v2) columns to store small values inline and
-larger values in managed objects under the table's `_blobs/` directory. Medium
+A new table with [Blob v2 columns](#multimodal-blob-v2) and file format 2.2 or
+later records `lance.blob.managed = "true"` in its schema. Small values are
+stored inline and larger values use Managed objects under `_blobs/`. Medium
 values can share a packed object, and large values use a dedicated object.
+
+Set the schema metadata `lance.blob.managed` to `"false"` when creating a table to
+use file-relative Packed and Dedicated sidecars. Existing tables with this key
+absent keep file-relative writes and compaction until you set it to `"true"`.
+Include `lance.blob.managed = "true"` in the replacement schema to retain Managed
+writes when overwriting a table.
 
 The table owns these objects. You do not upload them separately, keep an object
 catalog, or delete their files yourself. Compaction preserves each descriptor
