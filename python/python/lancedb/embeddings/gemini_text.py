@@ -196,6 +196,11 @@ class GeminiText(TextEmbeddingFunction):
                         "Gemini returned missing embedding values at index "
                         f"{valid_indices[i + offset]}"
                     )
+                if vector.shape != (self.ndims(),):
+                    raise ValueError(
+                        f"Gemini returned shape {vector.shape} at index "
+                        f"{valid_indices[i + offset]}, expected ({self.ndims()},)"
+                    )
                 chunk_vectors.append(vector)
             embeddings.extend(chunk_vectors)
 
