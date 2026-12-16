@@ -7350,15 +7350,14 @@ mod tests {
             timeout: Some(std::time::Duration::ZERO),
             ..Default::default()
         };
-        let err = match execute_query(
+        let Err(err) = execute_query(
             &native_table,
             &AnyQuery::Query(QueryRequest::default()),
             zero_opts,
         )
         .await
-        {
-            Err(err) => err,
-            Ok(_) => panic!("expected zero timeout to fail"),
+        else {
+            panic!("expected zero timeout to fail");
         };
         assert!(
             matches!(err, Error::Timeout { .. }),
@@ -7371,15 +7370,14 @@ mod tests {
             timeout: Some(std::time::Duration::from_millis(30)),
             ..Default::default()
         };
-        let err = match execute_query(
+        let Err(err) = execute_query(
             &native_table,
             &AnyQuery::Query(QueryRequest::default()),
             short_opts,
         )
         .await
-        {
-            Err(err) => err,
-            Ok(_) => panic!("expected short timeout to abort slow namespace query"),
+        else {
+            panic!("expected short timeout to abort slow namespace query");
         };
         assert!(
             matches!(err, Error::Timeout { .. }),
