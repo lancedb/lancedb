@@ -2081,7 +2081,13 @@ async fn blob_layout_append_and_merge_normalize_both_directions() -> Result<()> 
             } else {
                 table.add(input).execute().await?;
             }
-            assert_eq!(table.schema().await?, schema);
+            let actual_schema = table.schema().await?;
+            assert_eq!(actual_schema.fields(), schema.fields());
+            let mut expected_metadata = schema.metadata().clone();
+            expected_metadata
+                .entry("lance.blob.managed".to_string())
+                .or_insert_with(|| "true".to_string());
+            assert_eq!(actual_schema.metadata(), &expected_metadata);
             assert_eq!(table.count_rows(None).await?, 2);
             let ids = collect_row_ids(&table).await?;
             let values = table.fetch_blobs("image", &ids).await?;
