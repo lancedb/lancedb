@@ -214,18 +214,31 @@ class TestOAuthProvider:
         }
         assert call_count == 2
 
-    def test_missing_access_token(self):
-        """Test error handling when access_token is missing."""
-
-        def fetcher():
-            return {"expires_in": 3600}  # Missing access_token
-
-        provider = OAuthProvider(fetcher)
+    @pytest.mark.parametrize(
+        "invalid",
+        [
+            pytest.param({"access_token": ""}, id="empty"),
+            pytest.param({"expires_in": 3600}, id="missing"),
+            pytest.param({"access_token": None}, id="null"),
+            pytest.param({"access_token": 123}, id="non-string"),
+        ],
+    )
+    @pytest.mark.parametrize("expired", [False, True], ids=["initial", "refresh"])
+    def test_retries_after_invalid_access_token(self, invalid, expired):
+        responses = [invalid, {"access_token": "valid"}]
+        if expired:
+            responses.insert(0, {"access_token": "old", "expires_in": 0})
+        provider = OAuthProvider(iter(responses).__next__, refresh_buffer_seconds=0)
+        if expired:
+            assert provider.get_headers()["Authorization"] == "Bearer old"
 
         with pytest.raises(
             ValueError, match="Token fetcher did not return 'access_token'"
         ):
             provider.get_headers()
+
+        assert provider.get_headers()["Authorization"] == "Bearer valid"
+        assert provider.get_headers()["Authorization"] == "Bearer valid"
 
     def test_sync_method(self):
         """Test synchronous get_headers method."""
