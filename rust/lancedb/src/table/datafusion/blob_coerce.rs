@@ -1548,6 +1548,7 @@ mod tests {
         } else {
             Some((
                 table.version().await.unwrap(),
+                table.schema().await.unwrap(),
                 table
                     .query()
                     .execute()
@@ -1584,10 +1585,12 @@ mod tests {
                     "ambiguous write reached server"
                 );
             } else {
-                let (version, before) = snapshot.as_ref().unwrap();
+                let (version, before_schema, before) = snapshot.as_ref().unwrap();
                 assert_eq!(table.version().await.unwrap(), *version);
                 assert_eq!(table.count_rows(None).await.unwrap(), 1);
-                assert_eq!(table.schema().await.unwrap(), schema);
+                let current_schema = table.schema().await.unwrap();
+                assert_eq!(&current_schema, before_schema);
+                assert_eq!(current_schema.fields(), schema.fields());
                 let batches = table
                     .query()
                     .execute()
@@ -1753,7 +1756,7 @@ mod tests {
         } else {
             assert_eq!(table.version().await.unwrap(), version.unwrap());
             assert_eq!(table.count_rows(None).await.unwrap(), 1);
-            assert_eq!(table.schema().await.unwrap(), schema);
+            assert_blob_table_schema(table.schema().await.unwrap().as_ref(), schema.as_ref());
         }
 
         // A declared sibling must survive normalization in every layout direction.
@@ -1801,7 +1804,7 @@ mod tests {
             );
         } else {
             assert_eq!(table.count_rows(None).await.unwrap(), 2);
-            assert_eq!(table.schema().await.unwrap(), schema);
+            assert_blob_table_schema(table.schema().await.unwrap().as_ref(), schema.as_ref());
             let batches = table
                 .query()
                 .execute()
@@ -1890,6 +1893,7 @@ mod tests {
         } else {
             Some((
                 table.version().await.unwrap(),
+                table.schema().await.unwrap(),
                 table
                     .query()
                     .execute()
@@ -1921,10 +1925,12 @@ mod tests {
                 "ambiguous append reached server"
             );
         } else {
-            let (version, before) = snapshot.unwrap();
+            let (version, before_schema, before) = snapshot.unwrap();
             assert_eq!(table.version().await.unwrap(), version);
             assert_eq!(table.count_rows(None).await.unwrap(), 1);
-            assert_eq!(table.schema().await.unwrap(), schema);
+            let current_schema = table.schema().await.unwrap();
+            assert_eq!(current_schema, before_schema);
+            assert_eq!(current_schema.fields(), schema.fields());
             let batches = table
                 .query()
                 .execute()
@@ -2018,7 +2024,7 @@ mod tests {
                         .unwrap();
                 assert_eq!(batches, vec![expected]);
             } else {
-                assert_eq!(table.schema().await.unwrap(), schema);
+                assert_blob_table_schema(table.schema().await.unwrap().as_ref(), schema.as_ref());
                 assert_eq!(table.count_rows(None).await.unwrap(), count);
                 let batches = table
                     .query()
@@ -2180,7 +2186,7 @@ mod tests {
                     .unwrap();
             assert_eq!(batches, vec![expected]);
         } else {
-            assert_eq!(table.schema().await.unwrap(), schema);
+            assert_blob_table_schema(table.schema().await.unwrap().as_ref(), schema.as_ref());
             assert_eq!(table.count_rows(None).await.unwrap(), 2);
             // Read the stored nested descriptors as well as the row count.
             table
@@ -2226,5 +2232,14 @@ mod tests {
                 assert_eq!(table.count_rows(None).await.unwrap(), 2);
             }
         }
+    }
+
+    fn assert_blob_table_schema(actual: &Schema, expected: &Schema) {
+        assert_eq!(actual.fields(), expected.fields());
+        let mut expected_metadata = expected.metadata().clone();
+        expected_metadata
+            .entry(lance_table::feature_flags::MANAGED_BLOBS_META_KEY.to_string())
+            .or_insert_with(|| "true".to_string());
+        assert_eq!(actual.metadata(), &expected_metadata);
     }
 }

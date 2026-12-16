@@ -414,12 +414,16 @@ impl Database for LanceNamespaceDatabase {
                     .map_err(|e| Error::Schema {
                         message: e.to_string(),
                     })?;
-                    let request_lance_schema = lance_core::datatypes::Schema::try_from(
+                    let mut request_lance_schema = lance_core::datatypes::Schema::try_from(
                         request.data.arrow_schema().as_ref(),
                     )
                     .map_err(|e| Error::Schema {
                         message: e.to_string(),
                     })?;
+                    crate::database::normalize_exist_ok_lance_schema(
+                        &table_lance_schema,
+                        &mut request_lance_schema,
+                    );
                     let compare_options = lance_core::datatypes::SchemaCompareOptions {
                         compare_metadata: true,
                         ..Default::default()

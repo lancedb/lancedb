@@ -1622,7 +1622,10 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
                         let table = self.open_table(req).await?;
                         let table_schema = table.schema().await?;
 
-                        if table_schema.as_ref() != data_schema.as_ref() {
+                        if !crate::database::existing_table_schema_matches(
+                            table_schema.as_ref(),
+                            data_schema.as_ref(),
+                        ) {
                             return Err(Error::Schema {
                                 message: "Provided schema does not match existing table schema"
                                     .to_string(),

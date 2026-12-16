@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use std::{
-    borrow::Cow,
-    collections::{HashSet, VecDeque},
-    sync::Arc,
-};
+use std::{borrow::Cow, sync::Arc};
 
 mod fast_search;
 mod lsm;
@@ -29,23 +25,17 @@ use arrow::datatypes::{Float32Type, UInt8Type};
 use arrow_array::Array;
 use arrow_schema::{DataType, Field, Schema};
 use datafusion_common::tree_node::TreeNode;
-use datafusion_common::{Column, DataFusionError, ScalarValue, SchemaError};
-use datafusion_expr::Operator;
-use datafusion_physical_expr::expressions::{BinaryExpr, Column as PhysicalColumn, Literal};
-use datafusion_physical_plan::PhysicalExpr;
+use datafusion_common::{Column, DataFusionError, SchemaError};
+use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::projection::ProjectionExec;
 use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::union::UnionExec;
-use datafusion_physical_plan::{ExecutionPlan, replace_children_if_necessary};
 use lance::dataset::mem_wal::DatasetMemWalExt;
 use lance::dataset::scanner::DatasetRecordBatchStream;
 use lance::dataset::scanner::Scanner;
-use lance::io::exec::{ANNIvfBatchExec, ANNIvfSubIndexExec};
+use lance::io::exec::ANNIvfBatchExec;
 use lance_datafusion::exec::{analyze_plan as lance_analyze_plan, execute_plan};
-use lance_index::IndexType;
 use lance_index::scalar::FullTextSearchQuery;
-use lance_index::vector::DIST_COL;
-use lance_linalg::distance::DistanceType as LanceDistanceType;
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
     QueryTableRequest as NsQueryTableRequest, QueryTableRequestColumns,
@@ -544,8 +534,6 @@ async fn clamp_vector_top_k(ds_ref: &lance::Dataset, requested_top_k: usize) -> 
 #[derive(Clone, Copy, Debug, Default)]
 struct ScannerPlanOptions {
     query_parallelism: Option<i32>,
-    lower_bound: Option<f32>,
-    upper_bound: Option<f32>,
 }
 
 impl ScannerPlanOptions {
@@ -553,8 +541,6 @@ impl ScannerPlanOptions {
         match query {
             Some(vq) => Self {
                 query_parallelism: vq.query_parallelism,
-                lower_bound: vq.lower_bound,
-                upper_bound: vq.upper_bound,
             },
             None => Self::default(),
         }
@@ -1310,7 +1296,7 @@ async fn create_scanner_plan(
     schema: &lance_core::datatypes::Schema,
     options: ScannerPlanOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let mut plan = scanner
+    let plan = scanner
         .create_plan()
         .await
         .map_err(|error| enrich_lance_field_not_found(error, schema))?;
@@ -1320,25 +1306,6 @@ async fn create_scanner_plan(
         return Err(Error::NotSupported {
             message: "query_parallelism is unsupported by the batch IVF search plan".into(),
         });
-    }
-    let xtr_indices = cosine_xtr_ann_indices(&plan).await?;
-    if !xtr_indices.is_empty() {
-        // XTR token ANN uses squared L2 bounds. The document scorer consumes
-        // cosine distances, as do the scanner's dense vector paths.
-        let candidate_bounds = (
-            options.lower_bound.map(|bound| bound / XTR_COSINE_SCALE),
-            options.upper_bound.map(|bound| bound / XTR_COSINE_SCALE),
-        );
-        let internal_plan = if candidate_bounds != (None, None) {
-            scanner.distance_range(candidate_bounds.0, candidate_bounds.1);
-            scanner
-                .create_plan()
-                .await
-                .map_err(|error| enrich_lance_field_not_found(error, schema))?
-        } else {
-            plan.clone()
-        };
-        plan = normalize_xtr_tokens(plan, internal_plan, &xtr_indices, candidate_bounds)?;
     }
 
     Ok(plan)
@@ -1440,193 +1407,6 @@ fn leaf_field_paths(schema: &Schema) -> Vec<String> {
 }
 
 //Helper functions below
-
-const XTR_COSINE_SCALE: f32 = 0.5;
-
-fn cosine_xtr_ann(plan: &dyn ExecutionPlan) -> Option<&ANNIvfSubIndexExec> {
-    let ann = plan.downcast_ref::<ANNIvfSubIndexExec>()?;
-    let query = ann.query();
-    let field = ann.dataset().schema().field(&query.column)?;
-    (query.metric_type == Some(LanceDistanceType::Cosine)
-        && matches!(field.data_type(), DataType::List(_)))
-    .then_some(ann)
-}
-
-/// Find the quantized XTR segments that score tokens in squared L2 units.
-async fn cosine_xtr_ann_indices(plan: &Arc<dyn ExecutionPlan>) -> Result<HashSet<uuid::Uuid>> {
-    let mut ann_plans = VecDeque::new();
-    collect_xtr_tokens(plan, &mut ann_plans);
-
-    let mut checked = HashSet::new();
-    let mut normalized_l2 = HashSet::new();
-    for ann in ann_plans
-        .iter()
-        .filter_map(|plan| cosine_xtr_ann(plan.as_ref()))
-    {
-        let uuids: Vec<_> = ann
-            .indices()
-            .iter()
-            .map(|index| index.uuid)
-            .filter(|uuid| checked.insert(*uuid))
-            .collect();
-        if uuids.is_empty() {
-            continue;
-        }
-        let types = ann
-            .dataset()
-            .vector_index_types(&ann.query().column, &uuids)
-            .await?;
-        for (uuid, index_type) in uuids.into_iter().zip(types) {
-            if matches!(
-                index_type,
-                IndexType::IvfPq | IndexType::IvfSq | IndexType::IvfHnswPq | IndexType::IvfHnswSq
-            ) {
-                normalized_l2.insert(uuid);
-            }
-        }
-    }
-    Ok(normalized_l2)
-}
-
-/// Normalize XTR token scores for plans without distance bounds.
-async fn normalize_unbounded_xtr_tokens(
-    plan: Arc<dyn ExecutionPlan>,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    let xtr_indices = cosine_xtr_ann_indices(&plan).await?;
-    if xtr_indices.is_empty() {
-        return Ok(plan);
-    }
-    normalize_xtr_tokens(plan.clone(), plan, &xtr_indices, (None, None))
-}
-
-fn collect_xtr_tokens(
-    plan: &Arc<dyn ExecutionPlan>,
-    ann_plans: &mut VecDeque<Arc<dyn ExecutionPlan>>,
-) {
-    if cosine_xtr_ann(plan.as_ref()).is_some() {
-        ann_plans.push_back(plan.clone());
-        return;
-    }
-    for child in plan.children() {
-        collect_xtr_tokens(child, ann_plans);
-    }
-}
-
-/// Keep the rescale below each token sort so the XTR scorer sees cosine distances.
-fn normalize_xtr_tokens(
-    public_plan: Arc<dyn ExecutionPlan>,
-    internal_plan: Arc<dyn ExecutionPlan>,
-    xtr_indices: &HashSet<uuid::Uuid>,
-    candidate_bounds: (Option<f32>, Option<f32>),
-) -> Result<Arc<dyn ExecutionPlan>> {
-    let mut internal_ann_plans = VecDeque::new();
-    collect_xtr_tokens(&internal_plan, &mut internal_ann_plans);
-    let normalized = replace_xtr_tokens(
-        public_plan,
-        &mut internal_ann_plans,
-        xtr_indices,
-        candidate_bounds,
-    )?;
-    if !internal_ann_plans.is_empty() {
-        return Err(Error::Runtime {
-            message: "internal and public vector plans contained different ANN branches"
-                .to_string(),
-        });
-    }
-    Ok(normalized)
-}
-
-fn replace_xtr_tokens(
-    public_plan: Arc<dyn ExecutionPlan>,
-    internal_ann_plans: &mut VecDeque<Arc<dyn ExecutionPlan>>,
-    xtr_indices: &HashSet<uuid::Uuid>,
-    candidate_bounds: (Option<f32>, Option<f32>),
-) -> Result<Arc<dyn ExecutionPlan>> {
-    if let Some(public_ann) = cosine_xtr_ann(public_plan.as_ref()) {
-        let internal_plan = internal_ann_plans
-            .pop_front()
-            .ok_or_else(|| Error::Runtime {
-                message: "internal vector plan was missing an ANN branch".to_string(),
-            })?;
-        let internal_ann = cosine_xtr_ann(internal_plan.as_ref()).ok_or_else(|| Error::Runtime {
-                message: "internal vector plan contained a non-ANN branch where an ANN branch was expected"
-                    .to_string(),
-            })?;
-        let same_indices = public_ann
-            .indices()
-            .iter()
-            .map(|index| &index.uuid)
-            .eq(internal_ann.indices().iter().map(|index| &index.uuid));
-        if public_ann.query().column != internal_ann.query().column || !same_indices {
-            return Err(Error::Runtime {
-                message: "internal and public vector plans had mismatched ANN branches".to_string(),
-            });
-        }
-
-        let normalized_count = public_ann
-            .indices()
-            .iter()
-            .filter(|index| xtr_indices.contains(&index.uuid))
-            .count();
-        if normalized_count == 0 {
-            return Ok(public_plan);
-        }
-        if normalized_count != public_ann.indices().len() {
-            return Err(Error::Runtime {
-                message: "one ANN branch mixed public and normalized-L2 distance scales"
-                    .to_string(),
-            });
-        }
-        // Only the token ANN sees the translated bounds.
-        let query = public_ann.query();
-        let candidates = if query.lower_bound.map(f32::to_bits)
-            == candidate_bounds.0.map(f32::to_bits)
-            && query.upper_bound.map(f32::to_bits) == candidate_bounds.1.map(f32::to_bits)
-        {
-            public_plan
-        } else {
-            internal_plan
-        };
-        return scale_distance_column(candidates, XTR_COSINE_SCALE);
-    }
-
-    let children = public_plan
-        .children()
-        .into_iter()
-        .cloned()
-        .map(|child| replace_xtr_tokens(child, internal_ann_plans, xtr_indices, candidate_bounds))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(replace_children_if_necessary(public_plan, children)?)
-}
-
-fn scale_distance_column(
-    plan: Arc<dyn ExecutionPlan>,
-    scale: f32,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    let schema = plan.schema();
-    if schema.column_with_name(DIST_COL).is_none() {
-        return Ok(plan);
-    }
-
-    let expressions: Vec<(Arc<dyn PhysicalExpr>, String)> = schema
-        .fields()
-        .iter()
-        .enumerate()
-        .map(|(index, field)| {
-            let column: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new(field.name(), index));
-            let expression = if field.name() == DIST_COL {
-                let scale: Arc<dyn PhysicalExpr> =
-                    Arc::new(Literal::new(ScalarValue::Float32(Some(scale))));
-                Arc::new(BinaryExpr::new(column, Operator::Multiply, scale))
-                    as Arc<dyn PhysicalExpr>
-            } else {
-                column
-            };
-            (expression, field.name().clone())
-        })
-        .collect();
-    Ok(Arc::new(ProjectionExec::try_new(expressions, plan)?))
-}
 
 // Take many execution plans and map them into a single plan that adds
 // a query_index column and unions them.
@@ -2175,8 +1955,12 @@ mod tests {
     };
     use futures::TryStreamExt;
     use lance::dataset::builder::DatasetBuilder;
+    use lance::io::exec::ANNIvfSubIndexExec;
     use lance_arrow::FixedSizeListArrayExt;
+    use lance_index::IndexType;
+    use lance_index::vector::DIST_COL;
     use lance_io::assert_io_eq;
+    use lance_linalg::distance::DistanceType as LanceDistanceType;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -4629,7 +4413,6 @@ mod tests {
         use arrow_array::ListArray;
         use arrow_buffer::OffsetBuffer;
         use arrow_schema::Field;
-        use datafusion_physical_plan::sorts::sort::SortExec;
         use lance::io::exec::MultivectorScoringExec;
 
         use crate::index::{Index, vector::IvfHnswSqIndexBuilder};
@@ -4683,7 +4466,7 @@ mod tests {
             .ef(64)
             .limit(2)
             .select(Select::columns(&["id"]))
-            .distance_range(Some(0.2), Some(0.5));
+            .distance_range(Some(0.4), Some(0.8));
         let plan = query
             .create_plan(QueryExecutionOptions::default())
             .await
@@ -4695,14 +4478,18 @@ mod tests {
                 };
                 assert_eq!(scorer.children().len(), 2);
                 for child in scorer.children() {
-                    let sort = child.downcast_ref::<SortExec>().unwrap();
-                    let projection = sort.input().downcast_ref::<ProjectionExec>().unwrap();
-                    let token_ann = projection
-                        .input()
-                        .downcast_ref::<ANNIvfSubIndexExec>()
+                    let found_ann = child
+                        .exists(|sub| {
+                            let Some(token_ann) = sub.downcast_ref::<ANNIvfSubIndexExec>() else {
+                                return Ok(false);
+                            };
+                            // Lance applies distance_range at the document scorer, not per token.
+                            assert_eq!(token_ann.query().lower_bound, None);
+                            assert_eq!(token_ann.query().upper_bound, None);
+                            Ok(true)
+                        })
                         .unwrap();
-                    assert_eq!(token_ann.query().lower_bound, Some(0.4));
-                    assert_eq!(token_ann.query().upper_bound, Some(1.0));
+                    assert!(found_ann);
                 }
                 Ok(true)
             })

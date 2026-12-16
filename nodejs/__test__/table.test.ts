@@ -4332,7 +4332,11 @@ describe("when dealing with blob columns", () => {
             { schema: schema(!wide) },
           ),
         );
-      expect(await table.schema()).toEqual(schema(wide));
+      const actualSchema = await table.schema();
+      expect(actualSchema.fields).toEqual(schema(wide).fields);
+      expect(actualSchema.metadata).toEqual(
+        new Map([["lance.blob.managed", "true"]]),
+      );
       const rows = await table.query().withRowId().toArray();
       rows.sort((a, b) => Number(a.id - b.id));
       expect(

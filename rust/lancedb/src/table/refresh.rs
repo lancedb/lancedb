@@ -2950,18 +2950,32 @@ mod tests {
             .iter()
             .copied()
             .zip(files)
-            .map(|(id, file)| (id, file.and_then(|file| file.kind())))
+            .map(|(id, file)| {
+                (
+                    id,
+                    file.as_ref().and_then(|file| file.kind()),
+                    file.as_ref()
+                        .and_then(|file| file.data_path())
+                        .map(|path| path.to_string()),
+                )
+            })
             .collect::<Vec<_>>();
-        layouts.sort_by_key(|(id, _)| *id);
+        layouts.sort_by_key(|(id, _, _)| *id);
+        let kinds = layouts
+            .iter()
+            .map(|(id, kind, _)| (*id, *kind))
+            .collect::<Vec<_>>();
         assert_eq!(
-            layouts,
+            kinds,
             vec![
-                (1, Some(BlobKind::Dedicated)),
-                (2, Some(BlobKind::Packed)),
+                (1, Some(BlobKind::Managed)),
+                (2, Some(BlobKind::Managed)),
                 (3, Some(BlobKind::Inline)),
                 (4, None),
             ]
         );
+        // Dedicated (5 bytes > 4) and packed (2 bytes <= 4) land in separate managed blob objects.
+        assert_ne!(layouts[0].2, layouts[1].2);
 
         table
             .add(blob_batch(vec![5], vec![Some(b"appended")]))

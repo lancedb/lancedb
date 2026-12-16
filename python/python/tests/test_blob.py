@@ -289,7 +289,10 @@ def test_local_schema_restores_blob_extensions(tmp_path, use_async, with_pylance
             b"lance-encoding:blob-inline-size-threshold": b"8192"
         }
         assert schema.field("id") == pa.field("id", pa.int64())
-        assert schema.metadata == {b"schema-key": b"schema-value"}
+        assert schema.metadata == {
+            b"schema-key": b"schema-value",
+            b"lance.blob.managed": b"true",
+        }
         """
     )
     result = subprocess.run(

@@ -165,16 +165,17 @@ def test_blob_thresholds_control_writes_after_reopen(tmp_path):
             size = len(row["blob"])
             descriptor = actual[row["id"]]["blob"]
             assert descriptor["size"] == size
-            assert descriptor["kind"] == (2 if size > 12 else 1 if size > 4 else 0)
+            assert descriptor["kind"] == (4 if size > 4 else 0)
         row_ids = [actual[row["id"]]["_rowid"] for row in expected]
         assert table.fetch_blobs("blob", row_ids).to_pylist() == [
             row["blob"] for row in expected
         ]
-        # Two packed values reach the configured sidecar limit independently.
-        packed = [
-            actual[row["id"]]["blob"] for row in expected if len(row["blob"]) == 8
+        # Two packed values reach the configured sidecar limit independently,
+        # and dedicated values land in their own managed blob objects.
+        out_of_line = [
+            actual[row["id"]]["blob"] for row in expected if len(row["blob"]) > 4
         ]
-        assert len({desc["blob_id"] for desc in packed}) == len(packed)
+        assert len({desc["blob_uri"] for desc in out_of_line}) == len(out_of_line)
 
     table.add(rows)
     check_writes(table, rows)
