@@ -51,6 +51,15 @@ final class JsonFields {
     return parseLong(required(owner, field, context), field, context);
   }
 
+  static long requiredNonNegativeLong(JsonNode owner, String field, String context) {
+    long value = requiredLong(owner, field, context);
+    if (value < 0) {
+      throw new IllegalStateException(
+          context + " field '" + field + "' must be non-negative: " + value);
+    }
+    return value;
+  }
+
   static boolean requiredBoolean(JsonNode owner, String field, String context) {
     JsonNode value = required(owner, field, context);
     if (!value.isBoolean()) {
