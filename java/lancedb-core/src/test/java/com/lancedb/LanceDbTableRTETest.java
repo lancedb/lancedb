@@ -679,7 +679,7 @@ public class LanceDbTableRTETest {
             "tbl#frag",
             " my_table ",
             "my_table\n",
-            "caf\u00e9",
+            "events_\u00e9",
             "$events",
             "analytics$",
             "a$$b",
