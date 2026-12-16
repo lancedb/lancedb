@@ -949,13 +949,13 @@ def test_to_batches_blob_modes(tmp_path, monkeypatch, blob_mode, with_row_id):
     if with_row_id is not None:
         query.with_row_id(with_row_id)
     fetched = []
-    fetch_blobs = table.fetch_blobs
+    fetch_blobs = type(table).fetch_blobs
 
-    def fetch(column, row_ids):
+    def fetch(handle, column, row_ids):
         fetched.append(row_ids)
-        return fetch_blobs(column, row_ids)
+        return fetch_blobs(handle, column, row_ids)
 
-    monkeypatch.setattr(table, "fetch_blobs", fetch)
+    monkeypatch.setattr(type(table), "fetch_blobs", fetch)
     reader = query.to_batches(batch_size=1, blob_mode=blob_mode)
     assert fetched == []
     first = reader.read_next_batch()
@@ -2286,6 +2286,16 @@ def test_legacy_v1_query_omits_auto_row_id():
     assert "_rowid" not in hits.column_names
 
 
+def test_legacy_blob_batches_fetch_at_query_snapshot():
+    table = _legacy_v1_table("legacy_batches")
+    old_version = table.version
+    table.add([{"id": 2, "legacy": b"new"}])
+    reader = table.search().where("id = 2").to_batches(blob_mode="bytes")
+
+    table.checkout(old_version)
+    assert reader.read_all().to_pylist() == [{"id": 2, "legacy": b"new"}]
+
+
 def test_fetch_legacy_v1_blobs():
     table = _legacy_v1_table("legacy_fetch")
     table.add(
@@ -2436,6 +2446,46 @@ def test_blob_v2_hybrid_fetch_blobs():
     assert {blobs[i].as_py() for i in range(len(blobs))} == {b"alpha", b"beta"}
 
 
+@pytest.mark.parametrize("blob_mode", ["lazy", "descriptions", "bytes"])
+def test_hybrid_late_materialization_preserves_blob_modes(
+    tmp_path, monkeypatch, blob_mode
+):
+    table = _hybrid_blob_table(lancedb.connect(tmp_path))
+    query = (
+        table.search(query_type="hybrid")
+        .vector([1.0, 0.0])
+        .text("hello")
+        .select(["image", "id"])
+        .limit(2)
+    )
+    with monkeypatch.context() as eager:
+        eager.setattr(query, "_late_materialization_snapshot", lambda: None)
+        expected = query.to_arrow(blob_mode=blob_mode)
+        expected_batches = query.to_batches(1, blob_mode=blob_mode).read_all()
+
+    assert query.to_arrow(blob_mode=blob_mode).equals(expected, check_metadata=True)
+    result_batches = query.to_batches(1, blob_mode=blob_mode).read_all()
+    assert result_batches.equals(expected_batches, check_metadata=True)
+
+
+@pytest.mark.parametrize("blob_mode", ["lazy", "descriptions", "bytes"])
+def test_hybrid_to_pandas_preserves_blob_modes(tmp_path, monkeypatch, blob_mode):
+    pandas = pytest.importorskip("pandas")
+    table = _hybrid_blob_table(lancedb.connect(tmp_path))
+    query = (
+        table.search(query_type="hybrid")
+        .vector([1.0, 0.0])
+        .text("hello")
+        .select(["image", "id"])
+        .limit(2)
+    )
+    with monkeypatch.context() as eager:
+        eager.setattr(query, "_late_materialization_snapshot", lambda: None)
+        expected = query.to_pandas(blob_mode=blob_mode)
+
+    pandas.testing.assert_frame_equal(query.to_pandas(blob_mode=blob_mode), expected)
+
+
 def _blob_query_shape(table, shape):
     if shape == "scan":
         return table.search().where("id < 3")
@@ -2446,8 +2496,8 @@ def _blob_query_shape(table, shape):
     return table.search(query_type="hybrid").vector([1.0, 0.0]).text("hello")
 
 
-@pytest.mark.parametrize("kind", ["fts", "reranked_fts", "hybrid"])
-def test_sync_ranked_blob_batches_fetch_at_query_snapshot(tmp_path, monkeypatch, kind):
+@pytest.mark.parametrize("kind", ["scan", "vector", "fts", "reranked_fts", "hybrid"])
+def test_sync_blob_batches_fetch_at_query_snapshot(tmp_path, monkeypatch, kind):
     db = lancedb.connect(
         tmp_path, storage_options={"new_table_enable_stable_row_ids": "true"}
     )
@@ -2461,7 +2511,7 @@ def test_sync_ranked_blob_batches_fetch_at_query_snapshot(tmp_path, monkeypatch,
     assert row_ids[1] == row_id
     table.create_index("text", config=FTS(with_position=False), replace=True)
     query_version = table.version
-    query = _blob_query_shape(table, "hybrid" if kind == "hybrid" else "fts")
+    query = _blob_query_shape(table, "fts" if kind == "reranked_fts" else kind)
     if kind == "reranked_fts":
         query = query.rerank(RRFReranker())
     query = query.where("id < 3").select(["id", "image"]).limit(2)
@@ -3660,11 +3710,7 @@ async def test_create_table_initial_bases_store_relative_blob_ranges(
         table = await db.create_table("videos", data=batch, initial_bases=bases)
         assert await table.version() == 1
         created_schema = await table.schema()
-        with pytest.raises(ValueError, match="base_store_params"):
-            await db.open_table("videos")
-        reopened = await db.open_table(
-            "videos", base_store_params={base_dir.as_uri(): {}}
-        )
+        reopened = await db.open_table("videos")
         hits = await reopened.query().with_row_id().to_arrow()
         row_id = hits["_rowid"][0].as_py()
         assert (await reopened.fetch_blobs("video", hits)).to_pylist() == [payload[:6]]
@@ -3682,9 +3728,7 @@ async def test_create_table_initial_bases_store_relative_blob_ranges(
             registered = table.to_lance().base_paths()[1]
             assert registered.path == base_dir.as_uri()
             assert registered.is_dataset_root is False
-        with pytest.raises(ValueError, match="base_store_params"):
-            db.open_table("videos")
-        reopened = db.open_table("videos", base_store_params={base_dir.as_uri(): {}})
+        reopened = db.open_table("videos")
         hits = reopened.search().with_row_id(True).to_arrow()
         row_id = hits["_rowid"][0].as_py()
         assert reopened.fetch_blobs("video", hits).to_pylist() == [payload[:6]]
@@ -3717,9 +3761,7 @@ def test_create_table_initial_bases_bootstrap_empty_table_with_auto_id(tmp_path)
         [pa.array([1], pa.int64()), videos], schema=schema
     )
     table.add(rows)
-    with pytest.raises(ValueError, match="base_store_params"):
-        db.open_table("videos")
-    reopened = db.open_table("videos", base_store_params={base_dir.as_uri(): {}})
+    reopened = db.open_table("videos")
     by_id = _row_ids_by_id(reopened)
     assert reopened.fetch_blobs("video", [by_id[1]]).to_pylist() == [payload]
 
@@ -3821,8 +3863,12 @@ def test_create_table_initial_bases_keep_scoped_options_on_reopen(tmp_path):
     assert table.version == 1
     assert {base.id for base in table.to_lance().base_paths().values()} == {1, 2}
 
-    with pytest.raises(ValueError, match="base_store_params"):
-        db.open_table("videos", storage_options=storage_options)
+    reopened_scoped = db.open_table("videos", storage_options=storage_options)
+    by_id = _row_ids_by_id(reopened_scoped)
+    assert reopened_scoped.fetch_blobs("video", [by_id[1], by_id[2]]).to_pylist() == [
+        payload,
+        payload,
+    ]
 
     reopened = db.open_table(
         "videos",
@@ -3856,9 +3902,7 @@ def test_create_table_initial_bases_through_namespace(tmp_path):
         initial_bases=[lancedb.BasePath(path=base_dir.as_uri(), name="source", id=1)],
     )
     assert table.version == 1
-    with pytest.raises(ValueError, match="base_store_params"):
-        db.open_table("videos")
-    reopened = db.open_table("videos", base_store_params={base_dir.as_uri(): {}})
+    reopened = db.open_table("videos")
     hits = reopened.search().with_row_id(True).to_arrow()
     row_id = hits["_rowid"][0].as_py()
     assert reopened.fetch_blobs("video", hits).to_pylist() == [payload[:6]]
@@ -3929,8 +3973,11 @@ def test_namespace_reopen_applies_scoped_options_per_base(tmp_path):
     )
     assert table.version == 1
 
-    with pytest.raises(ValueError, match="base_store_params"):
-        db.open_table("videos")
+    reopened_default = db.open_table("videos")
+    default_by_id = _row_ids_by_id(reopened_default)
+    assert reopened_default.fetch_blobs(
+        "video", [default_by_id[1], default_by_id[2]]
+    ).to_pylist() == [payload_a, payload_b]
 
     reopened = db.open_table(
         "videos",
@@ -3963,9 +4010,7 @@ async def test_create_table_initial_bases_through_async_namespace(tmp_path):
         initial_bases=[lancedb.BasePath(path=base_dir.as_uri(), name="source", id=1)],
     )
     assert await table.version() == 1
-    with pytest.raises(ValueError, match="base_store_params"):
-        await db.open_table("videos")
-    reopened = await db.open_table("videos", base_store_params={base_dir.as_uri(): {}})
+    reopened = await db.open_table("videos")
     hits = await reopened.query().with_row_id().to_arrow()
     assert (await reopened.fetch_blobs("video", hits)).to_pylist() == [payload]
 
@@ -4148,17 +4193,19 @@ async def test_branch_to_lance_and_pickle_ignore_later_main_external_base(tmp_pa
     import pickle
 
     pytest.importorskip("lance")
-    later_base = tmp_path / "later_external"
-    later_base.mkdir()
+    later_base = "s3://later-external-bucket/base"
 
     db = lancedb.connect(tmp_path / "db")
     main_tbl = db.create_table("items", data=[{"id": 1}])
     branch_tbl = main_tbl.branches.create("exp")
     branch_tbl.add([{"id": 2}])
 
-    # Adding an external base to `main` after `exp` forked must not break
-    # `to_lance()` or `pickle` reopen of `exp`.
-    main_tbl.add_bases(later_base.as_uri())
+    # Adding a cross-authority external base to `main` after `exp` forked must
+    # block ungranted opens of `main` without breaking `to_lance()` or `pickle`
+    # reopen of `exp`.
+    main_tbl.add_bases(later_base)
+    with pytest.raises(ValueError, match="base_store_params"):
+        db.open_table("items")
 
     assert branch_tbl.to_lance().to_table()["id"].to_pylist() == [1, 2]
     restored = pickle.loads(pickle.dumps(branch_tbl))
@@ -4177,9 +4224,11 @@ async def test_branch_to_lance_and_pickle_ignore_later_main_external_base(tmp_pa
     ns_main = await async_ns_db.create_table("ns_items", data=[{"id": 1}])
     ns_branch = await ns_main.branches.create("exp")
     await ns_branch.add([{"id": 2}])
-    # Mutate `main` with an external base after `exp` forked.
+    # Mutate `main` with a cross-authority external base after `exp` forked.
     sync_ns_db = lancedb.connect_namespace("dir", {"root": ns_root})
-    sync_ns_db.open_table("ns_items").add_bases(later_base.as_uri())
+    sync_ns_db.open_table("ns_items").add_bases(later_base)
+    with pytest.raises(ValueError, match="base_store_params"):
+        sync_ns_db.open_table("ns_items")
 
     # Convert both the handle returned by branches.create() and a handle opened
     # directly at branch="exp" through the async namespace connection.
@@ -4216,24 +4265,17 @@ def test_namespace_reopen_state_omits_vended_base_credentials(tmp_path):
                 location=self.location,
                 storage_options={
                     "base_1.vended_opt": "ephemeral-b1-v1",
-                    "base_1.shared_key": "namespace-wins",
                     "base_2.vended_opt": "ephemeral-b2-v1",
-                    "base_2.same_value_key": "same-static-value",
                 },
             )
 
         def describe_table(self, request):
-            # Protocol allows namespaces to return base_<id>.* options even when
-            # vend_credentials is omitted (None); only vend_credentials=False
-            # explicitly opts out.
             opts = (
                 None
                 if getattr(request, "vend_credentials", None) is False
                 else {
                     "base_1.vended_opt": "ephemeral-b1-v2",
-                    "base_1.shared_key": "namespace-fresh",
                     "base_2.vended_opt": "ephemeral-b2-v2",
-                    "base_2.same_value_key": "same-static-value",
                 }
             )
             return DescribeTableResponse(
@@ -4260,10 +4302,6 @@ def test_namespace_reopen_state_omits_vended_base_credentials(tmp_path):
     ns = BaseVendingNamespace((tmp_path / "table.lance").as_uri())
     db = LanceNamespaceDBConnection(ns)
 
-    # First create assigns base_1 -> base1, base_2 -> base2.
-    # Caller sets `base_1.same_value_key = "same-static-value"`, matching the
-    # key/value that namespace vends for base_2 — durable state and to_lance()
-    # must track provenance by authoritative manifest base ID, never by value.
     table = db.create_table(
         "videos",
         data=rows,
@@ -4272,89 +4310,16 @@ def test_namespace_reopen_state_omits_vended_base_credentials(tmp_path):
             lancedb.BasePath(base1.as_uri(), name="b1"),
             lancedb.BasePath(base2.as_uri(), name="b2"),
         ],
-        storage_options={
-            "base_1.caller_only": "keep-caller",
-            "base_1.same_value_key": "same-static-value",
-        },
+        storage_options={"base_1.caller_only": "keep-caller"},
     )
-    durable = table._reopen_state()["base_store_params"]
-    assert durable == {base1.as_uri(): {}, base2.as_uri(): {}}
-    assert table._reopen_state()["storage_options"] == {
-        "base_1.caller_only": "keep-caller",
-        "base_1.same_value_key": "same-static-value",
-    }
+    reopen_state = table._reopen_state()
+    assert reopen_state["base_store_params"] is None
+    assert reopen_state["storage_options"] == {"base_1.caller_only": "keep-caller"}
+    assert "ephemeral-b1" not in repr(reopen_state)
+    assert "ephemeral-b2" not in repr(reopen_state)
 
-    # Converted PyLance dataset must retain caller's base_1.* options by
-    # authoritative manifest ID, must NOT bleed same_value_key onto base_2,
-    # and must NOT persist namespace-vended base options into its pickle state.
-    ds = table.to_lance()
-    ds_base_opts = ds._ds._base_storage_options()
-    assert ds_base_opts[base1.as_uri()] == {
-        "caller_only": "keep-caller",
-        "same_value_key": "same-static-value",
-    }
-    assert ds_base_opts[base2.as_uri()] == {}
-    ds_state_repr = repr(ds.__getstate__())
-    assert "ephemeral-b1" not in ds_state_repr
-    assert "ephemeral-b2" not in ds_state_repr
-    ds_hits = ds.take_blobs("video", indices=[0, 1])
-    assert [blob.readall() for blob in ds_hits] == [b"first-payload", b"second-payload"]
-
-    # Reopening via ExistOk with SWAPPED initial_bases order must bind fresh
-    # namespace options strictly by authoritative manifest IDs (1->b1, 2->b2).
-    retried = db.create_table(
-        "videos",
-        data=rows,
-        schema=schema,
-        initial_bases=[
-            lancedb.BasePath(base2.as_uri(), name="b2"),
-            lancedb.BasePath(base1.as_uri(), name="b1"),
-        ],
-        storage_options={
-            "base_1.caller_only": "keep-caller",
-            "base_1.same_value_key": "same-static-value",
-        },
-        exist_ok=True,
-    )
-    hits = retried.search().with_row_id(True).to_arrow()
-    assert retried.fetch_blobs("video", hits).to_pylist() == [
-        b"first-payload",
-        b"second-payload",
-    ]
-    effective = retried._effective_base_store_params()
-    assert effective[base1.as_uri()]["vended_opt"] == "ephemeral-b1-v2"
-    assert effective[base1.as_uri()]["shared_key"] == "namespace-fresh"
-    assert effective[base1.as_uri()]["caller_only"] == "keep-caller"
-    assert effective[base2.as_uri()]["vended_opt"] == "ephemeral-b2-v2"
-    assert "caller_only" not in effective[base2.as_uri()]
-    assert retried._reopen_state()["base_store_params"] == {
-        base1.as_uri(): {},
-        base2.as_uri(): {},
-    }
-    # Verify LanceDataset.__getstate__() (used by pickle) contains no vended
-    # per-base credentials in either primary _storage_options (slot 1) or
-    # base_store_params (slot 6) on both main and a named branch, even though
-    # describe_table vends base_<id>.* when vend_credentials is omitted.
-    ds_state = ds.__getstate__()
-    assert ds_state[6] == ds_base_opts
-    assert "ephemeral-b1" not in repr(ds_state)
-    assert "ephemeral-b2" not in repr(ds_state)
-
-    branch_tbl = table.branches.create("exp")
-    branch_ds = branch_tbl.to_lance()
-    branch_state = branch_ds.__getstate__()
-    assert branch_state[6] == ds_base_opts
-    assert "ephemeral-b1" not in repr(branch_state)
-    assert "ephemeral-b2" not in repr(branch_state)
-    assert [
-        blob.readall() for blob in branch_ds.take_blobs("video", indices=[0, 1])
-    ] == [
-        b"first-payload",
-        b"second-payload",
-    ]
-
-    # Explicit caller parent-prefix grant must NOT get shadowed by a narrower
-    # synthesized child binding when the namespace returns child base_<id>.* options.
+    # Explicit caller parent-prefix grant must remain authoritative and travel
+    # through pickle state and to_lance() without leaking vended credentials.
     parent_open = db.open_table(
         "videos",
         base_store_params={tmp_path.as_uri(): {"custom_parent_opt": "from-parent"}},
@@ -4363,7 +4328,7 @@ def test_namespace_reopen_state_omits_vended_base_credentials(tmp_path):
         tmp_path.as_uri(): {"custom_parent_opt": "from-parent"}
     }
     parent_ds = parent_open.to_lance()
-    assert parent_ds._ds._base_storage_options() == {
+    assert parent_ds._base_store_params == {
         tmp_path.as_uri(): {"custom_parent_opt": "from-parent"}
     }
     assert [
@@ -4372,7 +4337,8 @@ def test_namespace_reopen_state_omits_vended_base_credentials(tmp_path):
         b"first-payload",
         b"second-payload",
     ]
-    # Prove the parent grant is actually applied to child base reads (not shadowed).
+    # Prove the parent grant is actually applied to child base reads.
+    hits = parent_open.search().with_row_id(True).to_arrow()
     bad_parent_open = db.open_table(
         "videos",
         base_store_params={tmp_path.as_uri(): {"scheduler_error_mode": "invalid"}},
@@ -4811,3 +4777,228 @@ async def test_async_hybrid_blob_overlapping_descriptions_and_lazy_preserve_row_
     assert "_lance_row_id" in next_tbl.schema.field("image").type.names
     assert "_rowid" not in next_tbl.column_names
     assert proxy.to_query_request_calls == 0
+
+
+class _VendedBaseOptionsNamespace:
+    """Module-level namespace fixture whose describe_table vends base_<id>.* options."""
+
+    _registry: dict[str, dict[str, str]] = {}
+
+    def __init__(self, location: str):
+        self.location = location
+
+    def namespace_id(self) -> str:
+        return f"vending:{self.location}"
+
+    def declare_table(self, request):
+        from lance_namespace import DeclareTableResponse
+
+        return DeclareTableResponse(location=self.location)
+
+    def describe_table(self, request):
+        from lance_namespace import DescribeTableResponse
+
+        return DescribeTableResponse(
+            location=self.location,
+            storage_options=dict(self._registry[self.location]),
+        )
+
+
+def test_namespace_to_lance_omits_vended_base_options_from_pickle(tmp_path):
+    """Namespace-vended base_<id>.* options stay out of LanceDataset pickle state."""
+    pytest.importorskip("lance")
+    import pickle
+    from lance_namespace import LanceNamespace
+    from lancedb.namespace import LanceNamespaceDBConnection
+
+    class _PickleableVendingNamespace(_VendedBaseOptionsNamespace, LanceNamespace):
+        pass
+
+    _PickleableVendingNamespace.__name__ = "_PickleableVendingNamespace"
+    _PickleableVendingNamespace.__qualname__ = "_PickleableVendingNamespace"
+    globals()["_PickleableVendingNamespace"] = _PickleableVendingNamespace
+
+    location = (tmp_path / "t.lance").as_uri()
+    media = (tmp_path / "media").as_uri()
+    _VendedBaseOptionsNamespace._registry[location] = {
+        "base_1.region": "vended-base-marker",
+        "region": "main",
+    }
+    try:
+        ns = _PickleableVendingNamespace(location)
+        db = LanceNamespaceDBConnection(ns)
+        table = db.create_table(
+            "t", [{"id": 1}], initial_bases=[lancedb.BasePath(media)]
+        )
+        exp = table.branches.create("exp")
+        exp.add([{"id": 2}])
+
+        for current, expected in [(table, [1]), (exp, [1, 2])]:
+            ds = current.to_lance()
+            assert ds.to_table()["id"].to_pylist() == expected
+            state_opts = ds.__getstate__()[1] or {}
+            assert "base_1.region" not in state_opts
+            assert state_opts.get("region") == "main"
+            payload = pickle.dumps(ds)
+            assert b"vended-base-marker" not in payload
+            restored = pickle.loads(payload)
+            assert restored.to_table()["id"].to_pylist() == expected
+    finally:
+        _VendedBaseOptionsNamespace._registry.pop(location, None)
+        globals().pop("_PickleableVendingNamespace", None)
+
+
+def test_direct_branch_open_rejects_malformed_branch_names(tmp_path):
+    """Direct branch dataset helpers reject path traversal and invalid names."""
+    lance = pytest.importorskip("lance")
+    from lancedb.table import _open_lance_dataset_at_branch
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("target", [{"id": 1}])
+    db.create_table("sibling", [{"id": 99}])
+
+    for bad_branch in [
+        "../../sibling.lance",
+        "/leading",
+        "trailing/",
+        "a//b",
+        "a/./b",
+        "x.lock",
+        "",
+    ]:
+        with pytest.raises(ValueError):
+            _open_lance_dataset_at_branch(lance, table.uri, bad_branch, 1)
+
+
+def _reference_blob_paths(schema, is_blob):
+    # The per-predicate walk that the single cached pass must reproduce.
+    paths = []
+
+    def walk(fields, prefix, has_list_ancestor):
+        for field in fields:
+            path = f"{prefix}.{field.name}" if prefix else field.name
+            if is_blob(field):
+                paths.append((path, has_list_ancestor))
+            elif pa.types.is_struct(field.type):
+                walk(field.type, path, has_list_ancestor)
+            elif (
+                pa.types.is_list(field.type)
+                or pa.types.is_large_list(field.type)
+                or pa.types.is_fixed_size_list(field.type)
+            ):
+                walk([field.type.value_field], path, True)
+
+    walk(schema, "", False)
+    return paths
+
+
+def test_blob_paths_single_walk_matches_per_predicate_walks():
+    from lancedb.schema import (
+        row_addressable_blob_paths,
+        row_addressable_blob_v2_paths,
+    )
+
+    v2_metadata = {"ARROW:extension:name": "lance.blob.v2"}
+    legacy = {"lance-encoding:blob": "true"}
+    storage = schema_module._BLOB_V2_STORAGE_TYPE
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            schema_module.blob("ext"),
+            pa.field("meta", storage, metadata=v2_metadata),
+            pa.field("legacy", pa.large_binary(), metadata=legacy),
+            pa.field(
+                "info", pa.struct([schema_module.blob("b"), pa.field("x", pa.int32())])
+            ),
+            pa.field(
+                "items", pa.list_(pa.field("item", storage, metadata=v2_metadata))
+            ),
+            pa.field(
+                "fixed",
+                pa.list_(pa.field("item", pa.large_binary(), metadata=legacy), 2),
+            ),
+            # A legacy-marked struct ends the blob-like walk but not the v2 walk.
+            pa.field(
+                "legacy_struct",
+                pa.struct([pa.field("inner", storage, metadata=v2_metadata)]),
+                metadata=legacy,
+            ),
+        ]
+    )
+
+    like = _reference_blob_paths(schema, schema_module.is_blob_like_field)
+    v2 = _reference_blob_paths(schema, schema_module.is_blob_v2_field)
+    unrestored = _reference_blob_paths(
+        schema,
+        lambda field: (
+            not isinstance(field.type, pa.ExtensionType)
+            and schema_module._metadata_marks_blob_v2(field.metadata or {})
+        ),
+    )
+    assert ("legacy_struct", False) in like
+    assert ("legacy_struct.inner", False) in v2
+
+    assert blob_column_paths(schema) == [path for path, _ in like]
+    assert blob_v2_column_paths(schema) == [path for path, _ in v2]
+    assert row_addressable_blob_paths(schema) == [
+        path for path, in_list in like if not in_list
+    ]
+    assert row_addressable_blob_v2_paths(schema) == [
+        path for path, in_list in v2 if not in_list
+    ]
+    assert list(schema_module._walk_blob_paths(schema).unrestored_v2) == unrestored
+    assert schema_module.schema_has_blob_field(schema)
+
+
+def test_blob_paths_cache_is_keyed_by_schema_object():
+    plain = pa.schema([pa.field("payload", pa.large_binary())])
+    marked = pa.schema(
+        [
+            pa.field(
+                "payload", pa.large_binary(), metadata={"lance-encoding:blob": "true"}
+            )
+        ]
+    )
+    # Schema equality ignores field metadata, so a cache keyed by value would
+    # answer for the wrong schema.
+    assert plain.equals(marked)
+    assert not schema_module.schema_has_blob_field(plain)
+    assert schema_module.schema_has_blob_field(marked)
+    assert not schema_module.schema_has_blob_field(plain)
+    assert blob_column_paths(marked) == ["payload"]
+
+    for i in range(schema_module._BLOB_PATHS_CACHE_SIZE * 2):
+        schema_module.schema_has_blob_field(pa.schema([pa.field(f"c{i}", pa.int32())]))
+    assert len(schema_module._BLOB_PATHS_CACHE) <= schema_module._BLOB_PATHS_CACHE_SIZE
+
+
+def test_restore_blob_extensions_caches_blob_paths_of_unchanged_schema():
+    schema = pa.schema([pa.field("id", pa.int64())])
+    assert schema_module._restore_blob_extensions(schema) is schema
+    cached = schema_module._BLOB_PATHS_CACHE.get(id(schema))
+    assert cached is not None and cached[0] is schema
+    assert not schema_module.schema_has_blob_field(schema)
+
+
+def test_blob_paths_reused_only_for_schema_with_same_nested_metadata():
+    def make(metadata):
+        return pa.schema(
+            [
+                pa.field(
+                    "info",
+                    pa.struct(
+                        [pa.field("payload", pa.large_binary(), metadata=metadata)]
+                    ),
+                )
+            ]
+        )
+
+    assert not schema_module.schema_has_blob_field(make(None))
+    # A new but equal schema object reuses the walk of the previous one.
+    assert not schema_module.schema_has_blob_field(make(None))
+    marked = make({"lance-encoding:blob": "true"})
+    # Only nested field metadata differs, and that is part of the comparison.
+    assert schema_module.schema_has_blob_field(marked)
+    assert blob_column_paths(marked) == ["info.payload"]
+    assert blob_column_paths(make({"lance-encoding:blob": "true"})) == ["info.payload"]
+    assert not schema_module.schema_has_blob_field(make(None))

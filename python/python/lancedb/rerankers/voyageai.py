@@ -10,6 +10,7 @@ import pyarrow as pa
 
 from ..util import attempt_import_or_raise
 from .base import Reranker
+from .util import validate_document_indices
 
 
 class VoyageAIReranker(Reranker):
@@ -63,8 +64,8 @@ class VoyageAIReranker(Reranker):
         voyageai = attempt_import_or_raise("voyageai")
         if os.environ.get("VOYAGE_API_KEY") is None and self.api_key is None:
             raise ValueError(
-                "VOYAGE_API_KEY not set. Either set it in your environment or \
-                pass it as `api_key` argument to the VoyageAIReranker."
+                "VOYAGE_API_KEY not set. Either set it in your environment or "
+                "pass it as `api_key` argument to the VoyageAIReranker."
             )
         return voyageai.Client(
             api_key=self.api_key or os.environ.get("VOYAGE_API_KEY"),
@@ -88,9 +89,12 @@ class VoyageAIReranker(Reranker):
         results = (
             response.results
         )  # returns list (text, idx, relevance) attributes sorted descending by score
+        if not results:
+            return self._handle_empty_results(result_set.slice(0, 0))
         indices, scores = list(
             zip(*[(result.index, result.relevance_score) for result in results])
         )  # tuples
+        validate_document_indices(indices, len(result_set))
         result_set = result_set.take(list(indices))
         # add the scores
         result_set = result_set.append_column(

@@ -50,7 +50,7 @@ export const PyEmbeddingVoyageaiMultimodal = "import tempfile\nfrom pathlib impo
 
 export const PyEmbeddingVoyageaiUsage = "import tempfile\nfrom pathlib import Path\n\nimport lancedb\nfrom lancedb.embeddings import EmbeddingFunctionRegistry\nfrom lancedb.pydantic import LanceModel, Vector\n\nvoyageai = (\n    EmbeddingFunctionRegistry.get_instance().get(\"voyageai\").create(name=\"voyage-3\")\n)\n\nclass TextModel(LanceModel):\n    text: str = voyageai.SourceField()\n    vector: Vector(voyageai.ndims()) = voyageai.VectorField()\n\ndata = [{\"text\": \"hello world\"}, {\"text\": \"goodbye world\"}]\n\ndb = lancedb.connect(str(Path(tempfile.mkdtemp()) / \"voyageai-demo\"))\ntbl = db.create_table(\"test\", schema=TextModel, mode=\"overwrite\")\n\ntbl.add(data)\n";
 
-export const PyFrameworksAgnoAgent = "agent = Agent(\n    model=OpenAIResponses(id=\"gpt-5-mini\"),\n    knowledge=knowledge,\n    search_knowledge=True,\n    instructions=\"Search the transcript and answer only from retrieved context.\",\n    markdown=True,\n)\n";
+export const PyFrameworksAgnoAgent = "agent = Agent(\n    model=OpenAIResponses(id=\"gpt-6.1-terra\"),\n    knowledge=knowledge,\n    search_knowledge=True,\n    instructions=\"Search the transcript and answer only from retrieved context.\",\n    markdown=True,\n)\n";
 
 export const PyFrameworksAgnoCliChat = "agent.print_response(\n    \"Summarize the loaded video transcript in 5 concise bullet points.\",\n    stream=True,\n)\nwhile True:\n    question = input(\"You: \").strip()\n    if question.lower() in {\"exit\", \"quit\", \"bye\"}:\n        break\n    agent.print_response(question, stream=True)\n";
 

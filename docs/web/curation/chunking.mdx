@@ -19,7 +19,8 @@ embedding, a video into clips, or an image into tiles.
 
 A Function that returns a `list` produces more than one value per input row.
 A chunker is a Function whose output is a list -- of structs, of strings, of
-anything -- registered like any other Function. See
+anything -- registered like any other Function. A
+[generator Function](#generator) yields its rows one at a time instead. See
 [Create a Function](/curation/create-function) for CPU, GPU and remote-service
 Functions, and scalar versus batch calling, if you have not registered one
 before.
@@ -98,6 +99,44 @@ carrying `doc_id` and `title` from its parent. This is the fastest way to
 check a chunker before committing to a materialized view: run it over a few
 rows and inspect the output shape.
 
+## Stream rows from a generator {#generator}
+
+A list-returning chunker builds every chunk of a row before any is written. A
+generator Function yields them one at a time instead, so a long document or
+recording never has its whole output in memory. Annotate its return as
+`Table`, declare the row's columns as a `pyarrow.Schema`, and call the
+Function in `FROM`, where its alias names the yielded row:
+
+<CodeGroup>
+```python Python icon="python"
+from lancedb.functions import Table
+
+@function(
+    output_schema=pa.schema([
+        pa.field("chunk_index", pa.int64(), nullable=False),
+        pa.field("chunk_text", pa.utf8(), nullable=False),
+    ]),
+)
+def stream_passages(text: str) -> Table:
+    size = 200
+    for index, start in enumerate(range(0, len(text), size)):
+        yield {"chunk_index": index, "chunk_text": text[start : start + size]}
+
+version = db.create_function_async(stream_passages).wait()
+```
+
+```sql SQL icon="database"
+SELECT d.doc_id, d.title, p.chunk_index, p.chunk_text
+FROM documents AS d, stream_passages(d.text) AS p
+```
+</CodeGroup>
+
+Generator Functions need a LanceDB Enterprise server and Function worker
+images that support table-returning Functions; an SDK upgrade alone does not
+enable them. They are not accepted in a materialized view yet: persist a
+list-returning chunker [as below](#persist). See
+[Return a table](/curation/create-function#table) for the full rules.
+
 ## Video into frames {#video}
 
 Chunking a blob column is the same shape, with the chunker producing
@@ -173,10 +212,9 @@ FROM sampled
 ```
 </CodeGroup>
 
-A 12-second clip becomes 12 output rows, each with its own extracted JPEG. A
-Function in `FROM` position yields one row per list element the same way
-regardless of what the list holds; whether the second step produces a blob,
-a plain value, or another struct does not change the explosion.
+A 12-second clip becomes 12 output rows, each with its own extracted JPEG.
+Whether the second step produces a blob, a plain value, or another struct
+does not change the explosion.
 
 ## Persist it as a materialized view {#persist}
 

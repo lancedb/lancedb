@@ -111,6 +111,8 @@ export type BlobOptions = {
  * Blobs inside lists can be written and queried as descriptors, but cannot
  * currently be fetched because a row ID does not identify a list element.
  *
+ * @throws If `options.nullable` is set to a non-boolean value.
+ *
  * @example
  * ```ts
  * import { readFile } from "node:fs/promises";
@@ -140,6 +142,9 @@ export type BlobOptions = {
  * ```
  */
 export function blob(name: string, options: BlobOptions = {}): Field {
+  if (options.nullable !== undefined && typeof options.nullable !== "boolean") {
+    throw new TypeError("nullable must be a boolean");
+  }
   const metadata = new Map<string, string>([
     ["ARROW:extension:name", BLOB_V2_EXTENSION_NAME],
   ]);

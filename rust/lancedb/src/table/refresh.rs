@@ -873,47 +873,116 @@ async fn record(
     }
 }
 
-/// Refuse while a computed input still has rows a refresh of it would fill:
-/// read now, its placeholder null would be evaluated as a value and kept.
+/// Refuse while any direct or transitive computed input still has rows a
+/// refresh of it would fill: read now, its placeholder null would be evaluated
+/// as a value and kept.
 async fn ensure_inputs_filled(
     dataset: &Dataset,
     schema: &Arc<ArrowSchema>,
     column: &str,
     bound: &BoundExpression,
 ) -> Result<()> {
-    for input in &bound.roots {
-        let Some(declaration) = schema
-            .field_with_name(input)
-            .ok()
-            .and_then(computed_column_from_field)
-        else {
-            continue;
-        };
-        let ComputedColumnKind::Sql { expression } = &declaration.kind else {
-            return Err(Error::NotSupported {
-                message: format!(
-                    "computed column '{column}' reads '{input}', whose fill state this \
-                     refresh cannot check; refresh '{input}' first"
-                ),
-            });
-        };
-        let input_bound = super::computed_columns::bind(
-            schema.clone(),
-            input,
-            expression,
-            dataset.session().datafusion_session(),
-        )?;
+    // Collect computed ancestors in upstream-first (post-order) order so an
+    // unfilled root (e.g. `a` in `a -> b -> c`) is checked before any
+    // intermediate column whose expression propagates `a`'s placeholder nulls.
+    enum Frame {
+        Enter(String),
+        Check {
+            name: String,
+            bound: Box<BoundExpression>,
+        },
+    }
+
+    let mut visited = HashSet::new();
+    let mut visiting = HashSet::from([column.to_string()]);
+    let mut stack: Vec<Frame> = bound
+        .roots
+        .iter()
+        .rev()
+        .cloned()
+        .map(Frame::Enter)
+        .collect();
+    let mut ordered = Vec::new();
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Enter(input) => {
+                if visited.contains(&input) {
+                    continue;
+                }
+                if visiting.contains(&input) {
+                    return Err(Error::InvalidInput {
+                        message: format!(
+                            "computed column '{column}' has a dependency cycle involving '{input}'"
+                        ),
+                    });
+                }
+                let Some(declaration) = schema
+                    .field_with_name(&input)
+                    .ok()
+                    .and_then(computed_column_from_field)
+                else {
+                    continue;
+                };
+                let ComputedColumnKind::Sql { expression } = &declaration.kind else {
+                    let relation = if bound.roots.iter().any(|root| root == &input) {
+                        "reads"
+                    } else {
+                        "depends on"
+                    };
+                    return Err(Error::NotSupported {
+                        message: format!(
+                            "computed column '{column}' {relation} '{input}', whose fill state \
+                             this refresh cannot check; refresh '{input}' first"
+                        ),
+                    });
+                };
+                let input_bound = super::computed_columns::bind(
+                    schema.clone(),
+                    &input,
+                    expression,
+                    dataset.session().datafusion_session(),
+                )?;
+                visiting.insert(input.clone());
+                let upstream_roots = input_bound.roots.clone();
+                stack.push(Frame::Check {
+                    name: input,
+                    bound: Box::new(input_bound),
+                });
+                for root in upstream_roots.into_iter().rev() {
+                    stack.push(Frame::Enter(root));
+                }
+            }
+            Frame::Check {
+                name,
+                bound: input_bound,
+            } => {
+                visiting.remove(&name);
+                if visited.insert(name.clone()) {
+                    ordered.push((name, *input_bound));
+                }
+            }
+        }
+    }
+
+    let fragments = dataset.get_fragments();
+    for (input, input_bound) in ordered {
         let mut unfilled = 0u64;
-        for fragment in dataset.get_fragments() {
-            unfilled += count_fragment_gains(dataset, &fragment, &input_bound, input)
+        for fragment in &fragments {
+            unfilled += count_fragment_gains(dataset, fragment, &input_bound, &input)
                 .await?
                 .0;
         }
         if unfilled > 0 {
+            let relation = if bound.roots.iter().any(|root| root == &input) {
+                "reads"
+            } else {
+                "depends on"
+            };
             return Err(Error::InvalidInput {
                 message: format!(
-                    "computed column '{column}' reads '{input}', which has {unfilled} unfilled \
-                     rows; refresh '{input}' first"
+                    "computed column '{column}' {relation} '{input}', which has {unfilled} \
+                     unfilled rows; refresh '{input}' first"
                 ),
             });
         }
@@ -1421,6 +1490,112 @@ mod tests {
             table.count_rows(Some("b = 0".to_string())).await.unwrap(),
             0
         );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn test_dependent_refresh_refuses_transitive_unfilled_inputs() {
+        let table = table_with("transitive_dependent_refresh", vec![1, 2, 3]).await;
+        table
+            .add_columns()
+            .computed("a", "x + 1")
+            .computed("b", "a + 1")
+            .computed("c", "coalesce(b, 0)")
+            .execute()
+            .await
+            .unwrap();
+
+        // Refreshing `c` before `a` and `b` must fail and name `a` rather than
+        // evaluating `b = a + 1` against `a`'s placeholder nulls and baking 0s into `c`.
+        let err = table.refresh_column("c").await.unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("refresh 'a' first")),
+            "{err}"
+        );
+        assert_eq!(read(&table, "c").await, vec![None, None, None]);
+
+        // After filling `a`, `c` must still refuse until `b` is filled.
+        assert_eq!(table.refresh_column("a").await.unwrap().rows_filled, 3);
+        let err = table.refresh_column("c").await.unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("refresh 'b' first")),
+            "{err}"
+        );
+        assert_eq!(read(&table, "c").await, vec![None, None, None]);
+
+        // Once both upstream columns are filled, `c` computes real values.
+        assert_eq!(table.refresh_column("b").await.unwrap().rows_filled, 3);
+        assert_eq!(table.refresh_column("c").await.unwrap().rows_filled, 3);
+        assert_eq!(read(&table, "c").await, vec![Some(3), Some(4), Some(5)]);
+
+        // Same invariant holds after appending a new row.
+        append(&table, vec![10]).await;
+        let err = table.refresh_column("c").await.unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("refresh 'a' first")),
+            "{err}"
+        );
+        table.refresh_column("a").await.unwrap();
+        let err = table.refresh_column("c").await.unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("refresh 'b' first")),
+            "{err}"
+        );
+        table.refresh_column("b").await.unwrap();
+        assert_eq!(table.refresh_column("c").await.unwrap().rows_filled, 1);
+        assert_eq!(
+            read(&table, "c").await,
+            vec![Some(3), Some(4), Some(5), Some(12)]
+        );
+
+        // Diamond DAG (`a -> {b1, b2} -> d`) visits `a` once without false cycle errors.
+        table
+            .add_columns()
+            .computed("b1", "a + 1")
+            .computed("b2", "a * 2")
+            .computed("d", "coalesce(b1, 0) + coalesce(b2, 0)")
+            .execute()
+            .await
+            .unwrap();
+        table.refresh_column("b1").await.unwrap();
+        let err = table.refresh_column("d").await.unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("refresh 'b2' first")),
+            "{err}"
+        );
+        table.refresh_column("b2").await.unwrap();
+        assert_eq!(table.refresh_column("d").await.unwrap().rows_filled, 4);
+
+        // Transitive non-SQL computed upstream must also be rejected with NotSupported.
+        let foreign_table = table_with("transitive_foreign_refresh", vec![1, 2]).await;
+        super::super::computed_columns::add_foreign_kind(&foreign_table, "ext", "udf").await;
+        let planned = super::super::computed_columns::plan(
+            foreign_table.schema().await.unwrap(),
+            &[
+                ("mid".to_string(), "ext + 1".to_string()),
+                ("leaf".to_string(), "coalesce(mid, 0)".to_string()),
+            ],
+            None,
+        )
+        .unwrap();
+        super::super::schema_evolution::commit_add_columns(
+            foreign_table.as_native().unwrap(),
+            crate::table::NewColumnTransform::AllNulls(Arc::new(arrow_schema::Schema::new(
+                planned,
+            ))),
+            None,
+        )
+        .await
+        .unwrap();
+        let err = foreign_table.refresh_column("leaf").await.unwrap_err();
+        assert!(
+            matches!(&err, Error::NotSupported { message } if message.contains("refresh 'ext' first")),
+            "{err}"
+        );
+        assert_eq!(read(&foreign_table, "leaf").await, vec![None, None]);
     }
 
     /// Names that need quoting, and a nested input, survive the trip through

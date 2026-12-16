@@ -677,6 +677,61 @@ describe("remote connection", () => {
     expect(requests).toEqual(["/v1/table/test/describe/"]);
   });
 
+  it("rejects empty raw query vectors before sending an Enterprise query", async () => {
+    const requests: string[] = [];
+    const scanResponse = tableToIPC(tableFromArrays({ id: [42] }), "stream");
+    const float16ArrayCtor = (globalThis as unknown as Record<string, unknown>)
+      .Float16Array as (new (values: number[]) => unknown) | undefined;
+
+    await withMockDatabase(
+      (req, res) => {
+        requests.push(req.url ?? "");
+        if (req.url === "/v1/table/test/describe/") {
+          res
+            .writeHead(200, { "Content-Type": "application/json" })
+            .end(JSON.stringify({ version: 1, schema: { fields: [] } }));
+        } else {
+          req.resume();
+          res
+            .writeHead(200, {
+              "Content-Type": "application/vnd.apache.arrow.stream",
+            })
+            .end(scanResponse);
+        }
+      },
+      async (db) => {
+        const table = await db.openTable("test");
+        expect(() => table.vectorSearch(new Float64Array([]))).toThrow(
+          "Query vector must not be empty",
+        );
+        expect(() =>
+          table
+            .vectorSearch(new Float64Array([1.0, 0.0]))
+            .addQueryVector(new Float64Array([])),
+        ).toThrow("Query vector must not be empty");
+        await expect(
+          table.vectorSearch(Promise.resolve(new Float64Array([]))).toArray(),
+        ).rejects.toThrow("Query vector must not be empty");
+        expect(() => table.vectorSearch(new Uint8Array([]))).toThrow(
+          "Query vector must not be empty",
+        );
+        if (float16ArrayCtor !== undefined) {
+          expect(() =>
+            table.vectorSearch(new float16ArrayCtor([]) as Float32Array),
+          ).toThrow("Query vector must not be empty");
+          await expect(
+            table
+              .vectorSearch(
+                Promise.resolve(new float16ArrayCtor([]) as Float32Array),
+              )
+              .toArray(),
+          ).rejects.toThrow("Query vector must not be empty");
+        }
+      },
+    );
+    expect(requests).toEqual(["/v1/table/test/describe/"]);
+  });
+
   it.each([false, true])(
     "preserves an empty query's schema with an empty batch: %s",
     async (withEmptyBatch) => {
@@ -3205,6 +3260,22 @@ describe("remote connection", () => {
         new_table_name: "table2",
         // biome-ignore lint/style/useNamingConvention: snake_case mandated by the server wire format
         new_namespace: ["ns2"],
+      });
+    });
+
+    it("includes empty new_namespace when explicitly moving to root", async () => {
+      const { url, body } = await captureRenameRequest(async (db) => {
+        await db.renameTable("table1", "table2", {
+          namespacePath: ["ns1"],
+          newNamespacePath: [],
+        });
+      });
+      expect(url).toBe("/v1/table/ns1$table1/rename/");
+      expect(body).toEqual({
+        // biome-ignore lint/style/useNamingConvention: snake_case mandated by the server wire format
+        new_table_name: "table2",
+        // biome-ignore lint/style/useNamingConvention: snake_case mandated by the server wire format
+        new_namespace: [],
       });
     });
   });

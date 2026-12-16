@@ -163,6 +163,14 @@ class RemoteDBConnection(DBConnection):
                 stacklevel=2,
             )
 
+        if connection_timeout is not None or read_timeout is not None:
+            timeout_config = (
+                replace(client_config.timeout_config)
+                if client_config.timeout_config is not None
+                else TimeoutConfig()
+            )
+            client_config = replace(client_config, timeout_config=timeout_config)
+
         if connection_timeout is not None:
             warnings.warn(
                 "connection_timeout is deprecated and will be removed in a future "
@@ -1024,7 +1032,7 @@ class RemoteDBConnection(DBConnection):
         if cur_namespace_path is None:
             cur_namespace_path = []
         if new_namespace_path is None:
-            new_namespace_path = []
+            new_namespace_path = cur_namespace_path
         LOOP.run(
             self._conn.rename_table(
                 cur_name,

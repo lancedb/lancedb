@@ -64,6 +64,7 @@ from lancedb.table import (
     IndexConfigType,
     _legacy_create_index_params,
     _maybe_add_fts_error_note,
+    _normalize_index_names,
 )
 import pyarrow as pa
 
@@ -301,7 +302,21 @@ class RemoteTable(Table):
         async_delta = LOOP.run(self._table.delta(from_version, to_version))
         return TableDelta(async_delta._inner)
 
-    def to_arrow(self, *, blob_mode: BlobMode = "lazy") -> pa.Table:
+    def version_transaction(self, version: int) -> Dict[str, Any]:
+        """Read the transaction that produced one version.
+
+        Reading version transactions is not supported by LanceDB Enterprise
+        tables; this raises ``NotImplementedError``.
+        """
+        return LOOP.run(self._table.version_transaction(version))
+
+    def to_arrow(
+        self,
+        *,
+        blob_mode: BlobMode = "lazy",
+        filter: str | Expr | None = None,
+        columns: list[str] | None = None,
+    ) -> pa.Table:
         """to_arrow() is not supported in LanceDB Enterprise."""
         validate_blob_mode(blob_mode)
         raise NotImplementedError(
@@ -310,7 +325,14 @@ class RemoteTable(Table):
             "table.search().to_arrow() to materialize them."
         )
 
-    def to_pandas(self, blob_mode: BlobMode = "lazy", **kwargs):
+    def to_pandas(
+        self,
+        blob_mode: BlobMode = "lazy",
+        *,
+        filter: str | Expr | None = None,
+        columns: list[str] | None = None,
+        **kwargs,
+    ):
         """to_pandas() is not supported in LanceDB Enterprise."""
         validate_blob_mode(blob_mode)
         raise NotImplementedError(
@@ -489,7 +511,13 @@ class RemoteTable(Table):
                 "writer_heap_size was only supported by the removed "
                 "Tantivy-based FTS implementation."
             )
-        if not isinstance(field_names, str):
+        if (
+            isinstance(field_names, list)
+            and len(field_names) == 1
+            and isinstance(field_names[0], str)
+        ):
+            field_names = field_names[0]
+        elif not isinstance(field_names, str):
             raise ValueError(
                 "Native FTS indexes can only be created on a single field "
                 "at a time. To search over multiple text fields, create a "
@@ -1147,6 +1175,8 @@ class RemoteTable(Table):
         total_cpu_millis: Optional[int] = None,
         total_memory_bytes: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
+        gpu_class: Optional[str] = None,
+        gpu_count: Optional[int] = None,
         output_group: bool = False,
     ) -> AddColumnsResult:
         return LOOP.run(
@@ -1158,6 +1188,8 @@ class RemoteTable(Table):
                 total_cpu_millis=total_cpu_millis,
                 total_memory_bytes=total_memory_bytes,
                 total_gpu_count=total_gpu_count,
+                gpu_class=gpu_class,
+                gpu_count=gpu_count,
                 output_group=output_group,
             )
         )
@@ -1175,6 +1207,7 @@ class RemoteTable(Table):
         supervisor_resources: Optional[Dict[str, int]] = None,
         planning_workers: Optional[Dict[str, Any]] = None,
         gpu_class: Optional[str] = None,
+        gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
@@ -1204,6 +1237,7 @@ class RemoteTable(Table):
                 supervisor_resources=supervisor_resources,
                 planning_workers=planning_workers,
                 gpu_class=gpu_class,
+                gpu_count=gpu_count,
                 total_gpu_count=total_gpu_count,
                 retry_policy=retry_policy,
                 error_policy=error_policy,
@@ -1236,6 +1270,7 @@ class RemoteTable(Table):
         supervisor_resources: Optional[Dict[str, int]] = None,
         planning_workers: Optional[Dict[str, Any]] = None,
         gpu_class: Optional[str] = None,
+        gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
@@ -1266,6 +1301,7 @@ class RemoteTable(Table):
                     supervisor_resources=supervisor_resources,
                     planning_workers=planning_workers,
                     gpu_class=gpu_class,
+                    gpu_count=gpu_count,
                     total_gpu_count=total_gpu_count,
                     retry_policy=retry_policy,
                     error_policy=error_policy,
@@ -1535,8 +1571,11 @@ class RemoteTable(Table):
         )
 
     def wait_for_index(
-        self, index_names: Iterable[str], timeout: timedelta = timedelta(seconds=300)
+        self,
+        index_names: Union[str, Iterable[str]],
+        timeout: timedelta = timedelta(seconds=300),
     ):
+        index_names = _normalize_index_names(index_names)
         return LOOP.run(self._table.wait_for_index(index_names, timeout))
 
     def stats(self):

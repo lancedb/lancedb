@@ -103,6 +103,19 @@ impl Default for TlsConfig {
     }
 }
 
+impl TlsConfig {
+    /// Validate TLS configuration consistency before opening connections.
+    pub fn validate(&self) -> Result<()> {
+        match (&self.cert_file, &self.key_file) {
+            (Some(_), None) | (None, Some(_)) => Err(Error::InvalidInput {
+                message: "TLS configuration requires both cert_file and key_file for mTLS"
+                    .to_string(),
+            }),
+            (Some(_), Some(_)) | (None, None) => Ok(()),
+        }
+    }
+}
+
 /// Trait for providing custom headers for each request
 #[async_trait::async_trait]
 pub trait HeaderProvider: Send + Sync + std::fmt::Debug {
@@ -500,6 +513,23 @@ pub fn parse_db_url(db_url: &str) -> Result<ParsedDbUrl> {
     Ok(ParsedDbUrl { db_name, db_prefix })
 }
 
+fn validate_host_override(host_override: &str) -> Result<()> {
+    let parsed = url::Url::parse(host_override).map_err(|err| Error::InvalidInput {
+        message: format!("Invalid host_override: {err}"),
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(Error::InvalidInput {
+            message: "host_override must be an http:// or https:// URL with a host and without query or fragment"
+                .into(),
+        });
+    }
+    Ok(())
+}
+
 fn validate_dns_hostname(hostname: &str) -> Result<()> {
     let ascii_hostname = match url::Host::parse(hostname) {
         Ok(url::Host::Domain(hostname)) => hostname,
@@ -580,6 +610,9 @@ impl ClientConfig {
         if let Some(delimiter) = &self.id_delimiter {
             validate_id_delimiter(delimiter)?;
         }
+        if let Some(tls_config) = &self.tls_config {
+            tls_config.validate()?;
+        }
         Ok(())
     }
 }
@@ -646,23 +679,32 @@ impl RestfulLanceDbClient<Sender> {
         // Configure mTLS if TlsConfig is provided
         if let Some(tls_config) = &client_config.tls_config {
             // Load client certificate and key for mTLS
-            if let (Some(cert_file), Some(key_file)) = (&tls_config.cert_file, &tls_config.key_file)
-            {
-                let cert = std::fs::read(cert_file).map_err(|err| Error::Other {
-                    message: format!("Failed to read certificate file: {}", cert_file),
-                    source: Some(Box::new(err)),
-                })?;
-                let key = std::fs::read(key_file).map_err(|err| Error::Other {
-                    message: format!("Failed to read key file: {}", key_file),
-                    source: Some(Box::new(err)),
-                })?;
-
-                let identity = reqwest::Identity::from_pem(&[&cert[..], &key[..]].concat())
-                    .map_err(|err| Error::Other {
-                        message: "Failed to create client identity from certificate and key".into(),
+            match (&tls_config.cert_file, &tls_config.key_file) {
+                (Some(cert_file), Some(key_file)) => {
+                    let cert = std::fs::read(cert_file).map_err(|err| Error::Other {
+                        message: format!("Failed to read certificate file: {}", cert_file),
                         source: Some(Box::new(err)),
                     })?;
-                client_builder = client_builder.identity(identity);
+                    let key = std::fs::read(key_file).map_err(|err| Error::Other {
+                        message: format!("Failed to read key file: {}", key_file),
+                        source: Some(Box::new(err)),
+                    })?;
+
+                    let identity = reqwest::Identity::from_pem(&[&cert[..], &key[..]].concat())
+                        .map_err(|err| Error::Other {
+                            message: "Failed to create client identity from certificate and key"
+                                .into(),
+                            source: Some(Box::new(err)),
+                        })?;
+                    client_builder = client_builder.identity(identity);
+                }
+                (None, None) => {}
+                (Some(_), None) | (None, Some(_)) => {
+                    return Err(Error::InvalidInput {
+                        message: "TLS configuration requires both cert_file and key_file for mTLS"
+                            .to_string(),
+                    });
+                }
             }
 
             // Load CA certificate for server verification
@@ -700,7 +742,10 @@ impl RestfulLanceDbClient<Sender> {
             })?;
 
         let host = match host_override {
-            Some(host_override) => host_override,
+            Some(host_override) => {
+                validate_host_override(&host_override)?;
+                host_override
+            }
             None => {
                 let hostname = format!("{}.{}.api.lancedb.com", parsed_url.db_name, region);
                 validate_dns_hostname(&hostname)?;
@@ -1079,7 +1124,9 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
         resolved_headers: Option<HeaderMap>,
     ) -> Result<(String, Response)> {
         let (client, request) = req.build_split();
-        let mut request = request.unwrap();
+        let mut request = request.map_err(|e| Error::Runtime {
+            message: format!("Failed to build request: {}", e),
+        })?;
         let request_id = self.extract_request_id(&mut request);
 
         if let Some(headers) = resolved_headers {
@@ -1219,27 +1266,39 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
         }
     }
 
-    fn log_request(&self, request: &Request, request_id: &String, body_logging: BodyLogging) {
+    fn format_request_log(
+        request: &Request,
+        request_id: &str,
+        body_logging: BodyLogging,
+    ) -> String {
+        let content_type = request
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok());
+        if body_logging == BodyLogging::Suppressed {
+            format!(
+                "Sending request_id={}: {:?} with body suppressed",
+                request_id, request
+            )
+        } else if content_type == Some("application/json")
+            && let Some(body) = request.body().and_then(|b| b.as_bytes())
+        {
+            let body = String::from_utf8_lossy(body);
+            format!(
+                "Sending request_id={}: {:?} with body {}",
+                request_id, request, body
+            )
+        } else {
+            format!("Sending request_id={}: {:?}", request_id, request)
+        }
+    }
+
+    fn log_request(&self, request: &Request, request_id: &str, body_logging: BodyLogging) {
         if log::log_enabled!(log::Level::Debug) {
-            let content_type = request
-                .headers()
-                .get("content-type")
-                .map(|v| v.to_str().unwrap());
-            if body_logging == BodyLogging::Suppressed {
-                debug!(
-                    "Sending request_id={}: {:?} with body suppressed",
-                    request_id, request
-                );
-            } else if content_type == Some("application/json") {
-                let body = request.body().as_ref().unwrap().as_bytes().unwrap();
-                let body = String::from_utf8_lossy(body);
-                debug!(
-                    "Sending request_id={}: {:?} with body {}",
-                    request_id, request, body
-                );
-            } else {
-                debug!("Sending request_id={}: {:?}", request_id, request);
-            }
+            debug!(
+                "{}",
+                Self::format_request_log(request, request_id, body_logging)
+            );
         }
     }
 
@@ -2371,6 +2430,82 @@ mod tests {
         assert!(!config_tls.assert_hostname);
     }
 
+    #[tokio::test]
+    async fn test_partial_mtls_tls_config_rejected() {
+        for (cert_file, key_file) in [
+            (Some("/path/to/cert.pem".to_string()), None),
+            (None, Some("/path/to/key.pem".to_string())),
+        ] {
+            let client_config = ClientConfig {
+                tls_config: Some(TlsConfig {
+                    cert_file: cert_file.clone(),
+                    key_file: key_file.clone(),
+                    ssl_ca_cert: None,
+                    assert_hostname: true,
+                }),
+                ..Default::default()
+            };
+
+            let err = client_config
+                .validate()
+                .expect_err("partial mTLS config must fail ClientConfig::validate");
+            assert!(
+                matches!(err, Error::InvalidInput { .. }),
+                "expected InvalidInput, got {err:?}"
+            );
+            assert!(err.to_string().contains("cert_file"));
+            assert!(err.to_string().contains("key_file"));
+
+            let err = RestfulLanceDbClient::try_new(
+                &super::parse_db_url("db://test").unwrap(),
+                "us-east-2",
+                Some("http://localhost".into()),
+                HeaderMap::new(),
+                client_config.clone(),
+                None,
+            )
+            .expect_err("partial mTLS config must fail RestfulLanceDbClient::try_new");
+            assert!(
+                matches!(err, Error::InvalidInput { .. }),
+                "expected InvalidInput, got {err:?}"
+            );
+            assert!(err.to_string().contains("cert_file"));
+            assert!(err.to_string().contains("key_file"));
+
+            let err = crate::connect("db://test")
+                .api_key("test-key")
+                .region("us-east-2")
+                .host_override("http://localhost")
+                .client_config(client_config)
+                .execute()
+                .await
+                .err()
+                .expect("partial mTLS config must fail connect()");
+            assert!(
+                matches!(err, Error::InvalidInput { .. }),
+                "expected InvalidInput, got {err:?}"
+            );
+            assert!(err.to_string().contains("cert_file"));
+            assert!(err.to_string().contains("key_file"));
+        }
+
+        // TLS config without client cert/key remains valid.
+        let non_mtls_config = ClientConfig {
+            tls_config: Some(TlsConfig::default()),
+            ..Default::default()
+        };
+        non_mtls_config.validate().unwrap();
+        RestfulLanceDbClient::try_new(
+            &super::parse_db_url("db://test").unwrap(),
+            "us-east-2",
+            Some("http://localhost".into()),
+            HeaderMap::new(),
+            non_mtls_config,
+            None,
+        )
+        .unwrap();
+    }
+
     #[test]
     fn test_default_headers_skip_empty_api_key() {
         let headers = RestfulLanceDbClient::<Sender>::default_headers(
@@ -2996,5 +3131,135 @@ mod tests {
             std::env::remove_var("LANCE_CLIENT_MAX_REQUEST_DURATION");
         }
         assert!(matches!(err, Error::InvalidInput { .. }), "got: {err:?}");
+    }
+
+    #[test]
+    fn test_log_request_does_not_panic_on_bodyless_streaming_or_non_utf8_content_type() {
+        let client = test_utils::client_with_handler(|_| {
+            http::Response::builder().status(200).body("").unwrap()
+        });
+
+        // Bodyless GET with content-type: application/json (e.g. injected via HeaderProvider)
+        let bodyless_req = client
+            .get("/v1/table/")
+            .header("content-type", "application/json")
+            .build()
+            .unwrap();
+        let bodyless_msg = RestfulLanceDbClient::<Sender>::format_request_log(
+            &bodyless_req,
+            "req-bodyless",
+            BodyLogging::Allowed,
+        );
+        assert!(bodyless_msg.contains("Sending request_id=req-bodyless:"));
+        assert!(!bodyless_msg.contains("with body"));
+
+        // Streaming POST body with content-type: application/json
+        let stream = futures::stream::iter(vec![Ok::<_, std::io::Error>(
+            bytes::Bytes::from_static(b"{}"),
+        )]);
+        let streaming_req = client
+            .post("/v1/table/t1/insert/")
+            .header("content-type", "application/json")
+            .body(reqwest::Body::wrap_stream(stream))
+            .build()
+            .unwrap();
+        let streaming_msg = RestfulLanceDbClient::<Sender>::format_request_log(
+            &streaming_req,
+            "req-streaming",
+            BodyLogging::Allowed,
+        );
+        assert!(streaming_msg.contains("Sending request_id=req-streaming:"));
+        assert!(!streaming_msg.contains("with body"));
+
+        // Non-UTF-8 content-type header
+        let mut non_utf8_req = client.get("/v1/table/").build().unwrap();
+        non_utf8_req.headers_mut().insert(
+            "content-type",
+            HeaderValue::from_bytes(b"application/json;\xff").unwrap(),
+        );
+        let non_utf8_msg = RestfulLanceDbClient::<Sender>::format_request_log(
+            &non_utf8_req,
+            "req-non-utf8",
+            BodyLogging::Allowed,
+        );
+        assert!(non_utf8_msg.contains("Sending request_id=req-non-utf8:"));
+
+        // Buffered JSON request still logs body when allowed and suppresses it when requested.
+        let json_req = client
+            .post("/v1/table/t1/query/")
+            .header("content-type", "application/json")
+            .body(r#"{"k":1}"#)
+            .build()
+            .unwrap();
+        let allowed_msg = RestfulLanceDbClient::<Sender>::format_request_log(
+            &json_req,
+            "req-json",
+            BodyLogging::Allowed,
+        );
+        assert!(allowed_msg.contains(r#"with body {"k":1}"#));
+        let suppressed_msg = RestfulLanceDbClient::<Sender>::format_request_log(
+            &json_req,
+            "req-json",
+            BodyLogging::Suppressed,
+        );
+        assert!(suppressed_msg.contains("with body suppressed"));
+        assert!(!suppressed_msg.contains(r#"{"k":1}"#));
+    }
+
+    #[tokio::test]
+    async fn test_connect_rejects_invalid_host_override() {
+        for bad in [
+            "not-a-url",
+            "http://[::1",
+            "ftp://example.com",
+            "https://",
+            "https://example.com?foo=bar",
+            "https://example.com#frag",
+        ] {
+            let err = crate::connect("db://test")
+                .api_key("test-key")
+                .region("us-east-1")
+                .host_override(bad)
+                .execute()
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("expected host_override={bad:?} to fail"));
+            assert!(
+                matches!(err, Error::InvalidInput { ref message } if message.contains("host_override")),
+                "expected InvalidInput mentioning host_override for host_override={bad:?}, got {err:?}"
+            );
+        }
+
+        for good in [
+            "http://127.0.0.1:8080",
+            "https://example.com:8443/prefix",
+            "http://[::1]:8080",
+        ] {
+            crate::connect("db://test")
+                .api_key("test-key")
+                .region("us-east-1")
+                .host_override(good)
+                .execute()
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("expected host_override={good:?} to succeed, got {e:?}")
+                });
+        }
+    }
+
+    #[tokio::test]
+    async fn test_send_returns_error_instead_of_panicking_on_invalid_request() {
+        let client = test_utils::client_with_handler(|_| {
+            http::Response::builder().status(200).body("").unwrap()
+        });
+        let bad_req = client.client.get("not-a-valid-url");
+        let err = client
+            .send(bad_req)
+            .await
+            .expect_err("expected invalid request builder to return Err instead of panicking");
+        assert!(
+            matches!(err, Error::Runtime { ref message } if message.contains("Failed to build request")),
+            "expected Runtime build error, got {err:?}"
+        );
     }
 }

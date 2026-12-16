@@ -21,11 +21,13 @@ from typing import (
     List,
     Literal,
     Optional,
+    Self,
     Sequence,
     Tuple,
     Union,
 )
 from uuid import UUID
+from urllib.request import url2pathname
 
 if sys.version_info >= (3, 12):
     from typing import override
@@ -542,6 +544,10 @@ class DBConnection(EnforceOverrides):
 
             - list-of-dict
 
+            - columnar mapping of column names to equal-length 1D/2D
+              `numpy.ndarray`, `pyarrow.Array`, or `pyarrow.ChunkedArray`
+              (single-row dicts are rejected)
+
             - pandas.DataFrame
 
             - pyarrow.Table or pyarrow.RecordBatch
@@ -747,7 +753,9 @@ class DBConnection(EnforceOverrides):
 
             This cache applies to the entire opened table, across all indices.
             Setting this value higher will increase performance on larger datasets
-            at the expense of more RAM
+            at the expense of more RAM. Setting this creates an independent
+            table-scoped cache instead of sharing the connection's Session
+            caches; omit it to retain aggregate cache budgeting.
         storage_options: dict, optional
             Additional options for the storage backend. Options already set on the
             connection will be inherited by the table, but can be overridden here.
@@ -1037,7 +1045,7 @@ class DBConnection(EnforceOverrides):
         if cur_namespace_path is None:
             cur_namespace_path = []
         if new_namespace_path is None:
-            new_namespace_path = []
+            new_namespace_path = cur_namespace_path
         raise NotImplementedError(
             "rename_table is not supported for this connection type"
         )
@@ -1961,12 +1969,12 @@ class LanceDBConnection(DBConnection):
         is_local = isinstance(uri, Path) or scheme == "file"
         if is_local:
             if isinstance(uri, str):
-                # Strip file:// or file:/ scheme if present
+                # Decode only explicit URIs; '%' in a plain filesystem path is literal.
                 # file:///path becomes file:/path after URL normalization
                 if uri.startswith("file://"):
-                    uri = uri[7:]  # Remove "file://"
+                    uri = url2pathname(uri[7:])
                 elif uri.startswith("file:/"):
-                    uri = uri[5:]  # Remove "file:"
+                    uri = url2pathname(uri[5:])
 
                 if sys.platform == "win32":
                     # On Windows, a path like /C:/path should become C:/path
@@ -2002,7 +2010,7 @@ class LanceDBConnection(DBConnection):
         # work because some paths like LanceDBConnection.from_inner will lose the
         # storage_options.  Also, this class really shouldn't be holding any state
         # beyond _conn.
-        self._conn = AsyncConnection(LOOP.run(do_connect()))
+        self._conn = AsyncConnection(LOOP.run(do_connect()), session=session)
         # Keep property access synchronous so debugger introspection cannot wait on
         # the background loop while that thread is suspended at a breakpoint.
         self._read_consistency_interval = read_consistency_interval
@@ -2705,7 +2713,7 @@ class LanceDBConnection(DBConnection):
         if cur_namespace_path is None:
             cur_namespace_path = []
         if new_namespace_path is None:
-            new_namespace_path = []
+            new_namespace_path = cur_namespace_path
         LOOP.run(
             self._conn.rename_table(
                 cur_name,
@@ -3190,14 +3198,25 @@ class AsyncConnection(object):
 
     >>> import lancedb
     >>> async def doctest_example():
-    ...   with await lancedb.connect_async("/tmp/my_dataset") as conn:
+    ...   async with await lancedb.connect_async("/tmp/my_dataset") as conn:
     ...     # do something with the connection
     ...     pass
     ...   # conn is closed here
     """
 
-    def __init__(self, connection: LanceDbConnection):
+    def __init__(
+        self,
+        connection: LanceDbConnection,
+        *,
+        session: Optional[Session] = None,
+    ):
         self._inner = connection
+        self._session = session
+
+    @property
+    def session(self) -> Optional[Session]:
+        """Return the session supplied when this connection was opened."""
+        return self._session
 
     def __repr__(self):
         return self._inner.__repr__()
@@ -3206,6 +3225,12 @@ class AsyncConnection(object):
         return self
 
     def __exit__(self, *_):
+        self.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_) -> None:
         self.close()
 
     def is_open(self):
@@ -3285,6 +3310,11 @@ class AsyncConnection(object):
         -------
         CreateNamespaceResponse
             Response containing namespace properties
+
+        Raises
+        ------
+        TypeError
+            If mode is not a string or None.
         """
         from lance_namespace import CreateNamespaceResponse
 
@@ -3317,6 +3347,11 @@ class AsyncConnection(object):
         -------
         DropNamespaceResponse
             Response containing properties and transaction_id if applicable.
+
+        Raises
+        ------
+        TypeError
+            If mode or behavior is not a string or None.
         """
         from lance_namespace import DropNamespaceResponse
 
@@ -3511,6 +3546,10 @@ class AsyncConnection(object):
             Acceptable types are:
 
             - list-of-dict
+
+            - columnar mapping of column names to equal-length 1D/2D
+              `numpy.ndarray`, `pyarrow.Array`, or `pyarrow.ChunkedArray`
+              (single-row dicts are rejected)
 
             - pandas.DataFrame
 
@@ -3762,7 +3801,7 @@ class AsyncConnection(object):
                 allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             )
 
-        return AsyncTable(new_table)
+        return AsyncTable(new_table, session=self._session)
 
     async def open_table(
         self,
@@ -3805,7 +3844,9 @@ class AsyncConnection(object):
 
             This cache applies to the entire opened table, across all indices.
             Setting this value higher will increase performance on larger datasets
-            at the expense of more RAM
+            at the expense of more RAM. Setting this creates an independent
+            table-scoped cache instead of sharing the connection's Session
+            caches; omit it to retain aggregate cache budgeting.
         location: str, optional
             The explicit location (URI) of the table. If provided, the table will be
             opened from this location instead of deriving it from the database URI
@@ -3856,6 +3897,7 @@ class AsyncConnection(object):
             table,
             base_store_params=base_store_params,
             allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+            session=self._session,
         )
 
     async def _materialized_view_source(
@@ -4110,7 +4152,7 @@ class AsyncConnection(object):
             is_shallow=is_shallow,
             exist_ok=exist_ok,
         )
-        return AsyncTable(table)
+        return AsyncTable(table, session=self._session)
 
     async def rename_table(
         self,
@@ -4137,7 +4179,7 @@ class AsyncConnection(object):
         if cur_namespace_path is None:
             cur_namespace_path = []
         if new_namespace_path is None:
-            new_namespace_path = []
+            new_namespace_path = cur_namespace_path
         await self._inner.rename_table(
             cur_name,
             new_name,

@@ -16,6 +16,7 @@ from datetime import timedelta
 from enum import Enum
 from itertools import islice
 from operator import index as _as_index
+from time import monotonic
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -900,9 +901,12 @@ def _hybrid_sub_query_limit(
     default RRF reranker the window is raised to DEFAULT_HYBRID_RANK_WINDOW so
     that a smaller page does not change the fused ranking (#4758). Custom and
     model rerankers keep the caller's `limit + offset` budget, since every
-    candidate is sent to them, and an empty page never gets the floor.
+    candidate is sent to them, and an empty page never gets the floor. The
+    window saturates at ``2**32 - 1``, as the Rust hybrid path does with
+    ``saturating_add``, so a page past that many candidates per side comes back
+    short.
     """
-    window = limit + offset
+    window = min(limit + offset, _U32_MAX)
     if limit > 0 and (reranker is None or type(reranker) is RRFReranker):
         return max(window, DEFAULT_HYBRID_RANK_WINDOW)
     return window
@@ -1166,6 +1170,7 @@ def _inner_query_projection(inner: Any) -> QueryProjection:
 
 
 _U64_MAX = (1 << 64) - 1
+_U32_MAX = (1 << 32) - 1
 _USIZE_MAX = min(_U64_MAX, sys.maxsize * 2 + 1)
 _REMOTE_SCAN_MEMORY_ERROR = (
     "local scan memory bounds (io_buffer_size, batch_readahead, "
@@ -1221,6 +1226,71 @@ def _validate_max_results(max_results: int) -> int:
     return max_results
 
 
+def _validate_u32_query_option(value: int, name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a non-negative integer")
+    try:
+        value = _as_index(value)
+    except TypeError:
+        raise ValueError(f"{name} must be a non-negative integer") from None
+    if value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    if value > _U32_MAX:
+        raise OverflowError(f"{name} exceeds maximum supported value ({_U32_MAX})")
+    return value
+
+
+_SYNC_QUERY_INT = pydantic.TypeAdapter(int)
+
+
+def _normalize_sync_query_window(value: Union[int, float], name: str) -> int:
+    """Normalize a positive sync ``limit``/``offset`` argument to an ``int``.
+
+    Values that the query would reject later are rejected here instead.
+    Anything the ``Query`` model accepted before (integers, NumPy integers,
+    whole-number floats, ...) still works, and negative values keep their
+    legacy meaning (handled by the caller).
+    """
+    if type(value) is int:
+        # Plain ints need no conversion; only the range check below applies.
+        if value > _U32_MAX:
+            raise OverflowError(f"{name} exceeds maximum supported value ({_U32_MAX})")
+        return value
+    if isinstance(value, (bool, np.bool_)) or (
+        isinstance(value, np.ndarray) and value.dtype == np.bool_
+    ):
+        raise ValueError(f"{name} must be an integer, not a boolean")
+    try:
+        non_positive = bool(value <= 0)
+    except TypeError:
+        raise TypeError(
+            f"{name} must be an integer, got {type(value).__name__}"
+        ) from None
+    if non_positive:
+        # The caller maps every value <= 0 to its legacy meaning.
+        return value
+    try:
+        normalized = _SYNC_QUERY_INT.validate_python(value)
+    except pydantic.ValidationError as error:
+        error_types = {detail["type"] for detail in error.errors()}
+        if "int_parsing_size" in error_types:
+            # Pydantic rejects some whole-number floats before returning an int.
+            normalized = int(value)
+        else:
+            try:
+                positive_infinity = math.isinf(value) and value > 0
+            except (TypeError, ValueError):
+                positive_infinity = False
+            if positive_infinity:
+                raise OverflowError(
+                    f"{name} exceeds maximum supported value ({_U32_MAX})"
+                ) from None
+            raise ValueError(f"{name} must be a whole number, got {value!r}") from None
+    if normalized > _U32_MAX:
+        raise OverflowError(f"{name} exceeds maximum supported value ({_U32_MAX})")
+    return normalized
+
+
 def _has_scan_memory_bounds(
     io_buffer_size: Optional[int],
     batch_readahead: Optional[int],
@@ -1258,7 +1328,9 @@ def _scanner_kwargs_for_query(
         "batch_size_bytes": query.batch_size_bytes,
         # Legacy scalar-index plans can reorder rows. Explicit storage order
         # evaluates filters over the manifest-ordered scan instead.
-        "use_scalar_index": False if query.scan_in_order is True else None,
+        "use_scalar_index": (
+            False if query.scan_in_order is True else query.use_scalar_index
+        ),
         "blob_handling": BLOB_MODE_TO_HANDLING[blob_mode],
         "fragments": fragments,
     }
@@ -1900,6 +1972,35 @@ def _fts_query_text(query: Union[str, FullTextQuery]) -> str:
     raise TypeError(f"Unsupported full-text query type: {type(query).__name__}")
 
 
+def _unsupported_namespace_fts_feature(query: FullTextQuery) -> Optional[str]:
+    """Return the name of a structured FTS feature not representable by
+    namespace QueryTable's FtsQuery schema, or None if pushdown-compatible.
+    """
+    if isinstance(query, CombinedFieldsQuery):
+        return "CombinedFieldsQuery"
+    if isinstance(query, MatchQuery):
+        if query.document_granularity is not None:
+            return "document_granularity"
+        if query.fuzziness is None:
+            return "automatic fuzziness"
+        return None
+    if isinstance(query, PhraseQuery):
+        if query.document_granularity is not None:
+            return "document_granularity"
+        return None
+    if isinstance(query, BoostQuery):
+        return _unsupported_namespace_fts_feature(
+            query.positive
+        ) or _unsupported_namespace_fts_feature(query.negative)
+    if isinstance(query, BooleanQuery):
+        for _, clause in query.queries:
+            unsupported = _unsupported_namespace_fts_feature(clause)
+            if unsupported is not None:
+                return unsupported
+        return None
+    return None
+
+
 class FullTextSearchQuery(pydantic.BaseModel):
     """A LanceDB Full Text Search Query
 
@@ -2170,6 +2271,10 @@ class Query(pydantic.BaseModel):
     # base table only
     use_rte: Optional[bool] = None
 
+    # scalar index use for the filter: None lets the planner decide, False
+    # evaluates the filter by scanning column data
+    use_scalar_index: Optional[bool] = None
+
     # size of the nearest neighbor list maintained during HNSW search
     ef: Optional[int] = None
 
@@ -2239,6 +2344,7 @@ class Query(pydantic.BaseModel):
         # use_rte is a genuine tri-state (None / True / False); preserve it as-is
         # so a round-tripped query keeps an explicit False.
         query.use_rte = req.use_rte
+        query.use_scalar_index = req.use_scalar_index
         query.vector_column = req.column
         query.vector = req.query_vector
         query.distance_type = req.distance_type
@@ -2475,6 +2581,7 @@ class LanceQueryBuilder(ABC):
         self._fragments = None
         self._fragment_ids = None
         self._use_rte = None
+        self._use_scalar_index = None
         self._vector = None
         self._text = None
         self._ef = None
@@ -2600,32 +2707,40 @@ class LanceQueryBuilder(ABC):
                 **kwargs,
             )
 
-        table_schema = self._table.schema
-        has_blob_columns = schema_has_blob_field(table_schema)
-        output_schema = getattr(self, "output_schema", None)
-        if (
-            has_blob_columns
-            and output_schema is not None
-            and schema_has_blob_field(output_schema())
-        ):
-            if (flatten is None or blob_mode != "lazy") and timeout is None:
-                df = self._plain_scan_to_pandas(
-                    blob_mode, flatten=flatten, _schema=table_schema, **kwargs
-                )
-                if df is not None:
-                    return df
-            if _query_needs_lance_scanner(self):
-                raise _unsupported_blob_pandas_error(
-                    "this query shape cannot use Lance native pandas conversion"
-                )
-
         arrow_mode: BlobMode = "descriptions" if blob_mode == "lazy" else blob_mode
-        tbl = self._to_arrow_in_mode(timeout, arrow_mode, schema=table_schema)
+        if type(self) is LanceHybridQueryBuilder and self._uses_builtin_to_arrow():
+            # Use the execution schema for conversion, including when the
+            # candidate searches and payload take run on a pinned handle.
+            tbl, table_schema = self._collect_hybrid_arrow(
+                timeout=timeout, blob_mode=arrow_mode
+            )
+        else:
+            table_schema = self._table.schema
+            output_schema = getattr(self, "output_schema", None)
+            if (
+                schema_has_blob_field(table_schema)
+                and output_schema is not None
+                and schema_has_blob_field(output_schema())
+            ):
+                if (flatten is None or blob_mode != "lazy") and timeout is None:
+                    df = self._plain_scan_to_pandas(
+                        blob_mode, flatten=flatten, _schema=table_schema, **kwargs
+                    )
+                    if df is not None:
+                        return df
+                if _query_needs_lance_scanner(self):
+                    raise _unsupported_blob_pandas_error(
+                        "this query shape cannot use Lance native pandas conversion"
+                    )
+            tbl = self._to_arrow_in_mode(timeout, arrow_mode, schema=table_schema)
+
         if (
             blob_mode == "lazy"
             and schema_has_blob_field(tbl.schema)
             and not blob_v2_projection_sources(
-                table_schema if has_blob_columns else self._table.schema,
+                table_schema
+                if schema_has_blob_field(table_schema)
+                else self._table.schema,
                 self._columns,
             )
         ):
@@ -2937,8 +3052,11 @@ class LanceQueryBuilder(ABC):
 
         Parameters
         ----------
-        limit: int
+        limit: int or None
             The maximum number of results to return.
+            Pass an integer (or an integer-like object such as a NumPy integer,
+            or a whole-number float) up to 4294967295 (2**32 - 1). ``None`` and
+            values <= 0 keep their existing meaning.
             The default query limit is 10 results.
             For ANN/KNN queries, you must specify a limit.
             For plain searches, all records are returned if limit not set.
@@ -2952,7 +3070,20 @@ class LanceQueryBuilder(ABC):
         -------
         LanceQueryBuilder
             The LanceQueryBuilder object.
+
+        Raises
+        ------
+        ValueError
+            If the value is a boolean or a number that is not a whole number,
+            or if the query is a vector query and the value is ``None`` or <= 0.
+        TypeError
+            If the value cannot be compared with a number, such as a string.
+            Pass an ``int`` instead.
+        OverflowError
+            If the value exceeds 4294967295 (2**32 - 1).
         """
+        if limit is not None:
+            limit = _normalize_sync_query_window(limit, "limit")
         if limit is None or limit <= 0:
             if isinstance(self, LanceVectorQueryBuilder):
                 raise ValueError("Limit is required for ANN/KNN queries")
@@ -2965,19 +3096,34 @@ class LanceQueryBuilder(ABC):
             self._explicit_limit = True
         return self
 
-    def offset(self, offset: int) -> Self:
+    def offset(self, offset: Union[int, None]) -> Self:
         """Set the offset for the results.
 
         Parameters
         ----------
-        offset: int
+        offset: int or None
             The offset to start fetching results from.
+            Pass an integer (or an integer-like object such as a NumPy integer,
+            or a whole-number float) up to 4294967295 (2**32 - 1). ``None`` and
+            values <= 0 mean no offset.
 
         Returns
         -------
         LanceQueryBuilder
             The LanceQueryBuilder object.
+
+        Raises
+        ------
+        ValueError
+            If the value is a boolean or a number that is not a whole number.
+        TypeError
+            If the value cannot be compared with a number, such as a string.
+            Pass an ``int`` instead.
+        OverflowError
+            If the value exceeds 4294967295 (2**32 - 1).
         """
+        if offset is not None:
+            offset = _normalize_sync_query_window(offset, "offset")
         if offset is None or offset <= 0:
             self._offset = 0
             if offset is not None:
@@ -3033,23 +3179,38 @@ class LanceQueryBuilder(ABC):
             List of column names to be fetched.
             Or a dictionary of column names to SQL expressions or
             :class:`~lancedb.expr.Expr` objects.
-            All columns are fetched if None or unspecified.
+            All columns are fetched if ``select()`` is not called.
+            A list is copied, so changing it after this call does not change
+            the query's projection; call ``select()`` again with the new list
+            instead.
 
         Returns
         -------
         LanceQueryBuilder
             The LanceQueryBuilder object.
+
+        Raises
+        ------
+        ValueError
+            If ``columns`` is neither a list nor a dictionary, or if a list
+            contains anything other than column-name strings. The error is
+            raised by this call, before the query runs, and the query's
+            projection is left unchanged.
         """
         if isinstance(columns, Mapping):
             _validate_projection_dict(columns)
             self._columns = dict(columns)
-        elif isinstance(columns, list):
-            self._columns = columns
+        elif isinstance(columns, list) and all(
+            isinstance(column, str) for column in columns
+        ):
+            self._columns = list(columns)
         else:
-            raise ValueError("columns must be a list or a dictionary")
+            raise ValueError(
+                "columns must be a list of column names (str) or a dictionary"
+            )
         return self
 
-    def where(self, where: Union[str, Expr], prefilter: bool = True) -> Self:
+    def where(self, where: Union[str, Expr], prefilter: Optional[bool] = None) -> Self:
         """Set the where clause.
 
         Parameters
@@ -3061,6 +3222,7 @@ class LanceQueryBuilder(ABC):
         prefilter: bool, default True
             If True, apply the filter before vector search, otherwise the
             filter is applied on the result of vector search.
+            When omitted, a mode set by an earlier call is kept.
             This feature is **EXPERIMENTAL** and may be removed and modified
             without warning in the future.
 
@@ -3079,7 +3241,8 @@ class LanceQueryBuilder(ABC):
         when one exists.
         """
         self._where = _combine_where(self._where, where)
-        self._postfilter = not prefilter
+        if prefilter is not None:
+            self._postfilter = not prefilter
         return self
 
     def with_row_id(self, with_row_id: bool) -> Self:
@@ -3149,7 +3312,7 @@ class LanceQueryBuilder(ABC):
             return blob_v2_projection_sources(schema, self._columns), schema
         return self._validated_blob_sources(blob_mode, schema), schema
 
-    def _prepare_ranked_batch_execution(
+    def _prepare_batch_execution(
         self, blob_mode: BlobMode
     ) -> tuple[Self, dict[str, str], Optional[pa.Schema]]:
         validate_blob_mode(blob_mode)
@@ -3160,7 +3323,7 @@ class LanceQueryBuilder(ABC):
         if (
             blob_mode == "bytes"
             and not _is_remote_query_table(table)
-            and blob_v2_projection_sources(schema, query._columns)
+            and blob_projection_sources(schema, query._columns, include_legacy=True)
             and _supports_blob_fetch(
                 table._table, getattr(table, "_pushdown_operations", ())
             )
@@ -3450,6 +3613,58 @@ class LanceQueryBuilder(ABC):
             The LanceQueryBuilder object.
         """
         self._use_rte = enable
+        return self
+
+    def use_scalar_index(self, enabled: bool = True) -> Self:
+        """Control whether the filter may be evaluated with scalar indexes.
+
+        By default, an Embedded query uses a scalar index on a filtered column
+        when one is available. ``use_scalar_index(False)`` evaluates the filter
+        by scanning the column data instead, which can be faster for reads
+        that select a large share of the table, such as training-data loaders.
+        This matches PyLance's ``use_scalar_index=False`` scanner option. The
+        query returns the same rows either way, with one exception: with
+        ``fast_search()`` on a table that is only partly indexed, the scalar index
+        also limits results to indexed rows, so turning it off makes matching
+        unindexed rows visible as well. Turn off ``fast_search()`` when comparing the
+        index with a scan. Vector and full-text search
+        indexes are not affected; use ``bypass_vector_index()`` to skip a
+        vector index.
+
+        LanceDB Enterprise tables do not support ``use_scalar_index(False)``
+        yet and raise an error. Queries routed through the RTE scanner (see
+        ``use_rte``) ignore it.
+
+        Parameters
+        ----------
+        enabled : bool, default True
+            ``False`` evaluates the filter without scalar indexes. ``True``
+            keeps the default behavior.
+
+        Returns
+        -------
+        LanceQueryBuilder
+            The LanceQueryBuilder object.
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> from lancedb.index import BTree
+        >>> db = lancedb.connect("memory://")
+        >>> table = db.create_table("use_scalar_index", [{"id": i} for i in range(4)])
+        >>> table.create_index("id", config=BTree())
+        >>> (
+        ...     table.search()
+        ...     .where("id >= 2")
+        ...     .use_scalar_index(False)
+        ...     .select(["id"])
+        ...     .to_arrow()
+        ...     .sort_by("id")
+        ...     .to_pylist()
+        ... )
+        [{'id': 2}, {'id': 3}]
+        """
+        self._use_scalar_index = enabled
         return self
 
     def io_buffer_size(self, size: Optional[int]) -> Self:
@@ -3935,7 +4150,16 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         -------
         LanceVectorQueryBuilder
             The LanceQueryBuilder object.
+
+        Raises
+        ------
+        TypeError
+            If distance_type is not a string.
         """
+        if not isinstance(distance_type, str):
+            raise TypeError(
+                f"distance_type must be a str, got {type(distance_type).__name__}"
+            )
         self._distance_type = distance_type.lower()
         return self
 
@@ -4250,6 +4474,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             fragments=self._fragments,
             fragment_ids=self._fragment_ids,
             use_rte=self._use_rte,
+            use_scalar_index=self._use_scalar_index,
             offset=self._offset,
             fast_search=self._fast_search,
             ordered=False
@@ -4305,10 +4530,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             result_set = self._reranker.rerank_vector(self._str_query, rs_table)
             check_reranker_result(result_set)
             result_set = _merge_query_snapshot(result_set, rs_table)
-            # convert result_set back to RecordBatchReader
-            result_set = pa.RecordBatchReader.from_batches(
-                result_set.schema, result_set.to_batches()
-            )
+            result_set = result_set.to_reader(max_chunksize=batch_size or None)
 
         return self._batches_in_mode(result_set, blob_mode, blob_sources, schema)
 
@@ -4340,9 +4562,10 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         -------
         pa.RecordBatchReader
         """
+        batch_size = _normalize_ranked_batch_size(batch_size)
         self._reject_paginated_terminal()
-        blob_sources, schema = self._prepare_blob_execution(blob_mode)
-        return self._to_batches_prepared(
+        builder, blob_sources, schema = self._prepare_batch_execution(blob_mode)
+        return builder._to_batches_prepared(
             batch_size=batch_size,
             timeout=timeout,
             blob_mode=blob_mode,
@@ -4414,8 +4637,6 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             raise ValueError("Reranking currently only supports string queries")
         self._reranker = reranker
         self._str_query = query_string if query_string is not None else self._str_query
-        if reranker.score == "all":
-            self.with_row_id(True)
         return self
 
     def bypass_vector_index(self) -> LanceVectorQueryBuilder:
@@ -4488,6 +4709,8 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
     def limit(self, limit: int | None) -> Self:
         # Legacy FTS terminals normalize zero to an unspecified limit. Preserve
         # the explicit empty page for to_result(), where it still has a count.
+        if limit is not None:
+            limit = _normalize_sync_query_window(limit, "limit")
         self._explicit_zero_limit = limit == 0
         return super().limit(limit)
 
@@ -4609,6 +4832,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
                 fragments=self._fragments,
                 fragment_ids=self._fragment_ids,
                 use_rte=self._use_rte,
+                use_scalar_index=self._use_scalar_index,
                 full_text_query=FullTextSearchQuery(
                     query=self._query_with_phrase_semantics(),
                     columns=self._fts_columns,
@@ -4712,7 +4936,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         """
         batch_size = _normalize_ranked_batch_size(batch_size)
         self._reject_paginated_terminal()
-        builder, sources, schema = self._prepare_ranked_batch_execution(blob_mode)
+        builder, sources, schema = self._prepare_batch_execution(blob_mode)
         builder._table._ensure_no_legacy_fts_index()
         builder._ensure_fragment_constraints_supported("to_batches()")
         if builder._reranker is not None:
@@ -4750,8 +4974,6 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             The LanceQueryBuilder object.
         """
         self._reranker = reranker
-        if reranker.score == "all":
-            self.with_row_id(True)
         return self
 
 
@@ -4786,6 +5008,8 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
 
         Pass ``None`` to scan without a limit.
         """
+        if limit is not None:
+            limit = _normalize_sync_query_window(limit, "limit")
         if limit == 0:
             self._limit = 0
             self._explicit_limit = True
@@ -4902,6 +5126,7 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
                 fragments=self._fragments,
                 fragment_ids=self._fragment_ids,
                 use_rte=self._use_rte,
+                use_scalar_index=self._use_scalar_index,
                 offset=self._offset,
                 order_by=self._order_by,
                 scan_in_order=self._scan_in_order,
@@ -4927,8 +5152,8 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
         blob_mode: BlobMode = "lazy",
     ) -> pa.RecordBatchReader:
         self._reject_paginated_terminal()
-        blob_sources, schema = self._prepare_blob_execution(blob_mode)
-        return self._to_batches_prepared(
+        builder, blob_sources, schema = self._prepare_batch_execution(blob_mode)
+        return builder._to_batches_prepared(
             batch_size=batch_size,
             timeout=timeout,
             blob_mode=blob_mode,
@@ -5111,11 +5336,110 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         schema: Optional[pa.Schema] = None,
     ) -> pa.Table:
         self._reject_paginated_terminal()
-        blob_sources, schema = self._prepare_blob_execution(blob_mode, schema=schema)
-        results = self._rank_hybrid(timeout=timeout, schema=schema)
-        return self._finish_hybrid_results(
+        table, _ = self._collect_hybrid_arrow(
+            timeout=timeout, blob_mode=blob_mode, schema=schema
+        )
+        return table
+
+    def _collect_hybrid_arrow(
+        self,
+        *,
+        timeout: Optional[timedelta],
+        blob_mode: BlobMode,
+        schema: Optional[pa.Schema] = None,
+    ) -> tuple[pa.Table, Optional[pa.Schema]]:
+        builder, results, blob_sources, schema = self._execute_hybrid_page(
+            timeout=timeout, blob_mode=blob_mode, schema=schema
+        )
+        table = builder._finish_hybrid_results(
             results, blob_mode=blob_mode, blob_sources=blob_sources, schema=schema
         )
+        return table, schema
+
+    def _late_materialization_snapshot(
+        self,
+    ) -> Optional[tuple[LanceHybridQueryBuilder, pa.Schema]]:
+        from .table import LanceTable
+
+        table = self._table
+        if (
+            type(table) is not LanceTable
+            or table._namespace_client is not None
+            or "QueryTable" in table._pushdown_operations
+            or _is_remote_query_table(table)
+            or (self._reranker is not None and type(self._reranker) is not RRFReranker)
+            or isinstance(self._columns, dict)
+            or self._has_scan_memory_bounds()
+            or self._use_rte is True
+            or _wal_hybrid.pk_fusion_learned(table, self._use_rte)
+        ):
+            return None
+
+        pinned = table._pin_current_snapshot()
+        # An RTE search must run on the live handle. A pin is a time-travel
+        # handle, and IDs synthesized by PK fusion cannot be used for a take.
+        if self._use_rte is None and pinned._table._inner._has_rte_spec_sync():
+            return None
+
+        schema = pinned.schema
+        columns = self._columns or schema.names
+        if (
+            set(columns)
+            & {
+                "_rowid",
+                "_rowaddr",
+                "_rowoffset",
+                "_distance",
+                "_score",
+                "_relevance_score",
+                "query_index",
+            }
+            or len(set(columns)) != len(columns)
+            or any(column not in schema.names for column in columns)
+        ):
+            return None
+
+        vector_input = self._query if self._vector is None else self._vector
+        if isinstance(vector_input, str):
+            functions = table._get_embedding_functions(schema)
+            metadata = (schema.metadata or {}).get(b"embedding_functions")
+            pinned._embedding_functions_cache = (metadata, functions)
+
+        builder = copy(self)
+        builder._table = pinned
+        return builder, schema
+
+    def _execute_hybrid_page(
+        self,
+        *,
+        timeout: Optional[timedelta],
+        blob_mode: BlobMode,
+        schema: Optional[pa.Schema] = None,
+        for_batches: bool = False,
+    ) -> tuple[LanceHybridQueryBuilder, pa.Table, dict[str, str], Optional[pa.Schema]]:
+        validate_blob_mode(blob_mode)
+        snapshot = self._late_materialization_snapshot()
+        if snapshot is not None:
+            pinned, pinned_schema = snapshot
+            sources, _ = pinned._prepare_blob_execution(blob_mode, schema=pinned_schema)
+            try:
+                results = pinned._run_hybrid(
+                    timeout=timeout, schema=pinned_schema, late_materialize=True
+                )
+            except Exception as error:
+                if not _wal_hybrid._is_wal_row_id_refusal(error):
+                    raise
+                # The original eager path handles the refusal and any PK retry.
+            else:
+                return pinned, results, sources, pinned_schema
+
+        if for_batches:
+            builder, sources, schema = self._prepare_batch_execution(blob_mode)
+        else:
+            builder = self
+            sources, schema = self._prepare_blob_execution(blob_mode, schema=schema)
+        results = builder._rank_hybrid(timeout=timeout, schema=schema)
+        return builder, results, sources, schema
 
     def _rank_hybrid(
         self, *, timeout: Optional[timedelta], schema: Optional[pa.Schema]
@@ -5128,18 +5452,43 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             caller_requested_row_id=self._caller_requested_row_id,
         )
 
+    def _prepare_hybrid_legs(
+        self,
+        *,
+        schema: Optional[pa.Schema],
+        late_materialize: bool,
+    ) -> tuple[bool, bool]:
+        self._create_query_builders(schema=schema)
+        fts_query, vector_query = self._fts_query, self._vector_query
+        batched_vector_query = (
+            _multivector_batch_dim(vector_query._execution_query_object().vector)
+            is not None
+        )
+        late_materialize = (
+            late_materialize and self._pk_fusion is None and not batched_vector_query
+        )
+        if late_materialize:
+            fts_query.select(["_score"]).with_row_id(True)
+            vector_query.select(["_distance"]).with_row_id(True)
+        return late_materialize, batched_vector_query
+
     def _run_hybrid(
         self,
         *,
         timeout: Optional[timedelta] = None,
         schema: Optional[pa.Schema],
+        late_materialize: bool = False,
     ) -> pa.Table:
-        self._create_query_builders(schema=schema)
+        late_materialize, batched_vector_query = self._prepare_hybrid_legs(
+            schema=schema, late_materialize=late_materialize
+        )
         fts_query, vector_query = self._fts_query, self._vector_query
-        # WAL-PK-FUSION: without the fallback, both legs always ask for row ids.
-        if self._pk_fusion is None:
-            fts_query = fts_query.with_row_id(True)
-            vector_query = vector_query.with_row_id(True)
+        # Eager execution still needs the fusion key even when its plan does
+        # not request row IDs. PK fusion provides its own keys on RTE tables.
+        if self._pk_fusion is None and not late_materialize:
+            fts_query.with_row_id(True)
+            vector_query.with_row_id(True)
+        start = monotonic() if late_materialize and timeout is not None else None
         if (
             isinstance(self._where, str)
             and _uses_sql_subquery_filter(self._where)
@@ -5180,8 +5529,36 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             limit=self._limit or DEFAULT_HYBRID_LIMIT,
             with_row_ids=True,
             offset=self._offset,
+            batched_vector_query=batched_vector_query,
         )
+        if late_materialize:
+            if start is not None and timeout is not None:
+                timeout = max(
+                    timedelta(0), timeout - timedelta(seconds=monotonic() - start)
+                )
+            results = self._materialize_hybrid_page(results, timeout)
         return _merge_query_snapshot(results, fts_results, vector_results)
+
+    def _materialize_hybrid_page(
+        self, ranked: pa.Table, timeout: Optional[timedelta]
+    ) -> pa.Table:
+        row_ids = ranked["_rowid"].to_pylist()
+        take = self._table.take_row_ids(row_ids, with_row_id=True)
+        if self._columns:
+            take.select(self._columns)
+        if self._use_rte is False:
+            take.use_rte(False)
+        if row_ids:
+            payload = take.to_arrow(timeout=timeout)
+            if payload["_rowid"].to_pylist() != row_ids:
+                raise RuntimeError("Hybrid search could not fetch the ranked rows")
+        else:
+            payload = take.output_schema().empty_table()
+
+        result = payload.drop(["_rowid"])
+        for field, column in zip(ranked.schema, ranked.columns):
+            result = result.append_column(field, column)
+        return result
 
     def _finish_hybrid_results(
         self,
@@ -5212,6 +5589,28 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         return self._apply_arrow_blob_mode(results, blob_mode, blob_sources)
 
     @staticmethod
+    def _distance_indices(
+        original_row_ids: pa.ChunkedArray,
+        original_query_indices: Optional[pa.ChunkedArray],
+        results: pa.Table,
+    ):
+        if original_query_indices is None or "query_index" not in results.column_names:
+            return pc.index_in(results["_rowid"], original_row_ids, skip_nulls=True)
+
+        # A row can have a different distance to each vector in a batch.
+        positions: dict[tuple[Any, Any], int] = {}
+        for i, key in enumerate(
+            zip(original_row_ids.to_pylist(), original_query_indices.to_pylist())
+        ):
+            if key[0] is not None and key[1] is not None:
+                positions.setdefault(key, i)
+
+        result_keys = zip(
+            results["_rowid"].to_pylist(), results["query_index"].to_pylist()
+        )
+        return pa.array([positions.get(key) for key in result_keys], pa.int64())
+
+    @staticmethod
     def _combine_hybrid_results(
         fts_results: pa.Table,
         vector_results: pa.Table,
@@ -5221,6 +5620,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         limit: int,
         with_row_ids: bool,
         offset: Optional[int] = None,
+        batched_vector_query: Optional[bool] = None,
     ) -> pa.Table:
         # If both result sets are empty (e.g. after hard filtering),
         # return early to avoid errors in reranking or score restoration.
@@ -5229,12 +5629,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             combined_schema = pa.unify_schemas(
                 [vector_results.schema, fts_results.schema],
             )
-            empty = pa.table(
-                {
-                    col: pa.array([], type=combined_schema.field(col).type)
-                    for col in combined_schema.names
-                }
-            )
+            empty = combined_schema.empty_table()
             empty = empty.append_column(
                 "_relevance_score", pa.array([], type=pa.float32())
             )
@@ -5246,8 +5641,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             return Reranker._keep_relevance_score(reranker, empty)
 
         original_distances = None
-        original_scores = None
         original_distance_row_ids = None
+        original_distance_query_indices = None
+        original_scores = None
         original_score_row_ids = None
         # normalize the scores to be between 0 and 1, 0 being most relevant
         # We check whether the results (vector and FTS) are empty, because when
@@ -5258,6 +5654,12 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             distance_i = vector_results.column_names.index("_distance")
             original_distances = vector_results.column(distance_i)
             original_distance_row_ids = vector_results.column("_rowid")
+            if (
+                batched_vector_query is not False
+                and "query_index" in vector_results.column_names
+                and "query_index" not in fts_results.column_names
+            ):
+                original_distance_query_indices = vector_results.column("query_index")
             if norm == "rank":
                 vector_results = LanceHybridQueryBuilder._rank(
                     vector_results, "_distance"
@@ -5290,10 +5692,16 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
 
         check_reranker_result(results)
 
-        if "_distance" in results.column_names and original_distances is not None:
+        if (
+            "_distance" in results.column_names
+            and original_distances is not None
+            and original_distance_row_ids is not None
+        ):
             # restore the original distances
-            indices = pc.index_in(
-                results["_rowid"], original_distance_row_ids, skip_nulls=True
+            indices = LanceHybridQueryBuilder._distance_indices(
+                original_distance_row_ids,
+                original_distance_query_indices,
+                results,
             )
             original_distances = pc.take(original_distances, indices)
             distance_i = results.column_names.index("_distance")
@@ -5334,8 +5742,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         """
         batch_size = _normalize_ranked_batch_size(batch_size)
         self._reject_paginated_terminal()
-        builder, sources, schema = self._prepare_ranked_batch_execution(blob_mode)
-        results = builder._rank_hybrid(timeout=timeout, schema=schema)
+        builder, results, sources, schema = self._execute_hybrid_page(
+            timeout=timeout, blob_mode=blob_mode, for_batches=True
+        )
         if builder._pk_fusion is not None:
             results = builder._pk_fusion.strip(results)
         elif (
@@ -5351,8 +5760,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
     def _rank(results: pa.Table, column: str, ascending: bool = True):
         if len(results) == 0:
             return results
-        # Get the _score column from results
-        scores = results.column(column).to_numpy()
+        values = results.column(column)
+        scores = (
+            values.drop_null().to_numpy() if values.null_count else values.to_numpy()
+        )
         sort_indices = np.argsort(scores)
         if not ascending:
             sort_indices = sort_indices[::-1]
@@ -5362,12 +5773,14 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         # happens to put them in does not decide which one counts as better.
         _, groups, counts = np.unique(scores, return_inverse=True, return_counts=True)
         ranks = (np.bincount(groups, weights=ranks) / counts)[groups]
-        # replace the _score column with the ranks
-        _score_idx = results.column_names.index(column)
-        results = results.set_column(
-            _score_idx, column, pa.array(ranks, type=pa.float32())
-        )
-        return results
+        ranked = pa.array(ranks, type=pa.float32())
+        if values.null_count:
+            ranked = pc.replace_with_mask(
+                pa.nulls(len(values), pa.float32()),
+                values.is_valid().combine_chunks(),
+                ranked,
+            )
+        return results.set_column(results.column_names.index(column), column, ranked)
 
     @staticmethod
     def _normalize_scores(
@@ -5393,7 +5806,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
 
     def rerank(
         self,
-        reranker: Reranker = RRFReranker(),
+        reranker: Optional[Reranker] = None,
         normalize: str = "score",
     ) -> LanceHybridQueryBuilder:
         """
@@ -5402,12 +5815,16 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
 
         Parameters
         ----------
-        reranker: Reranker, default RRFReranker()
-            The reranker to use. Must be an instance of Reranker class.
+        reranker: Optional[Reranker], default RRFReranker()
+            The reranker to use. Must be an instance of Reranker class. Passing
+            ``None`` uses the default ``RRFReranker()``.
         normalize: str, default "score"
             The method to normalize the scores. Can be "rank" or "score". If "rank",
             the scores are converted to ranks and then normalized. If "score", the
             scores are normalized directly.
+            Both methods preserve null scores. Rank normalization excludes them
+            when assigning ranks. Custom rerankers should check for nulls in
+            `_distance` and `_score` before combining scores.
         Returns
         -------
         LanceHybridQueryBuilder
@@ -5415,11 +5832,11 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         """
         if normalize not in ["rank", "score"]:
             raise ValueError("normalize must be 'rank' or 'score'.")
-        if reranker and not isinstance(reranker, Reranker):
+        if reranker is not None and not isinstance(reranker, Reranker):
             raise ValueError("reranker must be an instance of Reranker class.")
 
         self._norm = normalize
-        self._reranker = reranker
+        self._reranker = RRFReranker() if reranker is None else reranker
 
         return self
 
@@ -5615,7 +6032,16 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         -------
         LanceVectorQueryBuilder
             The LanceQueryBuilder object.
+
+        Raises
+        ------
+        TypeError
+            If distance_type is not a string.
         """
+        if not isinstance(distance_type, str):
+            raise TypeError(
+                f"distance_type must be a str, got {type(distance_type).__name__}"
+            )
         self._distance_type = distance_type.lower()
         return self
 
@@ -5732,24 +6158,29 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             raise PaginationUnsupportedError(
                 "explain_plan() does not support cursor pagination"
             )
-        self._create_query_builders()
+        builder, late_materialize = self._hybrid_plan_builder()
 
-        reranker_label = str(self._reranker) if self._reranker else "No reranker"
-        vector_plan = self._table._explain_plan(
-            self._vector_query._execution_query_object(), verbose=verbose
+        reranker_label = (
+            str(builder._reranker) if builder._reranker is not None else "No reranker"
         )
-        fts_plan = self._table._explain_plan(
-            self._fts_query.to_query_object(), verbose=verbose
+        vector_plan = builder._table._explain_plan(
+            builder._vector_query._execution_query_object(), verbose=verbose
+        )
+        fts_plan = builder._table._explain_plan(
+            builder._fts_query.to_query_object(), verbose=verbose
         )
         # Indent sub-plans under the reranker
         indented_vector = "\n".join("  " + line for line in vector_plan.splitlines())
         indented_fts = "\n".join("  " + line for line in fts_plan.splitlines())
-        return f"{reranker_label}\n  {indented_vector}\n  {indented_fts}"
+        plan = f"{reranker_label}\n  {indented_vector}\n  {indented_fts}"
+        if late_materialize:
+            plan += "\n  Final ordered take after RRF offset and limit"
+        return plan
 
     def analyze_plan(
         self, distributed_metrics: AnalyzePlanDistributedMetrics = "aggregate"
     ) -> str:
-        """Execute the query and display with runtime metrics.
+        """Execute the candidate searches and display their runtime metrics.
 
         Parameters
         ----------
@@ -5765,23 +6196,33 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             raise PaginationUnsupportedError(
                 "analyze_plan() does not support cursor pagination"
             )
-        self._create_query_builders()
+        builder, late_materialize = self._hybrid_plan_builder()
 
         results = ["Vector Search Plan:"]
         results.append(
-            self._table._analyze_plan(
-                self._vector_query._execution_query_object(),
+            builder._table._analyze_plan(
+                builder._vector_query._execution_query_object(),
                 distributed_metrics=distributed_metrics,
             )
         )
         results.append("FTS Search Plan:")
         results.append(
-            self._table._analyze_plan(
-                self._fts_query.to_query_object(),
+            builder._table._analyze_plan(
+                builder._fts_query.to_query_object(),
                 distributed_metrics=distributed_metrics,
             )
         )
+        if late_materialize:
+            results.append("Final ordered take after RRF offset and limit (unprofiled)")
         return "\n".join(results)
+
+    def _hybrid_plan_builder(self) -> tuple[LanceHybridQueryBuilder, bool]:
+        snapshot = self._late_materialization_snapshot()
+        builder, schema = snapshot if snapshot is not None else (self, None)
+        late_materialize, _ = builder._prepare_hybrid_legs(
+            schema=schema, late_materialize=snapshot is not None
+        )
+        return builder, late_materialize
 
     def _blob_output_schema(self) -> pa.Schema:
         self._create_query_builders()
@@ -5853,6 +6294,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         if self._use_rte is not None:
             self._vector_query.use_rte(self._use_rte)
             self._fts_query.use_rte(self._use_rte)
+        if self._use_scalar_index is not None:
+            self._vector_query.use_scalar_index(self._use_scalar_index)
+            self._fts_query.use_scalar_index(self._use_scalar_index)
         if self._io_buffer_size is not None:
             self._vector_query.io_buffer_size(self._io_buffer_size)
             self._fts_query.io_buffer_size(self._io_buffer_size)
@@ -5874,6 +6318,11 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             # for execution, so both legs can use standard namespace routing.
             if self._wand_factor != 1.0:
                 self._vector_query._force_local_namespace_execution()
+        if (
+            isinstance(self._fts_query._query, FullTextQuery)
+            and _unsupported_namespace_fts_feature(self._fts_query._query) is not None
+        ):
+            self._vector_query._force_local_namespace_execution()
         if self._distance_type:
             self._vector_query.metric(self._distance_type)
         if self._nprobes is not None:
@@ -7176,7 +7625,23 @@ class AsyncStandardQuery(AsyncQueryBase):
 
         By default, a plain search has no limit.  If this method is not
         called then every valid row from the table will be returned.
+
+        Parameters
+        ----------
+        limit: int
+            The maximum number of results to return. The value must be a
+            non-negative integer up to 4294967295 (2**32 - 1). Integer-like
+            objects implementing ``__index__``, such as NumPy integers, are
+            accepted. Booleans are rejected.
+
+        Raises
+        ------
+        ValueError
+            If the value is negative, a boolean, or not integer-like.
+        OverflowError
+            If the value exceeds 4294967295 (2**32 - 1).
         """
+        limit = _validate_u32_query_option(limit, "limit")
         self._explicit_limit = True
         self._inner.limit(limit)
         return self
@@ -7189,7 +7654,18 @@ class AsyncStandardQuery(AsyncQueryBase):
         ----------
         offset: int
             The offset to start fetching results from.
+            The value must be a non-negative integer up to 4294967295
+            (2**32 - 1). Integer-like objects implementing ``__index__``, such
+            as NumPy integers, are accepted. Booleans are rejected.
+
+        Raises
+        ------
+        ValueError
+            If the value is negative, a boolean, or not integer-like.
+        OverflowError
+            If the value exceeds 4294967295 (2**32 - 1).
         """
+        offset = _validate_u32_query_option(offset, "offset")
         self._explicit_offset = True
         self._inner.offset(offset)
         return self
@@ -7309,6 +7785,35 @@ class AsyncStandardQuery(AsyncQueryBase):
             only, even when a spec is present.
         """
         self._inner.use_rte(enable)
+        return self
+
+    def use_scalar_index(self, enabled: bool = True) -> Self:
+        """
+        Control whether the filter may be evaluated with scalar indexes.
+
+        By default, an Embedded query uses a scalar index on a filtered column
+        when one is available. ``use_scalar_index(False)`` evaluates the filter
+        by scanning the column data instead, which can be faster for reads
+        that select a large share of the table, such as training-data loaders.
+        This matches PyLance's ``use_scalar_index=False`` scanner option. The
+        query returns the same rows either way, with one exception: with
+        ``fast_search()`` on a table that is only partly indexed, the scalar index
+        also limits results to indexed rows, so turning it off makes matching
+        unindexed rows visible as well. Turn off ``fast_search()`` when comparing the
+        index with a scan. Vector and full-text search
+        indexes are not affected.
+
+        LanceDB Enterprise tables do not support ``use_scalar_index(False)``
+        yet and raise an error. Queries routed through the RTE scanner (see
+        ``use_rte``) ignore it.
+
+        Parameters
+        ----------
+        enabled : bool, default True
+            ``False`` evaluates the filter without scalar indexes. ``True``
+            keeps the default behavior.
+        """
+        self._inner.use_scalar_index(enabled)
         return self
 
     def postfilter(self) -> Self:
@@ -7635,9 +8140,9 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
 
     def rerank(
         self,
-        reranker: Reranker = RRFReranker(),
+        reranker: Optional[Reranker] = RRFReranker(),
     ) -> AsyncFTSQuery:
-        if reranker and not isinstance(reranker, Reranker):
+        if reranker is not None and not isinstance(reranker, Reranker):
             raise ValueError("reranker must be an instance of Reranker class.")
 
         self._reranker = reranker
@@ -7719,7 +8224,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         except Exception as error:
             _add_fts_position_error_note(error)
             raise
-        if self._reranker:
+        if self._reranker is not None:
             source = results
             results = self._reranker.rerank_fts(self._reranker_query_text(), results)
             results = _merge_query_snapshot(results, source)
@@ -7735,7 +8240,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         except Exception as error:
             _add_fts_position_error_note(error)
             raise
-        if self._reranker:
+        if self._reranker is not None:
             source = results
             results = self._reranker.rerank_fts(self._reranker_query_text(), results)
             results = _merge_query_snapshot(results, source)
@@ -7762,7 +8267,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         except Exception as error:
             _add_fts_position_error_note(error)
             raise
-        if self._reranker:
+        if self._reranker is not None:
             source = results
             results = self._reranker.rerank_fts(self._reranker_query_text(), results)
             results = _merge_query_snapshot(results, source)
@@ -8084,9 +8589,11 @@ class AsyncVectorQuery(
         return self
 
     def rerank(
-        self, reranker: Reranker = RRFReranker(), query_string: Optional[str] = None
+        self,
+        reranker: Optional[Reranker] = RRFReranker(),
+        query_string: Optional[str] = None,
     ) -> AsyncVectorQuery:
-        if reranker and not isinstance(reranker, Reranker):
+        if reranker is not None and not isinstance(reranker, Reranker):
             raise ValueError("reranker must be an instance of Reranker class.")
         if query_string is not None and not isinstance(query_string, str):
             raise ValueError("Reranking currently only supports string queries")
@@ -8210,15 +8717,8 @@ class AsyncVectorQuery(
     ) -> pa.Table:
         self._ensure_scan_memory_bounds_supported()
         await self._check_rrf_vector_query(schema=schema)
-        if self._force_local_namespace and self._table is not None:
-            # Preserve local execution for the vector leg so it uses the same
-            # embedded table snapshot as the FTS leg.
-            query = self.to_query_object()
-            query._force_local_namespace = True
-            results = await self._table._execute_arrow(query, timeout=timeout)
-        else:
-            results = await super()._execute_eager(timeout=timeout, schema=schema)
-        if self._reranker:
+        results = await super()._execute_eager(timeout=timeout, schema=schema)
+        if self._reranker is not None:
             source = results
             results = self._reranker.rerank_vector(self._query_string, results)
             results = _merge_query_snapshot(results, source)
@@ -8234,7 +8734,7 @@ class AsyncVectorQuery(
             schema = self._table._schema_sync() if self._table is not None else None
             _check_rrf_multivector_column(schema, *vector_input)
         results = super()._execute_eager_sync(timeout=timeout)
-        if self._reranker:
+        if self._reranker is not None:
             source = results
             results = self._reranker.rerank_vector(self._query_string, results)
             results = _merge_query_snapshot(results, source)
@@ -8261,10 +8761,9 @@ class AsyncVectorQuery(
         if self._reranker is None:
             return reader
         results = pa.Table.from_batches(await reader.read_all(), reader.schema)
-        if self._reranker:
-            source = results
-            results = self._reranker.rerank_vector(self._query_string, results)
-            results = _merge_query_snapshot(results, source)
+        source = results
+        results = self._reranker.rerank_vector(self._query_string, results)
+        results = _merge_query_snapshot(results, source)
         return AsyncRecordBatchReader(results, max_batch_length=max_batch_length)
 
 
@@ -8317,7 +8816,9 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         self._pk_fusion: Optional[_wal_hybrid.PkFusion] = None
 
     def rerank(
-        self, reranker: Reranker = RRFReranker(), normalize: str = "score"
+        self,
+        reranker: Optional[Reranker] = None,
+        normalize: str = "score",
     ) -> AsyncHybridQuery:
         """
         Rerank the hybrid search results using the specified reranker. The reranker
@@ -8325,12 +8826,16 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
 
         Parameters
         ----------
-        reranker: Reranker, default RRFReranker()
-            The reranker to use. Must be an instance of Reranker class.
+        reranker: Optional[Reranker], default RRFReranker()
+            The reranker to use. Must be an instance of Reranker class. Passing
+            ``None`` uses the default ``RRFReranker()``.
         normalize: str, default "score"
             The method to normalize the scores. Can be "rank" or "score". If "rank",
             the scores are converted to ranks and then normalized. If "score", the
             scores are normalized directly.
+            Both methods preserve null scores. Rank normalization excludes them
+            when assigning ranks. Custom rerankers should check for nulls in
+            `_distance` and `_score` before combining scores.
         Returns
         -------
         AsyncHybridQuery
@@ -8338,11 +8843,11 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         """
         if normalize not in ["rank", "score"]:
             raise ValueError("normalize must be 'rank' or 'score'.")
-        if reranker and not isinstance(reranker, Reranker):
+        if reranker is not None and not isinstance(reranker, Reranker):
             raise ValueError("reranker must be an instance of Reranker class.")
 
         self._norm = normalize
-        self._reranker = reranker
+        self._reranker = RRFReranker() if reranker is None else reranker
 
         return self
 
@@ -8593,6 +9098,15 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
                 vector_results, fts_results
             )
 
+        batched_vector_query = (
+            "query_index" in vector_results.column_names
+            and "query_index" not in fts_results.column_names
+            and (
+                vec_query._inner._multivector_meta() is not None
+                if hasattr(vec_query._inner, "_multivector_meta")
+                else len(vec_query._inner.to_query_request().query_vector) > 1
+            )
+        )
         result = LanceHybridQueryBuilder._combine_hybrid_results(
             fts_results=fts_results,
             vector_results=vector_results,
@@ -8602,6 +9116,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             limit=limit,
             with_row_ids=True,
             offset=offset,
+            batched_vector_query=batched_vector_query,
         )
         if self._pk_fusion is not None:  # WAL-PK-FUSION: delete this branch.
             result = self._pk_fusion.strip(result)

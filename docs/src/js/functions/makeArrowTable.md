@@ -28,8 +28,15 @@ types.  Fields will also be reordered to fit the order defined by the schema.
 A `Date` is rounded down to the unit of its timestamp column, including dates
 before 1970.  For example, a column in seconds drops the milliseconds.
 
-Integer columns of any width accept both `number` and `bigint` values, also inside
-lists, maps and structs.
+A date column takes a `Date` or integer epoch milliseconds (a date64 column
+also a `bigint`); a date32 column keeps the UTC day of the value.  Other
+values, such as a string or an Invalid Date, are rejected instead of being
+stored as 1970-01-01.
+
+Integer, time and duration columns of any width accept both `number` and
+`bigint` values, also inside lists, maps and structs.  Float columns accept
+`bigint` values too (converted to `number`), except float vector
+(fixed-size list) columns.
 
 If a schema is not provided then the types will be inferred and the field order
 will be controlled by the order of properties in the first record.  If a type
@@ -44,6 +51,14 @@ struct inside a list or map leaves out.
 
 A field that is not part of the provided schema is an error, at any depth.  A
 field whose value is `undefined` is ignored.
+
+A list column takes an array or a typed array, also inside lists, maps and
+structs.  A string, number, boolean or `bigint` is rejected instead of being
+stored as a list of its characters or as an empty list (except in float vector
+(fixed-size list) columns).
+
+A boolean column rejects a string, also inside lists, maps and structs,
+instead of storing it as `false` (`"true"` included).
 
 If the input is empty then a schema must be provided to create an empty table.
 

@@ -13,10 +13,22 @@ use super::schema_evolution::AddColumnsResult;
 use crate::function::FunctionApplication;
 use crate::{Error, Result};
 
+/// Several kinds of new columns for one commit. See
+/// [`BaseTable::add_mixed_columns`].
+pub struct MixedColumns {
+    pub transforms: Vec<NewColumnTransform>,
+    /// Columns the [`NewColumnTransform::BatchUDF`] mapper receives.
+    pub read_columns: Option<Vec<String>>,
+    pub computed: Vec<(String, String)>,
+    pub functions: Vec<(FunctionApplication, Option<String>)>,
+    /// Applies to `computed` and `functions`.
+    pub options: ComputedColumnOptions,
+}
+
 /// Adds columns to a table. See [`Table::add_columns`](super::Table::add_columns).
 pub struct AddColumnsBuilder {
     parent: Arc<dyn BaseTable>,
-    transform: Option<NewColumnTransform>,
+    transforms: Vec<NewColumnTransform>,
     computed: Vec<(String, String)>,
     functions: Vec<(FunctionApplication, Option<String>)>,
     read_columns: Option<Vec<String>>,
@@ -28,7 +40,7 @@ impl std::fmt::Debug for AddColumnsBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AddColumnsBuilder")
             .field("parent", &self.parent)
-            .field("has_transform", &self.transform.is_some())
+            .field("transform_count", &self.transforms.len())
             .field("computed", &self.computed)
             .field("function_count", &self.functions.len())
             .field("read_columns", &self.read_columns)
@@ -41,7 +53,7 @@ impl AddColumnsBuilder {
     pub(crate) fn new(parent: Arc<dyn BaseTable>) -> Self {
         Self {
             parent,
-            transform: None,
+            transforms: Vec::new(),
             computed: Vec::new(),
             functions: Vec::new(),
             read_columns: None,
@@ -50,9 +62,38 @@ impl AddColumnsBuilder {
         }
     }
 
-    /// Set how the new columns' values are produced.
+    /// Add columns whose values `transform` produces.
+    ///
+    /// Each call adds a transform, and a call may also declare
+    /// [`computed`](Self::computed) columns: LanceDB Embedded commits all of
+    /// them in one version, or none. At most one transform may compute values;
+    /// the rest must be [`NewColumnTransform::AllNulls`]. A `Stream` or
+    /// `Reader` transform cannot be combined with other columns. A transform's
+    /// expressions are planned against the table as it is before the call, so
+    /// they cannot read a column the same call adds. A second call does not
+    /// replace the first transform: start a new builder to change it.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow_schema::{DataType, Field, Schema};
+    /// # use lance::dataset::NewColumnTransform;
+    /// # use lancedb::Table;
+    /// # async fn add(table: &Table) -> lancedb::Result<()> {
+    /// let empty = Schema::new(vec![Field::new("note", DataType::Utf8, true)]);
+    /// table
+    ///     .add_columns()
+    ///     .transform(NewColumnTransform::SqlExpressions(vec![(
+    ///         "doubled".into(),
+    ///         "x * 2".into(),
+    ///     )]))
+    ///     .transform(NewColumnTransform::AllNulls(Arc::new(empty)))
+    ///     .execute()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn transform(mut self, transform: NewColumnTransform) -> Self {
-        self.transform = Some(transform);
+        self.transforms.push(transform);
         self
     }
 
@@ -247,14 +288,14 @@ impl AddColumnsBuilder {
     pub async fn execute(self) -> Result<AddColumnsResult> {
         let Self {
             parent,
-            transform,
+            mut transforms,
             computed,
             functions,
             read_columns,
             options,
             output_group,
         } = self;
-        if output_group && (computed.len() < 2 || !functions.is_empty() || transform.is_some()) {
+        if output_group && (computed.len() < 2 || !functions.is_empty() || !transforms.is_empty()) {
             return Err(Error::InvalidInput {
                 message: "an output group takes two or more SQL computed columns".into(),
             });
@@ -275,16 +316,30 @@ impl AddColumnsBuilder {
         }
         let options = options.unwrap_or_default();
 
-        let declaration_count =
-            usize::from(!computed.is_empty()) + usize::from(!functions.is_empty());
-        if transform.is_some() && declaration_count != 0 || declaration_count > 1 {
-            return Err(Error::InvalidInput {
-                message: "add_columns cannot mix transforms, SQL computed columns, and a Function application; they cannot be added atomically in one call"
-                    .into(),
-            });
+        let kinds = transforms.len()
+            + usize::from(!computed.is_empty())
+            + usize::from(!functions.is_empty());
+        if kinds > 1 {
+            let has_udf = transforms
+                .iter()
+                .any(|transform| matches!(transform, NewColumnTransform::BatchUDF(_)));
+            if read_columns.is_some() && !has_udf {
+                return Err(Error::InvalidInput {
+                    message: "read_columns applies only to a BatchUDF transform".into(),
+                });
+            }
+            return parent
+                .add_mixed_columns(MixedColumns {
+                    transforms,
+                    read_columns,
+                    computed,
+                    functions,
+                    options,
+                })
+                .await;
         }
 
-        match (transform, computed.is_empty(), functions.as_slice()) {
+        match (transforms.pop(), computed.is_empty(), functions.as_slice()) {
             (None, true, []) => Err(Error::InvalidInput {
                 message: "add_columns requires a transform or a computed column".into(),
             }),
@@ -328,7 +383,7 @@ impl AddColumnsBuilder {
                     _ => parent.add_function_bindings(bindings, options).await,
                 }
             }
-            _ => unreachable!("mixed add_columns modes were rejected above"),
+            _ => unreachable!("mixed add_columns calls returned above"),
         }
     }
 }
@@ -344,7 +399,11 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use lance::dataset::{BatchUDF, NewColumnTransform};
 
+    use futures::TryStreamExt;
+    use rstest::rstest;
+
     use crate::connect;
+    use crate::query::{ExecutableQuery, QueryBase, Select};
     use crate::{Error, Table};
 
     async fn table_with_two_columns(name: &str) -> Table {
@@ -621,24 +680,242 @@ mod tests {
         );
     }
 
+    fn doubled_udf() -> NewColumnTransform {
+        let output_schema = Arc::new(Schema::new(vec![Field::new(
+            "eager",
+            DataType::Int32,
+            true,
+        )]));
+        let mapper_schema = output_schema.clone();
+        NewColumnTransform::BatchUDF(BatchUDF {
+            mapper: Box::new(move |batch: &RecordBatch| {
+                let x = batch["x"].as_any().downcast_ref::<Int32Array>().unwrap();
+                let doubled: Int32Array = x.iter().map(|v| v.map(|v| v * 2)).collect();
+                Ok(RecordBatch::try_new(
+                    mapper_schema.clone(),
+                    vec![Arc::new(doubled)],
+                )?)
+            }),
+            output_schema,
+            result_checkpoint: None,
+        })
+    }
+
+    fn doubled_sql() -> NewColumnTransform {
+        NewColumnTransform::SqlExpressions(vec![("eager".into(), "x * 2".into())])
+    }
+
+    fn blank_column() -> NewColumnTransform {
+        let field = Field::new("blank", DataType::Utf8, true)
+            .with_metadata([("note".to_string(), "kept".to_string())].into());
+        NewColumnTransform::AllNulls(Arc::new(Schema::new(vec![field])))
+    }
+
+    /// `eager` and `blank` over every row of `table`, ordered by `x`.
+    async fn eager_and_blank(table: &Table) -> (Vec<Option<i32>>, usize) {
+        let batches = table
+            .query()
+            .select(Select::columns(&["x", "eager", "blank"]))
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let mut rows = Vec::new();
+        let mut blank_nulls = 0;
+        for batch in &batches {
+            let x = batch["x"].as_any().downcast_ref::<Int32Array>().unwrap();
+            let eager = batch["eager"]
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            rows.extend(x.iter().zip(eager.iter()));
+            blank_nulls += batch["blank"].null_count();
+        }
+        rows.sort();
+        (
+            rows.into_iter().map(|(_, eager)| eager).collect(),
+            blank_nulls,
+        )
+    }
+
+    #[rstest]
     #[tokio::test]
-    async fn test_mixing_transform_and_computed_is_rejected() {
-        let table = table_with_two_columns("mixed_add").await;
-        let err = table
+    async fn mixed_kinds_commit_in_one_version(
+        #[values(doubled_sql(), doubled_udf())] eager: NewColumnTransform,
+        #[values(0, 1, 2)] fragments: usize,
+    ) {
+        let table = table_with_two_columns("mixed").await;
+        match fragments {
+            0 => {
+                table.delete("true").await.unwrap();
+                table.optimize(Default::default()).await.unwrap();
+            }
+            2 => {
+                let more = record_batch!(("x", Int32, [4]), ("y", Int32, [40])).unwrap();
+                table.add(more).execute().await.unwrap();
+            }
+            _ => {}
+        }
+        let version = table.version().await.unwrap();
+        let result = table
             .add_columns()
-            .transform(NewColumnTransform::SqlExpressions(vec![(
-                "eager".into(),
-                "x * 2".into(),
-            )]))
-            .computed("lazy", "x * 3")
+            .transform(eager)
+            .transform(blank_column())
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(result.version, version + 1);
+        assert_eq!(table.version().await.unwrap(), version + 1);
+        let schema = table.schema().await.unwrap();
+        assert_eq!(
+            schema.field_with_name("blank").unwrap().metadata()["note"],
+            "kept"
+        );
+
+        let expected: Vec<_> = [2, 4, 6, 8].into_iter().map(Some).collect();
+        let rows = [0, 3, 4][fragments];
+        assert_eq!(
+            eager_and_blank(&table).await,
+            (expected[..rows].to_vec(), rows)
+        );
+        // Rows appended later still read through both columns.
+        table
+            .add(record_batch!(("x", Int32, [9]), ("y", Int32, [90])).unwrap())
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), rows + 1);
+    }
+
+    #[rstest]
+    #[case::invalid_expression(
+        NewColumnTransform::SqlExpressions(vec![("eager".into(), "missing + 1".into())]),
+        blank_column()
+    )]
+    #[case::two_computing_transforms(doubled_sql(), doubled_udf())]
+    #[case::existing_column(
+        doubled_sql(),
+        NewColumnTransform::AllNulls(Arc::new(Schema::new(vec![Field::new("y", DataType::Int32, true)])))
+    )]
+    #[case::non_nullable_all_null(
+        doubled_sql(),
+        NewColumnTransform::AllNulls(Arc::new(Schema::new(vec![Field::new("blank", DataType::Utf8, false)])))
+    )]
+    #[tokio::test]
+    async fn a_failed_mixed_call_adds_nothing(
+        #[case] first: NewColumnTransform,
+        #[case] second: NewColumnTransform,
+        #[values(false, true)] empty: bool,
+    ) {
+        let table = table_with_two_columns("mixed_failure").await;
+        if empty {
+            table.delete("true").await.unwrap();
+            table.optimize(Default::default()).await.unwrap();
+        }
+        let version = table.version().await.unwrap();
+        let before = table.schema().await.unwrap();
+        table
+            .add_columns()
+            .transform(first)
+            .transform(second)
             .execute()
             .await
             .unwrap_err();
-        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert_eq!(table.version().await.unwrap(), version);
+        assert_eq!(table.schema().await.unwrap(), before);
+    }
 
-        let schema = table.schema().await.unwrap();
-        assert!(schema.field_with_name("eager").is_err());
-        assert!(schema.field_with_name("lazy").is_err());
+    #[tokio::test]
+    async fn a_failure_on_a_later_fragment_removes_staged_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let batch = record_batch!(("x", Int32, [1, 2, 3]), ("y", Int32, [10, 20, 30])).unwrap();
+        let table = conn.create_table("staged", batch).execute().await.unwrap();
+        let more = record_batch!(("x", Int32, [4]), ("y", Int32, [40])).unwrap();
+        table.add(more).execute().await.unwrap();
+        let data_files = || {
+            walkdir::WalkDir::new(dir.path())
+                .into_iter()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "lance"))
+                .count()
+        };
+        let (files, version) = (data_files(), table.version().await.unwrap());
+        let before = table.schema().await.unwrap();
+
+        let NewColumnTransform::BatchUDF(doubled) = doubled_udf() else {
+            unreachable!()
+        };
+        let fails_on_second_fragment = NewColumnTransform::BatchUDF(BatchUDF {
+            mapper: Box::new(move |batch: &RecordBatch| {
+                let x = batch["x"].as_any().downcast_ref::<Int32Array>().unwrap();
+                if x.iter().any(|v| v == Some(4)) {
+                    return Err(lance::Error::invalid_input("no value for 4"));
+                }
+                (doubled.mapper)(batch)
+            }),
+            output_schema: doubled.output_schema,
+            result_checkpoint: None,
+        });
+        table
+            .add_columns()
+            .transform(fails_on_second_fragment)
+            .transform(blank_column())
+            .execute()
+            .await
+            .unwrap_err();
+        assert_eq!(data_files(), files);
+        assert_eq!(table.version().await.unwrap(), version);
+        assert_eq!(table.schema().await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn a_transform_and_a_computed_column_commit_together() {
+        let table = table_with_two_columns("mixed_computed").await;
+        let version = table.version().await.unwrap();
+        table
+            .add_columns()
+            .transform(doubled_sql())
+            .transform(blank_column())
+            .computed("lazy", "x * 3")
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(table.version().await.unwrap(), version + 1);
+        assert_eq!(table.refresh_column("lazy").await.unwrap().rows_filled, 3);
+        let expected: Vec<_> = [2, 4, 6].into_iter().map(Some).collect();
+        assert_eq!(eager_and_blank(&table).await, (expected, 3));
+
+        // An invalid declaration leaves the transform's columns out too.
+        let version = table.version().await.unwrap();
+        table
+            .add_columns()
+            .transform(NewColumnTransform::SqlExpressions(vec![(
+                "eager2".into(),
+                "x * 2".into(),
+            )]))
+            .computed("lazy2", "missing * 3")
+            .execute()
+            .await
+            .unwrap_err();
+        assert_eq!(table.version().await.unwrap(), version);
+        assert!(
+            table
+                .schema()
+                .await
+                .unwrap()
+                .field_with_name("eager2")
+                .is_err()
+        );
     }
 
     #[tokio::test]

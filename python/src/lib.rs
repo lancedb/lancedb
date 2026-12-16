@@ -8,7 +8,7 @@ use expr::{PyExpr, expr_col, expr_func, expr_lit};
 use index::IndexConfig;
 use permutation::{PyAsyncPermutationBuilder, PyPermutationReader};
 use pyo3::{
-    Bound, PyResult, Python, pyfunction, pymodule,
+    Borrowed, Bound, FromPyObject, PyAny, PyErr, PyResult, Python, pyfunction, pymodule,
     types::{PyAnyMethods, PyModule, PyModuleMethods},
     wrap_pyfunction,
 };
@@ -46,11 +46,30 @@ mod sync_stream;
 pub mod table;
 pub mod util;
 
+const MAX_SHUTDOWN_TIMEOUT_SECS: f64 = 1_000_000_000.0;
+
+#[derive(Clone, Copy)]
+struct RealFloat(f64);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for RealFloat {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        if ob.is_instance_of::<pyo3::types::PyBool>() {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "timeout_secs must be a real number",
+            ));
+        }
+        Ok(Self(ob.extract::<f64>()?))
+    }
+}
+
 /// Shut down the shared Tokio runtime (see `runtime::shutdown`).
 ///
-/// Registered below as a Python `atexit` callback rather than called
-/// directly: `atexit` runs while the interpreter is still fully valid,
-/// which is the coordinated, bounded exit the runtime otherwise never gets.
+/// Registered below as a Python `atexit` callback and exposed to Python so
+/// callers can release runtime worker threads before process exit. `atexit`
+/// runs while the interpreter is still fully valid, which is the coordinated,
+/// bounded exit the runtime otherwise never gets.
 ///
 /// Runs the actual wait with the GIL released (`Python::detach`): shutdown
 /// blocks the calling thread waiting on the runtime's own worker threads,
@@ -58,8 +77,34 @@ pub mod util;
 /// back into Python), holding it here while waiting on that same task would
 /// deadlock rather than time out.
 #[pyfunction]
-fn shutdown_runtime(py: Python<'_>) {
-    py.detach(|| runtime::shutdown(std::time::Duration::from_secs(5)));
+#[pyo3(signature = (timeout_secs = RealFloat(5.0)))]
+fn shutdown_runtime(py: Python<'_>, timeout_secs: RealFloat) -> PyResult<()> {
+    let secs = timeout_secs.0;
+    if !secs.is_finite() || secs < 0.0 || secs > MAX_SHUTDOWN_TIMEOUT_SECS {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "timeout_secs must be a finite number between 0 and {MAX_SHUTDOWN_TIMEOUT_SECS}"
+        )));
+    }
+    let timeout = std::time::Duration::try_from_secs_f64(secs).map_err(|err| {
+        pyo3::exceptions::PyValueError::new_err(format!("invalid timeout_secs: {err}"))
+    })?;
+    if std::time::Instant::now().checked_add(timeout).is_none() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "timeout_secs exceeds supported deadline range",
+        ));
+    }
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(
+            "Cannot shut down the Tokio runtime from inside a Tokio runtime thread",
+        ));
+    }
+    py.detach(|| runtime::shutdown(timeout));
+    Ok(())
+}
+
+#[pyfunction]
+fn _is_runtime_thread() -> bool {
+    tokio::runtime::Handle::try_current().is_ok()
 }
 
 #[pyfunction]
@@ -111,6 +156,11 @@ pub fn _lancedb(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
         object_store::_test_object_store_provider_capsule,
         m
     )?)?;
+    #[cfg(all(debug_assertions, feature = "test-object-store-provider"))]
+    m.add_function(wrap_pyfunction!(
+        object_store::_test_versioned_object_store_provider_capsule,
+        m
+    )?)?;
     m.add_class::<Table>()?;
     m.add_class::<table::StagedWrite>()?;
     m.add_class::<table::TableDelta>()?;
@@ -126,6 +176,7 @@ pub fn _lancedb(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBlobFile>()?;
     m.add_class::<IndexConfig>()?;
     m.add_function(wrap_pyfunction!(_uses_sql_subquery_filter, m)?)?;
+    m.add_function(wrap_pyfunction!(arrow::_validate_arrow_extensions, m)?)?;
     m.add_function(wrap_pyfunction!(query::_share_hybrid_subquery_filter, m)?)?;
     m.add_class::<Query>()?;
     m.add_class::<query_result::NativeQueryResult>()?;
@@ -180,6 +231,8 @@ pub fn _lancedb(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(expr_func, m)?)?;
     m.add_function(wrap_pyfunction!(_doc_url, m)?)?;
     m.add_function(wrap_pyfunction!(_append_doc_url, m)?)?;
+    m.add_function(wrap_pyfunction!(shutdown_runtime, m)?)?;
+    m.add_function(wrap_pyfunction!(_is_runtime_thread, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add(
         "_experimental_functions_enabled",
@@ -188,6 +241,6 @@ pub fn _lancedb(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Give the shared runtime a coordinated, bounded shutdown at normal
     // process exit -- see `shutdown_runtime` and `runtime::shutdown` for why.
     py.import("atexit")?
-        .call_method1("register", (wrap_pyfunction!(shutdown_runtime, m)?,))?;
+        .call_method1("register", (m.getattr("shutdown_runtime")?,))?;
     Ok(())
 }

@@ -8,6 +8,7 @@ use napi::{bindgen_prelude::*, threadsafe_function::ThreadsafeFunction};
 use napi_derive::napi;
 
 use lancedb::Error;
+use lancedb::arrow::arrow_select::concat::concat_batches;
 use lancedb::ipc::{
     batches_to_ipc_file, ipc_file_to_batches, ipc_file_to_schema, schema_to_ipc_file,
 };
@@ -26,6 +27,7 @@ pub struct Reranker {
     rerank_vector: Option<RerankFn<RerankVectorCallbackArgs>>,
     output_schema: Option<RerankFn<Buffer>>,
     rerank_fts: Option<RerankFn<RerankFtsCallbackArgs>>,
+    restore_original_scores: bool,
 }
 
 impl Reranker {
@@ -34,6 +36,7 @@ impl Reranker {
         rerank_vector: Option<Function<RerankVectorCallbackArgs, Promise<Buffer>>>,
         output_schema: Option<Function<Buffer, Promise<Buffer>>>,
         rerank_fts: Option<Function<RerankFtsCallbackArgs, Promise<Buffer>>>,
+        restore_original_scores: bool,
     ) -> napi::Result<Self> {
         let rerank_hybrid = rerank_hybrid
             .build_threadsafe_function()
@@ -53,12 +56,17 @@ impl Reranker {
             rerank_vector,
             output_schema,
             rerank_fts,
+            restore_original_scores,
         })
     }
 }
 
 #[async_trait]
 impl LanceDBReranker for Reranker {
+    fn restore_original_scores(&self) -> bool {
+        self.restore_original_scores
+    }
+
     async fn output_schema(&self, input: &SchemaRef) -> lancedb::Result<Option<SchemaRef>> {
         let Some(callback) = &self.output_schema else {
             return Ok(None);
@@ -188,6 +196,13 @@ impl RRFReranker {
             })
             .default_error()?;
 
+        if !k.is_finite() || k <= 0.0 {
+            return Err(Error::InvalidInput {
+                message: format!("RRF Reranker k must be a finite number greater than 0, got {k}"),
+            })
+            .default_error();
+        }
+
         Ok(Self {
             inner: lancedb::rerankers::rrf::RRFReranker::new(k),
         })
@@ -200,6 +215,31 @@ impl RRFReranker {
             .inner
             .rerank_vector(&query, vec_results)
             .await
+            .default_error()?;
+        record_batch_to_buffer(result).default_error()
+    }
+
+    #[napi]
+    pub async fn rerank_multivector(
+        &self,
+        results: Vec<Buffer>,
+        deduplicate: bool,
+    ) -> Result<Buffer> {
+        // An Arrow table can span many IPC batches. Each table is one
+        // ranking, so a batch boundary must not restart its ranks.
+        let lists = results
+            .into_iter()
+            .map(|buffer| {
+                let reader = ipc_file_to_batches(buffer.to_vec())?;
+                let schema = reader.schema();
+                let batches = reader.collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(concat_batches(&schema, &batches)?)
+            })
+            .collect::<lancedb::Result<Vec<_>>>()
+            .default_error()?;
+        let result = self
+            .inner
+            .rerank_multivector(&lists, deduplicate)
             .default_error()?;
         record_batch_to_buffer(result).default_error()
     }

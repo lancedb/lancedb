@@ -2,10 +2,14 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 from typing import List, Union
+import shutil
 import unittest.mock as mock
 from datetime import timedelta
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 import random
+import warnings
 
 import lancedb
 from lancedb.arrow import AsyncRecordBatchReader
@@ -32,6 +36,7 @@ from lancedb.query import (
     ColumnOrdering,
     LanceEmptyQueryBuilder,
     LanceFtsQueryBuilder,
+    LanceHybridQueryBuilder,
     LanceVectorQueryBuilder,
     MatchQuery,
     PhraseQuery,
@@ -1612,6 +1617,36 @@ def test_select_arithmetic_with_distance(table, expression):
     )
 
 
+def test_select_rejects_non_string_list_members(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "items",
+        pa.table(
+            {
+                "id": [1, 2],
+                "vector": pa.array(
+                    [[1.0, 0.0], [0.0, 1.0]],
+                    type=pa.list_(pa.float32(), list_size=2),
+                ),
+            }
+        ),
+    )
+
+    for query in (table.search(), table.search([1.0, 0.0])):
+        for columns in (["id", 7], [None]):
+            with pytest.raises(ValueError, match="column names \\(str\\)"):
+                query.select(columns)
+
+        # A rejected selection must not modify the query's existing projection.
+        assert {"id", "vector"}.issubset(query.to_arrow().column_names)
+
+    assert table.search().select(["id"]).to_arrow().column_names == ["id"]
+    assert table.search([1.0, 0.0]).select(["id"]).to_arrow().column_names == [
+        "id",
+        "_distance",
+    ]
+
+
 @pytest.mark.asyncio
 async def test_distance_range_async(table_async: AsyncTable):
     q = [0, 0]
@@ -2021,6 +2056,56 @@ def test_query_builder_with_prefilter(table):
     assert all(df["vector"].values[0] == [3, 4])
 
 
+def test_where_keeps_postfilter_when_prefilter_omitted(table):
+    # A later where() that does not name prefilter must not switch an earlier
+    # prefilter=False back to a prefilter, on any query builder.
+    def vector_query():
+        return LanceVectorQueryBuilder(table, [0, 0], "vector")
+
+    def fts_query():
+        return LanceFtsQueryBuilder(table, "dog")
+
+    def hybrid_query():
+        builder = LanceHybridQueryBuilder(table, None, "vector").vector([0, 0])
+        return builder.text("dog")
+
+    for make in (vector_query, fts_query, hybrid_query):
+        query = make().where("id > 0", prefilter=False).where("id < 9")
+        assert query._postfilter is True, make.__name__
+        query = make().where("id > 0", prefilter=False).where("id < 9", prefilter=True)
+        assert query._postfilter is False, make.__name__
+        assert make().where("id > 0")._postfilter is None, make.__name__
+
+
+def test_fts_where_keeps_postfilter_results(tmp_path):
+    db = lancedb.connect(tmp_path)
+    # Longer texts score lower, so ids 0 to 4 are the top five matches for "dog".
+    table = db.create_table(
+        "docs", [{"id": i, "text": "dog " + "cat " * i} for i in range(20)]
+    )
+    table.create_index("text", config=FTS())
+
+    def search():
+        return table.search("dog", query_type="fts").limit(5)
+
+    filters = search().where("id >= 3", prefilter=False).where("id < 18")
+    assert sorted(row["id"] for row in filters.to_list()) == [3, 4]
+    filters = search().where("id >= 3").where("id < 18")
+    assert sorted(row["id"] for row in filters.to_list()) == [3, 4, 5, 6, 7]
+
+
+def test_hybrid_where_keeps_postfilter_for_vector_leg(table):
+    query = (
+        LanceHybridQueryBuilder(table, None, "vector")
+        .vector([0, 0])
+        .text("dog")
+        .where("id > 0", prefilter=False)
+        .where("id < 9")
+    )
+    query._create_query_builders()
+    assert query._vector_query.to_query_object().postfilter is True
+
+
 def test_vector_search_metric_mismatch_falls_back_unless_fast_search(tmp_path):
     db = lancedb.connect(tmp_path)
     # Query [1, 0, 0, 0]. Id 0 is nearest by L2, id 1 by cosine.
@@ -2089,6 +2174,23 @@ def test_query_builder_with_metric(table):
     assert 0 <= df_cosine._distance[0] <= 1
 
 
+@pytest.mark.parametrize("method", ["distance_type", "metric"])
+@pytest.mark.parametrize("value", [None, 5])
+def test_sync_vector_distance_type_requires_string(table, method, value):
+    query = table.search([1, 2])
+
+    with pytest.raises(
+        TypeError, match=rf"distance_type must be a str, got {type(value).__name__}"
+    ):
+        getattr(query, method)(value)
+
+
+def test_sync_vector_distance_type_is_case_insensitive(table):
+    result = table.search([1, 2]).distance_type("COSINE").limit(1).to_list()
+
+    assert result[0]["id"] == 1
+
+
 def test_query_builder_with_different_vector_column():
     table = mock.MagicMock(spec=LanceTable)
     query = [4, 8]
@@ -2130,6 +2232,193 @@ async def check_query(
         num_rows += batch.num_rows
     if expected_num_rows is not None:
         assert num_rows == expected_num_rows
+
+
+@pytest.mark.parametrize("method", ["limit", "offset"])
+@pytest.mark.parametrize(
+    ("value", "error", "message"),
+    [
+        (True, ValueError, "{} must be an integer, not a boolean"),
+        (False, ValueError, "{} must be an integer, not a boolean"),
+        (np.bool_(True), ValueError, "{} must be an integer, not a boolean"),
+        (np.array(True), ValueError, "{} must be an integer, not a boolean"),
+        (2.5, ValueError, "{} must be a whole number, got 2.5"),
+        (float("nan"), ValueError, "{} must be a whole number, got nan"),
+        (
+            float("inf"),
+            OverflowError,
+            "{} exceeds maximum supported value (4294967295)",
+        ),
+        (1e20, OverflowError, "{} exceeds maximum supported value (4294967295)"),
+        (1e30, OverflowError, "{} exceeds maximum supported value (4294967295)"),
+        ("3", TypeError, "{} must be an integer, got str"),
+        (Decimal("2.5"), ValueError, "{} must be a whole number, got Decimal('2.5')"),
+        (2**32, OverflowError, "{} exceeds maximum supported value (4294967295)"),
+        (
+            float(2**32),
+            OverflowError,
+            "{} exceeds maximum supported value (4294967295)",
+        ),
+    ],
+)
+def test_sync_query_limit_offset_validation(method, value, error, message):
+    query = LanceEmptyQueryBuilder(mock.Mock())
+    with pytest.raises(error) as exc_info:
+        getattr(query, method)(value)
+    assert str(exc_info.value) == message.format(method)
+
+    assert query.limit(1)._limit == 1
+
+
+@pytest.mark.parametrize("method", ["limit", "offset"])
+def test_sync_query_limit_offset_rejects_float32_above_u32(method):
+    query = LanceEmptyQueryBuilder(mock.Mock())
+
+    with pytest.raises(
+        OverflowError, match=f"{method} exceeds maximum supported value"
+    ):
+        getattr(query, method)(np.float32(2**32))
+
+
+@pytest.mark.parametrize("method", ["limit", "offset"])
+def test_sync_query_limit_offset_accepts_float16_without_warning(method):
+    query = LanceEmptyQueryBuilder(mock.Mock())
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert getattr(query, method)(np.float16(3)) is query
+
+    stored = getattr(query, f"_{method}")
+    assert type(stored) is int
+    assert stored == 3
+
+
+@pytest.mark.parametrize("method", ["limit", "offset"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        np.int64(3),
+        2**32 - 1,
+        3.0,
+        np.float32(3.0),
+        np.float64(3.0),
+        np.array(3.0),
+        Decimal("3"),
+        Fraction(3, 1),
+    ],
+)
+def test_sync_query_limit_offset_accepts_integer_like_u32_values(method, value):
+    query = LanceEmptyQueryBuilder(mock.Mock())
+    assert getattr(query, method)(value) is query
+
+    stored = getattr(query, f"_{method}")
+    assert type(stored) is int
+    assert stored == int(value)
+
+
+@pytest.mark.parametrize(
+    ("method", "value", "expected_stored", "expected_num_rows"),
+    [
+        ("limit", 0, 0, 0),
+        ("limit", -1, None, 2),
+        ("limit", None, None, 2),
+        ("offset", 0, 0, 2),
+        ("offset", -1, 0, 2),
+        ("offset", None, 0, 2),
+        ("limit", 1.0, 1, 1),
+        ("offset", 1.0, 1, 1),
+        ("limit", -2.5, None, 2),
+        ("offset", -2.5, 0, 2),
+    ],
+)
+def test_sync_query_limit_offset_preserves_legacy_values(
+    table, method, value, expected_stored, expected_num_rows
+):
+    query = getattr(table.search(), method)(value)
+
+    assert getattr(query, f"_{method}") == expected_stored
+    assert query.to_arrow().num_rows == expected_num_rows
+
+
+def test_sync_query_limit_validates_subclass_overrides():
+    table = mock.Mock()
+    fts_query = LanceFtsQueryBuilder(table, "a")
+    with pytest.raises(ValueError, match="limit must be an integer"):
+        fts_query.limit(True)
+    assert not fts_query._explicit_zero_limit
+
+    assert fts_query.limit(np.int64(0)) is fts_query
+    assert fts_query._explicit_zero_limit
+
+    hybrid_query = LanceHybridQueryBuilder(table, "a")
+    with pytest.raises(ValueError, match="offset must be an integer"):
+        hybrid_query.offset(True)
+    with pytest.raises(OverflowError, match="limit exceeds maximum"):
+        hybrid_query.limit(2**32)
+
+    vector_query = LanceVectorQueryBuilder(table, [0, 0], "vector")
+    with pytest.raises(ValueError, match="limit must be a whole number"):
+        vector_query.limit(2.5)
+    with pytest.raises(ValueError, match="Limit is required for ANN/KNN queries"):
+        vector_query.limit(-1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "value", "error", "message"),
+    [
+        ("limit", True, ValueError, "limit must be a non-negative integer"),
+        ("limit", 1.5, ValueError, "limit must be a non-negative integer"),
+        ("limit", -1, ValueError, "limit must be a non-negative integer"),
+        (
+            "limit",
+            2**32,
+            OverflowError,
+            "limit exceeds maximum supported value (4294967295)",
+        ),
+        ("offset", True, ValueError, "offset must be a non-negative integer"),
+        ("offset", 1.5, ValueError, "offset must be a non-negative integer"),
+        ("offset", -1, ValueError, "offset must be a non-negative integer"),
+        (
+            "offset",
+            2**32,
+            OverflowError,
+            "offset exceeds maximum supported value (4294967295)",
+        ),
+    ],
+)
+async def test_async_query_limit_offset_validation(
+    table_async: AsyncTable, method, value, error, message
+):
+    query = table_async.query()
+    with pytest.raises(error) as exc_info:
+        getattr(query, method)(value)
+    assert str(exc_info.value) == message
+
+    result = await query.limit(1).to_arrow()
+    assert result.num_rows == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "value"),
+    [
+        ("limit", 0),
+        ("limit", 2**32 - 1),
+        ("limit", np.int64(3)),
+        ("offset", 0),
+        ("offset", 2**32 - 1),
+        ("offset", np.int64(3)),
+    ],
+)
+async def test_async_query_limit_offset_accepts_u32_values(table_async, method, value):
+    query = table_async.query()
+    assert getattr(query, method)(value) is query
+
+    if value == np.int64(3):
+        result = await query.to_arrow()
+        expected_num_rows = 2 if method == "limit" else 0
+        assert result.num_rows == expected_num_rows
 
 
 @pytest.mark.asyncio
@@ -3110,9 +3399,15 @@ def test_query_schema(tmp_path):
     assert tbl.search([1, 2]).select(["a"]).output_schema() == pa.schema(
         {"a": pa.int64(), "_distance": pa.float32()}
     )
-    assert tbl.search("blah").select(["a"]).output_schema() == pa.schema(
-        {"a": pa.int64()}
+    with pytest.raises(ValueError, match="INVERTED index"):
+        tbl.search("blah").select(["a"]).output_schema()
+
+    tbl.create_index("text", config=FTS())
+    fts_query = tbl.search("a", query_type="fts").select(["a"])
+    assert fts_query.output_schema() == pa.schema(
+        {"a": pa.int64(), "_score": pa.float32()}
     )
+    assert fts_query.output_schema() == fts_query.to_arrow().schema
     assert tbl.take_offsets([0]).select(["text"]).output_schema() == pa.schema(
         {"text": pa.string()}
     )
@@ -3211,9 +3506,15 @@ async def test_query_schema_async(tmp_path):
     assert await tbl.vector_search([1, 2]).select(["a"]).output_schema() == pa.schema(
         {"a": pa.int64(), "_distance": pa.float32()}
     )
-    assert await (await tbl.search("blah")).select(["a"]).output_schema() == pa.schema(
-        {"a": pa.int64()}
+    with pytest.raises(ValueError, match="INVERTED index"):
+        await (await tbl.search("blah")).select(["a"]).output_schema()
+
+    await tbl.create_index("text", config=FTS())
+    fts_query = (await tbl.search("a", query_type="fts")).select(["a"])
+    assert await fts_query.output_schema() == pa.schema(
+        {"a": pa.int64(), "_score": pa.float32()}
     )
+    assert await fts_query.output_schema() == (await fts_query.to_arrow()).schema
     assert await tbl.take_offsets([0]).select(["text"]).output_schema() == pa.schema(
         {"text": pa.string()}
     )
@@ -6609,3 +6910,201 @@ def test_scan_memory_bounds_v1_multifragment_and_v20_safe_degradation(
     )
     out = reader.read_all()
     assert sorted(out["id"].to_pylist()) == list(range(30))
+
+
+def _plan_uses_scalar_index(plan: str) -> bool:
+    return "ScalarIndexQuery" in plan or "MaterializeIndex" in plan
+
+
+def _scalar_index_test_data() -> pa.Table:
+    return pa.table(
+        {
+            "id": pa.array(range(1000), pa.int32()),
+            "vector": pa.FixedSizeListArray.from_arrays(
+                pa.array(
+                    [value for i in range(1000) for value in (float(i), 1.0)],
+                    pa.float32(),
+                ),
+                2,
+            ),
+        }
+    )
+
+
+SCALAR_INDEX_FILTER = "id >= 100 AND id < 150"
+
+
+def test_use_scalar_index_false_scans_filter(tmp_db):
+    table = tmp_db.create_table("use_scalar_index", _scalar_index_test_data())
+    table.create_index("id", config=BTree())
+
+    default_plan = table.search().where(SCALAR_INDEX_FILTER).explain_plan(verbose=True)
+    assert _plan_uses_scalar_index(default_plan), default_plan
+    scan_plan = (
+        table.search()
+        .where(SCALAR_INDEX_FILTER)
+        .use_scalar_index(False)
+        .explain_plan(verbose=True)
+    )
+    assert not _plan_uses_scalar_index(scan_plan), scan_plan
+
+    def ids(query):
+        return sorted(query.select(["id"]).to_arrow()["id"].to_pylist())
+
+    expected = list(range(100, 150))
+    assert ids(table.search().where(SCALAR_INDEX_FILTER)) == expected
+    assert (
+        ids(table.search().where(SCALAR_INDEX_FILTER).use_scalar_index(False))
+        == expected
+    )
+    assert (
+        ids(table.search().where(SCALAR_INDEX_FILTER).use_scalar_index(True))
+        == expected
+    )
+
+    def vector_query():
+        return table.search([120.0, 1.0]).where(SCALAR_INDEX_FILTER).limit(5)
+
+    default_vector_plan = vector_query().explain_plan(verbose=True)
+    assert _plan_uses_scalar_index(default_vector_plan), default_vector_plan
+    vector_plan = vector_query().use_scalar_index(False).explain_plan(verbose=True)
+    assert not _plan_uses_scalar_index(vector_plan), vector_plan
+    assert ids(vector_query()) == [118, 119, 120, 121, 122]
+    assert ids(vector_query().use_scalar_index(False)) == ids(vector_query())
+
+    query = table.search().where(SCALAR_INDEX_FILTER).use_scalar_index(False)
+    assert query.to_query_object().use_scalar_index is False
+    assert table.search().to_query_object().use_scalar_index is None
+
+
+def test_use_scalar_index_forces_local_namespace_execution():
+    from lancedb.query import Query
+    from lancedb.table import _requires_local_namespace_execution
+
+    assert _requires_local_namespace_execution(Query(use_scalar_index=False))
+    assert not _requires_local_namespace_execution(Query(use_scalar_index=True))
+
+
+def test_use_scalar_index_reaches_pylance_scanner_kwargs():
+    from lancedb.query import Query, _scanner_kwargs_for_query
+
+    assert "use_scalar_index" not in _scanner_kwargs_for_query(Query(), "bytes")
+    kwargs = _scanner_kwargs_for_query(Query(use_scalar_index=False), "bytes")
+    assert kwargs["use_scalar_index"] is False
+    kwargs = _scanner_kwargs_for_query(Query(use_scalar_index=True), "bytes")
+    assert kwargs["use_scalar_index"] is True
+    # An ordered scan still disables scalar indexes.
+    kwargs = _scanner_kwargs_for_query(
+        Query(use_scalar_index=True, scan_in_order=True), "bytes"
+    )
+    assert kwargs["use_scalar_index"] is False
+
+
+@pytest.mark.asyncio
+async def test_use_scalar_index_false_scans_filter_async(tmp_path):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("use_scalar_index", _scalar_index_test_data())
+    await table.create_index("id", config=BTree())
+
+    default_plan = await table.query().where(SCALAR_INDEX_FILTER).explain_plan(True)
+    assert _plan_uses_scalar_index(default_plan), default_plan
+    scan_plan = (
+        await table.query()
+        .where(SCALAR_INDEX_FILTER)
+        .use_scalar_index(False)
+        .explain_plan(True)
+    )
+    assert not _plan_uses_scalar_index(scan_plan), scan_plan
+
+    async def ids(query):
+        return sorted((await query.select(["id"]).to_arrow())["id"].to_pylist())
+
+    expected = list(range(100, 150))
+    assert await ids(table.query().where(SCALAR_INDEX_FILTER)) == expected
+    assert (
+        await ids(table.query().where(SCALAR_INDEX_FILTER).use_scalar_index(False))
+        == expected
+    )
+
+    def vector_query():
+        return (
+            table.query().nearest_to([120.0, 1.0]).where(SCALAR_INDEX_FILTER).limit(5)
+        )
+
+    default_vector_plan = await vector_query().explain_plan(True)
+    assert _plan_uses_scalar_index(default_vector_plan), default_vector_plan
+    vector_plan = await vector_query().use_scalar_index(False).explain_plan(True)
+    assert not _plan_uses_scalar_index(vector_plan), vector_plan
+    assert await ids(vector_query().use_scalar_index(False)) == [
+        118,
+        119,
+        120,
+        121,
+        122,
+    ]
+
+    query = table.query().where(SCALAR_INDEX_FILTER).use_scalar_index(False)
+    assert query.to_query_object().use_scalar_index is False
+
+
+def test_use_scalar_index_false_skips_index_in_subquery_filter(tmp_path):
+    # The SQL subquery path evaluates the outer filter in its own scan; it
+    # must honor the option too. Deleting the index files makes any index
+    # read fail, so a successful query proves the index was never opened.
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "items", pa.table({"id": pa.array(range(1000), pa.int32())})
+    )
+    db.create_table("allowed", pa.table({"id": pa.array(range(100, 150), pa.int32())}))
+    table.create_index("id", config=BTree())
+    shutil.rmtree(tmp_path / "items.lance" / "_indices")
+
+    fresh = lancedb.connect(tmp_path).open_table("items")
+    predicate = "id >= 100 AND id < 150 AND id IN (SELECT id FROM allowed)"
+    with pytest.raises(Exception):
+        fresh.search().where(predicate).to_arrow()
+    rows = fresh.search().where(predicate).use_scalar_index(False).to_arrow()
+    assert sorted(rows["id"].to_pylist()) == list(range(100, 150))
+
+
+def test_use_scalar_index_false_skips_index_of_subquery_table(tmp_path):
+    # The filter inside the subquery runs against the other table; its scalar
+    # index must be skipped too. Only that table is indexed, so the default
+    # query fails on the deleted index files and the opt-out must succeed.
+    db = lancedb.connect(tmp_path)
+    db.create_table("items", pa.table({"id": pa.array(range(1000), pa.int32())}))
+    allowed = db.create_table(
+        "allowed",
+        pa.table(
+            {
+                "id": pa.array(range(100), pa.int32()),
+                "label": ["cat" if i % 10 == 0 else "dog" for i in range(100)],
+            }
+        ),
+    )
+    allowed.create_index("label", config=BTree())
+    shutil.rmtree(tmp_path / "allowed.lance" / "_indices")
+
+    fresh = lancedb.connect(tmp_path).open_table("items")
+    predicate = "id IN (SELECT id FROM allowed WHERE label = 'cat')"
+    with pytest.raises(Exception):
+        fresh.search().where(predicate).to_arrow()
+    rows = fresh.search().where(predicate).use_scalar_index(False).to_arrow()
+    assert sorted(rows["id"].to_pylist()) == list(range(0, 100, 10))
+
+
+def test_use_scalar_index_false_with_fast_search_includes_unindexed_rows():
+    # Documented exception to "same rows": fast_search limits a filter to
+    # indexed rows only through the scalar index, so turning the index off
+    # also returns matching rows that were added after the index was built.
+    db = lancedb.connect("memory://")
+    table = db.create_table("items", pa.table({"id": pa.array(range(100))}))
+    table.create_index("id", config=BTree())
+    table.add(pa.table({"id": pa.array(range(100, 200))}))
+
+    def query():
+        return table.search().where("id >= 50").fast_search()
+
+    assert query().to_arrow().num_rows == 50
+    assert query().use_scalar_index(False).to_arrow().num_rows == 150
+    assert table.search().where("id >= 50").to_arrow().num_rows == 150

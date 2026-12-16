@@ -51,4 +51,4 @@ optional storageOptions: Record<string, string>;
 ```
 
 Configuration for object storage. The available options are described
-at https://docs.lancedb.com/storage/
+at <https://docs.lancedb.com/storage/>
