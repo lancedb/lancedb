@@ -2100,6 +2100,15 @@ def test_inf_vector_column_query_dim_mismatch_still_resolves():
     assert inf_vector_column_query(schema) == "vector_col"
 
 
+@pytest.mark.parametrize(
+    "outer_list", [pa.list_, pa.large_list], ids=["list", "large-list"]
+)
+def test_inf_vector_column_query_multivector_list_types(outer_list):
+    schema = pa.schema({"vector": outer_list(pa.list_(pa.float32(), 3))})
+
+    assert inf_vector_column_query(schema, dim=3) == "vector"
+
+
 def test_inf_vector_column_query_dim_mismatch_with_multiple_columns():
     """With more than one vector column, a dimension that matches none of
     them is still ambiguous and must raise, not silently pick one."""
