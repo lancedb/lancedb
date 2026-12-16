@@ -5,7 +5,6 @@
 
 use std::collections::HashSet;
 use std::fs::create_dir_all;
-use std::path::Path;
 use std::{collections::HashMap, sync::Arc};
 
 use lance::dataset::refs::Ref;
@@ -674,22 +673,35 @@ impl ListingDatabase {
 
     /// Try to create a local directory to store the lancedb dataset
     fn try_create_dir(path: &str) -> core::result::Result<(), std::io::Error> {
-        // Strip file:// or file:/ scheme if present to get the actual filesystem path
-        // Note: file:///path becomes file:/path after url.to_string(), so we need to handle both
-        let fs_path = if let Some(stripped) = path.strip_prefix("file://") {
-            // file:///path or file://host/path format
-            stripped
-        } else if let Some(stripped) = path.strip_prefix("file:") {
-            // file:/path format (from url.to_string() on file:///path)
-            // The path after "file:" should already start with "/" for absolute paths
-            stripped
-        } else {
-            path
-        };
+        let local_path = url::Url::parse(path)
+            .ok()
+            .filter(|url| url.scheme() == "file")
+            .and_then(|url| url.to_file_path().ok())
+            .unwrap_or_else(|| {
+                // Strip file:// or file:/ scheme if present to get the actual filesystem path
+                // Note: file:///path becomes file:/path after url.to_string(), so we need to handle both
+                let fs_path = if let Some(stripped) = path.strip_prefix("file://") {
+                    stripped
+                } else if let Some(stripped) = path.strip_prefix("file:") {
+                    stripped
+                } else {
+                    path
+                };
+                #[cfg(windows)]
+                let fs_path = if fs_path.len() >= 3
+                    && fs_path.starts_with('/')
+                    && fs_path.as_bytes()[1].is_ascii_alphabetic()
+                    && fs_path.as_bytes()[2] == b':'
+                {
+                    &fs_path[1..]
+                } else {
+                    fs_path
+                };
+                std::path::PathBuf::from(fs_path)
+            });
 
-        let path = Path::new(fs_path);
-        if !path.try_exists()? {
-            create_dir_all(path)?;
+        if !local_path.try_exists()? {
+            create_dir_all(&local_path)?;
         }
         Ok(())
     }
@@ -2540,6 +2552,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn test_open_table_follows_hugging_face_symlinks() {
+        use std::path::Path;
+
         let (tempdir, db) = setup_database().await;
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
         db.create_table(CreateTableRequest {
@@ -3767,6 +3781,16 @@ mod tests {
         assert_eq!(db_with_query.query_string.as_deref(), Some("foo=bar"));
         let table_uri = db_with_query.table_uri("test").unwrap();
         assert_eq!(table_uri, format!("{}/test.lance?foo=bar", uri));
+    }
+
+    #[test]
+    fn test_try_create_dir_handles_file_uri() {
+        let tmp_dir = tempdir().unwrap();
+        let target = tmp_dir.path().join("db with spaces");
+        let file_uri = url::Url::from_file_path(&target).unwrap();
+        ListingDatabase::try_create_dir(file_uri.as_str()).unwrap();
+        assert!(target.is_dir());
+        assert!(!tmp_dir.path().join("db%20with%20spaces").exists());
     }
 
     #[tokio::test]
