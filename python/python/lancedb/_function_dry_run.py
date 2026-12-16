@@ -152,7 +152,7 @@ def _dry_run(
                 "retry_policy": retry.model_dump(mode="json", exclude_none=True)
                 if retry is not None
                 else None,
-                "author_directory": str(Path.cwd()),
+                "author_directory": str(Path.cwd().resolve()),
                 "sdk_module": str(Path(__file__).resolve()),
             },
         )
@@ -196,11 +196,21 @@ def _unpack_artifact(artifact: FunctionArtifactRequest, root: Path) -> None:
     if artifact.kind != _PYTHON_BUNDLE_ARTIFACT:
         raise ValueError(f"unsupported Function artifact kind {artifact.kind!r}")
     bundle = json.loads(payload)
-    files = bundle["files"]
-    resources = bundle.get("resources", {})
+    if not isinstance(bundle, Mapping):
+        raise ValueError("Function bundle must be a JSON object")
+    files = bundle.get("files")
+    if not isinstance(files, Mapping):
+        raise ValueError("Function bundle files must be a mapping")
+    resources = bundle.get("resources")
+    if resources is None:
+        resources = {}
+    elif not isinstance(resources, Mapping):
+        raise ValueError("Function bundle resources must be a mapping")
     if _SOURCE_ENTRY_FILE not in files:
         raise ValueError("Function bundle has no user_function.py")
     for path, source in files.items():
+        if not isinstance(path, str) or not isinstance(source, str):
+            raise ValueError(f"invalid Function bundle source entry {path!r}")
         parts = path.removesuffix(".py").split("/")
         if path != _SOURCE_ENTRY_FILE and (
             not path.endswith(".py")
@@ -210,6 +220,8 @@ def _unpack_artifact(artifact: FunctionArtifactRequest, root: Path) -> None:
             raise ValueError(f"invalid Function bundle source path {path!r}")
         _write_bundle_file(root, path, source.encode("utf-8"))
     for path, data in resources.items():
+        if not isinstance(path, str) or not isinstance(data, str):
+            raise ValueError(f"invalid Function bundle resource entry {path!r}")
         parts = path.split("/")
         if (
             len(parts) < 2
@@ -255,6 +267,16 @@ def _read_batch(path: Path) -> pa.RecordBatch:
     return batch
 
 
+def _resolve_directory(value: Any) -> Path | None:
+    """Resolve a non-empty path string, returning None for invalid paths."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return Path(value).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 def _run_worker(directory: str) -> None:
     from ._function_adapter import (
         ExecutionError,
@@ -272,10 +294,11 @@ def _run_worker(directory: str) -> None:
         raise RuntimeError("dry_run requires the same installed SDK in the subprocess")
     # The artifact can import its helpers and installed packages. The author's
     # working directory and PYTHONPATH do not supply modules to the child.
-    author_directory = Path(request["author_directory"])
-    sys.path[:] = [
-        entry for entry in sys.path if Path(entry).resolve() != author_directory
-    ]
+    author_directory = _resolve_directory(request.get("author_directory"))
+    if author_directory is not None:
+        sys.path[:] = [
+            entry for entry in sys.path if _resolve_directory(entry) != author_directory
+        ]
     sys.path.insert(0, str(root / "artifact"))
     response = {
         "environment": FunctionDryRunEnvironment(
