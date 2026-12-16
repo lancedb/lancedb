@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from lancedb.embeddings.utils import MissingApiKeyError
 from lancedb.embeddings.watsonx import WatsonxEmbeddings
 
 
@@ -90,6 +91,33 @@ def test_compute_source_embeddings_passes_texts_by_keyword():
 
     assert result == [[0.1, 0.2]]
     mock_client.embed_documents.assert_called_once_with(texts=["hello"])
+
+
+@pytest.mark.parametrize(
+    "env,error,match",
+    [
+        ({"WATSONX_PROJECT_ID": "proj"}, MissingApiKeyError, "WATSONX_API_KEY"),
+        (
+            {"WATSONX_API_KEY": "key"},
+            ValueError,
+            "WATSONX_PROJECT_ID or WATSONX_SPACE_ID",
+        ),
+    ],
+)
+def test_missing_credentials_are_not_retried(env, error, match):
+    _, _, _, fake_import = _mock_watsonx_sdk()
+    func = WatsonxEmbeddings.create()
+    with (
+        patch.dict("os.environ", env, clear=True),
+        patch(
+            "lancedb.embeddings.watsonx.attempt_import_or_raise",
+            side_effect=fake_import,
+        ),
+        patch("time.sleep") as sleep,
+        pytest.raises(error, match=match),
+    ):
+        func.compute_source_embeddings_with_retry(["hello"])
+    sleep.assert_not_called()
 
 
 @pytest.mark.parametrize(
