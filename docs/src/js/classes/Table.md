@@ -1873,7 +1873,7 @@ of the given query
     the query, a vector or string
 
 * **queryType?**: `string`
-    the type of the query, "vector", "fts", or "auto"
+    the type of the query, "vector", "fts", "hybrid", or "auto"
 
 * **ftsColumns?**: `string` \| `string`[]
     the columns to search in for full text search
@@ -1884,6 +1884,7 @@ of the given query
     own columns.
     when "auto" is used, if the query is a string and an embedding function is defined, it will be treated as a vector query
     if the query is a string and no embedding function is defined, it will be treated as a full text search query
+    when "hybrid" is used, `query` must be a string; an embedding function is used to embed `query` for vector search alongside full text search on `ftsColumns`
 
 #### Returns
 
