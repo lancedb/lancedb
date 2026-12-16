@@ -28,10 +28,7 @@ import {
 } from "./errors";
 import { Expr } from "./expr";
 import { type IvfPqOptions } from "./indices";
-import {
-  validateNonNegativeInteger,
-  validateU32Integer,
-} from "./materialized_view";
+import { validateU32Integer } from "./materialized_view";
 import {
   JsFullTextQuery,
   RecordBatchIterator as NativeBatchIterator,
@@ -830,6 +827,8 @@ export class QueryBase<
     options?: Partial<QueryExecutionOptions>,
     withRowId = false,
   ): Promise<NativeBatchIterator> {
+    validateU32Integer(options?.maxBatchLength, "maxBatchLength");
+    validateU32Integer(options?.timeoutMs, "timeoutMs");
     const inner = await this.getInner();
     return inner.execute(
       options?.maxBatchLength,
@@ -1503,7 +1502,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * or maximum settings can override their respective bounds.
    */
   nprobes(nprobes: number): VectorQuery {
-    validateNonNegativeInteger(nprobes, "nprobes");
+    validateU32Integer(nprobes, "nprobes");
     this.doVectorCall((inner) => inner.nprobes(nprobes));
 
     return this;
@@ -1544,7 +1543,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * but will also increase latency.
    */
   minimumNprobes(minimumNprobes: number): VectorQuery {
-    validateNonNegativeInteger(minimumNprobes, "minimumNprobes");
+    validateU32Integer(minimumNprobes, "minimumNprobes");
     this.doVectorCall((inner) => inner.minimumNprobes(minimumNprobes));
     return this;
   }
@@ -1559,7 +1558,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * potential false negatives.
    */
   maximumNprobes(maximumNprobes: number): VectorQuery {
-    validateNonNegativeInteger(maximumNprobes, "maximumNprobes");
+    validateU32Integer(maximumNprobes, "maximumNprobes");
     this.doVectorCall((inner) => inner.maximumNprobes(maximumNprobes));
     return this;
   }
@@ -1587,7 +1586,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * also increase the latency of your query. The default value is 1.5*limit.
    */
   ef(ef: number): VectorQuery {
-    validateNonNegativeInteger(ef, "ef");
+    validateU32Integer(ef, "ef");
     this.doVectorCall((inner) => inner.ef(ef));
     return this;
   }
@@ -1682,7 +1681,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * distance between the query vector and the actual uncompressed vector.
    */
   refineFactor(refineFactor: number): VectorQuery {
-    validateNonNegativeInteger(refineFactor, "refineFactor");
+    validateU32Integer(refineFactor, "refineFactor");
     this.doVectorCall((inner) => inner.refineFactor(refineFactor));
     return this;
   }
@@ -2276,7 +2275,11 @@ export class MatchQuery implements FullTextQuery {
     let fuzziness = options?.fuzziness;
     if (fuzziness === undefined) {
       fuzziness = 0;
+    } else if (fuzziness !== null) {
+      validateU32Integer(fuzziness, "fuzziness");
     }
+    validateU32Integer(options?.maxExpansions, "maxExpansions");
+    validateU32Integer(options?.prefixLength, "prefixLength");
     this.inner = JsFullTextQuery.matchQuery(
       query,
       column,
@@ -2305,6 +2308,7 @@ export class PhraseQuery implements FullTextQuery {
    *   - `slop`: The maximum number of intervening unmatched positions allowed between words in the phrase (default is 0).
    */
   constructor(query: string, column: string, options?: { slop?: number }) {
+    validateU32Integer(options?.slop, "slop");
     this.inner = JsFullTextQuery.phraseQuery(query, column, options?.slop ?? 0);
   }
 
