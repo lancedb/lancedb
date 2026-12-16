@@ -35,6 +35,9 @@ class Credential(str):
     def __str__(self) -> str:
         return "********"
 
+    def __format__(self, format_spec: str) -> str:
+        return format(str(self), format_spec)
+
 
 def sanitize_uri(uri: URI) -> str:
     return str(uri)
