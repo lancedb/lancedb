@@ -3312,19 +3312,19 @@ impl Table {
         })
     }
 
-    #[pyo3(signature = (column, *, limit=None, version=None))]
+    #[pyo3(signature = (column, *, version=None, row_ids=None))]
     pub fn function_provenance(
         self_: PyRef<'_, Self>,
         column: String,
-        limit: Option<usize>,
         version: Option<u64>,
+        row_ids: Option<Vec<u64>>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();
         future_into_py(self_.py(), async move {
             let result = inner
                 .function_provenance(
                     &column,
-                    lancedb::function::FunctionProvenanceOptions { limit, version },
+                    lancedb::function::FunctionProvenanceOptions { version, row_ids },
                 )
                 .await
                 .infer_error()?;

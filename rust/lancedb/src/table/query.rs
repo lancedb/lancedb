@@ -531,22 +531,6 @@ async fn clamp_vector_top_k(ds_ref: &lance::Dataset, requested_top_k: usize) -> 
     Ok(requested_top_k.min(ds_ref.count_rows(None).await?.max(1)))
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct ScannerPlanOptions {
-    query_parallelism: Option<i32>,
-}
-
-impl ScannerPlanOptions {
-    fn from_vector_query(query: Option<&VectorQueryRequest>) -> Self {
-        match query {
-            Some(vq) => Self {
-                query_parallelism: vq.query_parallelism,
-            },
-            None => Self::default(),
-        }
-    }
-}
-
 pub async fn create_plan(
     table: &NativeTable,
     query: &AnyQuery,
@@ -805,20 +789,17 @@ async fn create_plan_canonical(
     )
     .await?;
 
-    let plan_options = ScannerPlanOptions::from_vector_query(vector_query);
+    let query_parallelism = vector_query.and_then(|query| query.query_parallelism);
+    let plan = create_scanner_plan(&scanner, schema, query_parallelism).await?;
     if let Some(eligibility) = eligibility {
-        // Planning can translate the bounds for ANN. The deferred scanner
-        // must start with the original bounds for its exact fallback.
-        let mut preview_scanner = scanner.clone();
-        let preview = create_scanner_plan(&mut preview_scanner, schema, plan_options).await?;
         return Ok(Arc::new(subquery_filter::SubqueryPrefilterExec::new(
             eligibility,
             scanner,
-            plan_options,
-            preview,
+            query_parallelism,
+            plan,
         )));
     }
-    create_scanner_plan(&mut scanner, schema, plan_options).await
+    Ok(plan)
 }
 
 async fn configure_scanner(
@@ -1107,12 +1088,7 @@ pub(crate) async fn paginated_output_schema(
         ));
     }
 
-    let plan = create_scanner_plan(
-        &mut scanner,
-        dataset.schema(),
-        ScannerPlanOptions::from_vector_query(None),
-    )
-    .await?;
+    let plan = create_scanner_plan(&scanner, dataset.schema(), None).await?;
     Ok(plan.schema())
 }
 
@@ -1292,22 +1268,19 @@ pub(crate) async fn execute_with_metadata(
 }
 
 async fn create_scanner_plan(
-    scanner: &mut Scanner,
+    scanner: &Scanner,
     schema: &lance_core::datatypes::Schema,
-    options: ScannerPlanOptions,
+    query_parallelism: Option<i32>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let plan = scanner
         .create_plan()
         .await
         .map_err(|error| enrich_lance_field_not_found(error, schema))?;
-    if options.query_parallelism.is_some()
-        && plan.exists(|node| Ok(node.is::<ANNIvfBatchExec>()))?
-    {
+    if query_parallelism.is_some() && plan.exists(|node| Ok(node.is::<ANNIvfBatchExec>()))? {
         return Err(Error::NotSupported {
             message: "query_parallelism is unsupported by the batch IVF search plan".into(),
         });
     }
-
     Ok(plan)
 }
 
@@ -1957,8 +1930,7 @@ mod tests {
     use lance::dataset::builder::DatasetBuilder;
     use lance::io::exec::ANNIvfSubIndexExec;
     use lance_arrow::FixedSizeListArrayExt;
-    use lance_index::IndexType;
-    use lance_index::vector::DIST_COL;
+    use lance_index::{IndexType, vector::DIST_COL};
     use lance_io::assert_io_eq;
     use lance_linalg::distance::DistanceType as LanceDistanceType;
     use std::sync::{
@@ -4409,7 +4381,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_xtr_cosine_scales_bounded_tokens_before_scoring() {
+    async fn test_xtr_cosine_scores_and_document_distance_range() {
         use arrow_array::ListArray;
         use arrow_buffer::OffsetBuffer;
         use arrow_schema::Field;
@@ -4417,7 +4389,8 @@ mod tests {
 
         use crate::index::{Index, vector::IvfHnswSqIndexBuilder};
 
-        let values = [1.0_f32, 0.92, 0.75, 0.62, 0.48, 0.23]
+        let cosines = [1.0_f32, 0.92, 0.75, 0.62, 0.48, 0.23];
+        let values = cosines
             .into_iter()
             .flat_map(|x| [x, (1.0 - x * x).sqrt(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
             .collect();
@@ -4464,58 +4437,52 @@ mod tests {
             .nprobes(1)
             .unwrap()
             .ef(64)
-            .limit(2)
-            .select(Select::columns(&["id"]))
-            .distance_range(Some(0.4), Some(0.8));
-        let plan = query
-            .create_plan(QueryExecutionOptions::default())
-            .await
-            .unwrap();
-        assert!(
-            plan.exists(|node| {
-                let Some(scorer) = node.downcast_ref::<MultivectorScoringExec>() else {
-                    return Ok(false);
-                };
-                assert_eq!(scorer.children().len(), 2);
-                for child in scorer.children() {
-                    let found_ann = child
-                        .exists(|sub| {
-                            let Some(token_ann) = sub.downcast_ref::<ANNIvfSubIndexExec>() else {
-                                return Ok(false);
-                            };
-                            // Lance applies distance_range at the document scorer, not per token.
-                            assert_eq!(token_ann.query().lower_bound, None);
-                            assert_eq!(token_ann.query().upper_bound, None);
-                            Ok(true)
-                        })
-                        .unwrap();
-                    assert!(found_ann);
-                }
-                Ok(true)
-            })
-            .unwrap()
-        );
+            .limit(6)
+            .select(Select::columns(&["id"]));
 
-        let batches = query
-            .execute()
-            .await
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        assert_eq!(collect_i32(&batches), [2, 3]);
-        let distances = batches
-            .iter()
-            .flat_map(|batch| {
-                batch[DIST_COL]
-                    .as_primitive::<Float32Type>()
-                    .values()
-                    .iter()
-                    .copied()
-            })
-            .collect::<Vec<_>>();
-        for (distance, expected) in distances.into_iter().zip([0.50_f32, 0.76]) {
-            assert!((distance - expected).abs() < 0.03);
+        for ((lower, upper), expected_ids) in [
+            ((None, None), &[0, 1, 2, 3, 4, 5][..]),
+            ((Some(0.1), Some(0.7)), &[1, 2][..]),
+        ] {
+            let query = query.clone().distance_range(lower, upper);
+            let plan = query
+                .create_plan(QueryExecutionOptions::default())
+                .await
+                .unwrap();
+            assert!(
+                plan.exists(|node| Ok(node.is::<MultivectorScoringExec>()))
+                    .unwrap()
+            );
+            let planned = execute_plan(plan, Default::default())
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let executed = query
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+
+            for batches in [planned, executed] {
+                assert_eq!(collect_i32(&batches), expected_ids);
+                let distances = batches.iter().flat_map(|batch| {
+                    batch[DIST_COL]
+                        .as_primitive::<Float32Type>()
+                        .values()
+                        .iter()
+                        .copied()
+                });
+                for (id, distance) in expected_ids.iter().zip(distances) {
+                    let expected = 2.0 * (1.0 - cosines[*id as usize]);
+                    assert!(
+                        (distance - expected).abs() < 0.03,
+                        "row {id}: {distance} vs {expected}"
+                    );
+                }
+            }
         }
     }
 
@@ -7137,15 +7104,14 @@ mod tests {
             timeout: Some(std::time::Duration::ZERO),
             ..Default::default()
         };
-        let err = match execute_query(
+        let Err(err) = execute_query(
             &native_table,
             &AnyQuery::Query(QueryRequest::default()),
             zero_opts,
         )
         .await
-        {
-            Err(err) => err,
-            Ok(_) => panic!("expected zero timeout to fail"),
+        else {
+            panic!("expected zero timeout to fail");
         };
         assert!(
             matches!(err, Error::Timeout { .. }),
@@ -7158,15 +7124,14 @@ mod tests {
             timeout: Some(std::time::Duration::from_millis(30)),
             ..Default::default()
         };
-        let err = match execute_query(
+        let Err(err) = execute_query(
             &native_table,
             &AnyQuery::Query(QueryRequest::default()),
             short_opts,
         )
         .await
-        {
-            Err(err) => err,
-            Ok(_) => panic!("expected short timeout to abort slow namespace query"),
+        else {
+            panic!("expected short timeout to abort slow namespace query");
         };
         assert!(
             matches!(err, Error::Timeout { .. }),

@@ -868,7 +868,7 @@ mod input_plan_lifetime_tests {
             self: Arc<Self>,
             children: Vec<Arc<dyn ExecutionPlan>>,
         ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-            Ok(Arc::new(TrackedPlan::new(
+            Ok(Arc::new(Self::new(
                 children[0].clone(),
                 self.dropped.clone(),
             )))

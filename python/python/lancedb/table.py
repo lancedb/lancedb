@@ -6129,13 +6129,17 @@ class Table(ABC):
         self,
         column: str,
         *,
-        limit: Optional[int] = None,
         version: Optional[int] = None,
+        row_ids: Optional[Sequence[int]] = None,
     ) -> FunctionProvenance:
-        """Read each returned row's producing Function version and job.
+        """Identify the producer of each stored value in LanceDB Enterprise.
 
-        ``version`` selects a table snapshot. Check ``truncated`` before treating
-        the returned records as a complete snapshot. LanceDB Enterprise only.
+        Pass stable IDs, for example
+        ``table.function_provenance("embedding", version=42, row_ids=[7, 8])``.
+        The default snapshot is the table handle's read version. Each record
+        reports ``known``, ``unknown`` (no evidence) or ``row_not_found``, in
+        request order. Omitting IDs selects all live rows. A request for more
+        than 100,000 rows raises an error.
         """
         raise NotImplementedError("Function provenance requires LanceDB Enterprise")
 
@@ -9244,11 +9248,11 @@ class LanceTable(Table):
         self,
         column: str,
         *,
-        limit: Optional[int] = None,
         version: Optional[int] = None,
+        row_ids: Optional[Sequence[int]] = None,
     ) -> FunctionProvenance:
         return LOOP.run(
-            self._table.function_provenance(column, limit=limit, version=version)
+            self._table.function_provenance(column, version=version, row_ids=row_ids)
         )
 
     def column_statuses(
@@ -12505,12 +12509,14 @@ class AsyncTable:
         self,
         column: str,
         *,
-        limit: Optional[int] = None,
         version: Optional[int] = None,
+        row_ids: Optional[Sequence[int]] = None,
     ) -> FunctionProvenance:
         """Read per-row producing versions at a table snapshot."""
         return FunctionProvenance.from_json(
-            await self._inner.function_provenance(column, limit=limit, version=version)
+            await self._inner.function_provenance(
+                column, version=version, row_ids=row_ids
+            )
         )
 
     async def function_errors(

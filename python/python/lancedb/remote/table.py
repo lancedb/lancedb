@@ -1366,11 +1366,11 @@ class RemoteTable(Table):
         self,
         column: str,
         *,
-        limit: Optional[int] = None,
         version: Optional[int] = None,
+        row_ids: Optional[Sequence[int]] = None,
     ) -> FunctionProvenance:
         return LOOP.run(
-            self._table.function_provenance(column, limit=limit, version=version)
+            self._table.function_provenance(column, version=version, row_ids=row_ids)
         )
 
     def column_statuses(

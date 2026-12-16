@@ -14,6 +14,7 @@ use lance::blob::blob_field as blob;
 use lance::dataset::WriteParams;
 use lance::io::ObjectStoreParams;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
+use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::BasePath;
 use lancedb::{
     Connection, Error, Result, Table,
@@ -2062,7 +2063,10 @@ async fn blob_layout_append_and_merge_normalize_both_directions() -> Result<()> 
             let tmp = tempdir().unwrap();
             let db = connect(tmp.path().to_str().unwrap()).execute().await?;
             let initial = layout_batch(wide, 1, None, None);
-            let schema = initial.schema();
+            let mut expected_schema = initial.schema().as_ref().clone();
+            expected_schema
+                .metadata
+                .insert(MANAGED_BLOBS_META_KEY.to_owned(), "true".to_owned());
             let table = db.create_table("layouts", initial).execute().await?;
             let input = layout_batch(!wide, if merge { 1 } else { 2 }, None, None);
             if merge {
@@ -2081,13 +2085,7 @@ async fn blob_layout_append_and_merge_normalize_both_directions() -> Result<()> 
             } else {
                 table.add(input).execute().await?;
             }
-            let actual_schema = table.schema().await?;
-            assert_eq!(actual_schema.fields(), schema.fields());
-            let mut expected_metadata = schema.metadata().clone();
-            expected_metadata
-                .entry("lance.blob.managed".to_string())
-                .or_insert_with(|| "true".to_string());
-            assert_eq!(actual_schema.metadata(), &expected_metadata);
+            assert_eq!(table.schema().await?.as_ref(), &expected_schema);
             assert_eq!(table.count_rows(None).await?, 2);
             let ids = collect_row_ids(&table).await?;
             let values = table.fetch_blobs("image", &ids).await?;

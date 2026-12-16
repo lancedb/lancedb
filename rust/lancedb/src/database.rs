@@ -14,11 +14,13 @@
 //!  * Tables may be managed by a database system (e.g. Postgres)
 //!  * A custom table implementation (e.g. remote table, etc.) may be used
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
+use arrow_schema::Schema;
 use lance::dataset::ReadParams;
 use lance_io::object_store::ObjectStoreParams;
 use lance_namespace::LanceNamespace;
@@ -27,6 +29,7 @@ use lance_namespace::models::{
     DescribeNamespaceResponse, DropNamespaceRequest, DropNamespaceResponse, ListNamespacesRequest,
     ListNamespacesResponse, ListTablesRequest, ListTablesResponse,
 };
+use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 
 use crate::data::scannable::Scannable;
 use crate::docs::DocLink;
@@ -1023,6 +1026,22 @@ pub trait Database:
     async fn namespace_client_config(&self) -> Result<(String, HashMap<String, String>)>;
 }
 
+/// Inherit the committed Managed Blob policy when an exist-ok request omits it.
+fn inherit_managed_blob_policy<'a>(requested: &'a Schema, existing: &Schema) -> Cow<'a, Schema> {
+    if let (None, Some(policy)) = (
+        requested.metadata().get(MANAGED_BLOBS_META_KEY),
+        existing.metadata().get(MANAGED_BLOBS_META_KEY),
+    ) {
+        let mut schema = requested.clone();
+        schema
+            .metadata
+            .insert(MANAGED_BLOBS_META_KEY.to_owned(), policy.clone());
+        Cow::Owned(schema)
+    } else {
+        Cow::Borrowed(requested)
+    }
+}
+
 /// Build base-store grants for idempotent `create_table(..., exist_ok=True)` retries.
 ///
 /// Preserves explicit caller `base_store_params` (including parent-prefix grants) and
@@ -1066,82 +1085,4 @@ pub(crate) fn exist_ok_base_store_params(
         grants.insert(base.path.clone(), ObjectStoreParams::default());
     }
     grants
-}
-
-/// Normalize a caller-provided Lance schema for `create_table(..., exist_ok=True)`
-/// when Lance automatically added `lance.blob.managed = "true"` on table creation.
-///
-/// If the caller explicitly set `lance.blob.managed` (for example `"false"`),
-/// keep it untouched so conflicting managed-blob settings still fail validation.
-pub(crate) fn normalize_exist_ok_lance_schema(
-    table_schema: &lance_core::datatypes::Schema,
-    request_schema: &mut lance_core::datatypes::Schema,
-) {
-    use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
-
-    if !request_schema.metadata.contains_key(MANAGED_BLOBS_META_KEY)
-        && table_schema
-            .metadata
-            .get(MANAGED_BLOBS_META_KEY)
-            .map(String::as_str)
-            == Some("true")
-        && request_schema
-            .fields_pre_order()
-            .any(|field| field.is_blob_v2())
-    {
-        request_schema
-            .metadata
-            .insert(MANAGED_BLOBS_META_KEY.to_string(), "true".to_string());
-    }
-}
-
-/// Compare an existing table's Arrow schema against a caller-provided schema during
-/// `create_table(..., exist_ok=True)`.
-///
-/// Accepts schemas that round-trip through Lance identically, including Lance's
-/// default `lance.blob.managed = "true"` schema metadata added automatically when
-/// creating a v2.2+ Blob v2 table without an explicit `lance.blob.managed` setting.
-pub(crate) fn existing_table_schema_matches(
-    table_schema: &arrow_schema::Schema,
-    request_schema: &arrow_schema::Schema,
-) -> bool {
-    use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
-
-    if table_schema == request_schema {
-        return true;
-    }
-
-    let add_default_managed_blobs = !request_schema.metadata.contains_key(MANAGED_BLOBS_META_KEY)
-        && table_schema
-            .metadata
-            .get(MANAGED_BLOBS_META_KEY)
-            .map(String::as_str)
-            == Some("true");
-
-    if let Ok(mut lance_schema) = lance_core::datatypes::Schema::try_from(request_schema) {
-        if arrow_schema::Schema::from(&lance_schema) == *table_schema {
-            return true;
-        }
-        if add_default_managed_blobs
-            && lance_schema
-                .fields_pre_order()
-                .any(|field| field.is_blob_v2())
-        {
-            let mut arrow_with_default = request_schema.clone();
-            arrow_with_default
-                .metadata
-                .insert(MANAGED_BLOBS_META_KEY.to_string(), "true".to_string());
-            if arrow_with_default == *table_schema {
-                return true;
-            }
-            lance_schema
-                .metadata
-                .insert(MANAGED_BLOBS_META_KEY.to_string(), "true".to_string());
-            if arrow_schema::Schema::from(&lance_schema) == *table_schema {
-                return true;
-            }
-        }
-    }
-
-    false
 }

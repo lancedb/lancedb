@@ -36,6 +36,7 @@ from lancedb.util import (
     get_uri_location,
     get_uri_scheme,
     inf_vector_column_query,
+    infer_vector_column_dim,
     infer_vector_column_name,
     join_uri,
     value_to_sql,
@@ -400,6 +401,24 @@ def test_value_to_sql_keeps_nanoseconds(tmp_path):
         34_200_000_000_250,
         34_200_000_000_250,
     ]
+
+
+def test_update_dictionary_time_keeps_nanoseconds(tmp_path):
+    time_type = pa.time64("ns")
+    nanoseconds = 34_200_000_000_250
+    values = pa.DictionaryArray.from_arrays(
+        [0, None], pa.array([nanoseconds], type=time_type)
+    )
+    table = lancedb.connect(tmp_path).create_table(
+        "times",
+        pa.table({"id": [1, 2], "starts": pa.array([0, 0], type=time_type)}),
+    )
+
+    table.update(where="id = 1", values={"starts": values[0]})
+    table.update(where="id = 2", values={"starts": values[1]})
+
+    updated = table.to_arrow().sort_by("id")
+    assert updated["starts"].cast(pa.int64()).to_pylist() == [nanoseconds, None]
 
 
 def test_value_to_sql_keeps_duration_units():
@@ -2098,6 +2117,56 @@ def test_inf_vector_column_query_dim_mismatch_still_resolves():
     assert inf_vector_column_query(schema, dim=32) == "vector_col"
     assert inf_vector_column_query(schema, dim=120) == "vector_col"
     assert inf_vector_column_query(schema) == "vector_col"
+
+
+@pytest.mark.parametrize(
+    "outer_list", [pa.list_, pa.large_list], ids=["list", "large-list"]
+)
+def test_infer_vector_column_dim_multivector_list_types(outer_list):
+    multivector_type = outer_list(pa.list_(pa.float32(), 3))
+
+    assert infer_vector_column_dim(multivector_type) == 3
+
+
+def test_inf_vector_column_query_excludes_large_list_multivectors():
+    multivector_type = pa.large_list(pa.list_(pa.float32(), 3))
+    schema = pa.schema({"vector": multivector_type})
+
+    with pytest.raises(ValueError, match="There is no vector column"):
+        inf_vector_column_query(schema, dim=3)
+
+
+def test_inf_vector_column_query_ignores_large_list_in_mixed_schema():
+    schema = pa.schema(
+        {
+            "vector": pa.list_(pa.float32(), 3),
+            "large_multivector": pa.large_list(pa.list_(pa.float32(), 3)),
+        }
+    )
+
+    assert inf_vector_column_query(schema, dim=3) == "vector"
+    assert inf_vector_column_query(schema) == "vector"
+
+
+def test_auto_vector_query_ignores_large_list_in_mixed_schema(tmp_path):
+    data = pa.table(
+        {
+            "id": [1, 2],
+            "vector": pa.array(
+                [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]],
+                type=pa.list_(pa.float32(), 3),
+            ),
+            "large_multivector": pa.array(
+                [[[0.0, 0.0, 0.0]], [[1.0, 1.0, 1.0]]],
+                type=pa.large_list(pa.list_(pa.float32(), 3)),
+            ),
+        }
+    )
+    table = lancedb.connect(tmp_path).create_table("vectors", data)
+
+    results = table.search([0.0, 0.0, 0.0]).limit(1).to_list()
+
+    assert [result["id"] for result in results] == [1]
 
 
 def test_inf_vector_column_query_dim_mismatch_with_multiple_columns():

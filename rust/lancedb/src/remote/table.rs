@@ -5565,8 +5565,11 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         options: &crate::function::FunctionProvenanceOptions,
     ) -> Result<crate::function::FunctionProvenance> {
         self.require_function_failure_workflow().await?;
-        let mut body = serde_json::json!({"column": column, "limit": options.limit,
-            "version": match options.version { Some(version) => version, None => self.version().await? }});
+        let mut body = serde_json::json!(options);
+        body["column"] = column.into();
+        if options.version.is_none() {
+            body["version"] = self.version().await?.into();
+        }
         self.apply_branch_body(&mut body);
         let request = self
             .client
@@ -5578,11 +5581,24 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let (request_id, response) = self.send(request, true).await?;
         let response = self.check_table_response(&request_id, response).await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
-        serde_json::from_str(&body).map_err(|error| Error::Http {
-            source: error.into(),
-            request_id,
-            status_code: None,
-        })
+        let result: crate::function::FunctionProvenance =
+            serde_json::from_str(&body).map_err(|error| Error::Http {
+                source: error.into(),
+                request_id,
+                status_code: None,
+            })?;
+        if let Some(ids) = &options.row_ids
+            && !result
+                .records
+                .iter()
+                .map(|record| record.row_id)
+                .eq(ids.iter().copied())
+        {
+            return Err(Error::Runtime {
+                message: "Function provenance response does not match the requested row IDs".into(),
+            });
+        }
+        Ok(result)
     }
 
     async fn function_column_statuses(
@@ -15950,6 +15966,70 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(statuses.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn function_provenance_requires_an_exact_response_from_the_selected_snapshot() {
+        use crate::function::{Attribution, FunctionProvenanceOptions};
+
+        let table = Table::new_with_handler("samples", |request| {
+            assert_eq!(request.method(), "POST");
+            let body: serde_json::Value =
+                serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+            let response = match request.url().path() {
+                "/v1/table/samples/errors" => r#"{"workflow_version":1}"#,
+                "/v1/table/samples/function_provenance" => {
+                    assert_eq!(body["column"], "embedding");
+                    assert_eq!(body["version"], 42);
+                    assert!(body.get("limit").is_none());
+                    match body.get("row_ids") {
+                        None => r#"{"records":[],"truncated":false}"#,
+                        Some(ids) if ids == &serde_json::json!([]) => r#"{"records":[]}"#,
+                        Some(ids) if ids == &serde_json::json!(["1"]) => r#"{"records":[]}"#,
+                        Some(ids) => {
+                            assert_eq!(ids, &serde_json::json!(["18446744073709551615", "0"]));
+                            r#"{"records":[{"row_id":"18446744073709551615","status":"row_not_found"},{"row_id":"0","status":"unknown"}]}"#
+                        }
+                    }
+                }
+                _ => panic!("unexpected endpoint"),
+            };
+            http::Response::builder()
+                .status(200)
+                .body(response)
+                .unwrap()
+        });
+        let options = |row_ids| FunctionProvenanceOptions {
+            version: Some(42),
+            row_ids,
+        };
+        let result = table
+            .function_provenance("embedding", options(Some(vec![u64::MAX, 0])))
+            .await
+            .unwrap();
+        assert_eq!(result.records[0].attribution, Attribution::RowNotFound);
+        assert_eq!(result.records[1].attribution, Attribution::Unknown);
+        assert!(
+            table
+                .function_provenance("embedding", options(Some(vec![])))
+                .await
+                .unwrap()
+                .records
+                .is_empty()
+        );
+        // A legacy server may accept and ignore new options, even for an empty list.
+        assert!(
+            table
+                .function_provenance("embedding", options(None))
+                .await
+                .is_err()
+        );
+        assert!(
+            table
+                .function_provenance("embedding", options(Some(vec![1])))
+                .await
+                .is_err()
+        );
     }
 
     /// The error listing is table-addressed with optional job and column

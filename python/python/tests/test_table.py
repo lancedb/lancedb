@@ -130,7 +130,10 @@ def test_blob_accepts_boolean_nullable(nullable, expected):
     assert lancedb.blob("payload", nullable=nullable).nullable is expected
 
 
-def test_blob_thresholds_control_writes_after_reopen(tmp_path):
+@pytest.mark.parametrize(
+    "managed", [True, False], ids=["managed-default", "file-relative"]
+)
+def test_blob_thresholds_control_writes_after_reopen(tmp_path, managed):
     # Keep this in test_table.py: CI runs it without pylance or pandas installed.
     field = lancedb.blob(
         "blob",
@@ -145,6 +148,8 @@ def test_blob_thresholds_control_writes_after_reopen(tmp_path):
     }
     assert field.metadata == metadata
     schema = pa.schema([pa.field("id", pa.int64()), field])
+    if not managed:
+        schema = schema.with_metadata({"lance.blob.managed": "false"})
     db = lancedb.connect(tmp_path)
     table = db.create_table("blobs", schema=schema)
     # Every payload fits in the default inline tier; custom thresholds must
@@ -157,7 +162,11 @@ def test_blob_thresholds_control_writes_after_reopen(tmp_path):
     ]
 
     def check_writes(table, expected):
+        assert table.schema.metadata == {
+            b"lance.blob.managed": b"true" if managed else b"false"
+        }
         assert table.schema.field("blob").metadata.items() >= metadata.items()
+        dedicated_kind, packed_kind = (4, 4) if managed else (2, 1)
         hits = table.search().with_row_id(True).limit(10).to_arrow()
         actual = {row["id"]: row for row in hits.to_pylist()}
         assert actual.keys() == {row["id"] for row in expected}
@@ -165,17 +174,19 @@ def test_blob_thresholds_control_writes_after_reopen(tmp_path):
             size = len(row["blob"])
             descriptor = actual[row["id"]]["blob"]
             assert descriptor["size"] == size
-            assert descriptor["kind"] == (4 if size > 4 else 0)
+            assert descriptor["kind"] == (
+                dedicated_kind if size > 12 else packed_kind if size > 4 else 0
+            )
         row_ids = [actual[row["id"]]["_rowid"] for row in expected]
         assert table.fetch_blobs("blob", row_ids).to_pylist() == [
             row["blob"] for row in expected
         ]
-        # Two packed values reach the configured sidecar limit independently,
-        # and dedicated values land in their own managed blob objects.
-        out_of_line = [
-            actual[row["id"]]["blob"] for row in expected if len(row["blob"]) > 4
+        # Two packed values reach the configured sidecar limit independently.
+        packed = [
+            actual[row["id"]]["blob"] for row in expected if len(row["blob"]) == 8
         ]
-        assert len({desc["blob_uri"] for desc in out_of_line}) == len(out_of_line)
+        object_key = "blob_uri" if managed else "blob_id"
+        assert len({desc[object_key] for desc in packed}) == len(packed)
 
     table.add(rows)
     check_writes(table, rows)

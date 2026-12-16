@@ -414,16 +414,15 @@ impl Database for LanceNamespaceDatabase {
                     .map_err(|e| Error::Schema {
                         message: e.to_string(),
                     })?;
-                    let mut request_lance_schema = lance_core::datatypes::Schema::try_from(
-                        request.data.arrow_schema().as_ref(),
+                    let request_schema = request.data.arrow_schema();
+                    let request_schema =
+                        super::inherit_managed_blob_policy(&request_schema, &table_schema);
+                    let request_lance_schema = lance_core::datatypes::Schema::try_from(
+                        request_schema.as_ref(),
                     )
                     .map_err(|e| Error::Schema {
                         message: e.to_string(),
                     })?;
-                    crate::database::normalize_exist_ok_lance_schema(
-                        &table_lance_schema,
-                        &mut request_lance_schema,
-                    );
                     let compare_options = lance_core::datatypes::SchemaCompareOptions {
                         compare_metadata: true,
                         ..Default::default()
@@ -1093,13 +1092,12 @@ mod tests {
         );
 
         // Invalid `new_table_*` option values must fail fast at connect time.
-        let err = match connect_namespace("dir", properties)
+        let Err(err) = connect_namespace("dir", properties)
             .storage_option(OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS, "notabool")
             .execute()
             .await
-        {
-            Err(err) => err,
-            Ok(_) => panic!("expected invalid enable_stable_row_ids to fail"),
+        else {
+            panic!("expected invalid enable_stable_row_ids to fail");
         };
         assert!(
             matches!(err, Error::InvalidInput { ref message } if message.contains("enable_stable_row_ids")),

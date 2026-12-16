@@ -7,7 +7,7 @@
 //! capabilities (row count, rescannability) so the insert pipeline can make
 //! better decisions about write parallelism and retry strategies.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use crate::arrow::{
     SendableRecordBatchStream, SendableRecordBatchStreamExt, SimpleRecordBatchStream,
@@ -19,18 +19,20 @@ use crate::embeddings::{
 };
 use crate::table::{ColumnDefinition, ColumnKind, TableDefinition};
 use crate::{Error, Result};
-use arrow_array::{ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchReader};
+use arrow_array::{
+    ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchOptions, RecordBatchReader,
+};
 use arrow_schema::{ArrowError, SchemaRef};
 use async_trait::async_trait;
-use futures::StreamExt;
 use futures::stream::once;
+use futures::{Stream, StreamExt};
 use lance_datafusion::utils::StreamingWriteSource;
 
 pub trait Scannable: Send {
     /// Returns the schema of the data.
     fn schema(&self) -> SchemaRef;
 
-    /// Read data as a stream of record batches.
+    /// Read data as a stream of record batches matching [Self::schema].
     ///
     /// For rescannable sources (in-memory data like RecordBatch, Vec<RecordBatch>),
     /// this can be called multiple times and returns cloned data each time.
@@ -91,6 +93,83 @@ impl Scannable for RecordBatch {
     }
 }
 
+/// The write plan binds column expressions to positions in the declared schema.
+/// A later batch may list the same fields in another order. Match by name
+/// before exposing it to a positional consumer, and reject incompatible fields.
+fn align_batch_stream(
+    schema: SchemaRef,
+    stream: impl Stream<Item = Result<RecordBatch>> + Send + 'static,
+) -> SendableRecordBatchStream {
+    let expected = schema.clone();
+    let stream = stream.enumerate().map(move |(position, item)| {
+        item.and_then(|batch| align_batch_to_schema(batch, &expected, position + 1))
+    });
+    Box::pin(SimpleRecordBatchStream { schema, stream })
+}
+
+fn align_batch_to_schema(
+    batch: RecordBatch,
+    expected: &SchemaRef,
+    batch_number: usize,
+) -> Result<RecordBatch> {
+    let actual = batch.schema_ref();
+    if actual == expected {
+        return Ok(batch);
+    }
+
+    let mismatch = |reason: String| Error::InvalidInput {
+        message: format!("Input batch {batch_number} does not match the source schema: {reason}"),
+    };
+    if actual.fields().len() != expected.fields().len() {
+        return Err(mismatch(format!(
+            "expected {} fields, found {}",
+            expected.fields().len(),
+            actual.fields().len(),
+        )));
+    }
+    let mut positions = HashMap::with_capacity(actual.fields().len());
+    for (position, field) in actual.fields().iter().enumerate() {
+        if positions.insert(field.name().as_str(), position).is_some() {
+            return Err(mismatch(format!(
+                "field '{}' appears more than once",
+                field.name()
+            )));
+        }
+    }
+    let columns = expected
+        .fields()
+        .iter()
+        .map(|field| {
+            let name = field.name();
+            let position = positions
+                .remove(name.as_str())
+                .ok_or_else(|| mismatch(format!("missing field '{name}'")))?;
+            let source_field = actual.field(position);
+            if source_field.data_type() != field.data_type()
+                || source_field.metadata() != field.metadata()
+            {
+                return Err(mismatch(format!(
+                    "field '{name}' has a different type or metadata"
+                )));
+            }
+            let column = batch.column(position);
+            if !field.is_nullable() && column.null_count() != 0 {
+                return Err(mismatch(format!(
+                    "non-nullable field '{name}' contains nulls"
+                )));
+            }
+            Ok(column.clone())
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    Ok(RecordBatch::try_new_with_options(
+        expected.clone(),
+        columns,
+        &options,
+    )?)
+}
+
 impl Scannable for Vec<RecordBatch> {
     fn schema(&self) -> SchemaRef {
         if self.is_empty() {
@@ -115,7 +194,7 @@ impl Scannable for Vec<RecordBatch> {
         let schema = Scannable::schema(self);
         let batches = self.clone();
         let stream = futures::stream::iter(batches.into_iter().map(Ok));
-        Box::pin(SimpleRecordBatchStream { schema, stream })
+        align_batch_stream(schema, stream)
     }
 
     fn num_rows(&self) -> Option<usize> {
@@ -281,7 +360,7 @@ impl Scannable for RecordBatchReaderScannable {
                 }
             })
             .fuse();
-        Box::pin(SimpleRecordBatchStream { schema, stream })
+        align_batch_stream(schema, stream)
     }
 }
 
@@ -365,7 +444,7 @@ impl Scannable for SendableRecordBatchStream {
                 })
             }),
         });
-        std::mem::replace(self, error_stream)
+        align_batch_stream(schema, std::mem::replace(self, error_stream))
     }
 }
 
@@ -413,6 +492,11 @@ impl StreamingWriteSource for Box<dyn Scannable> {
     fn into_stream(mut self) -> datafusion_physical_plan::SendableRecordBatchStream {
         self.scan_as_stream().into_df_stream()
     }
+}
+
+tokio::task_local! {
+    // A blocking worker inherits the runtime flavor even though it can block.
+    pub(crate) static BLOCKING_EMBEDDING_WRITE: ();
 }
 
 /// A scannable that applies embeddings to the stream.
@@ -489,7 +573,9 @@ impl Scannable for WithEmbeddingsScannable {
             async move {
                 let batch = batch_result?;
                 let result = tokio::task::spawn_blocking(move || {
-                    compute_embeddings_for_batch(batch, &embeddings)
+                    BLOCKING_EMBEDDING_WRITE.sync_scope((), || {
+                        compute_embeddings_for_batch(batch, &embeddings)
+                    })
                 })
                 .await
                 .map_err(|e| Error::Runtime {

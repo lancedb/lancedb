@@ -10,6 +10,10 @@ import pytest
 import lancedb
 from lancedb.index import FTS
 from lancedb.rerankers import (
+    AnswerdotaiRerankers,
+    AssetFeedReranker,
+    CrossEncoderReranker,
+    TypeSafeReranker,
     CohereReranker,
     JinaReranker,
     VoyageAIReranker,
@@ -191,3 +195,63 @@ def test_rejects_invalid_document_indices(provider, indices):
 
     with pytest.raises(ValueError, match="document index"):
         reranker.rerank_vector("query", _vector_candidates())
+
+
+@pytest.mark.parametrize(
+    "provider",
+    [AnswerdotaiRerankers, AssetFeedReranker, CrossEncoderReranker, TypeSafeReranker],
+)
+@pytest.mark.parametrize("method", ["rerank_vector", "rerank_fts"])
+def test_projected_candidates_without_search_scores(provider, method, monkeypatch):
+    monkeypatch.setattr(
+        "lancedb.rerankers.answerdotai.attempt_import_or_raise", lambda *args: Mock()
+    )
+    monkeypatch.setattr(
+        "lancedb.rerankers.cross_encoder.attempt_import_or_raise", lambda *args: Mock()
+    )
+    reranker = provider()
+    candidates = _vector_candidates().select(["text", "_rowid"])
+    scored = candidates.append_column("_relevance_score", pa.array([0.9, 0.1]))
+    monkeypatch.setattr(reranker, "_rerank", lambda rows, query: scored)
+    result = getattr(reranker, method)("query", candidates)
+    assert result.equals(scored)
+
+
+@pytest.mark.parametrize(
+    "provider",
+    [AnswerdotaiRerankers, AssetFeedReranker, CrossEncoderReranker, TypeSafeReranker],
+)
+@pytest.mark.parametrize(
+    ("method", "generated_col", "preserved_col"),
+    [
+        ("rerank_vector", "_distance", "_score"),
+        ("rerank_fts", "_score", "_distance"),
+    ],
+)
+def test_projected_rerank_preserves_other_score_column(
+    provider, method, generated_col, preserved_col, monkeypatch
+):
+    monkeypatch.setattr(
+        "lancedb.rerankers.answerdotai.attempt_import_or_raise", lambda *args: Mock()
+    )
+    monkeypatch.setattr(
+        "lancedb.rerankers.cross_encoder.attempt_import_or_raise", lambda *args: Mock()
+    )
+    reranker = provider(return_score="relevance")
+    candidates = pa.table(
+        {
+            "_rowid": pa.array([10, 11], type=pa.uint64()),
+            "text": pa.array(["first doc", "second doc"], type=pa.string()),
+            generated_col: pa.array([0.1, 0.2], type=pa.float32()),
+            preserved_col: pa.array([10.0, 20.0], type=pa.float32()),
+        }
+    )
+    scored = candidates.append_column(
+        "_relevance_score", pa.array([0.9, 0.1], type=pa.float32())
+    )
+    monkeypatch.setattr(reranker, "_rerank", lambda rows, query: scored)
+    result = getattr(reranker, method)("query", candidates)
+    assert generated_col not in result.column_names
+    assert preserved_col in result.column_names
+    assert result[preserved_col].to_pylist() == pytest.approx([10.0, 20.0])
+    assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.1])

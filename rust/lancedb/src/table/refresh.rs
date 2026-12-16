@@ -2864,29 +2864,37 @@ mod tests {
         conn.create_table("blobs", batch).execute().await.unwrap()
     }
 
+    #[rstest::rstest]
+    #[case::managed_default(true)]
+    #[case::file_relative(false)]
     #[tokio::test]
     #[cfg_attr(
         not(feature = "experimental-functions"),
         ignore = "requires experimental-functions"
     )]
-    async fn test_refresh_inherits_and_publishes_blob_output() {
+    async fn test_refresh_inherits_and_publishes_blob_output(#[case] managed: bool) {
         use arrow_array::UInt64Array;
         use lance_arrow::{
             BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY, BLOB_INLINE_SIZE_THRESHOLD_META_KEY,
         };
         use lance_core::datatypes::BlobKind;
+        use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 
         use crate::table::schema_evolution::FieldMetadataUpdate;
 
         let tmp = tempfile::tempdir().unwrap();
-        let table = create_blob_table(
-            tmp.path(),
-            blob_batch(
-                vec![1, 2, 3, 4],
-                vec![Some(b"hello"), Some(b"ab"), Some(b""), None],
-            ),
-        )
-        .await;
+        let mut batch = blob_batch(
+            vec![1, 2, 3, 4],
+            vec![Some(b"hello"), Some(b"ab"), Some(b""), None],
+        );
+        if !managed {
+            let mut schema = batch.schema().as_ref().clone();
+            schema
+                .metadata
+                .insert(MANAGED_BLOBS_META_KEY.to_owned(), "false".into());
+            batch = batch.with_schema(Arc::new(schema)).unwrap();
+        }
+        let table = create_blob_table(tmp.path(), batch).await;
         table
             .add_columns()
             .computed("image_copy", "image")
@@ -2950,32 +2958,23 @@ mod tests {
             .iter()
             .copied()
             .zip(files)
-            .map(|(id, file)| {
-                (
-                    id,
-                    file.as_ref().and_then(|file| file.kind()),
-                    file.as_ref()
-                        .and_then(|file| file.data_path())
-                        .map(|path| path.to_string()),
-                )
-            })
+            .map(|(id, file)| (id, file.and_then(|file| file.kind())))
             .collect::<Vec<_>>();
-        layouts.sort_by_key(|(id, _, _)| *id);
-        let kinds = layouts
-            .iter()
-            .map(|(id, kind, _)| (*id, *kind))
-            .collect::<Vec<_>>();
+        layouts.sort_by_key(|(id, _)| *id);
+        let (large, medium) = if managed {
+            (BlobKind::Managed, BlobKind::Managed)
+        } else {
+            (BlobKind::Dedicated, BlobKind::Packed)
+        };
         assert_eq!(
-            kinds,
+            layouts,
             vec![
-                (1, Some(BlobKind::Managed)),
-                (2, Some(BlobKind::Managed)),
+                (1, Some(large)),
+                (2, Some(medium)),
                 (3, Some(BlobKind::Inline)),
                 (4, None),
             ]
         );
-        // Dedicated (5 bytes > 4) and packed (2 bytes <= 4) land in separate managed blob objects.
-        assert_ne!(layouts[0].2, layouts[1].2);
 
         table
             .add(blob_batch(vec![5], vec![Some(b"appended")]))

@@ -35,7 +35,7 @@ lance-testing = { "version" = "=16.0.0-rc.1", "tag" = "v16.0.0-rc.1", "git" = "h
 lance-datafusion = { "version" = "=16.0.0-rc.1", "tag" = "v16.0.0-rc.1", "git" = "https://github.com/lance-format/lance.git" }
 lance-encoding = { "version" = "=16.0.0-rc.1", "tag" = "v16.0.0-rc.1", "git" = "https://github.com/lance-format/lance.git" }
 lance-arrow = { "version" = "=16.0.0-rc.1", "tag" = "v16.0.0-rc.1", "git" = "https://github.com/lance-format/lance.git" }
-lancedb = { path = "rust/lancedb", version = "=0.43.0-beta.10", default-features = false }
+lancedb = { path = "rust/lancedb", version = "=0.43.0-beta.12", default-features = false }
 ahash = "0.8"
 anyhow = "1"
 # Note that this one does not include pyarrow
@@ -75,7 +75,7 @@ metrics = "0.24"
 metrics-util = "0.19"
 moka = { version = "0.12", features = ["future"] }
 napi = { version = "3.15.0", default-features = false }
-object_store = "0.14.3"
+object_store = "0.14.2"
 pin-project = "1.0.7"
 prost = "0.14"
 rand = "0.9"
