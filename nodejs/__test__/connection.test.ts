@@ -3,7 +3,7 @@
 
 import { mkdirSync, readdirSync } from "fs";
 import { join } from "path";
-import { Field, Float64, Schema } from "apache-arrow";
+import { Field, Float64, Int32, Schema, Struct, Utf8 } from "apache-arrow";
 import * as tmp from "tmp";
 import { Connection, Table, connect, connectNamespace } from "../lancedb";
 import { LocalTable } from "../lancedb/table";
@@ -298,6 +298,63 @@ describe("given a connection", () => {
     await expect(reopened.countRows()).resolves.toBe(2);
     const rows = (await reopened.query().toArray()) as { id: number }[];
     expect(rows.map((row) => row.id).sort()).toEqual([1, 2]);
+  });
+
+  it("should keep schema fields that no record sets", async () => {
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field("label", new Utf8(), true),
+      new Field(
+        "meta",
+        new Struct([
+          new Field("a", new Int32(), true),
+          new Field("b", new Utf8(), true),
+        ]),
+        true,
+      ),
+    ]);
+    const table = await db.createTable("test", [{ id: 1, meta: { a: 1 } }], {
+      schema,
+    });
+    expect(String(await table.schema())).toBe(String(schema));
+
+    await table.add([{ id: 2, label: "x", meta: { a: 2, b: "y" } }]);
+    const rows = await table.query().where("id = 2").toArray();
+    expect(rows[0].label).toBe("x");
+    expect(rows[0].meta.b).toBe("y");
+  });
+
+  it("should reject non-record values for struct fields in a schema", async () => {
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field(
+        "meta",
+        new Struct([
+          new Field("a", new Int32(), true),
+          new Field("inner", new Struct([new Field("b", new Int32(), true)])),
+        ]),
+        true,
+      ),
+    ]);
+    for (const [meta, path] of [
+      [[], "meta"],
+      [new Int32Array(0), "meta"],
+      [5, "meta"],
+      [{ a: 1, inner: [] }, "meta.inner"],
+    ]) {
+      await expect(
+        db.createTable("test", [{ id: 1, meta }], { schema }),
+      ).rejects.toThrow(`Expected a struct value for field ${path} at row 0`);
+    }
+    for (const [meta, path] of [
+      [new Uint8Array([104]).buffer, "meta"],
+      [new URL("https://example.com"), "meta"],
+      [{ a: 1, inner: new Uint8Array([104]).buffer }, "meta.inner"],
+    ]) {
+      await expect(
+        db.createTable("test", [{ id: 1, meta }], { schema }),
+      ).rejects.toThrow(`Unsupported object value for field ${path} at row 0`);
+    }
   });
 
   it("should respect limit and page token when listing tables", async () => {
