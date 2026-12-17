@@ -1040,6 +1040,7 @@ class TestNamespaceConnection:
         assert db.table_exists(["test_ns", "test_table"]) is True
         assert db.table_exists(["test_ns", "missing"]) is False
         assert "test_table" not in db
+        assert list(db) == ["root_table"]
         assert "test_table" in db.table_names(namespace_path=["test_ns"])
         assert "test_table" in db.list_tables(namespace_path=["test_ns"]).tables
 
