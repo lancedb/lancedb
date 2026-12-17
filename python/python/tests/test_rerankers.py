@@ -735,18 +735,31 @@ async def test_rrf_rejects_independent_vector_batches(tmp_path, asynchronous):
     result = await custom.to_arrow() if asynchronous else custom.to_arrow()
     assert result["_relevance_score"].to_pylist() == [1.0] * 4
 
-    # With an offset, each independent search keeps its own page after
-    # reranking: rows 1 and 2 of each query's list.
+    class DroppingReranker(RRFReranker):
+        # The reranker contract allows returning rows without query_index.
+        def rerank_vector(self, query, results):
+            results = results.sort_by([("_distance", "ascending")])
+            return results.drop_columns(["query_index"]).append_column(
+                "_relevance_score", pa.array([1.0] * len(results), type=pa.float32())
+            )
+
+    # With an offset, each independent search skips its first row before
+    # reranking, so both keep rows 1 and 2 of their own list, also when the
+    # reranker drops query_index.
     custom.offset(1)
-    for method in ["to_arrow", "to_batches"]:
-        result = getattr(custom, method)()
-        if asynchronous:
-            result = await result
-        if method == "to_batches":
-            batches = await result.read_all() if asynchronous else list(result)
-            result = pa.Table.from_batches(batches)
-        hits = zip(result["query_index"].to_pylist(), result["id"].to_pylist())
-        assert sorted(hits) == [(0, 1), (0, 2), (1, 1), (1, 2)], method
+    for reranker in [CustomReranker(), DroppingReranker()]:
+        custom.rerank(reranker, query_string="dog")
+        for method in ["to_arrow", "to_batches"]:
+            result = getattr(custom, method)()
+            if asynchronous:
+                result = await result
+            if method == "to_batches":
+                batches = await result.read_all() if asynchronous else list(result)
+                result = pa.Table.from_batches(batches)
+            assert sorted(result["id"].to_pylist()) == [1, 1, 2, 2], method
+            if isinstance(reranker, CustomReranker):
+                hits = zip(result["query_index"].to_pylist(), result["id"].to_pylist())
+                assert sorted(hits) == [(0, 1), (0, 2), (1, 1), (1, 2)], method
 
 
 @pytest.mark.asyncio
