@@ -44,7 +44,7 @@ use uuid::Uuid;
 use crate::error::{Error, Result};
 use crate::index::IndexConfig;
 use crate::table::merge::{MergeInsertBuilder, MergeResult};
-use crate::table::{BaseTable, NativeTable, RTEWriteSpec};
+use crate::table::{BaseTable, NativeTable, RTEWriteSpec, RtePrecondition};
 
 /// Spec id of the sole sharding spec installed by [`enable_rte`].
 /// Must match Lance's `InitializeMemWalBuilder` (`SHARDING_SPEC_ID`).
@@ -60,6 +60,10 @@ const UNSHARDED_TRANSFORM: &str = "unsharded";
 /// Parameter key holding the bucket count on the bucket transform.
 const NUM_BUCKETS_PARAM: &str = "num_buckets";
 
+/// Install attempts `enable_rte` makes with a precondition before returning
+/// the commit conflict.
+const MAX_PRECONDITION_ATTEMPTS: u32 = 5;
+
 /// Fixed namespace UUID for deriving deterministic shard ids. Hardcoded so
 /// derivations stay stable across processes.
 const SHARD_NAMESPACE: Uuid = Uuid::from_u128(0x4c53_4d57_5249_5445_5f53_4841_5244_3031);
@@ -73,8 +77,15 @@ const SHARD_NAMESPACE: Uuid = Uuid::from_u128(0x4c53_4d57_5249_5445_5f53_4841_52
 /// The bucket / identity / unsharded sharding spec is constructed and validated
 /// by Lance's
 /// [`InitializeMemWalBuilder`](lance::dataset::mem_wal::InitializeMemWalBuilder).
+/// With a `precondition`, see [`Table::enable_rte_with_precondition`].
+///
+/// [`Table::enable_rte_with_precondition`]: crate::Table::enable_rte_with_precondition
 #[allow(clippy::redundant_pub_crate)]
-pub(crate) async fn enable_rte(table: &NativeTable, spec: RTEWriteSpec) -> Result<()> {
+pub(crate) async fn enable_rte(
+    table: &NativeTable,
+    spec: RTEWriteSpec,
+    precondition: Option<RtePrecondition>,
+) -> Result<()> {
     table.dataset.ensure_mutable()?;
 
     {
@@ -114,72 +125,87 @@ pub(crate) async fn enable_rte(table: &NativeTable, spec: RTEWriteSpec) -> Resul
         None => None,
     };
 
-    table.checkout_latest().await?;
-    let mut dataset = (*table.dataset.get().await?).clone();
-    let schema = arrow_schema::Schema::from(dataset.schema());
-    if !crate::table::computed_columns::computed_columns(&schema).is_empty() {
-        return Err(Error::NotSupported {
-            message: "an RTE write spec cannot be installed on a table with computed \
-                      columns: rows in un-compacted tiers are invisible to refresh"
-                .into(),
-        });
-    }
-    if crate::materialized_view::read_definition(&dataset.schema().metadata)?.is_some() {
-        return Err(Error::NotSupported {
-            message: "an RTE write spec cannot be installed on a materialized view: \
-                      rows in un-compacted tiers are invisible to refresh"
-                .into(),
-        });
-    }
-    // Every RTE write and read resolves rows by the unenforced primary key,
-    // so a spec on a table without one leaves the table unwritable through the
-    // RTE path. A key cannot be removed once set, and an overwrite or restore
-    // of the table conflicts with the commit below.
-    if dataset.schema().unenforced_primary_key().is_empty() {
-        return Err(Error::InvalidInput {
-            message: "an RTE write spec requires the table to declare an unenforced \
-                      primary key; set one with set_unenforced_primary_key first"
-                .into(),
-        });
-    }
-    let mut builder = dataset
-        .initialize_mem_wal()
-        .mem_index_registry(table.mem_index_registry());
-    let writer_config_defaults = match spec {
-        RTEWriteSpec::Bucket {
-            column,
-            num_buckets,
-            writer_config_defaults,
-            ..
-        } => {
-            builder = builder.bucket_sharding(column, num_buckets);
-            writer_config_defaults
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        table.checkout_latest().await?;
+        let mut dataset = (*table.dataset.get().await?).clone();
+        let schema = arrow_schema::Schema::from(dataset.schema());
+        if !crate::table::computed_columns::computed_columns(&schema).is_empty() {
+            return Err(Error::NotSupported {
+                message: "an RTE write spec cannot be installed on a table with computed \
+                          columns: rows in un-compacted tiers are invisible to refresh"
+                    .into(),
+            });
         }
-        RTEWriteSpec::Identity {
-            column,
-            writer_config_defaults,
-            ..
-        } => {
-            builder = builder.identity_sharding(column);
-            writer_config_defaults
+        if crate::materialized_view::read_definition(&dataset.schema().metadata)?.is_some() {
+            return Err(Error::NotSupported {
+                message: "an RTE write spec cannot be installed on a materialized view: \
+                          rows in un-compacted tiers are invisible to refresh"
+                    .into(),
+            });
         }
-        RTEWriteSpec::Unsharded {
-            writer_config_defaults,
-            ..
-        } => {
-            builder = builder.unsharded();
-            writer_config_defaults
+        // Every RTE write and read resolves rows by the unenforced primary key,
+        // so a spec on a table without one leaves the table unwritable through the
+        // RTE path. A key cannot be removed once set, and an overwrite or restore
+        // of the table conflicts with the commit below.
+        if dataset.schema().unenforced_primary_key().is_empty() {
+            return Err(Error::InvalidInput {
+                message: "an RTE write spec requires the table to declare an unenforced \
+                          primary key; set one with set_unenforced_primary_key first"
+                    .into(),
+            });
         }
-    };
-    if let Some(maintained_indexes) = maintained_indexes {
-        builder = builder.maintained_indexes(maintained_indexes);
+        if let Some(check) = &precondition {
+            check(&dataset)?;
+        }
+        let mut builder = dataset
+            .initialize_mem_wal()
+            .mem_index_registry(table.mem_index_registry());
+        let writer_config_defaults = match spec.clone() {
+            RTEWriteSpec::Bucket {
+                column,
+                num_buckets,
+                writer_config_defaults,
+                ..
+            } => {
+                builder = builder.bucket_sharding(column, num_buckets);
+                writer_config_defaults
+            }
+            RTEWriteSpec::Identity {
+                column,
+                writer_config_defaults,
+                ..
+            } => {
+                builder = builder.identity_sharding(column);
+                writer_config_defaults
+            }
+            RTEWriteSpec::Unsharded {
+                writer_config_defaults,
+                ..
+            } => {
+                builder = builder.unsharded();
+                writer_config_defaults
+            }
+        };
+        if let Some(maintained_indexes) = maintained_indexes.clone() {
+            builder = builder.maintained_indexes(maintained_indexes);
+        }
+        for (key, value) in writer_config_defaults {
+            builder = builder.add_writer_config_default(key, value);
+        }
+        match builder.execute().await {
+            // Lance rejected the install for a commit that landed after the
+            // checkout: re-run the check on a fresh one.
+            Err(lance::Error::RetryableCommitConflict { .. })
+                if precondition.is_some() && attempt < MAX_PRECONDITION_ATTEMPTS => {}
+            result => {
+                result?;
+                table.dataset.update(dataset);
+                return Ok(());
+            }
+        }
     }
-    for (key, value) in writer_config_defaults {
-        builder = builder.add_writer_config_default(key, value);
-    }
-    builder.execute().await?;
-    table.dataset.update(dataset);
-    Ok(())
 }
 
 /// Index names for an error message.
