@@ -91,7 +91,7 @@ from ._blob import (
     strip_auto_row_ids,
     validate_blob_mode,
 )
-from .types import BlobMode, QueryProjection
+from .types import BlobMode, QueryProjection, SqlOrExpr
 
 if TYPE_CHECKING:
     from typing import Self
@@ -2302,7 +2302,7 @@ class Query(pydantic.BaseModel):
     ] = None
 
     # sql filter or type-safe Expr to refine the query with
-    filter: Optional[Union[str, Expr]] = None
+    filter: Optional[SqlOrExpr] = None
 
     # if True then apply the filter after vector search
     postfilter: Optional[bool] = None
