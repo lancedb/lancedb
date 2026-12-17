@@ -90,23 +90,7 @@ class RRFReranker(Reranker):
             for rank, result_id in self._rank_fusion_ranks(results):
                 rrf_score_map[result_id] += 1 / (rank + self.K)
 
-        # Sort the results based on RRF score. With return_score="all", a row found
-        # by both searches must keep its `_distance` and its `_score`.
-        if self.score == "all":
-            combined_results = self._merge_and_keep_scores(vector_results, fts_results)
-        else:
-            combined_results = self.merge_results(vector_results, fts_results)
-        combined_row_ids = combined_results["_rowid"].to_pylist()
-        relevance_scores = [rrf_score_map[row_id] for row_id in combined_row_ids]
-        combined_results = self._set_relevance_scores(
-            combined_results, pa.array(relevance_scores, type=pa.float32())
-        )
-        combined_results = self._sort_by_relevance_score(combined_results)
-
-        if self.score == "relevance":
-            combined_results = self._keep_relevance_score(combined_results)
-
-        return combined_results
+        return self._fuse_hybrid(vector_results, fts_results, rrf_score_map)
 
     def rerank_multivector(
         self,
