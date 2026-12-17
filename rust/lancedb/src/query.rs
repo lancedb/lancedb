@@ -1146,6 +1146,18 @@ pub enum QueryFilter {
     Datafusion(Expr),
 }
 
+fn wrap_sql_operand(sql: &str) -> String {
+    if sql
+        .rsplit('\n')
+        .next()
+        .is_some_and(|line| line.contains("--"))
+    {
+        format!("({sql}\n)")
+    } else {
+        format!("({sql})")
+    }
+}
+
 /// Combine two filters with a logical AND.
 ///
 /// This is used when a query receives more than one filter (for example when
@@ -1159,19 +1171,29 @@ pub enum QueryFilter {
 /// error.
 fn and_filters(existing: QueryFilter, new: QueryFilter) -> Result<QueryFilter> {
     match (existing, new) {
-        (QueryFilter::Sql(lhs), QueryFilter::Sql(rhs)) => {
-            Ok(QueryFilter::Sql(format!("({lhs}) AND ({rhs})")))
-        }
+        (QueryFilter::Sql(lhs), QueryFilter::Sql(rhs)) => Ok(QueryFilter::Sql(format!(
+            "{} AND {}",
+            wrap_sql_operand(&lhs),
+            wrap_sql_operand(&rhs)
+        ))),
         (QueryFilter::Datafusion(lhs), QueryFilter::Datafusion(rhs)) => {
             Ok(QueryFilter::Datafusion(lhs.and(rhs)))
         }
         (QueryFilter::Sql(lhs), QueryFilter::Datafusion(rhs)) => {
             let rhs = crate::expr::expr_to_sql_string(&rhs)?;
-            Ok(QueryFilter::Sql(format!("({lhs}) AND ({rhs})")))
+            Ok(QueryFilter::Sql(format!(
+                "{} AND {}",
+                wrap_sql_operand(&lhs),
+                wrap_sql_operand(&rhs)
+            )))
         }
         (QueryFilter::Datafusion(lhs), QueryFilter::Sql(rhs)) => {
             let lhs = crate::expr::expr_to_sql_string(&lhs)?;
-            Ok(QueryFilter::Sql(format!("({lhs}) AND ({rhs})")))
+            Ok(QueryFilter::Sql(format!(
+                "{} AND {}",
+                wrap_sql_operand(&lhs),
+                wrap_sql_operand(&rhs)
+            )))
         }
         _ => Err(Error::InvalidInput {
             message: "cannot combine a Substrait filter with another filter".to_string(),
@@ -4635,6 +4657,95 @@ mod tests {
                 .unwrap();
             assert_eq!(collect_ids(&batches), vec![expected], "{name:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_chained_sql_filters_terminate_line_comments() {
+        use crate::expr::{col, lit};
+
+        let batch = arrow_array::record_batch!(
+            ("idx", Int32, [1, 2, 3, 4]),
+            ("tenant", Utf8, ["a", "a", "b", "b"]),
+            ("status", Utf8, ["ok", "bad", "bad", "ok"]),
+            ("role", Utf8, ["user", "admin", "admin", "user"])
+        )
+        .unwrap();
+        let tmp_dir = tempdir().unwrap();
+        let conn = connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = conn.create_table("items", batch).execute().await.unwrap();
+
+        // Chaining SQL filters where lhs or rhs ends with `--` must remain valid SQL.
+        let batches = table
+            .query()
+            .only_if("idx >= 1 -- lower bound")
+            .only_if("idx <= 2")
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let mut ids = collect_ids(&batches);
+        ids.sort();
+        assert_eq!(ids, vec![1, 2]);
+
+        let batches = table
+            .query()
+            .only_if("idx >= 2")
+            .only_if("idx <= 3 -- upper bound")
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let mut ids = collect_ids(&batches);
+        ids.sort();
+        assert_eq!(ids, vec![2, 3]);
+
+        // An unterminated `--` in lhs must not comment out `) AND (<line1>` in a multiline rhs
+        // and silently turn the conjunction into a disjunction across tenants.
+        let batches = table
+            .query()
+            .only_if("tenant = 'a' -- tenant guard")
+            .only_if("status = 'ok'\nOR role = 'admin'")
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let mut ids = collect_ids(&batches);
+        ids.sort();
+        assert_eq!(ids, vec![1, 2]);
+
+        // Mixed SQL + Expr filters with `--` comments also remain valid.
+        let batches = table
+            .query()
+            .only_if("idx = 1 -- filter")
+            .only_if_expr(col("tenant").eq(lit("a")))
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_ids(&batches), vec![1]);
+
+        let batches = table
+            .query()
+            .only_if_expr(col("tenant").eq(lit("a")))
+            .only_if("idx = 2 -- filter")
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_ids(&batches), vec![2]);
     }
 
     #[tokio::test]
