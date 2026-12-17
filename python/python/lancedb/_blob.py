@@ -726,6 +726,10 @@ def _normalize_blob_row_ids(
                 "_rowid when using a blob descriptor column"
             )
         values = row_ids.to_pylist()
+        if row_ids.null_count == 0 and pa.types.is_unsigned_integer(row_ids.type):
+            # Unsigned values without nulls are already non-negative Python
+            # ints, so the per-value checks below cannot reject or change them.
+            return _BlobRowIdSelection(values, None, None)
     else:
         values = list(row_ids)
 
