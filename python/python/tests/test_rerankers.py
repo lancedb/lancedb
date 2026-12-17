@@ -2661,6 +2661,13 @@ def test_chained_rerankers_with_duplicate_relevance_score(mocker):
     assert stage2["_rowid"].to_pylist() == [20, 10, 30]
     assert stage2.column_names.count("_relevance_score") == 2
 
+    stage3 = RRFReranker(return_score="all").rerank_vector("q", stage2)
+    assert stage3.column_names.count("_relevance_score") == 1
+    assert stage3["_rowid"].to_pylist() == [20, 10, 30]
+    assert stage3["_relevance_score"].to_pylist() == pytest.approx(
+        [1 / 61, 1 / 62, 1 / 63]
+    )
+
     # Empty-leg LinearCombinationReranker with a pre-existing `_relevance_score`.
     empty_fts = pa.table(
         {
