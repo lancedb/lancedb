@@ -190,6 +190,21 @@ def test_value_to_sql_string(tmp_path):
 @pytest.mark.parametrize(
     "value, expected",
     [
+        (bytearray(), "X''"),
+        (bytearray(b"\x00\x80\xff"), "X'0080ff'"),
+        (memoryview(b"\x00\x80\xff"), "X'0080ff'"),
+        (memoryview(bytearray(b"x\x00\x80\xffy"))[1:4], "X'0080ff'"),
+        (memoryview(bytearray(b"\x00x\x80y\xff"))[::2], "X'0080ff'"),
+        (memoryview(bytearray(b"\x00\x01\x80\xff")).cast("H"), "X'000180ff'"),
+    ],
+)
+def test_value_to_sql_bytes_like(value, expected):
+    assert value_to_sql(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
         ("9.99", "'9.99'"),
         ("-9.99", "'-9.99'"),
         ("0", "'0'"),
