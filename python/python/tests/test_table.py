@@ -9002,6 +9002,77 @@ async def test_async_search_runs_embedding_on_dedicated_executor(
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query_type", ["auto", "vector"])
+async def test_async_search_parses_embedding_functions_off_loop(
+    mem_db_async: AsyncConnection,
+    monkeypatch: pytest.MonkeyPatch,
+    query_type: str,
+):
+    from lancedb.embeddings import TextEmbeddingFunction
+    from lancedb.embeddings import registry as registry_module
+
+    registry = EmbeddingFunctionRegistry.get_instance()
+    monkeypatch.setattr(registry, "_functions", dict(registry._functions))
+    monkeypatch.setattr(registry, "_trusted_configs", set(registry._trusted_configs))
+    monkeypatch.setattr(
+        registry_module, "_inspectors", dict(registry_module._inspectors)
+    )
+
+    init_threads: List[tuple[int, str]] = []
+    fail_init = False
+
+    @registry.register("recording-async-search-init")
+    class RecordingEmbeddingFunction(TextEmbeddingFunction):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            init_threads.append(
+                (threading.get_ident(), threading.current_thread().name)
+            )
+            if fail_init:
+                raise RuntimeError("boom during embedding init")
+
+        def generate_embeddings(self, texts):
+            return [[0.5, 0.5] for _ in texts]
+
+        def ndims(self):
+            return 2
+
+    func = RecordingEmbeddingFunction.create()
+
+    class Schema(LanceModel):
+        text: str = func.SourceField()
+        vector: Vector(func.ndims()) = func.VectorField()
+
+    table = await mem_db_async.create_table(
+        f"embed_parse_executor_{query_type}", schema=Schema
+    )
+    await table.add([{"text": "hello world"}])
+
+    init_threads.clear()
+    loop_ident = threading.get_ident()
+
+    rows = (
+        await (await table.search("a query string", query_type=query_type))
+        .limit(1)
+        .to_list()
+    )
+    assert len(rows) == 1
+    assert rows[0]["text"] == "hello world"
+    assert len(init_threads) == 1
+    ident, name = init_threads[0]
+    assert ident != loop_ident
+    assert name.startswith("lancedb-embedding")
+
+    init_threads.clear()
+    fail_init = True
+    with pytest.raises(RuntimeError, match="boom during embedding init"):
+        await table.search("a query string", query_type=query_type)
+    assert len(init_threads) == 1
+    assert init_threads[0][0] != loop_ident
+    assert init_threads[0][1].startswith("lancedb-embedding")
+
+
 @pytest.mark.experimental_functions
 @pytest.mark.parametrize("batch_size", [None, 8])
 def test_computed_column_declare_and_refresh(tmp_path, batch_size):
