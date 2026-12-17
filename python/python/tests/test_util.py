@@ -1474,7 +1474,10 @@ def test_append_rejects_blob_layout_change_in_reordered_batch(tmp_path):
     version = table.version
 
     with pytest.raises((ValueError, RuntimeError), match="different field types"):
-        table.add(iter([first, second.select(["image", "id"])]))
+        table.add(
+            iter([first, second.select(["image", "id"])]),
+            allow_external_blob_outside_bases=True,
+        )
 
     assert table.version == version
     assert table.count_rows() == 0
