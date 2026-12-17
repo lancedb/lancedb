@@ -4811,6 +4811,8 @@ class Table(ABC):
         # Note: this is potentially a lot of memory copy if we're operating on large
         # batches :(
         num_offsets = len(offsets)
+        if num_offsets == 0:
+            return self.schema.empty_table()
         indices = list(range(num_offsets))
         permutation = sorted(indices, key=lambda idx: offsets[idx])
         permutation_inv = [0] * num_offsets
@@ -9293,6 +9295,8 @@ class LanceTable(Table):
         return LOOP.run(self._table.update_field_metadata(*updates))
 
     def drop_columns(self, columns: Iterable[str]) -> DropColumnsResult:
+        if not isinstance(columns, str):
+            columns = list(columns)
         return LOOP.run(self._table.drop_columns(columns))
 
     def set_unenforced_primary_key(self, columns: Union[str, Iterable[str]]) -> None:
@@ -12931,6 +12935,8 @@ class AsyncTable:
         columns : Iterable[str]
             The names of the columns to drop.
         """
+        if not isinstance(columns, str):
+            columns = list(columns)
         return await self._inner.drop_columns(columns)
 
     async def version(self) -> int:

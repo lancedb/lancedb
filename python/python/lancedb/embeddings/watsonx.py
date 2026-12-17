@@ -48,7 +48,7 @@ def _non_blank(val: Optional[str]) -> Optional[str]:
     return val if isinstance(val, str) and val.strip() else None
 
 
-@register("watsonx")
+@register("watsonx", safe_to_restore=True)
 class WatsonxEmbeddings(TextEmbeddingFunction):
     """
     An embedding function that uses the IBM watsonx.ai Embeddings API.

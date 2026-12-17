@@ -6,12 +6,10 @@
 use crate::blob::{BlobDescriptor, BlobFile};
 use arrow_array::{LargeBinaryArray, RecordBatch, RecordBatchReader};
 use arrow_schema::{Schema, SchemaRef};
-use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use datafusion_execution::TaskContext;
 use datafusion_expr::Expr;
 use datafusion_physical_plan::ExecutionPlan;
-use datafusion_physical_plan::display::DisplayableExecutionPlan;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 pub use lance::dataset::ColumnAlteration;
@@ -45,12 +43,11 @@ use lance_namespace::models::DescribeTableRequest;
 use lance_table::format::{BasePath, Manifest};
 use lance_table::io::commit::ManifestNamingScheme;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
-use serde::{Deserialize, Serialize};
 pub type TableOverrides = serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::format;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::connection::{LayeredStorageOptionsProvider, NamespaceClientPushdownOperation};
 
@@ -60,7 +57,7 @@ use crate::data::scannable::{PeekedScannable, Scannable, estimate_write_partitio
 use crate::database::Database;
 use crate::database::read_freshness::TableFreshness;
 use crate::docs::DocLink;
-use crate::embeddings::{EmbeddingDefinition, EmbeddingRegistry, MemoryRegistry};
+use crate::embeddings::{EmbeddingRegistry, MemoryRegistry};
 use crate::error::{Error, Result};
 use crate::function::FunctionErrorsRequest;
 use crate::index::IndexStatistics;
@@ -79,12 +76,14 @@ use self::merge::MergeInsertBuilder;
 
 pub mod add_columns;
 mod add_data;
+mod base;
 pub mod checkpoint;
 pub mod cherry_pick;
 pub mod computed_columns;
 mod create_index;
 pub mod datafusion;
 pub(crate) mod dataset;
+mod definition;
 pub mod delete;
 pub mod delta;
 pub mod freshness;
@@ -104,6 +103,7 @@ pub(crate) mod primary_key;
 pub mod query;
 pub(crate) mod read_params;
 pub mod refresh;
+mod rte;
 pub mod rte_stats;
 pub mod schema_evolution;
 mod tags;
@@ -115,6 +115,7 @@ pub use add_columns::AddColumnsBuilder;
 #[cfg(feature = "remote")]
 pub(crate) use add_data::PreprocessingOutput;
 pub use add_data::{AddDataBuilder, AddDataMode, AddResult, NaNVectorBehavior};
+pub use base::BaseTable;
 pub use cherry_pick::{
     BranchDiff, CherryPickError, CherryPickErrorCode, CherryPickPreview, CherryPickResult,
     CherryPickStatus, ColumnChange, ColumnSummary, IndexSummary, RowCountSummary,
@@ -123,6 +124,7 @@ pub use chrono::Duration;
 pub use computed_columns::{
     ComputedColumn, ComputedColumnKind, computed_column_from_field, computed_columns,
 };
+pub use definition::{ColumnDefinition, ColumnKind, TableDefinition};
 pub use delete::DeleteResult;
 pub use delta::{DeltaRef, TableDelta};
 pub use function_column_status::{
@@ -141,6 +143,7 @@ pub use refresh::{
     FunctionRefreshPlanningConfig, FunctionRefreshPodResources, FunctionWorkerResourceBudget,
     RefreshColumnOptions, RefreshColumnResult,
 };
+pub use rte::RTEWriteSpec;
 pub use rte_stats::{MemtableStats, RTEStats, SsTableStats, TableShardStats};
 pub use schema_evolution::{
     AddColumnsResult, AlterColumnsResult, DropColumnsResult, FieldMetadataUpdate,
@@ -199,79 +202,6 @@ pub(crate) fn map_namespace_lance_error(err: lance::Error, table_name: &str) -> 
             message: format!("Namespace error: {}", source),
         },
         other => other.into(),
-    }
-}
-
-/// Defines the type of column
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum ColumnKind {
-    /// Columns populated by data from the user (this is the most common case)
-    Physical,
-    /// Columns populated by applying an embedding function to the input
-    Embedding(EmbeddingDefinition),
-}
-
-/// Defines a column in a table
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ColumnDefinition {
-    /// The source of the column data
-    pub kind: ColumnKind,
-}
-
-#[derive(Debug, Clone)]
-pub struct TableDefinition {
-    pub column_definitions: Vec<ColumnDefinition>,
-    pub schema: SchemaRef,
-}
-
-impl TableDefinition {
-    pub fn new(schema: SchemaRef, column_definitions: Vec<ColumnDefinition>) -> Self {
-        Self {
-            column_definitions,
-            schema,
-        }
-    }
-
-    pub fn new_from_schema(schema: SchemaRef) -> Self {
-        let column_definitions = schema
-            .fields()
-            .iter()
-            .map(|_| ColumnDefinition {
-                kind: ColumnKind::Physical,
-            })
-            .collect();
-        Self::new(schema, column_definitions)
-    }
-
-    pub fn try_from_rich_schema(schema: SchemaRef) -> Result<Self> {
-        let column_definitions = schema.metadata.get("lancedb::column_definitions");
-        if let Some(column_definitions) = column_definitions {
-            let column_definitions: Vec<ColumnDefinition> =
-                serde_json::from_str(column_definitions).map_err(|e| Error::Runtime {
-                    message: format!("Failed to deserialize column definitions: {}", e),
-                })?;
-            Ok(Self::new(schema, column_definitions))
-        } else {
-            let column_definitions = schema
-                .fields()
-                .iter()
-                .map(|_| ColumnDefinition {
-                    kind: ColumnKind::Physical,
-                })
-                .collect();
-            Ok(Self::new(schema, column_definitions))
-        }
-    }
-
-    pub fn into_rich_schema(self) -> SchemaRef {
-        // We have full control over the structure of column definitions.  This should
-        // not fail, except for a bug
-        let lancedb_metadata = serde_json::to_string(&self.column_definitions).unwrap();
-        let mut schema_with_metadata = (*self.schema).clone();
-        schema_with_metadata
-            .metadata
-            .insert("lancedb::column_definitions".to_string(), lancedb_metadata);
-        Arc::new(schema_with_metadata)
     }
 }
 
@@ -351,203 +281,6 @@ impl<'a> From<&'a Expr> for Predicate<'a> {
 
 pub use self::merge::MergeResult;
 
-/// Specification enabling the realtime engine (RTE), which routes
-/// `merge_insert` through Lance's MemWAL LSM-style write path.
-///
-/// Construct via [`RTEWriteSpec::bucket`], [`RTEWriteSpec::identity`], or
-/// [`RTEWriteSpec::unsharded`], then optionally chain
-/// [`RTEWriteSpec::with_maintained_indexes`] (indexes the RTE keeps up to
-/// date) and [`RTEWriteSpec::with_writer_config_defaults`] (default
-/// `ShardWriter` configuration recorded in the MemWAL index).
-///
-/// A fresh spec maintains every index on the table, including ones created
-/// after it is installed.
-///
-/// Install a spec with [`Table::enable_rte`] and remove it with
-/// [`Table::disable_rte`]. The actual `merge_insert` dispatch
-/// onto the RTE writer is a follow-up.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RTEWriteSpec {
-    /// Hash-bucket sharding by a scalar column.
-    ///
-    /// `column` must be a non-nested column with a supported scalar type.
-    /// `num_buckets` must be in `[1, 1024]`.
-    /// Iceberg-compatible Murmur3-x86-32 (seed 0) is used so each row's
-    /// `bucket(column, num_buckets)` value is stable across processes.
-    Bucket {
-        column: String,
-        num_buckets: u32,
-        /// Indexes the RTE maintains in-memory as rows are appended.
-        ///
-        /// `None` means every index the table has, including ones created
-        /// later. `Some([])` maintains nothing.
-        maintained_indexes: Option<Vec<String>>,
-        /// Default `ShardWriter` configuration recorded in the MemWAL index.
-        writer_config_defaults: HashMap<String, String>,
-    },
-    /// Identity sharding — shard by the raw value of `column`.
-    ///
-    /// Use this when the data is already partitioned by `column`; each
-    /// distinct value of `column` becomes its own shard.
-    Identity {
-        column: String,
-        /// Indexes the RTE maintains in-memory as rows are appended.
-        ///
-        /// `None` means every index the table has, including ones created
-        /// later. `Some([])` maintains nothing.
-        maintained_indexes: Option<Vec<String>>,
-        /// Default `ShardWriter` configuration recorded in the MemWAL index.
-        writer_config_defaults: HashMap<String, String>,
-    },
-    /// No sharding — every `merge_insert` call writes to a single RTE shard.
-    Unsharded {
-        /// Indexes the RTE maintains in-memory as rows are appended.
-        ///
-        /// `None` means every index the table has, including ones created
-        /// later. `Some([])` maintains nothing.
-        maintained_indexes: Option<Vec<String>>,
-        /// Default `ShardWriter` configuration recorded in the MemWAL index.
-        writer_config_defaults: HashMap<String, String>,
-    },
-}
-
-impl RTEWriteSpec {
-    /// Construct a hash-bucket sharding spec maintaining every index on the table.
-    pub fn bucket(column: impl Into<String>, num_buckets: u32) -> Self {
-        Self::Bucket {
-            column: column.into(),
-            num_buckets,
-            maintained_indexes: None,
-            writer_config_defaults: HashMap::new(),
-        }
-    }
-
-    /// Construct an identity-sharding spec (shard by the raw value of
-    /// `column`) maintaining every index on the table.
-    ///
-    /// `column` must be a deterministic function of the unenforced primary
-    /// key: every row with a given primary key must always produce the same
-    /// `column` value. RTE dedups upserts by primary key but tracks
-    /// SSTables per shard, so if the same key is written with two
-    /// different `column` values its versions land in different shards and a
-    /// stale value can win. Typically `column` is the primary key itself, or
-    /// a stable attribute of it (e.g. a tenant id).
-    pub fn identity(column: impl Into<String>) -> Self {
-        Self::Identity {
-            column: column.into(),
-            maintained_indexes: None,
-            writer_config_defaults: HashMap::new(),
-        }
-    }
-
-    /// Construct an unsharded spec maintaining every index on the table.
-    pub fn unsharded() -> Self {
-        Self::Unsharded {
-            maintained_indexes: None,
-            writer_config_defaults: HashMap::new(),
-        }
-    }
-
-    /// Set which indexes the RTE maintains.
-    ///
-    /// `None` (the default) is every index on the table, re-read as the table
-    /// changes, so an index created later is maintained too; one of a kind the
-    /// RTE cannot mirror is skipped rather than failing the table. A list is
-    /// verbatim: each name must already exist and be maintainable, and an empty
-    /// list maintains nothing. The maintainable kinds are Lance's built-ins plus
-    /// any added with [`NativeTable::set_mem_index_registry`].
-    ///
-    /// ```
-    /// # use lancedb::table::RTEWriteSpec;
-    /// // Every index the table has, now and later:
-    /// RTEWriteSpec::unsharded().with_maintained_indexes(None);
-    /// // Exactly these:
-    /// RTEWriteSpec::unsharded().with_maintained_indexes(vec!["id_idx".to_string()]);
-    /// // None at all:
-    /// RTEWriteSpec::unsharded().with_maintained_indexes(Vec::new());
-    /// ```
-    pub fn with_maintained_indexes(mut self, indexes: impl Into<Option<Vec<String>>>) -> Self {
-        let indexes = indexes.into();
-        match &mut self {
-            Self::Bucket {
-                maintained_indexes, ..
-            }
-            | Self::Identity {
-                maintained_indexes, ..
-            }
-            | Self::Unsharded {
-                maintained_indexes, ..
-            } => *maintained_indexes = indexes,
-        }
-        self
-    }
-
-    /// Replace the default `ShardWriter` configuration recorded in the RTE
-    /// index, so every writer starts from the same defaults. Keys are
-    /// `ShardWriter` config field names (`Duration` knobs use a `_ms` suffix);
-    /// values are their string encodings.
-    pub fn with_writer_config_defaults<I, K, V>(mut self, defaults: I) -> Self
-    where
-        I: IntoIterator<Item = (K, V)>,
-        K: Into<String>,
-        V: Into<String>,
-    {
-        let m: HashMap<String, String> = defaults
-            .into_iter()
-            .map(|(k, v)| (k.into(), v.into()))
-            .collect();
-        match &mut self {
-            Self::Bucket {
-                writer_config_defaults,
-                ..
-            }
-            | Self::Identity {
-                writer_config_defaults,
-                ..
-            }
-            | Self::Unsharded {
-                writer_config_defaults,
-                ..
-            } => *writer_config_defaults = m,
-        }
-        self
-    }
-
-    /// Borrow the list of index names this spec asks RTE to maintain, or
-    /// `None` when it asks for every index on the table.
-    pub fn maintained_indexes(&self) -> Option<&[String]> {
-        match self {
-            Self::Bucket {
-                maintained_indexes, ..
-            }
-            | Self::Identity {
-                maintained_indexes, ..
-            }
-            | Self::Unsharded {
-                maintained_indexes, ..
-            } => maintained_indexes.as_deref(),
-        }
-    }
-
-    /// Borrow the default `ShardWriter` configuration recorded by this spec.
-    pub fn writer_config_defaults(&self) -> &HashMap<String, String> {
-        match self {
-            Self::Bucket {
-                writer_config_defaults,
-                ..
-            }
-            | Self::Identity {
-                writer_config_defaults,
-                ..
-            }
-            | Self::Unsharded {
-                writer_config_defaults,
-                ..
-            } => writer_config_defaults,
-        }
-    }
-}
-
 fn version_as_of(versions: Vec<Version>, timestamp: DateTime<Utc>) -> Result<u64> {
     versions
         .into_iter()
@@ -557,832 +290,6 @@ fn version_as_of(versions: Vec<Version>, timestamp: DateTime<Utc>) -> Result<u64
         .ok_or_else(|| Error::InvalidInput {
             message: format!("No table version is available at or before {timestamp}"),
         })
-}
-
-/// A trait for anything "table-like".  This is used for both native tables (which target
-/// Lance datasets) and remote tables (which target LanceDB Enterprise)
-///
-/// This trait is still EXPERIMENTAL and subject to change in the future
-#[async_trait]
-pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
-    /// Get a reference to std::any::Any
-    fn as_any(&self) -> &dyn std::any::Any;
-    /// Get the name of the table.
-    fn name(&self) -> &str;
-    /// Get the namespace of the table.
-    fn namespace(&self) -> &[String];
-    /// Get the id of the table
-    ///
-    /// This is the namespace of the table concatenated with the name
-    /// separated by $
-    fn id(&self) -> &str;
-    /// Get the arrow [Schema] of the table.
-    async fn schema(&self) -> Result<SchemaRef>;
-    /// Read this table's materialized-view definition.
-    #[doc(hidden)]
-    async fn materialized_view_info(
-        &self,
-    ) -> Result<crate::materialized_view::MaterializedViewInfo> {
-        let schema = self.schema().await?;
-        crate::materialized_view::materialized_view_info_from_metadata(
-            self.name(),
-            schema.metadata(),
-        )
-    }
-    /// Submit a materialized-view refresh.
-    #[doc(hidden)]
-    async fn refresh_materialized_view_async(
-        &self,
-        _source_version: Option<u64>,
-        _full: bool,
-    ) -> Result<Job<crate::materialized_view::RefreshMaterializedViewResult>> {
-        Err(Error::NotSupported {
-            message: DocLink::MaterializedViews
-                .append_to("remote materialized-view refresh is not supported on this table type"),
-        })
-    }
-    /// Submit an Enterprise refresh with aggregate resource caps and GPU placement.
-    #[doc(hidden)]
-    async fn refresh_materialized_view_async_with_options(
-        &self,
-        source_version: Option<u64>,
-        full: bool,
-        options: crate::materialized_view::RefreshMaterializedViewOptions,
-    ) -> Result<Job<crate::materialized_view::RefreshMaterializedViewResult>> {
-        options.validate()?;
-        if !options.is_empty() {
-            return Err(Error::NotSupported {
-                message:
-                    "this table cannot enforce materialized-view resource budgets or GPU placement"
-                        .into(),
-            });
-        }
-        self.refresh_materialized_view_async(source_version, full)
-            .await
-    }
-    /// Create a read-only handle pinned to the table's current active revision.
-    ///
-    /// The returned handle is independent from later refreshes or checkouts on
-    /// this handle.  This is used by bindings that must prepare client-side
-    /// query state from the same revision that the query will execute against.
-    #[doc(hidden)]
-    async fn query_snapshot(&self) -> Result<Arc<dyn BaseTable>>;
-    /// Count the number of rows in this table.
-    async fn count_rows(&self, filter: Option<Filter>) -> Result<usize>;
-    /// Create a physical plan for the query.
-    async fn create_plan(
-        &self,
-        query: &AnyQuery,
-        options: QueryExecutionOptions,
-    ) -> Result<Arc<dyn ExecutionPlan>>;
-    /// Execute a query and return the results as a stream of RecordBatches.
-    async fn query(
-        &self,
-        query: &AnyQuery,
-        options: QueryExecutionOptions,
-    ) -> Result<DatasetRecordBatchStream>;
-    /// Execute a query and publish final metadata (including cursor pagination
-    /// tokens and optional `total_hits`) at clean stream EOF.
-    #[doc(hidden)]
-    async fn query_with_metadata(
-        &self,
-        query: &AnyQuery,
-        options: QueryExecutionOptions,
-        fields: crate::query::MetadataRequest,
-    ) -> Result<crate::query::QueryResult> {
-        if query.base().pagination.is_some() {
-            return Err(Error::pagination_unsupported(
-                "this table does not support cursor pagination",
-            ));
-        }
-        if fields.total_hits != crate::query::TrackTotalHits::Off {
-            return Err(Error::metadata_unsupported(
-                "this table does not support total_hits",
-            ));
-        }
-        Ok(crate::query::QueryResult::from_batches(
-            self.query(query, options).await?.into(),
-        ))
-    }
-    /// Resolve the output schema of a cursor-paginated query against the snapshot
-    /// pinned by its page token (or current snapshot on page 1) without executing
-    /// an unpaginated scan.
-    #[doc(hidden)]
-    async fn paginated_output_schema(
-        &self,
-        query: &AnyQuery,
-        options: QueryExecutionOptions,
-    ) -> Result<SchemaRef> {
-        options.validate_scan_memory_bounds()?;
-        options.reject_scan_memory_bounds_for(
-            "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
-        )?;
-        let _ = crate::query::validate_pagination_request(query)?;
-        Err(Error::pagination_unsupported(
-            "output_schema() is not supported for cursor-paginated queries on this table; \
-            inspect page.schema from execute_page() or result.schema() from execute_with_metadata()",
-        ))
-    }
-    /// Explain the plan for a query.
-    async fn explain_plan(&self, query: &AnyQuery, verbose: bool) -> Result<String> {
-        self.explain_plan_with_options(query, verbose, Default::default())
-            .await
-    }
-    /// Explain the plan for a query using the given execution options.
-    async fn explain_plan_with_options(
-        &self,
-        query: &AnyQuery,
-        verbose: bool,
-        options: QueryExecutionOptions,
-    ) -> Result<String> {
-        let plan = self.create_plan(query, options).await?;
-        let display = DisplayableExecutionPlan::new(plan.as_ref());
-
-        Ok(format!("{}", display.indent(verbose)))
-    }
-    async fn analyze_plan(
-        &self,
-        query: &AnyQuery,
-        options: QueryExecutionOptions,
-    ) -> Result<String>;
-    /// Whether [`BaseTable::analyze_plan`] is provided by a remote service.
-    ///
-    /// Client-side query wrappers use this to preserve backend metrics and
-    /// distributed-analysis options instead of replacing them with a local plan.
-    #[doc(hidden)]
-    fn analyze_plan_is_remote(&self) -> bool {
-        false
-    }
-
-    /// Add new records to the table.
-    async fn add(&self, add: AddDataBuilder) -> Result<AddResult>;
-    #[doc(hidden)]
-    async fn begin_staged_write(&self, _mode: AddDataMode) -> Result<StagedWriteId> {
-        Err(staged_write::unsupported())
-    }
-    #[doc(hidden)]
-    async fn open_staged_write(&self, _id: &StagedWriteId) -> Result<()> {
-        Err(staged_write::unsupported())
-    }
-    #[doc(hidden)]
-    async fn staged_write_schema(&self, _id: &StagedWriteId) -> Result<SchemaRef> {
-        Err(staged_write::unsupported())
-    }
-    #[doc(hidden)]
-    async fn stage_add(
-        &self,
-        _id: &StagedWriteId,
-        _add: AddDataBuilder,
-        _key: uuid::Uuid,
-    ) -> Result<()> {
-        Err(staged_write::unsupported())
-    }
-    #[doc(hidden)]
-    async fn commit_staged_write(&self, _id: &StagedWriteId) -> Result<AddResult> {
-        Err(staged_write::unsupported())
-    }
-    #[doc(hidden)]
-    async fn abort_staged_write(&self, _id: &StagedWriteId) -> Result<()> {
-        Err(staged_write::unsupported())
-    }
-    /// Delete rows from the table matching the given [`Predicate`].
-    async fn delete(&self, predicate: Predicate<'_>) -> Result<DeleteResult>;
-    /// Update rows in the table.
-    async fn update(&self, update: UpdateBuilder) -> Result<UpdateResult>;
-    /// Create an index on the provided column(s).
-    async fn create_index(&self, index: IndexBuilder) -> Result<()>;
-
-    /// Starts index creation, returning a handle to the resulting job.
-    async fn create_index_async(&self, index: IndexBuilder) -> Result<Job>;
-    /// List the indices on the table.
-    async fn list_indices(&self) -> Result<Vec<IndexConfig>>;
-    /// Drop an index from the table.
-    async fn drop_index(&self, name: &str) -> Result<()>;
-    /// Prewarm an index in the table.
-    async fn prewarm_index(&self, name: &str) -> Result<()>;
-    /// Prewarm data for the table.
-    ///
-    /// Currently only supported in LanceDB Enterprise.
-    /// If `columns` is `None`, all columns are prewarmed.
-    async fn prewarm_data(&self, columns: Option<Vec<String>>) -> Result<()>;
-
-    /// Submit a data-cache prewarm and return its durable job handle.
-    async fn prewarm_data_async(
-        &self,
-        _options: PrewarmDataOptions,
-    ) -> Result<Job<PrewarmDataResult>> {
-        Err(Error::NotSupported {
-            message: "data prewarm jobs are only supported on remote tables".into(),
-        })
-    }
-    /// Preview data-cache prewarm without submitting a warming job.
-    async fn explain_prewarm_data(&self, _options: PrewarmDataOptions) -> Result<PrewarmDataPlan> {
-        Err(Error::NotSupported {
-            message: "data prewarm previews are only supported on remote tables".into(),
-        })
-    }
-
-    /// Get statistics about the index.
-    async fn index_stats(&self, index_name: &str) -> Result<Option<IndexStatistics>>;
-    /// Merge insert new records into the table.
-    async fn merge_insert(
-        &self,
-        params: MergeInsertBuilder,
-        new_data: Box<dyn Scannable>,
-    ) -> Result<MergeResult>;
-    /// Set the unenforced primary key for the table to a single column.
-    ///
-    /// "Unenforced" means LanceDB does not check uniqueness on writes; the
-    /// column is recorded in the schema as the primary key for use by
-    /// features such as `merge_insert`. Only single-column primary keys are
-    /// supported, and the key cannot be changed once set.
-    ///
-    /// The default implementation returns `NotSupported`; table types
-    /// backed by a Lance dataset override it.
-    async fn set_unenforced_primary_key(&self, _columns: &[&str]) -> Result<()> {
-        Err(Error::NotSupported {
-            message: "set_unenforced_primary_key is not supported on this table type".into(),
-        })
-    }
-    /// Install an [`RTEWriteSpec`] on this table.
-    ///
-    /// The spec selects Lance's MemWAL LSM-style write path for future
-    /// `merge_insert` calls.
-    ///
-    /// The default implementation returns `NotSupported`. Implementations
-    /// that support the RTE write path must override this.
-    async fn enable_rte(&self, _spec: RTEWriteSpec) -> Result<()> {
-        Err(Error::NotSupported {
-            message: "enable_rte is not supported on this table type".into(),
-        })
-    }
-    /// Remove the [`RTEWriteSpec`] from this table.
-    ///
-    /// This is a no-op if no spec is currently set.
-    ///
-    /// The default implementation returns `NotSupported`. Implementations
-    /// that support the RTE write path must override this.
-    async fn disable_rte(&self) -> Result<()> {
-        Err(Error::NotSupported {
-            message: "disable_rte is not supported on this table type".into(),
-        })
-    }
-    /// Read the [`RTEWriteSpec`] currently installed on this table, returning
-    /// `None` when the RTE write path is not enabled.
-    ///
-    /// The default implementation returns `NotSupported`. Implementations that
-    /// support the RTE write path must override this.
-    async fn get_rte_spec(&self) -> Result<Option<RTEWriteSpec>> {
-        Err(Error::NotSupported {
-            message: "get_rte_spec is not supported on this table type".into(),
-        })
-    }
-    /// Read Enterprise table overrides.
-    ///
-    /// The default implementation returns `NotSupported`; Enterprise remote
-    /// tables override it.
-    async fn get_table_overrides(&self) -> Result<TableOverrides> {
-        Err(Error::NotSupported {
-            message: "get_table_overrides is supported only on remote Enterprise tables".into(),
-        })
-    }
-    /// Merge Enterprise table overrides into the currently stored object.
-    ///
-    /// The default implementation returns `NotSupported`; Enterprise remote
-    /// tables override it.
-    async fn update_table_overrides(&self, _overrides: TableOverrides) -> Result<TableOverrides> {
-        Err(Error::NotSupported {
-            message: "update_table_overrides is supported only on remote Enterprise tables".into(),
-        })
-    }
-    /// Clear Enterprise table overrides.
-    ///
-    /// The default implementation returns `NotSupported`; Enterprise remote
-    /// tables override it.
-    async fn reset_table_overrides(&self) -> Result<TableOverrides> {
-        Err(Error::NotSupported {
-            message: "reset_table_overrides is supported only on remote Enterprise tables".into(),
-        })
-    }
-
-    /// Whether a hybrid query on this table has already been told it cannot
-    /// join its legs on `_rowid`.
-    ///
-    /// WAL-PK-FUSION: delete this and `note_hybrid_pk_fusion`.
-    ///
-    /// Learned, never probed: hybrid optimistically asks for `_rowid` and only
-    /// an RTE table refuses, so paying a round trip up front would tax every
-    /// table to discover something almost none of them need. Synchronous and
-    /// free by construction — an implementation may only answer from what a
-    /// previous query already learned.
-    ///
-    /// The default is `false`, which keeps a table type that never refuses on
-    /// the `_rowid` path forever.
-    fn hybrid_pk_fusion_learned(&self) -> bool {
-        false
-    }
-
-    /// Record that this table refused `_rowid`, so later hybrid queries skip
-    /// straight to the primary-key fusion instead of paying the refusal again.
-    ///
-    /// Implementations should expire this the way they expire other table
-    /// metadata: a spec can be removed, after which `_rowid` works again and
-    /// the only cost of being late to notice is a base-only read that is still
-    /// correct.
-    fn note_hybrid_pk_fusion(&self) {}
-
-    /// Freeze every table shard's active memtable into an SSTable.
-    ///
-    /// The default implementation returns `NotSupported`.
-    async fn flush_rte(&self) -> Result<()> {
-        Err(Error::NotSupported {
-            message: "flush_rte is not supported on this table type".into(),
-        })
-    }
-    /// Trigger a background SSTable compaction pass per table shard.
-    ///
-    /// The default implementation returns `NotSupported`.
-    async fn compact_rte(&self) -> Result<()> {
-        Err(Error::NotSupported {
-            message: "compact_rte is not supported on this table type".into(),
-        })
-    }
-    /// Read live RTE state, or `None` when the RTE write path is not
-    /// enabled for this table.
-    ///
-    /// The default implementation returns `NotSupported`.
-    async fn get_rte_stats(&self, _include_sstable_rows: bool) -> Result<Option<RTEStats>> {
-        Err(Error::NotSupported {
-            message: "get_rte_stats is not supported on this table type".into(),
-        })
-    }
-    /// Drain and close any cached RTE shard writers for this table.
-    ///
-    /// The default implementation is a no-op; table types that maintain
-    /// RTE shard writers override it.
-    async fn close_rte_writers(&self) -> Result<()> {
-        Ok(())
-    }
-    /// Names of the blob v1 and v2 columns in this table, in declaration order.
-    async fn blob_columns(&self) -> Result<Vec<String>> {
-        Err(Error::NotSupported {
-            message: "blob_columns is not supported on this table type".into(),
-        })
-    }
-    /// Register additional storage bases for this table.
-    async fn add_bases(&self, _bases: Vec<BasePath>) -> Result<()> {
-        Err(Error::NotSupported {
-            message: "Registering table bases is only supported in LanceDB Embedded".into(),
-        })
-    }
-
-    /// List registered storage bases for the current checkout.
-    async fn list_bases(&self) -> Result<Vec<BasePath>> {
-        Err(Error::NotSupported {
-            message: "Listing table bases is only supported in LanceDB Embedded".into(),
-        })
-    }
-
-    /// Bind a remote payload reader to an identity from its producing query.
-    async fn query_snapshot_with_identity(
-        &self,
-        _version: u64,
-        _identity: &str,
-    ) -> Result<Arc<dyn BaseTable>> {
-        Err(Error::NotSupported {
-            message: "query snapshot identities are not supported on this table type".into(),
-        })
-    }
-    /// Materialize blob bytes for the given row ids. See [`Table::fetch_blobs`].
-    async fn fetch_blobs(&self, _column: &str, _row_ids: &[u64]) -> Result<LargeBinaryArray> {
-        Err(Error::NotSupported {
-            message: "fetch_blobs is not supported on this table type".into(),
-        })
-    }
-    /// Materialize blob-local ranges. See [`Table::fetch_blob_ranges`].
-    async fn fetch_blob_ranges(
-        &self,
-        _column: &str,
-        _requests: &[BlobRangeRequest],
-    ) -> Result<LargeBinaryArray> {
-        Err(Error::NotSupported {
-            message: "fetch_blob_ranges is not supported on this table type".into(),
-        })
-    }
-    /// Open lazy blob handles for the given row ids. See [`Table::fetch_blob_files`].
-    async fn fetch_blob_files(
-        &self,
-        _column: &str,
-        _row_ids: &[u64],
-    ) -> Result<Vec<Option<BlobFile>>> {
-        Err(Error::NotSupported {
-            message: "fetch_blob_files is not supported on this table type".into(),
-        })
-    }
-    /// Open lazy blob handles by row offset. See [`Table::take_blob_files`].
-    async fn take_blob_files(
-        &self,
-        _column: &str,
-        _offsets: &[u64],
-    ) -> Result<Vec<Option<BlobFile>>> {
-        Err(Error::NotSupported {
-            message: "take_blob_files is not supported on this table type".into(),
-        })
-    }
-    /// Open a descriptor at its pinned source version. See [`Table::open_blob_file`].
-    async fn open_blob_file(&self, _descriptor: &BlobDescriptor) -> Result<BlobFile> {
-        Err(Error::NotSupported {
-            message: "open_blob_file is not supported on this table type".into(),
-        })
-    }
-    /// Gets the table tag manager.
-    async fn tags(&self) -> Result<Box<dyn Tags + '_>>;
-    /// Optimize the dataset.
-    async fn optimize(&self, action: OptimizeAction) -> Result<OptimizeStats>;
-    /// Submit Enterprise version cleanup and retain its durable job and outcome.
-    async fn cleanup_async(&self, _options: CleanupOptions) -> Result<Job<CleanupResult>> {
-        Err(Error::NotSupported {
-            message: "durable cleanup jobs are only supported on remote tables".into(),
-        })
-    }
-
-    async fn explain_cleanup(&self, _options: CleanupOptions) -> Result<CleanupPlan> {
-        Err(Error::NotSupported {
-            message: "cleanup previews require LanceDB Enterprise".into(),
-        })
-    }
-
-    /// Submit remote compaction and retain its durable job and actual outcome.
-    async fn compact_async(
-        &self,
-        _options: optimize::CompactionOverrides,
-    ) -> Result<Job<CompactionResult>> {
-        Err(Error::NotSupported {
-            message: "compaction jobs are only supported on remote tables".into(),
-        })
-    }
-    /// Compact with optional fields, preserving remote policy inheritance.
-    async fn compact(&self, options: optimize::CompactionOverrides) -> Result<OptimizeStats> {
-        self.optimize(OptimizeAction::Compact {
-            options: options.into_options(),
-            remap_options: None,
-        })
-        .await
-    }
-    /// Add columns to the table.
-    async fn add_columns(
-        &self,
-        transforms: NewColumnTransform,
-        read_columns: Option<Vec<String>>,
-    ) -> Result<AddColumnsResult>;
-    /// Declare computed columns, each defined by a SQL expression.
-    ///
-    /// Where the declaration is planned depends on the backend: a LanceDB Embedded
-    /// table validates and types the expression itself, while a LanceDB Enterprise
-    /// table sends the expression for the server to plan.
-    async fn add_computed_columns(
-        &self,
-        _columns: &[(String, String)],
-        _options: computed_columns::ComputedColumnOptions,
-    ) -> Result<AddColumnsResult> {
-        Err(Error::NotSupported {
-            message: "computed columns are not supported on this table type".into(),
-        })
-    }
-    /// Declare SQL computed columns sharing one
-    /// [`OUTPUT_GROUP_META_KEY`](computed_columns::OUTPUT_GROUP_META_KEY).
-    async fn add_computed_output_group(
-        &self,
-        _columns: &[(String, String)],
-        _options: computed_columns::ComputedColumnOptions,
-    ) -> Result<AddColumnsResult> {
-        Err(Error::NotSupported {
-            message: "computed output groups are not supported on this table type".into(),
-        })
-    }
-    /// Add several kinds of columns in one commit.
-    async fn add_mixed_columns(
-        &self,
-        _columns: add_columns::MixedColumns,
-    ) -> Result<AddColumnsResult> {
-        Err(Error::NotSupported {
-            message: "this table type cannot add several kinds of columns in one \
-                      add_columns call; add each kind in its own call"
-                .into(),
-        })
-    }
-    /// Declare one immutable registered-Function binding.
-    async fn add_function_columns(
-        &self,
-        _application: &crate::function::FunctionApplication,
-        _output_name: Option<&str>,
-        _options: computed_columns::ComputedColumnOptions,
-    ) -> Result<AddColumnsResult> {
-        Err(Error::NotSupported {
-            message: DocLink::Functions
-                .append_to("Function columns are supported only in LanceDB Enterprise"),
-        })
-    }
-    /// Declare multiple immutable registered-Function bindings in one schema commit.
-    async fn add_function_bindings(
-        &self,
-        _bindings: &[(crate::function::FunctionApplication, Option<String>)],
-        _options: computed_columns::ComputedColumnOptions,
-    ) -> Result<AddColumnsResult> {
-        Err(Error::NotSupported {
-            message: DocLink::Functions
-                .append_to("Batch Function declarations require LanceDB Enterprise support"),
-        })
-    }
-    /// Fill a computed column's unfilled rows and recompute those whose
-    /// inputs changed.
-    ///
-    /// The default returns `NotSupported`; Lance-backed tables override it.
-    async fn refresh_column(&self, _column: &str) -> Result<RefreshColumnResult> {
-        Err(Error::NotSupported {
-            message: "this operation is only supported on LanceDB Embedded".into(),
-        })
-    }
-    /// Refresh with options. A local refresh ignores the Function batch size
-    /// and GPU placement and rejects every other option.
-    async fn refresh_column_with_options(
-        &self,
-        column: &str,
-        options: RefreshColumnOptions,
-    ) -> Result<RefreshColumnResult> {
-        options.validate()?;
-        if let Some(name) = options.enterprise_only_option() {
-            return Err(Error::NotSupported {
-                message: format!("{name} requires a LanceDB Enterprise refresh"),
-            });
-        }
-        self.refresh_column(column).await
-    }
-    /// Fill a computed column's unfilled rows and recompute those whose
-    /// inputs changed, returning a [`Job`] tracking the operation.
-    async fn refresh_column_async(
-        &self,
-        _column: &str,
-    ) -> Result<Job<crate::function::RefreshColumnResult>> {
-        Err(Error::NotSupported {
-            message: "this operation is only supported on LanceDB Embedded".into(),
-        })
-    }
-    /// Start a refresh job with options.
-    async fn refresh_column_async_with_options(
-        &self,
-        column: &str,
-        options: RefreshColumnOptions,
-    ) -> Result<Job<crate::function::RefreshColumnResult>> {
-        options.validate()?;
-        if let Some(name) = options.enterprise_only_option() {
-            return Err(Error::NotSupported {
-                message: format!("{name} requires a LanceDB Enterprise refresh"),
-            });
-        }
-        self.refresh_column_async(column).await
-    }
-    async fn refresh_columns(&self, _columns: &[String]) -> Result<Job> {
-        Err(Error::NotSupported {
-            message: DocLink::Functions
-                .append_to("Batch Function refresh requires LanceDB Enterprise support"),
-        })
-    }
-
-    /// Resume a failed Function refresh on this table and branch.
-    async fn resume_refresh(
-        &self,
-        _job_id: &str,
-    ) -> Result<Job<crate::function::RefreshColumnResult>> {
-        Err(Error::NotSupported {
-            message: "resuming a Function refresh requires LanceDB Enterprise".into(),
-        })
-    }
-    /// The per-row errors Function refreshes recorded on this table; see
-    /// [`Table::function_errors`]. The default returns `NotSupported`.
-    async fn function_errors(
-        &self,
-        _request: &crate::function::FunctionErrorsRequest,
-    ) -> Result<crate::function::FunctionErrors> {
-        Err(Error::NotSupported {
-            message: DocLink::FunctionErrors
-                .append_to("per-row Function errors are recorded only in LanceDB Enterprise"),
-        })
-    }
-    /// Change the quarantine state of current failed rows.
-    async fn quarantine_function_errors(
-        &self,
-        _column: &str,
-        _options: &crate::function::FunctionQuarantineOptions,
-    ) -> Result<u64> {
-        Err(Error::NotSupported {
-            message: "Function quarantine requires LanceDB Enterprise".into(),
-        })
-    }
-
-    /// Read per-row producing Function versions from LanceDB Enterprise.
-    async fn function_provenance(
-        &self,
-        _column: &str,
-        _options: &crate::function::FunctionProvenanceOptions,
-    ) -> Result<crate::function::FunctionProvenance> {
-        Err(Error::NotSupported {
-            message: "Function provenance requires LanceDB Enterprise".into(),
-        })
-    }
-
-    /// Exact four-way freshness status for Function-backed output columns.
-    ///
-    /// `column` filters to one user-visible output; `None` returns every
-    /// Function output. The default returns `NotSupported`.
-    async fn function_column_statuses(
-        &self,
-        _column: Option<&str>,
-    ) -> Result<Vec<FunctionColumnStatus>> {
-        Err(Error::NotSupported {
-            message: DocLink::Functions
-                .append_to("exact Function column status is supported only in LanceDB Enterprise"),
-        })
-    }
-    /// Alter columns in the table.
-    async fn alter_columns(&self, alterations: &[ColumnAlteration]) -> Result<AlterColumnsResult>;
-    /// Drop columns from the table.
-    async fn drop_columns(&self, columns: &[&str]) -> Result<DropColumnsResult>;
-    /// Get the version of the table.
-    async fn version(&self) -> Result<u64>;
-    /// Compare two persisted versions on this table's current branch.
-    ///
-    /// The default implementation returns [`Error::NotSupported`]; table types
-    /// without a local Lance dataset, such as remote tables, cannot stream row
-    /// changes.
-    async fn delta(
-        &self,
-        _from_version: DeltaRef,
-        _to_version: Option<DeltaRef>,
-    ) -> Result<TableDelta> {
-        Err(Error::NotSupported {
-            message: "table.delta is only supported on LanceDB Embedded tables".into(),
-        })
-    }
-    /// Read the transaction that produced one persisted version on this
-    /// table's current branch.
-    ///
-    /// The default implementation returns [`Error::NotSupported`]; table types
-    /// without a local Lance dataset, such as remote tables, cannot read
-    /// transaction files.
-    async fn version_transaction(&self, _version: u64) -> Result<VersionTransaction> {
-        Err(Error::NotSupported {
-            message: "table.version_transaction is only supported on LanceDB Embedded tables"
-                .into(),
-        })
-    }
-    /// Return a new table handle pinned to the exact revision currently visible.
-    async fn checkout_current(&self) -> Result<Arc<dyn BaseTable>> {
-        Err(Error::NotSupported {
-            message: "checkout_current is not supported on this table type".into(),
-        })
-    }
-    /// Checkout a specific version of the table.
-    async fn checkout(&self, version: u64) -> Result<()>;
-    /// Checkout the highest retained version whose backend-reported commit time is at
-    /// or before the timestamp.
-    /// Backends with a mutable branch must resolve and pin on the same branch.
-    async fn checkout_as_of(&self, timestamp: DateTime<Utc>) -> Result<()> {
-        let version = version_as_of(self.list_versions().await?, timestamp)?;
-        self.checkout(version).await
-    }
-    /// Checkout a table version referenced by a tag.
-    /// Tags provide a human-readable way to reference specific versions of the table.
-    async fn checkout_tag(&self, tag: &str) -> Result<()>;
-    /// Checkout the latest version of the table.
-    async fn checkout_latest(&self) -> Result<()>;
-    /// Advance a latest handle to the current snapshot before a polling read.
-    ///
-    /// Pinned version, tag, and snapshot handles must remain unchanged. This
-    /// lets a freshness wait observe publications that arrive after it starts
-    /// without changing an explicit time-travel selection.
-    #[doc(hidden)]
-    async fn checkout_latest_if_latest(&self) -> Result<()> {
-        Ok(())
-    }
-    /// Return an independent handle pinned to the version currently selected.
-    ///
-    /// Backends that can advance between requests should override this for
-    /// multi-request operations that need snapshot consistency. Backends whose
-    /// existing handles already provide the desired behavior return `None`.
-    async fn snapshot_at_current_version(&self) -> Result<Option<Arc<dyn BaseTable>>> {
-        Ok(None)
-    }
-    /// Whether repeated identical scans return rows in the same order.
-    ///
-    /// Callers that assign meaning to a row's position must order the results
-    /// themselves when this is false.  Defaults to false so a table type opts in.
-    fn scan_order_is_deterministic(&self) -> bool {
-        false
-    }
-    /// Restore the table to the currently checked out version.
-    async fn restore(&self) -> Result<()>;
-    /// List the versions of the table.
-    async fn list_versions(&self) -> Result<Vec<Version>>;
-    /// Create a new branch from `from` and return a handle scoped to it.
-    async fn create_branch(
-        &self,
-        name: &str,
-        from: lance::dataset::refs::Ref,
-    ) -> Result<Arc<dyn BaseTable>>;
-    /// Check out an existing branch and return a handle scoped to it.
-    async fn checkout_branch(&self, name: &str) -> Result<Arc<dyn BaseTable>>;
-    /// Check out an existing branch at an optional version, returning a handle.
-    ///
-    /// `None` tracks the branch's latest; `Some(v)` pins it to that version
-    /// (read-only). The default implementation composes [`Self::checkout_branch`]
-    /// and [`Self::checkout`]; implementations may override it to resolve the
-    /// `(branch, version)` coordinate in a single manifest read.
-    async fn checkout_branch_version(
-        &self,
-        name: &str,
-        version: Option<u64>,
-    ) -> Result<Arc<dyn BaseTable>> {
-        let branch = self.checkout_branch(name).await?;
-        if let Some(version) = version {
-            branch.checkout(version).await?;
-        }
-        Ok(branch)
-    }
-    /// List the branches of the table.
-    async fn list_branches(&self) -> Result<HashMap<String, BranchContents>>;
-    /// Delete a branch.
-    async fn delete_branch(&self, name: &str) -> Result<()>;
-    /// Diff a branch against main. Remote only.
-    async fn diff_branch(&self, _from_branch: &str) -> Result<BranchDiff> {
-        Err(Error::NotSupported {
-            message: DocLink::BranchDiff
-                .append_to("Branch diffs are only supported on Enterprise tables."),
-        })
-    }
-    /// Cherry-pick a branch onto main, or dry-run. Remote only.
-    /// HTTP 409 still returns [`Ok`] with [`CherryPickStatus::Failed`].
-    async fn cherry_pick(&self, _from_branch: &str, _dry_run: bool) -> Result<CherryPickResult> {
-        Err(Error::NotSupported {
-            message: DocLink::BranchCherryPick
-                .append_to("Cherry-picking branches is only supported on Enterprise tables."),
-        })
-    }
-    /// The branch of the visible snapshot, or `None` for `main`.
-    /// During Embedded tag time travel this can differ from the original branch
-    /// that `checkout_latest` returns to.
-    fn current_branch(&self) -> Option<String>;
-    /// Get the table definition.
-    async fn table_definition(&self) -> Result<TableDefinition>;
-    /// Get the table URI (storage location)
-    async fn uri(&self) -> Result<String>;
-    /// Get the storage options used when opening this table, if any.
-    #[deprecated(since = "0.25.0", note = "Use initial_storage_options() instead")]
-    async fn storage_options(&self) -> Option<HashMap<String, String>>;
-    /// Get the initial storage options that were passed in when opening this table.
-    ///
-    /// For dynamically refreshed options (e.g., credential vending), use [`Self::latest_storage_options`].
-    async fn initial_storage_options(&self) -> Option<HashMap<String, String>>;
-    /// Get the latest storage options, refreshing from provider if configured.
-    ///
-    /// Returns `Ok(Some(options))` if storage options are available (static or refreshed),
-    /// `Ok(None)` if no storage options were configured, or `Err(...)` if refresh failed.
-    async fn latest_storage_options(&self) -> Result<Option<HashMap<String, String>>>;
-    /// Poll until the columns are fully indexed. Will return Error::Timeout if the columns
-    /// are not fully indexed within the timeout.
-    async fn wait_for_index(
-        &self,
-        index_names: &[&str],
-        timeout: std::time::Duration,
-    ) -> Result<()>;
-    /// Get statistics on the table
-    async fn stats(&self) -> Result<TableStatistics>;
-    /// Create an ExecutionPlan for inserting data into the table.
-    ///
-    /// This is used by the DataFusion TableProvider implementation to support
-    /// INSERT INTO statements.
-    async fn create_insert_exec(
-        &self,
-        _input: Arc<dyn datafusion_physical_plan::ExecutionPlan>,
-        _write_params: WriteParams,
-    ) -> Result<Arc<dyn datafusion_physical_plan::ExecutionPlan>> {
-        Err(Error::NotSupported {
-            message: "create_insert_exec not implemented".to_string(),
-        })
-    }
-    /// Update per-field metadata. Merges into existing metadata by default;
-    /// [`FieldMetadataUpdate::remove`] deletes a key and
-    /// [`FieldMetadataUpdate::replace`] swaps the field's whole map.
-    ///
-    /// The default returns `NotSupported`; Lance-backed and LanceDB Enterprise tables override it.
-    async fn update_field_metadata(
-        &self,
-        _updates: &[FieldMetadataUpdate],
-    ) -> Result<UpdateFieldMetadataResult> {
-        Err(Error::NotSupported {
-            message: "update_field_metadata is not supported on this table type".into(),
-        })
-    }
 }
 
 /// A Table is a collection of strong typed Rows.
@@ -3074,7 +1981,8 @@ impl Table {
     /// if an alteration does not specify any of these fields.
     ///
     /// Local tables reject renaming source or vector columns referenced by
-    /// [`EmbeddingDefinition`] or `embedding_functions` schema metadata to
+    /// [`EmbeddingDefinition`](crate::embeddings::EmbeddingDefinition) or
+    /// `embedding_functions` schema metadata to
     /// preserve the embedding binding.
     pub async fn alter_columns(
         &self,
@@ -3121,7 +2029,8 @@ impl Table {
     /// Remove columns from the table.
     ///
     /// Local tables reject dropping source or vector columns referenced by
-    /// [`EmbeddingDefinition`] or `embedding_functions` schema metadata to
+    /// [`EmbeddingDefinition`](crate::embeddings::EmbeddingDefinition) or
+    /// `embedding_functions` schema metadata to
     /// preserve the embedding binding.
     pub async fn drop_columns(&self, columns: &[&str]) -> Result<DropColumnsResult> {
         self.inner.drop_columns(columns).await
@@ -5635,8 +4544,9 @@ impl BaseTable for NativeTable {
             output.plan
         };
 
+        let committed_version = Arc::new(OnceLock::new());
         let insert_exec = Arc::new(InsertExec::new_with_tracker(
-            ds_wrapper.clone(),
+            ds_wrapper,
             ds,
             plan,
             lance_params,
@@ -5654,6 +4564,7 @@ impl BaseTable for NativeTable {
         let handles = FuturesUnordered::new();
         for partition in 0..num_partitions {
             let exec = insert_exec.clone();
+            let committed_version = committed_version.clone();
             let ctx = task_ctx.clone();
             let tracker = tracker_for_tasks.clone();
             // Register the partition before it is scheduled: a partition that is
@@ -5663,7 +4574,7 @@ impl BaseTable for NativeTable {
             handles.push(tokio::spawn(async move {
                 let _guard = guard;
                 let mut stream = exec
-                    .execute(partition, ctx)
+                    .execute_with_commit_version(partition, ctx, Some(committed_version))
                     .map_err(|e| -> Error { e.into() })?;
                 while let Some(batch) = stream.next().await {
                     batch.map_err(|e| -> Error { e.into() })?;
@@ -5677,7 +4588,13 @@ impl BaseTable for NativeTable {
             })??;
         }
 
-        let version = ds_wrapper.get().await?.manifest().version;
+        // A concurrent append or checkout may have moved the shared table handle.
+        let version = committed_version
+            .get()
+            .copied()
+            .ok_or_else(|| Error::Runtime {
+                message: "insert completed without a commit version".into(),
+            })?;
         self.bump_freshness();
         Ok(AddResult { version })
     }

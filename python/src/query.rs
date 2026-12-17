@@ -1419,6 +1419,21 @@ impl FTSQuery {
         self.inner.mut_query().with_row_id = enabled;
     }
 
+    pub fn _limit_offset(&self) -> (Option<usize>, Option<usize>) {
+        let request = self.inner.current_request();
+        (request.limit, request.offset)
+    }
+
+    /// Copy of this query that fetches `limit` single-mode rerank candidates
+    /// without an offset, so the caller can apply the offset after reranking.
+    pub fn _rerank_candidates(&self, limit: u32) -> Self {
+        let mut query = self.clone();
+        let request = query.inner.mut_query();
+        request.limit = Some(limit as usize);
+        request.offset = None;
+        query
+    }
+
     pub fn postfilter(&mut self) {
         self.inner = self.inner.clone().postfilter();
     }
@@ -1738,6 +1753,21 @@ impl VectorQuery {
 
     pub fn _set_with_row_id(&mut self, enabled: bool) {
         self.inner.mut_query().with_row_id = enabled;
+    }
+
+    pub fn _limit_offset(&self) -> (Option<usize>, Option<usize>) {
+        let request = &self.inner.current_request().base;
+        (request.limit, request.offset)
+    }
+
+    /// Copy of this query that fetches `limit` single-mode rerank candidates
+    /// without an offset, so the caller can apply the offset after reranking.
+    pub fn _rerank_candidates(&self, limit: u32) -> Self {
+        let mut query = self.clone();
+        let request = query.inner.mut_query();
+        request.limit = Some(limit as usize);
+        request.offset = None;
+        query
     }
 
     pub fn column(&mut self, column: String) {

@@ -240,20 +240,9 @@ impl IntoQueryVector for &dyn Array {
     fn to_query_vector(
         self,
         data_type: &DataType,
-        _embedding_model_label: &str,
+        embedding_model_label: &str,
     ) -> Result<Arc<dyn Array>> {
-        if data_type != self.data_type() {
-            Err(Error::InvalidInput {
-                message: format!(
-                    "failed to create query vector, the input data type was {:?} but the expected data type was {:?}",
-                    self.data_type(),
-                    data_type
-                ),
-            })
-        } else {
-            let data = self.to_data();
-            Ok(make_array(data))
-        }
+        make_array(self.to_data()).to_query_vector(data_type, embedding_model_label)
     }
 }
 
@@ -3025,14 +3014,15 @@ fn take_occurrences(indices: &[u64]) -> HashMap<u64, usize> {
     occurrences
 }
 
-fn restore_take_batch_with_occurrences(
+fn restore_take_batches(
     batch: RecordBatch,
     indices: &[u64],
     occurrences: &HashMap<u64, usize>,
     ordering_column: &str,
     drop_ordering_column: bool,
     preserve_order: bool,
-) -> Result<RecordBatch> {
+    max_batch_length: usize,
+) -> Result<impl Iterator<Item = Result<RecordBatch>> + use<>> {
     let actual_indices = batch
         .column_by_name(ordering_column)
         .ok_or_else(|| Error::Schema {
@@ -3090,30 +3080,45 @@ fn restore_take_batch_with_occurrences(
         }
     }
 
-    let mut ordered_batch = if desired_order.len() == batch.num_rows()
+    let identity = desired_order.len() == batch.num_rows()
         && desired_order
             .iter()
             .enumerate()
-            .all(|(index, desired)| *desired == index as u64)
-    {
+            .all(|(index, desired)| *desired == index as u64);
+    let projection = drop_ordering_column.then(|| {
         batch
-    } else {
-        arrow_select::take::take_record_batch(&batch, &UInt64Array::from(desired_order))?
-    };
-
-    if drop_ordering_column {
-        // Project preserves the row count even when no user columns were selected.
-        let columns = ordered_batch
             .schema()
             .fields()
             .iter()
             .enumerate()
             .filter_map(|(i, field)| (field.name() != ordering_column).then_some(i))
-            .collect::<Vec<_>>();
-        ordered_batch = ordered_batch.project(&columns)?;
-    }
+            .collect::<Vec<_>>()
+    });
 
-    Ok(ordered_batch)
+    // Slice the *positions* before gathering, not the expanded RecordBatch.
+    // A zero-copy slice of the latter retains every repeated payload in memory.
+    // Zero means no explicit batch bound. Preserve a single empty lookup batch.
+    let len = desired_order.len();
+    let chunk_size = if max_batch_length == 0 {
+        len.max(1)
+    } else {
+        max_batch_length
+    };
+    let positions = UInt64Array::from(desired_order);
+    Ok((0..len.max(1)).step_by(chunk_size).map(move |start| {
+        let size = chunk_size.min(len - start);
+        let gathered = if identity {
+            batch.slice(start, size)
+        } else {
+            arrow_select::take::take_record_batch(&batch, &positions.slice(start, size))?
+        };
+        // Project after gathering to preserve row counts for zero-column results.
+        if let Some(columns) = &projection {
+            Ok(gathered.project(columns)?)
+        } else {
+            Ok(gathered)
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -3124,22 +3129,25 @@ fn restore_take_batch(
     drop_ordering_column: bool,
     preserve_order: bool,
 ) -> Result<RecordBatch> {
-    restore_take_batch_with_occurrences(
+    restore_take_batches(
         batch,
         indices,
         &take_occurrences(indices),
         ordering_column,
         drop_ordering_column,
         preserve_order,
-    )
+        0,
+    )?
+    .next()
+    .expect("unbounded take emits exactly one batch")
 }
 
 /// Restores the logical index occurrence sequence above the physical lookup plan.
 ///
 /// The lookup plan returns each matching row at most once. For ordinary unordered
 /// takes this operator expands each input batch incrementally and preserves the
-/// lookup's partitioning. Ordered takes collect one coalesced
-/// input before restoring requested order. Pagination must remain above this operator
+/// lookup's partitioning. Ordered takes collect the distinct physical rows before
+/// gathering requested occurrences in bounded batches. Pagination remains above it
 /// so it applies to occurrences.
 #[derive(Debug)]
 struct TakeRestoreExec {
@@ -3149,6 +3157,7 @@ struct TakeRestoreExec {
     ordering_column: String,
     drop_ordering_column: bool,
     preserve_order: bool,
+    max_batch_length: usize,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
 }
@@ -3160,6 +3169,7 @@ impl TakeRestoreExec {
         ordering_column: String,
         drop_ordering_column: bool,
         preserve_order: bool,
+        max_batch_length: usize,
     ) -> Result<Self> {
         let schema = if drop_ordering_column {
             let schema = input.schema();
@@ -3197,6 +3207,7 @@ impl TakeRestoreExec {
             ordering_column,
             drop_ordering_column,
             preserve_order,
+            max_batch_length,
             schema,
             properties,
         })
@@ -3265,6 +3276,7 @@ impl ExecutionPlan for TakeRestoreExec {
             self.ordering_column.clone(),
             self.drop_ordering_column,
             self.preserve_order,
+            self.max_batch_length,
         )
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
         Ok(Arc::new(plan))
@@ -3289,41 +3301,38 @@ impl ExecutionPlan for TakeRestoreExec {
         let ordering_column = self.ordering_column.clone();
         let drop_ordering_column = self.drop_ordering_column;
         let preserve_order = self.preserve_order;
-        let stream: Pin<Box<dyn futures::Stream<Item = DataFusionResult<RecordBatch>> + Send>> =
+        let max_batch_length = self.max_batch_length;
+        let lookup: Pin<Box<dyn futures::Stream<Item = DataFusionResult<RecordBatch>> + Send>> =
             if preserve_order {
                 let input_schema = input.schema();
                 Box::pin(stream::once(async move {
                     let batches = input.try_collect::<Vec<_>>().await?;
-                    let batch = if batches.is_empty() {
-                        RecordBatch::new_empty(input_schema.clone())
-                    } else {
-                        concat_batches(&input_schema, &batches)?
-                    };
-                    restore_take_batch_with_occurrences(
-                        batch,
-                        &indices,
-                        &occurrences,
-                        &ordering_column,
-                        drop_ordering_column,
-                        true,
-                    )
-                    .map_err(|error| DataFusionError::External(Box::new(error)))
-                }))
-            } else {
-                Box::pin(input.map(move |batch| {
-                    batch.and_then(|batch| {
-                        restore_take_batch_with_occurrences(
-                            batch,
-                            &indices,
-                            &occurrences,
-                            &ordering_column,
-                            drop_ordering_column,
-                            false,
-                        )
-                        .map_err(|error| DataFusionError::External(Box::new(error)))
+                    Ok(match batches.len() {
+                        0 => RecordBatch::new_empty(input_schema),
+                        1 => batches.into_iter().next().unwrap(),
+                        _ => concat_batches(&input_schema, &batches)?,
                     })
                 }))
+            } else {
+                Box::pin(input)
             };
+        let stream = lookup
+            .map(move |batch| -> DataFusionResult<_> {
+                let restored = restore_take_batches(
+                    batch?,
+                    &indices,
+                    &occurrences,
+                    &ordering_column,
+                    drop_ordering_column,
+                    preserve_order,
+                    max_batch_length,
+                )
+                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                Ok(stream::iter(restored.map(|batch| {
+                    batch.map_err(|error| DataFusionError::External(Box::new(error)))
+                })))
+            })
+            .try_flatten();
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             output_schema,
@@ -3626,10 +3635,11 @@ impl TakeQuery {
         indices: &[u64],
         ordering_column: String,
         drop_ordering_column: bool,
-        output_offset: usize,
-        output_limit: Option<usize>,
+        pagination: (usize, Option<usize>),
         preserve_order: bool,
+        max_batch_length: usize,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let (output_offset, output_limit) = pagination;
         let lookup = if preserve_order {
             Arc::new(CoalescePartitionsExec::new(lookup)) as Arc<dyn ExecutionPlan>
         } else {
@@ -3641,6 +3651,7 @@ impl TakeQuery {
             ordering_column,
             drop_ordering_column,
             preserve_order,
+            max_batch_length,
         )?);
 
         if output_offset > 0 || output_limit.is_some() {
@@ -3764,6 +3775,7 @@ pub(crate) async fn create_take_plan(
         preserve_order,
         output_projection,
     } = TakeQuery::prepare_take_lookup(parent, request, preserve_order).await?;
+    let max_batch_length = options.max_batch_length as usize;
     let lookup_options = if preserve_order {
         options.without_output_batch_length_limit()
     } else {
@@ -3778,9 +3790,9 @@ pub(crate) async fn create_take_plan(
         &indices,
         ordering_column,
         drop_ordering_column,
-        output_offset,
-        output_limit,
+        (output_offset, output_limit),
         preserve_order,
+        max_batch_length,
     )?;
     if let Some(projection) = output_projection {
         let schema = plan.schema();
@@ -4068,6 +4080,83 @@ mod tests {
     use tempfile::tempdir;
 
     use crate::{Table, connect, database::CreateTableMode, index::Index};
+
+    #[test]
+    fn test_dyn_array_query_vector_casts_float64_to_float32() {
+        let array = Float64Array::from(vec![0.1, 0.2]);
+
+        let query_vector = (&array as &dyn Array)
+            .to_query_vector(&DataType::Float32, "default")
+            .unwrap();
+
+        assert_eq!(
+            query_vector
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .unwrap(),
+            &Float32Array::from(vec![0.1, 0.2])
+        );
+    }
+
+    #[test]
+    fn test_dyn_array_query_vector_round_trips_same_type() {
+        let array = Float64Array::from(vec![0.1, 0.2]);
+
+        let query_vector = (&array as &dyn Array)
+            .to_query_vector(&DataType::Float64, "default")
+            .unwrap();
+
+        assert_eq!(
+            query_vector
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap(),
+            &array
+        );
+    }
+
+    #[test]
+    fn test_dyn_array_query_vector_matches_arc_error() {
+        let array = Float64Array::from(vec![0.1, 0.2]);
+        let arc_array: Arc<dyn Array> = Arc::new(array.clone());
+
+        let dyn_error = (&array as &dyn Array)
+            .to_query_vector(&DataType::Utf8, "default")
+            .unwrap_err();
+        let arc_error = arc_array
+            .to_query_vector(&DataType::Utf8, "default")
+            .unwrap_err();
+
+        assert_eq!(dyn_error.to_string(), arc_error.to_string());
+    }
+
+    #[tokio::test]
+    async fn test_nearest_to_dyn_array_casts_float64_query_vector() {
+        let conn = connect("memory://dyn_array_query_vector")
+            .execute()
+            .await
+            .unwrap();
+        let table = conn
+            .create_table("my_table", make_non_empty_batches())
+            .execute()
+            .await
+            .unwrap();
+        let query_vector = Float64Array::from(vec![0.1; 4]);
+
+        let batches = table
+            .query()
+            .nearest_to(&query_vector as &dyn Array)
+            .unwrap()
+            .limit(1)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    }
 
     #[tokio::test]
     async fn test_query_vector_non_finite() {
@@ -7438,6 +7527,37 @@ mod tests {
                 .iter()
                 .all(|id| [1, 5, 17].contains(id))
         );
+    }
+
+    #[tokio::test]
+    async fn test_ordered_take_bounds_gather_before_output_slicing() {
+        let tmp_dir = tempdir().unwrap();
+        let table = make_preserve_order_test_table(&tmp_dir).await;
+        let plan = table
+            .take_offsets(vec![5, 0, 5, 2, 99, 4, 0, 5])
+            .preserve_order()
+            .select(Select::Columns(vec!["idx".to_string()]))
+            .create_plan(QueryExecutionOptions {
+                max_batch_length: 3,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Test the physical operator, not execute_with_options' outer slicer.
+        let batches = execute_plan(plan, Default::default())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            batches
+                .iter()
+                .map(RecordBatch::num_rows)
+                .collect::<Vec<_>>(),
+            vec![3, 3, 1]
+        );
+        assert_eq!(collect_ids(&batches), vec![7, 0, 7, 3, 5, 0, 7]);
     }
 
     #[tokio::test]

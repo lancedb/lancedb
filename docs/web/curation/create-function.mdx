@@ -29,7 +29,7 @@ inferred from the annotations:
 
 <CodeGroup>
 ```python Python icon="python"
-from lancedb import function
+from lancedb import col, function
 
 @function(pip=["numpy==2.2.0"])
 def score(value: float) -> float:
@@ -262,7 +262,7 @@ to select a pool; `gpu_count` controls the GPUs allocated together to each worke
 <CodeGroup>
 ```python Python icon="python"
 import pyarrow as pa
-from lancedb import function
+from lancedb import col, function
 
 gpu_class = next(
     gpu.name for gpu in db.list_gpu_classes() if gpu.gpu_model == "NVIDIA A10G"

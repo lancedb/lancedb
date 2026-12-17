@@ -791,8 +791,10 @@ export class QueryBase<
       selectColumns([columns]);
       projection = [[columns, columns]];
     } else if (Array.isArray(columns)) {
-      selectColumns(columns);
-      projection = columns.map((column) => [column, column]);
+      // A deferred query may execute after the caller reuses this array.
+      const selected = [...columns];
+      selectColumns(selected);
+      projection = selected.map((column) => [column, column]);
     } else if (columns instanceof Map) {
       projection = selectMapping(Array.from(columns.entries()));
     } else {
@@ -1171,7 +1173,7 @@ export class StandardQueryBase<
       if (typeof options.columns === "string") {
         columns = [options.columns];
       } else if (Array.isArray(options.columns)) {
-        columns = options.columns;
+        columns = [...options.columns];
       }
     }
 

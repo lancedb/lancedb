@@ -1322,13 +1322,26 @@ function isObject(value: unknown): value is Record<string, unknown> {
   );
 }
 
+/**
+ * Whether a record sets `key`.  Inherited keys count, except those that come
+ * from `Object.prototype`, which every plain record would otherwise appear to
+ * set: a record without a `constructor` field would get the `Object` function.
+ */
+function hasField(record: object, key: string): boolean {
+  let owner: object | null = record;
+  while (owner !== null && !Object.hasOwn(owner, key)) {
+    owner = Object.getPrototypeOf(owner);
+  }
+  return owner !== null && owner !== Object.prototype;
+}
+
 function valueAtPath(datum: Record<string, unknown>, path: string[]): unknown {
   let current: unknown = datum;
   for (const key of path) {
     if (current == null) {
       return null;
     }
-    if (isObject(current) && (Object.hasOwn(current, key) || key in current)) {
+    if (isObject(current) && hasField(current, key)) {
       current = current[key];
     } else {
       return undefined;
@@ -2728,20 +2741,13 @@ export function ensureNestedFieldsExist(
     const completeRow: Record<string, unknown> = { ...row };
 
     for (const field of schema.fields) {
-      if (field.name in row) {
-        if (
-          isPlainStructField(field) &&
-          row[field.name] !== null &&
-          row[field.name] !== undefined
-        ) {
+      if (hasField(row, field.name)) {
+        const value = row[field.name];
+        if (isPlainStructField(field) && isStructValue(value)) {
           // Handle nested struct
-          const nestedValue = row[field.name] as Record<string, unknown>;
-          completeRow[field.name] = ensureStructFieldsExist(
-            nestedValue,
-            field.type,
-          );
+          completeRow[field.name] = ensureStructFieldsExist(value, field.type);
         } else {
-          // Non-struct field or null struct value
+          // Non-struct field, or a struct value that is not a record
           completeRow[field.name] = row[field.name];
         }
       } else {
@@ -2767,6 +2773,18 @@ function isPlainStructField(field: Field): boolean {
 }
 
 /**
+ * Only plain records are filled in. Any other value is left for schema
+ * inference to reject, rather than being turned into a struct of nulls.
+ */
+function isStructValue(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+/**
  * Recursively ensures that all fields in a struct type exist in the data,
  * filling missing fields with null values.
  */
@@ -2777,19 +2795,16 @@ function ensureStructFieldsExist(
   const completeStruct: Record<string, unknown> = { ...data };
 
   for (const childField of structType.children) {
-    if (childField.name in data) {
-      if (
-        isPlainStructField(childField) &&
-        data[childField.name] !== null &&
-        data[childField.name] !== undefined
-      ) {
+    if (hasField(data, childField.name)) {
+      const value = data[childField.name];
+      if (isPlainStructField(childField) && isStructValue(value)) {
         // Recursively handle nested struct
         completeStruct[childField.name] = ensureStructFieldsExist(
-          data[childField.name] as Record<string, unknown>,
+          value,
           childField.type,
         );
       } else {
-        // Non-struct field or null struct value
+        // Non-struct field, or a struct value that is not a record
         completeStruct[childField.name] = data[childField.name];
       }
     } else {
