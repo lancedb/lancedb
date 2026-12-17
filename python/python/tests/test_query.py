@@ -5191,6 +5191,29 @@ async def test_query_vector_validation_and_json_roundtrip(mem_db, mem_db_async):
             Query(vector=invalid)
 
 
+def test_query_json_roundtrip_with_expressions(mem_db):
+    from lancedb import col
+    from lancedb.query import Query
+
+    table = mem_db.create_table("expr_json", [{"id": 1}, {"id": 2}])
+    predicate = col("id") > 1
+    projection = col("id") + 1
+    builder = table.search().where(predicate).select({"next_id": projection})
+    query = builder.to_query_object()
+
+    assert query.model_dump()["filter"] is predicate
+    assert query.model_dump()["columns"]["next_id"] is projection
+
+    restored = Query.model_validate_json(query.model_dump_json())
+    assert restored.filter == predicate.to_sql()
+    assert restored.columns == {"next_id": projection.to_sql()}
+    assert table._execute_query(restored).read_all().to_pylist() == builder.to_list()
+
+    pairs = Query(columns=[("next_id", projection), ("id", "id")])
+    restored_pairs = Query.model_validate_json(pairs.model_dump_json())
+    assert restored_pairs.columns == [("next_id", projection.to_sql()), ("id", "id")]
+
+
 @pytest.mark.asyncio
 async def test_full_text_search_query_serializes_concrete_subclasses(mem_db_async):
     import json

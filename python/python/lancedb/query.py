@@ -91,7 +91,7 @@ from ._blob import (
     strip_auto_row_ids,
     validate_blob_mode,
 )
-from .types import BlobMode, QueryProjection
+from .types import BlobMode, QueryProjection, SqlOrExpr
 
 if TYPE_CHECKING:
     from typing import Self
@@ -2263,6 +2263,8 @@ class Query(pydantic.BaseModel):
     object. Save it with `model_dump_json()` and restore it with
     `Query.model_validate_json()`. Serialized structured full-text queries include
     a `query_type` field to identify the concrete query.
+    JSON dumps serialize expression filters and projections as SQL strings.
+    Python dumps retain the original expression objects.
 
     Attributes
     ----------
@@ -2393,7 +2395,7 @@ class Query(pydantic.BaseModel):
     ] = None
 
     # sql filter or type-safe Expr to refine the query with
-    filter: Optional[Union[str, Expr]] = None
+    filter: Optional[SqlOrExpr] = None
 
     # if True then apply the filter after vector search
     postfilter: Optional[bool] = None
@@ -2585,6 +2587,24 @@ class Query(pydantic.BaseModel):
             return _arrow_vector_to_json_list(value)
         if value and isinstance(value[0], pa.Array):
             return [_arrow_vector_to_json_list(v) for v in value]
+        return value
+
+    @pydantic.field_serializer("filter", when_used="json-unless-none")
+    def _serialize_filter_json(self, value: Union[str, Expr]) -> str:
+        return value.to_sql() if isinstance(value, Expr) else value
+
+    @pydantic.field_serializer("columns", when_used="json-unless-none")
+    def _serialize_columns_json(self, value: QueryProjection) -> QueryProjection:
+        if isinstance(value, dict):
+            return {
+                name: expr.to_sql() if isinstance(expr, Expr) else expr
+                for name, expr in value.items()
+            }
+        if isinstance(value, list) and value and isinstance(value[0], tuple):
+            return [
+                (name, expr.to_sql() if isinstance(expr, Expr) else expr)
+                for name, expr in value
+            ]
         return value
 
     # This tells pydantic to allow custom types (needed for the `vector` query since
