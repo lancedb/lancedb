@@ -3959,6 +3959,49 @@ def test_create_from_batches_errors_on_bad_vectors_in_later_batch(
         mem_db.create_table("test", data=batches(), on_bad_vectors="error")
 
 
+@pytest.mark.parametrize("on_bad_vectors", ["error", "drop", "fill", "null"])
+def test_bad_vector_scan_skips_parent_indices_for_clean_vectors(
+    mem_db: DBConnection, monkeypatch, on_bad_vectors
+):
+    # The parent index array holds one int64 per vector element, so it must
+    # only be built when there is a NaN or null element to locate.
+    calls = []
+    list_parent_indices = table_module.pc.list_parent_indices
+
+    def counting_list_parent_indices(*args, **kwargs):
+        calls.append(None)
+        return list_parent_indices(*args, **kwargs)
+
+    monkeypatch.setattr(
+        table_module.pc, "list_parent_indices", counting_list_parent_indices
+    )
+    vector_type = pa.list_(pa.float32(), 2)
+
+    def create(name, vectors):
+        data = pa.table({"vector": pa.array(vectors, type=vector_type)})
+        return mem_db.create_table(
+            name, data, on_bad_vectors=on_bad_vectors, fill_value=42.0
+        )
+
+    clean = [[1.0, 2.0], None, [3.0, 4.0]]
+    assert create("clean", clean).to_arrow()["vector"].to_pylist() == clean
+    assert not calls
+
+    dirty = [[1.0, float("nan")], None, [None, 3.0], [4.0, 5.0]]
+    if on_bad_vectors == "error":
+        # Create can wrap errors from lazy Arrow readers in RuntimeError.
+        with pytest.raises((ValueError, RuntimeError), match="has NaNs or null values"):
+            create("dirty", dirty)
+    else:
+        expected = {
+            "drop": [None, [4.0, 5.0]],
+            "fill": [[1.0, 42.0], None, [42.0, 3.0], [4.0, 5.0]],
+            "null": [None, None, None, [4.0, 5.0]],
+        }[on_bad_vectors]
+        assert create("dirty", dirty).to_arrow()["vector"].to_pylist() == expected
+    assert calls
+
+
 def test_add_with_nans(mem_db: DBConnection):
     schema = pa.schema(
         [

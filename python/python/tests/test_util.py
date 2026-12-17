@@ -1158,6 +1158,12 @@ def test_has_nan_values_with_null_elements(value_type, list_type, chunked):
     # Whole null vectors have no components to inspect. Their handling is
     # separate from missing or NaN components in a valid vector.
     assert has_nan_values(arr).to_pylist() == [False, True, False, True, False]
+    # A clean slice and an empty input still give a boolean mask with no nulls.
+    for clean, expected in ((arr.slice(4), [False]), (arr.slice(0, 0), [])):
+        mask = has_nan_values(clean)
+        assert mask.type == pa.bool_()
+        assert mask.null_count == 0
+        assert mask.to_pylist() == expected
 
 
 @pytest.mark.parametrize("on_bad_vectors", ["error", "drop", "fill", "null"])
@@ -1195,6 +1201,8 @@ def test_has_nan_values_skips_hidden_children_of_null_lists(dtype, large, chunke
     if chunked:
         arr = pa.chunked_array([arr.slice(0, 2), arr.slice(2, 1)])
     assert has_nan_values(arr).to_pylist() == [False, True, False]
+    # The only NaN and null children left are hidden under the null list.
+    assert has_nan_values(arr.slice(0, 1)).to_pylist() == [False]
 
 
 def test_handle_bad_vectors_noop():
