@@ -13,7 +13,6 @@ use datafusion_expr::Expr;
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::display::DisplayableExecutionPlan;
 use futures::StreamExt;
-use futures::stream::FuturesUnordered;
 pub use lance::dataset::ColumnAlteration;
 pub use lance::dataset::NewColumnTransform;
 pub use lance::dataset::ReadParams;
@@ -5351,9 +5350,11 @@ impl BaseTable for NativeTable {
         }
         let _finish = write_progress::FinishOnDrop(output.tracker);
 
-        // Execute all partitions in parallel.
+        // Execute all partitions in parallel. `JoinSet` owns the tasks: dropping
+        // the future aborts them instead of detaching them, and an error cancels
+        // the remaining partitions before the commit barrier can be reached.
         let task_ctx = Arc::new(TaskContext::default());
-        let handles = FuturesUnordered::new();
+        let mut handles = tokio::task::JoinSet::new();
         for partition in 0..num_partitions {
             let exec = insert_exec.clone();
             let committed_version = committed_version.clone();
@@ -5363,7 +5364,7 @@ impl BaseTable for NativeTable {
             // queued but never polled still counts as an unfinished writer, so
             // completion cannot fire while it is pending.
             let guard = tracker.as_ref().map(|t| t.track_task());
-            handles.push(tokio::spawn(async move {
+            handles.spawn(async move {
                 let _guard = guard;
                 let mut stream = exec
                     .execute_with_commit_version(partition, ctx, Some(committed_version))
@@ -5372,12 +5373,24 @@ impl BaseTable for NativeTable {
                     batch.map_err(|e| -> Error { e.into() })?;
                 }
                 Ok::<_, Error>(())
-            }));
+            });
         }
-        for handle in handles {
-            handle.await.map_err(|e| Error::Runtime {
-                message: format!("Insert task panicked: {}", e),
-            })??;
+        while let Some(joined) = handles.join_next().await {
+            match joined {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    handles.abort_all();
+                    while handles.join_next().await.is_some() {}
+                    return Err(error);
+                }
+                Err(join_error) => {
+                    handles.abort_all();
+                    while handles.join_next().await.is_some() {}
+                    return Err(Error::Runtime {
+                        message: format!("Insert task panicked: {}", join_error),
+                    });
+                }
+            }
         }
 
         // A concurrent append or checkout may have moved the shared table handle.
