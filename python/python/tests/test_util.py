@@ -478,6 +478,85 @@ def test_value_to_sql_map_of_a_column_type():
     assert mark_maps_by_type(values, pa.list_(pa.float32())) is values
 
 
+def test_value_to_sql_model_field_names_come_from_the_dump():
+    from pydantic import BaseModel, ConfigDict, Field
+
+    class Info(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+
+        tags: Dict[str, int]
+        source_id: int = Field(serialization_alias="sourceId")
+
+    assert value_to_sql(Info(tags={"a": 1}, source_id=7)) == (
+        "named_struct('tags', map(['a'], [1]), 'sourceId', 7)"
+    )
+
+
+def test_value_to_sql_model_alias_does_not_replace_a_field():
+    from pydantic import BaseModel, Field
+
+    class SourceFirst(BaseModel):
+        source_id: int = Field(serialization_alias="id")
+        id: int
+
+    class IdFirst(BaseModel):
+        id: int
+        source_id: int = Field(serialization_alias="id")
+
+    assert value_to_sql(SourceFirst(id=42, source_id=99)) == (
+        "named_struct('source_id', 99, 'id', 42)"
+    )
+    assert value_to_sql(IdFirst(id=42, source_id=99)) == (
+        "named_struct('id', 42, 'source_id', 99)"
+    )
+
+
+def test_value_to_sql_model_keeps_extra_fields():
+    from pydantic import BaseModel, ConfigDict
+
+    class Info(BaseModel):
+        model_config = ConfigDict(extra="allow")
+
+        tags: Optional[Dict[str, int]] = None
+
+    assert value_to_sql(Info(tags={"a": 1}, score=42)) == (
+        "named_struct('tags', map(['a'], [1]), 'score', 42)"
+    )
+
+
+def test_mark_maps_by_type_leaves_models_alone():
+    from pydantic import BaseModel
+
+    class Info(BaseModel):
+        tags: Dict[str, int]
+
+    column_type = pa.struct([("tags", pa.map_(pa.string(), pa.int64()))])
+    model = Info(tags={"a": 1})
+
+    assert mark_maps_by_type(model, column_type) is model
+    marked = mark_maps_by_type({"inner": model}, pa.struct([("inner", column_type)]))
+    assert marked["inner"] is model
+
+
+def test_mark_maps_by_type_follows_lists_and_map_values():
+    labels = pa.map_(pa.string(), pa.string())
+    column_type = pa.struct(
+        [
+            ("history", pa.list_(labels)),
+            ("groups", pa.map_(pa.string(), pa.struct([("labels", labels)]))),
+        ]
+    )
+    value = {
+        "history": [{"a": "b"}],
+        "groups": {"g": {"labels": {"k": "v"}}},
+    }
+
+    assert value_to_sql(mark_maps_by_type(value, column_type)) == (
+        "named_struct('history', make_array(map(['a'], ['b'])), "
+        "'groups', map(['g'], make_array(named_struct('labels', map(['k'], ['v'])))))"
+    )
+
+
 def test_value_to_sql_dict_key_escaping():
     # Struct field names that contain a single quote must be escaped (doubled)
     # the same way string values are, otherwise value_to_sql emits invalid SQL

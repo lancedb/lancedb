@@ -36,7 +36,7 @@ from lancedb.embeddings import EmbeddingFunctionConfig, EmbeddingFunctionRegistr
 from lancedb.expr import col, lit
 from lancedb.pydantic import LanceModel, Vector
 from lancedb.query import _parse_json_value
-from lancedb.table import LanceTable
+from lancedb.table import LanceTable, _update_target_type
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -4760,9 +4760,7 @@ async def test_update_dict_values_on_map_columns(tmp_path, async_api):
     ]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("async_api", [False, True])
-async def test_update_dict_values_nested_in_map_fields(tmp_path, async_api):
+def test_update_dict_values_nested_in_map_fields(tmp_path):
     class Inner(BaseModel):
         tags: Dict[str, int]
 
@@ -4783,42 +4781,83 @@ async def test_update_dict_values_nested_in_map_fields(tmp_path, async_api):
             "info": pa.array([{"n": 1, "inner": {"labels": [("x", "y")]}}], type=info),
         }
     )
-    updates = {
-        "groups": {"b": Inner(tags={"r": 2})},
-        "history": [{"h": [{"z": 9}, {}]}],
-    }
-    info_updates = {"info": {"n": 2, "inner": {"labels": {"k": "v", "e": None}}}}
-    row = Row(id=1, groups={"a": Inner(tags={"q": 1})})
-    if async_api:
-        db = await lancedb.connect_async(tmp_path)
-        table = await db.create_table("rows", schema=Row)
-        await table.add([row])
-        await table.update(updates, where="id = 1")
-        actual = await table.query().to_arrow()
-        info_table = await db.create_table("infos", data)
-        await info_table.update(info_updates)
-        info_actual = await info_table.query().to_arrow()
-    else:
-        db = lancedb.connect(tmp_path)
-        table = db.create_table("rows", schema=Row)
-        table.add([row])
-        table.update(values=updates, where="id = 1")
-        actual = table.to_arrow()
-        info_table = db.create_table("infos", data)
-        info_table.update(values=info_updates)
-        info_actual = info_table.to_arrow()
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("rows", schema=Row)
+    table.add([Row(id=1, groups={"a": Inner(tags={"q": 1})})])
+    table.update(
+        values={
+            "groups": {"b": Inner(tags={"r": 2})},
+            "history": [{"h": [{"z": 9}, {}]}],
+        },
+        where="id = 1",
+    )
+    info_table = db.create_table("infos", data)
+    info_table.update(
+        values={"info": {"n": 2, "inner": {"labels": {"k": "v", "e": None}}}}
+    )
 
-    assert actual.to_pylist() == [
+    assert table.to_arrow().to_pylist() == [
         {
             "id": 1,
             "groups": [("b", {"tags": [("r", 2)]})],
             "history": [[("h", [[("z", 9)], []])]],
         }
     ]
-    assert info_actual.schema.field("info").type == info
-    assert info_actual.to_pylist() == [
+    actual = info_table.to_arrow()
+    assert actual.schema.field("info").type == info
+    assert actual.to_pylist() == [
         {"id": 1, "info": {"n": 2, "inner": {"labels": [("k", "v"), ("e", None)]}}}
     ]
+
+
+@pytest.mark.parametrize(
+    "target", ["info.labels", "`info`.`labels`", "outer.info.labels"]
+)
+def test_update_dict_value_on_nested_map_target(tmp_path, target):
+    labels = pa.map_(pa.string(), pa.string())
+    info = pa.struct([("labels", labels), ("n", pa.int64())])
+    data = pa.table(
+        {
+            "id": [1],
+            "info": pa.array([{"labels": [("x", "y")], "n": 1}], type=info),
+            "outer": pa.array(
+                [{"info": {"labels": [("x", "y")], "n": 1}}],
+                type=pa.struct([("info", info)]),
+            ),
+        }
+    )
+    table = lancedb.connect(tmp_path).create_table("t", data)
+
+    result = table.update(values={target: {"k": "v", "e": None}})
+
+    assert result.rows_updated == 1
+    actual = table.to_arrow().to_pylist()[0]
+    labels = [("k", "v"), ("e", None)]
+    if target == "outer.info.labels":
+        assert actual["outer"]["info"] == {"labels": labels, "n": 1}
+        assert actual["info"] == {"labels": [("x", "y")], "n": 1}
+    else:
+        assert actual["info"] == {"labels": labels, "n": 1}
+        assert actual["outer"]["info"] == {"labels": [("x", "y")], "n": 1}
+
+
+def test_update_target_type():
+    labels = pa.map_(pa.string(), pa.string())
+    info = pa.struct([("labels", labels), ("n", pa.int64())])
+    schema = pa.schema(
+        [("id", pa.int64()), ("info", info), ("a.b", labels), ("list", pa.list_(info))]
+    )
+
+    assert _update_target_type(schema, "id") == pa.int64()
+    assert _update_target_type(schema, "info") == info
+    assert _update_target_type(schema, "info.labels") == labels
+    assert _update_target_type(schema, "`info`.`n`") == pa.int64()
+    assert _update_target_type(schema, "a.b") == labels
+    assert _update_target_type(schema, "info.missing") is None
+    assert _update_target_type(schema, "id.labels") is None
+    assert _update_target_type(schema, "list.labels") is None
+    assert _update_target_type(schema, "missing") is None
+    assert _update_target_type(schema, "info..labels") is None
 
 
 def test_update_keeps_nanoseconds_beside_a_map(tmp_path):
@@ -4870,29 +4909,7 @@ def test_update_model_inside_dict_beside_a_map(tmp_path):
     ]
 
 
-def test_update_model_keeps_python_names_beside_a_map(tmp_path):
-    class Info(BaseModel):
-        model_config = ConfigDict(serialize_by_alias=True)
-
-        tags: Dict[str, int]
-        source_id: Optional[int] = Field(serialization_alias="sourceId")
-
-    class Row(LanceModel):
-        id: int
-        info: Info
-
-    table = lancedb.connect(tmp_path).create_table("t", schema=Row)
-    table.add([Row(id=1, info=Info(tags={"a": 1}, source_id=7))])
-
-    result = table.update(values={"info": Info(tags={"b": 2}, source_id=42)})
-
-    assert result.rows_updated == 1
-    assert table.to_arrow().to_pylist() == [
-        {"id": 1, "info": {"tags": [("b", 2)], "source_id": 42}}
-    ]
-
-
-def test_update_model_keeps_aliases_of_the_table_beside_a_map(tmp_path):
+def test_update_model_with_serialize_by_alias_beside_a_map(tmp_path):
     class Info(BaseModel):
         model_config = ConfigDict(serialize_by_alias=True)
 
@@ -4907,91 +4924,54 @@ def test_update_model_keeps_aliases_of_the_table_beside_a_map(tmp_path):
     )
     table = lancedb.connect(tmp_path).create_table("t", data)
 
-    table.update(values={"info": Info(tags={"b": 2}, source_id=42)})
+    result = table.update(values={"info": Info(tags={"b": 2}, source_id=42)})
 
+    assert result.rows_updated == 1
     assert table.to_arrow().to_pylist() == [
         {"info": {"tags": [("b", 2)], "sourceId": 42}}
     ]
 
 
-def test_update_nested_model_keeps_python_names_beside_a_map(tmp_path):
-    class Info(BaseModel):
-        model_config = ConfigDict(serialize_by_alias=True)
+@pytest.mark.parametrize("source_first", [False, True])
+def test_update_model_alias_does_not_overwrite_a_field(tmp_path, source_first):
+    if source_first:
 
-        tags: Dict[str, int]
-        source_id: Optional[int] = Field(serialization_alias="sourceId")
+        class Info(BaseModel):
+            tags: Optional[Dict[str, int]] = None
+            source_id: int = Field(serialization_alias="id")
+            id: int
+    else:
 
-    class Outer(BaseModel):
-        model_config = ConfigDict(serialize_by_alias=True)
+        class Info(BaseModel):
+            tags: Optional[Dict[str, int]] = None
+            id: int
+            source_id: int = Field(serialization_alias="id")
 
-        info: Info
-        items: List[Info]
-
-    class Row(LanceModel):
-        id: int
-        outer: Outer
-
-    table = lancedb.connect(tmp_path).create_table("t", schema=Row)
-    old = Info(tags={"a": 1}, source_id=7)
-    table.add([Row(id=1, outer=Outer(info=old, items=[old]))])
-
-    new = Info(tags={"b": 2}, source_id=42)
-    result = table.update(values={"outer": Outer(info=new, items=[new])})
-
-    assert result.rows_updated == 1
-    info = {"tags": [("b", 2)], "source_id": 42}
-    assert table.to_arrow().to_pylist() == [
-        {"id": 1, "outer": {"info": info, "items": [info]}}
-    ]
-
-
-def test_update_model_matches_struct_fields_one_by_one(tmp_path):
-    class Swapped(BaseModel):
-        model_config = ConfigDict(serialize_by_alias=True)
-
-        tags: Dict[str, int]
-        left_id: int = Field(serialization_alias="right_id")
-        right_id: int = Field(serialization_alias="left_id")
-
-    class Row(LanceModel):
-        info: Swapped
-
+    info = pa.struct([("tags", pa.map_(pa.string(), pa.int64())), ("id", pa.int64())])
+    data = pa.table({"info": pa.array([{"tags": None, "id": 7}], type=info)})
     db = lancedb.connect(tmp_path)
-    table = db.create_table(
-        "swapped", [Row(info=Swapped(tags={"a": 1}, left_id=1, right_id=2))]
-    )
-    table.update(values={"info": Swapped(tags={"b": 2}, left_id=42, right_id=99)})
-    assert table.to_arrow().to_pylist() == [
-        {"info": {"tags": [("b", 2)], "left_id": 42, "right_id": 99}}
-    ]
+    table = db.create_table("t", data)
 
-    class Mixed(BaseModel):
-        model_config = ConfigDict(serialize_by_alias=True)
+    table.update(values={"info": Info(id=42, source_id=99)})
 
-        tags: Dict[str, int]
-        first_id: Optional[int] = Field(serialization_alias="firstId")
-        second_id: Optional[int] = Field(serialization_alias="secondId")
+    assert table.to_arrow().to_pylist() == [{"info": {"tags": None, "id": 42}}]
 
-    # The table uses the Python name of one field and the alias of the other.
+
+def test_update_model_keeps_extra_fields_beside_a_map(tmp_path):
+    class Info(BaseModel):
+        model_config = ConfigDict(extra="allow")
+
+        tags: Optional[Dict[str, int]] = None
+
     info = pa.struct(
-        [
-            ("tags", pa.map_(pa.string(), pa.int64())),
-            ("first_id", pa.int64()),
-            ("secondId", pa.int64()),
-        ]
+        [("tags", pa.map_(pa.string(), pa.int64())), ("score", pa.int64())]
     )
-    data = pa.table(
-        {
-            "info": pa.array(
-                [{"tags": [("a", 1)], "first_id": 7, "secondId": 8}], type=info
-            )
-        }
-    )
-    table = db.create_table("mixed", data)
-    table.update(values={"info": Mixed(tags={"b": 2}, first_id=42, second_id=99)})
-    assert table.to_arrow().to_pylist() == [
-        {"info": {"tags": [("b", 2)], "first_id": 42, "secondId": 99}}
-    ]
+    data = pa.table({"info": pa.array([{"tags": None, "score": 7}], type=info)})
+    table = lancedb.connect(tmp_path).create_table("t", data)
+
+    table.update(values={"info": Info(score=42)})
+
+    assert table.to_arrow().to_pylist() == [{"info": {"tags": None, "score": 42}}]
 
 
 @pytest.mark.parametrize(

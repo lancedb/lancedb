@@ -1244,6 +1244,24 @@ def _finalize_overwrite_null_field(
     return inferred
 
 
+def _update_target_type(schema: pa.Schema, target: str) -> Optional[pa.DataType]:
+    """The type of the column or nested field that an update writes to."""
+    if target in schema.names:
+        return schema.field(target).type
+    try:
+        path = _parse_field_path(target)
+    except ValueError:
+        return None
+    if path[0] not in schema.names:
+        return None
+    data_type = schema.field(path[0]).type
+    for name in path[1:]:
+        if not pa.types.is_struct(data_type) or data_type.get_field_index(name) < 0:
+            return None
+        data_type = data_type.field(name).type
+    return data_type
+
+
 def _finalize_overwrite_nulls(
     schema: pa.Schema, overwrite_schema: pa.Schema
 ) -> pa.Schema:
@@ -11441,11 +11459,12 @@ class AsyncTable:
         schema = await self.schema()
         if updates is not None:
             # A dict is a map or a struct depending on the column it is written to.
-            types = {field.name: field.type for field in schema}
-            updates_sql = {
-                k: value_to_sql(mark_maps_by_type(v, types[k]) if k in types else v)
-                for k, v in updates.items()
-            }
+            updates_sql = {}
+            for k, v in updates.items():
+                data_type = _update_target_type(schema, k)
+                if data_type is not None:
+                    v = mark_maps_by_type(v, data_type)
+                updates_sql[k] = value_to_sql(v)
         column_pairs = _embedding_column_pairs(schema.metadata)
         if column_pairs:
             # Metadata names are literal top-level fields; targets may be quoted.

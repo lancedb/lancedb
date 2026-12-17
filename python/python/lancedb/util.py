@@ -647,79 +647,26 @@ def _mark_maps_by_annotation(annotation: Any, value: Any) -> Any:
     return value
 
 
-def _plain_annotation(annotation: Any) -> Any:
-    from .pydantic import _resolve_named_type, _unwrap_optional_annotation
-
-    annotation = _resolve_named_type(annotation)
-    inner = _unwrap_optional_annotation(annotation)
-    if inner is not None:
-        annotation = inner
-    if typing.get_origin(annotation) is typing.Annotated:
-        annotation = typing.get_args(annotation)[0]
-    return annotation
-
-
-def _model_to_struct(
-    model_type: type[pydantic.BaseModel], dumped: dict, data_type: pa.StructType
-) -> dict:
-    """Key each field of a dumped model by the struct field it is written to.
-
-    dumped uses the Python field names. A field goes to the struct field with its
-    Python name, which is what a LanceModel schema uses, and to its alias only
-    when the struct has no field with the Python name. Each field is matched on
-    its own, so aliases cannot move a value to another field.
-    """
-    types = {field.name: field.type for field in data_type}
-    result = {}
-    for name, info in model_type.model_fields.items():
-        if name not in dumped:
-            continue
-        key = name
-        if name not in types:
-            for alias in (info.serialization_alias, info.alias):
-                if alias and alias in types:
-                    key = alias
-                    break
-        value = dumped[name]
-        if key in types:
-            value = _for_type(info.annotation, value, types[key])
-        result[key] = value
-    return result
-
-
-def _for_type(annotation: Any, value: Any, data_type: pa.DataType) -> Any:
-    from .pydantic import model_to_dict
-
-    if value is None:
+def _mark_maps_by_type(value: Any, data_type: pa.DataType) -> Any:
+    # Models are left alone: value_to_sql reads their annotations.
+    if value is None or isinstance(value, pydantic.BaseModel):
         return value
-    if isinstance(value, pydantic.BaseModel):
-        annotation = type(value)
-        value = model_to_dict(value, by_alias=False)
-    annotation = _plain_annotation(annotation)
-    origin = typing.get_origin(annotation)
-    args = typing.get_args(annotation)
     if pa.types.is_struct(data_type) and isinstance(value, dict):
-        if isinstance(annotation, type) and issubclass(annotation, pydantic.BaseModel):
-            return _model_to_struct(annotation, value, data_type)
         types = {field.name: field.type for field in data_type}
         return {
-            k: _for_type(Any, v, types[k]) if k in types else v
+            k: _mark_maps_by_type(v, types[k]) if k in types else v
             for k, v in value.items()
         }
     if pa.types.is_map(data_type) and isinstance(value, dict):
-        item = args[1] if origin in (dict, collections.abc.Mapping) else Any
         return _SqlMap(
-            {k: _for_type(item, v, data_type.item_type) for k, v in value.items()}
+            {k: _mark_maps_by_type(v, data_type.item_type) for k, v in value.items()}
         )
     if (
         pa.types.is_list(data_type)
         or pa.types.is_large_list(data_type)
         or pa.types.is_fixed_size_list(data_type)
     ) and isinstance(value, (list, tuple)):
-        element = Any
-        if origin in (list, tuple, set, frozenset, collections.abc.Sequence):
-            element = next((arg for arg in args if arg is not Ellipsis), Any)
-        return [_for_type(element, v, data_type.value_type) for v in value]
+        return [_mark_maps_by_type(v, data_type.value_type) for v in value]
     return value
 
 
@@ -728,12 +675,12 @@ def mark_maps_by_type(value: Any, data_type: pa.DataType) -> Any:
 
     A plain dict does not say whether it is a struct or a map, so the type of the
     column it is written to does. Structs, lists and map values are followed to
-    any depth. Models written to a struct are dumped with their Python field
-    names and matched to the struct one field at a time.
+    any depth. Models are returned as they are, value_to_sql marks their maps from
+    their annotations.
     """
     if value is None or not type_contains_map(data_type):
         return value
-    return _for_type(Any, value, data_type)
+    return _mark_maps_by_type(value, data_type)
 
 
 @value_to_sql.register(pydantic.BaseModel)
