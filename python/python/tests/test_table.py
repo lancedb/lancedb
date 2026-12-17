@@ -5572,6 +5572,23 @@ def test_update_types(mem_db: DBConnection):
     assert actual == expected
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        bytearray(),
+        bytearray(b"new"),
+        memoryview(bytearray(b"xnewy"))[1:4],
+    ],
+)
+def test_update_binary_bytes_like(mem_db: DBConnection, value):
+    table = mem_db.create_table("binary_update", [{"id": 1, "payload": b"old"}])
+
+    result = table.update(where="id = 1", values={"payload": value})
+
+    assert result.rows_updated == 1
+    assert table.to_arrow()["payload"].to_pylist() == [bytes(value)]
+
+
 def _extension_batch(
     row_id, value, metadata, *, nested, storage_type=pa.large_binary()
 ):
