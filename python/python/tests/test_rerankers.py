@@ -358,6 +358,53 @@ def test_linear_combination_rejects_non_finite_fill(fill):
         LinearCombinationReranker(fill=fill)
 
 
+@pytest.mark.parametrize("weight", [float("nan"), -0.1, 1.1])
+def test_linear_combination_rejects_invalid_weight_assignment(weight):
+    reranker = LinearCombinationReranker(weight=0.7)
+
+    with pytest.raises(ValueError, match="weight must be between 0 and 1"):
+        reranker.weight = weight
+
+    assert reranker.weight == 0.7
+
+
+@pytest.mark.parametrize("fill", [float("nan"), float("inf"), float("-inf")])
+def test_linear_combination_rejects_non_finite_fill_assignment(fill):
+    reranker = LinearCombinationReranker(fill=1.0)
+
+    with pytest.raises(ValueError, match="fill must be finite"):
+        reranker.fill = fill
+
+    assert reranker.fill == 1.0
+
+
+def test_linear_combination_accepts_valid_assignment_for_next_rerank():
+    vector_results = pa.table(
+        {
+            "_rowid": pa.array([1], pa.uint64()),
+            "_distance": pa.array([0.1], pa.float32()),
+            "text": ["vector hit"],
+        }
+    )
+    fts_results = pa.table(
+        {
+            "_rowid": pa.array([2], pa.uint64()),
+            "_score": pa.array([0.8], pa.float32()),
+            "text": ["fts hit"],
+        }
+    )
+    reranker = LinearCombinationReranker(weight=0.7, fill=1.0)
+
+    reranker.weight = 0.0
+    reranker.fill = 0.5
+    result = reranker.rerank_hybrid("query", vector_results, fts_results)
+
+    assert reranker.weight == 0.0
+    assert reranker.fill == 0.5
+    assert result["_rowid"].to_pylist() == [2, 1]
+    assert result["_relevance_score"].to_pylist() == pytest.approx([0.8, 0.5])
+
+
 @pytest.mark.parametrize("k", [float("nan"), float("inf"), float("-inf"), 0, -1])
 def test_rrf_rejects_invalid_k(k):
     with pytest.raises(ValueError, match="K must be finite and greater than 0"):
