@@ -5795,6 +5795,39 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             # table (#3030).
             return Reranker._keep_relevance_score(reranker, empty)
 
+        if (
+            batched_vector_query is not False
+            and vector_results.num_rows > 0
+            and "query_index" in vector_results.column_names
+            and "query_index" not in fts_results.column_names
+        ):
+            # Independent vector searches: fuse each one with the text search
+            # on its own, as if it had been run alone.
+            query_indices = vector_results["query_index"]
+            pages = []
+            for query_index in sorted(pc.unique(query_indices).to_pylist()):
+                page = LanceHybridQueryBuilder._combine_hybrid_results(
+                    fts_results=fts_results,
+                    vector_results=vector_results.filter(
+                        pc.equal(query_indices, query_index)
+                    ).drop(["query_index"]),
+                    norm=norm,
+                    fts_query=fts_query,
+                    reranker=reranker,
+                    limit=limit,
+                    with_row_ids=with_row_ids,
+                    offset=offset,
+                    batched_vector_query=False,
+                )
+                pages.append(
+                    page.add_column(
+                        0,
+                        vector_results.schema.field("query_index"),
+                        pa.array([query_index] * page.num_rows, query_indices.type),
+                    )
+                )
+            return pa.concat_tables(pages, promote_options="default")
+
         original_distances = None
         original_distance_row_ids = None
         original_distance_query_indices = None
