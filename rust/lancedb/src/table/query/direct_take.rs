@@ -723,7 +723,7 @@ mod tests {
         );
         let direct = match take.execute().await {
             Err(err) => Err(err),
-            Ok(stream) => stream.try_collect::<Vec<_>>().await.map_err(Into::into),
+            Ok(stream) => stream.try_collect::<Vec<_>>().await,
         };
         assert!(
             direct.is_err(),
