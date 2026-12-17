@@ -292,8 +292,14 @@ impl FreshnessHeaders {
         if let Some(v) = self.min_version {
             request = request.header(MIN_VERSION_HEADER, v.to_string());
         }
-        if let Some(ts) = self.min_timestamp {
-            let dt: chrono::DateTime<chrono::Utc> = ts.into();
+        // SystemTime can be pre-epoch or exceed Chrono's range. Omit an unrepresentable floor.
+        if let Some(dt) = self
+            .min_timestamp
+            .and_then(|ts| ts.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .and_then(|d| {
+                chrono::DateTime::from_timestamp(d.as_secs().try_into().ok()?, d.subsec_nanos())
+            })
+        {
             request = request.header(MIN_TIMESTAMP_HEADER, dt.to_rfc3339());
         }
         if let Some(v) = self.min_read_version {
@@ -621,7 +627,7 @@ fn compute_min_timestamp(
     let interval_based = match interval {
         None => None,
         Some(d) if d.is_zero() => Some(now),
-        Some(d) => Some(now.checked_sub(d).unwrap_or(now)),
+        Some(d) => now.checked_sub(d).filter(|t| *t >= SystemTime::UNIX_EPOCH),
     };
     match (interval_based, state.checkout_baseline) {
         (None, None) => None,
@@ -6375,6 +6381,20 @@ mod tests {
         let count = table
             .base_table()
             .count_rows(Some(Filter::Sql(r#""A" > 10"#.into())))
+            .await
+            .unwrap();
+        assert_eq!(count, 42);
+
+        let table = Table::new_with_handler("my_table", |request| {
+            let body: serde_json::Value =
+                serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+            assert_eq!(body["predicate"], "(`\\````` = 'v')");
+            http::Response::builder().status(200).body("42").unwrap()
+        });
+        let expr = crate::expr::col("\\``").eq(crate::expr::lit("v"));
+        let count = table
+            .base_table()
+            .count_rows(Some(Filter::Datafusion(expr)))
             .await
             .unwrap();
         assert_eq!(count, 42);
@@ -19607,7 +19627,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_query_with_datafusion_filter() {
-        use datafusion_expr::{col, lit};
+        use crate::expr::{col, lit};
 
         let expected_data = RecordBatch::try_new(
             Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
@@ -19626,7 +19646,7 @@ mod tests {
             // The Datafusion expression should be serialized to SQL
             let filter = body.get("filter").expect("filter should be present");
             let filter_str = filter.as_str().expect("filter should be a string");
-            // col("x") > lit(10) AND col("status") = lit("active")
+            assert!(filter_str.contains("`a````b`"));
             assert!(
                 filter_str.contains("x") && filter_str.contains("10"),
                 "Filter should contain 'x' and '10', got: {}",
@@ -19647,7 +19667,10 @@ mod tests {
         });
 
         // Use only_if_expr with a Datafusion expression
-        let expr = col("x").gt(lit(10)).and(col("status").eq(lit("active")));
+        let expr = col("x")
+            .gt(lit(10))
+            .and(col("status").eq(lit("active")))
+            .and(col("a``b").is_not_null());
         let data = table
             .query()
             .only_if_expr(expr)
@@ -20510,6 +20533,99 @@ mod tests {
             compute_min_timestamp(&state, Some(Duration::from_secs(60)), now),
             Some(recent_baseline)
         );
+    }
+
+    #[test]
+    fn test_compute_min_timestamp_stops_at_unix_epoch() {
+        let now = SystemTime::now();
+        let since_epoch = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("wall clock must be after UNIX_EPOCH");
+        let baseline = now - Duration::from_secs(60);
+
+        // Exact epoch boundary is still representable.
+        assert_eq!(
+            compute_min_timestamp(&FreshnessState::default(), Some(since_epoch), now),
+            Some(SystemTime::UNIX_EPOCH)
+        );
+
+        let state_with_baseline = FreshnessState {
+            checkout_baseline: Some(baseline),
+            ..FreshnessState::default()
+        };
+        assert_eq!(
+            compute_min_timestamp(&state_with_baseline, Some(since_epoch), now),
+            Some(baseline)
+        );
+
+        // Intervals exceeding time since UNIX_EPOCH (including Duration::MAX) must not
+        // underflow into strong consistency (`Some(now)`) or produce pre-epoch timestamps.
+        for interval in [
+            since_epoch + Duration::from_secs(1),
+            Duration::from_secs(10_000_000_000_000),
+            Duration::MAX,
+        ] {
+            assert_eq!(
+                compute_min_timestamp(&FreshnessState::default(), Some(interval), now),
+                None,
+                "interval {interval:?} should produce no floor without baseline"
+            );
+            assert_eq!(
+                compute_min_timestamp(&state_with_baseline, Some(interval), now),
+                Some(baseline),
+                "interval {interval:?} should preserve only baseline"
+            );
+        }
+    }
+
+    #[test]
+    fn test_freshness_headers_apply_omits_unrepresentable_timestamps() {
+        let client = reqwest::Client::new();
+
+        // Valid post-epoch timestamp emits header.
+        let valid = FreshnessHeaders {
+            min_timestamp: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+            ..FreshnessHeaders::default()
+        };
+        let req = valid
+            .apply(client.get("http://localhost/test"))
+            .build()
+            .unwrap();
+        assert!(req.headers().contains_key(MIN_TIMESTAMP_HEADER));
+
+        // Pre-epoch timestamps (including values outside Chrono's range on Unix) must not
+        // panic and must omit the header.
+        for delta in [
+            Duration::from_secs(1),
+            Duration::from_secs(10_000_000_000_000),
+        ] {
+            if let Some(pre_epoch) = SystemTime::UNIX_EPOCH.checked_sub(delta) {
+                let headers = FreshnessHeaders {
+                    min_timestamp: Some(pre_epoch),
+                    ..FreshnessHeaders::default()
+                };
+                let req = headers
+                    .apply(client.get("http://localhost/test"))
+                    .build()
+                    .unwrap();
+                assert!(!req.headers().contains_key(MIN_TIMESTAMP_HEADER));
+            }
+        }
+
+        // Far-future timestamps outside Chrono's DateTime range must also omit cleanly.
+        if let Some(far_future) =
+            SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(i64::MAX as u64))
+        {
+            let headers = FreshnessHeaders {
+                min_timestamp: Some(far_future),
+                ..FreshnessHeaders::default()
+            };
+            let req = headers
+                .apply(client.get("http://localhost/test"))
+                .build()
+                .unwrap();
+            assert!(!req.headers().contains_key(MIN_TIMESTAMP_HEADER));
+        }
     }
 
     /// Allowed slop when comparing a header timestamp against a locally

@@ -1050,4 +1050,159 @@ mod tests {
         assert!(got[1].is_nan());
         assert!(got[2].is_nan());
     }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_f16_batch_kernels_match_pair_bit_for_bit() {
+        let (dp, db) = (dot::DOT_F16.candidates(), dot::DOT_F16_BATCH.candidates());
+        let (cp, cb) = (
+            cosine::COSINE_F16.candidates(),
+            cosine::COSINE_F16_BATCH.candidates(),
+        );
+        assert_eq!((dp.len(), cp.len()), (db.len(), cb.len()));
+        for dim in [1usize, 7, 8, 15, 16, 31, 32, 131, 1024] {
+            let q: Vec<f16> = (0..dim)
+                .map(|i| f16::from_f32((i as f32 * 0.37).sin() + 1.25))
+                .collect();
+            let xn = norm_l2(&q);
+            for rows in [0usize, 1, 3, 4, 5] {
+                let b1: Vec<f16> = (0..rows * dim)
+                    .map(|i| f16::from_f32((i as f32 * 0.73).cos() * 2.0 + 0.5))
+                    .collect();
+                let (b2, mut got) = (vec![f16::NEG_ZERO; rows * dim], vec![f32::NAN; rows]);
+                for (p, b) in dp.iter().zip(db) {
+                    assert_eq!(p.features(), b.features(), "{} vs {}", p.name(), b.name());
+                    if let (Some(pk), Some(bk)) = (p.kernel(), b.kernel()) {
+                        for data in [&b1, &b2] {
+                            bk.call(&q, data, dim, &mut got);
+                            for (&g, y) in got.iter().zip(data.chunks_exact(dim)) {
+                                assert_eq!(g.to_bits(), pk.call(&q, y).to_bits());
+                            }
+                        }
+                    }
+                }
+                for (p, b) in cp.iter().zip(cb) {
+                    assert_eq!(p.features(), b.features(), "{} vs {}", p.name(), b.name());
+                    if let (Some(pk), Some(bk)) = (p.kernel(), b.kernel()) {
+                        bk.call(&q, &b1, dim, &mut got);
+                        for (&g, y) in got.iter().zip(b1.chunks_exact(dim)) {
+                            assert_eq!(g.to_bits(), pk.call(&q, xn, y).to_bits());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_f16_kernels_precision_and_edge_cases() {
+        use approx::assert_relative_eq;
+        let dot_ref = |a: &[f16], b: &[f16]| -> f64 {
+            a.iter().zip(b).map(|(x, y)| x.to_f64() * y.to_f64()).sum()
+        };
+        let dots: Vec<_> = dot::DOT_F16
+            .candidates()
+            .iter()
+            .filter(|c| c.name().contains("f16c"))
+            .filter_map(|c| c.kernel())
+            .collect();
+        let norms: Vec<_> = norm_l2::NORM_L2_F16
+            .candidates()
+            .iter()
+            .filter(|c| c.name().contains("f16c"))
+            .filter_map(|c| c.kernel())
+            .collect();
+        let coss: Vec<_> = cosine::COSINE_F16
+            .candidates()
+            .iter()
+            .filter(|c| c.name().contains("f16c"))
+            .filter_map(|c| c.kernel())
+            .collect();
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx")
+            && std::is_x86_feature_detected!("fma")
+            && std::is_x86_feature_detected!("f16c")
+        {
+            assert_eq!((dots.len(), norms.len(), coss.len()), (1, 1, 1));
+        }
+        let Some(&norm_f16c) = norms.first() else {
+            return;
+        };
+        let small = f16::from_f32(2.0f32.powi(-12));
+        for dim in [1536, 4048] {
+            for lead in [1, 8, 16, 32] {
+                let (mut x, mut y_opp, mut y_zt) =
+                    (vec![small; dim], vec![small; dim], vec![f16::ZERO; dim]);
+                x[..lead].fill(f16::ONE);
+                y_opp[..lead].fill(f16::from_f32(-1.0));
+                y_zt[..lead].fill(f16::ONE);
+                let (wd, wn) = (dot_ref(&x, &x) as f32, dot_ref(&x, &x).sqrt() as f32);
+                for &k in &dots {
+                    assert_relative_eq!(k.call(&x, &x), wd, max_relative = 1e-6);
+                }
+                for &k in &norms {
+                    assert_relative_eq!(k.call(&x), wn, max_relative = 1e-6);
+                }
+                for (xv, yv) in [(&x, &y_opp), (&y_zt, &x)] {
+                    let xn = norm_f16c.call(xv);
+                    let w = (1.0
+                        - dot_ref(xv, yv) / (dot_ref(xv, xv).sqrt() * dot_ref(yv, yv).sqrt()))
+                        as f32;
+                    for &k in &coss {
+                        assert_relative_eq!(
+                            k.call(xv, xn, yv),
+                            w,
+                            epsilon = 1e-6,
+                            max_relative = 1e-6
+                        );
+                    }
+                }
+            }
+        }
+        let mk = |s| {
+            let mut v = vec![f16::ONE; 131];
+            v[65] = s;
+            v
+        };
+        let (ones, zeros) = (vec![f16::ONE; 131], vec![f16::ZERO; 131]);
+        let (sub, maxv, xn) = (
+            vec![f16::from_bits(1); 131],
+            vec![f16::MAX; 4048],
+            norm_f16c.call(&ones),
+        );
+        let (nan_v, pinf, ninf) = (mk(f16::NAN), mk(f16::INFINITY), mk(f16::NEG_INFINITY));
+        for &k in &dots {
+            assert_eq!((k.call(&[], &[]), k.call(&zeros, &zeros)), (0.0, 0.0));
+            assert!(k.call(&nan_v, &ones).is_nan());
+            assert_eq!(
+                (k.call(&pinf, &ones), k.call(&ninf, &ones)),
+                (f32::INFINITY, f32::NEG_INFINITY)
+            );
+            for v in [&sub, &maxv] {
+                assert_relative_eq!(k.call(v, v), dot_ref(v, v) as f32, max_relative = 1e-6);
+            }
+        }
+        for &k in &norms {
+            assert_eq!((k.call(&[]), k.call(&zeros)), (0.0, 0.0));
+            assert!(k.call(&nan_v).is_nan());
+            assert_eq!(
+                (k.call(&pinf), k.call(&ninf)),
+                (f32::INFINITY, f32::INFINITY)
+            );
+            for v in [&sub, &maxv] {
+                assert_relative_eq!(k.call(v), dot_ref(v, v).sqrt() as f32, max_relative = 1e-6);
+            }
+        }
+        for &k in &coss {
+            assert!(k.call(&[], 0.0, &[]).is_nan() && k.call(&ones, xn, &zeros).is_nan());
+            assert!(
+                k.call(&zeros, 0.0, &ones).is_nan()
+                    && k.call(&nan_v, norm_f16c.call(&nan_v), &ones).is_nan()
+            );
+            assert!(k.call(&ones, xn, &pinf).is_nan() && k.call(&ones, xn, &ninf).is_nan());
+            for v in [&sub, &maxv] {
+                assert!(k.call(v, norm_f16c.call(v), v).abs() <= 1e-6);
+            }
+        }
+    }
 }

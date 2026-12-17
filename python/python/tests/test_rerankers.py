@@ -2760,3 +2760,32 @@ def test_reject_invalid_top_n_before_request(provider, top_n):
 def test_accept_valid_top_n(provider, top_n):
     reranker = provider(model_name="test", top_n=top_n)
     assert reranker.top_n == top_n
+
+
+@pytest.mark.parametrize(
+    "scores, message",
+    [
+        ([[0.1, 0.9], [0.5, 0.5]], "one score per document"),
+        ([0.1, float("nan")], "finite float32"),
+        ([0.1, 1e100], "finite float32"),
+        (["0.1", "0.9"], "finite float32"),
+        ([[0.1], [0.9]], None),
+    ],
+)
+def test_cross_encoder_requires_one_finite_score_per_document(
+    monkeypatch, scores, message
+):
+    monkeypatch.setattr(
+        "lancedb.rerankers.cross_encoder.attempt_import_or_raise",
+        lambda *_: MagicMock(),
+    )
+    reranker = CrossEncoderReranker(device="cpu")
+    reranker.__dict__["model"] = MagicMock(predict=MagicMock(return_value=scores))
+    candidates = pa.table({"text": ["a", None, "b"]})
+    if message is None:
+        result = reranker.rerank_vector("query", candidates)
+        assert result["text"].to_pylist() == ["b", "a"]
+        assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.1])
+    else:
+        with pytest.raises(ValueError, match=message):
+            reranker.rerank_vector("query", candidates)

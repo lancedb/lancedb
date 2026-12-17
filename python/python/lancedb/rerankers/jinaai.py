@@ -2,27 +2,16 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
-import math
 import os
-import struct
 from functools import cached_property
 from typing import Union
 
 import pyarrow as pa
 
 from .base import Reranker
-from .util import validate_document_indices
+from .util import is_valid_relevance_score, validate_document_indices
 
 API_URL = "https://api.jina.ai/v1/rerank"
-
-
-def _is_valid_relevance_score(value: object) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return math.isfinite(struct.unpack("!f", struct.pack("!f", float(value)))[0])
-    except OverflowError:
-        return False
 
 
 class JinaReranker(Reranker):
@@ -119,7 +108,7 @@ class JinaReranker(Reranker):
         if not isinstance(results, list) or not all(
             isinstance(result, dict)
             and "index" in result
-            and _is_valid_relevance_score(result.get("relevance_score"))
+            and is_valid_relevance_score(result.get("relevance_score"))
             for result in results
         ):
             detail = body.get("detail")

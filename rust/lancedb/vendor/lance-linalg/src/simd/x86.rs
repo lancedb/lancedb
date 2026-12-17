@@ -15,6 +15,8 @@
 
 use std::arch::x86_64::*;
 
+use half::f16;
+
 /// Horizontal sum of the eight `f32` lanes of an `__m256`.
 ///
 /// Folds the upper 128-bit lane into the lower one, then reduces the
@@ -57,6 +59,60 @@ pub unsafe fn hsum256_pd(v: __m256d) -> f64 {
     _mm_cvtsd_f64(sum64)
 }
 
+/// Loads 8 `f16` values from `ptr` and widens them to `f32` via F16C.
+///
+/// # Safety
+/// Host must support AVX+F16C and `ptr` must be valid for 8 `f16` values.
+#[inline]
+#[target_feature(enable = "avx", enable = "f16c")]
+pub unsafe fn load_f16x8(ptr: *const f16) -> __m256 {
+    // SAFETY: Caller guarantees `ptr` is valid for 8 `f16` values (16 bytes).
+    _mm256_cvtph_ps(unsafe { _mm_loadu_si128(ptr.cast()) })
+}
+
+/// Packs horizontal sums of four `__m256` registers into one `__m128`,
+/// matching four [`hsum256_ps`] calls bit for bit.
+///
+/// # Safety
+/// Host must support AVX.
+#[inline]
+#[target_feature(enable = "avx")]
+pub unsafe fn hsum4_256_ps(a0: __m256, a1: __m256, a2: __m256, a3: __m256) -> __m128 {
+    let c0 = _mm_add_ps(_mm256_castps256_ps128(a0), _mm256_extractf128_ps::<1>(a0));
+    let c1 = _mm_add_ps(_mm256_castps256_ps128(a1), _mm256_extractf128_ps::<1>(a1));
+    let c2 = _mm_add_ps(_mm256_castps256_ps128(a2), _mm256_extractf128_ps::<1>(a2));
+    let c3 = _mm_add_ps(_mm256_castps256_ps128(a3), _mm256_extractf128_ps::<1>(a3));
+    let (t0, t1) = (_mm_unpacklo_ps(c0, c1), _mm_unpackhi_ps(c0, c1));
+    let (t2, t3) = (_mm_unpacklo_ps(c2, c3), _mm_unpackhi_ps(c2, c3));
+    let (r0, r1) = (_mm_movelh_ps(t0, t2), _mm_movehl_ps(t2, t0));
+    let (r2, r3) = (_mm_movelh_ps(t1, t3), _mm_movehl_ps(t3, t1));
+    // Pair `(r0 + r2) + (r1 + r3)` to match `hsum256_ps`'s `movehl` + `shuffle` order.
+    _mm_add_ps(_mm_add_ps(r0, r2), _mm_add_ps(r1, r3))
+}
+
+/// Adds horizontal sums of `ROWS` `__m256` registers into `tot` in `f64`,
+/// keeping every row bit-identical across tile widths.
+///
+/// # Safety
+/// Host must support AVX.
+#[inline]
+#[target_feature(enable = "avx")]
+pub unsafe fn hsum_add_f64<const ROWS: usize>(tot: &mut [f64; ROWS], v: &[__m256; ROWS]) {
+    // SAFETY: AVX is enabled; when `ROWS == 4` both arrays hold 4 elements.
+    unsafe {
+        if ROWS == 4 {
+            let p = v.as_ptr();
+            let s = hsum4_256_ps(*p, *p.add(1), *p.add(2), *p.add(3));
+            let sum = _mm256_add_pd(_mm256_loadu_pd(tot.as_ptr()), _mm256_cvtps_pd(s));
+            _mm256_storeu_pd(tot.as_mut_ptr(), sum);
+        } else {
+            for r in 0..ROWS {
+                tot[r] += hsum256_ps(v[r]) as f64;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,5 +146,24 @@ mod tests {
         // values for the unaligned load and horizontal reduction.
         let sum = unsafe { hsum256_pd(_mm256_loadu_pd(lanes.as_ptr())) };
         assert_eq!(sum, expected);
+    }
+
+    #[test]
+    fn f16_load_and_hsum4_match_scalar() {
+        if !(std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("f16c")) {
+            return;
+        }
+        let rows: [[f16; 8]; 4] = std::array::from_fn(|r| {
+            std::array::from_fn(|i| f16::from_f32(((r * 8 + i) as f32 * 0.37).sin() * 2.5))
+        });
+        // SAFETY: AVX and F16C were detected above, and each row has 8 elements.
+        unsafe {
+            let v: [__m256; 4] = rows.each_ref().map(|r| load_f16x8(r.as_ptr()));
+            let mut packed = [0.0f32; 4];
+            _mm_storeu_ps(packed.as_mut_ptr(), hsum4_256_ps(v[0], v[1], v[2], v[3]));
+            for i in 0..4 {
+                assert_eq!(packed[i].to_bits(), hsum256_ps(v[i]).to_bits());
+            }
+        }
     }
 }

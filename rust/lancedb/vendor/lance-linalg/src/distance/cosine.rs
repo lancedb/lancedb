@@ -50,8 +50,8 @@ pub trait Cosine: Dot + Normalize {
     /// in `batch` into the matching element of `output`.
     ///
     /// The default computes the norm of `x` once and calls
-    /// [`Cosine::cosine_fast`] per vector. `f32` overrides it with one batch
-    /// kernel call.
+    /// [`Cosine::cosine_fast`] per vector. `f32` and `f16` override it with
+    /// one batch kernel call.
     ///
     /// # Panics
     ///
@@ -92,14 +92,33 @@ impl Cosine for f16 {
         assert_equal_lengths(x.len(), y.len());
         COSINE_F16.get().call(x, x_norm, y)
     }
+
+    fn cosine_batch_into(x: &[Self], batch: &[Self], dimension: usize, output: &mut [f32]) {
+        assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
+        #[cfg(target_arch = "x86_64")]
+        COSINE_F16_BATCH.get().call(x, batch, dimension, output);
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let (x_norm, kernel) = (norm_l2(x), COSINE_F16.get());
+            for (distance, y) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
+                *distance = kernel.call(x, x_norm, y);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn cosine_f16_uses_f16c() -> bool {
+    COSINE_F16.selected().name() == x86::COSINE_F16_F16C.name()
 }
 
 lance_core::dispatch! {
     pub(super) static COSINE_F16: Dispatch<CosineKernel<f16>> = &[
         #[cfg(all(kernel_support = "avx512_f16", target_arch = "x86_64"))]
         half_c::COSINE_F16_AVX512,
-        #[cfg(all(kernel_support = "half", target_arch = "x86_64"))]
-        half_c::COSINE_F16_AVX2,
+        #[cfg(target_arch = "x86_64")]
+        x86::COSINE_F16_F16C,
         #[cfg(all(kernel_support = "half", target_arch = "aarch64"))]
         half_c::COSINE_F16_NEON,
         #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
@@ -107,6 +126,17 @@ lance_core::dispatch! {
         #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
         half_c::COSINE_F16_LSX,
         COSINE_F16_SCALAR,
+    ];
+}
+
+#[cfg(target_arch = "x86_64")]
+lance_core::dispatch! {
+    /// Batch cosine dispatch for f16 on x86_64, mirroring [`COSINE_F16`].
+    pub(super) static COSINE_F16_BATCH: Dispatch<BatchKernel<f16>> = &[
+        #[cfg(kernel_support = "avx512_f16")]
+        half_c::COSINE_F16_BATCH_AVX512,
+        x86::COSINE_F16_BATCH_F16C,
+        COSINE_F16_BATCH_SCALAR,
     ];
 }
 
@@ -134,6 +164,18 @@ lance_core::target_kernel! {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(COSINE_F16_BATCH_SCALAR: BatchKernel<f16>)]
+    fn cosine_batch_f16_scalar(x: &[f16], batch: &[f16], dimension: usize, output: &mut [f32]) {
+        let (x, x_norm) = (&x[..dimension], norm_l2(&x[..dimension]));
+        for (distance, y) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
+            *distance = cosine_scalar(x, x_norm, y);
+        }
+    }
+}
+
 lance_core::target_kernel! {
     #[target_features()]
     #[candidate(COSINE_BF16_SCALAR: CosineKernel<bf16>)]
@@ -156,13 +198,6 @@ mod half_c {
         unsafe extern "C" {
             #[cfg(all(kernel_support = "avx512_f16", target_arch = "x86_64"))]
             pub fn cosine_f16_avx512(
-                x: *const f16,
-                x_norm: f32,
-                y: *const f16,
-                dimension: u32,
-            ) -> f32;
-            #[cfg(target_arch = "x86_64")]
-            pub fn cosine_f16_avx2(
                 x: *const f16,
                 x_norm: f32,
                 y: *const f16,
@@ -229,14 +264,24 @@ mod half_c {
             => (x.as_ptr(), x_norm, y.as_ptr(), x.len().min(y.len()) as u32);
         #[cfg(all(kernel_support = "avx512_f16", target_arch = "x86_64"))]
         COSINE_F16_AVX512: CosineKernel<f16> = cosine_f16_avx512("avx512fp16");
-        #[cfg(target_arch = "x86_64")]
-        COSINE_F16_AVX2: CosineKernel<f16> = cosine_f16_avx2("avx2", "fma", "f16c", "bmi1", "bmi2");
         #[cfg(target_arch = "aarch64")]
         COSINE_F16_NEON: CosineKernel<f16> = cosine_f16_neon("neon", "fp16");
         #[cfg(target_arch = "loongarch64")]
         COSINE_F16_LASX: CosineKernel<f16> = cosine_f16_lasx("lasx");
         #[cfg(target_arch = "loongarch64")]
         COSINE_F16_LSX: CosineKernel<f16> = cosine_f16_lsx("lsx");
+    }
+
+    #[cfg(all(kernel_support = "avx512_f16", target_arch = "x86_64"))]
+    lance_core::target_kernel! {
+        #[target_features("avx512fp16")]
+        #[candidate(pub(super) COSINE_F16_BATCH_AVX512: crate::distance::BatchKernel<f16>)]
+        fn cosine_batch_f16_avx512(x: &[f16], batch: &[f16], dim: usize, out: &mut [f32]) {
+            let (x, x_norm) = (&x[..dim], super::norm_l2(&x[..dim]));
+            for (slot, y) in out.iter_mut().zip(batch.chunks_exact(dim)) {
+                *slot = cosine_f16_avx512(x, x_norm, y);
+            }
+        }
     }
 
     half_c_kernels! {
@@ -258,7 +303,6 @@ mod half_c {
     #[cfg(target_arch = "x86_64")]
     const _: () = {
         use crate::distance::half_c_objects::{HASWELL, same_features};
-        assert!(same_features(COSINE_F16_AVX2.features(), HASWELL));
         assert!(same_features(COSINE_BF16_AVX2.features(), HASWELL));
     };
     #[cfg(all(target_arch = "x86_64", kernel_support = "avx512_f16"))]
@@ -474,6 +518,8 @@ lance_core::target_kernel! {
 pub(super) mod x86 {
     use std::arch::x86_64::*;
 
+    use half::f16;
+
     use super::{
         CosineKernel, CosineWithNormsKernel, cosine_f32_from_sums, cosine_f32_with_norms, dot,
         norm_l2, norm_l2_impl,
@@ -481,7 +527,7 @@ pub(super) mod x86 {
     use crate::distance::BatchKernel;
     use crate::simd::f32::{f32x8, f32x16};
     use crate::simd::f64::{f64x4, f64x8};
-    use crate::simd::x86::{hsum256_pd, hsum256_ps};
+    use crate::simd::x86::{hsum_add_f64, hsum4_256_ps, hsum256_pd, hsum256_ps, load_f16x8};
     use crate::simd::{FloatSimd, SIMD};
 
     /// A preloaded 8-dimension key for every x86 batch kernel. SSE is part of
@@ -985,6 +1031,156 @@ pub(super) mod x86 {
             let y_norm_sq = (yy_main + tail_y_norm) as f32;
             let xy = (xy_main + tail_xy) as f32;
             1.0 - xy / x_norm / y_norm_sq.sqrt()
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx", enable = "fma", enable = "f16c")]
+    unsafe fn cosine_batch_f16_fixed<const N: usize>(
+        x: &[f16],
+        x_norm: f32,
+        batch: &[f16],
+        out: &mut [f32],
+    ) {
+        // SAFETY: Caller validates `x.len() == N * 8` and `batch.len() == out.len() * N * 8`.
+        unsafe {
+            let q: [__m256; N] = std::array::from_fn(|k| load_f16x8(x.as_ptr().add(k * 8)));
+            macro_rules! accum {
+                ($yp:expr) => {{
+                    let yp: *const f16 = $yp;
+                    let y0 = load_f16x8(yp);
+                    let (mut xy, mut yy) = (_mm256_mul_ps(q[0], y0), _mm256_mul_ps(y0, y0));
+                    for (k, &qk) in q.iter().enumerate().skip(1) {
+                        let yk = load_f16x8(yp.add(k * 8));
+                        xy = _mm256_fmadd_ps(qk, yk, xy);
+                        yy = _mm256_fmadd_ps(yk, yk, yy);
+                    }
+                    (xy, yy)
+                }};
+            }
+            let (bp, num_rows, mut row) = (batch.as_ptr(), out.len(), 0);
+            let (xn4, one4) = (_mm_set1_ps(x_norm), _mm_set1_ps(1.0));
+            while row + 4 <= num_rows {
+                let (mut xys, mut yys) = ([_mm256_setzero_ps(); 4], [_mm256_setzero_ps(); 4]);
+                for r in 0..4 {
+                    (xys[r], yys[r]) = accum!(bp.add((row + r) * (N * 8)));
+                }
+                let xy4 = hsum4_256_ps(xys[0], xys[1], xys[2], xys[3]);
+                let yy4 = hsum4_256_ps(yys[0], yys[1], yys[2], yys[3]);
+                let res = _mm_sub_ps(one4, _mm_div_ps(xy4, _mm_mul_ps(xn4, _mm_sqrt_ps(yy4))));
+                _mm_storeu_ps(out.as_mut_ptr().add(row), res);
+                row += 4;
+            }
+            while row < num_rows {
+                let (xy, yy) = accum!(bp.add(row * (N * 8)));
+                out[row] = 1.0 - hsum256_ps(xy) / (x_norm * hsum256_ps(yy).sqrt());
+                row += 1;
+            }
+        }
+    }
+
+    /// Processes `ROWS` rows of length `dim` with two-level `f64` folding every
+    /// 128 elements (`<= 16` FMAs/lane per block, `< 1e-6` rel error). 4-row tiling
+    /// holds 8 YMM accumulators (`4 xy + 4 yy`), fitting spill-free in 16 YMMs.
+    #[inline]
+    #[target_feature(enable = "avx", enable = "fma", enable = "f16c")]
+    unsafe fn cosine_f16_tile<const ROWS: usize>(
+        xp: *const f16,
+        x_norm: f32,
+        bp: *const f16,
+        dim: usize,
+        out: *mut f32,
+    ) {
+        let vec_end = dim & !7;
+        // SAFETY: AVX, FMA, and F16C are enabled; caller bounds `xp`, `bp`, and `out`.
+        unsafe {
+            let p: [*const f16; ROWS] = std::array::from_fn(|r| bp.add(r * dim));
+            let (mut txy, mut tyy, mut i) = ([0.0f64; ROWS], [0.0f64; ROWS], 0);
+            while i < vec_end {
+                let block_end = (i + 128).min(vec_end);
+                let (mut xy, mut yy) = ([_mm256_setzero_ps(); ROWS], [_mm256_setzero_ps(); ROWS]);
+                while i < block_end {
+                    let q = load_f16x8(xp.add(i));
+                    for r in 0..ROWS {
+                        let y = load_f16x8(p[r].add(i));
+                        xy[r] = _mm256_fmadd_ps(q, y, xy[r]);
+                        yy[r] = _mm256_fmadd_ps(y, y, yy[r]);
+                    }
+                    i += 8;
+                }
+                hsum_add_f64(&mut txy, &xy);
+                hsum_add_f64(&mut tyy, &yy);
+            }
+            if ROWS == 4 && i == dim {
+                let (xy, yy) = (_mm256_loadu_pd(txy.as_ptr()), _mm256_loadu_pd(tyy.as_ptr()));
+                let den = _mm256_mul_pd(_mm256_set1_pd(x_norm as f64), _mm256_sqrt_pd(yy));
+                let res = _mm256_sub_pd(_mm256_set1_pd(1.0), _mm256_div_pd(xy, den));
+                _mm_storeu_ps(out, _mm256_cvtpd_ps(res));
+            } else {
+                for j in i..dim {
+                    let qf = (*xp.add(j)).to_f32() as f64;
+                    for r in 0..ROWS {
+                        let yf = (*p[r].add(j)).to_f32() as f64;
+                        txy[r] += qf * yf;
+                        tyy[r] += yf * yf;
+                    }
+                }
+                for r in 0..ROWS {
+                    *out.add(r) = (1.0 - txy[r] / ((x_norm as f64) * tyy[r].sqrt())) as f32;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx", enable = "fma", enable = "f16c")]
+    unsafe fn cosine_f16_batch_impl(
+        x: &[f16],
+        x_norm: f32,
+        batch: &[f16],
+        dim: usize,
+        out: &mut [f32],
+    ) {
+        let num_rows = out.len();
+        let (x, batch) = (&x[..dim], &batch[..num_rows * dim]);
+        // SAFETY: AVX, FMA, and F16C are enabled; lengths validated above.
+        unsafe {
+            match dim {
+                8 => return cosine_batch_f16_fixed::<1>(x, x_norm, batch, out),
+                16 => return cosine_batch_f16_fixed::<2>(x, x_norm, batch, out),
+                32 => return cosine_batch_f16_fixed::<4>(x, x_norm, batch, out),
+                _ => {}
+            }
+            let (xp, bp, op, mut row) = (x.as_ptr(), batch.as_ptr(), out.as_mut_ptr(), 0);
+            while row + 4 <= num_rows {
+                cosine_f16_tile::<4>(xp, x_norm, bp.add(row * dim), dim, op.add(row));
+                row += 4;
+            }
+            while row < num_rows {
+                cosine_f16_tile::<1>(xp, x_norm, bp.add(row * dim), dim, op.add(row));
+                row += 1;
+            }
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("avx", "fma", "f16c")]
+        #[candidate(pub(super) COSINE_F16_F16C: CosineKernel<f16>)]
+        #[inline]
+        pub(in crate::distance) fn cosine_f16_f16c(x: &[f16], x_norm: f32, y: &[f16]) -> f32 {
+            let (d, mut o) = (x.len().min(y.len()), 0.0f32);
+            // SAFETY: AVX, FMA, and F16C are enabled.
+            unsafe { cosine_f16_batch_impl(&x[..d], x_norm, &y[..d], d, std::slice::from_mut(&mut o)) };
+            o
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("avx", "fma", "f16c")]
+        #[candidate(pub(super) COSINE_F16_BATCH_F16C: BatchKernel<f16>)]
+        pub(super) fn cosine_batch_f16_f16c(x: &[f16], b: &[f16], d: usize, o: &mut [f32]) {
+            // SAFETY: AVX, FMA, and F16C are enabled.
+            unsafe { cosine_f16_batch_impl(x, norm_l2(&x[..d]), b, d, o) }
         }
     }
 }
@@ -1801,6 +1997,7 @@ mod tests {
                 assert_relative_eq!(*distance, expected, max_relative = 1e-5, epsilon = 1e-6);
             }
         }
+        check::<f16>(dimension);
         check::<f32>(dimension);
         check::<f64>(dimension);
     }

@@ -331,6 +331,10 @@ impl MultivecCosine for f16 {
         dim: usize,
         rows: &ListArray,
     ) -> Vec<f32> {
+        #[cfg(target_arch = "x86_64")]
+        if super::cosine::cosine_f16_uses_f16c() {
+            return f16c_x86::multivec_f16c_rows(query, query_norms, values, dim, rows);
+        }
         // When `fp16kernels` selects a C `-ffast-math` half kernel at runtime,
         // keep exact `cosine_fast` so compiler-specific contractions never
         // diverge from single-pair `cosine_distance`.
@@ -3186,6 +3190,653 @@ fn multivec_half_scalar32_rows<T: Cosine + Copy>(
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// Exact F16C norm-reusing L1d-blocked multivector cosine kernels for `f16`
+// on x86_64. Matches `cosine::x86::cosine_f16_f16c` bit-for-bit across both
+// the fixed-width `dim in {8, 16, 32}` f32 path and the general 128-element
+// f64-folded path, using O(1) stack scratch (0 B widened heap allocation).
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
+mod f16c_x86 {
+    use std::arch::x86_64::*;
+
+    use arrow_array::{Array, ListArray};
+    use half::f16;
+
+    use super::{
+        MultivecRowKernel, STACK_MIN_KEYS, cosine_row_with_pair, f32_to_total_key, init_min_keys,
+        is_finite_positive, multivec_rows_fallback, sum_min_keys, validate_multivec_row_shape,
+    };
+    use crate::distance::cosine::x86::cosine_f16_f16c;
+    use crate::simd::x86::{hsum_add_f64, hsum4_256_ps, hsum256_ps, load_f16x8};
+
+    /// Documents per L1d strip (`32 * 128 * 4 B = 16 KiB` widened block).
+    const V_STRIP: usize = 32;
+    /// Queries per L1d group (`32 * 32 * 8 B = 8 KiB` dot-product accumulators).
+    const Q_GROUP: usize = 32;
+
+    pub(super) const F16C_ROW_CANDIDATES: &[lance_core::utils::cpu::Candidate<
+        MultivecRowKernel<f16>,
+    >] = &[MULTIVEC_COSINE_F16C_AVX512, MULTIVEC_COSINE_F16C_FMA];
+
+    #[inline]
+    #[target_feature(enable = "avx", enable = "fma", enable = "f16c")]
+    unsafe fn f16c_pair_fallback(
+        query: &[f16],
+        query_norms: &[f32],
+        row_vals: &[f16],
+        dim: usize,
+    ) -> f32 {
+        cosine_row_with_pair(query, query_norms, row_vals, dim, |q, qn, v| {
+            cosine_f16_f16c(q, qn, v)
+        })
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx", enable = "fma", enable = "f16c")]
+    unsafe fn multivec_fixed_fma<const N: usize>(
+        query: &[f16],
+        query_norms: &[f32],
+        row_vals: &[f16],
+        min_keys: &mut [i32],
+    ) -> f32 {
+        const FIXED_STRIP: usize = 32;
+        let dim = N * 8;
+        let (nq, nd) = (query_norms.len(), row_vals.len() / dim);
+        let (qb, vb) = (query.as_ptr(), row_vals.as_ptr());
+        let mut v_blk = [[0.0f32; 32]; FIXED_STRIP];
+        let mut v_norms = [0.0f32; FIXED_STRIP];
+        let one4 = _mm_set1_ps(1.0);
+
+        // SAFETY: AVX, FMA, F16C enabled; caller validated `query` and `row_vals` shapes.
+        unsafe {
+            for v_start in (0..nd).step_by(FIXED_STRIP) {
+                let v_len = (v_start + FIXED_STRIP).min(nd) - v_start;
+                for vi in 0..v_len {
+                    let vp = vb.add((v_start + vi) * dim);
+                    let dst = v_blk[vi].as_mut_ptr();
+                    let y0 = load_f16x8(vp);
+                    _mm256_storeu_ps(dst, y0);
+                    let mut yy = _mm256_mul_ps(y0, y0);
+                    for k in 1..N {
+                        let yk = load_f16x8(vp.add(k * 8));
+                        _mm256_storeu_ps(dst.add(k * 8), yk);
+                        yy = _mm256_fmadd_ps(yk, yk, yy);
+                    }
+                    let yn = hsum256_ps(yy).sqrt();
+                    if !is_finite_positive(yn) {
+                        return f16c_pair_fallback(query, query_norms, row_vals, dim);
+                    }
+                    v_norms[vi] = yn;
+                }
+
+                for qi in 0..nq {
+                    let qp = qb.add(qi * dim);
+                    let q: [__m256; N] = std::array::from_fn(|k| load_f16x8(qp.add(k * 8)));
+                    let qn = query_norms[qi];
+                    let qn4 = _mm_set1_ps(qn);
+                    let mut mk = min_keys[qi];
+                    let mut vi = 0usize;
+                    while vi + 4 <= v_len {
+                        let mut xys = [_mm256_setzero_ps(); 4];
+                        for (r, xy) in xys.iter_mut().enumerate() {
+                            let vp = v_blk[vi + r].as_ptr();
+                            let mut acc = _mm256_mul_ps(q[0], _mm256_loadu_ps(vp));
+                            for (k, &qk) in q.iter().enumerate().skip(1) {
+                                acc = _mm256_fmadd_ps(qk, _mm256_loadu_ps(vp.add(k * 8)), acc);
+                            }
+                            *xy = acc;
+                        }
+                        let xy4 = hsum4_256_ps(xys[0], xys[1], xys[2], xys[3]);
+                        let vn4 = _mm_loadu_ps(v_norms.as_ptr().add(vi));
+                        let res = _mm_sub_ps(one4, _mm_div_ps(xy4, _mm_mul_ps(qn4, vn4)));
+                        let mut d = [0.0f32; 4];
+                        _mm_storeu_ps(d.as_mut_ptr(), res);
+                        for &x in &d {
+                            mk = mk.min(f32_to_total_key(x));
+                        }
+                        vi += 4;
+                    }
+                    while vi < v_len {
+                        let vp = v_blk[vi].as_ptr();
+                        let mut xy = _mm256_mul_ps(q[0], _mm256_loadu_ps(vp));
+                        for (k, &qk) in q.iter().enumerate().skip(1) {
+                            xy = _mm256_fmadd_ps(qk, _mm256_loadu_ps(vp.add(k * 8)), xy);
+                        }
+                        let d = 1.0 - hsum256_ps(xy) / (qn * v_norms[vi]);
+                        mk = mk.min(f32_to_total_key(d));
+                        vi += 1;
+                    }
+                    min_keys[qi] = mk;
+                }
+            }
+        }
+        sum_min_keys(min_keys)
+    }
+
+    /// Shared pointers and dimensions for one multivector row.
+    #[derive(Clone, Copy)]
+    struct RowCtx {
+        qb: *const f16,
+        vb: *const f16,
+        dim: usize,
+        vec_end: usize,
+    }
+
+    /// Coordinates of one `<= 128`-element SIMD block over one `<= V_STRIP` doc strip.
+    #[derive(Clone, Copy)]
+    struct BlockCtx {
+        v_start: usize,
+        v_len: usize,
+        block_start: usize,
+        steps: usize,
+    }
+
+    /// Widens one `<= 128`-element block of `blk.v_len` document tokens from `f16` into `v_blk`,
+    /// optionally fusing `tyy` squared-norm accumulation in the exact `cosine_f16_tile` order.
+    #[inline]
+    #[target_feature(enable = "avx", enable = "fma", enable = "f16c")]
+    unsafe fn widen_v_block_f16(
+        ctx: RowCtx,
+        blk: BlockCtx,
+        v_blk: &mut [[f32; 128]; V_STRIP],
+        tyy: Option<&mut [f64; V_STRIP]>,
+    ) {
+        // SAFETY: AVX, FMA, F16C enabled; `blk.steps <= 16` and `blk.block_start + blk.steps*8 <= ctx.dim`.
+        unsafe {
+            match tyy {
+                Some(tyy) => {
+                    let mut vi = 0usize;
+                    while vi + 4 <= blk.v_len {
+                        let vp: [*const f16; 4] = std::array::from_fn(|r| {
+                            ctx.vb
+                                .add((blk.v_start + vi + r) * ctx.dim + blk.block_start)
+                        });
+                        let mut yy = [_mm256_setzero_ps(); 4];
+                        for s in 0..blk.steps {
+                            let off = s * 8;
+                            for r in 0..4 {
+                                let y = load_f16x8(vp[r].add(off));
+                                _mm256_storeu_ps(v_blk[vi + r].as_mut_ptr().add(off), y);
+                                yy[r] = _mm256_fmadd_ps(y, y, yy[r]);
+                            }
+                        }
+                        let mut t = [tyy[vi], tyy[vi + 1], tyy[vi + 2], tyy[vi + 3]];
+                        hsum_add_f64(&mut t, &yy);
+                        tyy[vi..vi + 4].copy_from_slice(&t);
+                        vi += 4;
+                    }
+                    while vi < blk.v_len {
+                        let vp = ctx.vb.add((blk.v_start + vi) * ctx.dim + blk.block_start);
+                        let dst = v_blk[vi].as_mut_ptr();
+                        let mut yy = _mm256_setzero_ps();
+                        for s in 0..blk.steps {
+                            let off = s * 8;
+                            let y = load_f16x8(vp.add(off));
+                            _mm256_storeu_ps(dst.add(off), y);
+                            yy = _mm256_fmadd_ps(y, y, yy);
+                        }
+                        tyy[vi] += hsum256_ps(yy) as f64;
+                        vi += 1;
+                    }
+                }
+                None => {
+                    for (vi, dst_arr) in v_blk.iter_mut().take(blk.v_len).enumerate() {
+                        let vp = ctx.vb.add((blk.v_start + vi) * ctx.dim + blk.block_start);
+                        let dst = dst_arr.as_mut_ptr();
+                        for s in 0..blk.steps {
+                            let off = s * 8;
+                            _mm256_storeu_ps(dst.add(off), load_f16x8(vp.add(off)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx", enable = "fma", enable = "f16c")]
+    unsafe fn finalize_v_norms(
+        ctx: RowCtx,
+        v_start: usize,
+        v_len: usize,
+        tyy: &mut [f64; V_STRIP],
+        v_norms: &mut [f64; V_STRIP],
+    ) -> bool {
+        // SAFETY: Caller validated `v_start + v_len <= nd` and `ctx.vec_end <= ctx.dim`.
+        unsafe {
+            for vi in 0..v_len {
+                if ctx.vec_end < ctx.dim {
+                    let vp = ctx.vb.add((v_start + vi) * ctx.dim);
+                    for j in ctx.vec_end..ctx.dim {
+                        let yf = (*vp.add(j)).to_f32() as f64;
+                        tyy[vi] += yf * yf;
+                    }
+                }
+                let yn = tyy[vi].sqrt();
+                if !(yn > 0.0 && yn.is_finite()) {
+                    return false;
+                }
+                v_norms[vi] = yn;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx", enable = "fma", enable = "f16c")]
+    unsafe fn update_min_keys_group(
+        ctx: RowCtx,
+        q_range: (usize, usize),
+        v_range: (usize, usize),
+        query_norms: &[f32],
+        v_norms: &[f64; V_STRIP],
+        tot: &[[f64; V_STRIP]; Q_GROUP],
+        min_keys: &mut [i32],
+    ) {
+        let ((q_start, q_len), (v_start, v_len)) = (q_range, v_range);
+        // SAFETY: AVX enabled; caller verified all bounds.
+        unsafe {
+            let one4 = _mm256_set1_pd(1.0);
+            for (ql, q_tot) in tot.iter().take(q_len).enumerate() {
+                let qi = q_start + ql;
+                let qn = query_norms[qi] as f64;
+                let mut mk = min_keys[qi];
+                if ctx.vec_end < ctx.dim {
+                    let qp = ctx.qb.add(qi * ctx.dim);
+                    for (vi, &base_xy) in q_tot.iter().take(v_len).enumerate() {
+                        let vp = ctx.vb.add((v_start + vi) * ctx.dim);
+                        let mut t = base_xy;
+                        for j in ctx.vec_end..ctx.dim {
+                            t += ((*qp.add(j)).to_f32() as f64) * ((*vp.add(j)).to_f32() as f64);
+                        }
+                        let d = (1.0 - t / (qn * v_norms[vi])) as f32;
+                        mk = mk.min(f32_to_total_key(d));
+                    }
+                } else {
+                    let qn4 = _mm256_set1_pd(qn);
+                    let mut vi = 0usize;
+                    while vi + 4 <= v_len {
+                        let xy = _mm256_loadu_pd(q_tot.as_ptr().add(vi));
+                        let vn = _mm256_loadu_pd(v_norms.as_ptr().add(vi));
+                        let res = _mm256_sub_pd(one4, _mm256_div_pd(xy, _mm256_mul_pd(qn4, vn)));
+                        let mut d = [0.0f32; 4];
+                        _mm_storeu_ps(d.as_mut_ptr(), _mm256_cvtpd_ps(res));
+                        for &x in &d {
+                            mk = mk.min(f32_to_total_key(x));
+                        }
+                        vi += 4;
+                    }
+                    while vi < v_len {
+                        let d = (1.0 - q_tot[vi] / (qn * v_norms[vi])) as f32;
+                        mk = mk.min(f32_to_total_key(d));
+                        vi += 1;
+                    }
+                }
+                min_keys[qi] = mk;
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx", enable = "fma", enable = "f16c")]
+    unsafe fn score_q_block_fma<const Q_BLK: usize>(
+        ctx: RowCtx,
+        blk: BlockCtx,
+        q_pos: (usize, usize),
+        v_blk: &[[f32; 128]; V_STRIP],
+        q_blk: &mut [[f32; 128]; 2],
+        tot: &mut [[f64; V_STRIP]; Q_GROUP],
+    ) {
+        let (q_abs, q_loc) = q_pos;
+        // SAFETY: AVX, FMA, F16C enabled; caller verified all bounds (`Q_BLK <= 2`).
+        unsafe {
+            for (q, dst_arr) in q_blk.iter_mut().take(Q_BLK).enumerate() {
+                let qp = ctx.qb.add((q_abs + q) * ctx.dim + blk.block_start);
+                let dst = dst_arr.as_mut_ptr();
+                for s in 0..blk.steps {
+                    let off = s * 8;
+                    _mm256_storeu_ps(dst.add(off), load_f16x8(qp.add(off)));
+                }
+            }
+            let mut vi = 0usize;
+            while vi + 4 <= blk.v_len {
+                let mut xy = [[_mm256_setzero_ps(); 4]; Q_BLK];
+                for s in 0..blk.steps {
+                    let off = s * 8;
+                    let qv: [__m256; Q_BLK] =
+                        std::array::from_fn(|q| _mm256_loadu_ps(q_blk[q].as_ptr().add(off)));
+                    for r in 0..4 {
+                        let vv = _mm256_loadu_ps(v_blk[vi + r].as_ptr().add(off));
+                        for q in 0..Q_BLK {
+                            xy[q][r] = _mm256_fmadd_ps(qv[q], vv, xy[q][r]);
+                        }
+                    }
+                }
+                for (q, row_xy) in xy.iter().enumerate() {
+                    let dst = &mut tot[q_loc + q];
+                    let mut t = [dst[vi], dst[vi + 1], dst[vi + 2], dst[vi + 3]];
+                    hsum_add_f64(&mut t, row_xy);
+                    dst[vi..vi + 4].copy_from_slice(&t);
+                }
+                vi += 4;
+            }
+            while vi < blk.v_len {
+                let mut xy = [_mm256_setzero_ps(); Q_BLK];
+                for s in 0..blk.steps {
+                    let off = s * 8;
+                    let vv = _mm256_loadu_ps(v_blk[vi].as_ptr().add(off));
+                    for q in 0..Q_BLK {
+                        let qv = _mm256_loadu_ps(q_blk[q].as_ptr().add(off));
+                        xy[q] = _mm256_fmadd_ps(qv, vv, xy[q]);
+                    }
+                }
+                for (q, &acc) in xy.iter().enumerate() {
+                    tot[q_loc + q][vi] += hsum256_ps(acc) as f64;
+                }
+                vi += 1;
+            }
+        }
+    }
+
+    /// Packed-pair AVX-512 block scorer: packs two queries' 8-float chunks into one
+    /// ZMM (`[q_a[0..8], q_b[0..8]]`) and broadcasts each L1d-resident document chunk
+    /// across both halves via `_mm512_broadcast_f32x8`. Each ZMM FMA advances two
+    /// independent 8-lane accumulators bit-identically to two YMM FMAs.
+    #[inline]
+    #[target_feature(
+        enable = "avx512f",
+        enable = "avx512dq",
+        enable = "avx512vl",
+        enable = "fma",
+        enable = "f16c"
+    )]
+    unsafe fn score_q_block_avx512<const Q_PAIRS: usize>(
+        ctx: RowCtx,
+        blk: BlockCtx,
+        q_pos: (usize, usize),
+        v_blk: &[[f32; 128]; V_STRIP],
+        q_blk: &mut [[f32; 256]; 4],
+        tot: &mut [[f64; V_STRIP]; Q_GROUP],
+    ) {
+        let (q_abs, q_loc) = q_pos;
+        // SAFETY: AVX-512F/DQ, FMA, F16C enabled; caller verified all bounds (`Q_PAIRS <= 4`).
+        unsafe {
+            for (p, dst_arr) in q_blk.iter_mut().take(Q_PAIRS).enumerate() {
+                let qa = ctx.qb.add((q_abs + 2 * p) * ctx.dim + blk.block_start);
+                let qb_p = ctx.qb.add((q_abs + 2 * p + 1) * ctx.dim + blk.block_start);
+                let dst = dst_arr.as_mut_ptr();
+                for s in 0..blk.steps {
+                    let off = s * 8;
+                    _mm256_storeu_ps(dst.add(s * 16), load_f16x8(qa.add(off)));
+                    _mm256_storeu_ps(dst.add(s * 16 + 8), load_f16x8(qb_p.add(off)));
+                }
+            }
+            let mut vi = 0usize;
+            while vi + 4 <= blk.v_len {
+                let mut acc = [[_mm512_setzero_ps(); 4]; Q_PAIRS];
+                macro_rules! run_steps {
+                    ($n:expr) => {
+                        for s in 0..$n {
+                            let qv: [__m512; Q_PAIRS] = std::array::from_fn(|p| {
+                                _mm512_loadu_ps(q_blk[p].as_ptr().add(s * 16))
+                            });
+                            let off = s * 8;
+                            for r in 0..4 {
+                                let vb = _mm512_broadcast_f32x8(_mm256_loadu_ps(
+                                    v_blk[vi + r].as_ptr().add(off),
+                                ));
+                                for p in 0..Q_PAIRS {
+                                    acc[p][r] = _mm512_fmadd_ps(qv[p], vb, acc[p][r]);
+                                }
+                            }
+                        }
+                    };
+                }
+                if blk.steps == 16 {
+                    run_steps!(16);
+                } else {
+                    run_steps!(blk.steps);
+                }
+                for (p, row_acc) in acc.iter().enumerate() {
+                    let lo = [
+                        _mm512_castps512_ps256(row_acc[0]),
+                        _mm512_castps512_ps256(row_acc[1]),
+                        _mm512_castps512_ps256(row_acc[2]),
+                        _mm512_castps512_ps256(row_acc[3]),
+                    ];
+                    let hi = [
+                        _mm512_extractf32x8_ps::<1>(row_acc[0]),
+                        _mm512_extractf32x8_ps::<1>(row_acc[1]),
+                        _mm512_extractf32x8_ps::<1>(row_acc[2]),
+                        _mm512_extractf32x8_ps::<1>(row_acc[3]),
+                    ];
+                    let dst_lo = &mut tot[q_loc + 2 * p];
+                    let mut t_lo = [dst_lo[vi], dst_lo[vi + 1], dst_lo[vi + 2], dst_lo[vi + 3]];
+                    hsum_add_f64(&mut t_lo, &lo);
+                    dst_lo[vi..vi + 4].copy_from_slice(&t_lo);
+                    let dst_hi = &mut tot[q_loc + 2 * p + 1];
+                    let mut t_hi = [dst_hi[vi], dst_hi[vi + 1], dst_hi[vi + 2], dst_hi[vi + 3]];
+                    hsum_add_f64(&mut t_hi, &hi);
+                    dst_hi[vi..vi + 4].copy_from_slice(&t_hi);
+                }
+                vi += 4;
+            }
+            while vi < blk.v_len {
+                let mut acc = [_mm512_setzero_ps(); Q_PAIRS];
+                for s in 0..blk.steps {
+                    let vb = _mm512_broadcast_f32x8(_mm256_loadu_ps(v_blk[vi].as_ptr().add(s * 8)));
+                    for p in 0..Q_PAIRS {
+                        let qv = _mm512_loadu_ps(q_blk[p].as_ptr().add(s * 16));
+                        acc[p] = _mm512_fmadd_ps(qv, vb, acc[p]);
+                    }
+                }
+                for (p, &a) in acc.iter().enumerate() {
+                    tot[q_loc + 2 * p][vi] += hsum256_ps(_mm512_castps512_ps256(a)) as f64;
+                    tot[q_loc + 2 * p + 1][vi] += hsum256_ps(_mm512_extractf32x8_ps::<1>(a)) as f64;
+                }
+                vi += 1;
+            }
+        }
+    }
+
+    /// Expands the shared L1d-blocked `v_start / q_start / block_start` driver
+    /// directly inside each `#[target_feature]` kernel so `score_q_block_avx512`
+    /// inlines with zero target-feature boundary or `vzeroupper` penalty.
+    macro_rules! run_f16c_row_body {
+        ($query:expr, $query_norms:expr, $row_vals:expr, $dim:expr, $min_keys_scratch:expr, |$ctx:ident, $blk:ident, $q_start:ident, $q_len:ident, $v_blk:ident, $tot:ident| $score:block) => {{
+            let (nq, nd) = validate_multivec_row_shape($query, $query_norms, $row_vals, $dim);
+            if nq <= 1 || nd == 0 || !$query_norms.iter().copied().all(is_finite_positive) {
+                // SAFETY: AVX, FMA, and F16C are enabled by the enclosing `target_kernel!`.
+                return unsafe { f16c_pair_fallback($query, $query_norms, $row_vals, $dim) };
+            }
+            let mut stack_keys = [i32::MAX; STACK_MIN_KEYS];
+            let min_keys = init_min_keys(nq, &mut stack_keys, $min_keys_scratch);
+            // SAFETY: Target features enabled by enclosing `target_kernel!`; shapes validated above.
+            unsafe {
+                match $dim {
+                    8 => return multivec_fixed_fma::<1>($query, $query_norms, $row_vals, min_keys),
+                    16 => {
+                        return multivec_fixed_fma::<2>($query, $query_norms, $row_vals, min_keys);
+                    }
+                    32 => {
+                        return multivec_fixed_fma::<4>($query, $query_norms, $row_vals, min_keys);
+                    }
+                    _ => {}
+                }
+                let $ctx = RowCtx {
+                    qb: $query.as_ptr(),
+                    vb: $row_vals.as_ptr(),
+                    dim: $dim,
+                    vec_end: $dim & !7,
+                };
+                let mut $v_blk = [[0.0f32; 128]; V_STRIP];
+                let mut v_norms = [0.0f64; V_STRIP];
+                let mut $tot = [[0.0f64; V_STRIP]; Q_GROUP];
+
+                for v_start in (0..nd).step_by(V_STRIP) {
+                    let v_len = (v_start + V_STRIP).min(nd) - v_start;
+                    let mut tyy = [0.0f64; V_STRIP];
+
+                    for $q_start in (0..nq).step_by(Q_GROUP) {
+                        let $q_len = ($q_start + Q_GROUP).min(nq) - $q_start;
+                        for row_tot in $tot.iter_mut().take($q_len) {
+                            row_tot[..v_len].fill(0.0);
+                        }
+                        let mut block_start = 0usize;
+                        while block_start < $ctx.vec_end {
+                            let block_end = (block_start + 128).min($ctx.vec_end);
+                            let $blk = BlockCtx {
+                                v_start,
+                                v_len,
+                                block_start,
+                                steps: (block_end - block_start) >> 3,
+                            };
+                            widen_v_block_f16(
+                                $ctx,
+                                $blk,
+                                &mut $v_blk,
+                                ($q_start == 0).then_some(&mut tyy),
+                            );
+                            $score
+                            block_start = block_end;
+                        }
+                        if $q_start == 0
+                            && !finalize_v_norms($ctx, v_start, v_len, &mut tyy, &mut v_norms)
+                        {
+                            return f16c_pair_fallback($query, $query_norms, $row_vals, $dim);
+                        }
+                        update_min_keys_group(
+                            $ctx,
+                            ($q_start, $q_len),
+                            (v_start, v_len),
+                            $query_norms,
+                            &v_norms,
+                            &$tot,
+                            min_keys,
+                        );
+                    }
+                }
+            }
+            sum_min_keys(min_keys)
+        }};
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("avx512f", "avx512dq", "avx512vl", "fma", "f16c")]
+        #[candidate(pub(super) MULTIVEC_COSINE_F16C_AVX512: MultivecRowKernel<f16>)]
+        pub(super) fn multivec_cosine_f16c_avx512(
+            query: &[f16],
+            query_norms: &[f32],
+            row_vals: &[f16],
+            dim: usize,
+            min_keys_scratch: &mut Vec<i32>,
+        ) -> f32 {
+            let mut q_blk = [[0.0f32; 256]; 4];
+            let mut q_blk_fma = [[0.0f32; 128]; 2];
+            run_f16c_row_body!(
+                query,
+                query_norms,
+                row_vals,
+                dim,
+                min_keys_scratch,
+                |ctx, blk, q_start, q_len, v_blk, tot| {
+                    let mut ql = 0usize;
+                    while ql + 8 <= q_len {
+                        score_q_block_avx512::<4>(
+                            ctx, blk, (q_start + ql, ql), &v_blk, &mut q_blk, &mut tot,
+                        );
+                        ql += 8;
+                    }
+                    while ql + 4 <= q_len {
+                        score_q_block_avx512::<2>(
+                            ctx, blk, (q_start + ql, ql), &v_blk, &mut q_blk, &mut tot,
+                        );
+                        ql += 4;
+                    }
+                    while ql + 2 <= q_len {
+                        score_q_block_avx512::<1>(
+                            ctx, blk, (q_start + ql, ql), &v_blk, &mut q_blk, &mut tot,
+                        );
+                        ql += 2;
+                    }
+                    if ql < q_len {
+                        score_q_block_fma::<1>(
+                            ctx, blk, (q_start + ql, ql), &v_blk, &mut q_blk_fma, &mut tot,
+                        );
+                    }
+                }
+            )
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("avx", "fma", "f16c")]
+        #[candidate(pub(super) MULTIVEC_COSINE_F16C_FMA: MultivecRowKernel<f16>)]
+        pub(super) fn multivec_cosine_f16c_fma(
+            query: &[f16],
+            query_norms: &[f32],
+            row_vals: &[f16],
+            dim: usize,
+            min_keys_scratch: &mut Vec<i32>,
+        ) -> f32 {
+            let mut q_blk_fma = [[0.0f32; 128]; 2];
+            run_f16c_row_body!(
+                query,
+                query_norms,
+                row_vals,
+                dim,
+                min_keys_scratch,
+                |ctx, blk, q_start, q_len, v_blk, tot| {
+                    let mut ql = 0usize;
+                    while ql + 2 <= q_len {
+                        score_q_block_fma::<2>(
+                            ctx, blk, (q_start + ql, ql), &v_blk, &mut q_blk_fma, &mut tot,
+                        );
+                        ql += 2;
+                    }
+                    if ql < q_len {
+                        score_q_block_fma::<1>(
+                            ctx, blk, (q_start + ql, ql), &v_blk, &mut q_blk_fma, &mut tot,
+                        );
+                    }
+                }
+            )
+        }
+    }
+
+    pub(super) fn multivec_f16c_rows(
+        query: &[f16],
+        query_norms: &[f32],
+        values: &[f16],
+        dim: usize,
+        rows: &ListArray,
+    ) -> Vec<f32> {
+        let nq = query_norms.len();
+        if nq <= 1 || !query_norms.iter().copied().all(is_finite_positive) {
+            return multivec_rows_fallback(query, query_norms, values, dim, rows);
+        }
+        let Some(kernel) = F16C_ROW_CANDIDATES.iter().find_map(|c| c.kernel()) else {
+            return multivec_rows_fallback(query, query_norms, values, dim, rows);
+        };
+        let row_fn = kernel.as_fn();
+        let mut min_keys_scratch = Vec::new();
+        rows.value_offsets()
+            .windows(2)
+            .enumerate()
+            .map(|(row, offsets)| {
+                if rows.is_null(row) || offsets[0] == offsets[1] {
+                    return f32::NAN;
+                }
+                let row_vals = &values[offsets[0] as usize * dim..offsets[1] as usize * dim];
+                // SAFETY: `F16C_ROW_CANDIDATES` verified host CPU features for `row_fn`.
+                unsafe { row_fn(query, query_norms, row_vals, dim, &mut min_keys_scratch) }
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -4324,6 +4975,96 @@ mod tests {
                 "{} must reject short min_keys",
                 cand.name()
             );
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let q16 = vec![f16::ONE; dim];
+            let v16 = vec![f16::ONE; 2 * dim];
+            for cand in f16c_x86::F16C_ROW_CANDIDATES {
+                let Some(k) = cand.kernel() else { continue };
+                let f = k.as_fn();
+                assert!(
+                    std::panic::catch_unwind(|| {
+                        let mut s = Vec::new();
+                        // SAFETY: `kernel()` checked host features; invalid shape must panic.
+                        unsafe { f(&q16, &[1.0, 1.0], &v16, dim, &mut s) }
+                    })
+                    .is_err(),
+                    "{} must reject short query",
+                    cand.name()
+                );
+                assert!(
+                    std::panic::catch_unwind(|| {
+                        let mut s = Vec::new();
+                        // SAFETY: `kernel()` checked host features; invalid shape must panic.
+                        unsafe { f(&[], &[], &[], 0, &mut s) }
+                    })
+                    .is_err(),
+                    "{} must reject dim == 0",
+                    cand.name()
+                );
+                assert!(
+                    std::panic::catch_unwind(|| {
+                        let mut s = Vec::new();
+                        // SAFETY: `kernel()` checked host features; invalid shape must panic.
+                        unsafe { f(&q16, &[1.0], &v16[..dim + 1], dim, &mut s) }
+                    })
+                    .is_err(),
+                    "{} must reject ragged row_vals",
+                    cand.name()
+                );
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_f16c_multivec_all_candidates_bit_exact() {
+        let Some(f16c_pair) = COSINE_F16
+            .candidates()
+            .iter()
+            .find(|c| c.name().contains("f16c"))
+            .and_then(|c| c.kernel())
+        else {
+            return;
+        };
+        let dims = [1, 7, 8, 9, 16, 17, 32, 33, 128, 131, 256, 768, 4097];
+        let shapes = [(1, 3), (2, 1), (3, 5), (9, 17), (35, 19)];
+        let mut scratch = Vec::new();
+        for &dim in &dims {
+            for &(nq, nd) in &shapes {
+                let query: Vec<f16> = (0..nq * dim)
+                    .map(|i| f16::from_f32(((i % 29) as f32 - 13.5) * 0.0625))
+                    .collect();
+                let mut row: Vec<f16> = (0..nd * dim)
+                    .map(|i| f16::from_f32(((i % 31) as f32 - 14.5) * 0.0625))
+                    .collect();
+                let q_norms: Vec<f32> = query.chunks_exact(dim).map(norm_l2).collect();
+
+                for inject_edge in [false, true] {
+                    if inject_edge {
+                        // Zero out the last document token to exercise the fallback path.
+                        row[(nd - 1) * dim..].fill(f16::ZERO);
+                    }
+                    let want = cosine_row_with_pair(&query, &q_norms, &row, dim, |q, qn, v| {
+                        f16c_pair.call(q, qn, v)
+                    });
+                    for cand in f16c_x86::F16C_ROW_CANDIDATES {
+                        let Some(k) = cand.kernel() else { continue };
+                        // SAFETY: `kernel()` checked host features; shapes match `nq`/`nd`/`dim`.
+                        let got = unsafe { (k.as_fn())(&query, &q_norms, &row, dim, &mut scratch) };
+                        assert_eq!(
+                            got.to_bits(),
+                            want.to_bits(),
+                            "{} mismatch at dim={dim}, nq={nq}, nd={nd}, edge={inject_edge}: got={:#010x} want={:#010x}",
+                            cand.name(),
+                            got.to_bits(),
+                            want.to_bits()
+                        );
+                    }
+                }
+            }
         }
     }
 }

@@ -202,13 +202,53 @@ class scale:
 ```
 </CodeGroup>
 
-Constructor parameters are **initialization fields**, bound once per binding
-rather than read per row -- mixed with per-row columns in the same call:
-`version(value=col("value"), factor=2.0)`. Load models, open clients, and
-build rate limiters in `__init__`; every batch the instance serves then
-reuses them, since an instance's state is shared across its own batches but
-never across other instances or workers. This is the pattern GPU inference
-and remote-API Functions both build on below.
+Constructor parameters are **initialization fields**. By default, each column
+binding supplies its own values, as in `version(value=col("value"), factor=2.0)`.
+Use `__init__` to load models, open clients, or build rate limiters. Every batch
+served by that instance reuses its state.
+
+### Fix constructor arguments for a version {#fixed-initialization}
+
+Use `init=` when a value must stay the same for every column using a Function
+version. For example, the width of an embedding determines both its Arrow type
+and the length of the zero vector returned for a missing input.
+
+<Note>
+Before registering a Function with `init=`, make sure your Python SDK, LanceDB
+Enterprise server, and Function worker images all support fixed constructor
+arguments. Before downgrading to a deployment without this support, move
+affected workloads to Function versions without fixed arguments.
+</Note>
+
+<CodeGroup>
+```python Python icon="python"
+import pyarrow as pa
+from lancedb import function
+
+class Embed:
+    def __init__(self, width: int, scale: float = 1.0):
+        self.width = width
+        self.scale = scale
+
+    def __call__(self, x: float | None) -> list[float]:
+        return [0.0 if x is None else x * self.scale] * self.width
+
+def embedding(width):
+    return function(
+        Embed, init={"width": width}, output_schema=pa.list_(pa.float32(), width)
+    )
+
+small = embedding(384)
+large = embedding(512)
+assert len(small(scale=2.0)(None)) == 384
+assert len(large()(None)) == 512
+```
+</CodeGroup>
+
+`@function` and `FunctionDefinition.from_module` also accept `init=`.
+Only `scale` remains available for local construction, `dry_run` and column
+binding. Passing `width` again raises an error. Fixed values are visible in
+version metadata. Use Secrets for credentials.
 
 ## GPU: batch inference, loaded once {#gpu}
 

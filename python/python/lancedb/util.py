@@ -466,12 +466,15 @@ def _(value: str):
 
 
 @value_to_sql.register(bytes)
-def _(value: bytes):
-    """Convert bytes to a hex string literal.
+@value_to_sql.register(bytearray)
+@value_to_sql.register(memoryview)
+def _(value: Union[bytes, bytearray, memoryview]):
+    """Convert bytes-like values to a hex string literal.
 
     See https://datafusion.apache.org/user-guide/sql/data_types.html#binary-types
     """
-    return f"X'{binascii.hexlify(value).decode()}'"
+    # bytes() copies a memoryview's raw buffer, as Arrow binary ingestion does.
+    return f"X'{binascii.hexlify(bytes(value)).decode()}'"
 
 
 @value_to_sql.register(int)

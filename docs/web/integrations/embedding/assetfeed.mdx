@@ -74,6 +74,7 @@ Pass `on_bad_vectors="drop"` instead to skip those rows.
 | `dim` | `1024` | Output dimensions: `1024`, `512` or `256`. |
 | `api_key` | `ASSETFEED_API_KEY` | Alternatively, a registry reference such as `$var:assetfeed-key`. |
 | `batch_size` | `64` | Maximum inputs per request, at most 64. |
+| `max_concurrency` | `1` | Requests in flight at once when you add data. Raise it to ingest faster if your rate limits allow it. |
 | `max_retries` | `7` | LanceDB's retry policy, applied to each request. |
 
 Requests go to `https://api.assetfeed.com/api/v1/models/embeddings` in the OpenAI

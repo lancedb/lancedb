@@ -5161,6 +5161,80 @@ async def test_query_vector_validation_and_json_roundtrip(mem_db, mem_db_async):
 
 
 @pytest.mark.asyncio
+async def test_full_text_search_query_serializes_concrete_subclasses(mem_db_async):
+    import json
+
+    import pydantic
+
+    from lancedb.query import (
+        BooleanQuery,
+        BoostQuery,
+        CombinedFieldsQuery,
+        FullTextOperator,
+        FullTextSearchQuery,
+        MatchQuery,
+        MultiMatchQuery,
+        Occur,
+        PhraseQuery,
+    )
+
+    match_q = MatchQuery("hello", "text", boost=2.0, fuzziness=1)
+    dumped = FullTextSearchQuery(query=match_q).model_dump()
+    assert dumped["query"]["query"] == "hello"
+    assert dumped["query"]["column"] == "text"
+    assert dumped["query"]["boost"] == 2.0
+    assert dumped["query"]["fuzziness"] == 1
+
+    nested_boost = FullTextSearchQuery(
+        query=BoostQuery(
+            MatchQuery("alpha", "text"),
+            PhraseQuery("beta gamma", "text", slop=1),
+            negative_boost=0.25,
+        )
+    )
+    boost_json = json.loads(nested_boost.model_dump_json())
+    assert boost_json["query"]["positive"]["query"] == "alpha"
+    assert boost_json["query"]["negative"]["query"] == "beta gamma"
+    assert boost_json["query"]["negative"]["slop"] == 1
+    assert boost_json["query"]["negative_boost"] == 0.25
+
+    nested_bool = FullTextSearchQuery(
+        query=BooleanQuery(
+            [
+                (Occur.MUST, MultiMatchQuery("foo", ["title", "body"])),
+                (
+                    Occur.SHOULD,
+                    CombinedFieldsQuery("bar", ["title", "body"], boosts=[2.0, 1.0]),
+                ),
+            ]
+        )
+    )
+    bool_json = json.loads(nested_bool.model_dump_json())
+    assert len(bool_json["query"]["queries"]) == 2
+    assert bool_json["query"]["queries"][0][1]["query"] == "foo"
+    assert bool_json["query"]["queries"][0][1]["columns"] == ["title", "body"]
+    assert bool_json["query"]["queries"][1][1]["query"] == "bar"
+    assert bool_json["query"]["queries"][1][1]["boosts"] == [2.0, 1.0]
+
+    # Plain string queries and existing validation stay intact.
+    plain = FullTextSearchQuery(query="hello", operator=FullTextOperator.AND)
+    assert json.loads(plain.model_dump_json())["query"] == "hello"
+    with pytest.raises(pydantic.ValidationError):
+        FullTextSearchQuery(query=match_q, operator=FullTextOperator.AND)
+    with pytest.raises(pydantic.ValidationError):
+        FullTextSearchQuery(query=123)  # type: ignore[arg-type]
+
+    # AsyncFTSQuery.to_query_object() serializes the underlying MatchQuery fields.
+    tbl = await mem_db_async.create_table(
+        "fts_serialize", [{"id": 1, "text": "hello world"}]
+    )
+    query_obj = tbl.query().nearest_to_text("hello", columns=["text"]).to_query_object()
+    query_json = json.loads(query_obj.model_dump_json())
+    assert query_json["full_text_query"]["query"]["query"] == "hello"
+    assert query_json["full_text_query"]["query"]["column"] == "text"
+
+
+@pytest.mark.asyncio
 async def test_vector_dispatch_zero_copy_public_api_and_scanner(
     mem_db, mem_db_async, monkeypatch
 ):

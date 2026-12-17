@@ -26,6 +26,7 @@ from lancedb.pydantic import (
 from packaging.version import Version
 from pydantic import BaseModel
 from pydantic import Field
+from pydantic.alias_generators import to_camel
 from typing_extensions import TypeAliasType
 
 
@@ -1387,6 +1388,31 @@ def test_aliased_lance_model_reads_back_its_own_table(mem_db):
     assert item.user_id == 1
     [item] = tbl.search().to_pydantic(Item)
     assert item.user_id == 1
+
+
+def test_nested_aliased_model_reads_back_with_populate_by_name(mem_db):
+    # Nested models are stored by field name. A nested model with aliases reads
+    # them back when it opts in to validation by name.
+    class Address(BaseModel):
+        model_config = pydantic.ConfigDict(
+            alias_generator=to_camel,
+            populate_by_name=True,
+        )
+        street_name: str
+
+    class Person(LanceModel):
+        person_id: int
+        home: Address
+        previous: List[Address] = []
+        vector: Vector(2)
+
+    tbl = mem_db.create_table("people", schema=Person)
+    home = Address(streetName="Main St")
+    tbl.add([Person(person_id=1, home=home, previous=[home], vector=[0.1, 0.2])])
+
+    [person] = tbl.search([0.1, 0.2]).limit(1).to_pydantic(Person)
+    assert person.home.street_name == "Main St"
+    assert [a.street_name for a in person.previous] == ["Main St"]
 
 
 def test_to_pydantic_with_forbidden_extra_skips_search_columns(mem_db):

@@ -9,7 +9,7 @@ import math
 from contextlib import closing
 from functools import cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Literal, Union
+from typing import TYPE_CHECKING, Callable, List, Literal, Union
 
 import numpy as np
 from pydantic import ConfigDict
@@ -94,6 +94,25 @@ class _BedrockEmbeddingFunction(EmbeddingFunction):
             accept="application/json",
             contentType="application/json",
         )
+
+    def _embed_each(self, values: list, embed_one: Callable[[object], list]) -> list:
+        """Embed each non-null value with its own Bedrock request.
+
+        Up to `max_concurrency` requests run at once. Null values stay None and
+        the results keep the input order.
+        """
+        valid = [i for i, value in enumerate(values) if value is not None]
+        if self.max_concurrency > 1 and len(valid) > 1:
+            # Build the client once, before requests start in several threads.
+            self.client
+        bounds = [(k, k + 1) for k in range(len(valid))]
+        vectors = self._run_slices(
+            bounds, lambda start, _: [embed_one(values[valid[start]])]
+        )
+        embeddings = [None] * len(values)
+        for i, vector in zip(valid, vectors):
+            embeddings[i] = vector
+        return embeddings
 
     @cached_property
     def client(self):
@@ -263,14 +282,10 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
             The embeddings for the given texts. Empty or null texts are not sent
             to Bedrock (which rejects empty ``inputText``); their entry is None.
         """
-        results = []
-        for text in texts:
-            if text is None or (isinstance(text, str) and not text):
-                results.append(None)
-                continue
-            response = self._generate_embedding(text, *args, **kwargs)
-            results.append(response)
-        return results
+        return self._embed_each(
+            [None if isinstance(text, str) and not text else text for text in texts],
+            lambda text: self._generate_embedding(text, *args, **kwargs),
+        )
 
     def _generate_embedding(
         self, text: str, *args, max_retries: int = 0, **kwargs
@@ -404,21 +419,17 @@ class BedrockImage(_BedrockEmbeddingFunction):
         self, images: IMAGES, *, max_retries: int
     ) -> list[list[float] | None]:
         values = [images] if isinstance(images, bytes) else self.sanitize_input(images)
-        embeddings = []
-        for image in values:
-            if image is None:
-                embeddings.append(None)
-                continue
+
+        def embed_one(image) -> list[float]:
             image_bytes = Path(image).read_bytes() if isinstance(image, str) else image
             image_module = attempt_import_or_raise("PIL.Image", "pillow")
             with image_module.open(io.BytesIO(image_bytes)) as decoded:
                 payload = self._image_payload(image_bytes, decoded.format)
-            embeddings.append(
-                self._embed(
-                    payload, input_type="search_document", max_retries=max_retries
-                )
+            return self._embed(
+                payload, input_type="search_document", max_retries=max_retries
             )
-        return embeddings
+
+        return self._embed_each(list(values), embed_one)
 
     def _embed_query(
         self, query: "str | Image", *, max_retries: int
