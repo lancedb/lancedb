@@ -41,7 +41,9 @@ from urllib.parse import urlparse
 from lancedb.scannable import (
     Scannable,
     _checked_batches,
+    _duckdb_relation_to_arrow,
     _hf_batches,
+    _is_duckdb_relation,
     _register_optional_converters,
     _table_from_batches,
     _to_scannable_for_append,
@@ -1300,6 +1302,8 @@ def _into_pyarrow_reader(
         and data.__class__.__name__ == "LazyFrame"
     ):
         return data.collect().to_arrow().to_reader()
+    elif _is_duckdb_relation(data):
+        return _duckdb_relation_to_arrow(data).to_reader()
     elif isinstance(data, Iterable) and not isinstance(data, str):
         return _iterator_to_reader(
             data, schema, overwrite_schema=overwrite_schema, partial_merge=partial_merge
@@ -1308,7 +1312,7 @@ def _into_pyarrow_reader(
         raise TypeError(
             f"Unknown data type {type(data)}. "
             "Supported types: list of dicts, pandas DataFrame, polars DataFrame, "
-            "pyarrow Table/RecordBatch, or Pydantic models. "
+            "DuckDB relation, pyarrow Table/RecordBatch, or Pydantic models. "
             "See https://docs.lancedb.com/tables/ for examples."
         )
 
@@ -4338,6 +4342,9 @@ class Table(ABC):
             - list-of-dict
 
             - pandas.DataFrame
+
+            - duckdb.DuckDBPyRelation, which is read fully into memory as a
+              pyarrow.Table before it is written
 
             - pyarrow.Table, pyarrow.RecordBatch, or pyarrow.RecordBatchReader
         mode: str
@@ -11214,6 +11221,9 @@ class AsyncTable:
             - list-of-dict
 
             - pandas.DataFrame
+
+            - duckdb.DuckDBPyRelation, which is read fully into memory as a
+              pyarrow.Table before it is written
 
             - pyarrow.Table, pyarrow.RecordBatch, or pyarrow.RecordBatchReader
         mode: str
