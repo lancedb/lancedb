@@ -71,7 +71,12 @@ class JinaEmbeddings(ImageEmbeddingFunction):
         values and embed them as images instead. Other strings, including
         ``file://`` URLs, are still embedded as text. Downloads follow the
         ``allow_image_downloads``, ``image_download_timeout`` and
-        ``image_download_max_bytes`` settings.
+        ``image_download_max_bytes`` settings. When this function is restored
+        from table metadata, URL downloads must be allowed with
+        [allow_input_urls][lancedb.embeddings.EmbeddingFunctionRegistry.allow_input_urls].
+        It only applies to tables whose stored configuration sets it; to turn
+        it on for an existing table, recreate the table with a function created
+        with this option.
 
     Notes
     -----
