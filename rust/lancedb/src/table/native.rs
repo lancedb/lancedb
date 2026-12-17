@@ -626,7 +626,7 @@ impl NativeTable {
 
     /// Build a sibling `NativeTable` with the same identity but a different
     /// (independent) dataset wrapper — used to hand out branch-scoped handles.
-    fn with_dataset(&self, dataset: dataset::DatasetConsistencyWrapper) -> Self {
+    pub(super) fn with_dataset(&self, dataset: dataset::DatasetConsistencyWrapper) -> Self {
         Self {
             name: self.name.clone(),
             namespace: self.namespace.clone(),
