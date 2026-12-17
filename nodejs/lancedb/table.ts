@@ -2287,8 +2287,11 @@ export class LocalTable extends Table {
       }
       return this.query().fullTextSearch(query, { columns: ftsColumns });
     }
+    // Auto and hybrid search keep these columns until query preparation.
     const columns =
-      typeof ftsColumns === "string" ? [ftsColumns] : (ftsColumns ?? null);
+      typeof ftsColumns === "string"
+        ? [ftsColumns]
+        : (ftsColumns?.slice() ?? null);
 
     const resolveEmbedding = async (
       metadata: string,
