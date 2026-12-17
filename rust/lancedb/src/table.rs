@@ -266,7 +266,7 @@ fn version_as_of(versions: Vec<Version>, timestamp: DateTime<Utc>) -> Result<u64
 
 /// A Table is a collection of strong typed Rows.
 ///
-/// The type of the each row is defined in Apache Arrow [Schema].
+/// The type of the each row is defined in Apache Arrow [arrow_schema::Schema].
 #[derive(Clone, Debug)]
 pub struct Table {
     inner: Arc<dyn BaseTable>,
@@ -511,7 +511,7 @@ impl Table {
         self.inner.as_native().map(|t| &t.dataset)
     }
 
-    /// Get the arrow [Schema] of the table.
+    /// Get the arrow [arrow_schema::Schema] of the table.
     pub async fn schema(&self) -> Result<SchemaRef> {
         self.inner.schema().await
     }
