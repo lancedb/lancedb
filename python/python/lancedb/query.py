@@ -6112,16 +6112,17 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         scores = (
             values.drop_null().to_numpy() if values.null_count else values.to_numpy()
         )
-        sort_indices = np.argsort(scores)
-        if not ascending:
-            sort_indices = sort_indices[::-1]
-        ranks = np.empty(len(scores))
-        ranks[sort_indices] = np.arange(len(scores)) + 1
-        # Equal scores share the average of their ranks, so the order argsort
+        # Equal scores share the average of their ranks, so the order a sort
         # happens to put them in does not decide which one counts as better.
+        # np.unique already sorts once, so the average rank of each group of
+        # equal scores follows from the cumulative group sizes.
         _, groups, counts = np.unique(scores, return_inverse=True, return_counts=True)
-        ranks = (np.bincount(groups, weights=ranks) / counts)[groups]
-        ranked = pa.array(ranks, type=pa.float32())
+        ends = np.cumsum(counts)
+        if ascending:
+            group_ranks = ends - (counts - 1) / 2
+        else:
+            group_ranks = (len(scores) - ends) + (counts + 1) / 2
+        ranked = pa.array(group_ranks[groups.reshape(-1)], type=pa.float32())
         if values.null_count:
             ranked = pc.replace_with_mask(
                 pa.nulls(len(values), pa.float32()),
