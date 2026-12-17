@@ -19,6 +19,7 @@ operators::
 
 from __future__ import annotations
 
+import sys
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Iterable, Union
@@ -319,7 +320,10 @@ def lit(
     ----------
     value:
         A Python ``bool``, ``int``, ``float``, ``str``, ``bytes``, ``date``,
-        ``datetime``, ``Decimal``, or ``None`` for SQL NULL.
+        ``datetime``, ``Decimal``, or ``None`` for SQL NULL. NumPy boolean,
+        integer and floating point scalars are converted with ``.item()``.
+        ``np.timedelta64`` is not supported. ``np.longdouble`` is not supported
+        on platforms where it is wider than ``float64``.
 
     Examples
     --------
@@ -327,6 +331,13 @@ def lit(
     >>> col("price") * lit(1.1)
     Expr((price * 1.1))
     """
+    # A NumPy value can only exist if NumPy is already imported.
+    np = sys.modules.get("numpy")
+    if np is not None and isinstance(value, (np.bool_, np.integer, np.floating)):
+        # timedelta64 subclasses np.integer, but .item() would lose its unit.
+        if not isinstance(value, np.timedelta64):
+            value = value.item()
+
     if value is not None and not isinstance(
         value, (bool, int, float, str, bytes, date, datetime, Decimal)
     ):
