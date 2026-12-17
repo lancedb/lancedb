@@ -106,6 +106,7 @@ if TYPE_CHECKING:
     from ._lancedb import TakeQuery as LanceTakeQuery
     from ._lancedb import VectorQuery as LanceVectorQuery
     from .common import VEC
+    from .embeddings import EmbeddingFunctionConfig
     from .pydantic import LanceModel
     from .table import AsyncTable, Table
 
@@ -2524,6 +2525,30 @@ def _cap_namespace_batches(
     return pa.RecordBatchReader.from_batches(reader.schema, batches())
 
 
+def _table_embedding_functions(
+    table: "Table", schema: Optional[pa.Schema]
+) -> Dict[str, "EmbeddingFunctionConfig"]:
+    # ``schema`` was just read from ``table``. Reading it again would refresh
+    # the table under strong consistency and could see a newer version. Only
+    # the built-in property derives the functions from schema metadata, so a
+    # subclass that overrides it keeps its own lookup.
+    if schema is None or not _uses_builtin_embedding_functions(table):
+        return table.embedding_functions
+    return table._get_embedding_functions(schema)
+
+
+def _uses_builtin_embedding_functions(table: "Table") -> bool:
+    from .remote.table import RemoteTable
+    from .table import LanceTable
+
+    # A property is a data descriptor, so an instance attribute cannot shadow
+    # it; the class attribute decides which lookup runs.
+    prop = getattr(type(table), "embedding_functions", None)
+    return prop is LanceTable.embedding_functions or (
+        prop is RemoteTable.embedding_functions
+    )
+
+
 class LanceQueryBuilder(ABC):
     """An abstract query builder. Subclasses are defined for vector search,
     full text search, hybrid, and plain SQL filtering.
@@ -2564,6 +2589,34 @@ class LanceQueryBuilder(ABC):
         fast_search: bool
             Skip flat search of unindexed data.
         """
+        return cls._create(
+            table,
+            query,
+            query_type,
+            vector_column_name,
+            ordering_field_name,
+            fts_columns,
+            fast_search,
+            operator,
+            stacklevel=3,
+        )
+
+    @classmethod
+    def _create(
+        cls,
+        table: "Table",
+        query: Optional[Union[np.ndarray, str, "PIL.Image.Image", Tuple]],
+        query_type: str,
+        vector_column_name: str,
+        ordering_field_name: Optional[str] = None,
+        fts_columns: Optional[Union[str, List[str]]] = None,
+        fast_search: bool = None,
+        operator: Optional[Union[FullTextOperator, Literal["AND", "OR"]]] = None,
+        *,
+        schema: Optional[pa.Schema] = None,
+        stacklevel: int = 2,
+    ) -> Self:
+        # ``schema`` is one ``Table.search`` already read from ``table``.
         if operator is not None:
             operator = FullTextOperator(operator)
             if not isinstance(query, str) or query_type not in ("auto", "fts"):
@@ -2577,7 +2630,7 @@ class LanceQueryBuilder(ABC):
             warnings.warn(
                 "ordering_field_name is deprecated, use .order_by() method instead.",
                 DeprecationWarning,
-                stacklevel=2,
+                stacklevel=stacklevel,
             )
         # Check hybrid search first as it supports empty query pattern
         if query_type == "hybrid":
@@ -2602,7 +2655,7 @@ class LanceQueryBuilder(ABC):
         # convert "auto" query_type to "vector", "fts"
         # or "hybrid" and convert the query to vector if needed
         query, query_type = cls._resolve_query(
-            table, query, query_type, vector_column_name
+            table, query, query_type, vector_column_name, schema=schema
         )
 
         if operator is not None and query_type != "fts":
@@ -2637,7 +2690,7 @@ class LanceQueryBuilder(ABC):
         )
 
     @classmethod
-    def _resolve_query(cls, table, query, query_type, vector_column_name):
+    def _resolve_query(cls, table, query, query_type, vector_column_name, schema=None):
         # If query_type is fts, then query must be a string.
         # otherwise raise TypeError
         if query_type == "fts":
@@ -2647,14 +2700,14 @@ class LanceQueryBuilder(ABC):
                 )
             return query, query_type
         elif query_type == "vector":
-            query = cls._query_to_vector(table, query, vector_column_name)
+            query = cls._query_to_vector(table, query, vector_column_name, schema)
             return query, query_type
         elif query_type == "auto":
             if isinstance(query, _VECTOR_QUERY_TYPES):
                 return query, "vector"
             if vector_column_name is not None:
                 conf = _embedding_for_column(
-                    table.embedding_functions, vector_column_name
+                    _table_embedding_functions(table, schema), vector_column_name
                 )
                 if conf is not None:
                     query = conf.function.compute_query_embeddings_with_retry(query)[0]
@@ -2666,10 +2719,12 @@ class LanceQueryBuilder(ABC):
             )
 
     @classmethod
-    def _query_to_vector(cls, table, query, vector_column_name):
+    def _query_to_vector(cls, table, query, vector_column_name, schema=None):
         if isinstance(query, _VECTOR_QUERY_TYPES):
             return query
-        conf = _embedding_for_column(table.embedding_functions, vector_column_name)
+        conf = _embedding_for_column(
+            _table_embedding_functions(table, schema), vector_column_name
+        )
         if conf is not None:
             return conf.function.compute_query_embeddings_with_retry(query)[0]
         else:
@@ -6398,7 +6453,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             fast_search=self._fast_search,
         )
         vector_query = self._query_to_vector(
-            self._table, vector_query, self._vector_column
+            self._table, vector_query, self._vector_column, schema
         )
         self._vector_query = LanceVectorQueryBuilder(
             self._table,

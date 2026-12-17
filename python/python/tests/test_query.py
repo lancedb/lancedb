@@ -13,12 +13,14 @@ import warnings
 
 import lancedb
 from lancedb.arrow import AsyncRecordBatchReader
+from lancedb.conftest import MockTextEmbeddingFunction
 from lancedb.db import AsyncConnection
+from lancedb.embeddings import EmbeddingFunctionConfig
 from lancedb.embeddings.base import TextEmbeddingFunction
 from lancedb.embeddings.registry import get_registry, register
 from lancedb.expr import col
 from lancedb.index import BTree, FTS, IvfFlat, IvfPq
-from lancedb.rerankers import RRFReranker, Reranker
+from lancedb.rerankers import LinearCombinationReranker, RRFReranker, Reranker
 import lancedb.pydantic
 import numpy as np
 import pandas.testing as tm
@@ -3488,6 +3490,79 @@ def test_sync_query_prepares_schema_once_per_execution(tmp_path, monkeypatch):
     assert after["extra"].to_pylist() == [None]
     assert "_lance_row_id" in str(after.schema)
     assert "_rowid" not in after.column_names
+
+
+def test_sync_text_query_reuses_schema_for_embedding_lookup(tmp_path, monkeypatch):
+    # With strong consistency each schema read refreshes the table, so the
+    # embedding lookup reuses the schema the same step already read.
+    db = lancedb.connect(tmp_path, read_consistency_interval=timedelta(0))
+    func = MockTextEmbeddingFunction.create()
+
+    class Doc(LanceModel):
+        text: str = func.SourceField()
+        vector: Vector(func.ndims()) = func.VectorField()
+
+    table = db.create_table("test", schema=Doc)
+    table.add([{"text": "hello world"}, {"text": "goodbye moon"}])
+    table.create_index("text", config=FTS())
+
+    calls = 0
+    original = AsyncTable._schema_sync
+
+    def counted(self):
+        nonlocal calls
+        calls += 1
+        return original(self)
+
+    monkeypatch.setattr(AsyncTable, "_schema_sync", counted)
+
+    for query_type in ("auto", "vector"):
+        calls = 0
+        builder = table.search("hello world", query_type=query_type)
+        # One read infers the vector column and finds its embedding function.
+        assert calls == 1
+        calls = 0
+        assert builder.limit(1).to_list()[0]["text"] == "hello world"
+        assert calls == 1
+
+    # Default fusion runs on a pinned snapshot; a custom reranker runs on the
+    # live table. Either way execution embeds the text with the schema it read.
+    for reranker in (None, LinearCombinationReranker()):
+        hybrid = table.search("hello world", query_type="hybrid").limit(1)
+        if reranker is not None:
+            hybrid = hybrid.rerank(reranker)
+        calls = 0
+        assert hybrid.to_list()[0]["text"] == "hello world"
+        assert calls == 1
+
+    # A subclass that overrides embedding_functions keeps its own lookup.
+    monkeypatch.undo()
+    plain = db.create_table(
+        "plain",
+        pa.table(
+            {
+                "text": ["hello world", "goodbye moon"],
+                "vector": pa.array(
+                    func.compute_source_embeddings(["hello world", "goodbye moon"]),
+                    pa.list_(pa.float32(), func.ndims()),
+                ),
+            }
+        ),
+    )
+    plain.create_index("text", config=FTS())
+    config = EmbeddingFunctionConfig(
+        source_column="text", vector_column="vector", function=func
+    )
+
+    class CustomTable(LanceTable):
+        @property
+        def embedding_functions(self):
+            return {"vector": config}
+
+    plain.__class__ = CustomTable
+    for query_type in ("vector", "hybrid"):
+        results = plain.search("hello world", query_type=query_type).limit(1)
+        assert results.to_list()[0]["text"] == "hello world"
 
 
 @pytest.mark.asyncio
