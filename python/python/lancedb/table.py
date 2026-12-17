@@ -12912,6 +12912,8 @@ class AsyncTable:
         columns : Iterable[str]
             The names of the columns to drop.
         """
+        if not isinstance(columns, str):
+            columns = list(columns)
         return await self._inner.drop_columns(columns)
 
     async def version(self) -> int:
