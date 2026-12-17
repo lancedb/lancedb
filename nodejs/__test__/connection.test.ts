@@ -753,6 +753,36 @@ describe("clone table functionality", () => {
       db.cloneTable("cloned", sourceUri, { isShallow: false }),
     ).rejects.toThrow("Deep clone is not yet implemented");
   });
+
+  it("should reject invalid sourceVersion values and read sourceVersion once", async () => {
+    const source = await db.createTable("source", [{ id: 1 }]);
+    await source.add([{ id: 2 }]);
+    const sourceUri = `${tmpDir.name}/source.lance`;
+
+    for (const bad of [
+      -1,
+      1.9,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 1,
+    ]) {
+      await expect(
+        db.cloneTable("bad_clone", sourceUri, { sourceVersion: bad }),
+      ).rejects.toThrow("sourceVersion must be a non-negative integer");
+    }
+
+    // Getter TOCTOU: sourceVersion must only be read once.
+    let reads = 0;
+    const opts = {
+      get sourceVersion() {
+        reads += 1;
+        return reads === 1 ? 1 : -1;
+      },
+    };
+    const cloned = await db.cloneTable("cloned_once", sourceUri, opts);
+    expect(reads).toBe(1);
+    expect(await cloned.countRows()).toBe(1);
+  });
 });
 
 describe("namespaces", () => {

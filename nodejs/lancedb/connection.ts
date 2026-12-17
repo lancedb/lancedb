@@ -890,13 +890,20 @@ export class LocalConnection extends Connection {
       isShallow?: boolean;
     },
   ): Promise<Table> {
+    const targetNamespacePath = options?.targetNamespacePath ?? [];
+    const sourceVersion = options?.sourceVersion;
+    if (sourceVersion !== undefined && sourceVersion !== null) {
+      validateNonNegativeInteger(sourceVersion, "sourceVersion");
+    }
+    const sourceTag = options?.sourceTag ?? null;
+    const isShallow = options?.isShallow ?? true;
     const innerTable = await this.inner.cloneTable(
       targetTableName,
       sourceUri,
-      options?.targetNamespacePath ?? [],
-      options?.sourceVersion ?? null,
-      options?.sourceTag ?? null,
-      options?.isShallow ?? true,
+      targetNamespacePath,
+      sourceVersion ?? null,
+      sourceTag,
+      isShallow,
     );
 
     return new LocalTable(innerTable);
