@@ -489,11 +489,17 @@ function parseJsonValue(value: unknown, field: Field): unknown {
 }
 
 function parseJsonColumns(table: ArrowTable): Array<Record<string, unknown>> {
-  const fields = table.schema.fields;
+  // Index the fields once per result. A first match wins for repeated names.
+  const fields = new Map<string, Field>();
+  for (const field of table.schema.fields) {
+    if (!fields.has(field.name)) {
+      fields.set(field.name, field);
+    }
+  }
   return (table.toArray() as Array<Record<string, unknown>>).map((row) =>
     Object.fromEntries(
       Object.entries(row).map(([name, value]) => {
-        const field = fields.find((candidate) => candidate.name === name);
+        const field = fields.get(name);
         return [name, field ? parseJsonValue(value, field) : value];
       }),
     ),
