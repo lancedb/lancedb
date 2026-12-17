@@ -788,6 +788,27 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.functions.FunctionDefinition
 
+### Worker types in Python module Functions
+
+Use `@lancedb.function(source="module")` to declare a Function in the Python
+module the worker imports. To register a plain callable from a module that
+uses worker types, use `FunctionDefinition.from_module(..., worker_api=True)`.
+Import `BlobReader` for streaming Blob v2 inputs, `BlobWriter` for streaming
+Blob v2 outputs during computed-column refresh, and `Table` to annotate a
+generator that yields rows for a SQL table-returning Function. All three are
+available from `lancedb.worker`.
+
+This mode requires an Enterprise deployment with module Function support.
+The worker provides these imports when its environment has no LanceDB SDK.
+If the environment installs LanceDB, use a version with module Function
+worker support. The worker imports the authored module when it initializes.
+An incompatible SDK, a missing dependency, or another import error can fail
+initialization after the Function version has been published.
+
+::: lancedb.worker
+    options:
+      members: false
+
 ::: lancedb.functions.FunctionDryRunResult
 
 ::: lancedb.functions.FunctionDryRunRowError
