@@ -451,10 +451,8 @@ impl Scannable for SendableRecordBatchStream {
 #[cfg(feature = "polars")]
 impl Scannable for polars::frame::DataFrame {
     fn schema(&self) -> SchemaRef {
-        crate::polars_arrow_convertors::convert_polars_df_schema_to_arrow_rb_schema(
-            self.schema().clone(),
-        )
-        .expect("failed to convert Polars DataFrame schema to Arrow schema")
+        crate::polars_arrow_convertors::convert_polars_df_fields_to_arrow_rb_schema(&self.fields())
+            .expect("failed to convert Polars DataFrame schema to Arrow schema")
     }
 
     fn scan_as_stream(&mut self) -> SendableRecordBatchStream {
@@ -1578,14 +1576,11 @@ mod tests {
         use super::*;
         use crate::arrow::IntoPolars;
         use crate::query::ExecutableQuery;
-        use polars::prelude::{DataFrame, NamedFrom, Series};
+        use polars::df;
+        use polars::prelude::DataFrame;
 
         fn make_df() -> DataFrame {
-            DataFrame::new(vec![
-                Series::new("id", &[1i32, 2, 3]),
-                Series::new("val", &[1.1f64, 2.2, 3.3]),
-            ])
-            .unwrap()
+            df!("id" => &[1i32, 2, 3], "val" => &[1.1f64, 2.2, 3.3]).unwrap()
         }
 
         #[tokio::test]
@@ -1612,7 +1607,7 @@ mod tests {
                 .unwrap();
 
             assert_eq!(result.height(), df.height() * 2);
-            assert_eq!(result.schema(), df.schema());
+            assert_eq!(result.fields(), df.fields());
         }
 
         #[tokio::test]
@@ -1632,7 +1627,7 @@ mod tests {
         async fn test_dataframe_streams_chunks_and_can_restart() {
             use arrow_array::{cast::AsArray, types::Int32Type};
 
-            let chunk = |id: i32| DataFrame::new(vec![Series::new("id", &[id])]).unwrap();
+            let chunk = |id: i32| df!("id" => &[id]).unwrap();
             let mut df = chunk(0);
             let chunk_count = 64;
             for id in 1..chunk_count {
