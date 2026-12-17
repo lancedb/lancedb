@@ -1761,8 +1761,13 @@ async def _prepare_add_data(
             data = typed_table
         elif isinstance(data, Iterator) and not isinstance(data, pa.RecordBatchReader):
             data = _typed_batches(data, schema)
-        if on_bad_vectors != "error" or (
-            schema.metadata is not None and b"embedding_functions" in schema.metadata
+        if (
+            on_bad_vectors != "error"
+            or (
+                schema.metadata is not None
+                and b"embedding_functions" in schema.metadata
+            )
+            or any(_is_named_binary_vector(field) for field in schema)
         ):
             data = await asyncio.to_thread(
                 _sanitize_data,
@@ -9478,6 +9483,14 @@ def _handle_bad_vectors(
     return pa.RecordBatchReader.from_batches(output_schema, gen())
 
 
+def _is_named_binary_vector(field: pa.Field) -> bool:
+    return (
+        pa.types.is_fixed_size_list(field.type)
+        and field.type.value_type == pa.uint8()
+        and _name_suggests_vector_column(field.name)
+    )
+
+
 def _find_vector_columns(
     reader_schema: pa.Schema,
     target_schema: Optional[pa.Schema],
@@ -9503,7 +9516,9 @@ def _find_vector_columns(
         for field in reader_schema:
             # Rank-1 fixed-shape tensors are stored as fixed-size lists.
             field_type = _unwrap_rank1_tensor_type(field.type)
-            if not _is_floating_list_type(field_type):
+            if not _is_floating_list_type(field_type) and not _is_named_binary_vector(
+                field
+            ):
                 continue
 
             fixed_size = pa.types.is_fixed_size_list(field_type)
@@ -9531,7 +9546,10 @@ def _find_vector_columns(
                             declared_field is not None
                             and declared_field.nullable
                             and pa.types.is_fixed_size_list(declared_type)
-                            and pa.types.is_floating(declared_type.value_type)
+                            and (
+                                pa.types.is_floating(declared_type.value_type)
+                                or _is_named_binary_vector(declared_field)
+                            )
                         ),
                     }
                 )
@@ -9544,7 +9562,8 @@ def _find_vector_columns(
             continue
         # Rank-1 fixed-shape tensors are stored as fixed-size lists.
         field_type = _unwrap_rank1_tensor_type(field.type)
-        if not _is_floating_list_type(field_type):
+        binary_vector = _is_named_binary_vector(field)
+        if not _is_floating_list_type(field_type) and not binary_vector:
             continue
 
         reader_type = _unwrap_rank1_tensor_type(reader_schema.field(field.name).type)
@@ -9562,7 +9581,7 @@ def _find_vector_columns(
             and reader_type.list_size >= 10
         )
 
-        if named_vector_col or typed_fixed_vector_col:
+        if named_vector_col or typed_fixed_vector_col or binary_vector:
             vector_columns.append(
                 {
                     "name": field.name,
@@ -9605,12 +9624,16 @@ def _vector_output_type(field: pa.Field, vector_column: dict) -> pa.DataType:
     if not _is_list_like(field.type):
         return field.type
 
-    if vector_column["expected_value_type"] is not None and (
-        pa.types.is_null(field.type.value_type)
-        or pa.types.is_integer(field.type.value_type)
-        or pa.types.is_unsigned_integer(field.type.value_type)
+    value_type = vector_column["expected_value_type"]
+    if (
+        value_type is not None
+        and value_type != field.type.value_type
+        and (
+            pa.types.is_null(field.type.value_type)
+            or pa.types.is_integer(field.type.value_type)
+        )
     ):
-        return pa.list_(vector_column["expected_value_type"])
+        return pa.list_(value_type)
 
     if (
         vector_column["expected_dim"] is not None
@@ -9713,15 +9736,21 @@ def _handle_bad_list_vector_column(
         vec_arr = pa.array(vec_arr.to_pylist(), type=pa.list_(vec_arr.type.value_type))
         data = data.set_column(position, vector_column_name, vec_arr)
 
-    if expected_value_type is not None and (
-        pa.types.is_null(vec_arr.type.value_type)
-        or pa.types.is_integer(vec_arr.type.value_type)
-        or pa.types.is_unsigned_integer(vec_arr.type.value_type)
+    if (
+        expected_value_type is not None
+        and expected_value_type != vec_arr.type.value_type
+        and (
+            pa.types.is_null(vec_arr.type.value_type)
+            or pa.types.is_integer(vec_arr.type.value_type)
+        )
     ):
         vec_arr = pa.array(vec_arr.to_pylist(), type=pa.list_(expected_value_type))
         data = data.set_column(position, vector_column_name, vec_arr)
 
-    if pa.types.is_floating(vec_arr.type.value_type):
+    if (
+        pa.types.is_floating(vec_arr.type.value_type)
+        or vec_arr.type.value_type == pa.uint8()
+    ):
         has_nan = has_nan_values(vec_arr)
     else:
         has_nan = pa.array([False] * len(vec_arr))
@@ -9825,8 +9854,10 @@ def has_nan_values(arr: Union[pa.ListArray, pa.ChunkedArray]) -> pa.BooleanArray
         # is_nan isn't yet implemented for f16, so we cast to f32
         # https://github.com/apache/arrow/issues/45083
         values_has_nan = pc.is_nan(values.cast(pa.float32()))
-    else:
+    elif pa.types.is_floating(values.type):
         values_has_nan = pc.is_nan(values)
+    else:
+        values_has_nan = pc.is_null(values)
     # Pandas represents NaN components as Arrow nulls. is_nan returns null
     # for these values, so count them as invalid before filtering parent indices.
     values_has_nan = pc.fill_null(values_has_nan, True)

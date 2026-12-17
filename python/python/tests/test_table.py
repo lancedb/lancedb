@@ -8245,6 +8245,45 @@ async def test_inferred_vector_field_metadata(
     assert actual_data.to_pylist() == rows
 
 
+@pytest.mark.parametrize("operation", ["create", "append"])
+@pytest.mark.parametrize(
+    "policy, expected",
+    [
+        ("fill", [[7, 2], None]),
+        ("drop", [None]),
+        ("null", [None, None]),
+        ("error", None),
+    ],
+)
+def test_bad_binary_vector_components(mem_db, operation, policy, expected):
+    binary_type = pa.list_(pa.uint8(), 2)
+    schema = pa.schema(
+        {"id": pa.int64(), "vector": binary_type, "payload": binary_type}
+    )
+    rows = [
+        {"id": 1, "vector": [None, 2], "payload": [None, 9]},
+        {"id": 2, "vector": None, "payload": [None, 9]},
+    ]
+    data = pa.Table.from_pylist(rows, schema=schema)
+
+    def write():
+        if operation == "create":
+            return mem_db.create_table(
+                "binary", data=data, schema=schema, on_bad_vectors=policy, fill_value=7
+            )
+        table = mem_db.create_table("binary", schema=schema)
+        table.add(data, on_bad_vectors=policy, fill_value=7)
+        return table
+
+    if policy == "error":
+        with pytest.raises((ValueError, RuntimeError), match="NaNs or null values"):
+            write()
+    else:
+        result = write().to_arrow().sort_by("id")
+        assert result["vector"].to_pylist() == expected
+        assert result["payload"].to_pylist() == [[None, 9]] * len(expected)
+
+
 def test_update_field_metadata(mem_db: DBConnection):
     data = pa.table({"id": [0, 1], "category": ["a", "b"]})
     table = mem_db.create_table("my_table", data=data)
