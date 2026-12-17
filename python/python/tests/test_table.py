@@ -4464,6 +4464,360 @@ def test_add_with_integer_embeddings_preserves_casting(mem_db: DBConnection):
     assert table.to_arrow()["embedding"].to_pylist() == [[1.0, 2.0, 3.0, 4.0]]
 
 
+@pytest.fixture
+def count_list_rebuilds(monkeypatch):
+    """Record each list-typed ``pa.array`` call that converts Python lists.
+
+    Rebuilding a vector column with ``pa.array(column.to_pylist(), type=...)``
+    creates one Python object per element, so a supported cast must make none.
+    Tests build their inputs first and call ``clear()`` before the code under
+    test, because inputs use ``pa.array`` too.
+    """
+    rebuilds = []
+    real_array = pa.array
+
+    def counting_array(obj, *args, **kwargs):
+        target = kwargs.get("type", args[0] if args else None)
+        if isinstance(obj, list) and target is not None and _is_list_like_type(target):
+            rebuilds.append(len(obj))
+        return real_array(obj, *args, **kwargs)
+
+    monkeypatch.setattr(pa, "array", counting_array)
+    return rebuilds
+
+
+def _is_list_like_type(data_type: pa.DataType) -> bool:
+    return (
+        pa.types.is_list(data_type)
+        or pa.types.is_large_list(data_type)
+        or pa.types.is_fixed_size_list(data_type)
+    )
+
+
+def _vectors_with_hidden_values(fixed_size: bool) -> pa.Array:
+    # The null row keeps child values that no float32 vector can hold exactly.
+    values = pa.array([2**40] * 3 + [1, 2, 3], type=pa.int64())
+    mask = pa.array([True, False])
+    if fixed_size:
+        return pa.FixedSizeListArray.from_arrays(values, 3, mask=mask)
+    offsets = pa.array([0, 3, 6], type=pa.int32())
+    return pa.ListArray.from_arrays(offsets, values, mask=mask)
+
+
+_ROWS = [[100, 200, 300], [1, 2, 3], [4, 5, 6], [7, 8, 9], [0, 0, 0]]
+_ONE_TO_NINE = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]
+
+# name -> (vectors, on_bad_vectors, expected stored vectors)
+_INTEGER_VECTOR_CASES = {
+    "list_int64": (
+        lambda: pa.array(_ROWS[1:4], type=pa.list_(pa.int64())),
+        "error",
+        _ONE_TO_NINE,
+    ),
+    "list_uint8": (
+        lambda: pa.array(_ROWS[1:4], type=pa.list_(pa.uint8())),
+        "error",
+        _ONE_TO_NINE,
+    ),
+    "large_list_int64": (
+        lambda: pa.array(_ROWS[1:4], type=pa.large_list(pa.int64())),
+        "error",
+        _ONE_TO_NINE,
+    ),
+    "fsl_int64": (
+        lambda: pa.array(_ROWS[1:4], type=pa.list_(pa.int64(), 3)),
+        "error",
+        _ONE_TO_NINE,
+    ),
+    "sliced_list_int64": (
+        lambda: pa.array(_ROWS, type=pa.list_(pa.int64())).slice(1, 3),
+        "error",
+        _ONE_TO_NINE,
+    ),
+    "sliced_fsl_int64": (
+        lambda: pa.array(_ROWS, type=pa.list_(pa.int64(), 3)).slice(1, 3),
+        "error",
+        _ONE_TO_NINE,
+    ),
+    "null_rows": (
+        lambda: pa.array([None, [4, 5, 6], None], type=pa.list_(pa.int64())),
+        "error",
+        [None, [4.0, 5.0, 6.0], None],
+    ),
+    "null_elements_nulled": (
+        lambda: pa.array([[1, None, 3], [4, 5, 6]], type=pa.list_(pa.int64())),
+        "null",
+        [None, [4.0, 5.0, 6.0]],
+    ),
+    "null_elements_dropped": (
+        lambda: pa.array([[1, None, 3], [4, 5, 6]], type=pa.list_(pa.int64())),
+        "drop",
+        [[4.0, 5.0, 6.0]],
+    ),
+    "all_null_list_int64": (
+        lambda: pa.array([None, None], type=pa.list_(pa.int64())),
+        "error",
+        [None, None],
+    ),
+    "all_null_list_null": (
+        lambda: pa.array([None, None], type=pa.list_(pa.null())),
+        "error",
+        [None, None],
+    ),
+    "empty_list_null": (
+        lambda: pa.array([[], None, []], type=pa.list_(pa.null())),
+        "null",
+        [None, None, None],
+    ),
+    "hidden_under_null_list": (
+        lambda: _vectors_with_hidden_values(False),
+        "error",
+        [None, [1.0, 2.0, 3.0]],
+    ),
+    "hidden_under_null_fsl": (
+        lambda: _vectors_with_hidden_values(True),
+        "error",
+        [None, [1.0, 2.0, 3.0]],
+    ),
+}
+
+
+def _python_rebuild(vectors: pa.Array, value_type: pa.DataType) -> pa.Array:
+    return pa.array(vectors.to_pylist(), type=pa.list_(value_type))
+
+
+def _skip_unless_float16_builds(value_type: pa.DataType) -> None:
+    if (
+        pa.types.is_float16(value_type)
+        and not table_module._python_numbers_build_float16()
+    ):
+        pytest.skip("this PyArrow cannot build float16 from Python numbers")
+
+
+@pytest.mark.parametrize("value_type", [pa.float16(), pa.float32(), pa.float64()])
+@pytest.mark.parametrize("case", _INTEGER_VECTOR_CASES)
+def test_rebuild_as_list_vectors_matches_python_rebuild(case, value_type):
+    _skip_unless_float16_builds(value_type)
+    vectors = _INTEGER_VECTOR_CASES[case][0]()
+
+    rebuilt = table_module._rebuild_as_list_vectors(vectors, value_type)
+    expected = _python_rebuild(vectors, value_type)
+
+    assert rebuilt.type == expected.type
+    assert rebuilt.equals(expected)
+
+
+def _wrong_width_vectors(value_type: pa.DataType, rows: list, mask, window):
+    vectors = pa.array(rows, type=pa.list_(value_type, 3))
+    if mask is not None:
+        vectors = pa.FixedSizeListArray.from_arrays(
+            vectors.values, 3, mask=pa.array(mask)
+        )
+    return vectors.slice(*window)
+
+
+@pytest.mark.parametrize("window", [(0, 4), (1, 3), (0, 2), (2, 2)])
+@pytest.mark.parametrize("mask", [None, [True, False, False, False]])
+@pytest.mark.parametrize(
+    ("value_type", "rows"),
+    [
+        (pa.int64(), [[1, 2, 3], [4, 5, 6], [7, 8, 9], [0, 0, 0]]),
+        (pa.uint8(), [[1, 2, 3], [4, 5, 6], [7, 8, 255], [0, 0, 0]]),
+        (pa.float32(), [[1.5, 2.5, 3.5], [4.5, 5.5, 6.5], [7.5, 8.5, 9.5], [0.5] * 3]),
+        (pa.float16(), [[1.5, 2.5, 3.5], [4.5, 5.5, 6.5], [7.5, 8.5, 9.5], [0.5] * 3]),
+        (
+            pa.float64(),
+            [[1.0, float("nan"), 3.0], [4.0] * 3, [float("inf")] * 3, [None, 1.0, 2.0]],
+        ),
+    ],
+    ids=["int64", "uint8", "float32", "float16", "float64_nan_inf_null"],
+)
+def test_rebuild_as_list_vectors_keeps_fixed_size_list_rows(
+    value_type, rows, mask, window
+):
+    # The wrong-width path rebuilds a fixed-size list with its own value type.
+    _skip_unless_float16_builds(value_type)
+    vectors = _wrong_width_vectors(value_type, rows, mask, window)
+
+    rebuilt = table_module._rebuild_as_list_vectors(vectors, value_type)
+    expected = _python_rebuild(vectors, value_type)
+
+    assert rebuilt.type == expected.type
+    # repr compares NaN values, which Array.equals treats as unequal.
+    assert repr(rebuilt.to_pylist()) == repr(expected.to_pylist())
+
+
+@pytest.mark.parametrize(
+    ("integer_type", "value", "value_type"),
+    [
+        (pa.int64(), 2**24 + 1, pa.float32()),
+        (pa.int64(), -(2**24) - 1, pa.float32()),
+        (pa.int64(), 2**53 + 1, pa.float64()),
+        (pa.uint64(), 2**64 - 1, pa.float64()),
+    ],
+)
+@pytest.mark.parametrize("fixed_size", [False, True], ids=["list", "fsl"])
+def test_rebuild_as_list_vectors_raises_the_python_rebuild_error(
+    integer_type, value, value_type, fixed_size
+):
+    vector_type = pa.list_(integer_type, 2) if fixed_size else pa.list_(integer_type)
+    vectors = pa.array([[1, 2], [value, 0]], type=vector_type)
+    with pytest.raises(Exception) as expected:
+        _python_rebuild(vectors, value_type)
+
+    with pytest.raises(type(expected.value)) as raised:
+        table_module._rebuild_as_list_vectors(vectors, value_type)
+
+    assert str(raised.value) == str(expected.value)
+
+
+def test_rebuild_as_list_vectors_keeps_float16_rounding():
+    _skip_unless_float16_builds(pa.float16())
+    # Neither path rejects integers that float16 rounds or overflows.
+    vectors = pa.array([[2049, 70000], None], type=pa.list_(pa.int64()))
+
+    rebuilt = table_module._rebuild_as_list_vectors(vectors, pa.float16())
+
+    assert rebuilt.to_pylist() == [[2048.0, float("inf")], None]
+    assert rebuilt.equals(_python_rebuild(vectors, pa.float16()))
+
+
+def test_rebuild_as_list_vectors_keeps_python_rebuild_for_unbuildable_float16(
+    monkeypatch,
+):
+    # PyArrow 16 raises when a Python rebuild targets float16, so keep that path.
+    def fail_if_cast(vectors, vector_type):
+        raise AssertionError("float16 must keep the Python rebuild")
+
+    monkeypatch.setattr(table_module, "_cast_vector_array", fail_if_cast)
+    monkeypatch.setattr(table_module, "_python_numbers_build_float16", lambda: False)
+    vectors = pa.array([[1, 2], None], type=pa.list_(pa.int64()))
+
+    try:
+        expected = _python_rebuild(vectors, pa.float16())
+    except pa.ArrowException as error:
+        with pytest.raises(type(error)):
+            table_module._rebuild_as_list_vectors(vectors, pa.float16())
+    else:
+        rebuilt = table_module._rebuild_as_list_vectors(vectors, pa.float16())
+        assert rebuilt.equals(expected)
+
+
+def test_rebuild_as_list_vectors_falls_back_without_a_cast_kernel(monkeypatch):
+    # PyArrow 16 has no cast kernel for some of these types.
+    def no_kernel(vectors, vector_type):
+        raise pa.ArrowNotImplementedError("no cast kernel")
+
+    monkeypatch.setattr(table_module, "_cast_vector_array", no_kernel)
+    vectors = pa.array([[1, 2], None, [3, 4]], type=pa.list_(pa.int64()))
+
+    rebuilt = table_module._rebuild_as_list_vectors(vectors, pa.float32())
+
+    assert rebuilt.equals(_python_rebuild(vectors, pa.float32()))
+
+
+@pytest.mark.parametrize(
+    "error", [pa.ArrowMemoryError, pa.ArrowCapacityError, pa.ArrowCancelled]
+)
+def test_rebuild_as_list_vectors_does_not_hide_resource_errors(monkeypatch, error):
+    def fail(vectors, vector_type):
+        raise error("boom")
+
+    monkeypatch.setattr(table_module, "_cast_vector_array", fail)
+    vectors = pa.array([[1, 2]], type=pa.list_(pa.int64()))
+
+    with pytest.raises(error):
+        table_module._rebuild_as_list_vectors(vectors, pa.float32())
+
+
+@pytest.mark.parametrize("value_type", [pa.float16(), pa.float32(), pa.float64()])
+@pytest.mark.parametrize("case", _INTEGER_VECTOR_CASES)
+def test_create_table_casts_integer_vectors_without_python_objects(
+    mem_db: DBConnection, count_list_rebuilds, case, value_type
+):
+    _skip_unless_float16_builds(value_type)
+    make_vectors, on_bad_vectors, expected = _INTEGER_VECTOR_CASES[case]
+    vectors = make_vectors()
+    schema = pa.schema(
+        [pa.field("id", pa.int64()), pa.field("vector", pa.list_(value_type, 3))]
+    )
+    data = pa.table({"id": pa.array(range(len(vectors))), "vector": vectors})
+
+    count_list_rebuilds.clear()
+    table = mem_db.create_table(
+        "vectors", data, schema=schema, on_bad_vectors=on_bad_vectors
+    )
+
+    assert table.to_arrow()["vector"].to_pylist() == expected
+    assert count_list_rebuilds == []
+
+
+def test_integer_vectors_that_lose_precision_still_raise(mem_db: DBConnection):
+    schema = pa.schema([pa.field("vector", pa.list_(pa.float32(), 3))])
+    data = pa.table(
+        {"vector": pa.array([[1, 0, 0], [2**24 + 1, 0, 0]], type=pa.list_(pa.int64()))}
+    )
+    with pytest.raises(pa.ArrowInvalid) as expected:
+        pa.array(data["vector"].to_pylist(), type=pa.list_(pa.float32()))
+
+    # The reader raises inside Arrow's C data interface, which rewraps the error.
+    with pytest.raises(RuntimeError) as raised:
+        mem_db.create_table("vectors", data, schema=schema)
+
+    assert str(expected.value) in str(raised.value)
+    assert "not in range" not in str(raised.value)
+
+
+@pytest.mark.parametrize("operation", ["add", "merge_insert"])
+def test_integer_vectors_cast_without_python_objects_on_write(
+    mem_db: DBConnection, count_list_rebuilds, operation
+):
+    schema = pa.schema(
+        [pa.field("id", pa.int64()), pa.field("vector", pa.list_(pa.float32(), 3))]
+    )
+    table = mem_db.create_table("vectors", schema=schema)
+    data = pa.table(
+        {
+            "id": [1, 2, 3],
+            "vector": pa.array(_ROWS[1:4], type=pa.list_(pa.int64())),
+        }
+    )
+
+    count_list_rebuilds.clear()
+    if operation == "add":
+        # Any policy other than "error" sanitizes the data in Python.
+        table.add(data, on_bad_vectors="drop")
+    else:
+        table.merge_insert("id").when_not_matched_insert_all().execute(data)
+
+    assert table.to_arrow().sort_by("id")["vector"].to_pylist() == _ONE_TO_NINE
+    assert count_list_rebuilds == []
+
+
+@pytest.mark.parametrize(
+    ("on_bad_vectors", "expected"),
+    [
+        ("drop", [None]),
+        ("fill", [[1.0, 2.0, 3.0], [6.0, 7.0, 8.0], None]),
+        ("null", [None, None, None]),
+    ],
+)
+def test_wrong_dimension_vectors_follow_policy_without_python_objects(
+    mem_db: DBConnection, count_list_rebuilds, on_bad_vectors, expected
+):
+    schema = pa.schema([pa.field("vector", pa.list_(pa.float32(), 3))])
+    table = mem_db.create_table("vectors", schema=schema)
+    wide = pa.array(
+        [[1, 2, 3, 4, 5], [6, 7, 8, 9, 10], None], type=pa.list_(pa.float32(), 5)
+    )
+
+    count_list_rebuilds.clear()
+    table.add(pa.table({"vector": wide}), on_bad_vectors=on_bad_vectors)
+
+    assert table.to_arrow()["vector"].to_pylist() == expected
+    assert count_list_rebuilds == []
+
+
 def test_on_bad_vectors_does_not_handle_non_vector_fixed_size_lists(
     mem_db: DBConnection,
 ):
