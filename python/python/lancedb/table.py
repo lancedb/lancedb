@@ -9864,16 +9864,20 @@ def has_nan_values(arr: Union[pa.ListArray, pa.ChunkedArray]) -> pa.BooleanArray
         values_has_nan = pc.is_nan(values)
     # Pandas represents NaN components as Arrow nulls. is_nan returns null
     # for these values, so count them as invalid before filtering parent indices.
-    values_has_nan = pc.fill_null(values_has_nan, True)
-    values_indices = pc.list_parent_indices(arr)
-    if arr.null_count:
-        # Match flatten(), which excludes child spans under null parent lists.
-        values_indices = pc.filter(
-            values_indices, pc.take(pc.is_valid(arr), values_indices)
-        )
-    has_nan_indices = pc.unique(pc.filter(values_indices, values_has_nan))
-    indices = pa.array(range(len(arr)), type=pa.uint32())
-    return pc.is_in(indices, has_nan_indices)
+    if values.null_count:
+        values_has_nan = pc.fill_null(values_has_nan, True)
+    mask = np.zeros(len(arr), dtype=bool)
+    # The parent indices hold one integer per element, so only build them when
+    # there is an invalid element to locate.
+    if pc.any(values_has_nan).as_py():
+        values_indices = pc.list_parent_indices(arr)
+        if arr.null_count:
+            # Match flatten(), which excludes child spans under null parent lists.
+            values_indices = pc.filter(
+                values_indices, pc.take(pc.is_valid(arr), values_indices)
+            )
+        mask[np.asarray(pc.filter(values_indices, values_has_nan))] = True
+    return pa.array(mask)
 
 
 def _is_list_like(data_type: pa.DataType) -> bool:
