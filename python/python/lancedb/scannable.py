@@ -53,7 +53,14 @@ def _align_batch_columns(batch, schema: pa.Schema):
     names = batch.schema.names
     if names != schema.names and sorted(names) == sorted(schema.names):
         if len(set(names)) == len(names):
-            return batch.select(schema.names)
+            aligned = batch.select(schema.names)
+            # Reordering must not introduce a cast that can drop values.
+            if not aligned.schema.equals(schema):
+                raise ValueError(
+                    "Reordered append batch has different field types."
+                    f"\nExpected:\n{schema}\nGot:\n{aligned.schema}"
+                )
+            return aligned
     return batch
 
 
@@ -317,13 +324,8 @@ def _from_iterable(
                 batch = _align_batch_columns(batch, schema)
             if batch.schema != schema:
                 try:
-                    if target_schema is not None:
-                        from .table import _align_field_types
-
-                        # Arrow can discard extra struct children during a cast.
-                        _align_field_types(list(batch.schema), list(schema))
                     batch = batch.cast(schema)
-                except ValueError as error:
+                except pa.ArrowInvalid as error:
                     raise ValueError(
                         f"Input iterator yielded a batch with schema that "
                         f"does not match the schema of other batches.\n"

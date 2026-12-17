@@ -1412,8 +1412,69 @@ def test_append_rejects_extra_struct_child_in_reordered_batch(mem_db):
     table = mem_db.create_table("points", schema=schema)
     version = table.version
 
-    with pytest.raises((ValueError, RuntimeError), match="Field 'y' not found"):
+    with pytest.raises((ValueError, RuntimeError), match="different field types"):
         table.add(iter([first, second]))
+
+    assert table.version == version
+    assert table.count_rows() == 0
+
+
+def test_append_rejects_duplicate_struct_children_in_reordered_batch(mem_db):
+    first = pa.table({"id": [1], "point": [{"x": 1}]})
+    point = pa.StructArray.from_arrays([pa.array([2]), pa.array([3])], names=["x", "x"])
+    second = pa.table({"point": point, "id": [2]})
+    table = mem_db.create_table("points", schema=first.schema)
+    version = table.version
+
+    with pytest.raises((ValueError, RuntimeError), match="different field types"):
+        table.add(iter([first, second]))
+
+    assert table.version == version
+    assert table.count_rows() == 0
+
+
+def test_append_rejects_list_view_cast_in_reordered_batch(mem_db):
+    if not hasattr(pa, "large_list_view"):
+        pytest.skip("PyArrow does not support large list views")
+    first = pa.table({"id": [1], "values": [[1, 2]]})
+    second = pa.table(
+        {"values": pa.array([[3, 4]], type=pa.large_list_view(pa.int64())), "id": [2]}
+    )
+    table = mem_db.create_table("lists", schema=first.schema)
+    version = table.version
+
+    with pytest.raises((ValueError, RuntimeError), match="different field types"):
+        table.add(iter([first, second]))
+
+    assert table.version == version
+    assert table.count_rows() == 0
+
+
+def test_append_rejects_blob_layout_change_in_reordered_batch(tmp_path):
+    payload = tmp_path / "payload.bin"
+    payload.write_bytes(b"0123456789abcdef")
+    blob = lancedb.blob("image")
+
+    def batch(row_id, value, width):
+        dtype = pa.struct(list(blob.type.storage_type)[:width])
+        field = pa.field(
+            "image", dtype, metadata={b"ARROW:extension:name": b"lance.blob.v2"}
+        )
+        return pa.Table.from_arrays(
+            [pa.array([row_id]), pa.array([value], type=dtype)],
+            schema=pa.schema([pa.field("id", pa.int64()), field]),
+        )
+
+    first = batch(1, {"data": b"inline"}, 2)
+    second = batch(2, {"uri": payload.as_uri(), "position": 4, "size": 6}, 4)
+    db = lancedb.connect(tmp_path / "db")
+    table = db.create_table(
+        "items", schema=pa.schema([pa.field("id", pa.int64()), blob])
+    )
+    version = table.version
+
+    with pytest.raises((ValueError, RuntimeError), match="different field types"):
+        table.add(iter([first, second.select(["image", "id"])]))
 
     assert table.version == version
     assert table.count_rows() == 0
