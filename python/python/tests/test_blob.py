@@ -4,9 +4,11 @@
 import asyncio
 import ctypes
 import io
+import operator
 import subprocess
 import sys
 import textwrap
+import types
 from contextlib import suppress
 
 import pyarrow as pa
@@ -14,8 +16,10 @@ import pyarrow.compute as pc
 import pytest
 
 import lancedb
+from lancedb import _blob as blob_module
 from lancedb import schema as schema_module
 from lancedb._blob import (
+    _normalize_blob_row_ids,
     _set_blob_column,
     blob_v2_projection_sources,
     read_row_ids_from_hits,
@@ -1868,6 +1872,77 @@ def test_fetch_blob_apis_validate_arrow_and_negative_row_ids():
             fetch("image", pa.array([None], type=pa.int64()))
         with pytest.raises(ValueError, match="integer type"):
             fetch("image", hits["image"])
+
+
+def _count_row_id_validation(monkeypatch, row_ids):
+    """Normalize ``row_ids`` and count how many values hit ``operator.index``."""
+    calls = []
+    real_index = operator.index
+
+    def counting_index(value):
+        calls.append(value)
+        return real_index(value)
+
+    monkeypatch.setattr(
+        blob_module, "operator", types.SimpleNamespace(index=counting_index)
+    )
+    selection = _normalize_blob_row_ids(row_ids, "image")
+    return selection.row_ids, len(calls)
+
+
+@pytest.mark.parametrize(
+    "arrow_type", [pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64()]
+)
+def test_normalize_blob_row_ids_skips_validation_for_unsigned_arrow(
+    monkeypatch, arrow_type
+):
+    ids = [0, 7, 7, 3, 2**8 - 1]
+    cases = [
+        pa.array(ids, type=arrow_type),
+        pa.chunked_array([ids[:2], ids[2:]], type=arrow_type),
+        pa.array([], type=arrow_type),
+        pa.chunked_array([], type=arrow_type),
+    ]
+    expected = [ids, ids, [], []]
+    for row_ids, want in zip(cases, expected):
+        got, validated = _count_row_id_validation(monkeypatch, row_ids)
+        assert got == want
+        assert all(type(value) is int for value in got)
+        assert validated == 0
+
+
+def test_normalize_blob_row_ids_keeps_uint64_maximum(monkeypatch):
+    top = 2**64 - 1
+    chunked = pa.chunked_array(
+        [pa.array([top, 0], pa.uint64()), pa.array([top], pa.uint64())]
+    )
+    got, validated = _count_row_id_validation(monkeypatch, chunked)
+    assert got == [top, 0, top]
+    assert validated == 0
+
+
+def test_normalize_blob_row_ids_still_validates_other_inputs(monkeypatch):
+    # Signed arrays and Python sequences keep the per-value checks. Results
+    # match the unsigned fast path for the same ids.
+    ids = [5, 1, 1, 9]
+    for row_ids in (
+        pa.array(ids, pa.int64()),
+        pa.chunked_array([ids[:2], ids[2:]], pa.int32()),
+        ids,
+        tuple(ids),
+    ):
+        got, validated = _count_row_id_validation(monkeypatch, row_ids)
+        assert got == ids
+        assert validated == len(ids)
+
+
+def test_normalize_blob_row_ids_rejects_nulls_in_unsigned_arrays():
+    for row_ids in (
+        pa.array([1, None], type=pa.uint64()),
+        pa.chunked_array([[1], [None]], type=pa.uint32()),
+    ):
+        with pytest.raises(ValueError, match="without nulls"):
+            _normalize_blob_row_ids(row_ids, "image")
 
 
 def test_fetch_blobs_after_compact_with_stable_row_ids(tmp_path):
