@@ -1092,6 +1092,10 @@ class DBConnection(EnforceOverrides):
             if not page_token:
                 return
 
+    def __iter__(self) -> Generator[str, None, None]:
+        """Iterate over table names in the root namespace across all pages."""
+        yield from self._all_table_names()
+
     def __len__(self) -> int:
         """Return the number of tables in the root namespace across all pages."""
         return sum(1 for _ in self._all_table_names())

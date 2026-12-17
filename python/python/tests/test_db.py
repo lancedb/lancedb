@@ -431,6 +431,7 @@ async def test_table_listing_defaults_and_zero_limit(tmp_path):
         (tmp_path / f"{name}.lance").mkdir()
 
     db = lancedb.connect(tmp_path)
+    assert list(db) == names
     assert db.table_names() == names
     assert db.table_names(limit=None) == names
     assert db.table_names(limit=0) == []
