@@ -2733,9 +2733,9 @@ mod tests {
     #[tokio::test]
     async fn test_namespace_fts_preserves_match_query_options_with_or_operator() {
         use crate::connect_namespace;
+        use crate::connection::NamespaceClientPushdownOperation;
         use crate::index::Index;
         use crate::index::scalar::FtsIndexBuilder;
-        use crate::table::NamespaceClientPushdownOperation;
 
         // 1. Unit check: non-default MatchQuery options with Operator::Or must serialize
         //    as StructuredFtsQuery instead of degrading to StringFtsQuery.
