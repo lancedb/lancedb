@@ -14,7 +14,7 @@ from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from functools import cached_property
+from functools import cached_property, lru_cache
 from itertools import chain
 from os import PathLike
 from typing import (
@@ -9765,7 +9765,7 @@ def _handle_bad_list_vector_column(
         and pa.types.is_fixed_size_list(vec_arr.type)
         and vec_arr.type.list_size != expected_dim
     ):
-        vec_arr = pa.array(vec_arr.to_pylist(), type=pa.list_(vec_arr.type.value_type))
+        vec_arr = _rebuild_as_list_vectors(vec_arr, vec_arr.type.value_type)
         data = data.set_column(position, vector_column_name, vec_arr)
 
     if expected_value_type is not None and (
@@ -9773,7 +9773,7 @@ def _handle_bad_list_vector_column(
         or pa.types.is_integer(vec_arr.type.value_type)
         or pa.types.is_unsigned_integer(vec_arr.type.value_type)
     ):
-        vec_arr = pa.array(vec_arr.to_pylist(), type=pa.list_(expected_value_type))
+        vec_arr = _rebuild_as_list_vectors(vec_arr, expected_value_type)
         data = data.set_column(position, vector_column_name, vec_arr)
 
     if pa.types.is_floating(vec_arr.type.value_type):
@@ -9841,6 +9841,36 @@ def _handle_bad_list_vector_column(
             raise ValueError(f"Invalid value for on_bad_vectors: {on_bad_vectors}")
 
     return data.set_column(position, vector_column_name, vec_arr)
+
+
+@lru_cache(maxsize=None)
+def _python_numbers_build_float16() -> bool:
+    try:
+        pa.array([0], type=pa.float16())
+    except (pa.ArrowTypeError, pa.ArrowNotImplementedError):
+        return False
+    return True
+
+
+def _rebuild_as_list_vectors(vectors: pa.Array, value_type: pa.DataType) -> pa.Array:
+    """Return ``vectors`` as ``list<value_type>``, rows and nulls unchanged.
+
+    The result equals ``pa.array(vectors.to_pylist(), type=pa.list_(value_type))``
+    without turning every element into a Python object. When Arrow has no cast
+    kernel (PyArrow 16 lacks some), or its safe cast rejects a value, the Python
+    rebuild runs instead so results and errors stay the same.
+    """
+    list_type = pa.list_(value_type)
+    # PyArrow 16 cannot build float16 from Python numbers and raises, where the
+    # cast would succeed. Keep the Python rebuild there so that error stays.
+    if not pa.types.is_float16(value_type) or _python_numbers_build_float16():
+        try:
+            return _cast_vector_array(vectors, list_type)
+        except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError):
+            # Only a missing kernel or a rejected value. Memory, capacity
+            # and cancellation errors propagate.
+            pass
+    return pa.array(vectors.to_pylist(), type=list_type)
 
 
 def _fill_bad_vector_values(
