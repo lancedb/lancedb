@@ -19,22 +19,22 @@ categories = ["database-implementations"]
 rust-version = "1.98.0"
 
 [workspace.dependencies]
-lance = { "version" = "=17.0.0-beta.1", default-features = false, "tag" = "v17.0.0-beta.1", "git" = "https://github.com/lance-format/lance.git" }
-lance-core = { "version" = "=17.0.0-beta.1", "tag" = "v17.0.0-beta.1", "git" = "https://github.com/lance-format/lance.git" }
-lance-datagen = { "version" = "=17.0.0-beta.1", "tag" = "v17.0.0-beta.1", "git" = "https://github.com/lance-format/lance.git" }
-lance-file = { "version" = "=17.0.0-beta.1", "tag" = "v17.0.0-beta.1", "git" = "https://github.com/lance-format/lance.git" }
-lance-io = { "version" = "=17.0.0-beta.1", default-features = false, "tag" = "v17.0.0-beta.1", "git" = "https://github.com/lance-format/lance.git" }
-lance-io-ffi = { "version" = "=17.0.0-beta.1", default-features = false, "tag" = "v17.0.0-beta.1", "git" = "https://github.com/lance-format/lance.git" }
-lance-index = { "version" = "=17.0.0-beta.1", "tag" = "v17.0.0-beta.1", "git" = "https://github.com/lance-format/lance.git" }
-lance-jsonb = { "version" = "=17.0.0-beta.1", "tag" = "v17.0.0-beta.1", "git" = "https://github.com/lance-format/lance.git" }
-lance-linalg = { "version" = "=17.0.0-beta.1", "tag" = "v17.0.0-beta.1", "git" = "https://github.com/lance-format/lance.git" }
-lance-namespace = { "version" = "=17.0.0-beta.1", "tag" = "v17.0.0-beta.1", "git" = "https://github.com/lance-format/lance.git" }
-lance-namespace-impls = { "version" = "=17.0.0-beta.1", default-features = false, "tag" = "v17.0.0-beta.1", "git" = "https://github.com/lance-format/lance.git" }
-lance-table = { "version" = "=17.0.0-beta.1", "tag" = "v17.0.0-beta.1", "git" = "https://github.com/lance-format/lance.git" }
-lance-testing = { "version" = "=17.0.0-beta.1", "tag" = "v17.0.0-beta.1", "git" = "https://github.com/lance-format/lance.git" }
-lance-datafusion = { "version" = "=17.0.0-beta.1", "tag" = "v17.0.0-beta.1", "git" = "https://github.com/lance-format/lance.git" }
-lance-encoding = { "version" = "=17.0.0-beta.1", "tag" = "v17.0.0-beta.1", "git" = "https://github.com/lance-format/lance.git" }
-lance-arrow = { "version" = "=17.0.0-beta.1", "tag" = "v17.0.0-beta.1", "git" = "https://github.com/lance-format/lance.git" }
+lance = { "version" = "=17.0.0-beta.2", default-features = false, "tag" = "v17.0.0-beta.2", "git" = "https://github.com/lance-format/lance.git" }
+lance-core = { "version" = "=17.0.0-beta.2", "tag" = "v17.0.0-beta.2", "git" = "https://github.com/lance-format/lance.git" }
+lance-datagen = { "version" = "=17.0.0-beta.2", "tag" = "v17.0.0-beta.2", "git" = "https://github.com/lance-format/lance.git" }
+lance-file = { "version" = "=17.0.0-beta.2", "tag" = "v17.0.0-beta.2", "git" = "https://github.com/lance-format/lance.git" }
+lance-io = { "version" = "=17.0.0-beta.2", default-features = false, "tag" = "v17.0.0-beta.2", "git" = "https://github.com/lance-format/lance.git" }
+lance-io-ffi = { "version" = "=17.0.0-beta.2", default-features = false, "tag" = "v17.0.0-beta.2", "git" = "https://github.com/lance-format/lance.git" }
+lance-index = { "version" = "=17.0.0-beta.2", "tag" = "v17.0.0-beta.2", "git" = "https://github.com/lance-format/lance.git" }
+lance-jsonb = { "version" = "=17.0.0-beta.2", "tag" = "v17.0.0-beta.2", "git" = "https://github.com/lance-format/lance.git" }
+lance-linalg = { "version" = "=17.0.0-beta.2", "tag" = "v17.0.0-beta.2", "git" = "https://github.com/lance-format/lance.git" }
+lance-namespace = { "version" = "=17.0.0-beta.2", "tag" = "v17.0.0-beta.2", "git" = "https://github.com/lance-format/lance.git" }
+lance-namespace-impls = { "version" = "=17.0.0-beta.2", default-features = false, "tag" = "v17.0.0-beta.2", "git" = "https://github.com/lance-format/lance.git" }
+lance-table = { "version" = "=17.0.0-beta.2", "tag" = "v17.0.0-beta.2", "git" = "https://github.com/lance-format/lance.git" }
+lance-testing = { "version" = "=17.0.0-beta.2", "tag" = "v17.0.0-beta.2", "git" = "https://github.com/lance-format/lance.git" }
+lance-datafusion = { "version" = "=17.0.0-beta.2", "tag" = "v17.0.0-beta.2", "git" = "https://github.com/lance-format/lance.git" }
+lance-encoding = { "version" = "=17.0.0-beta.2", "tag" = "v17.0.0-beta.2", "git" = "https://github.com/lance-format/lance.git" }
+lance-arrow = { "version" = "=17.0.0-beta.2", "tag" = "v17.0.0-beta.2", "git" = "https://github.com/lance-format/lance.git" }
 lancedb = { path = "rust/lancedb", version = "=0.43.0-beta.13", default-features = false }
 ahash = "0.8"
 anyhow = "1"
