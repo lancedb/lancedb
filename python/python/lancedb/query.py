@@ -8659,6 +8659,13 @@ class AsyncVectorQuery(
         if query_string is not None and not isinstance(query_string, str):
             raise ValueError("Reranking currently only supports string queries")
 
+        if reranker is None:
+            self._reranker = None
+            if query_string is not None:
+                self._query_string = query_string
+            self.ordered_results(self._ordered_results)
+            return self
+
         resolved_query_string = (
             query_string if query_string is not None else self._query_string
         )
