@@ -10,7 +10,7 @@ availability:
 
 import { RsExample as RsDeleteRows } from '/snippets/ingestion_delete.mdx';
 import { TsDeleteRowsBody, TsDeleteRowsTail } from '/snippets/ingestion_examples.mdx';
-import { PyDeleteRows } from '/snippets/ingestion_examples.mdx';
+import { PyDeleteRows, PyPermanentEraseDeletedRows } from '/snippets/ingestion_examples.mdx';
 import { PyWriteWorkflow, TsWriteWorkflowBody, TsWriteWorkflowTail, RsWriteWorkflow } from '/snippets/ingestion_examples.mdx';
 
 Deleting rows removes matching records from the current table contents. It
@@ -73,6 +73,113 @@ maintenance and retention follow the service configuration. Choose retention
 according to the history you need, rather than shortening it as part of a
 routine delete example. See [Compaction](/maintenance/compaction) and
 [Garbage Collection](/maintenance/cleanup) for the separate maintenance workflow.
+
+## Permanently erase deleted data {#permanent-erasure}
+
+Deleting rows removes them from current query results, but it is a soft delete.
+The current table version records deleted row addresses while the data files can
+still contain the deleted values. To meet erasure obligations such as GDPR Article 17
+("without undue delay"), schedule a job that completes all three
+steps: rewrite the data files without deleted rows, prune old versions and
+unreferenced files, and remove deleted values from indexes. None of these steps
+is guaranteed until the whole workflow finishes.
+
+### LanceDB Embedded {#permanent-erasure-embedded}
+
+In LanceDB Embedded, `optimize()` runs compaction, pruning, and index
+maintenance. Compaction only rewrites a fragment when its deleted-row fraction
+reaches `materialize_deletions_threshold`, which defaults to `0.1`. Set the
+threshold to `0` in the scheduled erasure job so every fragment with deleted
+rows is rewritten. For example, run this daily after deletes are committed:
+
+<CodeGroup>
+<CodeBlock filename="Python" language="python" icon="python">
+{PyPermanentEraseDeletedRows}
+</CodeBlock>
+</CodeGroup>
+
+- `cleanup_older_than` prunes old versions that still reference the
+  pre-compaction files. Its default is 7 days. A shorter window, including
+  `timedelta(0)`, removes old versions promptly but breaks readers and writers
+  still using them, so coordinate concurrent users first. Tagged versions are
+  retained regardless of age; delete or move any tag pointing at a version
+  containing erased data. Cleanup also retains files from failed transactions
+  newer than 7 days unless `delete_unverified=True`, which is unsafe while any
+  other process may write to the table. Only enable it after confirming no
+  writers are active.
+- Indexes can contain copies of indexed values, including vector, full-text, and
+  scalar indexes. `optimize()` runs index maintenance, but on tables with
+  stable row IDs compaction does not remap index entries. Rebuild affected
+  indexes with their original configuration and `replace=True` after
+  compaction, for example with `table.create_index(..., replace=True)` or
+  `table.create_fts_index(..., replace=True)`. Because `optimize()` prunes
+  before index optimization, run cleanup after the rebuild or call `optimize()`
+  again so versions and superseded index files created before the rebuild are
+  also removed.
+
+The Python API exposes the deletion compaction settings through
+`compaction_options`; Rust uses `CompactionOptions` with
+`OptimizeAction::Compact`, then `OptimizeAction::Prune`. TypeScript's
+`optimize()` does not expose `materialize_deletions_threshold`.
+
+### LanceDB Enterprise {#permanent-erasure-enterprise}
+
+In LanceDB Enterprise, `optimize()` submits compaction only. It does not prune
+old versions, and its per-job compaction options do not expose
+`materialize_deletions_threshold`. Schedule the following workflow:
+
+1. Delete rows with `table.delete(...)` or SQL `DELETE`.
+2. Submit a manual compaction job with `compact_async()` (or SQL
+   `OPTIMIZE ... REWRITE DATA`) and wait for it to complete. Compaction uses the
+   default deletion threshold and does not guarantee rewriting a fragment whose
+   deleted fraction is below that threshold.
+3. After compaction completes, submit manual cleanup with
+   `cleanup_async(min_age_seconds=0)` to prune old versions and their files.
+   Follow the [coordination requirements](/maintenance/cleanup#enterprise-manual-cleanup):
+   disable automatic cleanup, drain workers, and prevent concurrent writes, tag
+   changes, branch creation, and restores while it runs.
+4. Rebuild indexes that contain erased values and wait for the resulting index
+   or remap jobs to finish, or drop and recreate the affected indexes. Submit
+   cleanup again afterward so versions superseded by the rebuild and their old
+   index files are pruned.
+
+<CodeGroup>
+```python Python icon="python"
+compaction = table.compact_async()
+compaction.wait()
+
+cleanup = table.cleanup_async(min_age_seconds=0)
+cleanup.wait()
+```
+
+```python Python async icon="python"
+compaction = await table.compact_async()
+await compaction.wait()
+
+cleanup = await table.cleanup_async(min_age_seconds=0)
+await cleanup.wait()
+```
+</CodeGroup>
+
+If you need a strict guarantee that also rewrites fragments below the default
+compaction threshold, copy the live rows into a new table, drop the old table,
+and expire the old table's backups and retained versions. Dropping the old table
+does not remove copies held by a clone or a branch, so drop those too.
+
+### Copies outside table history {#permanent-erasure-copies}
+
+LanceDB cleanup only removes files referenced by the table's retained versions
+and indexes. Other copies can keep the erased bytes:
+
+- **Object storage versioning and replication:** bucket versioning, noncurrent
+  object versions, cross-region replication, and storage snapshots retain old
+  data files. Configure lifecycle expiration for these copies under your
+  erasure policy.
+- **Backups:** independent backups and snapshots must be expired or deleted
+  separately. Pruning table versions does not modify them.
+- **Clones, branches, and tags:** clones and branches can reference the old
+  files, and tagged versions are retained by cleanup. Delete or move tags and
+  drop branches and clones that still reference erased data.
 
 ## Complete write workflow {#complete-example}
 
