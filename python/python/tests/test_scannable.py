@@ -576,7 +576,7 @@ def test_duckdb_relation_same_connection_embedding_writes_all_rows(tmp_db):
 
         def generate_embeddings(self, texts):
             # Query the same DuckDB connection while embeddings are generated.
-            bonus = con.sql("SELECT bonus FROM lookup").fetchone()[0]
+            bonus = con.sql("SELECT bonus FROM lookup").fetchall()[0][0]
             return [[float(len(t)), float(bonus)] for t in texts]
 
     registry.register(func_name)(_SameConnEmbed)
