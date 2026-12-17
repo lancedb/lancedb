@@ -84,6 +84,37 @@ SELECT animal, noise, vector, _distance
 ```
 </CodeGroup>
 
+## Join vector matches to metadata {#join-vector-matches-to-metadata}
+
+Join the nearest neighbors to a DuckDB table to add fields you did not store
+with the vectors. This example reuses `lance_duck` and defines a small metadata
+table inline.
+
+<CodeGroup>
+```sql SQL icon="database"
+WITH matches AS (
+  SELECT animal, _distance
+  FROM lance_vector_search(
+    'lance_ns.main.lance_duck',
+    'vector',
+    [0.8, 0.7, 0.2]::FLOAT[],
+    k = 2,
+    prefilter = true
+  )
+), habitats(animal, habitat) AS (
+  VALUES ('duck', 'wetland'), ('dragon', 'cave'), ('horse', 'grassland')
+)
+SELECT matches.animal, habitats.habitat, matches._distance
+FROM matches
+JOIN habitats USING (animal)
+ORDER BY matches._distance;
+```
+</CodeGroup>
+
+The result contains `duck` and `dragon`, in distance order. The search chooses
+two candidates before the join. An inner join can return fewer results when
+metadata is missing. Use a left join to keep those candidates.
+
 ## Full-text search {#full-text-search}
 
 <CodeGroup>
