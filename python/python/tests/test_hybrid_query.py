@@ -1289,14 +1289,15 @@ def test_hybrid_batch_restores_distances_per_query(mem_db, normalize, container)
         vectors = pa.array(vectors, type=pa.list_(pa.float32(), 2))
 
     # With no text matches the reranker keeps both hits for each document.
-    hits = (
+    query = (
         table.search(query_type="hybrid")
         .vector(vectors)
         .text("banana")
         .rerank(LinearCombinationReranker(return_score="all"), normalize=normalize)
         .limit(4)
-        .to_list()
     )
+    hits = query.to_list()
+    assert query.output_schema().equals(query.to_arrow().schema, check_metadata=True)
 
     assert {(h["query_index"], h["text"]): h["_distance"] for h in hits} == {
         (0, "apple"): 25.0,
@@ -1328,13 +1329,15 @@ async def test_async_hybrid_batch_restores_distances_per_query(normalize, contai
     elif container == "arrow":
         vectors = pa.array(vectors, type=pa.list_(pa.float32(), 2))
 
-    hits = await (
+    query = (
         table.vector_search(vectors)
         .nearest_to_text("banana")
         .rerank(LinearCombinationReranker(return_score="all"), normalize=normalize)
         .limit(4)
-        .to_list()
     )
+    hits = await query.to_list()
+    schema = (await query.to_arrow()).schema
+    assert (await query.output_schema()).equals(schema, check_metadata=True)
 
     assert {(h["query_index"], h["text"]): h["_distance"] for h in hits} == {
         (0, "apple"): 25.0,

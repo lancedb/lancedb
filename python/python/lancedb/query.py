@@ -5374,9 +5374,11 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         """
         Return the output schema for the query
 
-        This does not execute the query. The output schemas of the vector and
-        full text searches go through the same fusion and row id handling that
-        `to_arrow` applies to their results.
+        This does not execute the query on a local table; on LanceDB Enterprise,
+        each of the two searches sends its query to find its schema. Their
+        schemas go through the same fusion and row id handling that `to_arrow`
+        applies to their results. Columns that a custom reranker adds in
+        `rerank_hybrid` are not included.
         """
         if self._has_pagination():
             raise PaginationUnsupportedError(
@@ -8999,9 +9001,11 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         """
         Return the output schema for the query
 
-        This does not execute the query. The output schemas of the vector and
-        full text searches go through the same fusion and row id handling that
-        `to_arrow` applies to their results.
+        This does not execute the query on a local table; on LanceDB Enterprise,
+        each of the two searches sends its query to find its schema. Their
+        schemas go through the same fusion and row id handling that `to_arrow`
+        applies to their results. Columns that a custom reranker adds in
+        `rerank_hybrid` are not included.
         """
         if self._has_pagination():
             raise PaginationUnsupportedError(
