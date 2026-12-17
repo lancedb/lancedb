@@ -83,8 +83,8 @@ class MRRReranker(Reranker):
             combined_results = self.merge_results(vector_results, fts_results)
         combined_row_ids = combined_results["_rowid"].to_pylist()
         relevance_scores = [final_mrr_scores[row_id] for row_id in combined_row_ids]
-        combined_results = combined_results.append_column(
-            "_relevance_score", pa.array(relevance_scores, type=pa.float32())
+        combined_results = self._set_relevance_scores(
+            combined_results, pa.array(relevance_scores, type=pa.float32())
         )
         combined_results = self._sort_by_relevance_score(combined_results)
 
@@ -158,8 +158,8 @@ class MRRReranker(Reranker):
         combined_row_ids = combined["_rowid"].to_pylist()
 
         relevance_scores = [final_mrr_scores[row_id] for row_id in combined_row_ids]
-        combined = combined.append_column(
-            "_relevance_score", pa.array(relevance_scores, type=pa.float32())
+        combined = self._set_relevance_scores(
+            combined, pa.array(relevance_scores, type=pa.float32())
         )
         combined = self._sort_by_relevance_score(combined)
 

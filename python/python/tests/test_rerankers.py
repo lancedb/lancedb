@@ -826,6 +826,21 @@ def test_rrf_multivector_ranks_each_result_list():
     assert result["_rowid"].to_pylist() == [2, 1, 3]
 
 
+def test_rank_fusion_replaces_previous_score(mem_db):
+    table = mem_db.create_table(
+        "ranked", [{"vector": [1.0, 0.0]}, {"vector": [0.0, 1.0]}]
+    )
+    results = table.search([1.0, 0.0]).with_row_id(True).to_arrow()
+    rrf = RRFReranker(K=60)
+    first = rrf.rerank_vector("", results)
+    # Feed already reranked Arrow tables back into rank fusion.
+    for reranker, expected in ((rrf, 2 / 61), (MRRReranker(), 1.0)):
+        fused = reranker.rerank_multivector([first, first])
+        assert fused.column_names.count("_relevance_score") == 1
+        assert fused["_relevance_score"][0].as_py() == pytest.approx(expected)
+    assert first["_relevance_score"][0].as_py() == pytest.approx(1 / 61)
+
+
 @pytest.mark.parametrize(
     "reranker, expected",
     [

@@ -298,6 +298,13 @@ class Reranker(ABC):
         return combined_results
 
     @staticmethod
+    def _set_relevance_scores(table: pa.Table, scores: pa.Array) -> pa.Table:
+        """Attach the current stage's score under an unambiguous column name."""
+        if "_relevance_score" in table.column_names:
+            table = table.drop_columns(["_relevance_score"])
+        return table.append_column("_relevance_score", scores)
+
+    @staticmethod
     def _sort_by_relevance_score(table: pa.Table) -> pa.Table:
         """Sort results by newest `_relevance_score` desc, then `_rowid` asc."""
         if table.num_rows <= 1:
