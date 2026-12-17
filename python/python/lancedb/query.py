@@ -1784,6 +1784,10 @@ class Occur(str, Enum):
 
 @pydantic.dataclasses.dataclass
 class FullTextQuery(ABC):
+    @pydantic.model_serializer(mode="wrap")
+    def _serialize(self, handler: pydantic.SerializerFunctionWrapHandler) -> dict:
+        return {"query_type": self.query_type().value, **handler(self)}
+
     @abstractmethod
     def query_type(self) -> FullTextQueryType:
         """
@@ -1845,6 +1849,46 @@ class FullTextQuery(ABC):
             A new query that combines both queries with OR.
         """
         return BooleanQuery([(Occur.SHOULD, self), (Occur.SHOULD, other)])
+
+
+def _load_full_text_query(query: Any) -> Any:
+    if not isinstance(query, dict):
+        return query
+
+    fields = query.copy()
+    query_type = fields.pop("query_type", None)
+    if query_type is None:
+        # Older dumps omitted the type. Recover it only when the fields
+        # distinguish a variant. Multi-match and combined-fields do not.
+        if "queries" in fields:
+            query_type = FullTextQueryType.BOOLEAN
+        elif "positive" in fields and "negative" in fields:
+            query_type = FullTextQueryType.BOOST
+        elif "slop" in fields:
+            query_type = FullTextQueryType.MATCH_PHRASE
+        elif "fuzziness" in fields:
+            query_type = FullTextQueryType.MATCH
+        else:
+            raise ValueError("Serialized full-text query requires a query_type")
+    classes = {
+        FullTextQueryType.MATCH: MatchQuery,
+        FullTextQueryType.MATCH_PHRASE: PhraseQuery,
+        FullTextQueryType.BOOST: BoostQuery,
+        FullTextQueryType.MULTI_MATCH: MultiMatchQuery,
+        FullTextQueryType.COMBINED_FIELDS: CombinedFieldsQuery,
+        FullTextQueryType.BOOLEAN: BooleanQuery,
+    }
+    try:
+        query_class = classes[FullTextQueryType(query_type)]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Unknown full-text query type: {query_type!r}") from exc
+    return query_class(**fields)
+
+
+_FullTextQueryValue = Annotated[
+    pydantic.SerializeAsAny[FullTextQuery],
+    pydantic.BeforeValidator(_load_full_text_query),
+]
 
 
 @pydantic.dataclasses.dataclass
@@ -1945,8 +1989,8 @@ class BoostQuery(FullTextQuery):
         The boost factor for the negative query.
     """
 
-    positive: pydantic.SerializeAsAny[FullTextQuery]
-    negative: pydantic.SerializeAsAny[FullTextQuery]
+    positive: _FullTextQueryValue
+    negative: _FullTextQueryValue
     negative_boost: float = pydantic.Field(0.5, kw_only=True)
 
     def query_type(self) -> FullTextQueryType:
@@ -2034,7 +2078,7 @@ class BooleanQuery(FullTextQuery):
         and a FullTextQuery to apply.
     """
 
-    queries: list[tuple[Occur, pydantic.SerializeAsAny[FullTextQuery]]]
+    queries: list[tuple[Occur, _FullTextQueryValue]]
 
     def query_type(self) -> FullTextQueryType:
         return FullTextQueryType.BOOLEAN
@@ -2133,7 +2177,7 @@ class FullTextSearchQuery(pydantic.BaseModel):
     )
 
     columns: Optional[List[str]] = None
-    query: Union[str, pydantic.SerializeAsAny[FullTextQuery]]
+    query: Union[str, _FullTextQueryValue]
     wand_factor: Optional[float] = None
     operator: Optional[FullTextOperator] = None
 
@@ -2167,8 +2211,10 @@ class Query(pydantic.BaseModel):
     collection methods such as `to_batches()`, `to_arrow()`, `to_pandas()`,
     etc.
 
-    However, you can use the `to_query()` method to get the underlying query object.
-    This can be useful for serializing a query or using it in a different context.
+    Use the query builder's `to_query_object()` method to get the underlying query
+    object. Save it with `model_dump_json()` and restore it with
+    `Query.model_validate_json()`. Serialized structured full-text queries include
+    a `query_type` field to identify the concrete query.
 
     Attributes
     ----------

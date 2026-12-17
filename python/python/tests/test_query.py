@@ -5189,6 +5189,26 @@ async def test_full_text_search_query_serializes_concrete_subclasses(mem_db_asyn
     assert query_json["full_text_query"]["query"]["query"] == "hello"
     assert query_json["full_text_query"]["query"]["column"] == "text"
 
+    for original in (
+        FullTextSearchQuery(query=match_q),
+        nested_boost,
+        nested_bool,
+        plain,
+    ):
+        restored = FullTextSearchQuery.model_validate_json(original.model_dump_json())
+        assert restored == original
+    restored_query = Query.model_validate_json(query_obj.model_dump_json())
+    assert restored_query.full_text_query == query_obj.full_text_query
+
+    del dumped["query"]["query_type"]
+    assert FullTextSearchQuery.model_validate(dumped).query == match_q
+    with pytest.raises(pydantic.ValidationError, match="requires a query_type"):
+        FullTextSearchQuery.model_validate(
+            {"query": {"query": "foo", "columns": ["title", "body"]}}
+        )
+    with pytest.raises(pydantic.ValidationError, match="Unknown full-text query type"):
+        FullTextSearchQuery.model_validate({"query": {"query_type": "unknown"}})
+
 
 def test_sync_chained_where_terminates_sql_line_comments(mem_db):
     from lancedb.expr import col, lit
