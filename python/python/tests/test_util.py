@@ -1405,6 +1405,20 @@ def test_append_reordered_arrow_columns(mem_db, container):
     ]
 
 
+def test_append_rejects_extra_struct_child_in_reordered_batch(mem_db):
+    first = pa.table({"id": [1], "point": [{"x": 1}]})
+    second = pa.table({"point": [{"x": 2, "y": 3}], "id": [2]})
+    schema = second.select(first.column_names).schema
+    table = mem_db.create_table("points", schema=schema)
+    version = table.version
+
+    with pytest.raises((ValueError, RuntimeError), match="Field 'y' not found"):
+        table.add(iter([first, second]))
+
+    assert table.version == version
+    assert table.count_rows() == 0
+
+
 def test_iterator_reordered_struct_fields():
     first = pa.record_batch({"x": [1], "y": [10]})
     second = pa.record_batch({"y": [20], "x": [2]})

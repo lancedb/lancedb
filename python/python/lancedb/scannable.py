@@ -317,13 +317,18 @@ def _from_iterable(
                 batch = _align_batch_columns(batch, schema)
             if batch.schema != schema:
                 try:
+                    if target_schema is not None:
+                        from .table import _align_field_types
+
+                        # Arrow can discard extra struct children during a cast.
+                        _align_field_types(list(batch.schema), list(schema))
                     batch = batch.cast(schema)
-                except pa.lib.ArrowInvalid:
+                except ValueError as error:
                     raise ValueError(
                         f"Input iterator yielded a batch with schema that "
                         f"does not match the schema of other batches.\n"
-                        f"Expected:\n{schema}\nGot:\n{batch.schema}"
-                    )
+                        f"Expected:\n{schema}\nGot:\n{batch.schema}\n{error}"
+                    ) from error
             yield from batch.to_batches()
 
     reader = pa.RecordBatchReader.from_batches(schema, iter())
