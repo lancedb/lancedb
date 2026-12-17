@@ -3,6 +3,7 @@
 
 use std::{borrow::Cow, sync::Arc};
 
+pub(crate) mod direct_take;
 mod fast_search;
 mod lsm;
 mod subquery_filter;
