@@ -145,6 +145,7 @@ from .query import (
     LanceVectorQueryBuilder,
     LanceTakeQueryBuilder,
     Query,
+    _filter_to_sql,
 )
 from .util import (
     _unwrap_rank1_tensor_type,
@@ -3385,14 +3386,14 @@ class Table(ABC):
         return cached[1]
 
     @abstractmethod
-    def count_rows(self, filter: Optional[str] = None) -> int:
+    def count_rows(self, filter: Optional[Union[str, Expr]] = None) -> int:
         """
         Count the number of rows in the table.
 
         Parameters
         ----------
-        filter: str, optional
-            A SQL where clause to filter the rows to count.
+        filter: str or [Expr][lancedb.expr.Expr], optional
+            A SQL where clause or expression to filter the rows to count.
         """
         raise NotImplementedError("count_rows is not supported for this table type")
 
@@ -7518,7 +7519,7 @@ class LanceTable(Table):
         self._checkout_version = None
         self._branch = self.current_branch()
 
-    def count_rows(self, filter: Optional[str] = None) -> int:
+    def count_rows(self, filter: Optional[Union[str, Expr]] = None) -> int:
         return LOOP.run(self._table.count_rows(filter))
 
     def __repr__(self) -> str:
@@ -10435,16 +10436,16 @@ class AsyncTable:
         schema = await self.schema()
         return EmbeddingFunctionRegistry.get_instance().parse_functions(schema.metadata)
 
-    async def count_rows(self, filter: Optional[str] = None) -> int:
+    async def count_rows(self, filter: Optional[Union[str, Expr]] = None) -> int:
         """
         Count the number of rows in the table.
 
         Parameters
         ----------
-        filter: str, optional
-            A SQL where clause to filter the rows to count.
+        filter: str or [Expr][lancedb.expr.Expr], optional
+            A SQL where clause or expression to filter the rows to count.
         """
-        return await self._inner.count_rows(filter)
+        return await self._inner.count_rows(_filter_to_sql(filter))
 
     async def head(self, n=5) -> pa.Table:
         """

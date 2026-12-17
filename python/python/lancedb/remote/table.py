@@ -1154,7 +1154,7 @@ class RemoteTable(Table):
             )
         )
 
-    def count_rows(self, filter: Optional[str] = None) -> int:
+    def count_rows(self, filter: Optional[Union[str, Expr]] = None) -> int:
         return LOOP.run(self._table.count_rows(filter))
 
     def add_columns(

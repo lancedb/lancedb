@@ -588,6 +588,19 @@ async def test_close(mem_db_async: AsyncConnection):
     assert str(table) == "ClosedTable(some_table)"
 
 
+def test_count_rows_expr_filter(mem_db: DBConnection):
+    table = mem_db.create_table("t", data=[{"userId": i} for i in range(5)])
+    assert table.count_rows(col("userId") > 1) == 3
+    assert table.count_rows("`userId` > 2") == 2
+
+
+@pytest.mark.asyncio
+async def test_count_rows_expr_filter_async(mem_db_async: AsyncConnection):
+    table = await mem_db_async.create_table("t", data=[{"userId": i} for i in range(5)])
+    assert await table.count_rows(col("userId") > 1) == 3
+    assert await table.count_rows("`userId` > 2") == 2
+
+
 @pytest.mark.asyncio
 async def test_update_async(mem_db_async: AsyncConnection):
     table = await mem_db_async.create_table("some_table", data=[{"id": 0}])
