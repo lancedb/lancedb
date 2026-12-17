@@ -1142,6 +1142,13 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
         }
         self.refresh_column_async(column).await
     }
+    async fn refresh_columns(&self, _columns: &[String]) -> Result<Job> {
+        Err(Error::NotSupported {
+            message: DocLink::Functions
+                .append_to("Batch Function refresh requires LanceDB Enterprise support"),
+        })
+    }
+
     /// Resume a failed Function refresh on this table and branch.
     async fn resume_refresh(
         &self,
@@ -2717,6 +2724,33 @@ impl Table {
     /// ```
     pub async fn refresh_column(&self, column: impl AsRef<str>) -> Result<RefreshColumnResult> {
         self.inner.refresh_column(column.as_ref()).await
+    }
+
+    /// Start one Enterprise refresh job for the specified Function columns.
+    ///
+    /// The server fills missing or stale results and executes selected
+    /// prerequisite bindings before the bindings that read them.
+    ///
+    /// ```no_run
+    /// # async fn refresh(table: &lancedb::Table) -> lancedb::Result<()> {
+    /// table.refresh_columns(["embedding", "category"]).await?.wait().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn refresh_columns(
+        &self,
+        columns: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<Job> {
+        let columns = columns
+            .into_iter()
+            .map(|column| column.as_ref().to_owned())
+            .collect::<Vec<_>>();
+        if columns.is_empty() {
+            return Err(Error::InvalidInput {
+                message: "refresh_columns requires at least one column".into(),
+            });
+        }
+        self.inner.refresh_columns(&columns).await
     }
 
     /// Like [`Table::refresh_column`], with explicit refresh options.
