@@ -732,6 +732,29 @@ impl RTEWriteSpec {
         }
     }
 
+    /// Set how SSTables are compacted into the table: `"merge_insert"`
+    /// (rewrite rows) or `"by_reference"` (adopt SSTable files in place).
+    /// Call it after `with_writer_config_defaults`, which replaces every
+    /// default.
+    pub fn with_compaction_mode(&self, mode: &str) -> PyResult<Self> {
+        let mode = mode
+            .parse::<lancedb::table::RteCompactionMode>()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(Self {
+            inner: self.inner.clone().with_compaction_mode(mode),
+        })
+    }
+
+    /// How SSTables are compacted into the table: `"merge_insert"` unless the
+    /// spec records `"by_reference"`.
+    #[getter]
+    pub fn compaction_mode(&self) -> PyResult<&'static str> {
+        self.inner
+            .compaction_mode()
+            .map(|mode| mode.as_str())
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
     pub fn __repr__(&self) -> String {
         match &self.inner {
             lancedb::table::RTEWriteSpec::Bucket {

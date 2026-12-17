@@ -1634,6 +1634,16 @@ class RTEWriteSpec:
         """Return a copy of this spec recording the given default
         `ShardWriter` configuration in the MemWAL index."""
         ...
+    def with_compaction_mode(self, mode: str) -> "RTEWriteSpec":
+        """Return a copy of this spec compacting SSTables with ``mode``:
+        ``"merge_insert"`` rewrites rows into new table files, and
+        ``"by_reference"`` adopts each SSTable's data file in place. Apply it
+        after ``with_writer_config_defaults``, which replaces every default."""
+        ...
+    @property
+    def compaction_mode(self) -> str:
+        """``"merge_insert"`` unless the spec records ``"by_reference"``."""
+        ...
     @property
     def spec_type(self) -> str:
         """One of 'bucket', 'identity', or 'unsharded'."""
