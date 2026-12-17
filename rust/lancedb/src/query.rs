@@ -240,20 +240,9 @@ impl IntoQueryVector for &dyn Array {
     fn to_query_vector(
         self,
         data_type: &DataType,
-        _embedding_model_label: &str,
+        embedding_model_label: &str,
     ) -> Result<Arc<dyn Array>> {
-        if data_type != self.data_type() {
-            Err(Error::InvalidInput {
-                message: format!(
-                    "failed to create query vector, the input data type was {:?} but the expected data type was {:?}",
-                    self.data_type(),
-                    data_type
-                ),
-            })
-        } else {
-            let data = self.to_data();
-            Ok(make_array(data))
-        }
+        make_array(self.to_data()).to_query_vector(data_type, embedding_model_label)
     }
 }
 
@@ -4091,6 +4080,83 @@ mod tests {
     use tempfile::tempdir;
 
     use crate::{Table, connect, database::CreateTableMode, index::Index};
+
+    #[test]
+    fn test_dyn_array_query_vector_casts_float64_to_float32() {
+        let array = Float64Array::from(vec![0.1, 0.2]);
+
+        let query_vector = (&array as &dyn Array)
+            .to_query_vector(&DataType::Float32, "default")
+            .unwrap();
+
+        assert_eq!(
+            query_vector
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .unwrap(),
+            &Float32Array::from(vec![0.1, 0.2])
+        );
+    }
+
+    #[test]
+    fn test_dyn_array_query_vector_round_trips_same_type() {
+        let array = Float64Array::from(vec![0.1, 0.2]);
+
+        let query_vector = (&array as &dyn Array)
+            .to_query_vector(&DataType::Float64, "default")
+            .unwrap();
+
+        assert_eq!(
+            query_vector
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap(),
+            &array
+        );
+    }
+
+    #[test]
+    fn test_dyn_array_query_vector_matches_arc_error() {
+        let array = Float64Array::from(vec![0.1, 0.2]);
+        let arc_array: Arc<dyn Array> = Arc::new(array.clone());
+
+        let dyn_error = (&array as &dyn Array)
+            .to_query_vector(&DataType::Utf8, "default")
+            .unwrap_err();
+        let arc_error = arc_array
+            .to_query_vector(&DataType::Utf8, "default")
+            .unwrap_err();
+
+        assert_eq!(dyn_error.to_string(), arc_error.to_string());
+    }
+
+    #[tokio::test]
+    async fn test_nearest_to_dyn_array_casts_float64_query_vector() {
+        let conn = connect("memory://dyn_array_query_vector")
+            .execute()
+            .await
+            .unwrap();
+        let table = conn
+            .create_table("my_table", make_non_empty_batches())
+            .execute()
+            .await
+            .unwrap();
+        let query_vector = Float64Array::from(vec![0.1; 4]);
+
+        let batches = table
+            .query()
+            .nearest_to(&query_vector as &dyn Array)
+            .unwrap()
+            .limit(1)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    }
 
     #[tokio::test]
     async fn test_query_vector_non_finite() {
