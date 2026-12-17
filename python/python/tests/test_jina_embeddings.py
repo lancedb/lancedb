@@ -3,6 +3,7 @@
 
 import base64
 import io
+import json
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -648,3 +649,69 @@ def test_jina_treat_urls_as_images_respects_disabled_downloads():
     )
     with pytest.raises(ValueError, match="URL downloads are disabled"):
         func.compute_query_embeddings("http://127.0.0.1:8000/image.png")
+
+
+def test_jina_legacy_image_url_table_migration(tmp_path, monkeypatch):
+    # Tables written before treat_urls_as_images existed have no such key, so
+    # URL strings in them are now embedded as text. Recreating the table with
+    # an opted-in function keeps the stored image vectors.
+    image_module = pytest.importorskip("PIL.Image")
+    png = io.BytesIO()
+    image_module.new("RGB", (4, 4), color="red").save(png, format="PNG")
+    url = "https://example.com/cat.png"
+    requests = []
+    fetched = []
+
+    def fake_generate(self, input, *args, **kwargs):
+        requests.append(list(input))
+        return [[1.0, 0.0] for _ in input]
+
+    def fake_fetch(self, image_url):
+        fetched.append(image_url)
+        return png.getvalue()
+
+    monkeypatch.setattr(JinaEmbeddings, "_generate_embeddings", fake_generate)
+    monkeypatch.setattr(JinaEmbeddings, "_fetch_image_url", fake_fetch)
+
+    legacy_config = {
+        "name": "jina",
+        "model": {"name": "jina-clip-v2"},
+        "source_column": "image_url",
+        "vector_column": "vector",
+    }
+    stored = pa.table(
+        {
+            "image_url": [url],
+            "vector": pa.array([[0.25, 0.75]], pa.list_(pa.float32(), 2)),
+        }
+    ).replace_schema_metadata({"embedding_functions": json.dumps([legacy_config])})
+    db = lancedb.connect(tmp_path)
+    db.create_table("images", stored)
+
+    db.open_table("images").search(url).limit(1).to_list()
+    assert requests == [[url]]
+    assert fetched == []
+
+    func = (
+        get_registry()
+        .get("jina")
+        .create(name="jina-clip-v2", treat_urls_as_images=True)
+    )
+    data = db.open_table("images").to_arrow().replace_schema_metadata(None)
+    db.create_table(
+        "images",
+        data,
+        mode="overwrite",
+        embedding_functions=[
+            EmbeddingFunctionConfig(
+                source_column="image_url", vector_column="vector", function=func
+            )
+        ],
+    )
+    requests.clear()
+
+    table = db.open_table("images")
+    assert table.to_arrow()["vector"].to_pylist() == [[0.25, 0.75]]
+    table.search(url).limit(1).to_list()
+    assert fetched == [url]
+    assert len(requests) == 1 and "image" in requests[0][0]
