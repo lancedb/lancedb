@@ -4811,6 +4811,8 @@ class Table(ABC):
         # Note: this is potentially a lot of memory copy if we're operating on large
         # batches :(
         num_offsets = len(offsets)
+        if num_offsets == 0:
+            return self.schema.empty_table()
         indices = list(range(num_offsets))
         permutation = sorted(indices, key=lambda idx: offsets[idx])
         permutation_inv = [0] * num_offsets
