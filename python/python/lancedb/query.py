@@ -2169,6 +2169,8 @@ class Query(pydantic.BaseModel):
 
     However, you can use the `to_query()` method to get the underlying query object.
     This can be useful for serializing a query or using it in a different context.
+    JSON dumps serialize expression filters and projections as SQL strings.
+    Python dumps retain the original expression objects.
 
     Attributes
     ----------
