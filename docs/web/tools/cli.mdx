@@ -149,6 +149,10 @@ lancedb profile create production \
 ```
 </CodeGroup>
 
+If no database is set by `--database` or the profile, the CLI uses your login
+name (`$USER`, or `%USERNAME%` on Windows), and `default` if neither is set.
+The database name is sent to the server with each request.
+
 SQL commands and scripts require only the Flight SQL endpoint. The HTTP endpoint
 supports shell commands that inspect table and index metadata. Replace both example URLs with the
 endpoints for your deployment; they may use different hosts or ports.
@@ -160,6 +164,9 @@ A profile's saved HTTP endpoint is kept unless `--sql-server-url` points to a
 host that is neither the profile's SQL host nor its HTTP host. In that case the
 CLI uses the SQL host instead and prints a notice on stderr. Pass
 `--http-server-url` to use a separate HTTP endpoint.
+
+A URL without a port uses the default port: `10025` for Flight SQL and `10024`
+for HTTP. No environment variable sets either endpoint; use a flag or a profile.
 
 If the deployment requires an Azure storage account, set
 `--azure-storage-account-name ACCOUNT` on the profile or the `sql` command.
@@ -173,6 +180,12 @@ export LANCEDB_API_KEY="YOUR_API_KEY"
 lancedb --profile production
 ```
 </CodeGroup>
+
+Credentials are chosen in this order: `--api-key` or
+`--oidc-access-token-file`, then the `LANCEDB_API_KEY`,
+`LANCEDB_OIDC_ACCESS_TOKEN` and `LANCEDB_OIDC_ACCESS_TOKEN_FILE` environment
+variables, then the profile. An environment variable overrides the profile's
+credentials.
 
 Use `grpcs://` or `https://` for a TLS-protected SQL connection. A bare
 `host:port` or a `grpc://` address selects a plaintext connection.
@@ -211,7 +224,8 @@ This profile uses Flight SQL on port `10025` and HTTP on port `10024`.
 
 ## Run SQL
 
-Execute a statement and exit:
+Execute a statement and exit. `--command` sends its text as one statement, so
+put several statements in a file instead:
 
 <CodeGroup>
 ```bash Bash icon="terminal"

@@ -355,21 +355,30 @@ pub struct ConnectionArgs {
     pub profile: Option<String>,
 
     /// SQL Server URL (Flight SQL endpoint), as host:port or grpc(s)://host:port - overrides profile
+    ///
+    /// A host without a port uses port 10025. No environment variable sets this URL.
     #[arg(long, value_name = "URL")]
     pub sql_server_url: Option<String>,
 
     /// HTTP Server URL, as host:port or http(s)://host:port - overrides profile
+    ///
+    /// A host without a port uses port 10024. When unset, the CLI uses the SQL
+    /// URL's host on port 10024. No environment variable sets this URL.
     #[arg(long, value_name = "URL")]
     pub http_server_url: Option<String>,
 
     /// Database name - overrides profile
+    ///
+    /// Without this flag or a profile database, the CLI uses your login name
+    /// ($USER, or %USERNAME% on Windows), and "default" if neither is set.
     #[arg(short = 'd', long)]
     pub database: Option<String>,
 
     /// API key - overrides profile and authentication environment variables
     ///
     /// Without explicit credential flags, environment precedence is LANCEDB_API_KEY,
-    /// LANCEDB_OIDC_ACCESS_TOKEN, then LANCEDB_OIDC_ACCESS_TOKEN_FILE.
+    /// LANCEDB_OIDC_ACCESS_TOKEN, then LANCEDB_OIDC_ACCESS_TOKEN_FILE. Any of these
+    /// environment variables overrides the profile's credentials.
     #[arg(long, conflicts_with = "oidc_access_token_file")]
     pub api_key: Option<String>,
 
