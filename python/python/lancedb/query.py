@@ -876,6 +876,13 @@ def _multivector_batch_dim(vectors: Any) -> Optional[int]:
     return None
 
 
+def _batched_query_count(vectors: Any) -> Optional[int]:
+    """Number of query vectors in a batched search, or None for a single vector."""
+    if _multivector_batch_dim(vectors) is None:
+        return None
+    return len(vectors)
+
+
 def _dispatch_nearest_to(inner: Any, query_vector: Any) -> Any:
     if query_vector is None:
         raise ValueError("query_vector can not be None")
@@ -5351,6 +5358,14 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
     To make the vector and fts results comparable, the scores are normalized.
     Instead of normalizing scores, the `normalize` parameter can be set to "rank"
     in the `rerank` method to convert the scores to ranks and then normalize them.
+
+    With several query vectors for a column that holds one vector per row, each
+    query vector runs as its own hybrid search. The reranker is called once per
+    query vector, with that vector's results and the full-text results, and each
+    result row has a `query_index` naming its query vector. A query vector that
+    finds no vector matches still gets the full-text matches. As in a batched
+    vector search, `limit` and `offset` apply to each query vector, so the
+    result has up to `limit` rows per query vector.
     """
 
     def __init__(
@@ -5685,6 +5700,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             with_row_ids=True,
             offset=self._offset,
             batched_vector_query=batched_vector_query,
+            num_query_vectors=_batched_query_count(
+                vector_query._execution_query_object().vector
+            ),
         )
         if late_materialize:
             if start is not None and timeout is not None:
@@ -5776,6 +5794,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         with_row_ids: bool,
         offset: Optional[int] = None,
         batched_vector_query: Optional[bool] = None,
+        num_query_vectors: Optional[int] = None,
     ) -> pa.Table:
         # If both result sets are empty (e.g. after hard filtering),
         # return early to avoid errors in reranking or score restoration.
@@ -5797,15 +5816,19 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
 
         if (
             batched_vector_query is not False
-            and vector_results.num_rows > 0
             and "query_index" in vector_results.column_names
             and "query_index" not in fts_results.column_names
         ):
             # Independent vector searches: fuse each one with the text search
-            # on its own, as if it had been run alone.
+            # on its own, as if it had been run alone. A query whose vector
+            # search found nothing still gets the text matches.
             query_indices = vector_results["query_index"]
+            if num_query_vectors is None:
+                batch = sorted(pc.unique(query_indices).drop_null().to_pylist())
+            else:
+                batch = range(num_query_vectors)
             pages = []
-            for query_index in sorted(pc.unique(query_indices).to_pylist()):
+            for query_index in batch:
                 page = LanceHybridQueryBuilder._combine_hybrid_results(
                     fts_results=fts_results,
                     vector_results=vector_results.filter(
@@ -9067,6 +9090,14 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
     To make the vector and fts results comparable, the scores are normalized.
     Instead of normalizing scores, the `normalize` parameter can be set to "rank"
     in the `rerank` method to convert the scores to ranks and then normalize them.
+
+    With several query vectors for a column that holds one vector per row, each
+    query vector runs as its own hybrid search. The reranker is called once per
+    query vector, with that vector's results and the full-text results, and each
+    result row has a `query_index` naming its query vector. A query vector that
+    finds no vector matches still gets the full-text matches. As in a batched
+    vector search, `limit` and `offset` apply to each query vector, so the
+    result has up to `limit` rows per query vector.
     """
 
     def __init__(
@@ -9385,6 +9416,11 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             with_row_ids=True,
             offset=offset,
             batched_vector_query=batched_vector_query,
+            num_query_vectors=(
+                len(vec_query._inner.to_query_request().query_vector)
+                if batched_vector_query
+                else None
+            ),
         )
         if self._pk_fusion is not None:  # WAL-PK-FUSION: delete this branch.
             result = self._pk_fusion.strip(result)

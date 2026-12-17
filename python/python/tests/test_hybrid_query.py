@@ -1396,6 +1396,65 @@ async def test_async_hybrid_batch_fuses_each_query_vector(reranker):
     assert per_query[1][0] == 1
 
 
+EMPTY_VECTOR_LEG_DOCS = [
+    {"id": 0, "text": "apple", "vector": [0.0, 0.0]},
+    {"id": 1, "text": "apple", "vector": [10.0, 10.0]},
+]
+EMPTY_VECTOR_LEG_BATCHES = [
+    # The second query vector finds nothing within the distance range.
+    pytest.param([[0.0, 0.0], [100.0, 100.0]], {0: [0, 1], 1: [0, 1]}, id="partial"),
+    # No query vector finds anything, so only the text matches remain.
+    pytest.param([[100.0, 100.0], [200.0, 200.0]], {0: [0, 1], 1: [0, 1]}, id="all"),
+]
+
+
+@pytest.mark.parametrize("vectors,expected", EMPTY_VECTOR_LEG_BATCHES)
+@pytest.mark.parametrize("reranker", BATCHED_HYBRID_RERANKERS)
+def test_hybrid_batch_keeps_queries_without_vector_hits(
+    mem_db, reranker, vectors, expected
+):
+    table = mem_db.create_table("docs", EMPTY_VECTOR_LEG_DOCS)
+    table.create_index("text", config=FTS())
+
+    hits = (
+        table.search(query_type="hybrid")
+        .vector(vectors)
+        .text("apple")
+        .distance_range(upper_bound=1.0)
+        .rerank(reranker())
+        .select(["id"])
+        .limit(10)
+        .to_list()
+    )
+
+    per_query = _hits_per_query(hits)
+    assert {index: sorted(ids) for index, ids in per_query.items()} == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vectors,expected", EMPTY_VECTOR_LEG_BATCHES)
+@pytest.mark.parametrize("reranker", BATCHED_HYBRID_RERANKERS)
+async def test_async_hybrid_batch_keeps_queries_without_vector_hits(
+    reranker, vectors, expected
+):
+    conn = await lancedb.connect_async("memory://")
+    table = await conn.create_table("async_docs_empty_leg", EMPTY_VECTOR_LEG_DOCS)
+    await table.create_index("text", config=FTS())
+
+    hits = await (
+        table.vector_search(vectors)
+        .nearest_to_text("apple")
+        .distance_range(upper_bound=1.0)
+        .rerank(reranker())
+        .select(["id"])
+        .limit(10)
+        .to_list()
+    )
+
+    per_query = _hits_per_query(hits)
+    assert {index: sorted(ids) for index, ids in per_query.items()} == expected
+
+
 @pytest.mark.parametrize("payload", [[7], None])
 def test_hybrid_single_vector_ignores_user_query_index_column(mem_db, payload):
     from lancedb.rerankers import LinearCombinationReranker
