@@ -39,7 +39,6 @@ pub use query::AnyQuery;
 
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance_index::scalar::InvertedIndexParams;
-use lance_index::scalar::inverted::query::collect_query_tokens;
 use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::DescribeTableRequest;
@@ -108,6 +107,7 @@ pub mod refresh;
 pub mod rte_stats;
 pub mod schema_evolution;
 mod tags;
+mod tokenize;
 pub mod update;
 pub mod write_progress;
 use crate::index::waiter::wait_for_index;
@@ -151,6 +151,8 @@ pub use staged_write::StagedWriteId;
 pub use staged_write::{StagedAddBuilder, StagedWrite};
 pub use stats::{FragmentStatistics, FragmentSummaryStats, TableStatistics};
 pub use tags::{NativeTags, Tags};
+use tokenize::tokenize_with_params;
+pub use tokenize::{FtsToken, tokenize};
 pub use update::{UpdateBuilder, UpdateResult};
 
 /// Walk a boxed error chain to find the innermost `NamespaceError`.
@@ -544,42 +546,6 @@ impl RTEWriteSpec {
             } => writer_config_defaults,
         }
     }
-}
-
-/// A token produced by the tokenizer configured on a full-text search index.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FtsToken {
-    /// The token text after the index tokenizer has applied its filters.
-    pub text: String,
-    /// The token position used by full-text query matching.
-    pub position: u32,
-}
-
-/// Tokenize a full-text search query using an explicit FTS tokenizer configuration.
-///
-/// This does not require a table or FTS index. Use
-/// [`crate::index::scalar::FtsIndexBuilder`] to supply the same tokenizer
-/// options used when creating an FTS index.
-/// The first use of a supported Jieba or Lindera tokenizer installs its default
-/// dictionary. Set `LANCE_LANGUAGE_MODEL_HOME` to use your own model files.
-pub fn tokenize(query: &str, params: &InvertedIndexParams) -> Result<Vec<FtsToken>> {
-    if let Some(model) = crate::index::tokenizer_model::Model::for_params(params)? {
-        model.ensure()?;
-    }
-    tokenize_with_params(query, params)
-}
-
-fn tokenize_with_params(query: &str, params: &InvertedIndexParams) -> Result<Vec<FtsToken>> {
-    let mut tokenizer = params.build().map_err(|err| Error::InvalidInput {
-        message: format!("Failed to build tokenizer: {}", err),
-    })?;
-    let tokens = collect_query_tokens(query, &mut tokenizer);
-    Ok((0..tokens.len())
-        .map(|idx| FtsToken {
-            text: tokens.get_token(idx).to_string(),
-            position: tokens.position(idx),
-        })
-        .collect())
 }
 
 fn version_as_of(versions: Vec<Version>, timestamp: DateTime<Utc>) -> Result<u64> {
@@ -6288,27 +6254,6 @@ mod tests {
     use crate::query::Select;
     use crate::query::{ExecutableQuery, QueryBase};
     use crate::test_utils::connection::new_test_connection;
-
-    #[test]
-    fn test_tokenize_uses_explicit_simple_tokenizer() {
-        let params =
-            crate::index::scalar::FtsIndexBuilder::default().base_tokenizer("simple".to_string());
-        let tokens = crate::tokenize("Running in cafés", &params).unwrap();
-
-        assert_eq!(
-            tokens,
-            vec![
-                FtsToken {
-                    text: "run".to_string(),
-                    position: 0,
-                },
-                FtsToken {
-                    text: "cafe".to_string(),
-                    position: 2,
-                },
-            ]
-        );
-    }
 
     #[tokio::test]
     async fn test_open() {
