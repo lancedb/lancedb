@@ -69,9 +69,7 @@ class RRFReranker(Reranker):
             [1 / (rank + self.K) for rank in range(1, len(results) + 1)],
             type=pa.float32(),
         )
-        return self._keep_relevance_score(
-            results.append_column("_relevance_score", scores)
-        )
+        return self._keep_relevance_score(self._set_relevance_scores(results, scores))
 
     def rerank_vector(self, query: str, vector_results: pa.Table) -> pa.Table:
         """Score vector search results in rank order."""
@@ -100,8 +98,8 @@ class RRFReranker(Reranker):
             combined_results = self.merge_results(vector_results, fts_results)
         combined_row_ids = combined_results["_rowid"].to_pylist()
         relevance_scores = [rrf_score_map[row_id] for row_id in combined_row_ids]
-        combined_results = combined_results.append_column(
-            "_relevance_score", pa.array(relevance_scores, type=pa.float32())
+        combined_results = self._set_relevance_scores(
+            combined_results, pa.array(relevance_scores, type=pa.float32())
         )
         combined_results = self._sort_by_relevance_score(combined_results)
 
@@ -160,8 +158,8 @@ class RRFReranker(Reranker):
         relevance_scores = [
             rrf_score_map[row_id] for row_id in combined["_rowid"].to_pylist()
         ]
-        combined = combined.append_column(
-            "_relevance_score", pa.array(relevance_scores, type=pa.float32())
+        combined = self._set_relevance_scores(
+            combined, pa.array(relevance_scores, type=pa.float32())
         )
         combined = self._sort_by_relevance_score(combined)
 
