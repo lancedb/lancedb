@@ -8,6 +8,7 @@ import gc
 import json
 import os
 import pickle
+import subprocess
 import sys
 import threading
 import warnings
@@ -8293,6 +8294,36 @@ def test_drop_columns(mem_db: DBConnection):
     assert table.to_arrow().column_names == ["id"]
 
 
+def test_drop_columns_from_generator(mem_db: DBConnection):
+    data = pa.table({"id": [0, 1], "category": ["a", "b"], "value": [2, 3]})
+    table = mem_db.create_table("my_table", data=data)
+
+    table.drop_columns(column for column in ["category"])
+
+    remaining = table.to_arrow()
+    assert remaining.column_names == ["id", "value"]
+    assert remaining.to_pylist() == [{"id": 0, "value": 2}, {"id": 1, "value": 3}]
+
+
+def test_drop_columns_from_reentrant_generator():
+    code = """
+import lancedb
+import pyarrow as pa
+
+table = lancedb.connect("memory://").create_table(
+    "t", pa.table({"id": [1], "tmp": [2]})
+)
+
+def columns():
+    if not table.list_indices():
+        yield "tmp"
+
+table.drop_columns(columns())
+assert table.to_arrow().column_names == ["id"]
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=10)
+
+
 @pytest.mark.asyncio
 async def test_drop_columns_async(mem_db_async: AsyncConnection):
     data = pa.table({"id": [0, 1], "category": ["a", "b"]})
@@ -8300,6 +8331,18 @@ async def test_drop_columns_async(mem_db_async: AsyncConnection):
     drop_columns_res = await table.drop_columns(["category"])
     assert drop_columns_res.version == 2
     assert (await table.to_arrow()).column_names == ["id"]
+
+
+@pytest.mark.asyncio
+async def test_drop_columns_from_generator_async(mem_db_async: AsyncConnection):
+    data = pa.table({"id": [0, 1], "category": ["a", "b"], "value": [2, 3]})
+    table = await mem_db_async.create_table("my_table", data=data)
+
+    await table.drop_columns(column for column in ["category"])
+
+    remaining = await table.to_arrow()
+    assert remaining.column_names == ["id", "value"]
+    assert remaining.to_pylist() == [{"id": 0, "value": 2}, {"id": 1, "value": 3}]
 
 
 @pytest.mark.asyncio
