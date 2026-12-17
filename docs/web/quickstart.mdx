@@ -32,7 +32,7 @@ npm install @lancedb/lancedb
 
 ```bash Rust icon="rust"
 cargo init --name lancedb_quickstart
-cargo add lancedb@0.31.0 --features polars,remote
+cargo add lancedb@0.42.1 --features polars,remote
 cargo add tokio --features macros,rt-multi-thread
 ```
 </CodeGroup>
@@ -372,7 +372,19 @@ available on ordinary tables starting with LanceDB Enterprise 1.15.0.
 
 ## 8\. Train on your data {#8-train}
 
-Read table data into PyTorch, projecting and shuffling only the columns a training step needs:
+Read table data into PyTorch, projecting and shuffling only the columns a training step needs. This step needs PyTorch, which step 1 doesn't install:
+
+<CodeGroup>
+```bash Python (pip) icon="python"
+pip install torch
+```
+
+```bash Python (uv) icon="python"
+uv pip install torch
+```
+</CodeGroup>
+
+Then wrap the table in a data loader:
 
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">

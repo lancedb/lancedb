@@ -324,10 +324,6 @@
       "destination": "/basics/sql#prepared-statements"
     },
     {
-      "source": "/sql/ddl",
-      "destination": "/sql/ddl/table"
-    },
-    {
       "source": "/sql/dml",
       "destination": "/sql/dml/insert"
     },
