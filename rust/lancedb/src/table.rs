@@ -49,7 +49,7 @@ pub type TableOverrides = serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::format;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::connection::{LayeredStorageOptionsProvider, NamespaceClientPushdownOperation};
 
@@ -5336,8 +5336,9 @@ impl BaseTable for NativeTable {
             output.plan
         };
 
+        let committed_version = Arc::new(OnceLock::new());
         let insert_exec = Arc::new(InsertExec::new_with_tracker(
-            ds_wrapper.clone(),
+            ds_wrapper,
             ds,
             plan,
             lance_params,
@@ -5355,6 +5356,7 @@ impl BaseTable for NativeTable {
         let handles = FuturesUnordered::new();
         for partition in 0..num_partitions {
             let exec = insert_exec.clone();
+            let committed_version = committed_version.clone();
             let ctx = task_ctx.clone();
             let tracker = tracker_for_tasks.clone();
             // Register the partition before it is scheduled: a partition that is
@@ -5364,7 +5366,7 @@ impl BaseTable for NativeTable {
             handles.push(tokio::spawn(async move {
                 let _guard = guard;
                 let mut stream = exec
-                    .execute(partition, ctx)
+                    .execute_with_commit_version(partition, ctx, Some(committed_version))
                     .map_err(|e| -> Error { e.into() })?;
                 while let Some(batch) = stream.next().await {
                     batch.map_err(|e| -> Error { e.into() })?;
@@ -5378,7 +5380,13 @@ impl BaseTable for NativeTable {
             })??;
         }
 
-        let version = ds_wrapper.get().await?.manifest().version;
+        // A concurrent append or checkout may have moved the shared table handle.
+        let version = committed_version
+            .get()
+            .copied()
+            .ok_or_else(|| Error::Runtime {
+                message: "insert completed without a commit version".into(),
+            })?;
         self.bump_freshness();
         Ok(AddResult { version })
     }
