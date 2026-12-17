@@ -5715,7 +5715,8 @@ def test_query_sync_hybrid():
 @pytest.mark.parametrize("offset", [0, 2])
 async def test_async_hybrid_zero_limit_sends_no_query(offset):
     # An explicit limit(0) is rejected before schema discovery or retrieval,
-    # so the remote client never sends a /query/ request for an empty page.
+    # so the remote client never sends a /query/ request for an empty page,
+    # not even from output_schema().
     query_ks = []
 
     def handler(request):
@@ -5786,6 +5787,8 @@ async def test_async_hybrid_zero_limit_sends_no_query(offset):
         )
         with pytest.raises(ValueError, match="k must be positive"):
             await query.to_arrow()
+        with pytest.raises(ValueError, match="k must be positive"):
+            await query.output_schema()
     assert query_ks == []
 
 
@@ -10678,6 +10681,58 @@ def test_expression_zero_head_bounds_enterprise_query(use_scanner):
     assert requests and all(k <= 1 and num_rows <= 1 for k, num_rows in requests), (
         requests
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_api", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize("with_row_id", [False, True], ids=["default", "row-id"])
+async def test_remote_hybrid_output_schema_matches_to_arrow(sync_api, with_row_id):
+    snapshot = "v1:" + "0" * 64
+    legs = []
+    base_handler = query_test_handler(lambda body: None)
+
+    def handler(request):
+        if request.path != "/v1/table/test/query/":
+            return base_handler(request)
+        body = json.loads(request.rfile.read(int(request.headers["Content-Length"])))
+        score = "_distance" if body.get("vector") else "_score"
+        legs.append(score)
+        data = pa.table({"text": ["a"], score: pa.array([0.5], pa.float32())})
+        if body.get("with_row_id"):
+            data = data.append_column("_rowid", pa.array([1], pa.uint64()))
+        request.send_response(200)
+        request.send_header("Content-Type", "application/vnd.apache.arrow.file")
+        request.send_header("x-lancedb-version", "7")
+        request.send_header("x-lancedb-query-version", "7")
+        request.send_header("x-lancedb-query-snapshot", snapshot)
+        request.end_headers()
+        with pa.ipc.new_file(request.wfile, schema=data.schema) as writer:
+            writer.write_table(data)
+
+    if sync_api:
+        with mock_lancedb_connection(handler) as db:
+            table = db.open_table("test")
+            query = table.search(query_type="hybrid").vector([1, 2, 3]).text("a")
+            query = query.with_row_id(with_row_id).limit(2)
+            expected = query.to_arrow().schema
+            legs.clear()
+            schema = query.output_schema()
+    else:
+        async with mock_lancedb_connection_async(handler) as db:
+            table = await db.open_table("test")
+            query = table.query().nearest_to([1, 2, 3]).nearest_to_text("a").limit(2)
+            if with_row_id:
+                query = query.with_row_id()
+            expected = (await query.to_arrow()).schema
+            legs.clear()
+            schema = await query.output_schema()
+
+    # Each search sends its own request; the reranker fuses their schemas.
+    assert sorted(legs) == ["_distance", "_score"]
+    assert schema.equals(expected, check_metadata=True)
+    assert ("_rowid" in schema.names) == with_row_id
+    assert schema.names[-1] == "_relevance_score"
+    assert schema.metadata[b"lancedb:query_snapshot"] == snapshot.encode()
 
 
 @pytest.mark.asyncio

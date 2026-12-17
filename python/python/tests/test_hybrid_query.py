@@ -16,6 +16,7 @@ from lancedb.query import (
 from lancedb.embeddings import get_registry
 from lancedb.embeddings.base import TextEmbeddingFunction
 from lancedb.embeddings.registry import EmbeddingFunctionConfig
+from lancedb.exceptions import PaginationUnsupportedError
 from lancedb.rerankers import LinearCombinationReranker
 from lancedb.rerankers.base import Reranker
 from lancedb.rerankers.rrf import RRFReranker
@@ -255,6 +256,84 @@ async def test_async_hybrid_rerank_return_score_all_omits_unrequested_rowid(
     assert "_distance" in requested.column_names
     assert "_score" in requested.column_names
     assert "_relevance_score" in requested.column_names
+
+
+# The RRF rerankers take the late materialization path on Embedded tables;
+# LinearCombinationReranker takes the eager one.
+_OUTPUT_SCHEMA_RERANKERS = [
+    pytest.param(None, id="default"),
+    pytest.param(RRFReranker(return_score="all"), id="rrf-all"),
+    pytest.param(LinearCombinationReranker(), id="linear"),
+]
+_OUTPUT_SCHEMA_OPTIONS = ["plain", "row-id", "select", "empty"]
+
+
+@pytest.mark.parametrize("reranker", _OUTPUT_SCHEMA_RERANKERS)
+@pytest.mark.parametrize("option", _OUTPUT_SCHEMA_OPTIONS)
+def test_hybrid_query_output_schema_matches_to_arrow(
+    sync_table: Table, reranker, option
+):
+    def hybrid():
+        query = sync_table.search(query_type="hybrid").vector([0.0, 0.4]).text("dog")
+        if reranker is not None:
+            query = query.rerank(reranker)
+        if option == "row-id":
+            query = query.with_row_id(True)
+        elif option == "select":
+            query = query.select(["text"])
+        elif option == "empty":
+            query = query.where("text = 'missing'")
+        return query.limit(2)
+
+    expected = hybrid().to_arrow().schema
+    # output_schema() plans the two searches without running them.
+    with mock.patch.object(
+        LanceQueryBuilder, "_to_arrow_in_mode", side_effect=AssertionError
+    ):
+        schema = hybrid().output_schema()
+    assert schema.equals(expected, check_metadata=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reranker", _OUTPUT_SCHEMA_RERANKERS)
+@pytest.mark.parametrize("option", _OUTPUT_SCHEMA_OPTIONS)
+async def test_async_hybrid_query_output_schema_matches_to_arrow(
+    table: AsyncTable, reranker, option
+):
+    def hybrid():
+        query = table.query().nearest_to([0.0, 0.4]).nearest_to_text("dog")
+        if reranker is not None:
+            query = query.rerank(reranker)
+        if option == "row-id":
+            query = query.with_row_id()
+        elif option == "select":
+            query = query.select(["text"])
+        elif option == "empty":
+            query = query.where("text = 'missing'")
+        return query.limit(2)
+
+    expected = (await hybrid().to_arrow()).schema
+    # output_schema() plans the two searches without running them.
+    with mock.patch.object(AsyncFTSQuery, "to_arrow", side_effect=AssertionError):
+        with mock.patch.object(
+            AsyncVectorQuery, "to_arrow", side_effect=AssertionError
+        ):
+            schema = await hybrid().output_schema()
+    assert schema.equals(expected, check_metadata=True)
+
+
+@pytest.mark.asyncio
+async def test_hybrid_query_output_schema_rejects_pagination(
+    sync_table: Table, table: AsyncTable
+):
+    # Hybrid queries do not support cursor pagination, so there is no
+    # paginated result whose schema could be reported.
+    query = sync_table.search(query_type="hybrid").vector([0.0, 0.4]).text("dog")
+    with pytest.raises(PaginationUnsupportedError):
+        query.paginate(2).output_schema()
+    async_query = table.query().nearest_to([0.0, 0.4]).nearest_to_text("dog")
+    with pytest.raises(PaginationUnsupportedError):
+        await async_query.paginate(2).output_schema()
 
 
 def test_hybrid_fragment_constraints_fail_loud(sync_table: Table):
