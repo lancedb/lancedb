@@ -17,7 +17,7 @@ from collections import UserDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, localcontext
-from time import sleep
+from time import monotonic, sleep
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, List
 from unittest.mock import MagicMock, patch
@@ -7930,7 +7930,7 @@ def test_hybrid_search_metric_type(tmp_db: DBConnection):
 
 
 @pytest.mark.parametrize(
-    "consistency_interval", [None, timedelta(seconds=0), timedelta(seconds=0.1)]
+    "consistency_interval", [None, timedelta(seconds=0), timedelta(seconds=60)]
 )
 def test_consistency(tmp_path, consistency_interval):
     db = lancedb.connect(tmp_path)
@@ -7949,9 +7949,28 @@ def test_consistency(tmp_path, consistency_interval):
     elif consistency_interval == timedelta(seconds=0):
         assert table2.version == table.version
     else:
+        # The interval cannot pass during the test, so the read stays stale.
         assert table2.version == table.version - 1
-        sleep(0.1)
-        assert table2.version == table.version
+
+
+def test_consistency_interval_refreshes(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("my_table", data=[{"id": 0}])
+
+    interval = 0.1
+    db2 = lancedb.connect(
+        tmp_path, read_consistency_interval=timedelta(seconds=interval)
+    )
+    table2 = db2.open_table("my_table")
+    table.add([{"id": 1}])
+
+    # A read inside the refresh window returns the old version while a
+    # background refresh runs, and a loaded runner can delay that refresh,
+    # so poll for the new version instead of sleeping once.
+    deadline = monotonic() + 50 * interval
+    while table2.version != table.version and monotonic() < deadline:
+        sleep(interval / 2)
+    assert table2.version == table.version
 
 
 def test_restore_consistency(tmp_path):
