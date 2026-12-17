@@ -11,6 +11,9 @@ mod tokenizer_models;
 pub(crate) use subquery_filter::PreparedSubquery;
 
 use super::NativeTable;
+use super::datafusion::{
+    is_row_version_column, references_row_version, supports_row_version_columns,
+};
 use crate::connection::NamespaceClientPushdownOperation;
 use crate::error::{Error, Result};
 use crate::expr::expr_to_sql_string;
@@ -34,7 +37,9 @@ use lance::dataset::mem_wal::DatasetMemWalExt;
 use lance::dataset::scanner::DatasetRecordBatchStream;
 use lance::dataset::scanner::Scanner;
 use lance::io::exec::ANNIvfBatchExec;
+use lance_core::{ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION};
 use lance_datafusion::exec::{analyze_plan as lance_analyze_plan, execute_plan};
+use lance_datafusion::projection::ProjectionPlan;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
@@ -190,6 +195,14 @@ async fn resolve_namespace_query_admission(
     if dataset.mem_wal_index_details().await?.is_some() {
         return Ok(None);
     }
+    if !supports_row_version_columns(&dataset)
+        && matches!(&query.base().filter, Some(QueryFilter::Sql(sql)) if sql_may_reference_row_version(sql))
+    {
+        // Bind the predicate against the local snapshot before deciding whether
+        // it needs a version column. The namespace plan is opaque to us.
+        return Ok(None);
+    }
+    validate_row_version_scan(&dataset, query.base(), None, false)?;
     let mut resolved_vector_column = None;
     if let AnyQuery::VectorQuery(vq) = query
         && let Some(first_vector) = vq.query_vector.first()
@@ -540,6 +553,83 @@ pub async fn create_plan(
     create_plan_canonical(table, query.as_ref(), options).await
 }
 
+fn selects_top_level(selected: &[String], matches_column: impl Fn(&str) -> bool) -> bool {
+    selected.iter().any(|column| {
+        matches_column(column)
+            || (column.starts_with('`')
+                && lance_core::datatypes::parse_field_path(column)
+                    .is_ok_and(|parts| matches!(parts.as_slice(), [name] if matches_column(name))))
+    })
+}
+
+fn sql_may_reference_row_version(sql: &str) -> bool {
+    [ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION]
+        .iter()
+        .any(|name| {
+            sql.as_bytes()
+                .windows(name.len())
+                .any(|word| word.eq_ignore_ascii_case(name.as_bytes()))
+        })
+}
+
+fn validate_row_version_scan(
+    dataset: &Arc<lance::Dataset>,
+    request: &QueryRequest,
+    scanner: Option<&Scanner>,
+    use_rte: bool,
+) -> Result<()> {
+    let supported_snapshot = supports_row_version_columns(dataset);
+    if supported_snapshot && !use_rte {
+        return Ok(());
+    }
+
+    let projects_row_version = match &request.select {
+        Select::Columns(columns) => selects_top_level(columns, is_row_version_column),
+        Select::Expr(expressions) => expressions
+            .iter()
+            .any(|(_, expr)| references_row_version(expr)),
+        Select::Dynamic(expressions)
+            if expressions
+                .iter()
+                .any(|(_, sql)| sql_may_reference_row_version(sql)) =>
+        {
+            // Bind with the same projection planner as the scanner. An output
+            // alias or string literal containing a version name is not a read.
+            let projection = ProjectionPlan::from_expressions(dataset.clone(), expressions)?;
+            projection.physical_projection.with_row_created_at_version
+                || projection
+                    .physical_projection
+                    .with_row_last_updated_at_version
+        }
+        _ => false,
+    };
+    let filters_row_version = match (&request.filter, scanner) {
+        (Some(QueryFilter::Datafusion(expr)), _) => references_row_version(expr),
+        (Some(QueryFilter::Sql(sql)), Some(scanner)) if sql_may_reference_row_version(sql) => {
+            scanner
+                .get_expr_filter()
+                .map_err(|error| enrich_lance_field_not_found(error, dataset.schema()))?
+                .as_ref()
+                .is_some_and(references_row_version)
+        }
+        _ => false,
+    };
+    if !projects_row_version && !filters_row_version {
+        return Ok(());
+    }
+    if !supported_snapshot {
+        return Err(Error::InvalidInput {
+            message: format!(
+                "Row version columns require stable row IDs and Lance V2 storage at table version {}",
+                dataset.version_id()
+            ),
+        });
+    }
+    Err(Error::NotSupported {
+        message: "Row version columns require a base-table scan. Use use_rte(false) to read only the base table.".into(),
+    })
+}
+
 async fn create_plan_canonical(
     table: &NativeTable,
     query: &AnyQuery,
@@ -606,6 +696,7 @@ async fn create_plan_canonical(
     }
 
     if use_rte {
+        validate_row_version_scan(&ds_ref, base, None, true)?;
         options.reject_scan_memory_bounds_for(
             "MemWAL LSM / RTE scans; set use_rte(false) to scan the base table with local scanner memory bounds",
         )?;
@@ -955,6 +1046,7 @@ async fn configure_scanner(
         }
     }
 
+    validate_row_version_scan(ds_ref, base, Some(scanner), false)?;
     Ok(eligibility)
 }
 
