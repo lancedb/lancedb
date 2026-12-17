@@ -122,6 +122,8 @@ def _dry_run(
     init: Mapping[str, Any] | None,
     error_policy: Literal["fail", "skip"],
 ) -> FunctionDryRunResult:
+    from .functions import _PYTHON_MODULE_BUNDLE_ARTIFACT
+
     values = _prepare_dry_run_inputs(request, batch, init)
     if error_policy not in ("fail", "skip"):
         raise ValueError("dry_run error_policy must be 'fail' or 'skip'")
@@ -158,6 +160,7 @@ def _dry_run(
             root / "request.json",
             {
                 "entrypoint": request.artifact.entrypoint,
+                "worker_api": request.artifact.kind == _PYTHON_MODULE_BUNDLE_ARTIFACT,
                 "error_policy": error_policy,
                 "retry_policy": retry.model_dump(mode="json", exclude_none=True)
                 if retry is not None
@@ -190,6 +193,7 @@ def _unpack_artifact(artifact: FunctionArtifactRequest, root: Path) -> None:
     from .functions import (
         _PYTHON_BUNDLE_ARTIFACT,
         _PYTHON_CALLABLE_ARTIFACT,
+        _PYTHON_MODULE_BUNDLE_ARTIFACT,
         _RESERVED_SOURCE_MODULES,
         _SOURCE_ENTRY_FILE,
         _SOURCE_PATH_COMPONENT,
@@ -203,7 +207,8 @@ def _unpack_artifact(artifact: FunctionArtifactRequest, root: Path) -> None:
     if artifact.kind == _PYTHON_CALLABLE_ARTIFACT:
         (root / _SOURCE_ENTRY_FILE).write_bytes(payload)
         return
-    if artifact.kind != _PYTHON_BUNDLE_ARTIFACT:
+    worker_api = artifact.kind == _PYTHON_MODULE_BUNDLE_ARTIFACT
+    if artifact.kind != _PYTHON_BUNDLE_ARTIFACT and not worker_api:
         raise ValueError(f"unsupported Function artifact kind {artifact.kind!r}")
     bundle = json.loads(payload)
     if not isinstance(bundle, Mapping):
@@ -225,6 +230,7 @@ def _unpack_artifact(artifact: FunctionArtifactRequest, root: Path) -> None:
         if path != _SOURCE_ENTRY_FILE and (
             not path.endswith(".py")
             or parts[0] in _RESERVED_SOURCE_MODULES
+            or (worker_api and parts[0] == "lancedb")
             or not all(_SOURCE_PATH_COMPONENT.fullmatch(part) for part in parts)
         ):
             raise ValueError(f"invalid Function bundle source path {path!r}")
@@ -327,6 +333,12 @@ def _run_worker(directory: str) -> None:
         validate_arrow_schema(outputs)
         initialization = _read_batch(root / "initialization.arrow")
         validate_arrow_batch(initialization)
+        if request.get("worker_api"):
+            from . import functions
+
+            # The local runner retains authoring types and its existing
+            # supported input/output limits.
+            functions._WORKER_MODULE_SOURCE = True
         module = importlib.import_module("user_function")
         source = SourceFunction(
             getattr(module, request["entrypoint"]),

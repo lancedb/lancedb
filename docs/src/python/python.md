@@ -777,6 +777,10 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.functions.FunctionDefinition
 
+::: lancedb.worker
+    options:
+      members: false
+
 ::: lancedb.functions.FunctionDryRunResult
 
 ::: lancedb.functions.FunctionDryRunRowError
