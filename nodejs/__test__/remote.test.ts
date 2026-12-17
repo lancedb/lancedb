@@ -123,48 +123,24 @@ async function withMockDatabase(
 }
 
 describe("remote connection", () => {
-  it("serves mock connections when port 8000 is already in use", async () => {
-    const blocker = http.createServer((_req, res) => {
-      res
-        .writeHead(200, { "Content-Type": "application/json" })
-        .end('{"tables":[]}');
-    });
-    await new Promise<void>((resolve, reject) => {
-      blocker.once("error", reject);
-      blocker.listen(8000, "127.0.0.1", () => {
-        blocker.off("error", reject);
-        resolve();
-      });
-    });
-
-    const listenErrors: Error[] = [];
-    const originalCreateServer = http.createServer;
-    const createServer = jest.spyOn(http, "createServer").mockImplementation(((
-      ...args: Parameters<typeof http.createServer>
-    ) => {
-      const server = originalCreateServer(...args);
-      server.once("error", (error) => listenErrors.push(error as Error));
-      return server;
-    }) as typeof http.createServer);
+  it("serves mock connections on an OS-assigned port", async () => {
+    const listen = jest.spyOn(http.Server.prototype, "listen");
 
     try {
       await withMockDatabase(
         (_req, res) => {
           res
             .writeHead(200, { "Content-Type": "application/json" })
-            .end('{"tables":[]}');
+            .end('{"tables":["mock_table"]}');
         },
         async (db) => {
-          expect(await db.tableNames()).toEqual([]);
+          expect(await db.tableNames()).toEqual(["mock_table"]);
         },
       );
-      expect(listenErrors).toEqual([]);
+      expect(listen).toHaveBeenCalledTimes(1);
+      expect(listen).toHaveBeenCalledWith(0, "127.0.0.1", expect.any(Function));
     } finally {
-      createServer.mockRestore();
-      await new Promise<void>((resolve) => {
-        blocker.closeAllConnections();
-        blocker.close(() => resolve());
-      });
+      listen.mockRestore();
     }
   });
 
