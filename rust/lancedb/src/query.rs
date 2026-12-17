@@ -2362,6 +2362,21 @@ impl VectorQuery {
         self
     }
 
+    async fn pin_hybrid_base_snapshot(&mut self, fts_query: &mut Query) -> Result<()> {
+        if let Some(table) = self.parent.as_native()
+            && let Some(snapshot) = crate::table::query::hybrid_base_snapshot(
+                table,
+                &AnyQuery::Query(fts_query.request.clone()),
+                &AnyQuery::VectorQuery(self.request.clone()),
+            )
+            .await?
+        {
+            fts_query.parent = snapshot.clone();
+            self.parent = snapshot;
+        }
+        Ok(())
+    }
+
     /// Share one eligibility plan when a binding executes its hybrid legs separately.
     #[doc(hidden)]
     pub async fn share_subquery_filter_with(&mut self, fts_query: &mut Query) -> Result<()> {
@@ -2458,9 +2473,6 @@ impl VectorQuery {
                 vector_query.request.base.limit = Some(sub_query_limit);
             }
         }
-        vector_query
-            .share_subquery_filter_with_options(&mut fts_query, &internal_options)
-            .await?;
         // Keep both hybrid legs on the same local snapshot whenever either leg
         // requires local execution instead of mixing server-latest pushdown
         // results with a local snapshot.
@@ -2470,10 +2482,25 @@ impl VectorQuery {
             fts_query = fts_query.disable_namespace_pushdown();
             vector_query = vector_query.disable_namespace_pushdown();
         }
-        let (fts_results, vec_results) = try_join!(
-            fts_query.inner_execute_with_options(internal_options.clone()),
-            vector_query.inner_execute_with_options(internal_options)
-        )?;
+        vector_query
+            .pin_hybrid_base_snapshot(&mut fts_query)
+            .await?;
+        vector_query
+            .share_subquery_filter_with_options(&mut fts_query, &internal_options)
+            .await?;
+        let fts_read = fts_query.inner_execute_with_options(internal_options.clone());
+        let vector_read = vector_query.inner_execute_with_options(internal_options);
+        #[cfg(test)]
+        let (fts_results, vec_results) =
+            if let Some(between_legs) = tests::take_hybrid_between_legs() {
+                let fts_results = fts_read.await?;
+                between_legs.await?;
+                (fts_results, vector_read.await?)
+            } else {
+                try_join!(fts_read, vector_read)?
+            };
+        #[cfg(not(test))]
+        let (fts_results, vec_results) = try_join!(fts_read, vector_read)?;
 
         // A reranker can replace schema metadata. Only the two producing
         // streams can establish the snapshot of a remote hybrid result.
@@ -5738,6 +5765,107 @@ mod tests {
         let query_index = results["query_index"].as_primitive::<Int32Type>();
         assert!(query_index.values().contains(&0));
         assert!(query_index.values().contains(&1));
+    }
+
+    type HybridBetweenLegs = futures::future::BoxFuture<'static, Result<()>>;
+
+    tokio::task_local! {
+        // Scoped to one execution so other tests still run both legs concurrently.
+        static HYBRID_BETWEEN_LEGS: std::cell::RefCell<Option<HybridBetweenLegs>>;
+    }
+
+    pub(super) fn take_hybrid_between_legs() -> Option<HybridBetweenLegs> {
+        HYBRID_BETWEEN_LEGS
+            .try_with(|hook| hook.borrow_mut().take())
+            .ok()
+            .flatten()
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_search_keeps_one_snapshot_across_a_commit() {
+        use arrow_array::ArrayRef;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            [
+                Some(vec![Some(0.0), Some(0.0)]),
+                Some(vec![Some(10.0), Some(10.0)]),
+            ],
+            2,
+        );
+        let rows = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int32Array::from(vec![0, 1])) as ArrayRef),
+            (
+                "generation",
+                Arc::new(Int32Array::from(vec![1, 1])) as ArrayRef,
+            ),
+            (
+                "text",
+                Arc::new(StringArray::from(vec!["needle", "other"])) as ArrayRef,
+            ),
+            ("vector", Arc::new(vectors) as ArrayRef),
+        ])
+        .unwrap();
+        let table = conn
+            .create_table("hybrid_snapshot", rows)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let query = table
+            .query()
+            .select(Select::columns(&["id", "generation"]))
+            .full_text_search(FullTextSearchQuery::new("needle".to_owned()))
+            .limit(1)
+            .nearest_to(&[10.0, 10.0])
+            .unwrap();
+        let before = table.version().await.unwrap();
+        let writer = table.clone();
+        let between_legs: HybridBetweenLegs = Box::pin(async move {
+            writer.update().column("generation", "2").execute().await?;
+            Ok(())
+        });
+
+        async fn values(query: &VectorQuery) -> Vec<(i32, i32)> {
+            let batches: Vec<RecordBatch> =
+                query.execute().await.unwrap().try_collect().await.unwrap();
+            let mut values = Vec::new();
+            for batch in batches {
+                let ints = |name| {
+                    batch
+                        .column_by_name(name)
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .copied()
+                };
+                values.extend(ints("id").zip(ints("generation")));
+            }
+            values.sort_unstable();
+            values
+        }
+
+        // Hybrid limit is applied to the final result as well as each leg. Use two
+        // results, with an exact vector distance range making row 1 vector-only.
+        let query = query.limit(2).distance_range(None, Some(1.0));
+        let actual = HYBRID_BETWEEN_LEGS
+            .scope(std::cell::RefCell::new(Some(between_legs)), values(&query))
+            .await;
+        assert!(table.version().await.unwrap() > before);
+        assert_eq!(
+            actual,
+            vec![(0, 1), (1, 1)],
+            "hybrid result must not mix generations"
+        );
+        assert_eq!(values(&query).await, vec![(0, 2), (1, 2)]);
     }
 
     #[tokio::test]

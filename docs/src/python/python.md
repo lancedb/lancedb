@@ -62,6 +62,17 @@ table names. `db.list_tables().tables` is a list of the first page; `limit`
 controls its page size and `page_token` resumes at a saved token. The same
 patterns apply to `list_namespaces()`. Other resource listings use `page_limit`.
 
+A synchronous connection can also be iterated directly. It yields the table
+names in the root namespace, across all pages:
+
+```python
+for name in db:
+    print(name)
+```
+
+`list(db)` works too, but Python calls `len(db)` first to size the list, so it
+lists every page twice. `list(db.list_tables())` lists each page once.
+
 For existence checks, use `db.table_exists(["events"])` or `"events" in db`.
 These look up the table directly and work even when the database has more than
 100 tables. For a table in a namespace, include the namespace segments:

@@ -41,7 +41,9 @@ from urllib.parse import urlparse
 from lancedb.scannable import (
     Scannable,
     _checked_batches,
+    _duckdb_relation_to_arrow,
     _hf_batches,
+    _is_duckdb_relation,
     _register_optional_converters,
     _table_from_batches,
     _to_scannable_for_append,
@@ -92,6 +94,7 @@ from .embeddings import (
     EmbeddingFunctionConfig,
     EmbeddingFunctionRegistry,
 )
+from .embeddings.base import UntrustedEmbeddingFunction
 from .embeddings.registry import (
     _embedding_column_pairs,
     _embedding_for_column,
@@ -145,6 +148,7 @@ from .query import (
     LanceVectorQueryBuilder,
     LanceTakeQueryBuilder,
     Query,
+    _filter_to_sql,
 )
 from .util import (
     _unwrap_rank1_tensor_type,
@@ -1298,6 +1302,8 @@ def _into_pyarrow_reader(
         and data.__class__.__name__ == "LazyFrame"
     ):
         return data.collect().to_arrow().to_reader()
+    elif _is_duckdb_relation(data):
+        return _duckdb_relation_to_arrow(data).to_reader()
     elif isinstance(data, Iterable) and not isinstance(data, str):
         return _iterator_to_reader(
             data, schema, overwrite_schema=overwrite_schema, partial_merge=partial_merge
@@ -1306,7 +1312,7 @@ def _into_pyarrow_reader(
         raise TypeError(
             f"Unknown data type {type(data)}. "
             "Supported types: list of dicts, pandas DataFrame, polars DataFrame, "
-            "pyarrow Table/RecordBatch, or Pydantic models. "
+            "DuckDB relation, pyarrow Table/RecordBatch, or Pydantic models. "
             "See https://docs.lancedb.com/tables/ for examples."
         )
 
@@ -1714,10 +1720,18 @@ def _typed_batches(batches: Iterator, schema: pa.Schema) -> Iterator:
     JSON values are serialized and map and blob columns take the table's types,
     which Arrow cannot infer from Python values.
     """
+    saw_empty_list = False
+    saw_data = False
     for batch in batches:
+        if isinstance(batch, list) and not batch:
+            saw_empty_list = True
+            continue
+        saw_data = True
         batch = _serialize_json_values(batch, schema)
         table = _rows_to_arrow(batch, schema)
         yield batch if table is None else table
+    if saw_empty_list and not saw_data:
+        yield schema.empty_table()
 
 
 async def _prepare_add_data(
@@ -3377,22 +3391,39 @@ class Table(ABC):
         metadata = (self.schema if schema is None else schema).metadata
         raw = (metadata or {}).get(b"embedding_functions")
         cached = self._embedding_functions_cache
+        registry = EmbeddingFunctionRegistry.get_instance()
         if cached is None or cached[0] != raw:
-            functions = EmbeddingFunctionRegistry.get_instance().parse_functions(
-                metadata
-            )
+            functions = registry.parse_functions(metadata)
             cached = self._embedding_functions_cache = (raw, functions)
+        else:
+            # The process can approve a blocked config later, so restore those
+            # again. Keep the others, since some load a model when created.
+            restored = {
+                column: config.model_copy(
+                    update={
+                        "function": registry._restore(
+                            config.function.function_name,
+                            config.function._original_args,
+                        )
+                    }
+                )
+                for column, config in cached[1].items()
+                if isinstance(config.function, UntrustedEmbeddingFunction)
+            }
+            if restored:
+                functions = {**cached[1], **restored}
+                cached = self._embedding_functions_cache = (raw, functions)
         return cached[1]
 
     @abstractmethod
-    def count_rows(self, filter: Optional[str] = None) -> int:
+    def count_rows(self, filter: Optional[Union[str, Expr]] = None) -> int:
         """
         Count the number of rows in the table.
 
         Parameters
         ----------
-        filter: str, optional
-            A SQL where clause to filter the rows to count.
+        filter: str or [Expr][lancedb.expr.Expr], optional
+            A SQL where clause or expression to filter the rows to count.
         """
         raise NotImplementedError("count_rows is not supported for this table type")
 
@@ -4312,6 +4343,9 @@ class Table(ABC):
 
             - pandas.DataFrame
 
+            - duckdb.DuckDBPyRelation, which is read fully into memory as a
+              pyarrow.Table before it is written
+
             - pyarrow.Table, pyarrow.RecordBatch, or pyarrow.RecordBatchReader
         mode: str
             The mode to use when writing the data. Valid values are
@@ -4726,7 +4760,7 @@ class Table(ABC):
             vector_column_name=vector_column_name,
         )
 
-        return LanceQueryBuilder.create(
+        return LanceQueryBuilder._create(
             self,
             query,
             query_type,
@@ -4735,6 +4769,7 @@ class Table(ABC):
             fts_columns=fts_columns or [],
             fast_search=fast_search,
             operator=operator,
+            schema=schema,
         )
 
     @abstractmethod
@@ -7518,7 +7553,7 @@ class LanceTable(Table):
         self._checkout_version = None
         self._branch = self.current_branch()
 
-    def count_rows(self, filter: Optional[str] = None) -> int:
+    def count_rows(self, filter: Optional[Union[str, Expr]] = None) -> int:
         return LOOP.run(self._table.count_rows(filter))
 
     def __repr__(self) -> str:
@@ -10435,16 +10470,16 @@ class AsyncTable:
         schema = await self.schema()
         return EmbeddingFunctionRegistry.get_instance().parse_functions(schema.metadata)
 
-    async def count_rows(self, filter: Optional[str] = None) -> int:
+    async def count_rows(self, filter: Optional[Union[str, Expr]] = None) -> int:
         """
         Count the number of rows in the table.
 
         Parameters
         ----------
-        filter: str, optional
-            A SQL where clause to filter the rows to count.
+        filter: str or [Expr][lancedb.expr.Expr], optional
+            A SQL where clause or expression to filter the rows to count.
         """
-        return await self._inner.count_rows(filter)
+        return await self._inner.count_rows(_filter_to_sql(filter))
 
     async def head(self, n=5) -> pa.Table:
         """
@@ -11187,6 +11222,9 @@ class AsyncTable:
 
             - pandas.DataFrame
 
+            - duckdb.DuckDBPyRelation, which is read fully into memory as a
+              pyarrow.Table before it is written
+
             - pyarrow.Table, pyarrow.RecordBatch, or pyarrow.RecordBatchReader
         mode: str
             The mode to use when writing the data. Valid values are
@@ -11515,9 +11553,21 @@ class AsyncTable:
             if vector_column_name is None and query_type == "auto":
                 return None, None
 
-            funcs = EmbeddingFunctionRegistry.get_instance().parse_functions(
-                schema.metadata
-            )
+            metadata = schema.metadata
+            if metadata is not None and (
+                b"embedding_functions" in metadata or "embedding_functions" in metadata
+            ):
+                loop = asyncio.get_running_loop()
+                # Restoring embedding functions can instantiate model wrappers
+                # and load weights, so run it on the dedicated embedding
+                # executor instead of blocking the event loop.
+                funcs = await loop.run_in_executor(
+                    embedding_executor(),
+                    EmbeddingFunctionRegistry.get_instance().parse_functions,
+                    metadata,
+                )
+            else:
+                funcs = {}
             func = _embedding_for_column(funcs, vector_column_name)
             if func is None and query_type != "auto":
                 error = ValueError(
@@ -11811,10 +11861,6 @@ class AsyncTable:
         async_query = self._sync_query_to_async(query)
         async_query._blob_row_id_prepared = query._blob_row_id_prepared
 
-        if query._stream_fts_batches and isinstance(async_query, AsyncFTSQuery):
-            return await async_query._stream_batches(
-                max_batch_length=batch_size, timeout=timeout
-            )
         return await async_query.to_batches(
             max_batch_length=batch_size, timeout=timeout
         )

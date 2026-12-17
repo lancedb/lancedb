@@ -551,6 +551,9 @@ class DBConnection(EnforceOverrides):
 
             - pandas.DataFrame
 
+            - duckdb.DuckDBPyRelation, which is read fully into memory as a
+              pyarrow.Table before it is written
+
             - pyarrow.Table or pyarrow.RecordBatch
         schema: The schema of the table, *optional*
             Acceptable types are:
@@ -1091,6 +1094,10 @@ class DBConnection(EnforceOverrides):
             page_token = response.page_token
             if not page_token:
                 return
+
+    def __iter__(self) -> Generator[str, None, None]:
+        """Iterate over table names in the root namespace across all pages."""
+        yield from self._all_table_names()
 
     def __len__(self) -> int:
         """Return the number of tables in the root namespace across all pages."""
@@ -1969,7 +1976,7 @@ class LanceDBConnection(DBConnection):
     LanceTable(name='my_table', ...)
     >>> db.create_table("another_table", data=[{"vector": [0.4, 0.4], "b": 6}])
     LanceTable(name='another_table', ...)
-    >>> sorted(db.table_names())
+    >>> sorted(db.list_tables())
     ['another_table', 'my_table']
     >>> len(db)
     2
@@ -3578,6 +3585,9 @@ class AsyncConnection(object):
               (single-row dicts are rejected)
 
             - pandas.DataFrame
+
+            - duckdb.DuckDBPyRelation, which is read fully into memory as a
+              pyarrow.Table before it is written
 
             - pyarrow.Table or pyarrow.RecordBatch
         schema: The schema of the table, *optional*

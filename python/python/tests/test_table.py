@@ -13,7 +13,7 @@ import sys
 import threading
 import warnings
 import weakref
-from collections import UserDict
+from collections import Counter, UserDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, localcontext
@@ -23,6 +23,7 @@ from typing import Any, List
 from unittest.mock import MagicMock, patch
 
 import lancedb
+from lancedb import query as query_module
 from lancedb import table as table_module
 from lancedb.dependencies import _PANDAS_AVAILABLE
 from lancedb.index import BTree, FTS, HnswFlat, HnswPq, HnswSq, IvfFlat, IvfPq, IvfSq
@@ -586,6 +587,19 @@ async def test_close(mem_db_async: AsyncConnection):
     with pytest.raises(Exception, match="Table some_table is closed"):
         await table.count_rows()
     assert str(table) == "ClosedTable(some_table)"
+
+
+def test_count_rows_expr_filter(mem_db: DBConnection):
+    table = mem_db.create_table("t", data=[{"userId": i} for i in range(5)])
+    assert table.count_rows(col("userId") > 1) == 3
+    assert table.count_rows("`userId` > 2") == 2
+
+
+@pytest.mark.asyncio
+async def test_count_rows_expr_filter_async(mem_db_async: AsyncConnection):
+    table = await mem_db_async.create_table("t", data=[{"userId": i} for i in range(5)])
+    assert await table.count_rows(col("userId") > 1) == 3
+    assert await table.count_rows("`userId` > 2") == 2
 
 
 @pytest.mark.asyncio
@@ -6917,6 +6931,107 @@ def test_to_list_parses_json_sync(mem_db: DBConnection):
     assert table.search().to_list(parse_json=True) == [{"id": "a", "j": {"value": 1}}]
 
 
+def test_to_list_parse_json_only_visits_json_paths(mem_db: DBConnection, monkeypatch):
+    json_meta = {"ARROW:extension:name": "arrow.json"}
+
+    def json_field(name):
+        return pa.field(name, pa.string(), metadata=json_meta)
+
+    vector = pa.list_(pa.float32(), 8)
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("vector", vector),
+            json_field("payload"),
+            pa.field(
+                "meta",
+                pa.struct(
+                    [
+                        pa.field("vector", pa.list_(pa.float32())),
+                        json_field("payload"),
+                    ]
+                ),
+            ),
+            pa.field(
+                "docs",
+                pa.list_(
+                    pa.struct([pa.field("title", pa.string()), json_field("payload")])
+                ),
+            ),
+            pa.field(
+                "attrs",
+                pa.map_(
+                    pa.field("key", pa.string(), nullable=False), json_field("value")
+                ),
+            ),
+        ]
+    )
+    floats = [0.5] * 8
+    table = mem_db.create_table(
+        "json_paths",
+        [
+            {
+                "id": 1,
+                "vector": floats,
+                "payload": '{"a":1}',
+                "meta": {"vector": floats, "payload": '{"b":2}'},
+                "docs": [{"title": "x", "payload": "[1]"}, None],
+                "attrs": [("k", '{"c":3}'), ("n", None)],
+            },
+            {
+                "id": 2,
+                "vector": floats,
+                "payload": None,
+                "meta": None,
+                "docs": None,
+                "attrs": None,
+            },
+        ],
+        schema=schema,
+    )
+    plain = mem_db.create_table("no_json", [{"id": 1, "vector": floats}])
+
+    calls = []
+    parse = query_module._parse_json_value
+    monkeypatch.setattr(
+        query_module,
+        "_parse_json_value",
+        lambda value, field: calls.append(field.name) or parse(value, field),
+    )
+
+    assert plain.search().to_list(parse_json=True) == [{"id": 1, "vector": floats}]
+    assert calls == []
+
+    assert table.search().to_list(parse_json=True) == [
+        {
+            "id": 1,
+            "vector": floats,
+            "payload": {"a": 1},
+            "meta": {"vector": floats, "payload": {"b": 2}},
+            "docs": [{"title": "x", "payload": [1]}, None],
+            "attrs": [("k", {"c": 3}), ("n", None)],
+        },
+        {
+            "id": 2,
+            "vector": floats,
+            "payload": None,
+            "meta": None,
+            "docs": None,
+            "attrs": None,
+        },
+    ]
+    # Neither `id` nor either vector is visited.
+    assert Counter(calls) == {
+        "payload": 4,  # top level on both rows, plus meta.payload and docs[0]
+        "meta": 2,
+        "docs": 2,
+        "item": 2,
+        "attrs": 2,
+        "key": 2,
+        "value": 2,
+    }
+
+
 @pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
 def test_parse_json_is_scoped_and_safe_for_nested_values():
     json_type = pa.json_()
@@ -8886,6 +9001,18 @@ async def test_add_empty_recordbatch_iterable_async(
     assert (await table.to_arrow()).to_pylist() == [{"id": 1}]
 
 
+@pytest.mark.parametrize("on_bad_vectors", ["error", "fill"])
+def test_append_iterator_with_empty_row_batches(mem_db, on_bad_vectors):
+    table = mem_db.create_table("empty_batches", data=[{"id": 0}])
+
+    table.add(
+        iter([[], [{"id": 1}], [], [{"id": 2}], []]), on_bad_vectors=on_bad_vectors
+    )
+    table.add(iter([[], []]), on_bad_vectors=on_bad_vectors)
+
+    assert sorted(table.to_arrow()["id"].to_pylist()) == [0, 1, 2]
+
+
 def test_create_table_empty_list_with_schema(mem_db: DBConnection):
     """Test creating table with empty list data and schema
 
@@ -9000,6 +9127,77 @@ async def test_async_search_runs_embedding_on_dedicated_executor(
     assert all(name.startswith("lancedb-embedding") for name in captured_threads), (
         f"embedding ran off the dedicated executor: {captured_threads}"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query_type", ["auto", "vector"])
+async def test_async_search_parses_embedding_functions_off_loop(
+    mem_db_async: AsyncConnection,
+    monkeypatch: pytest.MonkeyPatch,
+    query_type: str,
+):
+    from lancedb.embeddings import TextEmbeddingFunction
+    from lancedb.embeddings import registry as registry_module
+
+    registry = EmbeddingFunctionRegistry.get_instance()
+    monkeypatch.setattr(registry, "_functions", dict(registry._functions))
+    monkeypatch.setattr(registry, "_trusted_configs", set(registry._trusted_configs))
+    monkeypatch.setattr(
+        registry_module, "_inspectors", dict(registry_module._inspectors)
+    )
+
+    init_threads: List[tuple[int, str]] = []
+    fail_init = False
+
+    @registry.register("recording-async-search-init")
+    class RecordingEmbeddingFunction(TextEmbeddingFunction):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            init_threads.append(
+                (threading.get_ident(), threading.current_thread().name)
+            )
+            if fail_init:
+                raise RuntimeError("boom during embedding init")
+
+        def generate_embeddings(self, texts):
+            return [[0.5, 0.5] for _ in texts]
+
+        def ndims(self):
+            return 2
+
+    func = RecordingEmbeddingFunction.create()
+
+    class Schema(LanceModel):
+        text: str = func.SourceField()
+        vector: Vector(func.ndims()) = func.VectorField()
+
+    table = await mem_db_async.create_table(
+        f"embed_parse_executor_{query_type}", schema=Schema
+    )
+    await table.add([{"text": "hello world"}])
+
+    init_threads.clear()
+    loop_ident = threading.get_ident()
+
+    rows = (
+        await (await table.search("a query string", query_type=query_type))
+        .limit(1)
+        .to_list()
+    )
+    assert len(rows) == 1
+    assert rows[0]["text"] == "hello world"
+    assert len(init_threads) == 1
+    ident, name = init_threads[0]
+    assert ident != loop_ident
+    assert name.startswith("lancedb-embedding")
+
+    init_threads.clear()
+    fail_init = True
+    with pytest.raises(RuntimeError, match="boom during embedding init"):
+        await table.search("a query string", query_type=query_type)
+    assert len(init_threads) == 1
+    assert init_threads[0][0] != loop_ident
+    assert init_threads[0][1].startswith("lancedb-embedding")
 
 
 @pytest.mark.experimental_functions

@@ -181,6 +181,37 @@ fn allows_namespace_query(table: &NativeTable, query: &AnyQuery) -> bool {
         && !requires_local_namespace_execution(query)
 }
 
+pub(crate) async fn hybrid_base_snapshot(
+    table: &NativeTable,
+    fts: &AnyQuery,
+    vector: &AnyQuery,
+) -> Result<Option<Arc<dyn super::BaseTable>>> {
+    // QueryTable does not accept a revision. Leave requests eligible for
+    // namespace execution on their existing routing path.
+    if allows_namespace_query(table, fts) || allows_namespace_query(table, vector) {
+        return Ok(None);
+    }
+    let snapshot = table.dataset.new_query_snapshot().await?;
+    // A dataset snapshot does not freeze live RTE memtables. This only
+    // provides snapshot consistency for the Embedded base-table path.
+    if vector.base().use_rte != Some(false)
+        && (vector.base().use_rte == Some(true)
+            || snapshot
+                .get()
+                .await?
+                .mem_wal_index_details()
+                .await?
+                .is_some())
+    {
+        return Ok(None);
+    }
+    let mut pinned = table.with_dataset(snapshot);
+    pinned
+        .pushdown_operations
+        .remove(&NamespaceClientPushdownOperation::QueryTable);
+    Ok(Some(Arc::new(pinned)))
+}
+
 async fn resolve_namespace_query_admission(
     table: &NativeTable,
     query: &AnyQuery,
