@@ -1569,6 +1569,21 @@ class TestAsyncNamespaceConnection:
         table_names = await db.table_names()
         assert len(list(table_names)) == 0
 
+    async def test_close(self):
+        db = lancedb.connect_namespace_async("dir", {"root": self.temp_dir})
+        assert db.is_open()
+        assert db.close() is None
+        assert not db.is_open()
+        assert db.close() is None
+        with pytest.raises(RuntimeError, match="Connection is closed"):
+            await db.create_table("test", [{"id": 1}])
+
+        async with lancedb.connect_namespace_async(
+            "dir", {"root": self.temp_dir}
+        ) as db:
+            assert db.is_open()
+        assert not db.is_open()
+
     async def test_list_materialized_views(self):
         db = lancedb.connect_namespace_async("dir", {"root": self.temp_dir})
         await db.create_table("source", [{"id": 1}])
