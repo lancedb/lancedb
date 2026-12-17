@@ -1391,6 +1391,20 @@ def test_iterator_reordered_columns(mem_db, batches):
     ]
 
 
+@pytest.mark.parametrize("container", [list, tuple, iter])
+def test_append_reordered_arrow_columns(mem_db, container):
+    first = pa.record_batch({"left": [1], "right": [2]})
+    second = pa.record_batch({"right": [4], "left": [3]})
+    table = mem_db.create_table("reordered_append", schema=first.schema)
+
+    table.add(container([first, second]))
+
+    assert sorted(table.to_arrow().to_pylist(), key=lambda row: row["left"]) == [
+        {"left": 1, "right": 2},
+        {"left": 3, "right": 4},
+    ]
+
+
 def test_iterator_reordered_struct_fields():
     first = pa.record_batch({"x": [1], "y": [10]})
     second = pa.record_batch({"y": [20], "x": [2]})
