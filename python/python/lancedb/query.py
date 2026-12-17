@@ -8269,6 +8269,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
             AsyncHybridQuery(
                 _dispatch_nearest_to(self._inner, query_vector),
                 self._table,
+                reranker=self._reranker,
             )
         )
 
@@ -8738,6 +8739,7 @@ class AsyncVectorQuery(
                         }
                     ),
                     self._table,
+                    reranker=self._reranker,
                 )
             )
         # FullTextQuery object
@@ -8745,6 +8747,7 @@ class AsyncVectorQuery(
             AsyncHybridQuery(
                 self._inner.nearest_to_text({"query": query, "columns": columns}),
                 self._table,
+                reranker=self._reranker,
             )
         )
 
@@ -8874,11 +8877,16 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
     in the `rerank` method to convert the scores to ranks and then normalize them.
     """
 
-    def __init__(self, inner: LanceHybridQuery, table: Optional["AsyncTable"] = None):
+    def __init__(
+        self,
+        inner: LanceHybridQuery,
+        table: Optional["AsyncTable"] = None,
+        reranker: Optional[Reranker] = None,
+    ):
         super().__init__(inner, table)
         self._inner = inner
         self._norm = "score"
-        self._reranker = RRFReranker()
+        self._reranker = RRFReranker() if reranker is None else reranker
         # WAL-PK-FUSION: delete.
         # Set by `_create_child_queries` when the legs are fused on the key.
         self._pk_fusion: Optional[_wal_hybrid.PkFusion] = None
