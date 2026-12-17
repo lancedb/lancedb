@@ -3058,6 +3058,10 @@ class LanceQueryBuilder(ABC):
         ``_distance`` and ``_score``, are left out unless a field reads them, for
         example ``distance: float = Field(default=0.0, validation_alias="_distance")``.
 
+        Nested models are stored under their field names. A nested model that
+        uses aliases needs ``populate_by_name=True`` (or ``validate_by_name=True``)
+        in its ``model_config`` to be read back.
+
         Parameters
         ----------
         model: Type[LanceModel]
@@ -7537,6 +7541,10 @@ class AsyncQueryBase(object):
         If ``model`` sets ``extra="forbid"``, columns the query adds, such as
         ``_distance`` and ``_score``, are left out unless a field reads them, for
         example ``distance: float = Field(default=0.0, validation_alias="_distance")``.
+
+        Nested models are stored under their field names. A nested model that
+        uses aliases needs ``populate_by_name=True`` (or ``validate_by_name=True``)
+        in its ``model_config`` to be read back.
 
         Parameters
         ----------

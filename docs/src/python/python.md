@@ -763,6 +763,8 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.functions.FunctionOutput
 
+::: lancedb.functions.FixedInitialization
+
 ::: lancedb.functions.FunctionSignature
 
 ::: lancedb.functions.PythonEnvironmentSpec
