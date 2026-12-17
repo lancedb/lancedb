@@ -5172,6 +5172,73 @@ async def test_full_text_search_query_serializes_concrete_subclasses(mem_db_asyn
     assert query_json["full_text_query"]["query"]["column"] == "text"
 
 
+def test_sync_chained_where_terminates_sql_line_comments(mem_db):
+    from lancedb.expr import col, lit
+
+    rows = [
+        {"id": 1, "tenant": "a", "status": "ok", "role": "user", "vector": [1.0, 0.0]},
+        {
+            "id": 2,
+            "tenant": "a",
+            "status": "bad",
+            "role": "admin",
+            "vector": [0.9, 0.1],
+        },
+        {
+            "id": 3,
+            "tenant": "b",
+            "status": "bad",
+            "role": "admin",
+            "vector": [0.8, 0.2],
+        },
+        {"id": 4, "tenant": "b", "status": "ok", "role": "user", "vector": [0.0, 1.0]},
+    ]
+    tbl = mem_db.create_table("comment_filters", rows)
+
+    # Trailing `--` in lhs or rhs must not swallow closing `)`.
+    res = tbl.search().where("id >= 1 -- lower").where("id <= 2").to_list()
+    assert sorted(r["id"] for r in res) == [1, 2]
+
+    res = tbl.search().where("id >= 2").where("id <= 3 -- upper").to_list()
+    assert sorted(r["id"] for r in res) == [2, 3]
+
+    # Trailing `--` in lhs must not comment out `) AND (<line1>` in a multiline rhs
+    # and turn the conjunction into an OR across tenants.
+    res = (
+        tbl.search()
+        .where("tenant = 'a' -- tenant guard")
+        .where("status = 'ok'\nOR role = 'admin'")
+        .to_list()
+    )
+    assert sorted(r["id"] for r in res) == [1, 2]
+
+    # Mixed SQL + Expr filters with trailing `--` work in both orders.
+    res = (
+        tbl.search()
+        .where("id = 1 -- filter")
+        .where(col("tenant") == lit("a"))
+        .to_list()
+    )
+    assert [r["id"] for r in res] == [1]
+
+    res = (
+        tbl.search()
+        .where(col("tenant") == lit("a"))
+        .where("id = 2 -- filter")
+        .to_list()
+    )
+    assert [r["id"] for r in res] == [2]
+
+    # Vector query builder uses the same _combine_where path.
+    res = (
+        tbl.search([1.0, 0.0])
+        .where("tenant = 'a' -- tenant guard")
+        .where("status = 'ok'\nOR role = 'admin'")
+        .to_list()
+    )
+    assert sorted(r["id"] for r in res) == [1, 2]
+
+
 @pytest.mark.asyncio
 async def test_vector_dispatch_zero_copy_public_api_and_scanner(
     mem_db, mem_db_async, monkeypatch

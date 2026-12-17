@@ -1131,6 +1131,12 @@ def _filter_to_sql(filter: Optional[Union[str, Expr]]) -> Optional[str]:
     return filter
 
 
+def _wrap_sql_operand(sql: str) -> str:
+    if "--" in sql.rsplit("\n", 1)[-1]:
+        return f"({sql}\n)"
+    return f"({sql})"
+
+
 def _combine_where(
     existing: Optional[Union[str, Expr]], new: Union[str, Expr]
 ) -> Union[str, Expr]:
@@ -1149,7 +1155,7 @@ def _combine_where(
         return existing & new
     existing_sql = existing.to_sql() if existing_is_expr else existing
     new_sql = new.to_sql() if new_is_expr else new
-    return f"({existing_sql}) AND ({new_sql})"
+    return f"{_wrap_sql_operand(existing_sql)} AND {_wrap_sql_operand(new_sql)}"
 
 
 def _validate_projection_dict(columns: Mapping[str, Union[str, Expr]]) -> None:
