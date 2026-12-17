@@ -8899,6 +8899,18 @@ async def test_add_empty_recordbatch_iterable_async(
     assert (await table.to_arrow()).to_pylist() == [{"id": 1}]
 
 
+@pytest.mark.parametrize("on_bad_vectors", ["error", "fill"])
+def test_append_iterator_with_empty_row_batches(mem_db, on_bad_vectors):
+    table = mem_db.create_table("empty_batches", data=[{"id": 0}])
+
+    table.add(
+        iter([[], [{"id": 1}], [], [{"id": 2}], []]), on_bad_vectors=on_bad_vectors
+    )
+    table.add(iter([[], []]), on_bad_vectors=on_bad_vectors)
+
+    assert sorted(table.to_arrow()["id"].to_pylist()) == [0, 1, 2]
+
+
 def test_create_table_empty_list_with_schema(mem_db: DBConnection):
     """Test creating table with empty list data and schema
 

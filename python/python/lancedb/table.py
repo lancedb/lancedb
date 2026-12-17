@@ -1716,10 +1716,18 @@ def _typed_batches(batches: Iterator, schema: pa.Schema) -> Iterator:
     JSON values are serialized and map and blob columns take the table's types,
     which Arrow cannot infer from Python values.
     """
+    saw_empty_list = False
+    saw_data = False
     for batch in batches:
+        if isinstance(batch, list) and not batch:
+            saw_empty_list = True
+            continue
+        saw_data = True
         batch = _serialize_json_values(batch, schema)
         table = _rows_to_arrow(batch, schema)
         yield batch if table is None else table
+    if saw_empty_list and not saw_data:
+        yield schema.empty_table()
 
 
 async def _prepare_add_data(
