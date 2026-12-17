@@ -60,7 +60,7 @@ use crate::data::scannable::{PeekedScannable, Scannable, estimate_write_partitio
 use crate::database::Database;
 use crate::database::read_freshness::TableFreshness;
 use crate::docs::DocLink;
-use crate::embeddings::{EmbeddingDefinition, EmbeddingRegistry, MemoryRegistry};
+use crate::embeddings::{EmbeddingRegistry, MemoryRegistry};
 use crate::error::{Error, Result};
 use crate::function::FunctionErrorsRequest;
 use crate::index::IndexStatistics;
@@ -85,6 +85,7 @@ pub mod computed_columns;
 mod create_index;
 pub mod datafusion;
 pub(crate) mod dataset;
+mod definition;
 pub mod delete;
 pub mod delta;
 pub mod freshness;
@@ -123,6 +124,7 @@ pub use chrono::Duration;
 pub use computed_columns::{
     ComputedColumn, ComputedColumnKind, computed_column_from_field, computed_columns,
 };
+pub use definition::{ColumnDefinition, ColumnKind, TableDefinition};
 pub use delete::DeleteResult;
 pub use delta::{DeltaRef, TableDelta};
 pub use function_column_status::{
@@ -199,79 +201,6 @@ pub(crate) fn map_namespace_lance_error(err: lance::Error, table_name: &str) -> 
             message: format!("Namespace error: {}", source),
         },
         other => other.into(),
-    }
-}
-
-/// Defines the type of column
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum ColumnKind {
-    /// Columns populated by data from the user (this is the most common case)
-    Physical,
-    /// Columns populated by applying an embedding function to the input
-    Embedding(EmbeddingDefinition),
-}
-
-/// Defines a column in a table
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ColumnDefinition {
-    /// The source of the column data
-    pub kind: ColumnKind,
-}
-
-#[derive(Debug, Clone)]
-pub struct TableDefinition {
-    pub column_definitions: Vec<ColumnDefinition>,
-    pub schema: SchemaRef,
-}
-
-impl TableDefinition {
-    pub fn new(schema: SchemaRef, column_definitions: Vec<ColumnDefinition>) -> Self {
-        Self {
-            column_definitions,
-            schema,
-        }
-    }
-
-    pub fn new_from_schema(schema: SchemaRef) -> Self {
-        let column_definitions = schema
-            .fields()
-            .iter()
-            .map(|_| ColumnDefinition {
-                kind: ColumnKind::Physical,
-            })
-            .collect();
-        Self::new(schema, column_definitions)
-    }
-
-    pub fn try_from_rich_schema(schema: SchemaRef) -> Result<Self> {
-        let column_definitions = schema.metadata.get("lancedb::column_definitions");
-        if let Some(column_definitions) = column_definitions {
-            let column_definitions: Vec<ColumnDefinition> =
-                serde_json::from_str(column_definitions).map_err(|e| Error::Runtime {
-                    message: format!("Failed to deserialize column definitions: {}", e),
-                })?;
-            Ok(Self::new(schema, column_definitions))
-        } else {
-            let column_definitions = schema
-                .fields()
-                .iter()
-                .map(|_| ColumnDefinition {
-                    kind: ColumnKind::Physical,
-                })
-                .collect();
-            Ok(Self::new(schema, column_definitions))
-        }
-    }
-
-    pub fn into_rich_schema(self) -> SchemaRef {
-        // We have full control over the structure of column definitions.  This should
-        // not fail, except for a bug
-        let lancedb_metadata = serde_json::to_string(&self.column_definitions).unwrap();
-        let mut schema_with_metadata = (*self.schema).clone();
-        schema_with_metadata
-            .metadata
-            .insert("lancedb::column_definitions".to_string(), lancedb_metadata);
-        Arc::new(schema_with_metadata)
     }
 }
 
@@ -3040,7 +2969,8 @@ impl Table {
     /// if an alteration does not specify any of these fields.
     ///
     /// Local tables reject renaming source or vector columns referenced by
-    /// [`EmbeddingDefinition`] or `embedding_functions` schema metadata to
+    /// [`EmbeddingDefinition`](crate::embeddings::EmbeddingDefinition) or
+    /// `embedding_functions` schema metadata to
     /// preserve the embedding binding.
     pub async fn alter_columns(
         &self,
@@ -3087,7 +3017,8 @@ impl Table {
     /// Remove columns from the table.
     ///
     /// Local tables reject dropping source or vector columns referenced by
-    /// [`EmbeddingDefinition`] or `embedding_functions` schema metadata to
+    /// [`EmbeddingDefinition`](crate::embeddings::EmbeddingDefinition) or
+    /// `embedding_functions` schema metadata to
     /// preserve the embedding binding.
     pub async fn drop_columns(&self, columns: &[&str]) -> Result<DropColumnsResult> {
         self.inner.drop_columns(columns).await
