@@ -98,6 +98,13 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
         the endpoint with
         [allow_endpoint][lancedb.embeddings.EmbeddingFunctionRegistry.allow_endpoint].
 
+    batch_size : int, optional
+        The most texts sent in one request. Cohere accepts at most 96, which is
+        also the default.
+
+    max_concurrency : int, default 1
+        The number of requests sent at the same time.
+
     Notes
     -----
     Cohere supports following input types:
@@ -316,9 +323,15 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
             request = retry_with_exponential_backoff(
                 request, max_retries=max_retries, do_not_retry=_is_redirect_error
             )
-        embeddings = []
-        for start in range(0, len(texts), _COHERE_V2_MAX_TEXTS):
-            batch = list(texts[start : start + _COHERE_V2_MAX_TEXTS])
+        # Honor a smaller batch_size, never above the API limit per request.
+        batch_size = min(self.batch_size or _COHERE_V2_MAX_TEXTS, _COHERE_V2_MAX_TEXTS)
+        bounds = [
+            (start, min(start + batch_size, len(texts)))
+            for start in range(0, len(texts), batch_size)
+        ]
+
+        def embed_slice(start: int, stop: int) -> List[List[float]]:
+            batch = list(texts[start:stop])
             response = request(
                 texts=batch,
                 model=self.name,
@@ -337,8 +350,9 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
                     f"Cohere API v2 returned a vector with an unexpected dimension "
                     f"(expected {self.ndims()})"
                 )
-            embeddings.extend(vectors)
-        return embeddings
+            return vectors
+
+        return self._run_slices(bounds, embed_slice)
 
     @cached_property
     def _v2_client(self):
