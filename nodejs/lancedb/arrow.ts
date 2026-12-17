@@ -2750,16 +2750,15 @@ function isPlainStructField(field: Field): boolean {
 }
 
 /**
- * Only records are filled in. Any other value is left for schema inference to
- * reject, rather than being turned into a struct of nulls.
+ * Only plain records are filled in. Any other value is left for schema
+ * inference to reject, rather than being turned into a struct of nulls.
  */
 function isStructValue(value: unknown): value is Record<string, unknown> {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    !Array.isArray(value) &&
-    !ArrayBuffer.isView(value)
-  );
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
 }
 
 /**

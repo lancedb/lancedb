@@ -324,7 +324,7 @@ describe("given a connection", () => {
     expect(rows[0].meta.b).toBe("y");
   });
 
-  it("should reject non-object values for struct fields in a schema", async () => {
+  it("should reject non-record values for struct fields in a schema", async () => {
     const schema = new Schema([
       new Field("id", new Int32(), false),
       new Field(
@@ -345,6 +345,15 @@ describe("given a connection", () => {
       await expect(
         db.createTable("test", [{ id: 1, meta }], { schema }),
       ).rejects.toThrow(`Expected a struct value for field ${path} at row 0`);
+    }
+    for (const [meta, path] of [
+      [new Uint8Array([104]).buffer, "meta"],
+      [new URL("https://example.com"), "meta"],
+      [{ a: 1, inner: new Uint8Array([104]).buffer }, "meta.inner"],
+    ]) {
+      await expect(
+        db.createTable("test", [{ id: 1, meta }], { schema }),
+      ).rejects.toThrow(`Unsupported object value for field ${path} at row 0`);
     }
   });
 
