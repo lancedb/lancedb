@@ -6177,6 +6177,9 @@ mod tests {
         ));
 
         // 6. Chained lhs with `--` comment preserves exact InvalidInput error on canonicalized().
+        // 6. Chained lhs with `--` comment terminates the comment before `)` so
+        // it cannot swallow the closing parenthesis or corrupt a multiline rhs,
+        // while still clearing the canonicalization cache (Cow::Owned).
         let lhs_comment = AnyQuery::Query(
             table
                 .query()
@@ -6184,15 +6187,15 @@ mod tests {
                 .only_if("name = 'a\nb'")
                 .into_request(),
         );
-        let err = lhs_comment
-            .canonicalized()
-            .expect_err("lhs `--` swallowing `)` across multiline literal must error");
-        assert!(
-            matches!(err, Error::InvalidInput { .. }),
-            "expected InvalidInput, got: {err}"
-        );
+        let canon_lhs_comment = lhs_comment.canonicalized()?;
+        assert!(matches!(canon_lhs_comment, Cow::Owned(_)));
+        assert!(matches!(
+            &canon_lhs_comment.base().filter,
+            Some(QueryFilter::Sql(s)) if s == "(id = 1 -- comment\n) AND (name = 'a\nb')"
+        ));
 
-        // 7. Chained rhs with `--` comment clears cache and returns Cow::Owned.
+        // 7. Chained rhs with `--` comment terminates the comment before `)`,
+        // clears cache, and returns Cow::Owned.
         let rhs_comment = AnyQuery::Query(
             table
                 .query()
@@ -6204,7 +6207,7 @@ mod tests {
         assert!(matches!(canon_rhs_comment, Cow::Owned(_)));
         assert!(matches!(
             &canon_rhs_comment.base().filter,
-            Some(QueryFilter::Sql(s)) if s == "(id > 0) AND (id < 10 -- comment)"
+            Some(QueryFilter::Sql(s)) if s == "(id > 0) AND (id < 10 -- comment\n)"
         ));
 
         // 8. Chained invalid filter followed by valid filter preserves check_filter().is_err()
