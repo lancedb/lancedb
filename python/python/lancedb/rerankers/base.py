@@ -301,7 +301,13 @@ class Reranker(ABC):
     def _set_relevance_scores(table: pa.Table, scores: pa.Array) -> pa.Table:
         """Attach the current stage's score under an unambiguous column name."""
         if "_relevance_score" in table.column_names:
-            table = table.drop_columns(["_relevance_score"])
+            table = table.select(
+                [
+                    i
+                    for i, name in enumerate(table.column_names)
+                    if name != "_relevance_score"
+                ]
+            )
         return table.append_column("_relevance_score", scores)
 
     @staticmethod
