@@ -19,6 +19,7 @@ from lancedb.scannable import (
     _sample_head,
     to_scannable,
 )
+from lancedb.table import _prepare_add_data
 
 
 def test_to_arrow_recordbatch_list():
@@ -178,6 +179,29 @@ def test_dataset_reader_respects_bounded_batch_size(tmp_path):
 
     # factory can be called again (rescannable)
     assert sum(b.num_rows for b in scannable.reader()) == 40_000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["arrow", "lance"])
+async def test_binary_vector_append_keeps_dataset_scan_bounded(tmp_path, kind):
+    dimension = 1024
+    row_count = 20_000
+    values = pa.array(np.zeros(row_count * dimension, dtype=np.uint8))
+    vector = pa.FixedSizeListArray.from_arrays(values, dimension)
+    table = pa.table({"vector": vector})
+    if kind == "arrow":
+        pq.write_table(table, tmp_path / "wide.parquet")
+        dataset = ds.dataset(tmp_path, format="parquet")
+    else:
+        lance = pytest.importorskip("lance")
+        dataset = lance.write_dataset(table, str(tmp_path / "wide.lance"))
+
+    expected = _bounded_scanner_kwargs(dataset.schema)["batch_size"]
+    prepared = await _prepare_add_data(dataset, table.schema, "append", "error", None)
+    batch_sizes = [batch.num_rows for batch in prepared.reader()]
+
+    assert sum(batch_sizes) == row_count
+    assert 0 < max(batch_sizes) <= expected < row_count
 
 
 def test_dataset_reader_samples_variable_length_list_width(tmp_path):

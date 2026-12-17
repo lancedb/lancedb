@@ -205,6 +205,10 @@ class Scannable:
     rescannable: bool = True
 
 
+def _dataset_scanner_kwargs(data) -> dict:
+    return _bounded_scanner_kwargs(data.schema, _sample_head(data.head))
+
+
 @singledispatch
 def to_scannable(data) -> Scannable:
     # Fallback: try iterable protocol
@@ -244,8 +248,7 @@ def _from_table(data: pa.Table) -> Scannable:
 
 @to_scannable.register(ds.Dataset)
 def _from_dataset(data: ds.Dataset) -> Scannable:
-    sample = _sample_head(data.head)
-    scanner_kwargs = _bounded_scanner_kwargs(data.schema, sample)
+    scanner_kwargs = _dataset_scanner_kwargs(data)
     return Scannable(
         schema=data.schema,
         num_rows=data.count_rows(),
@@ -429,8 +432,7 @@ def _register_optional_converters():
 
         @to_scannable.register(lance.LanceDataset)
         def _from_lance(data: lance.LanceDataset) -> Scannable:
-            sample = _sample_head(data.head)
-            scanner_kwargs = _bounded_scanner_kwargs(data.schema, sample)
+            scanner_kwargs = _dataset_scanner_kwargs(data)
             return Scannable(
                 schema=data.schema,
                 num_rows=data.count_rows(),

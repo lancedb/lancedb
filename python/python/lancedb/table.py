@@ -41,6 +41,7 @@ from urllib.parse import urlparse
 from lancedb.scannable import (
     Scannable,
     _checked_batches,
+    _dataset_scanner_kwargs,
     _hf_batches,
     _register_optional_converters,
     _table_from_batches,
@@ -1280,10 +1281,10 @@ def _into_pyarrow_reader(
         return data.to_reader()
     elif isinstance(data, pa.RecordBatch):
         return pa.RecordBatchReader.from_batches(data.schema, [data])
-    elif _check_for_lance(data) and isinstance(data, lance.LanceDataset):
-        return data.scanner().to_reader()
-    elif isinstance(data, pa.dataset.Dataset):
-        return data.scanner().to_reader()
+    elif isinstance(data, pa.dataset.Dataset) or (
+        _check_for_lance(data) and isinstance(data, lance.LanceDataset)
+    ):
+        return data.scanner(**_dataset_scanner_kwargs(data)).to_reader()
     elif isinstance(data, pa.dataset.Scanner):
         return data.to_reader()
     elif isinstance(data, pa.RecordBatchReader):
