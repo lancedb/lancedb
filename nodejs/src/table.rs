@@ -1589,7 +1589,7 @@ impl From<lancedb::index::IndexConfig> for IndexConfig {
             index_version: value.index_version,
             index_details: value
                 .index_details
-                .and_then(|s| serde_json::from_str(&s).ok()),
+                .map(|s| serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s))),
         }
     }
 }
@@ -3308,7 +3308,7 @@ fn parse_cleanup_options(
 
 #[cfg(test)]
 mod tests {
-    use super::from_tag_hint;
+    use super::{IndexConfig, from_tag_hint};
 
     #[test]
     fn from_tag_hint_uses_escaped_javascript_string_literals() {
@@ -3320,5 +3320,35 @@ mod tests {
             from_tag_hint("branch\"name\\path", "tag\"name\\path"),
             r#"If "tag\"name\\path" is a tag, use branches.create("branch\"name\\path", { fromTag: "tag\"name\\path" }) instead of fromRef."#
         );
+    }
+
+    #[test]
+    fn index_config_index_details_falls_back_to_raw_string_on_invalid_json() {
+        let make = |details: Option<&str>| {
+            IndexConfig::from(lancedb::index::IndexConfig {
+                index_type: lancedb::index::IndexType::BTree,
+                columns: vec!["id".to_string()],
+                name: "id_idx".to_string(),
+                index_uuid: None,
+                type_url: None,
+                created_at: None,
+                num_indexed_rows: None,
+                num_unindexed_rows: None,
+                size_bytes: None,
+                num_segments: None,
+                index_version: None,
+                index_details: details.map(str::to_string),
+            })
+        };
+
+        assert_eq!(
+            make(Some(r#"{"num_partitions":4}"#)).index_details,
+            Some(serde_json::json!({"num_partitions": 4}))
+        );
+        assert_eq!(
+            make(Some("non-json-details")).index_details,
+            Some(serde_json::Value::String("non-json-details".to_string()))
+        );
+        assert_eq!(make(None).index_details, None);
     }
 }
