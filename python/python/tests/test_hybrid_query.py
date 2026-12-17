@@ -11,6 +11,7 @@ from lancedb.query import (
     AsyncVectorQuery,
     LanceHybridQueryBuilder,
     LanceQueryBuilder,
+    MatchQuery,
     _hybrid_sub_query_limit,
 )
 from lancedb.embeddings import get_registry
@@ -195,6 +196,70 @@ async def test_async_hybrid_query_preserves_row_id_request(
     assert "_rowid" in result.column_names
     assert result["_rowid"].equals(expected["_rowid"])
     assert result["text"].equals(expected["text"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "build_query",
+    [
+        pytest.param(
+            lambda table, vector, text, reranker: (
+                table.query().nearest_to_text(text).rerank(reranker).nearest_to(vector)
+            ),
+            id="rerank-on-fts-before-nearest-to",
+        ),
+        pytest.param(
+            lambda table, vector, text, reranker: (
+                table.vector_search(vector)
+                .rerank(reranker, query_string=text)
+                .nearest_to_text(text)
+            ),
+            id="rerank-on-vector-before-nearest-to-text-str",
+        ),
+        pytest.param(
+            lambda table, vector, text, reranker: (
+                table.vector_search(vector)
+                .rerank(reranker, query_string=text)
+                .nearest_to_text(MatchQuery(text, "text"))
+            ),
+            id="rerank-on-vector-before-nearest-to-text-fts-query",
+        ),
+    ],
+)
+async def test_async_hybrid_query_preserves_reranker(table: AsyncTable, build_query):
+    vector = [0.0, 0.4]
+    text = "dog"
+    reranker = LinearCombinationReranker(weight=0.9, return_score="all")
+
+    expected = await (
+        table.query()
+        .nearest_to(vector)
+        .nearest_to_text(text)
+        .rerank(reranker)
+        .limit(2)
+        .to_arrow()
+    )
+    query = build_query(table, vector, text, reranker).limit(2)
+    assert query._reranker is reranker
+
+    result = await query.to_arrow()
+    assert result.column_names == expected.column_names
+    assert "_distance" in result.column_names
+    assert "_score" in result.column_names
+    assert result.equals(expected)
+
+
+@pytest.mark.asyncio
+async def test_async_hybrid_query_defaults_to_rrf_when_reranker_cleared(
+    table: AsyncTable,
+):
+    q_from_fts = (
+        table.query().nearest_to_text("dog").rerank(None).nearest_to([0.0, 0.4])
+    )
+    assert isinstance(q_from_fts._reranker, RRFReranker)
+
+    q_from_vec = table.vector_search([0.0, 0.4]).rerank(None).nearest_to_text("dog")
+    assert isinstance(q_from_vec._reranker, RRFReranker)
 
 
 def test_hybrid_rerank_return_score_all_omits_unrequested_rowid(sync_table: Table):
