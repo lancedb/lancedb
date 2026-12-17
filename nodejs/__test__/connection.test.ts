@@ -324,6 +324,30 @@ describe("given a connection", () => {
     expect(rows[0].meta.b).toBe("y");
   });
 
+  it("should reject non-object values for struct fields in a schema", async () => {
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field(
+        "meta",
+        new Struct([
+          new Field("a", new Int32(), true),
+          new Field("inner", new Struct([new Field("b", new Int32(), true)])),
+        ]),
+        true,
+      ),
+    ]);
+    for (const [meta, path] of [
+      [[], "meta"],
+      [new Int32Array(0), "meta"],
+      [5, "meta"],
+      [{ a: 1, inner: [] }, "meta.inner"],
+    ]) {
+      await expect(
+        db.createTable("test", [{ id: 1, meta }], { schema }),
+      ).rejects.toThrow(`Expected a struct value for field ${path} at row 0`);
+    }
+  });
+
   it("should respect limit and page token when listing tables", async () => {
     const db = await connect(tmpDir.name);
 

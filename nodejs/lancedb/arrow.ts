@@ -2719,19 +2719,12 @@ export function ensureNestedFieldsExist(
 
     for (const field of schema.fields) {
       if (field.name in row) {
-        if (
-          isPlainStructField(field) &&
-          row[field.name] !== null &&
-          row[field.name] !== undefined
-        ) {
+        const value = row[field.name];
+        if (isPlainStructField(field) && isStructValue(value)) {
           // Handle nested struct
-          const nestedValue = row[field.name] as Record<string, unknown>;
-          completeRow[field.name] = ensureStructFieldsExist(
-            nestedValue,
-            field.type,
-          );
+          completeRow[field.name] = ensureStructFieldsExist(value, field.type);
         } else {
-          // Non-struct field or null struct value
+          // Non-struct field, or a struct value that is not a record
           completeRow[field.name] = row[field.name];
         }
       } else {
@@ -2757,6 +2750,19 @@ function isPlainStructField(field: Field): boolean {
 }
 
 /**
+ * Only records are filled in. Any other value is left for schema inference to
+ * reject, rather than being turned into a struct of nulls.
+ */
+function isStructValue(value: unknown): value is Record<string, unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    !ArrayBuffer.isView(value)
+  );
+}
+
+/**
  * Recursively ensures that all fields in a struct type exist in the data,
  * filling missing fields with null values.
  */
@@ -2768,18 +2774,15 @@ function ensureStructFieldsExist(
 
   for (const childField of structType.children) {
     if (childField.name in data) {
-      if (
-        isPlainStructField(childField) &&
-        data[childField.name] !== null &&
-        data[childField.name] !== undefined
-      ) {
+      const value = data[childField.name];
+      if (isPlainStructField(childField) && isStructValue(value)) {
         // Recursively handle nested struct
         completeStruct[childField.name] = ensureStructFieldsExist(
-          data[childField.name] as Record<string, unknown>,
+          value,
           childField.type,
         );
       } else {
-        // Non-struct field or null struct value
+        // Non-struct field, or a struct value that is not a record
         completeStruct[childField.name] = data[childField.name];
       }
     } else {
