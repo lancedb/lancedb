@@ -2198,7 +2198,7 @@ def connect_namespace_async(
     >>> db = lancedb.connect_namespace_async("dir", {"root": "/path/to/db"})
     >>> # Use async methods on the connection
     >>> async def use_db():
-    ...     tables = await db.table_names()
+    ...     tables = [name async for name in db.list_tables()]
     ...     table = await db.create_table("my_table", schema=schema)
     """
     if _supports_native_namespace(namespace_client_impl):
