@@ -22,7 +22,7 @@ use futures::{Stream, StreamExt, TryStreamExt};
 use lance_datagen::{BatchCount, BatchGeneratorBuilder, RowCount};
 
 #[cfg(feature = "polars")]
-use {crate::polars_arrow_convertors, polars::frame::ArrowChunk, polars::prelude::DataFrame};
+use {crate::polars_arrow_convertors, polars::prelude::DataFrame};
 
 use crate::{Error, error::Result};
 
@@ -155,7 +155,7 @@ impl LanceDbDatagenExt for BatchGeneratorBuilder {
 #[cfg(feature = "polars")]
 /// An iterator of record batches formed from a Polars DataFrame.
 pub struct PolarsDataFrameRecordBatchReader {
-    chunks: std::vec::IntoIter<ArrowChunk>,
+    chunks: std::vec::IntoIter<Vec<Box<dyn polars_arrow::array::Array>>>,
     arrow_schema: Arc<arrow_schema::Schema>,
 }
 
@@ -167,11 +167,12 @@ impl PolarsDataFrameRecordBatchReader {
     pub fn new(mut df: DataFrame) -> Result<Self> {
         df.align_chunks();
         let arrow_schema =
-            polars_arrow_convertors::convert_polars_df_schema_to_arrow_rb_schema(df.schema())?;
+            polars_arrow_convertors::convert_polars_df_fields_to_arrow_rb_schema(&df.fields())?;
         Ok(Self {
             chunks: df
-                .iter_chunks(polars_arrow_convertors::POLARS_ARROW_FLAVOR)
-                .collect::<Vec<ArrowChunk>>()
+                .iter_chunks(polars_arrow_convertors::POLARS_COMPAT_LEVEL, false)
+                .map(|chunk| chunk.into_arrays())
+                .collect::<Vec<_>>()
                 .into_iter(),
             arrow_schema,
         })
@@ -186,7 +187,6 @@ impl Iterator for PolarsDataFrameRecordBatchReader {
         self.chunks.next().map(|chunk| {
             let columns: std::result::Result<Vec<arrow_array::ArrayRef>, arrow_schema::ArrowError> =
                 chunk
-                    .into_arrays()
                     .into_iter()
                     .zip(self.arrow_schema.fields.iter())
                     .map(|(polars_array, arrow_field)| {
@@ -221,7 +221,7 @@ impl IntoPolars for SendableRecordBatchStream {
     async fn into_polars(mut self) -> Result<DataFrame> {
         let polars_schema =
             polars_arrow_convertors::convert_arrow_rb_schema_to_polars_df_schema(&self.schema())?;
-        let mut acc_df: DataFrame = DataFrame::from(&polars_schema);
+        let mut acc_df = DataFrame::empty_with_schema(&polars_schema);
         while let Some(record_batch) = self.next().await {
             let new_df = polars_arrow_convertors::convert_arrow_rb_to_polars_df(
                 &record_batch?,
@@ -722,18 +722,11 @@ mod serde_tests {
 mod tests {
     use super::SendableRecordBatchStream;
     use crate::arrow::{IntoPolars, PolarsDataFrameRecordBatchReader, SimpleRecordBatchStream};
-    use polars::prelude::{DataFrame, NamedFrom, Series};
+    use polars::df;
 
     fn get_record_batch_reader_from_polars() -> Box<dyn arrow_array::RecordBatchReader + Send> {
-        let mut string_series = Series::new("string", &["ab"]);
-        let mut int_series = Series::new("int", &[1]);
-        let mut float_series = Series::new("float", &[1.0]);
-        let df1 = DataFrame::new(vec![string_series, int_series, float_series]).unwrap();
-
-        string_series = Series::new("string", &["bc"]);
-        int_series = Series::new("int", &[2]);
-        float_series = Series::new("float", &[2.0]);
-        let df2 = DataFrame::new(vec![string_series, int_series, float_series]).unwrap();
+        let df1 = df!("string" => &["ab"], "int" => &[1], "float" => &[1.0]).unwrap();
+        let df2 = df!("string" => &["bc"], "int" => &[2], "float" => &[2.0]).unwrap();
 
         Box::new(PolarsDataFrameRecordBatchReader::new(df1.vstack(&df2).unwrap()).unwrap())
     }
@@ -782,14 +775,14 @@ mod tests {
         let df = stream.into_polars().await.unwrap();
 
         // Test number of chunks and rows
-        assert_eq!(df.n_chunks(), 2);
+        assert_eq!(df.first_col_n_chunks(), 2);
         assert_eq!(df.height(), 2);
 
         // Test schema conversion
         assert_eq!(
-            df.schema()
+            df.fields()
                 .into_iter()
-                .map(|(name, datatype)| (name.to_string(), datatype))
+                .map(|field| (field.name.to_string(), field.dtype))
                 .collect::<Vec<_>>(),
             vec![
                 ("string".to_string(), polars::prelude::DataType::String),
