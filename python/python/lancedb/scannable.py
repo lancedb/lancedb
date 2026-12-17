@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import singledispatch
 import sys
-from typing import Callable, Iterable, Iterator, Optional
+from typing import Callable, Iterable, Iterator, Optional, Union
 from lancedb.arrow import to_arrow
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -110,6 +110,16 @@ def _resolve_null_types(schema: pa.Schema, target_schema: pa.Schema) -> pa.Schem
     )
 
 
+def _is_list_like(data_type: pa.DataType) -> bool:
+    return (
+        pa.types.is_list(data_type)
+        or pa.types.is_large_list(data_type)
+        or pa.types.is_fixed_size_list(data_type)
+        or pa.types.is_list_view(data_type)
+        or pa.types.is_large_list_view(data_type)
+    )
+
+
 def _added_child(
     data_type: pa.DataType, stream_type: pa.DataType, path: str
 ) -> Optional[str]:
@@ -124,14 +134,12 @@ def _added_child(
                 return found
         return None
     if pa.types.is_map(data_type) and pa.types.is_map(stream_type):
-        return _added_child(data_type.item_type, stream_type.item_type, path)
-    for is_list in (
-        pa.types.is_list,
-        pa.types.is_large_list,
-        pa.types.is_fixed_size_list,
-    ):
-        if is_list(data_type) and is_list(stream_type):
-            return _added_child(data_type.value_type, stream_type.value_type, path)
+        return _added_child(
+            data_type.key_type, stream_type.key_type, path
+        ) or _added_child(data_type.item_type, stream_type.item_type, path)
+    # A later batch may use another list kind, its values are cast to the stream's.
+    if _is_list_like(data_type) and _is_list_like(stream_type):
+        return _added_child(data_type.value_type, stream_type.value_type, path)
     return None
 
 
@@ -150,6 +158,115 @@ def _check_no_added_children(schema: pa.Schema, stream_schema: pa.Schema) -> Non
                 f"Input iterator yielded a batch with field '{path}' that is "
                 "not in the first batch"
             )
+
+
+def _has_list_view(data_type: pa.DataType) -> bool:
+    if pa.types.is_list_view(data_type) or pa.types.is_large_list_view(data_type):
+        return True
+    if pa.types.is_struct(data_type):
+        return any(_has_list_view(field.type) for field in data_type)
+    if pa.types.is_map(data_type):
+        return _has_list_view(data_type.key_type) or _has_list_view(data_type.item_type)
+    if _is_list_like(data_type):
+        return _has_list_view(data_type.value_type)
+    return False
+
+
+def _type_without_list_views(data_type: pa.DataType) -> pa.DataType:
+    if not _has_list_view(data_type):
+        return data_type
+    if pa.types.is_struct(data_type):
+        return pa.struct(
+            [
+                field.with_type(_type_without_list_views(field.type))
+                for field in data_type
+            ]
+        )
+    if pa.types.is_map(data_type):
+        return pa.map_(
+            data_type.key_field.with_type(_type_without_list_views(data_type.key_type)),
+            data_type.item_field.with_type(
+                _type_without_list_views(data_type.item_type)
+            ),
+        )
+    value_field = data_type.value_field.with_type(
+        _type_without_list_views(data_type.value_type)
+    )
+    if pa.types.is_fixed_size_list(data_type):
+        return pa.list_(value_field, data_type.list_size)
+    if pa.types.is_large_list(data_type) or pa.types.is_large_list_view(data_type):
+        return pa.large_list(value_field)
+    return pa.list_(value_field)
+
+
+def _array_without_list_views(array: pa.Array) -> pa.Array:
+    """Rebuild list view arrays as list arrays, keeping every value.
+
+    PyArrow's cast from a list view to a list can lose the contents of the rows.
+    """
+    data_type = array.type
+    if not _has_list_view(data_type):
+        return array
+    target = _type_without_list_views(data_type)
+    mask = array.is_null() if array.null_count else None
+    if pa.types.is_list_view(data_type) or pa.types.is_large_list_view(data_type):
+        # flatten() skips the values behind null rows and applies the slice.
+        values = _array_without_list_views(array.flatten())
+        lengths = pc.fill_null(pc.list_value_length(array), 0).cast(pa.int64())
+        offsets = pa.concat_arrays(
+            [pa.array([0], pa.int64()), pc.cumulative_sum(lengths)]
+        )
+        if pa.types.is_list_view(data_type):
+            offsets = offsets.cast(pa.int32())
+            return pa.ListArray.from_arrays(offsets, values, type=target, mask=mask)
+        return pa.LargeListArray.from_arrays(offsets, values, type=target, mask=mask)
+    if pa.types.is_struct(data_type):
+        children = [
+            _array_without_list_views(array.field(i))
+            for i in range(array.type.num_fields)
+        ]
+        return pa.StructArray.from_arrays(children, fields=list(target), mask=mask)
+    if pa.types.is_fixed_size_list(data_type):
+        size = data_type.list_size
+        values = array.values.slice(array.offset * size, len(array) * size)
+        return pa.FixedSizeListArray.from_arrays(
+            _array_without_list_views(values), type=target, mask=mask
+        )
+    # Offsets start at the slice, so they are rebased onto the sliced values.
+    first = array.offsets[0].as_py()
+    offsets = pc.subtract(array.offsets, first)
+    count = array.offsets[-1].as_py() - first
+    if pa.types.is_map(data_type):
+        return pa.MapArray.from_arrays(
+            offsets,
+            _array_without_list_views(array.keys.slice(first, count)),
+            _array_without_list_views(array.items.slice(first, count)),
+            type=target,
+            mask=mask,
+        )
+    values = _array_without_list_views(array.values.slice(first, count))
+    if pa.types.is_large_list(data_type):
+        return pa.LargeListArray.from_arrays(offsets, values, type=target, mask=mask)
+    return pa.ListArray.from_arrays(offsets, values, type=target, mask=mask)
+
+
+def _schema_without_list_views(schema: pa.Schema) -> pa.Schema:
+    return pa.schema(
+        [field.with_type(_type_without_list_views(field.type)) for field in schema],
+        metadata=schema.metadata,
+    )
+
+
+def _without_list_views(data: Union[pa.RecordBatch, pa.Table]):
+    """Rebuild the list view columns of a batch or table as list columns."""
+    if not any(_has_list_view(field.type) for field in data.schema):
+        return data
+    schema = _schema_without_list_views(data.schema)
+    if isinstance(data, pa.Table):
+        batches = [_without_list_views(batch) for batch in data.to_batches()]
+        return pa.Table.from_batches(batches, schema=schema)
+    columns = [_array_without_list_views(column) for column in data.columns]
+    return pa.RecordBatch.from_arrays(columns, schema=schema)
 
 
 def _checked_batches(
@@ -435,6 +552,7 @@ def _from_iterable(
             _validate_batch_extensions(batch.schema, schema, target_schema)
             if resolved_nulls:
                 _check_no_added_children(batch.schema, schema)
+                batch = _without_list_views(batch)
             if batch.schema != schema:
                 try:
                     batch = batch.cast(schema)

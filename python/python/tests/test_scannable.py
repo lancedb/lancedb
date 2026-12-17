@@ -17,6 +17,7 @@ from lancedb.scannable import (
     _bounded_scanner_kwargs,
     _estimate_bytes_per_row,
     _sample_head,
+    _without_list_views,
     to_scannable,
 )
 
@@ -458,3 +459,50 @@ async def test_columnar_dict_async_table_operations(mem_db_async):
     iter_table = await mem_db_async.create_table("col_iter_async", data=iter(batches))
     assert (await iter_table.schema()).field("vector").type == pa.list_(pa.float32(), 2)
     assert (await iter_table.to_arrow()).sort_by("id")["id"].to_pylist() == [6, 7]
+
+
+@pytest.mark.parametrize("view", [pa.list_view, pa.large_list_view])
+def test_without_list_views_keeps_values_at_any_depth(view):
+    plain = pa.list_ if view is pa.list_view else pa.large_list
+    rows = [[1, 2], None, [], [3]]
+    ints = pa.array(rows, type=view(pa.int64()))
+    batch = pa.record_batch(
+        {
+            "ints": ints,
+            "nested": pa.array(
+                [[[1], [2, 3]], [], None, [[4]]], type=plain(view(pa.int64()))
+            ),
+            "struct": pa.StructArray.from_arrays(
+                [ints, pa.array([1, 2, 3, 4])], names=["items", "n"]
+            ),
+            "map": pa.MapArray.from_arrays(
+                pa.array([0, 1, 1, 2, 2], pa.int32()),
+                pa.array(["a", "b"]),
+                pa.array([[5, 6], None], type=view(pa.int64())),
+            ),
+            "fixed": pa.FixedSizeListArray.from_arrays(
+                pa.array(
+                    [[1], [2], [3], [4], None, [], [5], [6]], type=view(pa.int64())
+                ),
+                2,
+            ),
+        }
+    )
+
+    # Slices and sparse views are rebuilt too.
+    batch = batch.slice(1, 3)
+    result = _without_list_views(batch)
+
+    assert result.to_pylist() == batch.to_pylist()
+    assert result.schema.field("ints").type == plain(pa.int64())
+    assert result.schema.field("nested").type == plain(plain(pa.int64()))
+    assert result.schema.field("struct").type == pa.struct(
+        [("items", plain(pa.int64())), ("n", pa.int64())]
+    )
+    assert result.schema.field("map").type == pa.map_(pa.string(), plain(pa.int64()))
+    assert result.schema.field("fixed").type == pa.list_(plain(pa.int64()), 2)
+    assert _without_list_views(pa.Table.from_batches([batch])).to_pylist() == (
+        batch.to_pylist()
+    )
+    plain_batch = pa.record_batch({"x": [1, 2]})
+    assert _without_list_views(plain_batch) is plain_batch

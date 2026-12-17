@@ -947,6 +947,79 @@ def test_iterator_null_struct_child_rejects_later_children(mem_db: DBConnection)
             mem_db.create_table(f"created_{i}", iter([[row], [second]]), schema=schema)
 
 
+@pytest.mark.parametrize("operation", ["add", "create"])
+def test_iterator_rejects_child_growth_under_another_list_kind(
+    mem_db: DBConnection, operation
+):
+    a = pa.struct([("a", pa.string())])
+    ab = pa.struct([("a", pa.string()), ("b", pa.int64())])
+    schema = pa.schema([("note", pa.string()), ("items", pa.list_(a))])
+    first = pa.record_batch(
+        {"note": [None], "items": pa.array([[{"a": "seed"}]], type=pa.list_(a))}
+    )
+    second = pa.record_batch(
+        {
+            "note": ["hi"],
+            "items": pa.array([[{"a": "x", "b": 2}]], type=pa.large_list(ab)),
+        }
+    )
+    with pytest.raises((ValueError, RuntimeError), match="not in the first batch"):
+        if operation == "add":
+            table = mem_db.create_table("t", schema=schema)
+            table.add(iter([first, second]))
+        else:
+            mem_db.create_table("t", iter([first, second]), schema=schema)
+    if operation == "add":
+        assert table.count_rows() == 0
+
+
+@pytest.mark.parametrize("operation", ["add", "create"])
+def test_iterator_rejects_child_growth_in_a_map_key(mem_db: DBConnection, operation):
+    a = pa.struct([("a", pa.string())])
+    ab = pa.struct([("a", pa.string()), ("b", pa.int64())])
+    schema = pa.schema([("note", pa.string()), ("items", pa.map_(a, pa.int64()))])
+    first = pa.record_batch(
+        {
+            "note": [None],
+            "items": pa.array([[({"a": "seed"}, 1)]], type=pa.map_(a, pa.int64())),
+        }
+    )
+    second = pa.record_batch(
+        {
+            "note": ["hi"],
+            "items": pa.array(
+                [[({"a": "x", "b": 2}, 2)]], type=pa.map_(ab, pa.int64())
+            ),
+        }
+    )
+    with pytest.raises((ValueError, RuntimeError), match="not in the first batch"):
+        if operation == "add":
+            table = mem_db.create_table("t", schema=schema)
+            table.add(iter([first, second]))
+        else:
+            mem_db.create_table("t", iter([first, second]), schema=schema)
+    if operation == "add":
+        assert table.count_rows() == 0
+
+
+@pytest.mark.parametrize("operation", ["add", "create"])
+@pytest.mark.parametrize("view", [pa.list_view, pa.large_list_view])
+def test_iterator_keeps_list_view_values(mem_db: DBConnection, operation, view):
+    schema = pa.schema([("note", pa.string()), ("items", pa.list_(pa.int64()))])
+    first = pa.record_batch(
+        {"note": [None], "items": pa.array([[1]], type=pa.list_(pa.int64()))}
+    )
+    second = pa.record_batch(
+        {"note": ["hi"], "items": pa.array([[2, 3]], type=view(pa.int64()))}
+    )
+    if operation == "add":
+        table = mem_db.create_table("t", schema=schema)
+        table.add(iter([first, second]))
+    else:
+        table = mem_db.create_table("t", iter([first, second]), schema=schema)
+    assert table.to_arrow()["items"].to_pylist() == [[1], [2, 3]]
+
+
 @pytest.mark.parametrize("batches", [1, 2])
 def test_merge_insert_null_struct_child_keeps_omitted_children(
     mem_db: DBConnection, batches

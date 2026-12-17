@@ -47,6 +47,7 @@ from lancedb.scannable import (
     _resolve_null_types,
     _table_from_batches,
     _to_scannable_for_append,
+    _without_list_views,
     to_scannable,
 )
 
@@ -1670,6 +1671,7 @@ def _iterator_to_reader(
         try:
             if resolved_nulls:
                 _check_no_added_children(table.schema, schema)
+                table = _without_list_views(table)
             if overwrite_schema is not None and not table.schema.equals(
                 schema, check_metadata=True
             ):
