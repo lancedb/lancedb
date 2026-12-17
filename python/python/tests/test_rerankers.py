@@ -2605,6 +2605,38 @@ async def test_async_vector_query_rerank_preserves_query_and_validation_is_atomi
     assert "_relevance_score" not in plain_missing.column_names
 
 
+@pytest.mark.asyncio
+async def test_async_vector_query_rerank_none_clears_reranker_without_query_string(
+    tmp_path,
+):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table(
+        "docs",
+        [{"id": 1, "vector": [0.0, 1.0]}, {"id": 2, "vector": [1.0, 0.0]}],
+    )
+
+    # Disabling reranking with reranker=None must not require query_string.
+    plain = await table.vector_search([0.0, 1.0]).rerank(None).to_arrow()
+    assert "_relevance_score" not in plain.column_names
+    assert plain.column("id").to_pylist() == [1, 2]
+
+    # Calling rerank(None) after configuring a reranker disables reranking cleanly.
+    recorder = _RecordingVectorReranker()
+    cleared = (
+        await table.vector_search([0.0, 1.0])
+        .rerank(recorder, query_string="hello")
+        .rerank(None)
+        .to_arrow()
+    )
+    assert recorder.seen_queries == []
+    assert "_relevance_score" not in cleared.column_names
+    assert cleared.column("id").to_pylist() == [1, 2]
+
+    # Non-string query_string is still rejected even when reranker=None.
+    with pytest.raises(ValueError, match="string queries"):
+        table.vector_search([0.0, 1.0]).rerank(None, query_string=123)  # type: ignore[arg-type]
+
+
 def test_sync_vector_query_rerank_validation_is_atomic(tmp_path):
     db = lancedb.connect(tmp_path)
     table = db.create_table(
