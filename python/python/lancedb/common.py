@@ -11,6 +11,7 @@ import pyarrow as pa
 import pyarrow.dataset
 
 from .dependencies import _check_for_pandas, pandas as pd
+from .scannable import _duckdb_relation_to_arrow, _is_duckdb_relation
 
 COLUMNAR_ARRAY = Union[np.ndarray, pa.Array, pa.ChunkedArray]
 COLUMNAR_MAPPING = Mapping[str, COLUMNAR_ARRAY]
@@ -113,6 +114,8 @@ def data_to_reader(
         and data.__class__.__name__ == "DataFrame"
     ):
         return data.to_arrow().to_reader()
+    elif _is_duckdb_relation(data):
+        return _duckdb_relation_to_arrow(data).to_reader()
     # for other iterables, assume they are of type Iterable[RecordBatch]
     elif isinstance(data, Iterable):
         if schema is not None:
@@ -126,7 +129,7 @@ def data_to_reader(
         raise TypeError(
             f"Unknown data type {type(data)}. "
             "Supported types: list of dicts, pandas DataFrame, polars DataFrame, "
-            "pyarrow Table/RecordBatch, or Pydantic models. "
+            "DuckDB relation, pyarrow Table/RecordBatch, or Pydantic models. "
             "See https://docs.lancedb.com/tables/ for examples."
         )
 
