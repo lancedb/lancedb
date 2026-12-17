@@ -45,7 +45,11 @@ import {
   toNativeBlobDescriptor,
 } from "./blob";
 import { getRegistry } from "./embedding/registry";
-import { bindErrorTranslator } from "./errors";
+import {
+  bindErrorTranslator,
+  installLanceErrorTranslation,
+  originalNative,
+} from "./errors";
 import {
   type FunctionErrorRowsOptions,
   type FunctionFailedRow,
@@ -123,43 +127,84 @@ function exposeOwnAccessors<T extends object>(instance: T, keys: string[]): T {
 }
 
 // `Tags` is a native napi-rs class returned directly from `Table.tags()`.
+// Patch its prototype once per process (guarding against repeated SDK loads
+// such as dual ESM/CJS or `jest.isolateModules`) and re-install error
+// translation so each load wraps the single patched function instead of
+// stacking wrappers across loads.
+const TAGS_PATCHED = Symbol.for("lancedb.tagsPatched");
+
+function patchTagsMethod<F extends (...args: never[]) => unknown>(
+  current: F,
+  wrap: (nativeFn: F) => F,
+): F | undefined {
+  const raw = originalNative(current);
+  if ((raw as unknown as Record<symbol, boolean>)[TAGS_PATCHED]) {
+    return undefined;
+  }
+  const patched = wrap(raw);
+  Object.defineProperty(patched, "name", { value: raw.name });
+  Object.defineProperty(patched, TAGS_PATCHED, { value: true });
+  return patched;
+}
+
+let patchedTags = false;
+
 // Post-process `list()` results so each `TagContents` instance carries
 // `version` and `manifestSize` as own enumerable properties.
-const nativeTagsList = Tags.prototype.list;
-Tags.prototype.list = async function (
-  this: Tags,
-): Promise<Record<string, TagContents>> {
-  const tags = await nativeTagsList.call(this);
-  for (const contents of Object.values(tags)) {
-    exposeOwnAccessors(contents, ["version", "manifestSize"]);
-  }
-  return tags;
-};
+const patchedTagsList = patchTagsMethod(
+  Tags.prototype.list,
+  (nativeTagsList) =>
+    async function (this: Tags): Promise<Record<string, TagContents>> {
+      const tags = await nativeTagsList.call(this);
+      for (const contents of Object.values(tags)) {
+        exposeOwnAccessors(contents, ["version", "manifestSize"]);
+      }
+      return tags;
+    },
+);
+if (patchedTagsList !== undefined) {
+  Tags.prototype.list = patchedTagsList;
+  patchedTags = true;
+}
 
 // Validate tag versions before N-API can silently truncate or wrap them.
-const nativeTagsCreate = Tags.prototype.create;
-Tags.prototype.create = async function (
-  this: Tags,
-  tag: string,
-  version?: number | null,
-): Promise<void> {
-  // An omitted or null version tags the version this handle currently
-  // shows; only a provided version needs validation.
-  if (version !== undefined && version !== null) {
-    validateNonNegativeInteger(version, "version");
-  }
-  return nativeTagsCreate.call(this, tag, version);
-};
+const patchedTagsCreate = patchTagsMethod(
+  Tags.prototype.create,
+  (nativeTagsCreate) =>
+    async function (
+      this: Tags,
+      tag: string,
+      version?: number | null,
+    ): Promise<void> {
+      // An omitted or null version tags the version this handle currently
+      // shows; only a provided version needs validation.
+      if (version !== undefined && version !== null) {
+        validateNonNegativeInteger(version, "version");
+      }
+      return nativeTagsCreate.call(this, tag, version);
+    },
+);
+if (patchedTagsCreate !== undefined) {
+  Tags.prototype.create = patchedTagsCreate;
+  patchedTags = true;
+}
 
-const nativeTagsUpdate = Tags.prototype.update;
-Tags.prototype.update = async function (
-  this: Tags,
-  tag: string,
-  version: number,
-): Promise<void> {
-  validateNonNegativeInteger(version, "version");
-  return nativeTagsUpdate.call(this, tag, version);
-};
+const patchedTagsUpdate = patchTagsMethod(
+  Tags.prototype.update,
+  (nativeTagsUpdate) =>
+    async function (this: Tags, tag: string, version: number): Promise<void> {
+      validateNonNegativeInteger(version, "version");
+      return nativeTagsUpdate.call(this, tag, version);
+    },
+);
+if (patchedTagsUpdate !== undefined) {
+  Tags.prototype.update = patchedTagsUpdate;
+  patchedTags = true;
+}
+
+if (patchedTags) {
+  installLanceErrorTranslation({ Tags });
+}
 
 /**
  * Validates `numBuckets` for a bucket RTE write spec before it crosses
@@ -2675,7 +2720,7 @@ export class LocalTable extends Table {
   }
 
   async tags(): Promise<Tags> {
-    return await this.inner.tags();
+    return bindErrorTranslator(await this.inner.tags());
   }
 
   async branches(): Promise<Branches> {
@@ -3047,7 +3092,7 @@ export class TableDelta {
    * @hidden
    */
   constructor(inner: NativeTableDelta) {
-    this.#inner = inner;
+    this.#inner = bindErrorTranslator(inner);
   }
 
   /** The exclusive start version, as an exact u64 bigint. */
@@ -3228,7 +3273,7 @@ class TableDeltaReaderImpl implements TableDeltaReader {
       }
     }
     try {
-      return await this.#setup;
+      return bindErrorTranslator(await this.#setup);
     } catch (error) {
       return this.#fail(error);
     }

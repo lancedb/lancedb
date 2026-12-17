@@ -47,7 +47,7 @@ import { RRFReranker, Reranker } from "./rerankers";
 export async function* RecordBatchIterator(
   promisedInner: Promise<NativeBatchIterator>,
 ) {
-  const inner = await promisedInner;
+  const inner = bindErrorTranslator(await promisedInner);
 
   if (inner === undefined) {
     throw new Error("Invalid iterator state");
@@ -711,7 +711,7 @@ export class QueryBase<
       for (const call of calls) call(inner);
       return inner;
     }
-    return this.inner;
+    return bindErrorTranslator(await this.inner);
   }
 
   /**

@@ -8,6 +8,7 @@ import {
   tableFromIPC,
 } from "./arrow";
 import { parseEmbeddingMetadata } from "./embedding/registry";
+import { bindErrorTranslator } from "./errors";
 import { MergeResult, NativeMergeInsertBuilder } from "./native";
 
 /** A builder used to create and run a merge insert operation */
@@ -22,7 +23,7 @@ export class MergeInsertBuilder {
     schema: Schema | Promise<Schema> | undefined,
     schemaBytes?: Promise<Buffer>,
   ) {
-    this.#native = native;
+    this.#native = bindErrorTranslator(native);
     this.#schema = schema;
     this.#schemaBytes = schemaBytes;
     if (schema instanceof Promise) {
