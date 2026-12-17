@@ -30,6 +30,7 @@ import {
   convertToTable,
   tableFromIPC as currentTableFromIPC,
   dataTypeToJson,
+  extractVectorBuffer,
   fromBufferToRecordBatch,
   fromDataToBuffer,
   fromRecordBatchToBuffer,
@@ -227,6 +228,45 @@ it("classifies single and multi-vector inputs including promised vectors", () =>
   expect(isIntoVector(foreignPromise)).toBe(true);
   expect(isMultiVector([foreignPromise, [3, 4]])).toBe(true);
   expect(isIntoVector([foreignPromise, [3, 4]])).toBe(false);
+
+  const foreignF32 = vm.runInNewContext("new Float32Array([1, 2])");
+  const foreignF64 = vm.runInNewContext("new Float64Array([1.5, 2.5])");
+  const foreignU8 = vm.runInNewContext("new Uint8Array([1, 2])");
+  expect(isIntoVector(foreignF32)).toBe(true);
+  expect(isIntoVector(foreignF64)).toBe(true);
+  expect(isIntoVector(foreignU8)).toBe(true);
+  expect(isMultiVector([foreignF32, foreignF32])).toBe(true);
+  expect(isIntoVector([foreignF32, foreignF32])).toBe(false);
+  expect(isIntoVector({ [Symbol.toStringTag]: "Float32Array" })).toBe(false);
+
+  expect(extractVectorBuffer(foreignF32)).toBeNull();
+  const extractedF64 = extractVectorBuffer(foreignF64);
+  expect(extractedF64?.dtype).toBe("float64");
+  expect(extractedF64?.data).toBeInstanceOf(Uint8Array);
+  expect(
+    new Float64Array(
+      extractedF64!.data.buffer,
+      extractedF64!.data.byteOffset,
+      extractedF64!.data.byteLength / 8,
+    ),
+  ).toEqual(new Float64Array([1.5, 2.5]));
+
+  const extractedU8 = extractVectorBuffer(foreignU8);
+  expect(extractedU8?.dtype).toBe("uint8");
+  expect(extractedU8?.data).toBeInstanceOf(Uint8Array);
+  expect(Array.from(extractedU8!.data)).toEqual([1, 2]);
+
+  if (
+    typeof (globalThis as Record<string, unknown>).Float16Array === "function"
+  ) {
+    const foreignF16 = vm.runInNewContext("new Float16Array([1.0, 2.0])");
+    expect(isIntoVector(foreignF16)).toBe(true);
+    expect(isMultiVector([foreignF16, foreignF16])).toBe(true);
+    const extractedF16 = extractVectorBuffer(foreignF16);
+    expect(extractedF16?.dtype).toBe("float16");
+    expect(extractedF16?.data).toBeInstanceOf(Uint8Array);
+    expect(extractedF16?.data.byteLength).toBe(4);
+  }
 });
 
 // biome-ignore lint/suspicious/noExplicitAny: skip

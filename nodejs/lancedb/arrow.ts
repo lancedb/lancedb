@@ -164,19 +164,17 @@ export function isMultiVector(value: unknown): value is MultiVector {
   return Array.isArray(value) && isIntoVector(value[0]);
 }
 
-// Float16Array is not in TypeScript's standard lib yet; access dynamically
-type Float16ArrayCtor = new (
-  ...args: unknown[]
-) => { buffer: ArrayBuffer; byteOffset: number; byteLength: number };
-const float16ArrayCtor = (globalThis as unknown as Record<string, unknown>)
-  .Float16Array as Float16ArrayCtor | undefined;
+function typedArrayTag(value: unknown): string | undefined {
+  return TYPED_ARRAY_TAG.call(value) as string | undefined;
+}
 
 export function isIntoVector(value: unknown): value is IntoVector {
+  const tag = typedArrayTag(value);
   return (
-    value instanceof Float32Array ||
-    value instanceof Float64Array ||
-    value instanceof Uint8Array ||
-    (float16ArrayCtor !== undefined && value instanceof float16ArrayCtor) ||
+    tag === "Float32Array" ||
+    tag === "Float64Array" ||
+    tag === "Uint8Array" ||
+    tag === "Float16Array" ||
     utilTypes.isPromise(value) ||
     (Array.isArray(value) &&
       (value.length === 0 || typeof value[0] === "number"))
@@ -190,20 +188,27 @@ export function isIntoVector(value: unknown): value is IntoVector {
 export function extractVectorBuffer(
   vector: Float32Array | Float64Array | Uint8Array,
 ): { data: Uint8Array; dtype: string } | null {
-  if (float16ArrayCtor !== undefined && vector instanceof float16ArrayCtor) {
+  const tag = typedArrayTag(vector);
+  if (tag === "Float16Array") {
     return {
       data: new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength),
       dtype: "float16",
     };
   }
-  if (vector instanceof Float64Array) {
+  if (tag === "Float64Array") {
     return {
       data: new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength),
       dtype: "float64",
     };
   }
-  if (vector instanceof Uint8Array && !(vector instanceof Float32Array)) {
-    return { data: vector, dtype: "uint8" };
+  if (tag === "Uint8Array") {
+    return {
+      data:
+        vector instanceof Uint8Array
+          ? vector
+          : new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength),
+      dtype: "uint8",
+    };
   }
   return null;
 }
