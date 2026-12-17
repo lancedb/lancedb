@@ -5835,6 +5835,49 @@ async def test_query_rerank_offset_fetches_skipped_rows(asynchronous, query_type
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_query_rerank_offset_fetches_only_independent_pages(asynchronous):
+    # Independent searches skip their offset before reranking, so each request
+    # asks for its own page, without the rows before it.
+    bodies = []
+
+    def handler(body):
+        bodies.append(body)
+        ids = list(range(body.get("offset", 0), body.get("offset", 0) + body["k"]))
+        return pa.table({"id": ids, "_distance": [0.1 * i for i in ids]})
+
+    async def check(table):
+        vectors = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]
+        for method in ["to_arrow", "to_batches"]:
+            bodies.clear()
+            if asynchronous:
+                query = table.query().nearest_to(vectors)
+            else:
+                query = table.search(vectors)
+            query = query.limit(2).offset(40)
+            query = query.rerank(_IdDescendingReranker(), query_string="puppy")
+            result = getattr(query, method)()
+            if asynchronous:
+                result = await result
+            if method == "to_batches":
+                batches = await result.read_all() if asynchronous else list(result)
+                result = pa.Table.from_batches(batches)
+
+            # The mock reports server version 0.1.0, which gets one request per
+            # query vector.
+            requests = [(body["k"], body.get("offset")) for body in bodies]
+            assert requests == [(2, 40), (2, 40)], method
+            assert sorted(result["id"].to_pylist()) == [40, 40, 41, 41], method
+
+    if asynchronous:
+        async with mock_lancedb_connection_async(query_test_handler(handler)) as db:
+            await check(await db.open_table("test"))
+    else:
+        with query_test_table(handler) as table:
+            await check(table)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("offset", [0, 2])
 async def test_async_hybrid_zero_limit_sends_no_query(offset):
     # An explicit limit(0) is rejected before schema discovery or retrieval,

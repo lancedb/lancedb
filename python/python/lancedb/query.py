@@ -1020,27 +1020,6 @@ def _single_search_rerank_page(
     return slice(offset, min(limit + offset, _U32_MAX))
 
 
-def _page_before_rerank(
-    results: pa.Table, page: Optional[slice], per_query: bool
-) -> tuple[pa.Table, Optional[slice]]:
-    """Return the rows to rerank and the page to keep after reranking.
-
-    Independent vector searches in one batch (``per_query``) skip their
-    offset before reranking, in each search's own order, as the scan would:
-    a reranker may drop ``query_index``, so their reranked rows could not be
-    paged per search.
-    """
-    if page is None or not per_query:
-        return results, page
-    ranks: dict[Any, int] = {}
-    keep = []
-    for query_index in results["query_index"].to_pylist():
-        rank = ranks.get(query_index, 0)
-        ranks[query_index] = rank + 1
-        keep.append(page.start <= rank < page.stop)
-    return results.filter(pa.array(keep, type=pa.bool_())), None
-
-
 def _reranked_page(results: pa.Table, page: Optional[slice]) -> pa.Table:
     """Keep rows ``page`` of the reranked results."""
     if page is None:
@@ -4698,11 +4677,11 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
 
         self._ensure_fragment_constraints_supported("to_arrow()")
         query = self._query_for_scan(blob_sources, schema)
-        page = _prepare_single_search_rerank_candidates(query, self._reranker)
-        per_query = page is not None and self._pages_per_query(query, schema)
+        page = None
+        if not self._pages_per_query(query, schema):
+            page = _prepare_single_search_rerank_candidates(query, self._reranker)
         results = self._execute_arrow_prepared(query, timeout=timeout)
         if self._reranker is not None:
-            results, page = _page_before_rerank(results, page, per_query)
             source = results
             results = self._reranker.rerank_vector(self._str_query, results)
             check_reranker_result(results)
@@ -4743,7 +4722,16 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         return query
 
     def _pages_per_query(self, query: Query, schema: Optional[pa.Schema]) -> bool:
-        """Whether ``query`` runs independent searches, each with its own page."""
+        """Whether ``query`` runs independent searches that each rerank a page.
+
+        Their scan keeps the caller's limit and offset, so each search skips
+        its offset before reranking: a reranker may drop ``query_index``, and
+        their reranked rows could not be paged per search.
+        """
+        if self._reranker is None:
+            return False
+        if _single_search_rerank_page(query.limit, query.offset) is None:
+            return False
         dimension = _multivector_batch_dim(query.vector)
         if dimension is None:
             return False
@@ -4826,14 +4814,14 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         schema: Optional[pa.Schema],
     ) -> pa.RecordBatchReader:
         query = self._query_for_scan(blob_sources, schema)
-        page = _prepare_single_search_rerank_candidates(query, self._reranker)
-        per_query = page is not None and self._pages_per_query(query, schema)
+        page = None
+        if not self._pages_per_query(query, schema):
+            page = _prepare_single_search_rerank_candidates(query, self._reranker)
         result_set = self._execute_query_prepared(
             query, batch_size=batch_size, timeout=timeout
         )
         if self._reranker is not None:
             rs_table = result_set.read_all()
-            rs_table, page = _page_before_rerank(rs_table, page, per_query)
             result_set = self._reranker.rerank_vector(self._str_query, rs_table)
             check_reranker_result(result_set)
             result_set = _merge_query_snapshot(result_set, rs_table)
@@ -7299,7 +7287,7 @@ class AsyncQueryBase(object):
         self._ensure_fragment_constraints_supported("to_arrow()")
         if not self._blob_row_id_prepared:
             await self._maybe_add_blob_row_id(schema=schema)
-        reader = await self._execution_inner().execute_to_reader(None, timeout)
+        reader = await self._execution_inner(schema).execute_to_reader(None, timeout)
         return pa.Table.from_batches(reader, schema=reader.schema)
 
     def _execute_eager_sync(
@@ -7313,7 +7301,7 @@ class AsyncQueryBase(object):
         self._ensure_fragment_constraints_supported("to_arrow()")
         if not self._blob_row_id_prepared:
             self._maybe_add_blob_row_id_sync()
-        reader = self._execution_inner().execute_to_reader_sync(None, timeout)
+        reader = self._execution_inner(None).execute_to_reader_sync(None, timeout)
         return pa.Table.from_batches(reader, schema=reader.schema)
 
     async def _execute_batches(
@@ -7348,15 +7336,18 @@ class AsyncQueryBase(object):
         if prepare_blob_row_id and not self._blob_row_id_prepared:
             await self._maybe_add_blob_row_id(schema=schema)
         return AsyncRecordBatchReader(
-            await self._execution_inner().execute(
+            await self._execution_inner(schema).execute(
                 max_batch_length=max_batch_length, timeout=timeout
             )
         )
 
     def _execution_inner(
-        self,
+        self, schema: Optional[pa.Schema]
     ) -> Union[LanceQuery, LanceVectorQuery, LanceTakeQuery, LanceFTSQuery]:
-        """Return the native query that ``_execute_*`` runs."""
+        """Return the native query that ``_execute_*`` runs.
+
+        ``schema`` is the table schema, or None when the caller does not have it.
+        """
         return self._inner
 
     async def output_schema(self) -> pa.Schema:
@@ -8466,8 +8457,14 @@ class _AsyncRankedResultOrder(_RankedResultOrder):
             return None
         return _single_search_rerank_page(*self._inner._limit_offset())
 
-    def _execution_inner(self) -> Union[LanceVectorQuery, LanceFTSQuery]:
-        page = self._rerank_page()
+    def _scan_page(self, schema: Optional[pa.Schema]) -> Optional[slice]:
+        """The rerank page whose candidates the scan fetches."""
+        return self._rerank_page()
+
+    def _execution_inner(
+        self, schema: Optional[pa.Schema]
+    ) -> Union[LanceVectorQuery, LanceFTSQuery]:
+        page = self._scan_page(schema)
         if page is None:
             return self._inner
         # Fetch the candidates with a copy, so the builder keeps its offset.
@@ -9106,23 +9103,31 @@ class AsyncVectorQuery(
             return self._vector_batch_input()
         return None
 
-    async def _pages_per_query(self, schema: Optional[pa.Schema] = None) -> bool:
-        """Whether the searches are independent, each with its own page."""
+    def _paged_batch_input(self) -> Optional[tuple[Optional[str], int]]:
         if self._rerank_page() is None:
-            return False
-        if (vector_input := self._vector_batch_input()) is None:
-            return False
-        if schema is None and self._table is not None:
-            schema = await self._table.schema()
-        return not _is_multivector_column(schema, *vector_input)
+            return None
+        return self._vector_batch_input()
 
-    def _pages_per_query_sync(self) -> bool:
-        if self._rerank_page() is None:
-            return False
-        if (vector_input := self._vector_batch_input()) is None:
-            return False
-        schema = self._table._schema_sync() if self._table is not None else None
-        return not _is_multivector_column(schema, *vector_input)
+    async def _scan_schema(self, schema: Optional[pa.Schema]) -> Optional[pa.Schema]:
+        """Fetch the table schema if ``_scan_page`` needs it."""
+        if schema is None and self._table is not None and self._paged_batch_input():
+            schema = await self._table.schema()
+        return schema
+
+    def _scan_page(self, schema: Optional[pa.Schema]) -> Optional[slice]:
+        """Independent searches keep the caller's limit and offset in the scan.
+
+        Each of them skips its offset before reranking: a reranker may drop
+        ``query_index``, and their reranked rows could not be paged per search.
+        Several query vectors on a multivector column are one search.
+        """
+        if (vector_input := self._paged_batch_input()) is None:
+            return self._rerank_page()
+        if schema is None and self._table is not None:
+            schema = self._table._schema_sync()
+        if _is_multivector_column(schema, *vector_input):
+            return self._rerank_page()
+        return None
 
     async def _can_fetch_plain_legacy_blobs(self, blob_mode: BlobMode) -> bool:
         return False
@@ -9151,14 +9156,13 @@ class AsyncVectorQuery(
     ) -> pa.Table:
         self._ensure_scan_memory_bounds_supported()
         await self._check_rrf_vector_query(schema=schema)
-        per_query = await self._pages_per_query(schema)
+        schema = await self._scan_schema(schema)
         results = await super()._execute_eager(timeout=timeout, schema=schema)
         if self._reranker is not None:
-            results, page = _page_before_rerank(results, self._rerank_page(), per_query)
             source = results
             results = self._reranker.rerank_vector(self._query_string, results)
             results = _merge_query_snapshot(results, source)
-            results = _reranked_page(results, page)
+            results = _reranked_page(results, self._scan_page(schema))
         return results
 
     def _execute_eager_sync(
@@ -9170,14 +9174,12 @@ class AsyncVectorQuery(
         if (vector_input := self._rrf_multivector_input()) is not None:
             schema = self._table._schema_sync() if self._table is not None else None
             _check_rrf_multivector_column(schema, *vector_input)
-        per_query = self._pages_per_query_sync()
         results = super()._execute_eager_sync(timeout=timeout)
         if self._reranker is not None:
-            results, page = _page_before_rerank(results, self._rerank_page(), per_query)
             source = results
             results = self._reranker.rerank_vector(self._query_string, results)
             results = _merge_query_snapshot(results, source)
-            results = _reranked_page(results, page)
+            results = _reranked_page(results, self._scan_page(None))
         return results
 
     async def _execute_batches(
@@ -9191,7 +9193,7 @@ class AsyncVectorQuery(
     ) -> AsyncRecordBatchReader:
         self._ensure_scan_memory_bounds_supported()
         await self._check_rrf_vector_query(schema=schema)
-        per_query = await self._pages_per_query(schema)
+        schema = await self._scan_schema(schema)
         reader = await super()._execute_batches(
             max_batch_length=max_batch_length,
             timeout=timeout,
@@ -9202,11 +9204,10 @@ class AsyncVectorQuery(
         if self._reranker is None:
             return reader
         results = pa.Table.from_batches(await reader.read_all(), reader.schema)
-        results, page = _page_before_rerank(results, self._rerank_page(), per_query)
         source = results
         results = self._reranker.rerank_vector(self._query_string, results)
         results = _merge_query_snapshot(results, source)
-        results = _reranked_page(results, page)
+        results = _reranked_page(results, self._scan_page(schema))
         return AsyncRecordBatchReader(results, max_batch_length=max_batch_length)
 
 
