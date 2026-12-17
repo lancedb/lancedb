@@ -7,6 +7,7 @@ import {
   fromRecordBatchToBuffer,
   fromTableToBuffer,
 } from "../arrow";
+import { bindErrorTranslator } from "../errors";
 import { RrfReranker as NativeRRFReranker } from "../native";
 import { sanitizeTable } from "../sanitize";
 
@@ -20,7 +21,7 @@ export class RRFReranker {
 
   /** @ignore */
   constructor(inner: NativeRRFReranker) {
-    this.inner = inner;
+    this.inner = bindErrorTranslator(inner);
   }
 
   /**
