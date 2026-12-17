@@ -48,7 +48,7 @@ def _sdk_batches_embed(client) -> bool:
     )
 
 
-@register("cohere")
+@register("cohere", safe_to_restore=True)
 class CohereEmbeddingFunction(TextEmbeddingFunction):
     """
     An embedding function for Cohere text models, including Cohere Embed v4

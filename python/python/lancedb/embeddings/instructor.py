@@ -3,7 +3,7 @@
 
 
 from functools import partial
-from typing import List, Optional, Union
+from typing import List, Optional, Tuple, Union
 
 import numpy as np
 from pydantic import Field
@@ -67,7 +67,7 @@ def _validate_group_embeddings(
     return encoded
 
 
-@register("instructor")
+@register("instructor", safe_to_restore=True)
 class InstructorEmbeddingFunction(TextEmbeddingFunction):
     """
     An embedding function for Instructor models, run with sentence-transformers (2.4
@@ -155,6 +155,12 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
     query_instruction: str = (
         "represent the document for retrieving the most similar documents"
     )
+
+    def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
+        # sentence-transformers imports the modules a local model directory
+        # names. Any non-default model needs approval, as it did when models
+        # loaded through InstructorEmbedding.
+        return [] if self._uses_default("name") else [(self.name, None)]
 
     @weak_lru(maxsize=1)
     def ndims(self):
