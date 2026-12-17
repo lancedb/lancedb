@@ -14,16 +14,16 @@ To follow along with an existing LanceDB Enterprise deployment, use the
 
 ## 1\. Install LanceDB {#1-install-lancedb}
 
-Choose your language. Python uses Pandas to display the search results. TypeScript needs Node.js 22.18 or later to run the `.mts` example directly.
+Choose your language. Python uses Pandas to display the search results and PyTorch for the training step. TypeScript needs Node.js 22.18 or later to run the `.mts` example directly.
 
 <CodeGroup>
 ```bash Python (pip) icon="python"
-pip install lancedb pandas
+pip install lancedb pandas torch
 ```
 
 ```bash Python (uv) icon="python"
 uv venv
-uv pip install lancedb pandas
+uv pip install lancedb pandas torch
 ```
 
 ```bash TypeScript icon="square-js"
@@ -372,19 +372,7 @@ available on ordinary tables starting with LanceDB Enterprise 1.15.0.
 
 ## 8\. Train on your data {#8-train}
 
-Read table data into PyTorch, projecting and shuffling only the columns a training step needs. This step needs PyTorch, which step 1 doesn't install:
-
-<CodeGroup>
-```bash Python (pip) icon="python"
-pip install torch
-```
-
-```bash Python (uv) icon="python"
-uv pip install torch
-```
-</CodeGroup>
-
-Then wrap the table in a data loader:
+Read table data into PyTorch, projecting and shuffling only the columns a training step needs:
 
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">
