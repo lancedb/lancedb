@@ -1078,7 +1078,10 @@ impl<S: HttpSend> RemoteTable<S> {
             .client
             .post(&format!("/v1/table/{}/{operation}", self.identifier))
             .json(&body);
-        let (request_id, response) = self.send(request, true).await?;
+        // A lost batch submission response can hide an accepted job. Sending
+        // the request again could create another job after the first finishes.
+        let retry = !matches!(tracked_result, TrackedJobResult::RefreshColumns);
+        let (request_id, response) = self.send(request, retry).await?;
         // Preserve dependency errors: a deleted bound Function also returns 404.
         let response = self
             .client
@@ -14639,6 +14642,43 @@ mod tests {
         } else {
             assert!(matches!(result, Err(Error::NotSupported { .. })));
         }
+    }
+
+    #[rstest]
+    #[case(StatusCode::BAD_GATEWAY)]
+    #[case(StatusCode::GATEWAY_TIMEOUT)]
+    #[tokio::test]
+    async fn batch_refresh_does_not_replay_a_gateway_error(#[case] status: StatusCode) {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let submissions = attempts.clone();
+        let table =
+            Table::new_with_handler("my_table", move |request| match request.url().path() {
+                "/v1/table/my_table/describe/" => http::Response::builder()
+                    .status(200)
+                    .header("x-lancedb-batch-function-refresh", "1")
+                    .body(r#"{"version":1,"schema":{"fields":[],"metadata":{}}}"#)
+                    .unwrap(),
+                "/v1/table/my_table/refresh_columns" => {
+                    assert_eq!(request.method(), "POST");
+                    let response = http::Response::builder();
+                    if submissions.fetch_add(1, Ordering::SeqCst) == 0 {
+                        response.status(status).body("gateway error").unwrap()
+                    } else {
+                        response
+                            .status(202)
+                            .body(r#"{"job_id":"duplicate-job"}"#)
+                            .unwrap()
+                    }
+                }
+                path => panic!("unexpected batch refresh request: {path}"),
+            });
+
+        let result = table.refresh_columns(["embedding", "category"]).await;
+        assert!(matches!(
+            result,
+            Err(Error::Http { status_code: Some(actual), .. }) if actual == status
+        ));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 
     #[rstest]
