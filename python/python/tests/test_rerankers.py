@@ -734,6 +734,19 @@ async def test_rrf_rejects_independent_vector_batches(tmp_path, asynchronous):
     result = await custom.to_arrow() if asynchronous else custom.to_arrow()
     assert result["_relevance_score"].to_pylist() == [1.0] * 4
 
+    # With an offset, each independent search keeps its own page after
+    # reranking: rows 1 and 2 of each query's list.
+    custom.offset(1)
+    for method in ["to_arrow", "to_batches"]:
+        result = getattr(custom, method)()
+        if asynchronous:
+            result = await result
+        if method == "to_batches":
+            batches = await result.read_all() if asynchronous else list(result)
+            result = pa.Table.from_batches(batches)
+        hits = zip(result["query_index"].to_pylist(), result["id"].to_pylist())
+        assert sorted(hits) == [(0, 1), (0, 2), (1, 1), (1, 2)], method
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
@@ -2938,3 +2951,46 @@ async def test_single_mode_rerank_applies_offset_after_rerank(
     if asynchronous:
         empty, reranker = build(limit=0, offset=3)
         assert await ids(empty) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_rerank_offset_pages_multivector_search_as_one_list(
+    tmp_path, asynchronous
+):
+    # Several query vectors on a multivector column are one search with one
+    # result list, so the page applies to that list, even when the table has
+    # its own column named query_index.
+    values = [1, 0, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 0.6, 0.8, 0.8, 0.6]
+    tokens = pa.FixedSizeListArray.from_arrays(pa.array(values, pa.float32()), 2)
+    data = pa.table(
+        {
+            "id": [0, 1, 2, 3],
+            "vector": pa.ListArray.from_arrays([0, 2, 4, 6, 8], tokens),
+            "query_index": ["a", "b", "c", "d"],
+        }
+    )
+    vectors = [[1.0, 0.0], [0.0, 1.0]]
+    if asynchronous:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.create_table("docs", data)
+    else:
+        db = lancedb.connect(tmp_path)
+        table = db.create_table("docs", data)
+
+    async def ids(limit, offset=None):
+        if asynchronous:
+            query = table.query().nearest_to(vectors).column("vector")
+        else:
+            query = table.search(vectors, vector_column_name="vector")
+        query = query.distance_type("cosine").select(["id", "query_index"])
+        query = query.limit(limit)
+        if offset is not None:
+            query = query.offset(offset)
+        query = query.rerank(_IdDescendingReranker(), query_string="dog")
+        result = await query.to_arrow() if asynchronous else query.to_arrow()
+        return result["id"].to_pylist()
+
+    full = await ids(3)
+    assert len(full) == 3
+    assert await ids(2, offset=1) == full[1:]
