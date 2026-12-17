@@ -165,8 +165,12 @@ host that is neither the profile's SQL host nor its HTTP host. In that case the
 CLI uses the SQL host instead and prints a notice on stderr. Pass
 `--http-server-url` to use a separate HTTP endpoint.
 
-A URL without a port uses the default port: `10025` for Flight SQL and `10024`
-for HTTP. No environment variable sets either endpoint; use a flag or a profile.
+A bare host with no scheme and no port uses the LanceDB default port: `10025`
+for Flight SQL and `10024` for HTTP. A URL with a scheme but no port uses that
+scheme's standard port instead: `443` for `grpcs://` and `https://`, and `80`
+for `grpc://` and `http://`. If your deployment listens elsewhere, include the
+port in the URL. No environment variable sets either endpoint; use a flag or a
+profile.
 
 If the deployment requires an Azure storage account, set
 `--azure-storage-account-name ACCOUNT` on the profile or the `sql` command.

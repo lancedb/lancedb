@@ -356,14 +356,17 @@ pub struct ConnectionArgs {
 
     /// SQL Server URL (Flight SQL endpoint), as host:port or grpc(s)://host:port - overrides profile
     ///
-    /// A host without a port uses port 10025. No environment variable sets this URL.
+    /// A bare host without a port uses port 10025; grpcs:// or https:// without a
+    /// port uses 443, and grpc:// or http:// uses 80. No environment variable sets
+    /// this URL.
     #[arg(long, value_name = "URL")]
     pub sql_server_url: Option<String>,
 
     /// HTTP Server URL, as host:port or http(s)://host:port - overrides profile
     ///
-    /// A host without a port uses port 10024. When unset, the CLI uses the SQL
-    /// URL's host on port 10024. No environment variable sets this URL.
+    /// A bare host without a port uses port 10024; https:// without a port uses
+    /// 443, and http:// uses 80. When unset, the CLI uses the SQL URL's host on
+    /// port 10024. No environment variable sets this URL.
     #[arg(long, value_name = "URL")]
     pub http_server_url: Option<String>,
 
@@ -1286,6 +1289,22 @@ mod tests {
                 .unwrap()
                 .url(),
             "http://db.example.com:80"
+        );
+    }
+
+    #[test]
+    fn test_parse_grpc_endpoint_port_defaults() {
+        let port = |addr| parse_grpc_endpoint(addr, DEFAULT_SQL_PORT).unwrap().port;
+        assert_eq!(port("db.example.com"), DEFAULT_SQL_PORT);
+        assert_eq!(port("grpcs://db.example.com"), 443);
+        assert_eq!(port("https://db.example.com"), 443);
+        assert_eq!(port("grpc://db.example.com"), 80);
+        assert_eq!(port("http://db.example.com"), 80);
+        assert_eq!(
+            parse_endpoint("db.example.com", DEFAULT_HTTP_PORT)
+                .unwrap()
+                .port,
+            DEFAULT_HTTP_PORT
         );
     }
 
