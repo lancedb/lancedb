@@ -3756,11 +3756,15 @@ pub(crate) async fn create_take_plan(
     preserve_order: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     options.validate_scan_memory_bounds()?;
-    if parent
-        .as_any()
-        .downcast_ref::<crate::table::NativeTable>()
-        .is_none()
-    {
+    if let Some(native) = parent.as_any().downcast_ref::<crate::table::NativeTable>() {
+        validate_take_scan_in_order(request)?;
+        if let Some(plan) =
+            crate::table::query::direct_take::try_create_direct_take_plan(native, request, &options)
+                .await?
+        {
+            return Ok(plan);
+        }
+    } else {
         options.reject_scan_memory_bounds_for(
             "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
         )?;
@@ -3830,11 +3834,19 @@ pub(crate) async fn explain_take_plan_with_options(
     options: QueryExecutionOptions,
 ) -> Result<String> {
     options.validate_scan_memory_bounds()?;
-    if parent
-        .as_any()
-        .downcast_ref::<crate::table::NativeTable>()
-        .is_none()
-    {
+    if let Some(native) = parent.as_any().downcast_ref::<crate::table::NativeTable>() {
+        validate_take_scan_in_order(request)?;
+        if let Some(plan) =
+            crate::table::query::direct_take::try_create_direct_take_plan(native, request, &options)
+                .await?
+        {
+            return Ok(
+                datafusion_physical_plan::display::DisplayableExecutionPlan::new(plan.as_ref())
+                    .indent(verbose)
+                    .to_string(),
+            );
+        }
+    } else {
         options.reject_scan_memory_bounds_for(
             "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
         )?;
