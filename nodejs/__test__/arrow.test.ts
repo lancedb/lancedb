@@ -1665,6 +1665,50 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       expect(table2.schema).toEqual(schema);
     });
 
+    it("will store null for missing fields named like Object.prototype members", function () {
+      const table = makeArrowTable([
+        { id: 1, constructor: "a", valueOf: 2 },
+        { id: 2 },
+      ]);
+      expect(table.getChild("constructor")?.toArray()).toEqual(["a", null]);
+      expect(table.getChild("valueOf")?.get(1)).toBeNull();
+
+      class Row {
+        [key: string]: unknown;
+        id = 3;
+        get valueOf() {
+          return 4;
+        }
+      }
+      const withGetter = makeArrowTable([{ id: 1, valueOf: 2 }, new Row()]);
+      expect(withGetter.getChild("valueOf")?.get(1)).toBe(4);
+
+      const schema = new Schema([
+        new Field("id", new Int32(), false),
+        new Field("constructor", new Utf8(), true),
+        new Field(
+          "meta",
+          new Struct([
+            new Field("a", new Int32(), true),
+            new Field("toString", new Utf8(), true),
+          ]),
+          true,
+        ),
+      ]);
+      const table2 = makeArrowTable(
+        [
+          { id: 1, constructor: "a", meta: { a: 1, toString: "b" } },
+          { id: 2, meta: { a: 2 } },
+        ],
+        { schema },
+      );
+      expect(table2.getChild("constructor")?.toArray()).toEqual(["a", null]);
+      expect(table2.getChild("meta")?.getChild("toString")?.toArray()).toEqual([
+        "b",
+        null,
+      ]);
+    });
+
     it("will handle missing columns in schema alignment when using embeddings", async function () {
       const schema = new Schema(
         [
@@ -1776,6 +1820,40 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       expect(metadataColumn?.type.toString()).toBe(
         "Struct<{version:Int32, author:Utf8, created_at:Utf8}>",
       );
+    });
+
+    it("will fill missing fields named like Object.prototype members with null when using embeddings", async function () {
+      const schema = new Schema(
+        [
+          new Field("id", new Utf8(), true),
+          new Field("constructor", new Utf8(), true),
+          new Field(
+            "metadata",
+            new Struct([
+              new Field("version", new Int32(), true),
+              new Field("toString", new Utf8(), true),
+            ]),
+            true,
+          ),
+        ],
+        new Map([["embedding_functions", JSON.stringify([])]]),
+      );
+
+      const data: Array<Record<string, unknown>> = [
+        {
+          id: "doc1",
+          constructor: "a",
+          metadata: { version: 1, toString: "b" },
+        },
+        { id: "doc2", metadata: { version: 2 } },
+      ];
+
+      const table = await convertToTable(data, undefined, { schema });
+
+      expect(table.getChild("constructor")?.toArray()).toEqual(["a", null]);
+      expect(
+        table.getChild("metadata")?.getChild("toString")?.toArray(),
+      ).toEqual(["b", null]);
     });
 
     it("will handle multiple levels of nested structures", async function () {
