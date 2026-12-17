@@ -8594,8 +8594,8 @@ class LanceTable(Table):
                 DeprecationWarning,
                 stacklevel=2,
             )
-            if storage_options is None:
-                storage_options = {}
+            # Copy so that the caller's dict is not modified.
+            storage_options = dict(storage_options or {})
             storage_options["new_table_data_storage_version"] = data_storage_version
         if enable_v2_manifest_paths is not None:
             warnings.warn(
@@ -8604,8 +8604,7 @@ class LanceTable(Table):
                 DeprecationWarning,
                 stacklevel=2,
             )
-            if storage_options is None:
-                storage_options = {}
+            storage_options = dict(storage_options or {})
             storage_options["new_table_enable_v2_manifest_paths"] = str(
                 enable_v2_manifest_paths
             ).lower()

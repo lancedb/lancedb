@@ -888,6 +888,25 @@ def test_create_table_deprecated_v2_manifest_paths(
     assert db.open_table("test").uses_v2_manifest_paths() == enable_v2_manifest_paths
 
 
+def test_create_table_does_not_modify_storage_options(tmp_path):
+    db = lancedb.connect(tmp_path)
+    storage_options = {"timeout": "60s"}
+
+    with pytest.warns(DeprecationWarning):
+        db.create_table(
+            "first",
+            data=[{"id": 1}],
+            storage_options=storage_options,
+            data_storage_version="stable",
+            enable_v2_manifest_paths=False,
+        )
+    assert storage_options == {"timeout": "60s"}
+
+    # The options of the first table must not carry over to the next one.
+    second = db.create_table("second", [{"id": 1}], storage_options=storage_options)
+    assert second.uses_v2_manifest_paths()
+
+
 @pytest.mark.asyncio
 async def test_create_table_v2_manifest_paths_async(tmp_path):
     db_with_v2_paths = await lancedb.connect_async(
