@@ -5374,7 +5374,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         """
         Return the output schema for the query
 
-        This does not execute the query on a local table; on LanceDB Enterprise,
+        This does not execute the query on an Embedded table; on LanceDB Enterprise,
         each of the two searches sends its query to find its schema. Their
         schemas go through the same fusion and row id handling that `to_arrow`
         applies to their results. Columns that a custom reranker adds in
@@ -9001,7 +9001,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         """
         Return the output schema for the query
 
-        This does not execute the query on a local table; on LanceDB Enterprise,
+        This does not execute the query on an Embedded table; on LanceDB Enterprise,
         each of the two searches sends its query to find its schema. Their
         schemas go through the same fusion and row id handling that `to_arrow`
         applies to their results. Columns that a custom reranker adds in
