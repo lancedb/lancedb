@@ -133,61 +133,74 @@ function exposeOwnAccessors<T extends object>(instance: T, keys: string[]): T {
 // stacking wrappers across loads.
 const TAGS_PATCHED = Symbol.for("lancedb.tagsPatched");
 
-function patchTagsMethod<K extends "list" | "create" | "update">(
-  key: K,
-  wrap: (nativeFn: Tags[K]) => Tags[K],
-): boolean {
-  const raw = originalNative(Tags.prototype[key]);
+function patchTagsMethod<F extends (...args: never[]) => unknown>(
+  current: F,
+  wrap: (nativeFn: F) => F,
+): F | undefined {
+  const raw = originalNative(current);
   if ((raw as unknown as Record<symbol, boolean>)[TAGS_PATCHED]) {
-    return false;
+    return undefined;
   }
   const patched = wrap(raw);
   Object.defineProperty(patched, "name", { value: raw.name });
   Object.defineProperty(patched, TAGS_PATCHED, { value: true });
-  Tags.prototype[key] = patched;
-  return true;
+  return patched;
 }
 
-const patchedTags = [
-  // Post-process `list()` results so each `TagContents` instance carries
-  // `version` and `manifestSize` as own enumerable properties.
-  patchTagsMethod(
-    "list",
-    (nativeTagsList) =>
-      async function (this: Tags): Promise<Record<string, TagContents>> {
-        const tags = await nativeTagsList.call(this);
-        for (const contents of Object.values(tags)) {
-          exposeOwnAccessors(contents, ["version", "manifestSize"]);
-        }
-        return tags;
-      },
-  ),
-  // Validate tag versions before N-API can silently truncate or wrap them.
-  patchTagsMethod(
-    "create",
-    (nativeTagsCreate) =>
-      async function (
-        this: Tags,
-        tag: string,
-        version?: number | null,
-      ): Promise<void> {
-        // An omitted or null version tags the version this handle currently
-        // shows; only a provided version needs validation.
-        if (version !== undefined && version !== null) {
-          validateNonNegativeInteger(version, "version");
-        }
-        return nativeTagsCreate.call(this, tag, version);
-      },
-  ),
-  patchTagsMethod(
-    "update",
-    (nativeTagsUpdate) =>
-      async function (this: Tags, tag: string, version: number): Promise<void> {
+let patchedTags = false;
+
+// Post-process `list()` results so each `TagContents` instance carries
+// `version` and `manifestSize` as own enumerable properties.
+const patchedTagsList = patchTagsMethod(
+  Tags.prototype.list,
+  (nativeTagsList) =>
+    async function (this: Tags): Promise<Record<string, TagContents>> {
+      const tags = await nativeTagsList.call(this);
+      for (const contents of Object.values(tags)) {
+        exposeOwnAccessors(contents, ["version", "manifestSize"]);
+      }
+      return tags;
+    },
+);
+if (patchedTagsList !== undefined) {
+  Tags.prototype.list = patchedTagsList;
+  patchedTags = true;
+}
+
+// Validate tag versions before N-API can silently truncate or wrap them.
+const patchedTagsCreate = patchTagsMethod(
+  Tags.prototype.create,
+  (nativeTagsCreate) =>
+    async function (
+      this: Tags,
+      tag: string,
+      version?: number | null,
+    ): Promise<void> {
+      // An omitted or null version tags the version this handle currently
+      // shows; only a provided version needs validation.
+      if (version !== undefined && version !== null) {
         validateNonNegativeInteger(version, "version");
-        return nativeTagsUpdate.call(this, tag, version);
-      },
-  ),
-].some(Boolean);
+      }
+      return nativeTagsCreate.call(this, tag, version);
+    },
+);
+if (patchedTagsCreate !== undefined) {
+  Tags.prototype.create = patchedTagsCreate;
+  patchedTags = true;
+}
+
+const patchedTagsUpdate = patchTagsMethod(
+  Tags.prototype.update,
+  (nativeTagsUpdate) =>
+    async function (this: Tags, tag: string, version: number): Promise<void> {
+      validateNonNegativeInteger(version, "version");
+      return nativeTagsUpdate.call(this, tag, version);
+    },
+);
+if (patchedTagsUpdate !== undefined) {
+  Tags.prototype.update = patchedTagsUpdate;
+  patchedTags = true;
+}
 
 if (patchedTags) {
   installLanceErrorTranslation({ Tags });
