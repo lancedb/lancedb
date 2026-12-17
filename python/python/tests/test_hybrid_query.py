@@ -17,7 +17,7 @@ from lancedb.query import (
 from lancedb.embeddings import get_registry
 from lancedb.embeddings.base import TextEmbeddingFunction
 from lancedb.embeddings.registry import EmbeddingFunctionConfig
-from lancedb.rerankers import LinearCombinationReranker
+from lancedb.rerankers import LinearCombinationReranker, MRRReranker
 from lancedb.rerankers.base import Reranker
 from lancedb.rerankers.rrf import RRFReranker
 import numpy as np
@@ -1328,6 +1328,131 @@ async def test_async_hybrid_batch_restores_distances_per_query(normalize, contai
         (1, "apple"): 0.0,
         (1, "pear"): 9.0,
     }
+
+
+BATCHED_HYBRID_DOCS = [
+    {"id": 0, "text": "red apple", "vector": [0.0, 0.0]},
+    {"id": 1, "text": "green apple", "vector": [10.0, 10.0]},
+    {"id": 2, "text": "banana", "vector": [10.0, 10.1]},
+]
+BATCHED_HYBRID_RERANKERS = [
+    pytest.param(RRFReranker, id="rrf"),
+    pytest.param(LinearCombinationReranker, id="linear"),
+    pytest.param(MRRReranker, id="mrr"),
+]
+
+
+def _hits_per_query(hits):
+    per_query = {}
+    for hit in hits:
+        per_query.setdefault(hit["query_index"], []).append(hit["id"])
+    return per_query
+
+
+@pytest.mark.parametrize("reranker", BATCHED_HYBRID_RERANKERS)
+def test_hybrid_batch_fuses_each_query_vector(mem_db, reranker):
+    # Both text matches are fused with every query vector, not only the first.
+    table = mem_db.create_table("docs", BATCHED_HYBRID_DOCS)
+    table.create_index("text", config=FTS())
+
+    query = (
+        table.search(query_type="hybrid")
+        .vector([[0.0, 0.0], [10.0, 10.0]])
+        .text("apple")
+        .rerank(reranker())
+        .select(["id"])
+    )
+
+    per_query = _hits_per_query(query.limit(10).to_list())
+    assert sorted(per_query) == [0, 1]
+    assert per_query[0][0] == 0
+    assert per_query[1][0] == 1
+    assert sorted(per_query[0]) == sorted(per_query[1]) == [0, 1, 2]
+
+    # Like a batched vector search, the limit applies to each query.
+    per_query = _hits_per_query(query.limit(2).to_list())
+    assert {index: len(ids) for index, ids in per_query.items()} == {0: 2, 1: 2}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reranker", BATCHED_HYBRID_RERANKERS)
+async def test_async_hybrid_batch_fuses_each_query_vector(reranker):
+    conn = await lancedb.connect_async("memory://")
+    table = await conn.create_table("async_docs_batch_fused", BATCHED_HYBRID_DOCS)
+    await table.create_index("text", config=FTS())
+
+    hits = await (
+        table.vector_search([[0.0, 0.0], [10.0, 10.0]])
+        .nearest_to_text("apple")
+        .rerank(reranker())
+        .select(["id"])
+        .limit(10)
+        .to_list()
+    )
+
+    per_query = _hits_per_query(hits)
+    assert sorted(per_query) == [0, 1]
+    assert per_query[0][0] == 0
+    assert per_query[1][0] == 1
+
+
+EMPTY_VECTOR_LEG_DOCS = [
+    {"id": 0, "text": "apple", "vector": [0.0, 0.0]},
+    {"id": 1, "text": "apple", "vector": [10.0, 10.0]},
+]
+EMPTY_VECTOR_LEG_BATCHES = [
+    # The second query vector finds nothing within the distance range.
+    pytest.param([[0.0, 0.0], [100.0, 100.0]], {0: [0, 1], 1: [0, 1]}, id="partial"),
+    # No query vector finds anything, so only the text matches remain.
+    pytest.param([[100.0, 100.0], [200.0, 200.0]], {0: [0, 1], 1: [0, 1]}, id="all"),
+]
+
+
+@pytest.mark.parametrize("vectors,expected", EMPTY_VECTOR_LEG_BATCHES)
+@pytest.mark.parametrize("reranker", BATCHED_HYBRID_RERANKERS)
+def test_hybrid_batch_keeps_queries_without_vector_hits(
+    mem_db, reranker, vectors, expected
+):
+    table = mem_db.create_table("docs", EMPTY_VECTOR_LEG_DOCS)
+    table.create_index("text", config=FTS())
+
+    hits = (
+        table.search(query_type="hybrid")
+        .vector(vectors)
+        .text("apple")
+        .distance_range(upper_bound=1.0)
+        .rerank(reranker())
+        .select(["id"])
+        .limit(10)
+        .to_list()
+    )
+
+    per_query = _hits_per_query(hits)
+    assert {index: sorted(ids) for index, ids in per_query.items()} == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vectors,expected", EMPTY_VECTOR_LEG_BATCHES)
+@pytest.mark.parametrize("reranker", BATCHED_HYBRID_RERANKERS)
+async def test_async_hybrid_batch_keeps_queries_without_vector_hits(
+    reranker, vectors, expected
+):
+    conn = await lancedb.connect_async("memory://")
+    table = await conn.create_table("async_docs_empty_leg", EMPTY_VECTOR_LEG_DOCS)
+    await table.create_index("text", config=FTS())
+
+    hits = await (
+        table.vector_search(vectors)
+        .nearest_to_text("apple")
+        .distance_range(upper_bound=1.0)
+        .rerank(reranker())
+        .select(["id"])
+        .limit(10)
+        .to_list()
+    )
+
+    per_query = _hits_per_query(hits)
+    assert {index: sorted(ids) for index, ids in per_query.items()} == expected
 
 
 @pytest.mark.parametrize("payload", [[7], None])

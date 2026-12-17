@@ -6352,8 +6352,9 @@ async def test_query_snapshots_writable_inputs_and_preserves_readonly_zero_copy(
             0.0,
         ]
         hq.to_arrow()
-        assert len(rec.vector_results_list) == 1
-        assert _query_index_hits(rec.vector_results_list[0])[1] == 1
+        # The reranker runs once per query vector; the second is the snapshot.
+        assert len(rec.vector_results_list) == 2
+        assert rec.vector_results_list[1]["id"].to_pylist()[0] == 1
 
     # 4. Async vector_search & hybrid nearest_to_text().nearest_to()
     def _async_1d_cases():
