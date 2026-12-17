@@ -396,21 +396,33 @@ pub struct ConnectionArgs {
     pub profile: Option<String>,
 
     /// SQL Server URL (Flight SQL endpoint), as host:port or grpc(s)://host:port - overrides profile
+    ///
+    /// A bare host without a port uses port 10025; grpcs:// or https:// without a
+    /// port uses 443, and grpc:// or http:// uses 80. No environment variable sets
+    /// this URL.
     #[arg(long, value_name = "URL")]
     pub sql_server_url: Option<String>,
 
     /// HTTP Server URL, as host:port or http(s)://host:port - overrides profile
+    ///
+    /// A bare host without a port uses port 10024; https:// without a port uses
+    /// 443, and http:// uses 80. When unset, the CLI uses the SQL URL's host on
+    /// port 10024. No environment variable sets this URL.
     #[arg(long, value_name = "URL")]
     pub http_server_url: Option<String>,
 
     /// Database name - overrides profile
+    ///
+    /// Without this flag or a profile database, the CLI uses your login name
+    /// ($USER, or %USERNAME% on Windows), and "default" if neither is set.
     #[arg(short = 'd', long)]
     pub database: Option<String>,
 
     /// API key - overrides profile and authentication environment variables
     ///
     /// Without explicit credential flags, environment precedence is LANCEDB_API_KEY,
-    /// LANCEDB_OIDC_ACCESS_TOKEN, then LANCEDB_OIDC_ACCESS_TOKEN_FILE.
+    /// LANCEDB_OIDC_ACCESS_TOKEN, then LANCEDB_OIDC_ACCESS_TOKEN_FILE. Any of these
+    /// environment variables overrides the profile's credentials.
     #[arg(long, conflicts_with = "oidc_access_token_file")]
     pub api_key: Option<String>,
 
@@ -1434,6 +1446,22 @@ mod tests {
                 .unwrap()
                 .url(),
             "http://db.example.com:80"
+        );
+    }
+
+    #[test]
+    fn test_parse_grpc_endpoint_port_defaults() {
+        let port = |addr| parse_grpc_endpoint(addr, DEFAULT_SQL_PORT).unwrap().port;
+        assert_eq!(port("db.example.com"), DEFAULT_SQL_PORT);
+        assert_eq!(port("grpcs://db.example.com"), 443);
+        assert_eq!(port("https://db.example.com"), 443);
+        assert_eq!(port("grpc://db.example.com"), 80);
+        assert_eq!(port("http://db.example.com"), 80);
+        assert_eq!(
+            parse_endpoint("db.example.com", DEFAULT_HTTP_PORT)
+                .unwrap()
+                .port,
+            DEFAULT_HTTP_PORT
         );
     }
 
