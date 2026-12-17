@@ -6378,6 +6378,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 42);
+
+        let table = Table::new_with_handler("my_table", |request| {
+            let body: serde_json::Value =
+                serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+            assert_eq!(body["predicate"], "(`\\````` = 'v')");
+            http::Response::builder().status(200).body("42").unwrap()
+        });
+        let expr = crate::expr::col("\\``").eq(crate::expr::lit("v"));
+        let count = table
+            .base_table()
+            .count_rows(Some(Filter::Datafusion(expr)))
+            .await
+            .unwrap();
+        assert_eq!(count, 42);
     }
 
     async fn collect_body(body: Body) -> Vec<u8> {
@@ -19607,7 +19621,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_query_with_datafusion_filter() {
-        use datafusion_expr::{col, lit};
+        use crate::expr::{col, lit};
 
         let expected_data = RecordBatch::try_new(
             Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
@@ -19626,7 +19640,7 @@ mod tests {
             // The Datafusion expression should be serialized to SQL
             let filter = body.get("filter").expect("filter should be present");
             let filter_str = filter.as_str().expect("filter should be a string");
-            // col("x") > lit(10) AND col("status") = lit("active")
+            assert!(filter_str.contains("`a````b`"));
             assert!(
                 filter_str.contains("x") && filter_str.contains("10"),
                 "Filter should contain 'x' and '10', got: {}",
@@ -19647,7 +19661,10 @@ mod tests {
         });
 
         // Use only_if_expr with a Datafusion expression
-        let expr = col("x").gt(lit(10)).and(col("status").eq(lit("active")));
+        let expr = col("x")
+            .gt(lit(10))
+            .and(col("status").eq(lit("active")))
+            .and(col("a``b").is_not_null());
         let data = table
             .query()
             .only_if_expr(expr)
