@@ -1869,8 +1869,8 @@ class BoostQuery(FullTextQuery):
         The boost factor for the negative query.
     """
 
-    positive: FullTextQuery
-    negative: FullTextQuery
+    positive: pydantic.SerializeAsAny[FullTextQuery]
+    negative: pydantic.SerializeAsAny[FullTextQuery]
     negative_boost: float = pydantic.Field(0.5, kw_only=True)
 
     def query_type(self) -> FullTextQueryType:
@@ -1958,7 +1958,7 @@ class BooleanQuery(FullTextQuery):
         and a FullTextQuery to apply.
     """
 
-    queries: list[tuple[Occur, FullTextQuery]]
+    queries: list[tuple[Occur, pydantic.SerializeAsAny[FullTextQuery]]]
 
     def query_type(self) -> FullTextQueryType:
         return FullTextQueryType.BOOLEAN
@@ -2057,7 +2057,7 @@ class FullTextSearchQuery(pydantic.BaseModel):
     )
 
     columns: Optional[List[str]] = None
-    query: Union[str, FullTextQuery]
+    query: Union[str, pydantic.SerializeAsAny[FullTextQuery]]
     wand_factor: Optional[float] = None
     operator: Optional[FullTextOperator] = None
 
