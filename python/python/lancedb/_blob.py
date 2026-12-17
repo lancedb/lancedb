@@ -480,12 +480,25 @@ def read_row_ids_from_hits(hits: pa.Table, blob_column: str) -> list[int]:
 def _find_row_id_in_any_column(tbl: pa.Table) -> Optional[list[int]]:
     for name in tbl.column_names:
         column = tbl.column(name)
+        # Combining chunks copies the column, so skip types that cannot carry a
+        # row id before paying for it.
+        if not _type_has_row_id(column.type):
+            continue
         if isinstance(column, pa.ChunkedArray):
             column = column.combine_chunks()
         row_ids = _find_row_id_in_struct(column)
         if row_ids is not None:
             return row_ids
     return None
+
+
+def _type_has_row_id(data_type: pa.DataType) -> bool:
+    if not pa.types.is_struct(data_type):
+        return False
+    return any(
+        field.name == ROW_ID_FIELD_NAME or _type_has_row_id(field.type)
+        for field in data_type
+    )
 
 
 def _find_row_id_in_struct(array: pa.Array) -> Optional[list[int]]:

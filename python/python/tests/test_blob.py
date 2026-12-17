@@ -808,6 +808,100 @@ def test_auto_row_id_stash_round_trip():
     assert read_row_ids_from_hits(stashed, "image") == row_ids
 
 
+def _chunked(array, chunks):
+    step = len(array) // chunks
+    return pa.chunked_array(
+        [array.slice(i * step, step) for i in range(chunks)], type=array.type
+    )
+
+
+def _with_row_ids(descriptor, row_ids):
+    names = [field.name for field in descriptor.type]
+    children = [
+        pa.array(row_ids, pa.uint64())
+        if name == "_lance_row_id"
+        else descriptor.field(name)
+        for name in names
+    ]
+    return pa.StructArray.from_arrays(children, names=names)
+
+
+def test_aliased_blob_row_id_lookup_skips_unrelated_columns():
+    rows = 1024
+    chunks = 8
+    table = _blob_table(
+        "alias_row_id_lookup",
+        [{"id": i, "image": b"blob-%d" % i} for i in range(rows)],
+    )
+    hits = table.search().select({"id": "id", "pic": "image"}).limit(rows).to_arrow()
+    descriptor = hits["pic"].combine_chunks()
+    ids = hits["id"].to_pylist()
+    wide = pa.table(
+        {
+            "text": _chunked(pa.array(["x" * 1024] * rows), chunks),
+            "vec": _chunked(
+                pa.FixedSizeListArray.from_arrays(
+                    pa.array([0.5] * (rows * 128), pa.float32()), 128
+                ),
+                chunks,
+            ),
+            "plain": _chunked(
+                pa.StructArray.from_arrays([pa.array(range(rows))], names=["k"]),
+                chunks,
+            ),
+            "pic": _chunked(descriptor, chunks),
+        }
+    )
+
+    pool = pa.proxy_memory_pool(pa.default_memory_pool())
+    previous = pa.default_memory_pool()
+    pa.set_memory_pool(pool)
+    try:
+        blobs = table.fetch_blobs("image", wide).to_pylist()
+        peak = pool.max_memory()
+    finally:
+        pa.set_memory_pool(previous)
+
+    assert blobs == [b"blob-%d" % i for i in ids]
+    # Combining the text and vector columns first allocated about 1 MiB here.
+    assert peak < 256 * 1024
+
+
+def test_aliased_blob_row_id_lookup_keeps_first_match_order():
+    table = _blob_table(
+        "alias_row_id_order",
+        [{"id": i, "image": b"blob-%d" % i} for i in range(4)],
+    )
+    hits = table.search().select({"id": "id", "pic": "image"}).limit(4).to_arrow()
+    descriptor = hits["pic"].combine_chunks()
+    forward = hits["id"].to_pylist()
+    reverse = forward[::-1]
+    first = _with_row_ids(descriptor, forward)
+    second = _with_row_ids(descriptor, reverse)
+    no_row_id = pa.StructArray.from_arrays([pa.array(range(4))], names=["k"])
+    wrapper = pa.StructArray.from_arrays([first], names=["inner"])
+
+    def lookup(columns):
+        tbl = pa.table({name: _chunked(col, 2) for name, col in columns})
+        return table.fetch_blobs("image", tbl).to_pylist()
+
+    expected = [b"blob-%d" % i for i in forward]
+    flipped = [b"blob-%d" % i for i in reverse]
+    assert lookup([("a", no_row_id), ("b", first), ("c", second)]) == expected
+    assert lookup([("a", second), ("b", first)]) == flipped
+    assert lookup([("a", no_row_id), ("w", wrapper), ("c", second)]) == expected
+    assert (
+        lookup(
+            [
+                ("a", no_row_id),
+                ("w", pa.StructArray.from_arrays([no_row_id], names=["inner"])),
+                ("c", second),
+            ]
+        )
+        == flipped
+    )
+
+
 def test_blob_query_omits_auto_row_id():
     table = _blob_table("rowid", [{"id": 1, "image": b"x"}])
     hits = table.search().limit(10).to_arrow()
