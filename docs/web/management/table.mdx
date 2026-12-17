@@ -224,7 +224,7 @@ names = list(db.list_tables())
 
 ```typescript TypeScript icon="square-js"
 const tbl = await db.openTable("documents");
-await db.tableNames();
+for await (const name of db.listTables()) console.log(name);
 ```
 
 </CodeGroup>
@@ -437,7 +437,7 @@ returned job has already finished.
 | create | `create_table` | `createTable` | `CREATE TABLE` |
 | create empty | `create_table(schema=)` | `createEmptyTable` | `CREATE TABLE` |
 | open | `open_table` | `openTable` | -- |
-| list | `table_names`, `list_tables` | `tableNames`, `listTables` | -- |
+| list | `list_tables` | `listTables` | -- |
 | exists | `table_exists` | -- | -- |
 | rename | `rename_table` | `renameTable` | -- |
 | clone | `clone_table` | `cloneTable` | -- |

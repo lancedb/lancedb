@@ -1976,7 +1976,7 @@ class LanceDBConnection(DBConnection):
     LanceTable(name='my_table', ...)
     >>> db.create_table("another_table", data=[{"vector": [0.4, 0.4], "b": 6}])
     LanceTable(name='another_table', ...)
-    >>> sorted(db.table_names())
+    >>> sorted(db.list_tables())
     ['another_table', 'my_table']
     >>> len(db)
     2
