@@ -1017,6 +1017,24 @@ def test_language(mem_db: DBConnection):
     assert len(results) == 0
 
 
+@pytest.mark.parametrize(
+    ("language_code", "language", "text"),
+    [("nl", "Dutch", "huizen"), ("el", "Greek", "άνθρωποι")],
+)
+def test_tokenizer_name_accepts_standard_language_codes(
+    tmp_path, language_code, language, text
+):
+    configs = ldb.table.LanceTable.infer_tokenizer_configs(f"{language_code}_stem")
+    assert configs["language"] == language
+    assert configs["stem"] is True
+
+    table = ldb.connect(tmp_path).create_table("documents", [{"id": 1, "text": text}])
+
+    table.create_fts_index("text", tokenizer_name=f"{language_code}_stem", replace=True)
+
+    assert table.search(text, query_type="fts").to_list()[0]["id"] == 1
+
+
 def test_tokenize_uses_simple_index_tokenizer(mem_db: DBConnection):
     data = pa.table({"text": ["Running in cafés"], "other": ["Running in cafés"]})
     table = mem_db.create_table("test_tokenize", data=data)

@@ -4,6 +4,7 @@
 import base64
 import io
 import json
+import threading
 from datetime import datetime, timedelta, timezone
 
 import boto3
@@ -52,6 +53,60 @@ def stub_embedding(stub, model_id, response, truncated=False):
             "accept": "application/json",
         },
     )
+
+
+@pytest.mark.parametrize(
+    "response, message",
+    [
+        ({"message": "throttled"}, "^throttled$"),
+        ({}, "^Bedrock Titan response must contain"),
+        ({"embedding": None}, "^Bedrock Titan response must contain"),
+        (None, "^Bedrock Titan returned an unexpected response"),
+    ],
+)
+@pytest.mark.parametrize("model_name", ["bedrock-text", "bedrock-image"])
+def test_bedrock_titan_rejects_malformed_responses(
+    bedrock_runtime, model_name, response, message
+):
+    model = get_registry().get(model_name).create(max_retries=0)
+    with Stubber(bedrock_runtime) as stub:
+        stub_embedding(stub, model.name, response)
+        with pytest.raises(ValueError, match=message):
+            model.compute_query_embeddings("query")
+        stub.assert_no_pending_responses()
+
+
+@pytest.mark.parametrize(
+    "vector",
+    [[], ["1"], [True], [float("nan")], [float("inf")]],
+    ids=["empty", "non-numeric", "bool", "nan", "infinity"],
+)
+def test_bedrock_titan_rejects_invalid_vectors(bedrock_runtime, vector):
+    model = get_registry().get("bedrock-text").create(max_retries=0)
+    with Stubber(bedrock_runtime) as stub:
+        stub_embedding(stub, model.name, {"embedding": vector})
+        with pytest.raises(ValueError, match="^Bedrock Titan response must contain"):
+            model.compute_query_embeddings("query")
+        stub.assert_no_pending_responses()
+
+
+@pytest.mark.parametrize(
+    "model_name, model_id, embeddings",
+    [
+        ("bedrock-text", "cohere.embed-multilingual-v3", [None]),
+        ("bedrock-text", "cohere.embed-multilingual-v3", [[]]),
+        ("bedrock-image", COHERE_IMAGE, {"float": [None]}),
+    ],
+)
+def test_bedrock_cohere_rejects_invalid_vectors(
+    bedrock_runtime, model_name, model_id, embeddings
+):
+    model = get_registry().get(model_name).create(name=model_id, max_retries=0)
+    with Stubber(bedrock_runtime) as stub:
+        stub_embedding(stub, model_id, {"embeddings": embeddings})
+        with pytest.raises(ValueError, match="^Bedrock Cohere response must contain"):
+            model.compute_query_embeddings("query")
+        stub.assert_no_pending_responses()
 
 
 @pytest.mark.parametrize("model_name", ["bedrock-text", "bedrock-image"])
@@ -265,6 +320,23 @@ def test_bedrock_image_retry_does_not_replay_successful_rows(
     assert table.to_arrow()["vector"].to_pylist() == [red, None, blue]
 
 
+def test_bedrock_image_malformed_vector_fails_add_with_null(tmp_path, bedrock_runtime):
+    model = get_registry().get("bedrock-image").create(max_retries=0)
+
+    class Photo(LanceModel):
+        image: bytes | None = model.SourceField()
+        vector: Vector(model.ndims()) | None = model.VectorField()
+
+    table = lancedb.connect(tmp_path).create_table("photos", schema=Photo)
+    red_png = encode_image(Image.new("RGB", (64, 64), "red"), "PNG")
+    with Stubber(bedrock_runtime) as stub:
+        stub_embedding(stub, TITAN_IMAGE, {"embedding": None})
+        with pytest.raises(RuntimeError, match="non-empty numeric embedding"):
+            table.add([{"image": red_png}], on_bad_vectors="null")
+        stub.assert_no_pending_responses()
+    assert table.count_rows() == 0
+
+
 def test_bedrock_image_local_error_does_not_retry(tmp_path, mocker):
     sleep = mocker.patch("lancedb.embeddings.utils.time.sleep")
     session = mocker.patch.object(boto3, "Session")
@@ -462,6 +534,28 @@ def test_empty_or_null_texts_are_skipped(empty):
 
     assert result == [[5.0], None, [2.0]]
     assert [c["inputText"] for c in client.calls] == ["alpha", "be"]
+
+
+class _ConcurrentBedrockClient:
+    """Answers only once two requests are in flight at the same time."""
+
+    def __init__(self):
+        self.barrier = threading.Barrier(2, timeout=5)
+
+    def invoke_model(self, body, modelId, accept, contentType):
+        text = json.loads(body)["inputText"]
+        self.barrier.wait()
+        body = json.dumps({"embedding": [float(len(text))]}).encode()
+        return {"body": io.BytesIO(body)}
+
+
+def test_bedrock_text_honors_max_concurrency():
+    func = get_registry().get("bedrock-text").create(max_concurrency=2)
+    func.__dict__["client"] = _ConcurrentBedrockClient()
+
+    result = func.compute_source_embeddings(["alpha", None, "", "be"])
+
+    assert result == [[5.0], None, None, [2.0]]
 
 
 def test_add_surfaces_non_string_error_with_drop(tmp_path, monkeypatch):

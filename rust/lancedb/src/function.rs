@@ -270,16 +270,26 @@ pub struct FunctionOutput {
     pub blob_writer_paths: Vec<Vec<BlobWriterPathStep>>,
 }
 
+/// A typed constructor argument shared by every instance of a Function version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixedInitialization {
+    pub field: FunctionParameter,
+    /// A JSON initialization literal, including an explicit null for a nullable field.
+    pub value: Value,
+}
+
 /// Ordered language-neutral Function signature.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionSignature {
     pub inputs: Vec<FunctionParameter>,
     pub output: FunctionOutput,
-    /// Ordered fields of the single initialization row a Function instance is
-    /// created with. Each binding supplies its own values; they are not part
-    /// of the Function version. Empty when the Function takes none.
+    /// Constructor fields that a binding can supply, in declaration order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub initialization: Vec<FunctionParameter>,
+    /// Arguments fixed by the Function version, in declaration order.
+    /// Use an empty vector for definitions with no fixed arguments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fixed_initialization: Vec<FixedInitialization>,
 }
 
 /// One Python environment source.
@@ -2504,6 +2514,36 @@ mod tests {
                 .unwrap()
                 .contains(r#""initialization":[{"#)
         );
+    }
+
+    #[test]
+    fn fixed_initialization_survives_registration_and_version_readback() {
+        let fixed = serde_json::json!([
+            {"field": {"name": "scale", "arrow_type": "float64", "nullable": false}, "value": 0.5},
+            {"field": {"name": "bias", "arrow_type": "int64", "nullable": true}, "value": null}
+        ]);
+        let mut request: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/first_class_functions/v1/remote_function_registration_request.json"
+        ))
+        .unwrap();
+        request["signature"]["fixed_initialization"] = fixed.clone();
+        let (typed, _) =
+            FunctionRegistrationRequest::from_json_with_result_stability(&request.to_string())
+                .unwrap();
+        let wire: Value = serde_json::from_str(&typed.to_canonical_json().unwrap()).unwrap();
+        assert_eq!(wire["signature"]["fixed_initialization"], fixed);
+
+        let mut version: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/first_class_functions/v1/remote_function_version.canonical.json"
+        ))
+        .unwrap();
+        version["signature"]["fixed_initialization"] = fixed;
+        let read = FunctionVersion::from_json(&version.to_string()).unwrap();
+        assert_eq!(
+            read.signature().fixed_initialization,
+            typed.signature.fixed_initialization
+        );
+        assert!(read.signature().initialization.is_empty());
     }
 
     /// Initialization values are transport JSON, validated and re-encoded as

@@ -390,9 +390,11 @@ def _is_non_retryable_error(error: Exception) -> bool:
     if error_type == "AuthenticationError":
         return True
 
-    # Missing credentials/dependencies and image download policy failures will
+    # Missing configuration/dependencies and image download policy failures will
     # fail the same way on every attempt.
-    if isinstance(error, (MissingApiKeyError, ImportError, _ImageDownloadError)):
+    if isinstance(
+        error, (MissingEmbeddingConfigError, ImportError, _ImageDownloadError)
+    ):
         return True
 
     status = _get_http_status(error)
@@ -525,7 +527,11 @@ def url_retrieve(
         raise ConnectionError("Could not download image") from err
 
 
-class MissingApiKeyError(ValueError):
+class MissingEmbeddingConfigError(ValueError):
+    """Raised when a required embedding provider setting is missing."""
+
+
+class MissingApiKeyError(MissingEmbeddingConfigError):
     """Raised when an embedding provider's API key is not set."""
 
 

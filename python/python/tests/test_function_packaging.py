@@ -128,6 +128,96 @@ def test_class_function_declares_inputs_output_and_initialization():
     assert "class scale:" in source and "@function" not in source
 
 
+class Embed:
+    def __init__(self, width: int, scale: float, *, bias: float = 0.0):
+        self.width = width
+        self.scale = scale
+        self.bias = bias
+
+    def __call__(self, x: float | None) -> list[float]:
+        return [0.0 if x is None else x * self.scale + self.bias] * self.width
+
+
+@function(init={"bias": None, "offsets": [2, 3]})
+class Shift:
+    def __init__(self, offsets: list[int], bias: int = 4):
+        self.delta = offsets.pop() + bias
+
+    def __call__(self, x: int) -> int:
+        return x + self.delta
+
+
+def test_definition_fixes_embedding_width_across_instances_and_dry_runs():
+    def embedding(width):
+        return function(
+            Embed, init={"width": width}, output_schema=pa.list_(pa.float32(), width)
+        )
+
+    versions = [embedding(384), embedding(512)]
+    batch = pa.record_batch({"x": [None, 3.0]})
+    for width, definition in zip((384, 512), versions):
+        request = definition.registration_request
+        assert [f.name for f in request.signature.initialization] == ["scale", "bias"]
+        signature = json.loads(request.to_canonical_json())["signature"]
+        assert signature["fixed_initialization"] == [
+            {
+                "field": {"name": "width", "arrow_type": "int64", "nullable": False},
+                "value": width,
+            }
+        ]
+        payload = json.loads(
+            (FIXTURES / "remote_function_version.canonical.json").read_text()
+        )
+        version = FunctionVersion.from_json(
+            json.dumps({**payload, "signature": signature})
+        )
+        assert version.signature == request.signature
+        assert version(x=col("x"), scale=2).initialization == {"scale": 2}
+        with pytest.raises(TypeError, match="width"):
+            version(x=col("x"), scale=2, width=width)
+        with pytest.raises(TypeError, match="width"):
+            definition(2, width=width)
+        with pytest.raises(TypeError):
+            definition(2, 1)
+        with pytest.raises(ValueError, match="width"):
+            definition.dry_run(batch, init={"scale": 2, "width": width})
+        instance = definition(2, bias=1)
+        assert instance(None) == [0.0] * width
+        assert instance(3) == [7.0] * width
+        result = definition.dry_run(batch, init={"scale": 2, "bias": 1})
+        assert result.values.to_pylist() == [[0.0] * width, [7.0] * width]
+
+
+def test_fixed_initialization_snapshots_values_and_applies_defaults():
+    assert Shift()(1) == Shift()(1) == 8
+    request = json.loads(Shift.registration_request.to_canonical_json())
+    assert "initialization" not in request["signature"]
+    assert [p["value"] for p in request["signature"]["fixed_initialization"]] == [
+        [2, 3],
+        None,
+    ]
+    schema = pa.schema([pa.field("x", pa.int64(), nullable=False)])
+    result = Shift.dry_run(pa.record_batch([[1]], schema=schema))
+    assert result.values.to_pylist() == [8]
+
+
+def test_fixed_initialization_is_checked_at_definition():
+    with pytest.raises(TypeError, match="class"):
+        function(lambda x: x, init={"width": 1})
+    with pytest.raises(ValueError, match="unknown"):
+        function(Embed, init={"unknown": 1})
+    with pytest.raises(TypeError, match="width"):
+        function(Embed, init={"width": True})
+    with pytest.raises(TypeError, match="constant"):
+        function(Embed, init={"width": col("x")})
+    with pytest.raises(ValueError, match="width"):
+        function(Embed, init={"width": None})
+    assert (
+        function(Embed, init={}).registration_request
+        == function(Embed).registration_request
+    )
+
+
 def test_function_without_initialization_keeps_its_wire_form():
     @function
     def double(value: int) -> int:
@@ -135,6 +225,7 @@ def test_function_without_initialization_keeps_its_wire_form():
 
     request = json.loads(double.registration_request.to_canonical_json())
     assert "initialization" not in request["signature"]
+    assert "fixed_initialization" not in request["signature"]
     assert request["artifact"]["kind"] == "python_callable"
 
 
@@ -1656,6 +1747,17 @@ def test_module_entry_class_and_cached_call(helper_package):
     result = fn.dry_run(module_batch([4]), init={"factor": 3})
     assert result.values is not None, result
     assert result.values.to_pylist() == [12]
+
+    init = {"factor": 5}
+    fixed = FunctionDefinition.from_module(
+        module.Scale, name="scale", code=[module], init=init
+    )
+    init["factor"] = 9
+    assert fixed.registration_request.signature.initialization == ()
+    assert fixed.registration_request.runtime == fn.registration_request.runtime
+    assert fixed.registration_request.artifact == fn.registration_request.artifact
+    assert fixed()(4) == 20
+    assert fixed.dry_run(module_batch([4])).values.to_pylist() == [20]
 
 
 @pytest.mark.parametrize("wrapper", ["async def wrapped(value)", "def wrapped()"])
