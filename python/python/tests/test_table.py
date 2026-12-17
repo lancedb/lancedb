@@ -8,6 +8,7 @@ import gc
 import json
 import os
 import pickle
+import subprocess
 import sys
 import threading
 import warnings
@@ -8302,6 +8303,25 @@ def test_drop_columns_from_generator(mem_db: DBConnection):
     remaining = table.to_arrow()
     assert remaining.column_names == ["id", "value"]
     assert remaining.to_pylist() == [{"id": 0, "value": 2}, {"id": 1, "value": 3}]
+
+
+def test_drop_columns_from_reentrant_generator():
+    code = """
+import lancedb
+import pyarrow as pa
+
+table = lancedb.connect("memory://").create_table(
+    "t", pa.table({"id": [1], "tmp": [2]})
+)
+
+def columns():
+    if not table.list_indices():
+        yield "tmp"
+
+table.drop_columns(columns())
+assert table.to_arrow().column_names == ["id"]
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=10)
 
 
 @pytest.mark.asyncio
