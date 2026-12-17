@@ -41,8 +41,27 @@ def _table_from_batches(
 ) -> pa.Table:
     schema = batches[0].schema
     return pa.Table.from_batches(
-        list(_checked_batches(batches, schema, target_schema)), schema=schema
+        [
+            _align_batch_columns(batch, schema)
+            for batch in _checked_batches(batches, schema, target_schema)
+        ],
+        schema=schema,
     )
+
+
+def _align_batch_columns(batch, schema: pa.Schema):
+    names = batch.schema.names
+    if names != schema.names and sorted(names) == sorted(schema.names):
+        if len(set(names)) == len(names):
+            aligned = batch.select(schema.names)
+            # Reordering must not introduce a cast that can drop values.
+            if not aligned.schema.equals(schema):
+                raise ValueError(
+                    "Reordered append batch has different field types."
+                    f"\nExpected:\n{schema}\nGot:\n{aligned.schema}"
+                )
+            return aligned
+    return batch
 
 
 # pyarrow's default scanner settings are tuned for narrow rows. For wide rows
@@ -310,15 +329,17 @@ def _from_iterable(
         for item in data:
             batch = to_arrow(item)
             _validate_batch_extensions(batch.schema, schema, target_schema)
+            if target_schema is not None:
+                batch = _align_batch_columns(batch, schema)
             if batch.schema != schema:
                 try:
                     batch = batch.cast(schema)
-                except pa.lib.ArrowInvalid:
+                except pa.ArrowInvalid as error:
                     raise ValueError(
                         f"Input iterator yielded a batch with schema that "
                         f"does not match the schema of other batches.\n"
-                        f"Expected:\n{schema}\nGot:\n{batch.schema}"
-                    )
+                        f"Expected:\n{schema}\nGot:\n{batch.schema}\n{error}"
+                    ) from error
             yield from batch.to_batches()
 
     reader = pa.RecordBatchReader.from_batches(schema, iter())
