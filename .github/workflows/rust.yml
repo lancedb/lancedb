@@ -309,8 +309,8 @@ jobs:
 
   macos:
     name: ${{ matrix.phase == 'tests' && format('macos ({0})', matrix.mac-runner) || format('macos-doc ({0})', matrix.mac-runner) }}
-    # Rebuilding test binaries on macOS 26 can take most of an hour even with cached dependencies.
-    timeout-minutes: ${{ matrix.mac-runner == 'macos-26' && matrix.phase == 'tests' && 90 || 60 }}
+    # Rebuilding test binaries on macOS 26 can take over an hour even with cached dependencies.
+    timeout-minutes: ${{ matrix.mac-runner == 'macos-26' && matrix.phase == 'tests' && 120 || 60 }}
     strategy:
       matrix:
         mac-runner: ["macos-15", "macos-26"]
