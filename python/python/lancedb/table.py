@@ -4745,7 +4745,7 @@ class Table(ABC):
             vector_column_name=vector_column_name,
         )
 
-        return LanceQueryBuilder.create(
+        return LanceQueryBuilder._create(
             self,
             query,
             query_type,
@@ -4754,6 +4754,7 @@ class Table(ABC):
             fts_columns=fts_columns or [],
             fast_search=fast_search,
             operator=operator,
+            schema=schema,
         )
 
     @abstractmethod
