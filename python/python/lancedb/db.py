@@ -551,6 +551,9 @@ class DBConnection(EnforceOverrides):
 
             - pandas.DataFrame
 
+            - duckdb.DuckDBPyRelation, which is read fully into memory as a
+              pyarrow.Table before it is written
+
             - pyarrow.Table or pyarrow.RecordBatch
         schema: The schema of the table, *optional*
             Acceptable types are:
@@ -3578,6 +3581,9 @@ class AsyncConnection(object):
               (single-row dicts are rejected)
 
             - pandas.DataFrame
+
+            - duckdb.DuckDBPyRelation, which is read fully into memory as a
+              pyarrow.Table before it is written
 
             - pyarrow.Table or pyarrow.RecordBatch
         schema: The schema of the table, *optional*

@@ -4316,6 +4316,9 @@ class Table(ABC):
 
             - pandas.DataFrame
 
+            - duckdb.DuckDBPyRelation, which is read fully into memory as a
+              pyarrow.Table before it is written
+
             - pyarrow.Table, pyarrow.RecordBatch, or pyarrow.RecordBatchReader
         mode: str
             The mode to use when writing the data. Valid values are
@@ -11190,6 +11193,9 @@ class AsyncTable:
             - list-of-dict
 
             - pandas.DataFrame
+
+            - duckdb.DuckDBPyRelation, which is read fully into memory as a
+              pyarrow.Table before it is written
 
             - pyarrow.Table, pyarrow.RecordBatch, or pyarrow.RecordBatchReader
         mode: str
