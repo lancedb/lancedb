@@ -796,12 +796,10 @@ impl Config {
     /// Load config from a specific path
     pub fn load_from_path(path: &Path) -> Result<Self> {
         let (config, unused) = Self::load_from_path_impl(path)?;
+        // Warnings go to stderr: stdout carries only results, such as `--format json`.
+        let shown_path = display_config_path(path);
         for unused_key in unused {
-            println!(
-                "While parsing {}, ignored unused configuration key: {}",
-                path.to_string_lossy(),
-                unused_key
-            );
+            eprintln!("warning: ignored unknown configuration key {unused_key} in {shown_path}");
         }
         Ok(config)
     }
@@ -916,6 +914,20 @@ impl Config {
     pub fn set_default_profile(&mut self, name: &str) {
         self.default_profile = Some(name.to_string());
     }
+}
+
+/// Show a config path with the home directory as `~`, so diagnostics don't
+/// put the user's home directory, and usually login name, in captured output.
+fn display_config_path(path: &Path) -> String {
+    UserDirs::new()
+        .and_then(|dirs| {
+            path.strip_prefix(dirs.home_dir())
+                .ok()
+                .map(|rest| Path::new("~").join(rest))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
 }
 
 #[cfg(test)]

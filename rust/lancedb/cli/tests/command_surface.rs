@@ -101,6 +101,38 @@ fn invalid_config_diagnostics_do_not_print_credentials() {
     }
 }
 
+/// An unknown config key warns on stderr only, so stdout stays parseable,
+/// and the warning doesn't print the home directory.
+#[test]
+fn unknown_config_keys_warn_on_stderr_without_the_home_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let config_dir = home.path().join(".lancedb");
+    std::fs::create_dir(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "[profiles.default]\nbogus_key = 1\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_lancedb"))
+        .args(["profile", "list"])
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stdout.contains("bogus_key"), "{stdout}");
+    assert!(
+        stderr.contains("warning: ignored unknown configuration key profiles.default.bogus_key"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("~/.lancedb/config.toml"), "{stderr}");
+    assert!(
+        !stderr.contains(&*home.path().to_string_lossy()),
+        "{stderr}"
+    );
+}
+
 /// Piped SQL that cannot run fails rather than printing usage and exiting 0.
 #[test]
 fn piped_sql_without_an_endpoint_fails() {
