@@ -3793,6 +3793,24 @@ def test_getitems_rejects_missing_offsets(tmp_path):
         table.__getitems__([0, 99])
 
 
+def test_getitems_empty_offsets(tmp_path):
+    db = lancedb.connect(tmp_path)
+    schema = pa.schema(
+        [pa.field("idx", pa.int64(), nullable=False), pa.field("name", pa.string())],
+        metadata={b"k": b"v"},
+    )
+    table = db.create_table(
+        "test", pa.table({"idx": [0, 1], "name": ["a", "b"]}, schema=schema)
+    )
+    empty_table = db.create_table("empty", schema=schema)
+
+    for tbl in (table, empty_table):
+        for offsets in ([], (), range(0), np.array([], dtype=np.int64)):
+            result = tbl.__getitems__(offsets)
+            assert result.num_rows == 0
+            assert result.schema.equals(schema, check_metadata=True)
+
+
 @pytest.mark.asyncio
 async def test_query_timeout_async(tmp_path):
     db = await lancedb.connect_async(tmp_path)
