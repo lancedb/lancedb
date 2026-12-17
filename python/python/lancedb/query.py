@@ -157,16 +157,56 @@ def _parse_json_value(value: Any, field: pa.Field) -> Any:
     return value
 
 
+def _json_parse_field(field: pa.Field) -> Optional[pa.Field]:
+    """Cut `field` down to the branches that reach a JSON field, or return None.
+
+    `_parse_json_value` only descends into what the field it is given describes,
+    so passing the result skips vectors and other values that cannot hold JSON.
+    """
+    if _is_json_field(field):
+        return field
+
+    data_type = field.type
+    if pa.types.is_struct(data_type):
+        children = [c for c in map(_json_parse_field, data_type) if c is not None]
+        return field.with_type(pa.struct(children)) if children else None
+
+    if (
+        pa.types.is_list(data_type)
+        or pa.types.is_large_list(data_type)
+        or pa.types.is_fixed_size_list(data_type)
+    ):
+        item = _json_parse_field(data_type.value_field)
+        return None if item is None else field.with_type(pa.list_(item))
+
+    if pa.types.is_map(data_type):
+        key = _json_parse_field(data_type.key_field)
+        item = _json_parse_field(data_type.item_field)
+        if key is None and item is None:
+            return None
+        return field.with_type(
+            pa.map_(
+                data_type.key_field if key is None else key,
+                data_type.item_field if item is None else item,
+            )
+        )
+
+    return None
+
+
 def _to_pylist(table: pa.Table, parse_json: bool) -> List[dict]:
     rows = table.to_pylist()
     if not parse_json:
         return rows
 
-    fields = list(table.schema)
-    return [
-        {field.name: _parse_json_value(row[field.name], field) for field in fields}
-        for row in rows
-    ]
+    # The last column wins for a repeated name, as it does in `to_pylist`.
+    fields = {field.name: field for field in table.schema}
+    plan = {name: _json_parse_field(field) for name, field in fields.items()}
+    json_fields = [(name, field) for name, field in plan.items() if field is not None]
+    for row in rows:
+        for name, field in json_fields:
+            row[name] = _parse_json_value(row[name], field)
+    return rows
 
 
 def _top_level_alias_key(alias: Any) -> str | None:
