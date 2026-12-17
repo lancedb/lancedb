@@ -275,6 +275,30 @@ def test_oci_genai_rejects_wrong_embedding_count(fake_oci, count):
         _create().compute_source_embeddings(["first", "", "last"])
 
 
+@pytest.mark.parametrize(
+    "data",
+    [
+        pytest.param(None, id="null-data"),
+        pytest.param(SimpleNamespace(embeddings=None), id="null-embeddings"),
+        pytest.param(SimpleNamespace(embeddings="x"), id="str"),
+        pytest.param(SimpleNamespace(embeddings=b"x"), id="bytes"),
+        pytest.param(SimpleNamespace(embeddings=bytearray(b"x")), id="bytearray"),
+        pytest.param(SimpleNamespace(embeddings={0: [1.0]}), id="non-sequence"),
+    ],
+)
+@pytest.mark.parametrize("probe_dimensions", [False, True], ids=["generate", "ndims"])
+def test_oci_genai_rejects_missing_embedding_sequence(fake_oci, data, probe_dimensions):
+    _client(fake_oci).embed_text.side_effect = [SimpleNamespace(data=data)]
+    func = _create()
+
+    with pytest.raises(ValueError, match="^OCI response is missing embeddings$"):
+        if probe_dimensions:
+            func.ndims()
+        else:
+            func.generate_embeddings(["hello"])
+    assert "_resolved_ndims" not in func.__dict__
+
+
 def test_oci_genai_empty_inputs_are_skipped(fake_oci):
     func = _create()
     assert func.compute_source_embeddings([]) == []

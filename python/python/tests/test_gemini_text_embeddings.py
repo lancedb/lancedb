@@ -199,7 +199,7 @@ def test_source_embeddings_reject_compensating_chunk_counts(
 def test_source_embeddings_reject_missing_embeddings(
     fake_genai, monkeypatch, response, expected_message
 ):
-    model = get_registry().get("gemini-text").create()
+    model = get_registry().get("gemini-text").create(dim=2)
     monkeypatch.setattr(
         model.client.models,
         "embed_content",
@@ -236,7 +236,7 @@ def test_source_embeddings_preserve_null_and_empty_positions_across_chunks(
 
 
 def test_source_embeddings_missing_value_reports_caller_index(fake_genai, monkeypatch):
-    model = get_registry().get("gemini-text").create()
+    model = get_registry().get("gemini-text").create(dim=2)
     monkeypatch.setattr(
         model.client.models,
         "embed_content",
@@ -249,4 +249,18 @@ def test_source_embeddings_missing_value_reports_caller_index(fake_genai, monkey
     )
 
     with pytest.raises(ValueError, match="missing embedding values at index 3"):
+        model.compute_source_embeddings([None, "a", "", "b"])
+
+
+@pytest.mark.parametrize("values", [[0.1], [0.1, 0.2, 0.3], [[0.1, 0.2]], 0.1])
+def test_gemini_text_checks_vector_shape_before_normalization(
+    fake_genai, monkeypatch, values
+):
+    model = get_registry().get("gemini-text").create(dim=2, normalize=True)
+    response = SimpleNamespace(
+        embeddings=[SimpleNamespace(values=RAW["a"]), SimpleNamespace(values=values)]
+    )
+    monkeypatch.setattr(model.client.models, "embed_content", lambda **kwargs: response)
+
+    with pytest.raises(ValueError, match=r"shape .* at index 3, expected"):
         model.compute_source_embeddings([None, "a", "", "b"])

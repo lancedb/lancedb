@@ -10,6 +10,7 @@ from pydantic import Field, field_validator
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
+from .utils import MissingApiKeyError
 
 if TYPE_CHECKING:
     import numpy as np
@@ -220,5 +221,10 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
             if self.api_version is not None:
                 kwargs["api_version"] = self.api_version
             return openai.AzureOpenAI(**kwargs)
-        else:
+
+        try:
             return openai.OpenAI(**kwargs)
+        except openai.OpenAIError as e:
+            # The client only fails here when credentials are missing, which
+            # retrying cannot fix.
+            raise MissingApiKeyError(str(e)) from e

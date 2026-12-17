@@ -3312,19 +3312,19 @@ impl Table {
         })
     }
 
-    #[pyo3(signature = (column, *, limit=None, version=None))]
+    #[pyo3(signature = (column, *, version=None, row_ids=None))]
     pub fn function_provenance(
         self_: PyRef<'_, Self>,
         column: String,
-        limit: Option<usize>,
         version: Option<u64>,
+        row_ids: Option<Vec<u64>>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();
         future_into_py(self_.py(), async move {
             let result = inner
                 .function_provenance(
                     &column,
-                    lancedb::function::FunctionProvenanceOptions { limit, version },
+                    lancedb::function::FunctionProvenanceOptions { version, row_ids },
                 )
                 .await
                 .infer_error()?;
@@ -3515,19 +3515,20 @@ impl Table {
                     .extract()?;
                 let rename = {
                     // We prefer rename, but support name for backwards compatibility
-                    let rename = if let Ok(Some(rename)) = alteration.get_item("rename") {
-                        Some(rename)
-                    } else {
-                        alteration.get_item("name")?
+                    let rename = match alteration.get_item("rename")? {
+                        Some(rename) if !rename.is_none() => Some(rename),
+                        _ => alteration.get_item("name")?.filter(|val| !val.is_none()),
                     };
                     rename.map(|name| name.extract()).transpose()?
                 };
                 let nullable = alteration
                     .get_item("nullable")?
+                    .filter(|val| !val.is_none())
                     .map(|val| val.extract())
                     .transpose()?;
                 let data_type = alteration
                     .get_item("data_type")?
+                    .filter(|val| !val.is_none())
                     .map(|val| DataType::from_pyarrow_bound(&val))
                     .transpose()?;
                 Ok(ColumnAlteration {

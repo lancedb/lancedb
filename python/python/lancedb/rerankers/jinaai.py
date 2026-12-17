@@ -2,27 +2,16 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
-import math
 import os
-import struct
 from functools import cached_property
 from typing import Union
 
 import pyarrow as pa
 
 from .base import Reranker
-from .util import validate_document_indices
+from .util import is_valid_relevance_score, validate_document_indices
 
 API_URL = "https://api.jina.ai/v1/rerank"
-
-
-def _is_valid_relevance_score(value: object) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return math.isfinite(struct.unpack("!f", struct.pack("!f", float(value)))[0])
-    except OverflowError:
-        return False
 
 
 class JinaReranker(Reranker):
@@ -36,8 +25,9 @@ class JinaReranker(Reranker):
         The name of the cross reanker model to use
     column : str, default "text"
         The name of the column to use as input to the cross encoder model.
-    top_n : str, default None
-        The number of results to return. If None, will return all results.
+    top_n : int, default None
+        The number of results to return. Must be a positive, non-boolean
+        integer or None. If None, will return all results.
     api_key : str, default None
         The api key to access Jina API. If you pass None or a blank string, the
         JINA_API_KEY environment variable is used.
@@ -45,7 +35,7 @@ class JinaReranker(Reranker):
     Raises
     ------
     ValueError
-        If the API key is missing or blank.
+        If top_n is invalid or the API key is missing or blank.
     requests.HTTPError
         If the Jina API returns an unsuccessful HTTP response.
     RuntimeError
@@ -61,6 +51,10 @@ class JinaReranker(Reranker):
         api_key: Union[str, None] = None,
     ):
         super().__init__(return_score)
+        if top_n is not None and (
+            isinstance(top_n, bool) or not isinstance(top_n, int) or top_n <= 0
+        ):
+            raise ValueError("top_n must be a positive integer or None")
         self.model_name = model_name
         self.column = column
         self.top_n = top_n
@@ -114,7 +108,7 @@ class JinaReranker(Reranker):
         if not isinstance(results, list) or not all(
             isinstance(result, dict)
             and "index" in result
-            and _is_valid_relevance_score(result.get("relevance_score"))
+            and is_valid_relevance_score(result.get("relevance_score"))
             for result in results
         ):
             detail = body.get("detail")

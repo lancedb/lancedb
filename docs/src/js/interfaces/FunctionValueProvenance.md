@@ -6,68 +6,68 @@
 
 # Interface: FunctionValueProvenance
 
-The Function and job that produced one stored value.
+One stable ID with producer details only when its status is known.
 
 ## Properties
 
-### column
+### jobId?
 
 ```ts
-column: string;
+optional jobId: string;
 ```
 
 ***
 
-### functionName
+### manifestDigest?
 
 ```ts
-functionName: string;
+optional manifestDigest: string;
 ```
 
 ***
 
-### functionVersion
+### objectId?
 
 ```ts
-functionVersion: string;
+optional objectId: string;
 ```
 
 ***
 
-### jobId
+### publishedVersion?
 
 ```ts
-jobId: string;
+optional publishedVersion: bigint;
 ```
 
 ***
 
-### publishedVersion
+### rowId
 
 ```ts
-publishedVersion: bigint;
+rowId: bigint;
 ```
 
 ***
 
-### rowAddress?
+### sourceVersion?
 
 ```ts
-optional rowAddress: bigint;
+optional sourceVersion: bigint;
 ```
 
 ***
 
-### rowId?
+### status
 
 ```ts
-optional rowId: bigint;
+status: "unknown" | "known" | "row_not_found";
 ```
 
 ***
 
-### sourceVersion
+### version?
 
 ```ts
-sourceVersion: bigint;
+optional version: string;
 ```

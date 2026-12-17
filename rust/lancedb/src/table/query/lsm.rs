@@ -40,7 +40,7 @@ use lance::dataset::mem_wal::{
 use lance_index::mem_wal::{MemWalIndexDetails, ShardManifest};
 use uuid::Uuid;
 
-use super::NativeTable;
+use super::{NativeTable, selects_top_level};
 use crate::DistanceType;
 use crate::error::{Error, Result};
 use crate::query::{DEFAULT_TOP_K, QueryFilter, Select, VectorQueryRequest};
@@ -128,8 +128,6 @@ pub(super) async fn create_lsm_plan(
         )
         .await?
     };
-
-    let plan = super::normalize_unbounded_xtr_tokens(plan).await?;
 
     // Lance appends the primary-key columns internally for dedup and keeps them in
     // the output; drop the ones the user did not request (and auto-projected score
@@ -676,14 +674,6 @@ fn resolve_single_index(
         .filter(|name| spec_maintains(details, name)))
 }
 
-fn selects_top_level(selected: &[String], name: &str) -> bool {
-    selected.iter().any(|c| {
-        c == name
-            || lance_core::datatypes::parse_field_path(c)
-                .is_ok_and(|parts| parts.as_slice() == [name])
-    })
-}
-
 /// Drop the primary-key columns Lance appends internally for dedup when the user's
 /// explicit projection did not request them, and drop unrequested auto-projected
 /// scoring columns (`_distance` / `_score`) when `disable_scoring_autoprojection` is set.
@@ -708,7 +698,7 @@ fn restore_projection(
             .enumerate()
             .filter(|(_, f)| {
                 let name = f.name();
-                if selects_top_level(selected, name) {
+                if selects_top_level(selected, |column| column == name) {
                     return true;
                 }
                 let is_leaked_pk = pk_columns.iter().any(|pk| pk == name);

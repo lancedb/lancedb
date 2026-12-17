@@ -459,6 +459,14 @@ class EmbeddingFunction(BaseModel, ABC):
                 )
             return embeddings
 
+        return self._run_slices(bounds, embed_slice)
+
+    def _run_slices(
+        self,
+        bounds: List[Tuple[int, int]],
+        embed_slice: Callable[[int, int], list],
+    ) -> list:
+        """Run embedding slices with bounded concurrency and preserve input order."""
         results: list = []
         workers = min(self.max_concurrency, len(bounds))
         if workers <= 1:

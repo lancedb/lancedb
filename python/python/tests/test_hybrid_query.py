@@ -25,6 +25,7 @@ import pyarrow.compute as pc
 import pytest
 import pytest_asyncio
 
+from lancedb.arrow import AsyncRecordBatchReader
 from lancedb.index import BTree, FTS, IvfFlat, IvfPq
 from lancedb.table import AsyncTable, LanceTable, Table
 
@@ -78,6 +79,33 @@ async def test_async_hybrid_query(table: AsyncTable):
 
     # ensure there is no rowid by default
     assert "_rowid" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query_type", ["hybrid", "reranked_fts"])
+async def test_async_to_batches_without_row_cap(table: AsyncTable, query_type: str):
+    if query_type == "hybrid":
+        query = table.query().nearest_to([0.0, 0.4]).nearest_to_text("dog")
+    else:
+        query = table.query().nearest_to_text("dog").rerank(RRFReranker())
+    query = query.limit(4)
+    expected = (await query.to_arrow()).num_rows
+
+    reader = await query.to_batches(max_batch_length=0)
+    batches = [batch async for batch in reader]
+
+    assert expected > 0
+    assert sum(batch.num_rows for batch in batches) == expected
+
+
+@pytest.mark.asyncio
+async def test_async_record_batch_reader_without_row_cap():
+    reader = AsyncRecordBatchReader(pa.table({"id": [1, 2, 3]}), max_batch_length=0)
+
+    batches = [batch async for batch in reader]
+
+    assert len(batches) == 1
+    assert batches[0]["id"].to_pylist() == [1, 2, 3]
 
 
 @pytest.mark.parametrize("reranker", [None, LinearCombinationReranker()])

@@ -10,7 +10,7 @@ import pyarrow as pa
 
 from ..util import attempt_import_or_raise
 from .base import Reranker
-from .util import validate_document_indices
+from .util import is_valid_relevance_score, validate_document_indices
 
 
 class VoyageAIReranker(Reranker):
@@ -30,7 +30,8 @@ class VoyageAIReranker(Reranker):
     column : str, default "text"
         The name of the column to use as input to the cross encoder model.
     top_n : int, default None
-        The number of results to return. If None, will return all results.
+        The number of results to return. Must be a positive, non-boolean
+        integer or None. If None, will return all results.
     return_score : str, default "relevance"
         options are "relevance" or "all".
     api_key : str, default None
@@ -50,6 +51,10 @@ class VoyageAIReranker(Reranker):
         truncation: Optional[bool] = True,
     ):
         super().__init__(return_score)
+        if top_n is not None and (
+            isinstance(top_n, bool) or not isinstance(top_n, int) or top_n <= 0
+        ):
+            raise ValueError("top_n must be a positive integer or None")
         self.model_name = model_name
         self.column = column
         self.top_n = top_n
@@ -92,17 +97,19 @@ class VoyageAIReranker(Reranker):
             model=self.model_name,
             truncation=self.truncation,
         )
-        results = (
-            response.results
-        )  # returns list (text, idx, relevance) attributes sorted descending by score
+        # sorted descending by score
+        results = response.results
         if not results:
             return self._handle_empty_results(result_set.slice(0, 0))
-        indices, scores = list(
-            zip(*[(result.index, result.relevance_score) for result in results])
-        )  # tuples
+        indices = []
+        scores = []
+        for result in results:
+            if not is_valid_relevance_score(result.relevance_score):
+                raise ValueError("VoyageAI relevance_score must be a finite float32")
+            indices.append(result.index)
+            scores.append(float(result.relevance_score))
         validate_document_indices(indices, len(result_set))
-        result_set = result_set.take(list(indices))
-        # add the scores
+        result_set = result_set.take(indices)
         result_set = result_set.append_column(
             "_relevance_score", pa.array(scores, type=pa.float32())
         )

@@ -300,12 +300,17 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
                 if isinstance(image, str):
                     if urlparse(image).scheme in ("http", "https"):
                         image_bytes = self._fetch_image_url(image)
-                        pil_images.append(PIL_Image.open(io.BytesIO(image_bytes)))
+                        with (
+                            io.BytesIO(image_bytes) as stream,
+                            PIL_Image.open(stream) as im,
+                        ):
+                            pil_images.append(im.copy())
                     else:
                         with PIL_Image.open(image) as im:
                             pil_images.append(im.copy())
                 elif isinstance(image, bytes):
-                    pil_images.append(PIL_Image.open(io.BytesIO(image)))
+                    with io.BytesIO(image) as stream, PIL_Image.open(stream) as im:
+                        pil_images.append(im.copy())
                 else:
                     # Assume it's a PIL Image; will raise if invalid
                     pil_images.append(image)

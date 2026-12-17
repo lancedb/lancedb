@@ -280,7 +280,7 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
             self.__dict__["_resolved_ndims"] = expected_dims
         return results
 
-    def _embed_batch(self, texts: List[str], input_type: str) -> List[List[float]]:
+    def _embed_batch(self, texts: List[str], input_type: str) -> Sequence[List[float]]:
         """Send one embed_text request (at most EMBEDDING_BATCH_SIZE inputs)."""
         oci = attempt_import_or_raise("oci")
         models = oci.generative_ai_inference.models
@@ -305,7 +305,15 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
                 f"({e.code}): {e.message}\n{_SERVICE_ERROR_HELP}",
                 status_code=e.status,
             ) from e
-        return response.data.embeddings
+        data = getattr(response, "data", None)
+        embeddings = getattr(data, "embeddings", None)
+        if (
+            embeddings is None
+            or not isinstance(embeddings, Sequence)
+            or isinstance(embeddings, (str, bytes, bytearray))
+        ):
+            raise ValueError("OCI response is missing embeddings")
+        return embeddings
 
     def _resolve_compartment_id(self) -> str:
         compartment_id = self.compartment_id or os.environ.get("OCI_COMPARTMENT_ID")

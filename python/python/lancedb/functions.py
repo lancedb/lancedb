@@ -397,17 +397,31 @@ class SecretBinding(_RemoteValue):
     secret_ref: Optional[SecretReference] = None
 
 
+class FixedInitialization(_RemoteValue):
+    """One typed constructor argument fixed for the lifetime of a Function version."""
+
+    field: FunctionParameter
+    value: Any
+
+
 class FunctionSignature(_RemoteValue):
     """Ordered inputs, output, and initialization fields of a Function.
 
-    ``initialization`` lists the fields of the single row each Function
-    instance is created with. Values come from each binding, not from the
-    Function version; the tuple is empty when the Function takes none.
+    ``initialization`` lists the fields that each binding can supply.
+    ``fixed_initialization`` contains values shared by every instance of this
+    version. Both collections follow the constructor's parameter order.
     """
 
     inputs: tuple[FunctionParameter, ...]
     output: FunctionOutput
     initialization: tuple[FunctionParameter, ...] = ()
+    fixed_initialization: tuple[FixedInitialization, ...] = ()
+
+    def _fixed_values(self) -> dict[str, Any]:
+        return {
+            item.field.name: _known_wire_value(item.value)
+            for item in self.fixed_initialization
+        }
 
 
 class PythonEnvironmentSpec(_RemoteValue):
@@ -1303,23 +1317,29 @@ class FunctionErrorGroup(_RemoteValue):
 
 
 class FunctionValueProvenance(_RemoteValue):
-    """The Function version and job that produced one stored value."""
+    """Stable row ID and status, with producer details for known values."""
 
-    column: str
-    job_id: str
-    function_name: str
-    function_version: str
-    row_id: Optional[_UInt64] = None
-    row_address: Optional[_UInt64] = None
-    source_version: _UInt64
-    published_version: _UInt64
+    row_id: _UInt64
+    status: Literal["known", "unknown", "row_not_found"]
+    object_id: Optional[str] = None
+    manifest_digest: Optional[str] = None
+    version: Optional[str] = None
+    job_id: Optional[str] = None
+    source_version: Optional[_UInt64] = None
+    published_version: Optional[_UInt64] = None
+
+    @field_validator("row_id", mode="before")
+    @classmethod
+    def _parse_decimal_row_id(cls, value: Any) -> Any:
+        if isinstance(value, str) and value.isascii() and value.isdecimal():
+            return int(value)
+        return value
 
 
 class FunctionProvenance(_RemoteValue):
-    """A bounded per-row producing-version listing for a table snapshot."""
+    """Complete answers for the selected rows at a table snapshot."""
 
     records: tuple[FunctionValueProvenance, ...]
-    truncated: bool = False
 
 
 class _FunctionErrors:
@@ -3673,8 +3693,33 @@ def _class_call(cls: type, *, module_entry: bool = False) -> Callable[..., Any]:
     return call
 
 
+def _fix_initialization(
+    signature: FunctionSignature, init: Mapping[str, Any]
+) -> FunctionSignature:
+    from ._function_dry_run_schema import _initialization_batch
+
+    fields = signature.initialization
+    fixed = tuple(field for field in fields if field.name in init)
+    values = {name: _initialization_value(name, value) for name, value in init.items()}
+    # Use the same Arrow conversion as a worker, including nested values and
+    # the declared floating-point precision, before freezing the definition.
+    row = _initialization_batch(fixed, values).to_pylist()[0]
+    return signature._copy(
+        update={
+            "initialization": tuple(
+                field for field in fields if field.name not in init
+            ),
+            "fixed_initialization": tuple(
+                FixedInitialization(field=field, value=row[field.name])
+                for field in fixed
+            ),
+        }
+    )
+
+
 class _FunctionOptions(TypedDict, total=False):
     name: Optional[str]
+    init: Optional[Mapping[str, Any]]
     input_schema: Optional[pa.Schema]
     output_schema: Optional[pa.DataType | pa.Field | pa.Schema]
     pip: tuple[str, ...] | list[str]
@@ -3828,6 +3873,7 @@ class FunctionDefinition:
         name: Optional[str] = None,
         input_schema: Optional[pa.Schema] = None,
         output_schema: Optional[pa.DataType | pa.Field | pa.Schema] = None,
+        init: Optional[Mapping[str, Any]] = None,
         pip: Sequence[str] = (),
         env: Optional[Mapping[str, str]] = None,
         python_version: Optional[str] = None,
@@ -3854,6 +3900,12 @@ class FunctionDefinition:
             entry = function
             function = entry.target
         is_class = inspect.isclass(function)
+        if init is not None and (
+            not isinstance(init, Mapping) or not all(isinstance(k, str) for k in init)
+        ):
+            raise TypeError("init must be a mapping with string keys")
+        if init and not is_class:
+            raise TypeError("only a class Function accepts fixed initialization values")
         if not is_class and not _synchronous_function(function, entry is not None):
             _validate_callable(function, module_entry=entry is not None)
             api = "from_module" if entry is not None else "@function"
@@ -3957,6 +4009,8 @@ class FunctionDefinition:
                     f"{shared!r}; a binding passes both as keyword arguments"
                 )
             signature = signature._copy(update={"initialization": initialization})
+            if init:
+                signature = _fix_initialization(signature, init)
         if gpu_marker is not None:
             if not _is_vectorized_callable(call, method=is_class):
                 warnings.warn(
@@ -4119,7 +4173,8 @@ class FunctionDefinition:
         """Run one batch through the packaged CPU Function before registration.
 
         The batch must match the declared Arrow input names, types and
-        nullability. ``init`` contains literal class initialization arguments.
+        nullability. ``init`` supplies literal class initialization arguments
+        for the remaining fields. It cannot override values fixed at definition.
         The subprocess uses the current Python interpreter and its installed
         dependencies. Pass source helpers with ``code=`` so the artifact can
         import them inside the subprocess. The subprocess runs with your local
@@ -4166,7 +4221,26 @@ class FunctionDefinition:
                 "create_function_async, then bind col(...) on the returned "
                 "version."
             )
-        return self._function(*args, **kwargs)
+        signature = self._request.signature
+        if not signature.fixed_initialization:
+            return self._function(*args, **kwargs)
+
+        # A positional argument now addresses the next unbound parameter.
+        # Inspect __init__ directly, as a custom __new__ can mask its signature.
+        parameters = inspect.signature(self._function.__init__).parameters
+        remaining = inspect.Signature(
+            [parameters[field.name] for field in signature.initialization]
+        )
+        bound = remaining.bind(*args, **kwargs)
+        values = signature._fixed_values() | bound.arguments
+        return self._function(
+            **{
+                name: value
+                for name, value in values.items()
+                if value is not None
+                or parameters[name].default is inspect.Parameter.empty
+            }
+        )
 
 
 def _validate_result_stability(value: Any) -> None:
@@ -4190,6 +4264,7 @@ def function(
     name: Optional[str] = None,
     input_schema: Optional[pa.Schema] = None,
     output_schema: Optional[pa.DataType | pa.Field | pa.Schema] = None,
+    init: Optional[Mapping[str, Any]] = None,
     pip: tuple[str, ...] | list[str] = (),
     env: Optional[Mapping[str, str]] = None,
     python_version: Optional[str] = None,
@@ -4274,10 +4349,11 @@ def function(
     to class initialization fields instead.
 
     **Initialization.** The annotated parameters of a class's ``__init__``
-    are the Function's initialization fields. Their values belong to each
-    binding, not to the Function: ``function(text=col("body"), model="small")``
-    binds column ``body`` and initializes every instance with ``model="small"``,
-    and another column can bind the same Function version with other values.
+    are the Function's initialization fields. Fix a value for the entire
+    version with ``function(Embed, init={"dim": 384})``. Only the remaining
+    fields can be supplied when binding a column, constructing an instance
+    locally or running ``dry_run``. For example, two columns can choose
+    different models while sharing the same embedding width.
     Initialization fields take booleans, integers, floats, strings, and lists
     or structs of them (``Annotated[dict, pa.struct(...)]``). A parameter with
     a default may be omitted from a binding; a null value then takes the
@@ -4382,6 +4458,12 @@ def function(
         Required for batch annotations unless the return annotation declares
         a row-aligned sequence of ``BlobWriter`` results. When omitted, the
         output is inferred from the return annotation.
+    init : mapping of str to initialization values, optional
+        Fix selected class constructor arguments for this version. For
+        example, pass ``init={"dim": width}`` alongside
+        ``output_schema=pa.list_(pa.float32(), width)``. Fixed values are
+        visible in the version metadata. Use a server that supports fixed
+        initialization when registering these definitions.
     pip : sequence of str, optional
         Pip requirements for the remote environment. Syntax is validated at
         decoration time, including extras and environment markers. Named direct
@@ -4589,6 +4671,7 @@ def function(
             name=name,
             input_schema=input_schema,
             output_schema=output_schema,
+            init=init,
             pip=tuple(pip),
             env={} if env is None else env,
             python_version=python_version,
@@ -4635,6 +4718,7 @@ __all__ = [
     "FunctionRegistrationRequest",
     "FunctionRetryPolicy",
     "FunctionResultField",
+    "FixedInitialization",
     "FunctionSignature",
     "FunctionImage",
     "FunctionVersion",

@@ -9,7 +9,7 @@ from typing import Union
 import pyarrow as pa
 
 from .base import Reranker
-from .util import validate_document_indices
+from .util import is_valid_relevance_score, validate_document_indices
 
 API_URL = "https://api.assetfeed.com/api/v1/models/rerank"
 MAX_DOCUMENTS = 100
@@ -29,12 +29,13 @@ class AssetFeedReranker(Reranker):
     column : str, default "text"
         The name of the column to use as input to the reranker.
     top_n : int, default None
-        The number of results to return. If None, will return all results.
+        The number of results to return. Must be a positive, non-boolean
+        integer or None. If None, will return all results.
     return_score : str, default "relevance"
         "relevance" or "all".
     api_key : str, default None
-        The AssetFeed API key. If None, the ASSETFEED_API_KEY environment
-        variable is used.
+        The AssetFeed API key. Surrounding whitespace is stripped; if None or
+        blank, the ASSETFEED_API_KEY environment variable is used.
     """
 
     def __init__(
@@ -46,6 +47,10 @@ class AssetFeedReranker(Reranker):
         api_key: Union[str, None] = None,
     ):
         super().__init__(return_score)
+        if top_n is not None and (
+            isinstance(top_n, bool) or not isinstance(top_n, int) or top_n <= 0
+        ):
+            raise ValueError("top_n must be a positive integer or None")
         self.model_name = model_name
         self.column = column
         self.top_n = top_n
@@ -58,8 +63,18 @@ class AssetFeedReranker(Reranker):
     def _client(self):
         import requests
 
-        api_key = self.api_key or os.environ.get("ASSETFEED_API_KEY")
-        if not api_key:
+        if self.api_key is not None and not isinstance(self.api_key, str):
+            raise ValueError("api_key must be a string or None")
+
+        api_key = next(
+            (
+                key.strip()
+                for key in (self.api_key, os.environ.get("ASSETFEED_API_KEY"))
+                if isinstance(key, str) and key.strip()
+            ),
+            None,
+        )
+        if api_key is None:
             raise ValueError(
                 "ASSETFEED_API_KEY not set. Either set it in your environment or "
                 "pass it as `api_key` argument to the AssetFeedReranker."
@@ -88,16 +103,48 @@ class AssetFeedReranker(Reranker):
             payload["top_n"] = self.top_n
         response = self._client.post(API_URL, json=payload)  # type: ignore
         response.raise_for_status()
-        results = response.json()["results"]
-        if not results:
-            return result_set.slice(0, 0).append_column(
-                "_relevance_score", pa.array([], type=pa.float32())
+        body = response.json()
+        if not isinstance(body, dict):
+            raise ValueError(
+                "AssetFeed API returned a malformed response: expected a JSON object"
             )
-        indices, scores = zip(
-            *[(item["index"], item["relevance_score"]) for item in results]
-        )
+        results = body.get("results")
+        if not isinstance(results, list):
+            raise ValueError(
+                "AssetFeed API returned a malformed response: 'results' must be a list"
+            )
+        if not results:
+            return self._handle_empty_results(result_set.slice(0, 0))
+
+        indices = []
+        scores = []
+        for item in results:
+            if not isinstance(item, dict):
+                raise ValueError(
+                    "AssetFeed API returned a malformed result item: expected dict"
+                )
+            if "index" not in item or "relevance_score" not in item:
+                raise ValueError(
+                    "AssetFeed API result item must contain 'index' and "
+                    "'relevance_score'"
+                )
+            index = item["index"]
+            score = item["relevance_score"]
+            if (
+                not isinstance(index, int)
+                or isinstance(index, bool)
+                or not 0 <= index < len(result_set)
+            ):
+                raise ValueError("Reranker returned an invalid document index")
+            if not is_valid_relevance_score(score):
+                raise ValueError(
+                    f"AssetFeed API returned an invalid relevance_score: {score!r}"
+                )
+            indices.append(index)
+            scores.append(float(score))
+
         validate_document_indices(indices, len(result_set))
-        result_set = result_set.take(list(indices))
+        result_set = result_set.take(indices)
         result_set = result_set.append_column(
             "_relevance_score", pa.array(scores, type=pa.float32())
         )
@@ -120,12 +167,12 @@ class AssetFeedReranker(Reranker):
 
     def rerank_vector(self, query: str, vector_results: pa.Table):
         vector_results = self._rerank(vector_results, query)
-        if self.score == "relevance":
+        if self.score == "relevance" and "_distance" in vector_results.column_names:
             vector_results = vector_results.drop_columns(["_distance"])
         return vector_results
 
     def rerank_fts(self, query: str, fts_results: pa.Table):
         fts_results = self._rerank(fts_results, query)
-        if self.score == "relevance":
+        if self.score == "relevance" and "_score" in fts_results.column_names:
             fts_results = fts_results.drop_columns(["_score"])
         return fts_results

@@ -294,6 +294,8 @@ def is_vector_column(data_type: pa.DataType) -> bool:
         or pa.types.is_uint8(data_type.value_type)
     ):
         return True
+    # LargeList can carry a discoverable vector dimension, but Lance does not
+    # currently accept it as a vector column for query execution.
     elif pa.types.is_list(data_type):
         return is_vector_column(data_type.value_type)
     return False
@@ -303,7 +305,7 @@ def infer_vector_column_dim(data_type: pa.DataType) -> Optional[int]:
     data_type = _unwrap_rank1_tensor_type(data_type)
     if pa.types.is_fixed_size_list(data_type):
         return data_type.list_size
-    if pa.types.is_list(data_type):
+    if pa.types.is_list(data_type) or pa.types.is_large_list(data_type):
         return infer_vector_column_dim(data_type.value_type)
     return None
 
@@ -464,12 +466,15 @@ def _(value: str):
 
 
 @value_to_sql.register(bytes)
-def _(value: bytes):
-    """Convert bytes to a hex string literal.
+@value_to_sql.register(bytearray)
+@value_to_sql.register(memoryview)
+def _(value: Union[bytes, bytearray, memoryview]):
+    """Convert bytes-like values to a hex string literal.
 
     See https://datafusion.apache.org/user-guide/sql/data_types.html#binary-types
     """
-    return f"X'{binascii.hexlify(value).decode()}'"
+    # bytes() copies a memoryview's raw buffer, as Arrow binary ingestion does.
+    return f"X'{binascii.hexlify(bytes(value)).decode()}'"
 
 
 @value_to_sql.register(int)
@@ -606,6 +611,12 @@ def _(value: pydantic.BaseModel):
 @value_to_sql.register(pa.Scalar)
 def _(value: pa.Scalar):
     return value_to_sql(value.as_py())
+
+
+@value_to_sql.register(pa.DictionaryScalar)
+def _(value: pa.DictionaryScalar):
+    # Decode to an Arrow scalar so the typed serializers keep its precision.
+    return value_to_sql(value.value if value.is_valid else None)
 
 
 @value_to_sql.register(pa.ListScalar)

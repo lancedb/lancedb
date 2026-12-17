@@ -24,7 +24,9 @@ const DEDICATED_MIN: usize = 4 * 1024 * 1024;
 async fn main() {
     tutorial().await;
     deferred_fetch().await;
-    storage_tiers().await;
+    for use_managed_default in [true, false] {
+        storage_tiers(use_managed_default).await;
+    }
 }
 
 async fn tutorial() {
@@ -214,24 +216,31 @@ async fn deferred_fetch() {
     assert_eq!(streamed.as_ref(), b"deferred-bytes");
 }
 
-async fn storage_tiers() {
+async fn storage_tiers(use_managed_default: bool) {
+    // Shared and dedicated Managed objects have the same descriptor kind.
+    let (medium_kind, large_kind) = if use_managed_default { (4, 4) } else { (1, 2) };
     let cases = [
         (1_i64, marked(INLINE_MAX, 11), 0_u8),
-        (2_i64, marked(INLINE_MAX + 1, 22), 1_u8),
-        (3_i64, marked(DEDICATED_MIN, 33), 1_u8),
-        (4_i64, marked(DEDICATED_MIN + 1, 44), 2_u8),
+        (2_i64, marked(INLINE_MAX + 1, 22), medium_kind),
+        (3_i64, marked(DEDICATED_MIN, 33), medium_kind),
+        (4_i64, marked(DEDICATED_MIN + 1, 44), large_kind),
     ];
     let temp_dir = tempfile::tempdir().unwrap();
     let db = connect(temp_dir.path().to_str().unwrap())
         .execute()
         .await
         .unwrap();
-    let schema = Arc::new(Schema::new(vec![
+    let mut schema = Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         blob("image", true),
-    ]));
+    ]);
+    if !use_managed_default {
+        schema
+            .metadata
+            .insert("lance.blob.managed".into(), "false".into());
+    }
     let table = db
-        .create_empty_table("tiers", schema)
+        .create_empty_table("tiers", Arc::new(schema))
         .execute()
         .await
         .unwrap();
@@ -303,7 +312,10 @@ async fn storage_tiers() {
     }
 
     for (id, payload, kind) in &cases {
-        assert_eq!(kind_by_id[id], *kind);
+        assert_eq!(
+            kind_by_id[id], *kind,
+            "row {id} with Managed default {use_managed_default}"
+        );
         let row_id = row_id_by_id[id];
         let fetched = table.fetch_blobs("image", &[row_id]).await.unwrap();
         assert_eq!(fetched.value(0), payload.as_slice());
@@ -323,7 +335,8 @@ async fn storage_tiers() {
 fn marked(size: usize, marker: u8) -> Vec<u8> {
     let mut payload = vec![0_u8; size];
     payload[0] = marker;
-    payload[size - 1] = marker;
+    // Use different bytes so the range reads distinguish the two offsets.
+    payload[size - 1] = !marker;
     payload
 }
 

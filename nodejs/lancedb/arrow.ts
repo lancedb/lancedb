@@ -7,6 +7,7 @@ import {
   Data as ArrowData,
   Table as ArrowTable,
   Binary,
+  Bool,
   BufferType,
   DataType,
   DateUnit,
@@ -21,7 +22,9 @@ import {
   Float32,
   Float64,
   Int,
+  Interval,
   LargeBinary,
+  LargeUtf8,
   List,
   Null,
   Precision,
@@ -31,9 +34,11 @@ import {
   RecordBatchStreamWriter,
   Schema,
   Struct,
+  Time,
   TimeUnit,
   Timestamp,
   Type,
+  Union,
   Utf8,
   Vector,
   makeVector as arrowMakeVector,
@@ -164,19 +169,17 @@ export function isMultiVector(value: unknown): value is MultiVector {
   return Array.isArray(value) && isIntoVector(value[0]);
 }
 
-// Float16Array is not in TypeScript's standard lib yet; access dynamically
-type Float16ArrayCtor = new (
-  ...args: unknown[]
-) => { buffer: ArrayBuffer; byteOffset: number; byteLength: number };
-const float16ArrayCtor = (globalThis as unknown as Record<string, unknown>)
-  .Float16Array as Float16ArrayCtor | undefined;
+function typedArrayTag(value: unknown): string | undefined {
+  return TYPED_ARRAY_TAG.call(value) as string | undefined;
+}
 
 export function isIntoVector(value: unknown): value is IntoVector {
+  const tag = typedArrayTag(value);
   return (
-    value instanceof Float32Array ||
-    value instanceof Float64Array ||
-    value instanceof Uint8Array ||
-    (float16ArrayCtor !== undefined && value instanceof float16ArrayCtor) ||
+    tag === "Float32Array" ||
+    tag === "Float64Array" ||
+    tag === "Uint8Array" ||
+    tag === "Float16Array" ||
     utilTypes.isPromise(value) ||
     (Array.isArray(value) &&
       (value.length === 0 || typeof value[0] === "number"))
@@ -190,20 +193,27 @@ export function isIntoVector(value: unknown): value is IntoVector {
 export function extractVectorBuffer(
   vector: Float32Array | Float64Array | Uint8Array,
 ): { data: Uint8Array; dtype: string } | null {
-  if (float16ArrayCtor !== undefined && vector instanceof float16ArrayCtor) {
+  const tag = typedArrayTag(vector);
+  if (tag === "Float16Array") {
     return {
       data: new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength),
       dtype: "float16",
     };
   }
-  if (vector instanceof Float64Array) {
+  if (tag === "Float64Array") {
     return {
       data: new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength),
       dtype: "float64",
     };
   }
-  if (vector instanceof Uint8Array && !(vector instanceof Float32Array)) {
-    return { data: vector, dtype: "uint8" };
+  if (tag === "Uint8Array") {
+    return {
+      data:
+        vector instanceof Uint8Array
+          ? vector
+          : new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength),
+      dtype: "uint8",
+    };
   }
   return null;
 }
@@ -231,29 +241,29 @@ export function isLargeBinary(value: unknown): value is LargeBinary {
 export function isUtf8(value: unknown): value is Utf8 {
   return value instanceof Utf8 || DataType.isUtf8(value);
 }
-export function isLargeUtf8(value: unknown): value is Utf8 {
-  return value instanceof Utf8 || DataType.isLargeUtf8(value);
+export function isLargeUtf8(value: unknown): value is LargeUtf8 {
+  return value instanceof LargeUtf8 || DataType.isLargeUtf8(value);
 }
-export function isBool(value: unknown): value is Utf8 {
-  return value instanceof Utf8 || DataType.isBool(value);
+export function isBool(value: unknown): value is Bool {
+  return value instanceof Bool || DataType.isBool(value);
 }
-export function isDecimal(value: unknown): value is Utf8 {
-  return value instanceof Utf8 || DataType.isDecimal(value);
+export function isDecimal(value: unknown): value is Decimal {
+  return value instanceof Decimal || DataType.isDecimal(value);
 }
-export function isDate(value: unknown): value is Utf8 {
-  return value instanceof Utf8 || DataType.isDate(value);
+export function isDate(value: unknown): value is Date_ {
+  return value instanceof Date_ || DataType.isDate(value);
 }
-export function isTime(value: unknown): value is Utf8 {
-  return value instanceof Utf8 || DataType.isTime(value);
+export function isTime(value: unknown): value is Time {
+  return value instanceof Time || DataType.isTime(value);
 }
-export function isTimestamp(value: unknown): value is Utf8 {
-  return value instanceof Utf8 || DataType.isTimestamp(value);
+export function isTimestamp(value: unknown): value is Timestamp {
+  return value instanceof Timestamp || DataType.isTimestamp(value);
 }
-export function isInterval(value: unknown): value is Utf8 {
-  return value instanceof Utf8 || DataType.isInterval(value);
+export function isInterval(value: unknown): value is Interval {
+  return value instanceof Interval || DataType.isInterval(value);
 }
-export function isDuration(value: unknown): value is Utf8 {
-  return value instanceof Utf8 || DataType.isDuration(value);
+export function isDuration(value: unknown): value is Duration {
+  return value instanceof Duration || DataType.isDuration(value);
 }
 export function isList(value: unknown): value is List {
   return value instanceof List || DataType.isList(value);
@@ -261,8 +271,8 @@ export function isList(value: unknown): value is List {
 export function isStruct(value: unknown): value is Struct {
   return value instanceof Struct || DataType.isStruct(value);
 }
-export function isUnion(value: unknown): value is Struct {
-  return value instanceof Struct || DataType.isUnion(value);
+export function isUnion(value: unknown): value is Union {
+  return value instanceof Union || DataType.isUnion(value);
 }
 export function isFixedSizeBinary(value: unknown): value is FixedSizeBinary {
   return value instanceof FixedSizeBinary || DataType.isFixedSizeBinary(value);

@@ -507,6 +507,10 @@ function sanitizeTypeWithContext(
   if (cached !== undefined) {
     return cached;
   }
+  if (isOwnDataType(typeLike)) {
+    context.types.set(typeLike, typeLike);
+    return typeLike;
+  }
   if (
     !("typeId" in typeLike) ||
     !(
@@ -673,6 +677,9 @@ function isOwnField(field: unknown): field is Field {
 function isOwnDataType(type: unknown): type is DataType {
   if (!isOwnInstance(type, DataType)) {
     return false;
+  }
+  if (DataType.isDictionary(type)) {
+    return isOwnDataType(type.dictionary) && isOwnDataType(type.indices);
   }
   const children = (type as { children?: unknown }).children;
   return !Array.isArray(children) || children.every(isOwnField);
@@ -915,7 +922,12 @@ type MappableTypeName = keyof typeof constructorsByTypeName;
 
 export function dataTypeFromName(typeName: string): DataType {
   const normalizedTypeName = typeName.toLowerCase() as MappableTypeName;
-  const _constructor = constructorsByTypeName[normalizedTypeName];
+  const _constructor = Object.prototype.hasOwnProperty.call(
+    constructorsByTypeName,
+    normalizedTypeName,
+  )
+    ? constructorsByTypeName[normalizedTypeName]
+    : undefined;
 
   if (!_constructor) {
     throw new Error("Unrecognized type name in schema: " + typeName);

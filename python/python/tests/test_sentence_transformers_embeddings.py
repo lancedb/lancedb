@@ -168,3 +168,21 @@ def test_generate_embeddings_empty_collections(monkeypatch, texts):
 
     assert embedder.generate_embeddings(texts) == []
     assert model.encoded == []
+
+
+@pytest.mark.parametrize("mlx", [False, True])
+@pytest.mark.parametrize(
+    "as_input", [lambda x: x, lambda x: [x], lambda x: pa.array([x])]
+)
+def test_gte_encodes_single_text_as_one_input(monkeypatch, mlx, as_input):
+    from unittest.mock import Mock
+    from lancedb.embeddings.gte import GteEmbeddings
+
+    embedder = GteEmbeddings.model_construct(mlx=mlx)
+    model = Mock()
+    encode = model.run if mlx else model.encode
+    encode.side_effect = lambda inputs, **kwargs: np.zeros((len(inputs), 2))
+    monkeypatch.setattr(GteEmbeddings, "embedding_model", property(lambda self: model))
+    inputs = as_input("hello")
+    assert embedder.generate_embeddings(inputs) == [[0.0, 0.0]]
+    assert encode.call_args.args[0] == ["hello"]

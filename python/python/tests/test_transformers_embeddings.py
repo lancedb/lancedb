@@ -34,8 +34,8 @@ class _FakeTensor:
     def mean(self, dim):
         return _FakeTensor(self.array.mean(axis=dim))
 
-    def squeeze(self):
-        return _FakeTensor(self.array.squeeze())
+    def squeeze(self, dim=None):
+        return _FakeTensor(self.array.squeeze(axis=dim))
 
     def tolist(self):
         return self.array.tolist()
@@ -71,7 +71,7 @@ class _FakeModel:
 
     def __call__(self, length):
         assert self.torch.no_grad_active
-        hidden = np.full((1, 2, NDIMS), float(length))
+        hidden = np.full((1, 2, self.config.hidden_size), float(length))
         return SimpleNamespace(last_hidden_state=_FakeTensor(hidden))
 
 
@@ -161,3 +161,10 @@ def test_transformers_add_with_null_text(tmp_path, fake_transformers):
     vectors = table.to_arrow().sort_by("text")["vector"].to_pylist()
     assert table.count_rows() == 3
     assert vectors == [[5.0] * NDIMS, [6.0] * NDIMS, None]
+
+
+def test_transformers_preserves_one_dimension(fake_transformers, monkeypatch):
+    monkeypatch.setattr(_FakeModel, "config", SimpleNamespace(hidden_size=1))
+    func = get_registry().get("huggingface").create()
+    assert func.compute_source_embeddings(["dog", None]) == [[3.0], None]
+    assert func.compute_query_embeddings("dog") == [[3.0]]

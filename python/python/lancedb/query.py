@@ -1869,8 +1869,8 @@ class BoostQuery(FullTextQuery):
         The boost factor for the negative query.
     """
 
-    positive: FullTextQuery
-    negative: FullTextQuery
+    positive: pydantic.SerializeAsAny[FullTextQuery]
+    negative: pydantic.SerializeAsAny[FullTextQuery]
     negative_boost: float = pydantic.Field(0.5, kw_only=True)
 
     def query_type(self) -> FullTextQueryType:
@@ -1958,7 +1958,7 @@ class BooleanQuery(FullTextQuery):
         and a FullTextQuery to apply.
     """
 
-    queries: list[tuple[Occur, FullTextQuery]]
+    queries: list[tuple[Occur, pydantic.SerializeAsAny[FullTextQuery]]]
 
     def query_type(self) -> FullTextQueryType:
         return FullTextQueryType.BOOLEAN
@@ -2057,7 +2057,7 @@ class FullTextSearchQuery(pydantic.BaseModel):
     )
 
     columns: Optional[List[str]] = None
-    query: Union[str, FullTextQuery]
+    query: Union[str, pydantic.SerializeAsAny[FullTextQuery]]
     wand_factor: Optional[float] = None
     operator: Optional[FullTextOperator] = None
 
@@ -2994,6 +2994,13 @@ class LanceQueryBuilder(ABC):
         validate_blob_mode(blob_mode)
         return _to_pylist(self._to_arrow_in_mode(timeout, blob_mode), parse_json)
 
+    def __iter__(self):
+        """Iterate over the query results as row dictionaries.
+
+        This is equivalent to iterating over :meth:`to_list`.
+        """
+        return iter(self.to_list())
+
     def _uses_builtin_to_arrow(self) -> bool:
         return (
             "to_arrow" not in self.__dict__
@@ -3050,6 +3057,10 @@ class LanceQueryBuilder(ABC):
         If ``model`` sets ``extra="forbid"``, columns the query adds, such as
         ``_distance`` and ``_score``, are left out unless a field reads them, for
         example ``distance: float = Field(default=0.0, validation_alias="_distance")``.
+
+        Nested models are stored under their field names. A nested model that
+        uses aliases needs ``populate_by_name=True`` (or ``validate_by_name=True``)
+        in its ``model_config`` to be read back.
 
         Parameters
         ----------
@@ -7531,6 +7542,10 @@ class AsyncQueryBase(object):
         ``_distance`` and ``_score``, are left out unless a field reads them, for
         example ``distance: float = Field(default=0.0, validation_alias="_distance")``.
 
+        Nested models are stored under their field names. A nested model that
+        uses aliases needs ``populate_by_name=True`` (or ``validate_by_name=True``)
+        in its ``model_config`` to be read back.
+
         Parameters
         ----------
         model : Type[LanceModel]
@@ -9535,6 +9550,13 @@ class BaseQueryBuilder(object):
         return LOOP.run(
             self._inner.to_list(timeout, blob_mode=blob_mode, parse_json=parse_json)
         )
+
+    def __iter__(self):
+        """Iterate over the query results as row dictionaries.
+
+        This is equivalent to iterating over :meth:`to_list`.
+        """
+        return iter(self.to_list())
 
     def to_pandas(
         self,

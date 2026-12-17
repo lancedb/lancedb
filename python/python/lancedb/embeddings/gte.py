@@ -3,14 +3,14 @@
 
 
 import warnings
-from typing import List, Optional, Tuple, Union
+from typing import List, Optional, Tuple
 
 import numpy as np
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
-from .utils import weak_lru
+from .utils import TEXT, weak_lru
 
 
 @register("gte-text", safe_to_restore=True)
@@ -97,22 +97,23 @@ class GteEmbeddings(TextEmbeddingFunction):
             self._ndims = len(self.generate_embeddings("foo")[0])
         return self._ndims
 
-    def generate_embeddings(
-        self, texts: Union[List[str], np.ndarray]
-    ) -> List[np.array]:
+    def generate_embeddings(self, texts: TEXT) -> List[np.array]:
         """
         Get the embeddings for the given texts.
 
         Parameters
         ----------
-        texts: list[str] or np.ndarray (of str)
+        texts: str, list[str], np.ndarray, pyarrow.Array, or pyarrow.ChunkedArray
             The texts to embed
         """
+        inputs = list(self.sanitize_input(texts))
+        if not inputs:
+            return []
         if self.mlx is True:
-            return self.embedding_model.run(list(texts)).tolist()
+            return self.embedding_model.run(inputs).tolist()
 
         return self.embedding_model.encode(
-            list(texts),
+            inputs,
             convert_to_numpy=True,
             normalize_embeddings=self.normalize,
         ).tolist()

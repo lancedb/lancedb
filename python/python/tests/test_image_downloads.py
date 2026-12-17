@@ -570,3 +570,28 @@ def test_colpali_retries_transient_download_failures(
     ]
     assert requests == [path, path]
     sleep.assert_called_once()
+
+
+@pytest.mark.parametrize("download", [False, True])
+def test_colpali_detaches_images_from_owned_streams(image_bytes, monkeypatch, download):
+    Image = pytest.importorskip("PIL.Image")
+    provider = ColPaliEmbeddings.model_construct()
+    monkeypatch.setattr(
+        ColPaliEmbeddings, "_fetch_image_url", lambda self, url: image_bytes
+    )
+    streams = []
+    original_open = Image.open
+
+    def record(stream):
+        streams.append(stream)
+        return original_open(stream)
+
+    monkeypatch.setattr(Image, "open", record)
+    source = "https://example.com/image.png" if download else image_bytes
+    with Image.new("RGB", (1, 1)) as supplied:
+        prepared, existing = provider._prepare_images([source, supplied])
+        with prepared:
+            assert streams[0].closed
+            assert prepared.getpixel((0, 0)) == (255, 0, 0)
+        assert existing is supplied
+        assert supplied.getpixel((0, 0)) == (0, 0, 0)

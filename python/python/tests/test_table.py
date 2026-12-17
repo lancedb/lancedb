@@ -130,7 +130,10 @@ def test_blob_accepts_boolean_nullable(nullable, expected):
     assert lancedb.blob("payload", nullable=nullable).nullable is expected
 
 
-def test_blob_thresholds_control_writes_after_reopen(tmp_path):
+@pytest.mark.parametrize(
+    "managed", [True, False], ids=["managed-default", "file-relative"]
+)
+def test_blob_thresholds_control_writes_after_reopen(tmp_path, managed):
     # Keep this in test_table.py: CI runs it without pylance or pandas installed.
     field = lancedb.blob(
         "blob",
@@ -145,6 +148,8 @@ def test_blob_thresholds_control_writes_after_reopen(tmp_path):
     }
     assert field.metadata == metadata
     schema = pa.schema([pa.field("id", pa.int64()), field])
+    if not managed:
+        schema = schema.with_metadata({"lance.blob.managed": "false"})
     db = lancedb.connect(tmp_path)
     table = db.create_table("blobs", schema=schema)
     # Every payload fits in the default inline tier; custom thresholds must
@@ -157,7 +162,11 @@ def test_blob_thresholds_control_writes_after_reopen(tmp_path):
     ]
 
     def check_writes(table, expected):
+        assert table.schema.metadata == {
+            b"lance.blob.managed": b"true" if managed else b"false"
+        }
         assert table.schema.field("blob").metadata.items() >= metadata.items()
+        dedicated_kind, packed_kind = (4, 4) if managed else (2, 1)
         hits = table.search().with_row_id(True).limit(10).to_arrow()
         actual = {row["id"]: row for row in hits.to_pylist()}
         assert actual.keys() == {row["id"] for row in expected}
@@ -165,7 +174,9 @@ def test_blob_thresholds_control_writes_after_reopen(tmp_path):
             size = len(row["blob"])
             descriptor = actual[row["id"]]["blob"]
             assert descriptor["size"] == size
-            assert descriptor["kind"] == (2 if size > 12 else 1 if size > 4 else 0)
+            assert descriptor["kind"] == (
+                dedicated_kind if size > 12 else packed_kind if size > 4 else 0
+            )
         row_ids = [actual[row["id"]]["_rowid"] for row in expected]
         assert table.fetch_blobs("blob", row_ids).to_pylist() == [
             row["blob"] for row in expected
@@ -174,7 +185,8 @@ def test_blob_thresholds_control_writes_after_reopen(tmp_path):
         packed = [
             actual[row["id"]]["blob"] for row in expected if len(row["blob"]) == 8
         ]
-        assert len({desc["blob_id"] for desc in packed}) == len(packed)
+        object_key = "blob_uri" if managed else "blob_id"
+        assert len({desc[object_key] for desc in packed}) == len(packed)
 
     table.add(rows)
     check_writes(table, rows)
@@ -5560,6 +5572,23 @@ def test_update_types(mem_db: DBConnection):
     assert actual == expected
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        bytearray(),
+        bytearray(b"new"),
+        memoryview(bytearray(b"xnewy"))[1:4],
+    ],
+)
+def test_update_binary_bytes_like(mem_db: DBConnection, value):
+    table = mem_db.create_table("binary_update", [{"id": 1, "payload": b"old"}])
+
+    result = table.update(where="id = 1", values={"payload": value})
+
+    assert result.rows_updated == 1
+    assert table.to_arrow()["payload"].to_pylist() == [bytes(value)]
+
+
 def _extension_batch(
     row_id, value, metadata, *, nested, storage_type=pa.large_binary()
 ):
@@ -8094,6 +8123,44 @@ def test_alter_columns_nullable_false(mem_db: DBConnection):
     result = table.alter_columns({"path": "id", "nullable": False})
     assert result.version == 2
     assert not table.schema.field("id").nullable
+
+
+@pytest.mark.asyncio
+async def test_alter_columns_accepts_explicit_none_optional_keys(
+    mem_db: DBConnection, mem_db_async: AsyncConnection
+):
+    data = pa.table(
+        {
+            "a": pa.array([1, 2], type=pa.int32()),
+            "b": pa.array([3, 4], type=pa.int32()),
+            "c": pa.array([5, 6], type=pa.int32()),
+        }
+    )
+    table = mem_db.create_table("alter_none_sync", data=data)
+    table.alter_columns(
+        {"path": "a", "rename": None, "data_type": None, "nullable": False},
+        {"path": "b", "rename": None, "name": "b_renamed", "nullable": None},
+    )
+    table.alter_columns(
+        {"path": "c", "rename": "c_renamed", "data_type": pa.int64(), "nullable": None}
+    )
+    assert not table.schema.field("a").nullable
+    assert table.schema.field("b_renamed").type == pa.int32()
+    assert table.schema.field("c_renamed").type == pa.int64()
+
+    with pytest.raises(ValueError, match="One of rename, nullable or data_type"):
+        table.alter_columns(
+            {"path": "a", "rename": None, "nullable": None, "data_type": None}
+        )
+
+    async_table = await mem_db_async.create_table("alter_none_async", data=data)
+    await async_table.alter_columns(
+        {"path": "a", "rename": None, "data_type": None, "nullable": False},
+        {"path": "b", "rename": None, "name": "b_renamed", "nullable": None},
+    )
+    schema = await async_table.schema()
+    assert not schema.field("a").nullable
+    assert schema.field("b_renamed").type == pa.int32()
 
 
 @pytest.mark.parametrize("alterations, match", INVALID_COLUMN_ALTERATIONS)

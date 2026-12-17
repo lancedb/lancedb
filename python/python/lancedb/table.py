@@ -551,7 +551,7 @@ def _maybe_add_fts_error_note(
 ) -> None:
     message = str(exception)
     if language is not None and "not support the requested language" in message:
-        supported_langs = ", ".join(lang_mapping.values())
+        supported_langs = ", ".join(dict.fromkeys(lang_mapping.values()))
         _add_unique_note(exception, f"Supported languages: {supported_langs}")
         return
 
@@ -6129,13 +6129,17 @@ class Table(ABC):
         self,
         column: str,
         *,
-        limit: Optional[int] = None,
         version: Optional[int] = None,
+        row_ids: Optional[Sequence[int]] = None,
     ) -> FunctionProvenance:
-        """Read each returned row's producing Function version and job.
+        """Identify the producer of each stored value in LanceDB Enterprise.
 
-        ``version`` selects a table snapshot. Check ``truncated`` before treating
-        the returned records as a complete snapshot. LanceDB Enterprise only.
+        Pass stable IDs, for example
+        ``table.function_provenance("embedding", version=42, row_ids=[7, 8])``.
+        The default snapshot is the table handle's read version. Each record
+        reports ``known``, ``unknown`` (no evidence) or ``row_not_found``, in
+        request order. Omitting IDs selects all live rows. A request for more
+        than 100,000 rows raises an error.
         """
         raise NotImplementedError("Function provenance requires LanceDB Enterprise")
 
@@ -8295,6 +8299,7 @@ class LanceTable(Table):
             }
         else:
             tokenizer_configs = self.infer_tokenizer_configs(tokenizer_name)
+            tokenizer_configs["with_position"] = with_position
             tokenizer_configs["custom_stop_words"] = custom_stop_words
 
         config = FTS(
@@ -9244,11 +9249,11 @@ class LanceTable(Table):
         self,
         column: str,
         *,
-        limit: Optional[int] = None,
         version: Optional[int] = None,
+        row_ids: Optional[Sequence[int]] = None,
     ) -> FunctionProvenance:
         return LOOP.run(
-            self._table.function_provenance(column, limit=limit, version=version)
+            self._table.function_provenance(column, version=version, row_ids=row_ids)
         )
 
     def column_statuses(
@@ -12505,12 +12510,14 @@ class AsyncTable:
         self,
         column: str,
         *,
-        limit: Optional[int] = None,
         version: Optional[int] = None,
+        row_ids: Optional[Sequence[int]] = None,
     ) -> FunctionProvenance:
         """Read per-row producing versions at a table snapshot."""
         return FunctionProvenance.from_json(
-            await self._inner.function_provenance(column, limit=limit, version=version)
+            await self._inner.function_provenance(
+                column, version=version, row_ids=row_ids
+            )
         )
 
     async def function_errors(

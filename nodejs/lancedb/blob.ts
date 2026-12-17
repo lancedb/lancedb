@@ -2,6 +2,11 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import {
+  isArrayBuffer,
+  isSharedArrayBuffer,
+  isUint8Array,
+} from "node:util/types";
+import {
   DataType,
   Field,
   LargeBinary,
@@ -492,8 +497,8 @@ export type BlobRange = {
 };
 
 /**
- * Rewrites the synchronous-only widenings of {@link BlobInput} (`ArrayBuffer`,
- * `URL`) into `Uint8Array` and URI strings, keeping the value's shape. Other
+ * Rewrites `ArrayBuffer` and cross-realm `Uint8Array` into byte views that
+ * Arrow can serialize, and `URL` into URI strings. It keeps the input shape. Other
  * values are returned unchanged and validated later by {@link coerceBlobValue}.
  *
  * Throws on `Blob` / `File`, which must be read into bytes first.
@@ -506,8 +511,9 @@ export function normalizeBlobInput(value: unknown): unknown {
         "`new Uint8Array(await value.arrayBuffer())`",
     );
   }
-  if (value instanceof ArrayBuffer) {
-    return new Uint8Array(value);
+  const bytes = normalizedBlobBytes(value);
+  if (bytes !== undefined) {
+    return bytes;
   }
   if (value instanceof URL) {
     return value.href;
@@ -523,8 +529,9 @@ export function normalizeBlobInput(value: unknown): unknown {
       size: value.size,
     };
     let changed = false;
-    if (value.data instanceof ArrayBuffer) {
-      out.data = new Uint8Array(value.data);
+    const bytes = normalizedBlobBytes(out.data);
+    if (bytes !== undefined) {
+      out.data = bytes;
       changed = true;
     }
     if (value.uri instanceof URL) {
@@ -576,7 +583,7 @@ export function coerceBlobValue(
   if (value == null) {
     return null;
   }
-  if (isBlobBytes(value)) {
+  if (isUint8Array(value)) {
     return { data: value, uri: null };
   }
   if (ArrayBuffer.isView(value)) {
@@ -617,7 +624,7 @@ export function coerceBlobValue(
       );
     }
     const data = record.data;
-    if (data != null && !isBlobBytes(data)) {
+    if (data != null && !isUint8Array(data)) {
       throw new Error(
         "Blob data must be Buffer, Uint8Array, ArrayBuffer, Blob, or null",
       );
@@ -701,9 +708,8 @@ function isBlobStruct(value: unknown): value is Record<string, unknown> {
     value === null ||
     Array.isArray(value) ||
     ArrayBuffer.isView(value) ||
-    value instanceof ArrayBuffer ||
-    (typeof SharedArrayBuffer !== "undefined" &&
-      value instanceof SharedArrayBuffer) ||
+    isArrayBuffer(value) ||
+    isSharedArrayBuffer(value) ||
     isBlobLike(value) ||
     value instanceof URL
   ) {
@@ -718,8 +724,17 @@ function isBlobStruct(value: unknown): value is Record<string, unknown> {
   );
 }
 
-function isBlobBytes(value: unknown): value is Buffer | Uint8Array {
-  return Buffer.isBuffer(value) || value instanceof Uint8Array;
+function normalizedBlobBytes(value: unknown): Uint8Array | undefined {
+  if (isArrayBuffer(value)) {
+    return new Uint8Array(value);
+  }
+  if (
+    !(value instanceof Uint8Array) &&
+    !Buffer.isBuffer(value) &&
+    isUint8Array(value)
+  ) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
 }
 
 function setThreshold(

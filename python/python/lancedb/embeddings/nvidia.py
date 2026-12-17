@@ -9,7 +9,7 @@ from typing import List, Literal, Optional
 from pydantic import Field, model_validator
 
 from ..util import attempt_import_or_raise
-from .base import TextEmbeddingFunction
+from .base import TextEmbeddingFunction, _slice_bounds
 from .registry import register
 from .utils import TEXT, MissingApiKeyError, retry_with_exponential_backoff
 
@@ -47,6 +47,8 @@ class NvidiaEmbeddings(TextEmbeddingFunction):
         explicit ``api_key`` and can run without authentication.
     batch_size : int
         Maximum inputs per request (default 32). Reduce for deployment limits.
+    max_concurrency : int
+        Maximum requests to run at once. The default is 1.
     truncate : str
         ``END`` (default) truncates overlong text; ``NONE`` rejects it.
     max_retries : int
@@ -135,8 +137,11 @@ class NvidiaEmbeddings(TextEmbeddingFunction):
             request = retry_with_exponential_backoff(request, max_retries=max_retries)
         embeddings = [None] * len(texts)
         valid = [index for index, text in enumerate(texts) if text]
-        for start in range(0, len(valid), self.batch_size):
-            rows = valid[start : start + self.batch_size]
+        if not valid:
+            return embeddings
+
+        def embed_slice(start: int, stop: int) -> list:
+            rows = valid[start:stop]
             data = request([texts[row] for row in rows], input_type)
             if not isinstance(data, list) or len(data) != len(rows):
                 raise ValueError("NVIDIA returned an unexpected number of embeddings")
@@ -145,7 +150,8 @@ class NvidiaEmbeddings(TextEmbeddingFunction):
                 indices
             ) != list(range(len(rows))):
                 raise ValueError("NVIDIA returned invalid embedding indices")
-            for row, item in zip(rows, sorted(data, key=lambda item: item.index)):
+            vectors = []
+            for item in sorted(data, key=lambda item: item.index):
                 vector = getattr(item, "embedding", None)
                 if (
                     not isinstance(vector, list)
@@ -159,7 +165,15 @@ class NvidiaEmbeddings(TextEmbeddingFunction):
                         "NVIDIA returned an invalid embedding: expected "
                         f"{self.ndims()} finite numeric values"
                     )
-                embeddings[row] = vector
+                vectors.append(vector)
+            return vectors
+
+        bounds = _slice_bounds(valid, self.batch_size) or [(0, len(valid))]
+        if self.max_concurrency > 1 and len(bounds) > 1:
+            # Initialize the cached client before starting worker threads.
+            _ = self._client
+        for row, vector in zip(valid, self._run_slices(bounds, embed_slice)):
+            embeddings[row] = vector
         return embeddings
 
     def _request(self, batch: List[str], input_type: str):
