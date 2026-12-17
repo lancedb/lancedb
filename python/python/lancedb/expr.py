@@ -322,6 +322,8 @@ def lit(
         A Python ``bool``, ``int``, ``float``, ``str``, ``bytes``, ``date``,
         ``datetime``, ``Decimal``, or ``None`` for SQL NULL. NumPy boolean,
         integer and floating point scalars are converted with ``.item()``.
+        ``np.timedelta64`` is not supported. ``np.longdouble`` is not supported
+        on platforms where it is wider than ``float64``.
 
     Examples
     --------
