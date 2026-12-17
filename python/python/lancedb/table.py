@@ -11515,9 +11515,21 @@ class AsyncTable:
             if vector_column_name is None and query_type == "auto":
                 return None, None
 
-            funcs = EmbeddingFunctionRegistry.get_instance().parse_functions(
-                schema.metadata
-            )
+            metadata = schema.metadata
+            if metadata is not None and (
+                b"embedding_functions" in metadata or "embedding_functions" in metadata
+            ):
+                loop = asyncio.get_running_loop()
+                # Restoring embedding functions can instantiate model wrappers
+                # and load weights, so run it on the dedicated embedding
+                # executor instead of blocking the event loop.
+                funcs = await loop.run_in_executor(
+                    embedding_executor(),
+                    EmbeddingFunctionRegistry.get_instance().parse_functions,
+                    metadata,
+                )
+            else:
+                funcs = {}
             func = _embedding_for_column(funcs, vector_column_name)
             if func is None and query_type != "auto":
                 error = ValueError(
