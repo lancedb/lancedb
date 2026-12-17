@@ -18,9 +18,9 @@ use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion_physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
 };
-use futures::TryStreamExt;
+use lance::dataset::ProjectionRequest;
 use lance::dataset::mem_wal::DatasetMemWalExt;
-use lance::dataset::{ProjectionRequest, TakeBuilder};
+use lance_arrow::json::lance_json_to_arrow_json;
 use lance_core::datatypes::{Field as LanceField, Schema as LanceSchema};
 use lance_core::{ROW_ADDR_FIELD, ROW_ID, ROW_ID_FIELD};
 
@@ -33,13 +33,15 @@ use crate::table::NativeTable;
 /// request is eligible for the native stable-row-ID fast path.
 ///
 /// Returns `Ok(None)` when the request must use the general `Scanner` + `TakeRestoreExec`
-/// path (e.g. non-stable row IDs, RTE/LSM tables, namespace pushdown, explicit `order_by`,
-/// scan memory bounds, custom filters, or dynamic/nested/duplicate projections).
+/// path (e.g. non-stable row IDs, duplicate row IDs, RTE/LSM tables, namespace pushdown,
+/// explicit `order_by`, scan memory bounds, custom filters, blob/JSON fields requiring
+/// logical schema conversion, or dynamic/nested/duplicate projections).
 pub(crate) async fn try_create_direct_take_plan(
     table: &NativeTable,
     request: &QueryRequest,
     options: &QueryExecutionOptions,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    request.check_filter()?;
     if options.has_scan_memory_bounds() {
         return Ok(None);
     }
@@ -61,7 +63,14 @@ pub(crate) async fn try_create_direct_take_plan(
     {
         return Ok(None);
     }
-    if !is_default_take_row_ids_filter(request.filter.as_ref(), row_ids) {
+    let Some(has_duplicates) = check_default_take_row_ids_filter(request.filter.as_ref(), row_ids)
+    else {
+        return Ok(None);
+    };
+    // Sampling-with-replacement requests with duplicate IDs use `TakeRestoreExec`
+    // so each distinct row is read once and occurrences are gathered lazily in
+    // bounded `max_batch_length` batches.
+    if has_duplicates {
         return Ok(None);
     }
     if table
@@ -93,12 +102,13 @@ pub(crate) async fn try_create_direct_take_plan(
         return Ok(None);
     };
 
-    let take_builder =
-        dataset.take_builder(row_ids, ProjectionRequest::Schema(projection.clone()))?;
+    // Validate the projection against the manifest at plan time before returning.
+    let _ = dataset.take_builder(&[], ProjectionRequest::Schema(projection.clone()))?;
+
     let max_batch_length = options.max_batch_length as usize;
     let direct: Arc<dyn ExecutionPlan> = Arc::new(DirectTakeRowsExec::new(
-        take_builder,
-        row_ids.len(),
+        dataset,
+        row_ids.clone(),
         projection,
         max_batch_length,
     ));
@@ -117,39 +127,60 @@ pub(crate) async fn try_create_direct_take_plan(
 }
 
 /// Confirm that `filter` is either absent or the unmodified `_rowid IN (...)`
-/// expression constructed by `TakeQuery::from_row_ids`. If a caller replaced or
-/// augmented `request.filter` via `mut_query()`, we fall back to `Scanner`.
-fn is_default_take_row_ids_filter(filter: Option<&QueryFilter>, row_ids: &[u64]) -> bool {
-    let Some(filter) = filter else {
-        return true;
-    };
-    let QueryFilter::Datafusion(Expr::InList(in_list)) = filter else {
-        return false;
-    };
-    if in_list.negated {
-        return false;
-    }
-    let Expr::Column(column) = in_list.expr.as_ref() else {
-        return false;
-    };
-    if column.name != ROW_ID || column.relation.is_some() {
-        return false;
-    }
-
+/// expression constructed by `TakeQuery::from_row_ids`, and report whether
+/// `row_ids` contains duplicate IDs.
+///
+/// Returns `None` if a caller replaced or augmented `request.filter` via
+/// `mut_query()`, in which case we fall back to `Scanner`.
+fn check_default_take_row_ids_filter(
+    filter: Option<&QueryFilter>,
+    row_ids: &[u64],
+) -> Option<bool> {
     let mut seen = HashSet::with_capacity(row_ids.len());
-    let mut unique_ids = row_ids.iter().copied().filter(|id| seen.insert(*id));
-    for expr in &in_list.list {
-        let Some(expected) = unique_ids.next() else {
-            return false;
-        };
-        let Expr::Literal(ScalarValue::UInt64(Some(actual)), _) = expr else {
-            return false;
-        };
-        if *actual != expected {
-            return false;
+    let mut unique_ids = Vec::with_capacity(row_ids.len());
+    for &id in row_ids {
+        if seen.insert(id) {
+            unique_ids.push(id);
         }
     }
-    unique_ids.next().is_none()
+    let has_duplicates = unique_ids.len() != row_ids.len();
+
+    let Some(filter) = filter else {
+        return Some(has_duplicates);
+    };
+    let QueryFilter::Datafusion(Expr::InList(in_list)) = filter else {
+        return None;
+    };
+    if in_list.negated {
+        return None;
+    }
+    let Expr::Column(column) = in_list.expr.as_ref() else {
+        return None;
+    };
+    if column.name != ROW_ID || column.relation.is_some() {
+        return None;
+    }
+    if in_list.list.len() != unique_ids.len() {
+        return None;
+    }
+    for (expr, expected) in in_list.list.iter().zip(unique_ids) {
+        let Expr::Literal(ScalarValue::UInt64(Some(actual)), _) = expr else {
+            return None;
+        };
+        if *actual != expected {
+            return None;
+        }
+    }
+    Some(has_duplicates)
+}
+
+/// Whether `field` or any nested descendant is a blob field whose storage
+/// schema differs from the descriptor struct returned during take.
+fn field_has_blob(field: &LanceField) -> bool {
+    if field.is_blob() || field.is_blob_v2() {
+        return true;
+    }
+    field.children.iter().any(field_has_blob)
 }
 
 /// Build a `lance_core::datatypes::Schema` projection directly from top-level
@@ -164,6 +195,9 @@ fn build_direct_projection(
     let mut fields = match select {
         Select::All => {
             if dataset_schema.fields.is_empty() {
+                return Ok(None);
+            }
+            if dataset_schema.fields.iter().any(field_has_blob) {
                 return Ok(None);
             }
             if !with_row_id && !with_row_address {
@@ -194,6 +228,9 @@ fn build_direct_projection(
                 let Some(field) = dataset_schema.fields.iter().find(|f| f.name == *col) else {
                     return Ok(None);
                 };
+                if field_has_blob(field) {
+                    return Ok(None);
+                }
                 selected.push(field.clone());
             }
             selected
@@ -214,26 +251,15 @@ fn build_direct_projection(
     })))
 }
 
-fn slice_batch(batch: RecordBatch, max_batch_length: usize) -> Vec<RecordBatch> {
-    if batch.num_rows() == 0 || max_batch_length == 0 || batch.num_rows() <= max_batch_length {
-        return vec![batch];
-    }
-    let mut slices = Vec::with_capacity(batch.num_rows().div_ceil(max_batch_length));
-    let mut offset = 0;
-    while offset < batch.num_rows() {
-        let len = (batch.num_rows() - offset).min(max_batch_length);
-        slices.push(batch.slice(offset, len));
-        offset += len;
-    }
-    slices
-}
-
-/// Physical execution plan that takes stable row IDs directly via Lance's
-/// [`TakeBuilder`] without constructing a DataFusion `Scanner` or `IN` filter.
+/// Physical execution plan that takes unique stable row IDs directly via Lance's
+/// [`lance::Dataset::take_rows`] without constructing a DataFusion `Scanner` or
+/// `IN` filter. Requests larger than `max_batch_length` are fetched lazily one
+/// chunk at a time so downstream limits stop before reading remaining rows.
 #[derive(Debug)]
 struct DirectTakeRowsExec {
-    take_builder: TakeBuilder,
-    row_id_count: usize,
+    dataset: Arc<lance::Dataset>,
+    row_ids: Vec<u64>,
+    projection: Arc<LanceSchema>,
     projection_names: Vec<String>,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
@@ -243,8 +269,8 @@ struct DirectTakeRowsExec {
 
 impl DirectTakeRowsExec {
     fn new(
-        take_builder: TakeBuilder,
-        row_id_count: usize,
+        dataset: Arc<lance::Dataset>,
+        row_ids: Vec<u64>,
         projection: Arc<LanceSchema>,
         max_batch_length: usize,
     ) -> Self {
@@ -253,16 +279,26 @@ impl DirectTakeRowsExec {
             .iter()
             .map(|field| field.name.clone())
             .collect();
-        let schema: SchemaRef = Arc::new(ArrowSchema::from(projection.as_ref()));
+        let arrow_schema = ArrowSchema::from(projection.as_ref());
+        let logical_fields: Vec<Arc<arrow_schema::Field>> = arrow_schema
+            .fields()
+            .iter()
+            .map(|field| Arc::new(lance_json_to_arrow_json(field)))
+            .collect();
+        let schema: SchemaRef = Arc::new(ArrowSchema::new_with_metadata(
+            logical_fields,
+            arrow_schema.metadata().clone(),
+        ));
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::UnknownPartitioning(1),
-            EmissionType::Final,
+            EmissionType::Incremental,
             Boundedness::Bounded,
         ));
         Self {
-            take_builder,
-            row_id_count,
+            dataset,
+            row_ids,
+            projection,
             projection_names,
             schema,
             properties,
@@ -277,7 +313,7 @@ impl DisplayAs for DirectTakeRowsExec {
         write!(
             f,
             "DirectTakeRowsExec: row_ids={}, projection=[{}]",
-            self.row_id_count,
+            self.row_ids.len(),
             self.projection_names.join(", ")
         )
     }
@@ -330,29 +366,76 @@ impl ExecutionPlan for DirectTakeRowsExec {
                 "DirectTakeRowsExec cannot execute partition {partition}; expected partition 0"
             )));
         }
-        let take_builder = self.take_builder.clone();
-        let max_batch_length = self.max_batch_length;
+        let dataset = self.dataset.clone();
+        let row_ids = self.row_ids.clone();
+        let projection = self.projection.clone();
+        let schema = self.schema.clone();
+        let chunk_size = if self.max_batch_length == 0 {
+            row_ids.len().max(1)
+        } else {
+            self.max_batch_length
+        };
         let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
 
-        let stream = futures::stream::once(async move {
-            let _timer = baseline_metrics.elapsed_compute().timer();
-            let batch = take_builder
-                .execute()
-                .await
-                .map_err(|err| DataFusionError::External(Box::new(err)))?;
-            let batches = slice_batch(batch, max_batch_length);
-            for batch in &batches {
-                baseline_metrics.record_output(batch.num_rows());
-            }
-            Ok::<_, DataFusionError>(batches)
-        })
-        .map_ok(|batches| futures::stream::iter(batches.into_iter().map(Ok)))
-        .try_flatten();
+        struct ChunkState {
+            dataset: Arc<lance::Dataset>,
+            row_ids: Vec<u64>,
+            projection: Arc<LanceSchema>,
+            schema: SchemaRef,
+            offset: usize,
+            chunk_size: usize,
+            emitted_any: bool,
+            done: bool,
+            baseline_metrics: BaselineMetrics,
+        }
 
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            self.schema.clone(),
-            stream,
-        )))
+        let initial_state = ChunkState {
+            dataset,
+            row_ids,
+            projection,
+            schema: schema.clone(),
+            offset: 0,
+            chunk_size,
+            emitted_any: false,
+            done: false,
+            baseline_metrics,
+        };
+
+        let stream = futures::stream::try_unfold(initial_state, |mut state| async move {
+            if state.done {
+                return Ok(None);
+            }
+            loop {
+                if state.offset >= state.row_ids.len() {
+                    state.done = true;
+                    if !state.emitted_any {
+                        let empty = RecordBatch::new_empty(state.schema.clone());
+                        state.emitted_any = true;
+                        return Ok(Some((empty, state)));
+                    }
+                    return Ok(None);
+                }
+                let end = (state.offset + state.chunk_size).min(state.row_ids.len());
+                let chunk = &state.row_ids[state.offset..end];
+                state.offset = end;
+
+                let batch = {
+                    let _timer = state.baseline_metrics.elapsed_compute().timer();
+                    state
+                        .dataset
+                        .take_rows(chunk, ProjectionRequest::Schema(state.projection.clone()))
+                        .await
+                        .map_err(|err| DataFusionError::External(Box::new(err)))?
+                };
+                if batch.num_rows() > 0 {
+                    state.baseline_metrics.record_output(batch.num_rows());
+                    state.emitted_any = true;
+                    return Ok(Some((batch, state)));
+                }
+            }
+        });
+
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -368,11 +451,16 @@ mod tests {
     use arrow::compute::concat_batches;
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Int32Type, UInt64Type};
-    use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator, StringArray};
-    use arrow_schema::{DataType, Field, Schema};
+    use arrow_array::{
+        Array, Int32Array, LargeBinaryArray, RecordBatch, RecordBatchIterator, StringArray,
+        StructArray,
+    };
+    use arrow_schema::{DataType, Field, Fields, Schema};
     use datafusion_expr::{col, lit};
     use futures::TryStreamExt;
     use lance::dataset::WriteParams;
+    use lance_arrow::ARROW_EXT_NAME_KEY;
+    use lance_arrow::json::ARROW_JSON_EXT_NAME;
     use lance_core::{ROW_ADDR, ROW_ID};
     use tempfile::tempdir;
 
@@ -461,7 +549,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let (table, row_ids) = create_take_table(&dir, true).await;
 
-        let requested = vec![row_ids[&4], row_ids[&1], row_ids[&4], u64::MAX, row_ids[&0]];
+        let requested = vec![row_ids[&4], row_ids[&1], u64::MAX, row_ids[&0]];
         let mut take = table
             .take_row_ids(requested)
             .select(Select::columns(&["source", "label"]))
@@ -477,7 +565,7 @@ mod tests {
 
         let analyzed = take.analyze_plan().await.unwrap();
         assert!(analyzed.contains("DirectTakeRowsExec"));
-        assert!(analyzed.contains("output_rows=4"));
+        assert!(analyzed.contains("output_rows=3"));
 
         let plan = take.create_plan(Default::default()).await.unwrap();
         let batches = take
@@ -503,23 +591,23 @@ mod tests {
                 .as_string::<i32>()
                 .iter()
                 .collect::<Vec<_>>(),
-            vec![Some("src_4"), Some("src_1"), Some("src_4"), Some("src_0")]
+            vec![Some("src_4"), Some("src_1"), Some("src_0")]
         );
         assert_eq!(
             actual["label"]
                 .as_string::<i32>()
                 .iter()
                 .collect::<Vec<_>>(),
-            vec![Some("lbl_4"), Some("lbl_1"), Some("lbl_4"), Some("lbl_0")]
+            vec![Some("lbl_4"), Some("lbl_1"), Some("lbl_0")]
         );
         assert_eq!(
             actual[ROW_ID]
                 .as_primitive::<UInt64Type>()
                 .values()
                 .as_ref(),
-            &[row_ids[&4], row_ids[&1], row_ids[&4], row_ids[&0]]
+            &[row_ids[&4], row_ids[&1], row_ids[&0]]
         );
-        assert_eq!(actual[ROW_ADDR].len(), 4);
+        assert_eq!(actual[ROW_ADDR].len(), 3);
     }
 
     #[tokio::test]
@@ -532,7 +620,7 @@ mod tests {
         table.optimize(OptimizeAction::All).await.unwrap();
 
         let take = table
-            .take_row_ids(vec![row_ids[&5], row_ids[&1], row_ids[&2], row_ids[&5]])
+            .take_row_ids(vec![row_ids[&5], row_ids[&1], row_ids[&2]])
             .select(Select::columns(&["id"]));
         assert!(
             take.explain_plan(false)
@@ -550,7 +638,7 @@ mod tests {
         let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
         assert_eq!(
             actual["id"].as_primitive::<Int32Type>().values().as_ref(),
-            &[5, 2, 5]
+            &[5, 2]
         );
 
         // Historical snapshot still sees the row deleted in a later version.
@@ -613,6 +701,213 @@ mod tests {
                 .map(|f| f.name().as_str())
                 .collect::<Vec<_>>(),
             vec!["label", "id"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_direct_take_rejects_invalid_filter() {
+        let dir = tempdir().unwrap();
+        let (table, ids) = create_take_table(&dir, true).await;
+        let take = table
+            .take_row_ids(vec![ids[&1]])
+            .only_if("id = 'unterminated");
+        assert!(take.current_request().check_filter().is_err());
+
+        assert!(
+            take.explain_plan(false).await.is_err(),
+            "explain_plan must reject invalid filter"
+        );
+        assert!(
+            take.create_plan(Default::default()).await.is_err(),
+            "create_plan must reject invalid filter"
+        );
+        let direct = match take.execute().await {
+            Err(err) => Err(err),
+            Ok(stream) => stream.try_collect::<Vec<_>>().await.map_err(Into::into),
+        };
+        assert!(
+            direct.is_err(),
+            "direct execution accepted invalid filter: {direct:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_direct_take_blob_and_json_schema_match_output() {
+        // Top-level blob column falls back so advertised schema matches descriptor batch.
+        let dir = tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let blob_schema = Arc::new(Schema::new(vec![
+            Field::new("payload", DataType::LargeBinary, false).with_metadata(HashMap::from([(
+                "lance-encoding:blob".into(),
+                "true".into(),
+            )])),
+        ]));
+        let blob_batch = RecordBatch::try_new(
+            blob_schema,
+            vec![Arc::new(LargeBinaryArray::from(vec![b"abc".as_slice()]))],
+        )
+        .unwrap();
+        let blob_table = conn
+            .create_table("blob_v1", blob_batch)
+            .write_options(WriteOptions {
+                lance_write_params: Some(WriteParams {
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                }),
+            })
+            .execute()
+            .await
+            .unwrap();
+        let blob_take = blob_table.take_row_ids(vec![0]);
+        let blob_plan = blob_take.create_plan(Default::default()).await.unwrap();
+        let blob_batches = blob_take
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(blob_plan.schema(), blob_batches[0].schema());
+
+        // Top-level and nested JSON columns fall back so advertised schema matches output.
+        let json_field = Field::new("payload", DataType::Utf8, false).with_metadata(HashMap::from(
+            [(ARROW_EXT_NAME_KEY.into(), ARROW_JSON_EXT_NAME.into())],
+        ));
+        let nested_fields = Fields::from(vec![json_field.clone()]);
+        let json_schema = Arc::new(Schema::new(vec![
+            json_field,
+            Field::new("wrapped", DataType::Struct(nested_fields.clone()), false),
+        ]));
+        let json_arr = Arc::new(StringArray::from(vec![r#"{"a":1}"#]));
+        let struct_arr = Arc::new(StructArray::new(
+            nested_fields,
+            vec![json_arr.clone()],
+            None,
+        ));
+        let json_batch = RecordBatch::try_new(json_schema, vec![json_arr, struct_arr]).unwrap();
+        let json_table = conn
+            .create_table("json_schema", json_batch)
+            .write_options(WriteOptions {
+                lance_write_params: Some(WriteParams {
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                }),
+            })
+            .execute()
+            .await
+            .unwrap();
+        for selection in [
+            Select::All,
+            Select::columns(&["payload"]),
+            Select::columns(&["wrapped"]),
+        ] {
+            let take = json_table.take_row_ids(vec![0]).select(selection);
+            let plan = take.create_plan(Default::default()).await.unwrap();
+            let batches = take
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(plan.schema(), batches[0].schema());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_direct_take_duplicate_and_large_unique_memory_bounded() {
+        let dir = tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "payload",
+            DataType::LargeBinary,
+            false,
+        )]));
+        let payload = vec![7u8; 8192];
+        let payloads: Vec<&[u8]> = (0..256).map(|_| payload.as_slice()).collect();
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(LargeBinaryArray::from(payloads))]).unwrap();
+        let table = conn
+            .create_table("payloads", batch)
+            .write_options(WriteOptions {
+                lance_write_params: Some(WriteParams {
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                }),
+            })
+            .execute()
+            .await
+            .unwrap();
+
+        let options = QueryExecutionOptions {
+            max_batch_length: 32,
+            ..Default::default()
+        };
+        let mut fallback_options = options.clone();
+        fallback_options.batch_readahead = Some(1);
+
+        // Duplicate requests fall back to TakeRestoreExec and stay memory-bounded.
+        let dup_take = table.take_row_ids(vec![0; 8192]).limit(1);
+        assert!(
+            dup_take
+                .explain_plan(false)
+                .await
+                .unwrap()
+                .contains("TakeRestoreExec")
+        );
+        let fallback = dup_take
+            .execute_with_options(fallback_options)
+            .await
+            .unwrap()
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap();
+        let direct = dup_take
+            .execute_with_options(options.clone())
+            .await
+            .unwrap()
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(direct.num_rows(), 1);
+        assert!(
+            direct.column(0).get_buffer_memory_size()
+                <= fallback.column(0).get_buffer_memory_size() * 2,
+            "one output row retains all duplicate payloads"
+        );
+
+        // Large unique requests on DirectTakeRowsExec fetch lazily in max_batch_length chunks.
+        let unique_ids: Vec<u64> = (0..256).collect();
+        let unique_take = table.take_row_ids(unique_ids).limit(1);
+        assert!(
+            unique_take
+                .explain_plan_with_options(false, options.clone())
+                .await
+                .unwrap()
+                .contains("DirectTakeRowsExec")
+        );
+        let unique_batch = unique_take
+            .execute_with_options(options)
+            .await
+            .unwrap()
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unique_batch.num_rows(), 1);
+        // Chunk size 32 * 8192 bytes ~= 262 KB, far less than all 256 rows (~2 MB).
+        assert!(
+            unique_batch.column(0).get_buffer_memory_size() <= 32 * 8192 + 4096,
+            "lazy chunking materialized unread rows: {} bytes",
+            unique_batch.column(0).get_buffer_memory_size()
         );
     }
 
