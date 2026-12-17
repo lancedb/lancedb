@@ -92,6 +92,7 @@ from .embeddings import (
     EmbeddingFunctionConfig,
     EmbeddingFunctionRegistry,
 )
+from .embeddings.base import UntrustedEmbeddingFunction
 from .embeddings.registry import (
     _embedding_column_pairs,
     _embedding_for_column,
@@ -3377,11 +3378,28 @@ class Table(ABC):
         metadata = (self.schema if schema is None else schema).metadata
         raw = (metadata or {}).get(b"embedding_functions")
         cached = self._embedding_functions_cache
+        registry = EmbeddingFunctionRegistry.get_instance()
         if cached is None or cached[0] != raw:
-            functions = EmbeddingFunctionRegistry.get_instance().parse_functions(
-                metadata
-            )
+            functions = registry.parse_functions(metadata)
             cached = self._embedding_functions_cache = (raw, functions)
+        else:
+            # The process can approve a blocked config later, so restore those
+            # again. Keep the others, since some load a model when created.
+            restored = {
+                column: config.model_copy(
+                    update={
+                        "function": registry._restore(
+                            config.function.function_name,
+                            config.function._original_args,
+                        )
+                    }
+                )
+                for column, config in cached[1].items()
+                if isinstance(config.function, UntrustedEmbeddingFunction)
+            }
+            if restored:
+                functions = {**cached[1], **restored}
+                cached = self._embedding_functions_cache = (raw, functions)
         return cached[1]
 
     @abstractmethod
