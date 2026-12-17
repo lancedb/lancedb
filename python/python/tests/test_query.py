@@ -5166,9 +5166,7 @@ async def test_full_text_search_query_serializes_concrete_subclasses(mem_db_asyn
     tbl = await mem_db_async.create_table(
         "fts_serialize", [{"id": 1, "text": "hello world"}]
     )
-    query_obj = (
-        tbl.query().nearest_to_text("hello", columns=["text"]).to_query_object()
-    )
+    query_obj = tbl.query().nearest_to_text("hello", columns=["text"]).to_query_object()
     query_json = json.loads(query_obj.model_dump_json())
     assert query_json["full_text_query"]["query"]["query"] == "hello"
     assert query_json["full_text_query"]["query"]["column"] == "text"
