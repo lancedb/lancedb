@@ -94,7 +94,7 @@ class EmbeddingFunction(BaseModel, ABC):
     # connection errors, ...), with exponential backoff capped at 60 seconds between
     # attempts. Permanent errors (HTTP 4xx other than 408/409/429) are never retried.
     # Setting 0 disables retries.
-    max_retries: int = 7
+    max_retries: int = Field(default=7, ge=0)
     # Largest number of inputs passed to one `compute_source_embeddings` call when
     # the source column of data being written is embedded. A longer input is split
     # into slices of this size, each slice is retried on its own (so a failure does

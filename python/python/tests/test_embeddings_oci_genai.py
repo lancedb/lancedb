@@ -454,7 +454,7 @@ def test_oci_genai_server_errors_are_retried(mock_sleep, fake_oci):
         500, "InternalError", "try again"
     )
     func = _create(max_retries=2)
-    with pytest.raises(Exception, match="Maximum number of retries"):
+    with pytest.raises(OCIGenAIServiceError, match="HTTP 500"):
         func.compute_source_embeddings_with_retry(["hello"])
     assert _client(fake_oci).embed_text.call_count == 3
 
