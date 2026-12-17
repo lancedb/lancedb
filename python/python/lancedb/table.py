@@ -149,6 +149,7 @@ from .query import (
     LanceTakeQueryBuilder,
     Query,
     _filter_to_sql,
+    _validate_u32_query_option,
 )
 from .util import (
     _unwrap_rank1_tensor_type,
@@ -7562,8 +7563,25 @@ class LanceTable(Table):
     def __str__(self) -> str:
         return self.__repr__()
 
+    def _can_scan_directly(self) -> bool:
+        """Whether a plain scan can run on the direct sync Embedded path.
+
+        A closed table keeps its original error from the async path.
+        """
+        return (
+            self._table.is_open()
+            and self._table._inner._is_native()
+            and self._namespace_client is None
+            and not self._route_pushdown_to_rust
+        )
+
     def head(self, n=5) -> pa.Table:
         """Return the first n rows of the table."""
+        if self._can_scan_directly():
+            # Validate like AsyncTable.head: the sync limit accepts values that
+            # the async limit rejects.
+            n = _validate_u32_query_option(n, "limit")
+            return self.search().limit(n).to_arrow()
         return LOOP.run(self._table.head(n))
 
     def to_pandas(
@@ -7655,6 +7673,8 @@ class LanceTable(Table):
         ):
             return self._execute_query(Query()).read_all()
 
+        if self._can_scan_directly():
+            return self.search().to_arrow()
         return LOOP.run(self._table.to_arrow())
 
     def to_polars(self, batch_size=None) -> "pl.LazyFrame":
