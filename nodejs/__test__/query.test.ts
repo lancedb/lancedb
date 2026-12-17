@@ -22,6 +22,82 @@ import {
 } from "../lancedb/arrow";
 import { Index } from "../lancedb/indices";
 
+describe("Query column array snapshots", () => {
+  let table: Table;
+
+  beforeAll(async () => {
+    const db = await connect("memory://");
+    table = await db.createTable("documents", [
+      { id: 1, title: "match", body: "other", vector: [1, 0] },
+      { id: 2, title: "other", body: "match", vector: [0, 1] },
+    ]);
+    for (const column of ["title", "body"]) {
+      await table.createIndex(column, { config: Index.fts() });
+    }
+  });
+
+  it.each(["auto", "fts"])(
+    "%s search uses its original full-text columns",
+    async (queryType) => {
+      const columns = ["title"];
+      const search = () =>
+        table.search("match", queryType, columns).select(["id", "_score"]);
+      const title = search().toArray();
+      columns[0] = "body";
+      const body = search().toArray();
+
+      const [titleRows, bodyRows] = await Promise.all([title, body]);
+      expect(titleRows.map((row) => row.id)).toEqual([1]);
+      expect(bodyRows.map((row) => row.id)).toEqual([2]);
+    },
+  );
+
+  it.each(["auto", "fts"])(
+    "%s search keeps the selected schema even when no rows match",
+    async (queryType) => {
+      const projection = ["id", "_score"];
+      const results = table
+        .search("nohits", queryType, "title")
+        .select(projection)
+        .toArrow();
+      projection[0] = "body";
+
+      const result = await results;
+      expect(result.numRows).toBe(0);
+      expect(result.schema.fields.map((field) => field.name)).toEqual([
+        "id",
+        "_score",
+      ]);
+    },
+  );
+
+  it("keeps the projection when a promised vector delays preparation", async () => {
+    const projection = ["id", "_distance"];
+    const result = table
+      .vectorSearch(Promise.resolve([1, 0]))
+      .limit(1)
+      .select(projection)
+      .toArray();
+    projection[0] = "body";
+
+    const [row] = await result;
+    expect(Object.keys(row)).toEqual(["id", "_distance"]);
+    expect(row.id).toBe(1);
+  });
+
+  it("keeps full-text columns passed to a deferred search builder", async () => {
+    const columns = ["title"];
+    const result = table
+      .search("match", "auto", "title")
+      .fullTextSearch("match", { columns })
+      .select(["id", "_score"])
+      .toArray();
+    columns[0] = "body";
+
+    expect((await result).map((row) => row.id)).toEqual([1]);
+  });
+});
+
 describe("Search subquery filters", () => {
   const documentIdColumn = "document_id";
   const teamIdColumn = "team_id";
