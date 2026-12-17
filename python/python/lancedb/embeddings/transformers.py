@@ -104,7 +104,7 @@ class TransformersEmbeddingFunction(EmbeddingFunction):
                 text, return_tensors="pt", padding=True, truncation=True
             ).to(self.device)
             with torch.no_grad():
-                emb = self._model(**encoding).last_hidden_state.mean(dim=1).squeeze()
+                emb = self._model(**encoding).last_hidden_state.mean(dim=1).squeeze(0)
             embedding.append(emb.tolist())
 
         return embedding
