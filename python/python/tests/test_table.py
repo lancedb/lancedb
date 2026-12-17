@@ -8125,6 +8125,44 @@ def test_alter_columns_nullable_false(mem_db: DBConnection):
     assert not table.schema.field("id").nullable
 
 
+@pytest.mark.asyncio
+async def test_alter_columns_accepts_explicit_none_optional_keys(
+    mem_db: DBConnection, mem_db_async: AsyncConnection
+):
+    data = pa.table(
+        {
+            "a": pa.array([1, 2], type=pa.int32()),
+            "b": pa.array([3, 4], type=pa.int32()),
+            "c": pa.array([5, 6], type=pa.int32()),
+        }
+    )
+    table = mem_db.create_table("alter_none_sync", data=data)
+    table.alter_columns(
+        {"path": "a", "rename": None, "data_type": None, "nullable": False},
+        {"path": "b", "rename": None, "name": "b_renamed", "nullable": None},
+    )
+    table.alter_columns(
+        {"path": "c", "rename": "c_renamed", "data_type": pa.int64(), "nullable": None}
+    )
+    assert not table.schema.field("a").nullable
+    assert table.schema.field("b_renamed").type == pa.int32()
+    assert table.schema.field("c_renamed").type == pa.int64()
+
+    with pytest.raises(ValueError, match="One of rename, nullable or data_type"):
+        table.alter_columns(
+            {"path": "a", "rename": None, "nullable": None, "data_type": None}
+        )
+
+    async_table = await mem_db_async.create_table("alter_none_async", data=data)
+    await async_table.alter_columns(
+        {"path": "a", "rename": None, "data_type": None, "nullable": False},
+        {"path": "b", "rename": None, "name": "b_renamed", "nullable": None},
+    )
+    schema = await async_table.schema()
+    assert not schema.field("a").nullable
+    assert schema.field("b_renamed").type == pa.int32()
+
+
 @pytest.mark.parametrize("alterations, match", INVALID_COLUMN_ALTERATIONS)
 def test_alter_columns_rejects_invalid(mem_db: DBConnection, alterations, match):
     table = mem_db.create_table("my_table", data=pa.table({"id": [0, 1]}))
