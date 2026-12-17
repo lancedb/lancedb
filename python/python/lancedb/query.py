@@ -2496,6 +2496,24 @@ class Query(pydantic.BaseModel):
             return [_arrow_vector_to_json_list(v) for v in value]
         return value
 
+    @pydantic.field_serializer("filter", when_used="json-unless-none")
+    def _serialize_filter_json(self, value: Union[str, Expr]) -> str:
+        return value.to_sql() if isinstance(value, Expr) else value
+
+    @pydantic.field_serializer("columns", when_used="json-unless-none")
+    def _serialize_columns_json(self, value: QueryProjection) -> QueryProjection:
+        if isinstance(value, dict):
+            return {
+                name: expr.to_sql() if isinstance(expr, Expr) else expr
+                for name, expr in value.items()
+            }
+        if isinstance(value, list) and value and isinstance(value[0], tuple):
+            return [
+                (name, expr.to_sql() if isinstance(expr, Expr) else expr)
+                for name, expr in value
+            ]
+        return value
+
     # This tells pydantic to allow custom types (needed for the `vector` query since
     # pa.Array wouldn't be allowed otherwise)
     model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
