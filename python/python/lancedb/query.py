@@ -2369,9 +2369,6 @@ class Query(pydantic.BaseModel):
     # Internal: the sync query layer already prepared blob row ids.
     _blob_row_id_prepared: bool = pydantic.PrivateAttr(default=False)
 
-    # Internal: stream unreranked FTS through the synchronous batch terminal.
-    _stream_fts_batches: bool = pydantic.PrivateAttr(default=False)
-
     # Internal: forces namespace-backed queries to execute against the local
     # embedded table instead of using QueryTable pushdown.
     _force_local_namespace: bool = pydantic.PrivateAttr(default=False)
@@ -5253,7 +5250,6 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             reader = results.to_reader(max_chunksize=batch_size or None)
         else:
             query = builder._query_for_scan(sources, schema)
-            query._stream_fts_batches = True
             reader = builder._execute_query_prepared(
                 query, batch_size=batch_size, timeout=timeout
             )
@@ -8457,6 +8453,27 @@ class _AsyncRankedResultOrder(_RankedResultOrder):
         return self._inner._rerank_candidates(page.stop)
 
 
+class _FtsBatchStream:
+    """Add the position error note to errors raised while reading FTS batches.
+
+    This is not an async generator: cancelling a read would finish a generator,
+    and the next read would look like a clean end of the results.
+    """
+
+    def __init__(self, reader: AsyncRecordBatchReader):
+        self._reader = reader
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> pa.RecordBatch:
+        try:
+            return await self._reader.__anext__()
+        except Exception as error:
+            _add_fts_position_error_note(error)
+            raise
+
+
 class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
     """A query for full text search for LanceDB."""
 
@@ -8647,41 +8664,19 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
                 schema=schema,
                 prepare_blob_row_id=prepare_blob_row_id,
             )
+            if self._reranker is None:
+                return AsyncRecordBatchReader._from_batches(
+                    reader.schema, _FtsBatchStream(reader)
+                )
             results = pa.Table.from_batches(await reader.read_all(), reader.schema)
         except Exception as error:
             _add_fts_position_error_note(error)
             raise
-        if self._reranker is not None:
-            source = results
-            results = self._reranker.rerank_fts(self._reranker_query_text(), results)
-            results = _merge_query_snapshot(results, source)
-            results = _reranked_page(results, self._rerank_page())
+        source = results
+        results = self._reranker.rerank_fts(self._reranker_query_text(), results)
+        results = _merge_query_snapshot(results, source)
+        results = _reranked_page(results, self._rerank_page())
         return AsyncRecordBatchReader(results, max_batch_length=max_batch_length)
-
-    async def _stream_batches(
-        self,
-        *,
-        max_batch_length: Optional[int],
-        timeout: Optional[timedelta],
-    ) -> AsyncRecordBatchReader:
-        """Execute an unreranked FTS request for the synchronous batch terminal."""
-        try:
-            reader = await super()._execute_batches(
-                max_batch_length=max_batch_length, timeout=timeout
-            )
-        except Exception as error:
-            _add_fts_position_error_note(error)
-            raise
-
-        async def batches():
-            try:
-                async for batch in reader:
-                    yield batch
-            except Exception as error:
-                _add_fts_position_error_note(error)
-                raise
-
-        return AsyncRecordBatchReader._from_batches(reader.schema, batches())
 
     async def _can_fetch_plain_legacy_blobs(self, blob_mode: BlobMode) -> bool:
         return False

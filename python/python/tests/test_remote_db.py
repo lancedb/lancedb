@@ -5099,6 +5099,42 @@ def test_query_sync_interrupted_response_raises(abort, query_type):
     assert len(queries) == 1
 
 
+@pytest.mark.asyncio
+async def test_query_async_fts_batches_stream_and_cancel():
+    batch = pa.record_batch({"id": pa.array(range(45), pa.int32())})
+    head = _arrow_stream([batch])[:-8]
+    release = threading.Event()
+
+    def handler(request):
+        request.send_response(200)
+        if request.path == "/v1/table/test/query/":
+            request.send_header("Content-Type", "application/vnd.apache.arrow.stream")
+            request.end_headers()
+            request.wfile.write(head)
+            release.wait(10)
+        else:
+            id_field = {"name": "id", "type": {"type": "int32"}, "nullable": True}
+            request.send_header("Content-Type", "application/json")
+            request.end_headers()
+            body = {"version": 7, "schema": {"fields": [id_field]}}
+            request.wfile.write(json.dumps(body).encode())
+
+    async with mock_lancedb_connection_async(handler) as db:
+        try:
+            table = await db.open_table("test")
+            query = table.query().nearest_to_text("puppy")
+            reader = await asyncio.wait_for(query.to_batches(), 5)
+            first = await asyncio.wait_for(reader.__anext__(), 5)
+            assert first.num_rows == 45
+            # A cancelled read must not look like a clean end of the results.
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(reader.__anext__(), 0.2)
+            with pytest.raises(RuntimeError, match="cancelled"):
+                await reader.__anext__()
+        finally:
+            release.set()
+
+
 @pytest.mark.parametrize("sync_api", [False, True], ids=["async", "sync"])
 @pytest.mark.asyncio
 async def test_query_result_rejects_enterprise_counts_without_requests(sync_api):
