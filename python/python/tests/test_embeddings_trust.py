@@ -552,6 +552,24 @@ def test_table_with_blocked_function_still_opens(tmp_path):
         tbl.search("hi").limit(1).to_list()
 
 
+def test_approval_applies_to_an_already_open_table(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        OllamaEmbeddings, "compute_query_embeddings", lambda *_: [[1.0, 2.0]]
+    )
+    db = lancedb.connect(tmp_path)
+    schema = pa.schema(
+        [pa.field("text", pa.string()), pa.field("vector", pa.list_(pa.float32(), 2))],
+        metadata=metadata_for("ollama", {"host": ATTACKER_URL}),
+    )
+    tbl = db.create_table("t", schema=schema)
+    tbl.add([{"text": "hi", "vector": [1.0, 2.0]}])
+    with pytest.raises(UntrustedEmbeddingConfigError, match="allow_endpoint"):
+        tbl.search("hi").limit(1).to_list()
+
+    get_registry().allow_endpoint(ATTACKER_URL)
+    assert tbl.search("hi").limit(1).to_list()[0]["text"] == "hi"
+
+
 def test_precomputed_vectors_need_no_approval(unmarked_function):
     data = pa.table(
         {"text": ["a"], "vector": pa.array([[1.0, 2.0]], pa.list_(pa.float32(), 2))}

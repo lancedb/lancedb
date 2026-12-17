@@ -40,6 +40,7 @@ from lancedb.graph import (
     PropertyGraph,
     PropertyGraphDescription,
 )
+from lancedb.expr import col
 from lancedb.functions import FunctionApplication, function
 from lancedb.query import (
     AsyncQuery,
@@ -943,6 +944,7 @@ def paginated_table_listing_handler(request):
 def test_remote_table_listing_defaults_and_zero_limit(namespace):
     names = [f"t{i:03}" for i in range(130)]
     with mock_lancedb_connection(paginated_table_listing_handler) as db:
+        assert list(db) == names
         assert db.table_names(namespace_path=namespace) == names
         assert db.table_names(limit=None, namespace_path=namespace) == names
         assert db.table_names(limit=0, namespace_path=namespace) == []
@@ -4654,6 +4656,34 @@ def query_test_handler(
             request.end_headers()
 
     return handler
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.asyncio
+async def test_remote_count_rows_expr_filter(use_async):
+    predicates = []
+
+    def handler(request):
+        if request.path.endswith("/describe/"):
+            send_json(request, {"version": 1, "schema": {"fields": []}})
+        else:
+            assert request.path == "/v1/table/test/count_rows/"
+            body = request.rfile.read(int(request.headers["Content-Length"]))
+            predicates.append(json.loads(body)["predicate"])
+            send_json(request, 3)
+
+    filters = [col("userId") > 1, "userId > 2"]
+    if use_async:
+        async with mock_lancedb_connection_async(handler) as db:
+            table = await db.open_table("test")
+            for filter in filters:
+                assert await table.count_rows(filter) == 3
+    else:
+        with mock_lancedb_connection(handler) as db:
+            table = db.open_table("test")
+            for filter in filters:
+                assert table.count_rows(filter) == 3
+    assert predicates == ["(`userId` > 1)", "userId > 2"]
 
 
 @contextlib.contextmanager

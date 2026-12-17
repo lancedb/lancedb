@@ -40,7 +40,7 @@ The `bedrock-text` registry entry supports these model IDs.
 | `cohere.embed-english-v3` | 1024 |
 | `cohere.embed-multilingual-v3` | 1024 |
 
-For Cohere text models, set `source_input_type` or `query_input_type` in `create()` to override `search_document` or `search_query`. You can also pass `profile_name`, `assumed_role`, and `role_session_name` to `bedrock-text`.
+For Cohere text models, set `source_input_type` or `query_input_type` in `create()` to override `search_document` or `search_query`, and set `batch_size` to cap texts per request below Bedrock's default limit of 96. You can also pass `profile_name`, `assumed_role`, and `role_session_name` to `bedrock-text`.
 
 <CodeGroup>
   <CodeBlock filename="Python" language="Python" icon="python">
