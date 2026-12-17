@@ -14,6 +14,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 from lancedb.conftest import MockTextEmbeddingFunction  # noqa
+from lancedb.dependencies import _PANDAS_AVAILABLE
 from lancedb.embeddings import EmbeddingFunctionRegistry
 from lancedb.index import FTS
 from lancedb.pydantic import LanceModel, Vector
@@ -2932,9 +2933,12 @@ async def test_single_mode_rerank_applies_offset_after_rerank(
 
     # The reranker sees the skipped rows, and the page comes from its order.
     page, reranker = build(limit=3, offset=3)
-    for method in ["to_arrow", "to_batches", "to_pandas", "to_arrow"]:
+    methods = ["to_arrow", "to_batches", "to_arrow"]
+    if _PANDAS_AVAILABLE:
+        methods.append("to_pandas")
+    for method in methods:
         assert await ids(page, method) == [2, 1, 0], method
-    assert reranker.seen == [6, 6, 6, 6]
+    assert reranker.seen == [6] * len(methods)
     request = page.to_query_object()
     assert (request.limit, request.offset) == (3, 3)
 
