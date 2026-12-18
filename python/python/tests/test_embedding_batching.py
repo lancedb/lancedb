@@ -98,6 +98,23 @@ def test_input_is_split_into_slices_in_order(to_input):
     assert lengths(result) == [1, 2, 3, 4, 5, 6, 7]
 
 
+@pytest.mark.parametrize(
+    "method",
+    [
+        "compute_source_embeddings",
+        "compute_source_embeddings_with_retry",
+        "compute_query_embeddings",
+        "compute_query_embeddings_with_retry",
+    ],
+)
+def test_numpy_scalar_array_is_one_embedding_input(method):
+    func, calls, _ = make_function(batch_size=3, max_retries=0)
+    compute = getattr(func, method)
+    assert lengths(compute(np.array("hello"))) == [5]
+    assert lengths(compute(np.array(None, dtype=object))) == [None]
+    assert calls == [["hello"]]
+
+
 def test_keyword_inputs_are_batched_in_order():
     func, calls, _ = make_function(batch_size=3)
     result = func.compute_source_embeddings_with_retry(texts=pa.array(TEXTS))

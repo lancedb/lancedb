@@ -517,6 +517,8 @@ class EmbeddingFunction(BaseModel, ABC):
         """
         if isinstance(texts, str):
             texts = [texts]
+        elif isinstance(texts, np.ndarray) and texts.ndim == 0:
+            texts = [texts.item()]
         elif isinstance(texts, pa.Array):
             texts = texts.to_pylist()
         elif isinstance(texts, pa.ChunkedArray):
