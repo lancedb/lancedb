@@ -305,3 +305,20 @@ def test_siglip_to_pil_closes_bytes_stream_on_failure(
         assert entry["counts"]["exit"] == 1
         assert entry["handle"].fp is None
         assert entry["fp"] is bytes_streams[0]
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_source_embeddings_with_retry"]
+)
+@pytest.mark.parametrize("mode", ["RGB", "RGBA"])
+def test_siglip_single_pil_source(monkeypatch, method, mode):
+    Image = pytest.importorskip("PIL.Image")
+    provider, processed_images = _make_siglip_provider(monkeypatch)
+    provider.max_retries = 0
+    with Image.new(mode, (2, 2)) as image:
+        vectors = getattr(provider, method)(image)
+        assert len(vectors) == 1
+        assert vectors[0].tolist() == [1.0, 0.0]
+        assert len(processed_images) == 1
+        assert processed_images[0].mode == "RGB"
+        assert image.getpixel((0, 0)) is not None

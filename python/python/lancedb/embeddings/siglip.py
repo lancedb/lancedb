@@ -85,17 +85,23 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         with torch.no_grad():
             return self._feature_vector(self._model.get_text_features(**text_inputs))
 
-    def sanitize_input(self, images: IMAGES) -> Union[List[bytes], np.ndarray]:
+    def sanitize_input(
+        self, images: Union[IMAGES, "PIL.Image.Image"]
+    ) -> Union[List[bytes], np.ndarray]:
         if isinstance(images, (str, bytes)):
             images = [images]
         elif isinstance(images, pa.Array):
             images = images.to_pylist()
         elif isinstance(images, pa.ChunkedArray):
             images = images.combine_chunks().to_pylist()
+        elif not isinstance(images, (list, tuple, np.ndarray)):
+            PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
+            if isinstance(images, PIL_Image.Image):
+                images = [images]
         return images
 
     def compute_source_embeddings(
-        self, images: IMAGES, *args, **kwargs
+        self, images: Union[IMAGES, "PIL.Image.Image"], *args, **kwargs
     ) -> List[Optional[np.ndarray]]:
         return self._embed_images_in_batches(
             images,
@@ -106,7 +112,7 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         )
 
     def compute_source_embeddings_with_retry(
-        self, images: IMAGES, *args, **kwargs
+        self, images: Union[IMAGES, "PIL.Image.Image"], *args, **kwargs
     ) -> List[Optional[np.array]]:
         return self._embed_images_in_batches(
             images,
