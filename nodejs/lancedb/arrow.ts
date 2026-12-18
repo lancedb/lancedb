@@ -2052,7 +2052,7 @@ async function embedMissingRows<T>(
     inputs = source.toArray() as T[];
   }
 
-  const vectors = await embedding.computeSourceEmbeddings(inputs);
+  const vectors = await embedding.computeSourceEmbeddingsWithRetry(inputs);
   if (vectors.length !== inputs.length) {
     throw new Error(
       "Embedding function did not return an embedding for each input element",

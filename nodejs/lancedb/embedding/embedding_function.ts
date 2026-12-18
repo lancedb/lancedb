@@ -16,11 +16,23 @@ import {
 } from "../arrow";
 import { sanitizeType } from "../sanitize";
 import { getVariableRegistry } from "./registry";
+import {
+  DEFAULT_MAX_RETRIES,
+  type RetryOptions,
+  retryWithExponentialBackoff,
+  validateMaxRetries,
+} from "./retry";
 
 /**
  * Options for a given embedding function
  */
 export interface FunctionOptions {
+  /**
+   * Maximum number of retries for transient errors (such as HTTP 429 rate
+   * limits and 5xx responses) with exponential backoff. Defaults to `7`.
+   * Set to `0` to disable retries.
+   */
+  maxRetries?: number;
   // biome-ignore lint/suspicious/noExplicitAny: options can be anything
   [key: string]: any;
 }
@@ -93,6 +105,12 @@ export abstract class EmbeddingFunction<
   #config: Partial<M>;
 
   /**
+   * Maximum number of retries for transient errors (rate limits, 5xx responses,
+   * network errors) with exponential backoff. Setting `0` disables retries.
+   */
+  maxRetries: number = DEFAULT_MAX_RETRIES;
+
+  /**
    * Get the original arguments to the constructor, to serialize them so they
    * can be used to recreate the embedding function later.
    */
@@ -122,10 +140,14 @@ export abstract class EmbeddingFunction<
    */
   protected resolveVariables(config: Partial<M>): Partial<M> {
     this.#config = config;
-    return getVariableRegistry().resolveVariables(
+    const resolved = getVariableRegistry().resolveVariables(
       config,
       this.getSensitiveKeys(),
     ) as Partial<M>;
+    if (resolved.maxRetries !== undefined) {
+      this.maxRetries = validateMaxRetries(resolved.maxRetries);
+    }
+    return resolved;
   }
 
   /**
@@ -246,6 +268,39 @@ export abstract class EmbeddingFunction<
   async computeQueryEmbeddings(data: T): Promise<Awaited<IntoVector>> {
     return this.computeSourceEmbeddings([data]).then(
       (embeddings) => embeddings[0],
+    );
+  }
+
+  /**
+   * Compute source embeddings with exponential backoff retries for transient
+   * errors such as rate limits (HTTP 429) and server errors (5xx).
+   */
+  async computeSourceEmbeddingsWithRetry(
+    data: T[],
+    options?: RetryOptions,
+  ): Promise<number[][] | Float32Array[] | Float64Array[]> {
+    const maxRetries = options?.maxRetries ?? this.maxRetries;
+    return retryWithExponentialBackoff(
+      () => this.computeSourceEmbeddings(data),
+      { ...options, maxRetries },
+    );
+  }
+
+  /**
+   * Compute query embeddings with exponential backoff retries for transient
+   * errors such as rate limits (HTTP 429) and server errors (5xx).
+   */
+  async computeQueryEmbeddingsWithRetry(
+    data: T,
+    options?: RetryOptions,
+  ): Promise<Awaited<IntoVector>> {
+    const maxRetries = options?.maxRetries ?? this.maxRetries;
+    return retryWithExponentialBackoff(
+      () => this.computeQueryEmbeddings(data),
+      {
+        ...options,
+        maxRetries,
+      },
     );
   }
 }

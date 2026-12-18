@@ -25,6 +25,13 @@ export {
 } from "./embedding_function";
 
 export {
+  DEFAULT_MAX_RETRIES,
+  isNonRetryableError,
+  retryWithExponentialBackoff,
+} from "./retry";
+export type { RetryOptions } from "./retry";
+
+export {
   EmbeddingFunctionRegistry,
   parseEmbeddingMetadata,
   register,

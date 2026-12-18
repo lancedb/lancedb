@@ -40,6 +40,8 @@ export type XenovaTransformerOptions = {
     truncation?: boolean;
     maxLength?: number;
   };
+  /** Maximum number of retries for transient errors (default: `7`). Set `0` to disable retries. */
+  maxRetries?: number;
 };
 
 export class TransformersEmbeddingFunction extends EmbeddingFunction<

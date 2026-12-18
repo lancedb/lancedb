@@ -108,6 +108,8 @@ function* embeddingBatches(texts: string[]) {
 export type OpenAIOptions = {
   apiKey: string;
   model: EmbeddingCreateParams["model"];
+  /** Maximum number of retries for transient errors (default: `7`). Set `0` to disable retries. */
+  maxRetries?: number;
 };
 
 export class OpenAIEmbeddingFunction extends EmbeddingFunction<
