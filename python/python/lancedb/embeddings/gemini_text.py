@@ -9,12 +9,20 @@ import threading
 from typing import List, Optional, Union
 
 import numpy as np
+import pyarrow as pa
 from pydantic import ConfigDict, Field
 
 from ..util import attempt_import_or_raise
 from .base import EmbeddingFunction, TextEmbeddingFunction, _slice_bounds
 from .registry import register
-from .utils import TEXT, api_key_not_found_help, retry_with_exponential_backoff
+from .utils import (
+    TEXT,
+    _arrow_binary_valid_indices,
+    _is_arrow_binary_type,
+    _take_arrow_binary_slice,
+    api_key_not_found_help,
+    retry_with_exponential_backoff,
+)
 
 EMBEDDING_BATCH_SIZE = 100
 # Only the full 3072-dimensional output of gemini-embedding-001 is returned
@@ -339,6 +347,14 @@ class GeminiMultimodal(EmbeddingFunction):
     def _compute_source_embeddings(
         self, inputs, *, max_retries: int = 0
     ) -> list[np.ndarray | None]:
+        if isinstance(inputs, (pa.Array, pa.ChunkedArray)):
+            n = len(inputs)
+            if n == 0 or inputs.null_count == n:
+                return [None] * n
+            if _is_arrow_binary_type(inputs.type):
+                return self._compute_arrow_binary_embeddings(
+                    inputs, max_retries=max_retries
+                )
         values = [inputs] if isinstance(inputs, bytes) else self.sanitize_input(inputs)
         results: list[np.ndarray | None] = [None] * len(values)
         valid = [
@@ -405,6 +421,78 @@ class GeminiMultimodal(EmbeddingFunction):
         vectors = self._run_slices(bounds, embed_slice, failed)
         for (index, _), vector in zip(valid, vectors):
             results[index] = vector
+        return results
+
+    def _compute_arrow_binary_embeddings(
+        self,
+        inputs: pa.Array | pa.ChunkedArray,
+        *,
+        max_retries: int = 0,
+    ) -> list[np.ndarray | None]:
+        n = len(inputs)
+        results: list[np.ndarray | None] = [None] * n
+        valid_indices = _arrow_binary_valid_indices(inputs, skip_empty=True)
+        count = n if valid_indices is None else len(valid_indices)
+        if count == 0:
+            return results
+
+        types = attempt_import_or_raise("google.genai.types", "google-genai")
+        config = types.EmbedContentConfig(output_dimensionality=self.dim)
+        batch_size = min(self.batch_size or EMBEDDING_BATCH_SIZE, EMBEDDING_BATCH_SIZE)
+        bounds = [(s, min(s + batch_size, count)) for s in range(0, count, batch_size)]
+        failed = threading.Event()
+        request = self.client.models.embed_content
+        if max_retries > 0:
+            request = retry_with_exponential_backoff(
+                request, max_retries=max_retries, stop=failed
+            )
+
+        def embed_slice(start: int, stop: int) -> list[np.ndarray]:
+            row_indices = (
+                range(start, stop)
+                if valid_indices is None
+                else valid_indices[start:stop]
+            )
+            chunk_bytes = _take_arrow_binary_slice(inputs, valid_indices, start, stop)
+            contents = [
+                types.Content(
+                    parts=[types.Part.from_bytes(data=data, mime_type=self.mime_type)]
+                )
+                for data in chunk_bytes
+            ]
+            response = request(
+                model="gemini-embedding-2", contents=contents, config=config
+            )
+            embeddings = response.embeddings or []
+            if len(embeddings) != len(chunk_bytes):
+                raise ValueError(
+                    f"Gemini returned {len(embeddings)} embeddings for "
+                    f"{len(chunk_bytes)} inputs"
+                )
+            chunk_vectors = []
+            for row_index, embedding in zip(row_indices, embeddings):
+                embedding_values = (
+                    None if embedding is None else getattr(embedding, "values", None)
+                )
+                if embedding_values is None:
+                    raise ValueError(
+                        f"Gemini returned missing embedding values at index {row_index}"
+                    )
+                chunk_vectors.append(
+                    _validate_finite_numeric_vector(
+                        embedding_values,
+                        expected_dim=self.dim,
+                        index=row_index,
+                        cast_float32=True,
+                    )
+                )
+            return chunk_vectors
+
+        vectors = self._run_slices(bounds, embed_slice, failed)
+        if valid_indices is None:
+            return vectors
+        for idx, vector in zip(valid_indices, vectors):
+            results[idx] = vector
         return results
 
     def compute_query_embeddings(self, query: str | bytes) -> list[np.ndarray]:
