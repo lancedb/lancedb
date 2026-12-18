@@ -14,6 +14,7 @@ import {
   BranchContents,
   type CompactionOptions,
   Connection,
+  InvalidInputError,
   MatchQuery,
   PhraseQuery,
   Query,
@@ -54,7 +55,7 @@ import {
   getRegistry,
   register,
 } from "../lancedb/embedding";
-import { type FtsOptions, Index } from "../lancedb/indices";
+import { type FtsOptions, Index, type IndexOptions } from "../lancedb/indices";
 import {
   experimentalFunctionsEnabled,
   tokenize as nativeTokenize,
@@ -2879,6 +2880,46 @@ describe("When creating an index", () => {
     await tbl.createIndex("id", { replace: true });
   });
 
+  it.each(["createIndex", "createIndexAsync"] as const)(
+    "should keep an existing index with existOk (%s)",
+    async (method) => {
+      const create = async (column: string, options: Partial<IndexOptions>) => {
+        if (method === "createIndex") {
+          await tbl.createIndex(column, options);
+        } else {
+          await (await tbl.createIndexAsync(column, options)).wait();
+        }
+      };
+      // Creates the index when it does not exist yet.
+      await create("id", { existOk: true });
+      const version = await tbl.version();
+      const indices = await tbl.listIndices();
+      expect(indices.map((index) => index.name)).toEqual(["id_idx"]);
+
+      // existOk wins over replace and keeps the existing definition.
+      await create("id", {
+        config: Index.bitmap(),
+        replace: true,
+        existOk: true,
+      });
+      await create("id", { replace: false, existOk: true });
+      // An existing name is kept before the new column is validated.
+      await create("missing", { name: "id_idx", existOk: true });
+      expect(await tbl.version()).toBe(version);
+      expect(await tbl.listIndices()).toEqual(indices);
+
+      // Without existOk the existing behavior is unchanged.
+      await expect(
+        create("id", { replace: false, existOk: false }),
+      ).rejects.toThrow("already exists");
+      await create("id", {});
+      expect(await tbl.version()).toBeGreaterThan(version);
+      expect((await tbl.listIndices())[0].indexUuid).not.toBe(
+        indices[0].indexUuid,
+      );
+    },
+  );
+
   test("should create a scalar index on scalar columns", async () => {
     await tbl.createIndex("id");
     const indexDir = path.join(tmpDir.name, "test.lance", "_indices");
@@ -4267,6 +4308,66 @@ describe("when dealing with versioning", () => {
     await expect(table.restore()).rejects.toThrow(
       "checkout before running restore",
     );
+  });
+
+  // Keeps consecutive commits in different milliseconds
+  const nextMillisecond = () => new Promise((r) => setTimeout(r, 5));
+
+  it("can checkout by timestamp", async () => {
+    const con = await connect(tmpDir.name);
+    const table = await con.createTable("vectors", [{ id: 1 }]);
+    await nextMillisecond();
+    const between = new Date();
+    await nextMillisecond();
+    await table.add([{ id: 2 }]);
+    await nextMillisecond();
+    await table.add([{ id: 3 }]);
+    const versions = await table.listVersions();
+
+    await table.checkout(between);
+    expect(await table.version()).toBe(1);
+    expect(await table.countRows()).toBe(1);
+    await expect(table.add([{ id: 4 }])).rejects.toThrow(
+      "table cannot be modified when a specific version is checked out",
+    );
+
+    // Each version's own timestamp selects that version
+    for (const { version, timestamp } of versions) {
+      await table.checkout(timestamp);
+      expect(await table.version()).toBe(version);
+    }
+
+    // A failed checkout leaves the handle where it was
+    await table.checkout(2);
+    await expect(
+      table.checkout(new Date(versions[0].timestamp.getTime() - 1)),
+    ).rejects.toThrow("No table version is available at or before");
+    await expect(table.checkout(new Date(Number.NaN))).rejects.toThrow(
+      "checkout timestamp is an invalid Date",
+    );
+    await expect(table.checkout(new Date(8.64e15))).rejects.toThrow(
+      "checkout timestamp is out of range",
+    );
+    expect(await table.version()).toBe(2);
+
+    await table.checkoutLatest();
+    expect(await table.countRows()).toBe(3);
+  });
+
+  it("checks out by timestamp on the handle's branch", async () => {
+    const con = await connect(tmpDir.name);
+    const table = await con.createTable("vectors", [{ id: 1 }]);
+    const branch = await (await table.branches()).create("exp");
+    await branch.add([{ id: 2 }]);
+    const branchTime = (await branch.listVersions()).at(-1)!;
+    await nextMillisecond();
+    await branch.add([{ id: 3 }]);
+    await table.add([{ id: 4 }, { id: 5 }, { id: 6 }]);
+
+    await branch.checkout(branchTime.timestamp);
+    expect(branch.currentBranch()).toBe("exp");
+    expect(await branch.version()).toBe(branchTime.version);
+    expect(await branch.countRows()).toBe(2);
   });
 
   it("rejects a fractional checkout version", async () => {
@@ -6296,6 +6397,96 @@ describe("when dealing with branches", () => {
   });
 });
 
+describe("when reading the transaction behind a version", () => {
+  let tmpDir: tmp.DirResult;
+
+  beforeEach(() => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+  });
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it("reads version 1 and later versions without moving the checkout", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable("version_transaction", [{ id: 1 }]);
+    await table.add([{ id: 2 }]);
+
+    // Version 1 has no earlier version, so delta() cannot describe it.
+    const first = await table.versionTransaction(1);
+    expect(first.version).toBe(1);
+    expect(first.timestamp).toEqual((await table.listVersions())[0].timestamp);
+    expect(first.transaction?.operation).toBe("Overwrite");
+    expect(await table.version()).toBe(2);
+
+    await table.checkout(1);
+    const append = await table.versionTransaction(2n);
+    expect(append.transaction?.operation).toBe("Append");
+    expect(append.transaction?.readVersion).toBe(1n);
+    expect(await table.version()).toBe(1);
+
+    await table.checkoutLatest();
+    expect(await table.version()).toBe(2);
+    const delta = await table.delta(1);
+    expect(append.transaction).toEqual((await delta.listTransactions())[0]);
+  });
+
+  it("survives cleanup of earlier versions and rejects missing ones", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable("version_cleanup", [{ id: 1 }]);
+    await table.add([{ id: 2 }]);
+    await table.optimize();
+    const latest = await table.version();
+    // Compaction can commit more than one version, so look for the Rewrite
+    // instead of assuming its version number.
+    const operations: (string | undefined)[] = [];
+    for (let version = 3; version <= latest; version++) {
+      const record = await table.versionTransaction(version);
+      operations.push(record.transaction?.operation);
+    }
+    expect(operations).toContain("Rewrite");
+    const beforeCleanup = await table.versionTransaction(latest);
+
+    await table.optimize({
+      cleanupOlderThan: new Date(Date.now() + 1000),
+      deleteUnverified: true,
+    });
+    expect((await table.listVersions()).map((v) => v.version)).toEqual([
+      latest,
+    ]);
+    await expect(table.delta(latest - 1)).rejects.toThrow(/does not exist/);
+    expect(await table.versionTransaction(latest)).toEqual(beforeCleanup);
+
+    for (const missing of [0, 1, latest - 1, latest + 10]) {
+      const read = table.versionTransaction(missing);
+      await expect(read).rejects.toThrow(InvalidInputError);
+      await expect(read).rejects.toThrow(new RegExp(`version ${missing}\\b`));
+    }
+    await expect(table.versionTransaction(-1)).rejects.toThrow(/u64/);
+    await expect(table.versionTransaction(1n << 64n)).rejects.toThrow(/u64/);
+    await expect(table.versionTransaction(1.5)).rejects.toThrow(/safe integer/);
+  });
+
+  it("leaves transaction undefined when a version recorded none", async () => {
+    // The Rust tests cover a version with no transaction. This covers how the
+    // SDK maps the native reply.
+    for (const transaction of [undefined, null]) {
+      const versionTransaction = jest.fn().mockResolvedValue({
+        version: 1,
+        timestamp: 1_700_000_000_123_456,
+        transaction,
+      });
+      const table = new LocalTable({ versionTransaction } as never);
+
+      const record = await table.versionTransaction(1);
+
+      expect(record.transaction).toBeUndefined();
+      expect(record.timestamp).toBeInstanceOf(Date);
+      expect(record.timestamp.getTime()).toBe(1_700_000_000_123);
+    }
+  });
+});
+
 describe("when dealing with table delta", () => {
   let tmpDir: tmp.DirResult;
   // biome-ignore lint/style/useNamingConvention: storage option wire format
@@ -6659,6 +6850,16 @@ it("passes cleanupOlderThan to the native binding as an absolute timestamp", asy
   await table.optimize({ cleanupOlderThan: cutoff, deleteUnverified: true });
 
   expect(optimize).toHaveBeenCalledWith(cutoff.getTime(), true, undefined);
+});
+
+it("rejects an invalid Date for cleanupOlderThan before calling native optimize", async () => {
+  const optimize = jest.fn();
+  const table = new LocalTable({ optimize } as never);
+
+  await expect(
+    table.optimize({ cleanupOlderThan: new Date("invalid") }),
+  ).rejects.toThrow("cleanupOlderThan is an invalid Date");
+  expect(optimize).not.toHaveBeenCalled();
 });
 
 it("forwards per-job compaction options to the native binding", async () => {
@@ -8782,6 +8983,7 @@ describe("Enterprise table overrides", () => {
         | "quarantineFailed"
         | "functionProvenance"
         | "optimizeIndices"
+        | "versionTransaction"
       > {}
     class LegacyTable extends Table {
       async functionErrors() {
@@ -8801,6 +9003,9 @@ describe("Enterprise table overrides", () => {
     );
     await expect(table.delta(1)).rejects.toThrow(
       "table.delta is only supported on LanceDB Embedded tables",
+    );
+    await expect(table.versionTransaction(1)).rejects.toThrow(
+      "versionTransaction is not supported on this table type",
     );
     await expect(table.getTableOverrides()).rejects.toThrow(
       "getTableOverrides is not supported on this table type",

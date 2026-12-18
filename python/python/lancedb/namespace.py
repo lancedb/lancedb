@@ -1436,6 +1436,38 @@ class AsyncLanceNamespaceDBConnection:
                 session=session,
             )
 
+    async def __aenter__(self) -> AsyncLanceNamespaceDBConnection:
+        return self
+
+    async def __aexit__(self, *_) -> None:
+        self.close()
+
+    def is_open(self) -> bool:
+        """Return True if the connection is open."""
+        return self._inner.is_open()
+
+    def close(self) -> None:
+        """Close the connection, releasing any underlying resources.
+
+        It is safe to call this method multiple times. Creating, opening, or
+        listing tables on a closed connection raises ``RuntimeError``. The
+        connection also closes when an ``async with`` block ends.
+
+        Examples
+        --------
+        >>> import asyncio
+        >>> import tempfile
+        >>> import lancedb
+        >>> async def example(root):
+        ...     async with lancedb.connect_namespace_async("dir", {"root": root}) as db:
+        ...         assert db.is_open()
+        ...     return db.is_open()
+        >>> with tempfile.TemporaryDirectory() as root:
+        ...     asyncio.run(example(root))
+        False
+        """
+        self._inner.close()
+
     async def table_names(
         self,
         page_token: Optional[str] = None,
@@ -2198,7 +2230,7 @@ def connect_namespace_async(
     >>> db = lancedb.connect_namespace_async("dir", {"root": "/path/to/db"})
     >>> # Use async methods on the connection
     >>> async def use_db():
-    ...     tables = await db.table_names()
+    ...     tables = [name async for name in db.list_tables()]
     ...     table = await db.create_table("my_table", schema=schema)
     """
     if _supports_native_namespace(namespace_client_impl):

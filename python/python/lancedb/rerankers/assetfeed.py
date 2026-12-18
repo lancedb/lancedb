@@ -2,28 +2,17 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
-import math
 import os
-import struct
 from functools import cached_property
 from typing import Union
 
 import pyarrow as pa
 
 from .base import Reranker
-from .util import validate_document_indices
+from .util import is_valid_relevance_score, validate_document_indices
 
 API_URL = "https://api.assetfeed.com/api/v1/models/rerank"
 MAX_DOCUMENTS = 100
-
-
-def _is_valid_relevance_score(value: object) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return math.isfinite(struct.unpack("!f", struct.pack("!f", float(value)))[0])
-    except OverflowError:
-        return False
 
 
 class AssetFeedReranker(Reranker):
@@ -147,7 +136,7 @@ class AssetFeedReranker(Reranker):
                 or not 0 <= index < len(result_set)
             ):
                 raise ValueError("Reranker returned an invalid document index")
-            if not _is_valid_relevance_score(score):
+            if not is_valid_relevance_score(score):
                 raise ValueError(
                     f"AssetFeed API returned an invalid relevance_score: {score!r}"
                 )

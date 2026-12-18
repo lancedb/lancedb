@@ -5,6 +5,7 @@
 from functools import cached_property
 from typing import Union
 
+import numpy as np
 import pyarrow as pa
 
 from ..util import attempt_import_or_raise
@@ -93,9 +94,17 @@ class CrossEncoderReranker(Reranker):
             return result_set
         passages = result_set[self.column].to_pylist()
         cross_inp = [[query, passage] for passage in passages]
-        cross_scores = self.model.predict(cross_inp, batch_size=self.batch_size)
+        scores = np.asarray(self.model.predict(cross_inp, batch_size=self.batch_size))
+        if scores.shape == (len(passages), 1):
+            scores = scores[:, 0]
+        if scores.shape != (len(passages),):
+            raise ValueError("Cross-encoder must return one score per document")
+        if scores.dtype.kind not in "fiu" or not np.all(
+            np.isfinite(scores) & (np.abs(scores) <= np.finfo(np.float32).max)
+        ):
+            raise ValueError("Cross-encoder scores must be finite float32 values")
         result_set = result_set.append_column(
-            "_relevance_score", pa.array(cross_scores, type=pa.float32())
+            "_relevance_score", pa.array(scores, type=pa.float32())
         )
 
         return result_set

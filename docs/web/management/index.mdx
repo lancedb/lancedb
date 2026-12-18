@@ -39,7 +39,7 @@ See [Namespaces](/management/namespace).
 | create | `create_table` | `createTable` | `CREATE TABLE` |
 | create empty | `create_table(schema=)` | `createEmptyTable` | `CREATE TABLE` |
 | open | `open_table` | `openTable` | -- |
-| list | `table_names`, `list_tables` | `tableNames`, `listTables` | -- |
+| list | `list_tables` | `listTables` | -- |
 | exists | `table_exists` | -- | -- |
 | rename | `rename_table` | `renameTable` | -- |
 | clone | `clone_table` | `cloneTable` | -- |
@@ -128,12 +128,12 @@ act inside a namespace rather than at the database root:
 
 <CodeGroup>
 ```python Python icon="python"
-db.table_names(namespace_path=["prod", "events"])
+names = list(db.list_tables(namespace_path=["prod", "events"]))
 tbl = db.open_table("clicks", namespace_path=["prod", "events"])
 ```
 
 ```typescript TypeScript icon="square-js"
-await db.tableNames(["prod", "events"]);
+for await (const name of db.listTables(["prod", "events"])) console.log(name);
 const tbl = await db.openTable("clicks", ["prod", "events"]);
 ```
 

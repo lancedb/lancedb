@@ -806,6 +806,16 @@ impl Query {
 
 #[pymethods]
 impl Query {
+    fn _on_query_snapshot(&self, snapshot: &crate::table::Table) -> PyResult<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .clone()
+                .with_query_snapshot(snapshot.inner_ref()?),
+            scan_memory: self.scan_memory,
+        })
+    }
+
     pub fn r#where(&mut self, predicate: String) {
         self.inner = self.inner.clone().only_if(predicate);
     }
@@ -1169,6 +1179,16 @@ impl TakeQuery {
 
 #[pymethods]
 impl TakeQuery {
+    fn _on_query_snapshot(&self, snapshot: &crate::table::Table) -> PyResult<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .clone()
+                .with_query_snapshot(snapshot.inner_ref()?),
+            scan_memory: self.scan_memory,
+        })
+    }
+
     pub fn select(&mut self, columns: Vec<(String, String)>) {
         self.inner = self.inner.clone().select(Select::dynamic(&columns));
     }
@@ -1336,6 +1356,16 @@ impl FTSQuery {
 
 #[pymethods]
 impl FTSQuery {
+    fn _on_query_snapshot(&self, snapshot: &crate::table::Table) -> PyResult<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .clone()
+                .with_query_snapshot(snapshot.inner_ref()?),
+            ..self.clone()
+        })
+    }
+
     pub fn ordered_results(&mut self, ordered: bool) {
         self.inner = self.inner.clone().ordered_results(ordered);
     }
@@ -1417,6 +1447,21 @@ impl FTSQuery {
 
     pub fn _set_with_row_id(&mut self, enabled: bool) {
         self.inner.mut_query().with_row_id = enabled;
+    }
+
+    pub fn _limit_offset(&self) -> (Option<usize>, Option<usize>) {
+        let request = self.inner.current_request();
+        (request.limit, request.offset)
+    }
+
+    /// Copy of this query that fetches `limit` single-mode rerank candidates
+    /// without an offset, so the caller can apply the offset after reranking.
+    pub fn _rerank_candidates(&self, limit: u32) -> Self {
+        let mut query = self.clone();
+        let request = query.inner.mut_query();
+        request.limit = Some(limit as usize);
+        request.offset = None;
+        query
     }
 
     pub fn postfilter(&mut self) {
@@ -1650,6 +1695,16 @@ pub struct VectorQuery {
 
 #[pymethods]
 impl VectorQuery {
+    fn _on_query_snapshot(&self, snapshot: &crate::table::Table) -> PyResult<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .clone()
+                .with_query_snapshot(snapshot.inner_ref()?),
+            scan_memory: self.scan_memory,
+        })
+    }
+
     pub fn ordered_results(&mut self, ordered: bool) {
         self.inner = self.inner.clone().ordered_results(ordered);
     }
@@ -1738,6 +1793,21 @@ impl VectorQuery {
 
     pub fn _set_with_row_id(&mut self, enabled: bool) {
         self.inner.mut_query().with_row_id = enabled;
+    }
+
+    pub fn _limit_offset(&self) -> (Option<usize>, Option<usize>) {
+        let request = &self.inner.current_request().base;
+        (request.limit, request.offset)
+    }
+
+    /// Copy of this query that fetches `limit` single-mode rerank candidates
+    /// without an offset, so the caller can apply the offset after reranking.
+    pub fn _rerank_candidates(&self, limit: u32) -> Self {
+        let mut query = self.clone();
+        let request = query.inner.mut_query();
+        request.limit = Some(limit as usize);
+        request.offset = None;
+        query
     }
 
     pub fn column(&mut self, column: String) {
@@ -1969,6 +2039,13 @@ pub struct HybridQuery {
 
 #[pymethods]
 impl HybridQuery {
+    fn _on_query_snapshot(&self, snapshot: &crate::table::Table) -> PyResult<Self> {
+        Ok(Self {
+            inner_vec: self.inner_vec._on_query_snapshot(snapshot)?,
+            inner_fts: self.inner_fts._on_query_snapshot(snapshot)?,
+        })
+    }
+
     pub fn r#where(&mut self, predicate: String) {
         self.inner_vec.r#where(predicate.clone());
         self.inner_fts.r#where(predicate);

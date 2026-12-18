@@ -23,6 +23,9 @@ test.each([
   [[[1], [2, 3]], "make_array([1], [2, 3])"],
   [new ArrayBuffer(8), "X'0000000000000000'"],
   [Buffer.from("hello"), "X'68656c6c6f'"],
+  [new Uint8Array([0, 128, 255]), "X'0080ff'"],
+  [new Uint8Array(), "X''"],
+  [[new Uint8Array([1])], "[X'01']"],
   ["Hello 'world'", "'Hello ''world'''"],
   [NaN, "CAST('NaN' AS DOUBLE)"],
   [Infinity, "CAST('Infinity' AS DOUBLE)"],
@@ -36,6 +39,22 @@ test("toSQL serializes an ArrayBuffer from another realm", () => {
     "Uint8Array.of(0, 128, 255).buffer",
   );
   expect(toSQL(buffer)).toBe("X'0080ff'");
+});
+
+test("toSQL serializes only the bytes in a Uint8Array subarray", () => {
+  const bytes = new Uint8Array([10, 20, 30, 40]);
+  expect(toSQL(bytes.subarray(1, 3))).toBe("X'141e'");
+});
+
+test("toSQL serializes a Uint8Array from another realm", () => {
+  const bytes: Uint8Array = runInNewContext("Uint8Array.of(0, 128, 255)");
+  expect(toSQL(bytes)).toBe("X'0080ff'");
+});
+
+test("toSQL rejects other typed arrays", () => {
+  expect(() => toSQL(new Int16Array([1]) as unknown as IntoSql)).toThrow(
+    "Unsupported value type",
+  );
 });
 
 test("toSQL({}) throws on unsupported value type", () => {

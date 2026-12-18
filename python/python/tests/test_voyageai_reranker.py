@@ -110,6 +110,29 @@ def _make_mock_reranker(return_score: str) -> VoyageAIReranker:
     return reranker
 
 
+@pytest.mark.parametrize(
+    "score",
+    [
+        float("nan"),
+        float("inf"),
+        -float("inf"),
+        1e40,
+        10**400,
+        True,
+        None,
+        "0.5",
+    ],
+    ids=["nan", "inf", "-inf", "float32-overflow", "huge-int", "bool", "null", "str"],
+)
+def test_voyageai_rejects_invalid_relevance_score(score):
+    reranker = _make_mock_reranker("relevance")
+    reranker._client.rerank.return_value = SimpleNamespace(
+        results=[SimpleNamespace(index=0, relevance_score=score)]
+    )
+    with pytest.raises(ValueError, match="relevance_score must be a finite float32"):
+        reranker.rerank_vector("query", pa.table({"text": ["first"]}))
+
+
 @pytest.mark.parametrize("include_distance", [True, False])
 @pytest.mark.parametrize("return_score", ["relevance", "all"])
 def test_voyageai_rerank_vector_score_column_handling(

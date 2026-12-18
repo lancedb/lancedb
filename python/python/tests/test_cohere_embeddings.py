@@ -254,6 +254,50 @@ def test_foundry_cohere_retries_only_failed_batch(foundry_cohere, monkeypatch):
     assert [vector[:2] for vector in vectors] == [[0.0, 1.0]] * 96 + [[1.0, 0.0]]
 
 
+@pytest.mark.parametrize(
+    ("batch_size", "sizes"), [(2, [2, 2, 1]), (None, [96, 4]), (200, [96, 4])]
+)
+def test_foundry_cohere_honors_batch_size(foundry_cohere, batch_size, sizes):
+    options, requests, _ = foundry_cohere
+    func = CohereEmbeddingFunction.create(**options, batch_size=batch_size)
+    count = sum(sizes)
+    texts = [f"document {index}" for index in range(count - 1)]
+    texts.append("matching document")
+    vectors = func.compute_source_embeddings_with_retry(texts)
+    assert [len(body["texts"]) for _, _, body in requests] == sizes
+    assert [body["texts"] for _, _, body in requests] == [
+        texts[sum(sizes[:i]) : sum(sizes[: i + 1])] for i in range(len(sizes))
+    ]
+    assert [vector[:2] for vector in vectors] == [[0.0, 1.0]] * (count - 1) + [
+        [1.0, 0.0]
+    ]
+
+
+def test_foundry_cohere_concurrent_batches_preserve_input_order(
+    foundry_cohere, monkeypatch
+):
+    from threading import Barrier
+
+    options, _, _ = foundry_cohere
+    func = CohereEmbeddingFunction.create(
+        **options, batch_size=1, max_concurrency=2, max_retries=0
+    )
+    both_requests = Barrier(2)
+
+    def embed(*, texts, **kwargs):
+        both_requests.wait(timeout=2)
+        vector = [float(texts[0])] * func.ndims()
+        return SimpleNamespace(embeddings=SimpleNamespace(float=[vector]))
+
+    monkeypatch.setattr(
+        CohereEmbeddingFunction,
+        "_v2_client",
+        property(lambda self: SimpleNamespace(embed=embed)),
+    )
+    result = func.compute_source_embeddings_with_retry(["2", None, "1"])
+    assert [row[0] if row is not None else None for row in result] == [2.0, None, 1.0]
+
+
 def test_foundry_cohere_rejects_invalid_inputs_and_vectors(foundry_cohere, monkeypatch):
     options, requests, _ = foundry_cohere
     monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", pytest.fail)

@@ -1254,6 +1254,23 @@ export class Index {
   }
 }
 
+/**
+ * One index build progress event, delivered to the `progress` callback in
+ * {@link IndexOptions}.
+ */
+export interface IndexBuildProgressEvent {
+  /** `"start"`, `"progress"`, or `"complete"`. */
+  event: "start" | "progress" | "complete";
+  /** The build stage, such as `"train_ivf"`. */
+  stage: string;
+  /** Work completed in this stage. Unset when unknown. */
+  completed?: number;
+  /** Total work in this stage. Unset when unknown. */
+  total?: number;
+  /** Unit of `completed` and `total`, such as `"iterations"`. Unset when unknown. */
+  unit?: string;
+}
+
 export interface IndexOptions {
   /**
    * Advanced index configuration
@@ -1275,8 +1292,30 @@ export interface IndexOptions {
    * that index is out of date.
    *
    * The default is true
+   *
+   * {@link IndexOptions.existOk} takes precedence over this option.
    */
   replace?: boolean;
+
+  /**
+   * Preserve an existing index with the requested or derived name.
+   *
+   * If an index with the same name already exists, `createIndex` succeeds
+   * without changing it, even when the new request has a different
+   * configuration. This takes precedence over `replace` and keeps the existing
+   * definition and build. A skipped creation does not rebuild the index or add
+   * a table version, so it is safe to call repeatedly.
+   *
+   * The name is {@link IndexOptions.name} when set, and otherwise derived from
+   * the column, as in `${column}_idx`. An index on the same column under a
+   * different name is not matched.
+   *
+   * LanceDB Enterprise needs a server that supports this option. Without
+   * `existOk` the behavior is unchanged.
+   *
+   * The default is false
+   */
+  existOk?: boolean;
 
   /**
    * Timeout in seconds to wait for index creation to complete.
@@ -1308,4 +1347,39 @@ export interface IndexOptions {
    * Note: This option is only supported for scalar indices. Vector indices always train.
    */
   train?: boolean;
+
+  /**
+   * Callback for LanceDB Embedded index builds.
+   *
+   * Each stage of the build reports a `start` event, `progress` events, and a
+   * `complete` event. Counts and units that are not known are unset. Updates
+   * and completion keep the stage's known total and unit, and completion
+   * includes the most recently reported count.
+   *
+   * The build waits for the callback to return on each event, so every event
+   * arrives before `createIndex` resolves, or before the job from
+   * `createIndexAsync` finishes waiting. If the callback returns a promise,
+   * the build does not wait for it to settle. With this option set,
+   * `createIndexAsync` keeps the Node.js event loop alive until the build
+   * ends.
+   *
+   * When you build an index from a worker thread with this option set, keep
+   * the worker alive until the build finishes. If the worker is terminated
+   * while an event is waiting to be delivered, the build may never finish.
+   *
+   * If the callback throws or returns a rejected promise, the error is logged
+   * with `console.warn` and the build continues.
+   *
+   * LanceDB Enterprise tables reject this option. To track an Enterprise
+   * build, use {@link Table.createIndexAsync} and wait on its job.
+   *
+   * @example
+   * ```ts
+   * await table.createIndex("vector", {
+   *   config: Index.ivfPq(),
+   *   progress: (event) => console.log(event.stage, event.event, event.completed, event.total),
+   * });
+   * ```
+   */
+  progress?: (event: IndexBuildProgressEvent) => void;
 }

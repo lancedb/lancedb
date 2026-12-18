@@ -7,7 +7,7 @@ import io
 import os
 import urllib.parse as urlparse
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, List, Optional, Union
+from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 from urllib.request import url2pathname
 
 import numpy as np
@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     import torch
 
 
-@register("open-clip")
+@register("open-clip", safe_to_restore=True)
 class OpenClipEmbeddings(ImageEmbeddingFunction):
     """
     An embedding function that uses the OpenClip API
@@ -56,6 +56,13 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
         self._model, self._preprocess = model, preprocess
         self._tokenizer = open_clip.get_tokenizer(self.name)
         self._ndims = None
+
+    def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
+        # `pretrained` picks the checkpoint, which may be any URL, so it stands
+        # in for the revision.
+        if self._uses_default("name", "pretrained"):
+            return []
+        return [(self.name, self.pretrained)]
 
     def ndims(self):
         if self._ndims is None:
@@ -92,20 +99,29 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
                 text_features /= text_features.norm(dim=-1, keepdim=True)
             return text_features.cpu().numpy().squeeze()
 
-    def sanitize_input(self, images: IMAGES) -> Union[List[bytes], np.ndarray]:
+    def sanitize_input(
+        self, images: Union[IMAGES, os.PathLike[str], "PIL.Image.Image"]
+    ) -> Union[List[bytes], np.ndarray]:
         """
         Sanitize the input to the embedding function.
         """
-        if isinstance(images, (str, bytes)):
+        if isinstance(images, (str, bytes, os.PathLike)):
             images = [images]
         elif isinstance(images, pa.Array):
             images = images.to_pylist()
         elif isinstance(images, pa.ChunkedArray):
             images = images.combine_chunks().to_pylist()
+        elif not isinstance(images, (list, np.ndarray)):
+            PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
+            if isinstance(images, PIL_Image.Image):
+                images = [images]
         return images
 
     def compute_source_embeddings(
-        self, images: IMAGES, *args, **kwargs
+        self,
+        images: Union[IMAGES, os.PathLike[str], "PIL.Image.Image"],
+        *args,
+        **kwargs,
     ) -> List[Optional[np.array]]:
         """
         Get the embeddings for the given images

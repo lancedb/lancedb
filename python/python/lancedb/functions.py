@@ -34,6 +34,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from threading import Lock
 from typing import (
     Annotated,
     Any,
@@ -88,6 +89,7 @@ _UInt64 = conint(strict=True, ge=0, le=2**64 - 1)
 _PositiveUInt64 = conint(strict=True, ge=1, le=2**64 - 1)
 _FunctionResultStability = Literal["per_call", "input_and_context"]
 _UNSET_RESULT_STABILITY = object()
+_WORKER_MODULE_SOURCE = False
 
 
 def _validate_gpu_wire_marker(value: Any) -> bool:
@@ -2334,8 +2336,9 @@ def _check_module_annotations(annotations: Mapping[str, Any]) -> None:
         if requires_runtime(annotation):
             raise TypeError(
                 f"Module entry annotation {name!r} requires BlobReader, BlobWriter "
-                "or Table. Use a thin @lancedb.function AST entry with code= "
-                "to call your module."
+                "or Table. Use from_module(..., worker_api=True) with types from "
+                "lancedb.worker, or use a thin @lancedb.function AST entry with "
+                "code= to call your module."
             )
 
 
@@ -2365,6 +2368,7 @@ def _infer_signature(
     *,
     method: bool = False,
     module_entry: bool = False,
+    worker_api: bool = False,
 ) -> FunctionSignature:
     parameters = _callable_parameters(function)
     if method:
@@ -2376,7 +2380,8 @@ def _infer_signature(
         raise TypeError(f"failed to resolve Function annotations: {error}") from error
 
     if module_entry:
-        _check_module_annotations(annotations)
+        if not worker_api:
+            _check_module_annotations(annotations)
         if hasattr(function, "__wrapped__"):
             _check_decorated_inputs(function, parameters, annotations)
 
@@ -2774,6 +2779,7 @@ _SOURCE_HEADER = "from __future__ import annotations"
 _SOURCE_ENTRY_FILE = "user_function.py"
 _PYTHON_CALLABLE_ARTIFACT = "python_callable"
 _PYTHON_BUNDLE_ARTIFACT = "python_bundle"
+_PYTHON_MODULE_BUNDLE_ARTIFACT = "python_module_bundle"
 # Modules the Function image places beside user code.
 _RESERVED_SOURCE_MODULES = frozenset(
     {"user_function", "lance_source", "lance_callable", "lance_blob"}
@@ -3454,6 +3460,7 @@ def _code_files(
     modules: Sequence[Any],
     *,
     strict: bool = False,
+    worker_api: bool = False,
 ) -> tuple[dict[str, str], dict[str, str], frozenset[str]]:
     """Source and byte-preserving package resources on the Function import path."""
     files: dict[str, str] = {}
@@ -3472,6 +3479,7 @@ def _code_files(
             )
         if (
             name in _RESERVED_SOURCE_MODULES
+            or (worker_api and name == "lancedb")
             or (strict and (name == "lance_progress" or keyword.iskeyword(name)))
             or name == "__main__"
             or name in sys.stdlib_module_names
@@ -3693,26 +3701,32 @@ def _class_call(cls: type, *, module_entry: bool = False) -> Callable[..., Any]:
     return call
 
 
-def _fix_initialization(
-    signature: FunctionSignature, init: Mapping[str, Any]
-) -> FunctionSignature:
+def _partition_initialization(
+    fields: tuple[FunctionParameter, ...], init: Mapping[str, Any]
+) -> tuple[tuple[FunctionParameter, ...], tuple[FixedInitialization, ...]]:
     from ._function_dry_run_schema import _initialization_batch
 
-    fields = signature.initialization
     fixed = tuple(field for field in fields if field.name in init)
     values = {name: _initialization_value(name, value) for name, value in init.items()}
     # Use the same Arrow conversion as a worker, including nested values and
     # the declared floating-point precision, before freezing the definition.
     row = _initialization_batch(fixed, values).to_pylist()[0]
+    return (
+        tuple(field for field in fields if field.name not in init),
+        tuple(
+            FixedInitialization(field=field, value=row[field.name]) for field in fixed
+        ),
+    )
+
+
+def _fix_initialization(
+    signature: FunctionSignature, init: Mapping[str, Any]
+) -> FunctionSignature:
+    remaining, fixed = _partition_initialization(signature.initialization, init)
     return signature._copy(
         update={
-            "initialization": tuple(
-                field for field in fields if field.name not in init
-            ),
-            "fixed_initialization": tuple(
-                FixedInitialization(field=field, value=row[field.name])
-                for field in fixed
-            ),
+            "initialization": remaining,
+            "fixed_initialization": fixed,
         }
     )
 
@@ -3748,10 +3762,14 @@ class _ModuleEntry(NamedTuple):
     module: str
     attribute: str
     target: Callable[..., Any]
+    worker_api: bool
 
 
 def _module_entry(
-    target: Callable[..., Any] | types.ModuleType, attr: str | None
+    target: Callable[..., Any] | types.ModuleType,
+    attr: str | None,
+    *,
+    worker_api: bool,
 ) -> _ModuleEntry:
     if isinstance(target, types.ModuleType):
         module = target.__name__
@@ -3785,6 +3803,7 @@ def _module_entry(
     if (
         root in _RESERVED_SOURCE_MODULES
         or root in {"__main__", "lance_progress"}
+        or (worker_api and root == "lancedb")
         or any(
             not part.isidentifier() or keyword.iskeyword(part)
             for part in (*module.split("."), attr)
@@ -3794,7 +3813,7 @@ def _module_entry(
             f"Invalid Function import {module!r}, {attr!r}. "
             'Use from_module(module, "attr") with an importable name.'
         )
-    return _ModuleEntry(module, attr, obj)
+    return _ModuleEntry(module, attr, obj, worker_api)
 
 
 class FunctionDefinition:
@@ -3829,11 +3848,13 @@ class FunctionDefinition:
         cls,
         target: Callable[..., Any] | types.ModuleType,
         attr: str | None = None,
+        *,
+        worker_api: bool = False,
         **options: Unpack[_FunctionOptions],
     ) -> FunctionDefinition:
         """Prepare an importable Python function or class for registration as written.
 
-        Call this factory in a separate registration script. Pass the object
+        Call this factory from registration code. Pass the object
         itself when its module exports it under its own name. For an alias or
         decorator that changes the name, pass the module and export name.
         The worker imports that object directly, so module-level code runs
@@ -3845,9 +3866,11 @@ class FunctionDefinition:
         and caches. Symlinks and unimportable Python paths in submitted files
         are errors. For decorated batch inputs, use ``pyarrow.Array`` or
         ``pyarrow.RecordBatch`` directly if the worker cannot resolve a
-        deferred alias in the decorator's module. For ``BlobReader``, ``BlobWriter``
-        or ``Table`` annotations, use a thin ``@lancedb.function`` entry with
-        ``code=`` instead.
+        deferred alias in the decorator's module. Set ``worker_api=True`` when
+        the module imports [lancedb.worker][lancedb.worker] or contains
+        ``@lancedb.function(source="module")`` declarations. This requires an
+        Enterprise server that supports the module worker API. Submit a
+        decorated definition directly if it is the entry point.
 
         Examples
         --------
@@ -3862,9 +3885,38 @@ class FunctionDefinition:
         score = FunctionDefinition.from_module(scoring, "score", pip=["acme==1.2.0"])
         ```
         """
+        if not isinstance(worker_api, bool):
+            raise TypeError("worker_api must be a bool")
         if "result_stability" in options:
             _validate_result_stability(options["result_stability"])
-        return cls(_module_entry(target, attr), **options)
+        entry = _module_entry(target, attr, worker_api=worker_api)
+        if worker_api and isinstance(entry.target, FunctionDefinition):
+            raise TypeError("Submit the decorated FunctionDefinition directly")
+        return cls(entry, **options)
+
+    @classmethod
+    def _declare_module(cls, function: Callable[..., Any], **options):
+        init = options.get("init")
+        if init is not None:
+            if not isinstance(init, Mapping) or not all(
+                isinstance(k, str) for k in init
+            ):
+                raise TypeError("init must be a mapping with string keys")
+            if init and not inspect.isclass(function):
+                raise TypeError(
+                    "only a class Function accepts fixed initialization values"
+                )
+            options["init"] = {
+                name: _initialization_value(name, value) for name, value in init.items()
+            }
+        self = cls.__new__(cls)
+        self._function = function
+        self._module_options = options
+        self._request = None
+        self._request_lock = Lock()
+        # Wrapper state (including _request and _function) belongs to the target.
+        functools.update_wrapper(self, function, updated=())
+        return self
 
     def __init__(
         self,
@@ -3899,6 +3951,7 @@ class FunctionDefinition:
         if isinstance(function, _ModuleEntry):
             entry = function
             function = entry.target
+        worker_api = entry is not None and entry.worker_api
         is_class = inspect.isclass(function)
         if init is not None and (
             not isinstance(init, Mapping) or not all(isinstance(k, str) for k in init)
@@ -3994,10 +4047,29 @@ class FunctionDefinition:
             output_schema,
             method=is_class,
             module_entry=entry is not None,
+            worker_api=worker_api,
         )
+        if worker_api and signature.output.kind == "table":
+            if any(
+                field.blob_access == "reader"
+                or field.arrow_type == _FUNCTION_BLOB_V2_TYPE
+                for field in signature.inputs
+            ):
+                raise TypeError("a table-returning Function cannot take Blob inputs")
+            if any(field.blob_access is not None for field in signature.inputs):
+                signature = signature._copy(
+                    update={
+                        "inputs": tuple(
+                            field._copy(update={"blob_access": None})
+                            if field.blob_access is not None
+                            else field
+                            for field in signature.inputs
+                        )
+                    }
+                )
         if is_class:
             initialization = _initialization_signature(
-                function, module_entry=entry is not None
+                function, module_entry=entry is not None and not worker_api
             )
             shared = sorted(
                 {field.name for field in initialization}
@@ -4023,7 +4095,7 @@ class FunctionDefinition:
                     stacklevel=3,
                 )
         code_files, code_resources, code_modules = _code_files(
-            code, strict=entry is not None
+            code, strict=entry is not None, worker_api=worker_api
         )
         if entry is not None:
             entrypoint = "entry"
@@ -4037,7 +4109,11 @@ class FunctionDefinition:
                 frozenset(_requirement_name(package) for package in packages),
             ).package(function, signature)
         if entry is not None or code_files:
-            kind = _PYTHON_BUNDLE_ARTIFACT
+            kind = (
+                _PYTHON_MODULE_BUNDLE_ARTIFACT
+                if worker_api
+                else _PYTHON_BUNDLE_ARTIFACT
+            )
             bundle = {"files": {**code_files, _SOURCE_ENTRY_FILE: entry_source}}
             if code_resources:
                 bundle["resources"] = code_resources
@@ -4093,6 +4169,7 @@ class FunctionDefinition:
         # _request. Keep that state on the callable the worker imports.
         updates = () if is_class or entry is not None else functools.WRAPPER_UPDATES
         functools.update_wrapper(self, function, updated=updates)
+        self._module_options = None
 
     @property
     def registration_request(self) -> FunctionRegistrationRequest:
@@ -4102,7 +4179,26 @@ class FunctionDefinition:
         so a Function bound to Secrets is registered through :meth:`bind_secrets`,
         which is what ``create_function`` calls.
         """
-        return self._request
+        if self._request is not None:
+            return self._request
+        with self._request_lock:
+            if self._request is None:
+                name = getattr(self._function, "__name__", None)
+                if getattr(self._function, "__qualname__", None) != name:
+                    raise ValueError(
+                        'source="module" requires a named top-level Function'
+                    )
+                try:
+                    entry = _module_entry(self, None, worker_api=True)
+                except ValueError as error:
+                    raise ValueError(
+                        'source="module" requires the defining module to export '
+                        "the same Function by its original name"
+                    ) from error
+                self._request = FunctionDefinition(
+                    entry._replace(target=self._function), **self._module_options
+                ).registration_request
+            return self._request
 
     def bind_secrets(
         self, secrets: Optional[Sequence[EnvVarSecret]]
@@ -4135,14 +4231,15 @@ class FunctionDefinition:
         # `env` is ordinary configuration carried in the definition, so a name in
         # both would have a value visible in the Function's record and a value
         # that is not. Refuse rather than pick.
-        environment = self._request.runtime.env or {}
+        request = self.registration_request
+        environment = request.runtime.env or {}
         overlap = sorted(set(environment) & set(variables))
         if overlap:
             raise ValueError(
                 f"Function env and secret bindings must be disjoint: {overlap!r}"
             )
         if not bindings:
-            return self._request
+            return request
         # Sorted, because the list is carried in the FunctionVersion hash and a
         # caller's argument order is not part of what a Function is.
         resolved = tuple(
@@ -4161,7 +4258,7 @@ class FunctionDefinition:
                 key=lambda binding: (binding.kind, binding.variable or ""),
             )
         )
-        return self._request._copy(update={"secret_bindings": resolved})
+        return request._copy(update={"secret_bindings": resolved})
 
     def dry_run(
         self,
@@ -4221,18 +4318,27 @@ class FunctionDefinition:
                 "create_function_async, then bind col(...) on the returned "
                 "version."
             )
-        signature = self._request.signature
-        if not signature.fixed_initialization:
+        if self._request is None:
+            init = self._module_options.get("init")
+            if not init:
+                return self._function(*args, **kwargs)
+            fields, fixed = _partition_initialization(
+                _initialization_signature(self._function), init
+            )
+        else:
+            signature = self._request.signature
+            fields, fixed = signature.initialization, signature.fixed_initialization
+        if not fixed:
             return self._function(*args, **kwargs)
 
         # A positional argument now addresses the next unbound parameter.
         # Inspect __init__ directly, as a custom __new__ can mask its signature.
         parameters = inspect.signature(self._function.__init__).parameters
-        remaining = inspect.Signature(
-            [parameters[field.name] for field in signature.initialization]
-        )
+        remaining = inspect.Signature([parameters[field.name] for field in fields])
         bound = remaining.bind(*args, **kwargs)
-        values = signature._fixed_values() | bound.arguments
+        values = {
+            item.field.name: _known_wire_value(item.value) for item in fixed
+        } | bound.arguments
         return self._function(
             **{
                 name: value
@@ -4248,19 +4354,32 @@ def _validate_result_stability(value: Any) -> None:
         raise ValueError("result_stability must be 'per_call' or 'input_and_context'")
 
 
-@overload
-def function(target: Callable[..., Any]) -> FunctionDefinition: ...
+def _worker_decorator(target):
+    return target
 
 
 @overload
 def function(
-    target: None = None, **options: Unpack[_FunctionOptions]
+    target: Callable[..., Any],
+    *,
+    source: Literal["ast", "module"] = "ast",
+    **options: Unpack[_FunctionOptions],
+) -> FunctionDefinition: ...
+
+
+@overload
+def function(
+    target: None = None,
+    *,
+    source: Literal["ast", "module"] = "ast",
+    **options: Unpack[_FunctionOptions],
 ) -> Callable[[Callable[..., Any]], FunctionDefinition]: ...
 
 
 def function(
     target: Optional[Callable[..., Any]] = None,
     *,
+    source: Literal["ast", "module"] = "ast",
     name: Optional[str] = None,
     input_schema: Optional[pa.Schema] = None,
     output_schema: Optional[pa.DataType | pa.Field | pa.Schema] = None,
@@ -4289,6 +4408,14 @@ def function(
     models: Sequence[HuggingFaceModel] = (),
 ):
     """Prepare a Python function or class for remote Function registration.
+
+    Set ``source="module"`` on a named module-level function or class to
+    ship and import its source as written. Submit the decorated definition
+    with ``db.create_function``. The worker imports the original callable.
+    Use ``code=`` for local modules or declare the package in the runtime
+    environment, and import worker types from [lancedb.worker][lancedb.worker].
+    This mode requires Enterprise support for module Functions. The
+    default, ``source="ast"``, packages the callable and its referenced names.
 
     Input and output signatures are inferred from supported annotations. A
     parameter annotated ``T`` is non-nullable and binds only a non-nullable
@@ -4341,10 +4468,9 @@ def function(
     one output row, zero or more per input row. Annotate it
     ``Table[<struct type>]``, or ``Table`` with ``output_schema`` as a
     ``pyarrow.Schema``. A table-returning Function is called in ``FROM``,
-    not bound as a column. Async generators are not supported. Lambdas and
-    decorated wrappers such as
-    ``functools.lru_cache`` are not supported. Use a named ``def`` and keep
-    caches inside the body or in a class instance initialized by ``__init__``.
+    not bound as a column. Async generators are not supported. Use a named
+    callable. For the AST path, keep caches inside the body or in a class
+    instance initialized by ``__init__``.
     Callable input parameters cannot have defaults; move configurable values
     to class initialization fields instead.
 
@@ -4359,7 +4485,7 @@ def function(
     a default may be omitted from a binding; a null value then takes the
     default. Use Secrets, not initialization, for credentials.
 
-    **What travels with the Function.** The artifact is a snapshot of the
+    **What travels with an AST Function.** The artifact is a snapshot of the
     decorated source plus exactly the module-level names it references:
 
     - modules, and classes and functions importable from an installed
@@ -4659,6 +4785,12 @@ def function(
     ``blob_mode="bytes"`` cannot fetch payloads inside lists.
     """
 
+    if _WORKER_MODULE_SOURCE:
+        return _worker_decorator if target is None else target
+
+    if source not in ("ast", "module"):
+        raise ValueError("source must be 'ast' or 'module'")
+
     # Keep omitted declarations out of existing registration requests.
     declared_stability = None
     if result_stability is not _UNSET_RESULT_STABILITY:
@@ -4666,14 +4798,19 @@ def function(
         declared_stability = result_stability
 
     def decorate(target: Any) -> FunctionDefinition:
-        return FunctionDefinition(
+        build = (
+            FunctionDefinition._declare_module
+            if source == "module"
+            else FunctionDefinition
+        )
+        return build(
             target,
             name=name,
             input_schema=input_schema,
             output_schema=output_schema,
             init=init,
             pip=tuple(pip),
-            env={} if env is None else env,
+            env={} if env is None else dict(env) if source == "module" else env,
             python_version=python_version,
             batch_size=batch_size,
             max_concurrency=max_concurrency,

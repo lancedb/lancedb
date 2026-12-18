@@ -190,6 +190,21 @@ def test_value_to_sql_string(tmp_path):
 @pytest.mark.parametrize(
     "value, expected",
     [
+        (bytearray(), "X''"),
+        (bytearray(b"\x00\x80\xff"), "X'0080ff'"),
+        (memoryview(b"\x00\x80\xff"), "X'0080ff'"),
+        (memoryview(bytearray(b"x\x00\x80\xffy"))[1:4], "X'0080ff'"),
+        (memoryview(bytearray(b"\x00x\x80y\xff"))[::2], "X'0080ff'"),
+        (memoryview(bytearray(b"\x00\x01\x80\xff")).cast("H"), "X'000180ff'"),
+    ],
+)
+def test_value_to_sql_bytes_like(value, expected):
+    assert value_to_sql(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
         ("9.99", "'9.99'"),
         ("-9.99", "'-9.99'"),
         ("0", "'0'"),
@@ -1143,6 +1158,12 @@ def test_has_nan_values_with_null_elements(value_type, list_type, chunked):
     # Whole null vectors have no components to inspect. Their handling is
     # separate from missing or NaN components in a valid vector.
     assert has_nan_values(arr).to_pylist() == [False, True, False, True, False]
+    # A clean slice and an empty input still give a boolean mask with no nulls.
+    for clean, expected in ((arr.slice(4), [False]), (arr.slice(0, 0), [])):
+        mask = has_nan_values(clean)
+        assert mask.type == pa.bool_()
+        assert mask.null_count == 0
+        assert mask.to_pylist() == expected
 
 
 @pytest.mark.parametrize("on_bad_vectors", ["error", "drop", "fill", "null"])
@@ -1180,6 +1201,8 @@ def test_has_nan_values_skips_hidden_children_of_null_lists(dtype, large, chunke
     if chunked:
         arr = pa.chunked_array([arr.slice(0, 2), arr.slice(2, 1)])
     assert has_nan_values(arr).to_pylist() == [False, True, False]
+    # The only NaN and null children left are hidden under the null list.
+    assert has_nan_values(arr.slice(0, 1)).to_pylist() == [False]
 
 
 def test_handle_bad_vectors_noop():
@@ -1374,6 +1397,98 @@ def test_iterator_reordered_columns(mem_db, batches):
         {"id": 1, "count": 10},
         {"id": 2, "count": 20},
     ]
+
+
+@pytest.mark.parametrize("container", [list, tuple, iter])
+def test_append_reordered_arrow_columns(mem_db, container):
+    first = pa.record_batch({"left": [1], "right": [2]})
+    second = pa.record_batch({"right": [4], "left": [3]})
+    table = mem_db.create_table("reordered_append", schema=first.schema)
+
+    table.add(container([first, second]))
+
+    assert sorted(table.to_arrow().to_pylist(), key=lambda row: row["left"]) == [
+        {"left": 1, "right": 2},
+        {"left": 3, "right": 4},
+    ]
+
+
+def test_append_rejects_extra_struct_child_in_reordered_batch(mem_db):
+    first = pa.table({"id": [1], "point": [{"x": 1}]})
+    second = pa.table({"point": [{"x": 2, "y": 3}], "id": [2]})
+    schema = second.select(first.column_names).schema
+    table = mem_db.create_table("points", schema=schema)
+    version = table.version
+
+    with pytest.raises((ValueError, RuntimeError), match="different field types"):
+        table.add(iter([first, second]))
+
+    assert table.version == version
+    assert table.count_rows() == 0
+
+
+def test_append_rejects_duplicate_struct_children_in_reordered_batch(mem_db):
+    first = pa.table({"id": [1], "point": [{"x": 1}]})
+    point = pa.StructArray.from_arrays([pa.array([2]), pa.array([3])], names=["x", "x"])
+    second = pa.table({"point": point, "id": [2]})
+    table = mem_db.create_table("points", schema=first.schema)
+    version = table.version
+
+    with pytest.raises((ValueError, RuntimeError), match="different field types"):
+        table.add(iter([first, second]))
+
+    assert table.version == version
+    assert table.count_rows() == 0
+
+
+def test_append_rejects_list_view_cast_in_reordered_batch(mem_db):
+    if not hasattr(pa, "large_list_view"):
+        pytest.skip("PyArrow does not support large list views")
+    first = pa.table({"id": [1], "values": [[1, 2]]})
+    second = pa.table(
+        {"values": pa.array([[3, 4]], type=pa.large_list_view(pa.int64())), "id": [2]}
+    )
+    table = mem_db.create_table("lists", schema=first.schema)
+    version = table.version
+
+    with pytest.raises((ValueError, RuntimeError), match="different field types"):
+        table.add(iter([first, second]))
+
+    assert table.version == version
+    assert table.count_rows() == 0
+
+
+def test_append_rejects_blob_layout_change_in_reordered_batch(tmp_path):
+    payload = tmp_path / "payload.bin"
+    payload.write_bytes(b"0123456789abcdef")
+    blob = lancedb.blob("image")
+
+    def batch(row_id, value, width):
+        dtype = pa.struct(list(blob.type.storage_type)[:width])
+        field = pa.field(
+            "image", dtype, metadata={b"ARROW:extension:name": b"lance.blob.v2"}
+        )
+        return pa.Table.from_arrays(
+            [pa.array([row_id]), pa.array([value], type=dtype)],
+            schema=pa.schema([pa.field("id", pa.int64()), field]),
+        )
+
+    first = batch(1, {"data": b"inline"}, 2)
+    second = batch(2, {"uri": payload.as_uri(), "position": 4, "size": 6}, 4)
+    db = lancedb.connect(tmp_path / "db")
+    table = db.create_table(
+        "items", schema=pa.schema([pa.field("id", pa.int64()), blob])
+    )
+    version = table.version
+
+    with pytest.raises((ValueError, RuntimeError), match="different field types"):
+        table.add(
+            iter([first, second.select(["image", "id"])]),
+            allow_external_blob_outside_bases=True,
+        )
+
+    assert table.version == version
+    assert table.count_rows() == 0
 
 
 def test_iterator_reordered_struct_fields():

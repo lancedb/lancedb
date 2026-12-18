@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import io
+import json
 
 from PIL import Image
 import pytest
@@ -53,8 +54,9 @@ def test_bedrock_text_cohere_preserves_valid_and_skipped_inputs(monkeypatch):
     calls = []
 
     def fake_invoke(self, body, *, max_retries=0):
-        calls.append(body)
-        return {"embeddings": [[1.0, 2.0]]}
+        payload = json.loads(body)
+        calls.append(payload)
+        return {"embeddings": [[1.0, 2.0] for _ in payload["texts"]]}
 
     monkeypatch.setattr(type(model), "_invoke_model", fake_invoke)
 
@@ -65,7 +67,7 @@ def test_bedrock_text_cohere_preserves_valid_and_skipped_inputs(monkeypatch):
         [1.0, 2.0],
     ]
     assert model.compute_query_embeddings("query") == [[1.0, 2.0]]
-    assert len(calls) == 3
+    assert [call["texts"] for call in calls] == [["alpha", "beta"], ["query"]]
 
 
 @pytest.mark.parametrize(

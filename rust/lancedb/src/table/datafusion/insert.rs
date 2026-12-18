@@ -4,7 +4,7 @@
 //! DataFusion ExecutionPlan for inserting data into LanceDB tables.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use arrow_array::{RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef};
@@ -200,6 +200,22 @@ impl ExecutionPlan for InsertExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
+        self.execute_with_commit_version(partition, context, None)
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+}
+
+impl InsertExec {
+    // Native add needs the commit version; the SQL plan still returns only row counts.
+    pub(crate) fn execute_with_commit_version(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+        committed_version: Option<Arc<OnceLock<u64>>>,
+    ) -> DataFusionResult<SendableRecordBatchStream> {
         let input_partitions = self.input.output_partitioning().partition_count();
         let total_partitions = self.properties.output_partitioning().partition_count();
         let input_stream: SendableRecordBatchStream = if input_partitions == 0 {
@@ -307,6 +323,9 @@ impl ExecutionPlan for InsertExec {
                         .await?;
                     #[cfg(feature = "test-fixtures")]
                     commit_hook::commit_before_update(&commit_uri).await;
+                    if let Some(receipt) = committed_version {
+                        let _ = receipt.set(new_dataset.manifest().version);
+                    }
                     commit_wrapper.update(new_dataset);
                     #[cfg(feature = "test-fixtures")]
                     commit_hook::after_commit(&commit_uri).await;
@@ -328,10 +347,6 @@ impl ExecutionPlan for InsertExec {
             COUNT_SCHEMA.clone(),
             stream,
         )))
-    }
-
-    fn metrics(&self) -> Option<MetricsSet> {
-        Some(self.metrics.clone_inner())
     }
 }
 

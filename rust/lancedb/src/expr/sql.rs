@@ -11,8 +11,8 @@ use arrow_array::types::{
     Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, DecimalType,
 };
 use arrow_schema::DataType;
-use datafusion_common::ScalarValue;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_common::{Column, ScalarValue, TableReference};
 use datafusion_expr::Expr;
 use datafusion_functions::core::expr_fn::{
     arrow_cast as datafusion_arrow_cast, arrow_try_cast as datafusion_arrow_try_cast,
@@ -275,6 +275,24 @@ fn bind_literals(
     })
 }
 
+// Lance requires every backtick to be doubled, even after a backslash.
+// We rely on DataFusion's sqlparser treating the pre-doubled backticks as
+// already escaped and emitting the identifier contents unchanged. If the
+// backtick tests in expr/sql.rs, query.rs, or remote/table.rs fail after a
+// DataFusion upgrade, check whether sqlparser's escaping rules changed.
+fn escape_column(mut column: Column) -> Column {
+    if column.name.contains('`') {
+        column.name = column.name.replace('`', "``");
+    }
+    // The unparser emits only the table part of a qualified reference.
+    if let Some(relation) = &column.relation
+        && relation.table().contains('`')
+    {
+        column.relation = Some(TableReference::bare(relation.table().replace('`', "``")));
+    }
+    column
+}
+
 fn run_unparser(expr: &Expr) -> crate::Result<String> {
     let ast = unparser::Unparser::new(&LanceSqlDialect)
         .expr_to_sql(expr)
@@ -312,6 +330,10 @@ pub fn expr_to_sql_string(expr: &Expr) -> crate::Result<String> {
     let mut bindings = HashMap::new();
     let rewritten = rewritten
         .transform(|e: Expr| match e {
+            Expr::Column(column) => Ok(Transformed::yes(Expr::Column(escape_column(column)))),
+            Expr::OuterReferenceColumn(field, column) => Ok(Transformed::yes(
+                Expr::OuterReferenceColumn(field, escape_column(column)),
+            )),
             Expr::Literal(ScalarValue::Binary(Some(bytes)), m)
             | Expr::Literal(ScalarValue::LargeBinary(Some(bytes)), m) => {
                 let placeholder = next_placeholder(
@@ -431,7 +453,21 @@ pub fn expr_to_sql_string(expr: &Expr) -> crate::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::canonicalize_sql_predicate;
+    use super::{Column, Expr, TableReference, canonicalize_sql_predicate, expr_to_sql_string};
+
+    #[test]
+    fn escapes_backticks_in_qualified_and_outer_columns() {
+        use arrow_schema::{DataType, Field};
+
+        let column = Column::new(Some(TableReference::full("c", "s", "t``")), "a\\`b");
+        let field = Field::new("a\\`b", DataType::Int32, false);
+        for expr in [
+            Expr::Column(column.clone()),
+            Expr::OuterReferenceColumn(field.into(), column),
+        ] {
+            assert_eq!(expr_to_sql_string(&expr).unwrap(), "`t`````.`a\\``b`");
+        }
+    }
 
     #[test]
     fn normalizes_double_quoted_identifiers() {

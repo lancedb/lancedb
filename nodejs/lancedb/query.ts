@@ -47,7 +47,7 @@ import { RRFReranker, Reranker } from "./rerankers";
 export async function* RecordBatchIterator(
   promisedInner: Promise<NativeBatchIterator>,
 ) {
-  const inner = await promisedInner;
+  const inner = bindErrorTranslator(await promisedInner);
 
   if (inner === undefined) {
     throw new Error("Invalid iterator state");
@@ -489,11 +489,17 @@ function parseJsonValue(value: unknown, field: Field): unknown {
 }
 
 function parseJsonColumns(table: ArrowTable): Array<Record<string, unknown>> {
-  const fields = table.schema.fields;
+  // Index the fields once per result. A first match wins for repeated names.
+  const fields = new Map<string, Field>();
+  for (const field of table.schema.fields) {
+    if (!fields.has(field.name)) {
+      fields.set(field.name, field);
+    }
+  }
   return (table.toArray() as Array<Record<string, unknown>>).map((row) =>
     Object.fromEntries(
       Object.entries(row).map(([name, value]) => {
-        const field = fields.find((candidate) => candidate.name === name);
+        const field = fields.get(name);
         return [name, field ? parseJsonValue(value, field) : value];
       }),
     ),
@@ -711,7 +717,7 @@ export class QueryBase<
       for (const call of calls) call(inner);
       return inner;
     }
-    return this.inner;
+    return bindErrorTranslator(await this.inner);
   }
 
   /**
@@ -791,9 +797,11 @@ export class QueryBase<
       selectColumns([columns]);
       projection = [[columns, columns]];
     } else if (Array.isArray(columns)) {
-      selectColumns(columns);
-      projection = columns.map((column) => [column, column]);
-    } else if (columns instanceof Map) {
+      // A deferred query may execute after the caller reuses this array.
+      const selected = [...columns];
+      selectColumns(selected);
+      projection = selected.map((column) => [column, column]);
+    } else if (utilTypes.isMap(columns)) {
       projection = selectMapping(Array.from(columns.entries()));
     } else {
       projection = selectMapping(Object.entries(columns));
@@ -1171,7 +1179,7 @@ export class StandardQueryBase<
       if (typeof options.columns === "string") {
         columns = [options.columns];
       } else if (Array.isArray(options.columns)) {
-        columns = options.columns;
+        columns = [...options.columns];
       }
     }
 
@@ -1815,6 +1823,10 @@ function nativeRerankerCallbacks(
     // The built-in RRF reranker passes `_distance` and `_score` through, so the
     // hybrid query reports their original values. Other rerankers keep their output.
     reranker instanceof RRFReranker,
+    // Only the built-in RRF reranker itself, not a subclass, gets the default
+    // hybrid candidate window. Other rerankers score every candidate they are
+    // given, so they keep `limit + offset` per side.
+    reranker.constructor === RRFReranker,
   ];
 }
 

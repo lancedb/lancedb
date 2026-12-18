@@ -180,6 +180,7 @@ impl Query {
         output_schema: Option<Function<Buffer, Promise<Buffer>>>,
         rerank_fts: Option<Function<RerankFtsCallbackArgs, Promise<Buffer>>>,
         restore_original_scores: Option<bool>,
+        use_default_hybrid_rank_window: Option<bool>,
     ) -> napi::Result<()> {
         if self.inner.current_request().full_text_search.is_none() {
             return Err(convert_error(&lancedb::Error::InvalidInput {
@@ -192,6 +193,7 @@ impl Query {
             output_schema,
             rerank_fts,
             restore_original_scores.unwrap_or(false),
+            use_default_hybrid_rank_window.unwrap_or(false),
         )?;
         self.inner = self.inner.clone().rerank(Arc::new(reranker));
         Ok(())
@@ -565,6 +567,7 @@ impl VectorQuery {
         output_schema: Option<Function<Buffer, Promise<Buffer>>>,
         rerank_fts: Option<Function<RerankFtsCallbackArgs, Promise<Buffer>>>,
         restore_original_scores: Option<bool>,
+        use_default_hybrid_rank_window: Option<bool>,
     ) -> napi::Result<()> {
         let reranker = Reranker::new(
             rerank_hybrid,
@@ -572,6 +575,7 @@ impl VectorQuery {
             output_schema,
             rerank_fts,
             restore_original_scores.unwrap_or(false),
+            use_default_hybrid_rank_window.unwrap_or(false),
         )?;
         self.inner = self.inner.clone().rerank(Arc::new(reranker));
         Ok(())

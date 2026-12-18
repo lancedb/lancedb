@@ -130,6 +130,16 @@ def test_dataset_adapter_expression_head_zero_row_id_filter(tmp_path, use_scanne
     assert head(0).schema == expected
 
 
+def test_dataset_adapter_projected_schema_does_not_evaluate_filter(tmp_path):
+    data = pa.table({"raw": ["bad"], "id": [1]})
+    table = lancedb.connect(tmp_path).create_table("test", data)
+    filt = pc.field("raw").cast(pa.int64()) > 0
+
+    expected = pa.dataset.dataset(data).scanner(columns=["id"], filter=filt)
+    scanner = PyarrowDatasetAdapter(table).scanner(columns=["id"], filter=filt)
+    assert scanner.projected_schema == expected.projected_schema
+
+
 def test_dataset_adapter_expression_head_zero_does_not_consume_batches():
     schema = pa.schema({"x": pa.int64()})
     reads = []

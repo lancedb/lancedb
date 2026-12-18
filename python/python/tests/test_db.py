@@ -431,6 +431,7 @@ async def test_table_listing_defaults_and_zero_limit(tmp_path):
         (tmp_path / f"{name}.lance").mkdir()
 
     db = lancedb.connect(tmp_path)
+    assert list(db) == names
     assert db.table_names() == names
     assert db.table_names(limit=None) == names
     assert db.table_names(limit=0) == []
@@ -473,6 +474,25 @@ def test_db_len_includes_all_table_pages(tmp_db: lancedb.DBConnection, monkeypat
 
     assert len(tmp_db) == 3
     assert calls == [None, "next"]
+
+
+@pytest.mark.parametrize("count", [False, True])
+def test_db_rejects_repeated_table_page_token(tmp_db, monkeypatch, count):
+    pages = iter(
+        [
+            SimpleNamespace(tables=["table_0"], page_token="first"),
+            SimpleNamespace(tables=["table_1"], page_token="second"),
+            SimpleNamespace(tables=["table_2"], page_token="first"),
+        ]
+    )
+    monkeypatch.setattr(tmp_db, "list_tables", lambda **kwargs: next(pages))
+
+    with pytest.raises(RuntimeError, match="table listing repeated its page token"):
+        if count:
+            len(tmp_db)
+        else:
+            for _ in tmp_db:
+                pass
 
 
 @pytest.mark.asyncio
@@ -886,6 +906,25 @@ def test_create_table_deprecated_v2_manifest_paths(
     assert table.uses_v2_manifest_paths() == enable_v2_manifest_paths
     assert table.to_arrow().to_pylist() == ([] if empty else data)
     assert db.open_table("test").uses_v2_manifest_paths() == enable_v2_manifest_paths
+
+
+def test_create_table_does_not_modify_storage_options(tmp_path):
+    db = lancedb.connect(tmp_path)
+    storage_options = {"timeout": "60s"}
+
+    with pytest.warns(DeprecationWarning):
+        db.create_table(
+            "first",
+            data=[{"id": 1}],
+            storage_options=storage_options,
+            data_storage_version="stable",
+            enable_v2_manifest_paths=False,
+        )
+    assert storage_options == {"timeout": "60s"}
+
+    # The options of the first table must not carry over to the next one.
+    second = db.create_table("second", [{"id": 1}], storage_options=storage_options)
+    assert second.uses_v2_manifest_paths()
 
 
 @pytest.mark.asyncio

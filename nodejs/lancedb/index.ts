@@ -185,6 +185,7 @@ export {
 
 export {
   Index,
+  IndexBuildProgressEvent,
   IndexOptions,
   IvfPqOptions,
   IvfRqOptions,
@@ -205,6 +206,7 @@ export {
   TableDelta,
   TableDeltaReader,
   TableDeltaTransaction,
+  VersionTransaction,
   DeltaVersion,
   FunctionColumnAutoRefreshStatus,
   FunctionColumnLastRefreshJob,

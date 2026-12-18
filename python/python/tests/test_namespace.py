@@ -1040,6 +1040,7 @@ class TestNamespaceConnection:
         assert db.table_exists(["test_ns", "test_table"]) is True
         assert db.table_exists(["test_ns", "missing"]) is False
         assert "test_table" not in db
+        assert list(db) == ["root_table"]
         assert "test_table" in db.table_names(namespace_path=["test_ns"])
         assert "test_table" in db.list_tables(namespace_path=["test_ns"]).tables
 
@@ -1568,6 +1569,21 @@ class TestAsyncNamespaceConnection:
         # Initially no tables in root
         table_names = await db.table_names()
         assert len(list(table_names)) == 0
+
+    async def test_close(self):
+        db = lancedb.connect_namespace_async("dir", {"root": self.temp_dir})
+        assert db.is_open()
+        assert db.close() is None
+        assert not db.is_open()
+        assert db.close() is None
+        with pytest.raises(RuntimeError, match="Connection is closed"):
+            await db.create_table("test", [{"id": 1}])
+
+        async with lancedb.connect_namespace_async(
+            "dir", {"root": self.temp_dir}
+        ) as db:
+            assert db.is_open()
+        assert not db.is_open()
 
     async def test_list_materialized_views(self):
         db = lancedb.connect_namespace_async("dir", {"root": self.temp_dir})
@@ -3028,6 +3044,71 @@ async def test_async_namespace_hybrid_fts_fallback_keeps_consistent_snapshot(
     )
     assert pushdown_calls == 0
     assert set(result["id"].to_pylist()) == {1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_namespace_reranked_vector_batch_offset_pages_each_search(
+    tmp_path, asynchronous
+):
+    pytest.importorskip("lance.namespace")
+    from lance.namespace import DirectoryNamespace
+    from lancedb.rerankers import RRFReranker
+
+    db = lancedb.connect(tmp_path)
+    db.create_table(
+        "t",
+        [{"id": i, "vector": [x, 0.0]} for i, x in enumerate([0.0, 1.0, 3.0, 4.0])],
+    )
+    backend = DirectoryNamespace(root=str(tmp_path), manifest_enabled="false")
+    pushdown_calls = 0
+
+    class ForwardingNamespace(LanceNamespace):
+        def namespace_id(self):
+            return f"reranked-batch:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            nonlocal pushdown_calls
+            pushdown_calls += 1
+            return backend.query_table(request).data
+
+    class ConstantReranker(RRFReranker):
+        def rerank_vector(self, query, results):
+            return results.append_column(
+                "_relevance_score", pa.array([1.0] * len(results), type=pa.float32())
+            )
+
+    vectors = [[0.0, 0.0], [4.0, 0.0]]
+    if asynchronous:
+        connection = lancedb.AsyncLanceNamespaceDBConnection(
+            ForwardingNamespace(), namespace_client_pushdown_operations=["QueryTable"]
+        )
+        query = (await connection.open_table("t")).query().nearest_to(vectors)
+    else:
+        connection = LanceNamespaceDBConnection(
+            ForwardingNamespace(), namespace_client_pushdown_operations=["QueryTable"]
+        )
+        query = connection.open_table("t").search(vectors)
+    query = query.select(["id"]).limit(2).offset(1)
+    query = query.rerank(ConstantReranker(), query_string="dog")
+
+    # DirectoryNamespace rejects a positive offset with several query vectors,
+    # so the batch is pushed down without one and each search skips its first
+    # row before reranking.
+    for method in ["to_arrow", "to_batches"]:
+        pushdown_calls = 0
+        result = getattr(query, method)()
+        if asynchronous:
+            result = await result
+        if method == "to_batches":
+            batches = await result.read_all() if asynchronous else list(result)
+            result = pa.Table.from_batches(batches)
+        assert pushdown_calls == 1, method
+        hits = zip(result["query_index"].to_pylist(), result["id"].to_pylist())
+        assert sorted(hits) == [(0, 1), (0, 2), (1, 1), (1, 2)], method
 
 
 def test_sync_namespace_create_table_mode_exist_ok_and_case_insensitive(tmp_path):

@@ -20,6 +20,7 @@ from lancedb.scannable import (
     _without_list_views,
     to_scannable,
 )
+from lancedb.table import _prepare_add_data
 
 
 def test_to_arrow_recordbatch_list():
@@ -179,6 +180,42 @@ def test_dataset_reader_respects_bounded_batch_size(tmp_path):
 
     # factory can be called again (rescannable)
     assert sum(b.num_rows for b in scannable.reader()) == 40_000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["arrow", "lance"])
+async def test_binary_vector_append_keeps_dataset_scan_bounded(tmp_path, kind):
+    dimension = 1024
+    row_count = 20_000
+    values = pa.array(np.zeros(row_count * dimension, dtype=np.uint8))
+    vector = pa.FixedSizeListArray.from_arrays(values, dimension)
+    table = pa.table({"vector": vector})
+    if kind == "arrow":
+        pq.write_table(table, tmp_path / "wide.parquet")
+        dataset = ds.dataset(tmp_path, format="parquet")
+    else:
+        lance = pytest.importorskip("lance")
+        dataset = lance.write_dataset(table, str(tmp_path / "wide.lance"))
+
+    expected = _bounded_scanner_kwargs(dataset.schema)["batch_size"]
+    prepared = await _prepare_add_data(dataset, table.schema, "append", "error", None)
+    assert prepared.rescannable
+    assert prepared.num_rows == row_count
+    batch_sizes = [batch.num_rows for batch in prepared.reader()]
+
+    assert sum(batch_sizes) == row_count
+    assert 0 < max(batch_sizes) <= expected < row_count
+    assert sum(batch.num_rows for batch in prepared.reader()) == row_count
+
+
+@pytest.mark.asyncio
+async def test_binary_vector_append_can_replay_arrow_table():
+    table = pa.table({"vector": pa.array([[1, 2], [3, 4]], pa.list_(pa.uint8(), 2))})
+    prepared = await _prepare_add_data(table, table.schema, "append", "error", None)
+    assert prepared.rescannable
+    assert prepared.num_rows == 2
+    assert prepared.reader().read_all().equals(table)
+    assert prepared.reader().read_all().equals(table)
 
 
 def test_dataset_reader_samples_variable_length_list_width(tmp_path):
@@ -506,3 +543,196 @@ def test_without_list_views_keeps_values_at_any_depth(view):
     )
     plain_batch = pa.record_batch({"x": [1, 2]})
     assert _without_list_views(plain_batch) is plain_batch
+
+
+def test_duckdb_relation_matches_arrow_table_ingest(tmp_db):
+    duckdb = pytest.importorskip("duckdb")
+    from lancedb.common import data_to_reader
+
+    con = duckdb.connect()
+    initial_sql = (
+        "SELECT range AS id, 'row-' || range::VARCHAR AS text, "
+        "[range::FLOAT, (range + 1)::FLOAT]::FLOAT[2] AS vector "
+        "FROM range(25)"
+    )
+    append_sql = (
+        "SELECT (range + 25) AS id, 'row-' || (range + 25)::VARCHAR AS text, "
+        "[(range + 25)::FLOAT, (range + 26)::FLOAT]::FLOAT[2] AS vector "
+        "FROM range(10)"
+    )
+    upsert_sql = (
+        "SELECT 0::BIGINT AS id, 'updated' AS text, [9.0, 9.0]::FLOAT[2] AS vector "
+        "UNION ALL "
+        "SELECT 35::BIGINT AS id, 'inserted' AS text, [7.0, 8.0]::FLOAT[2] AS vector"
+    )
+    overwrite_sql = (
+        "SELECT range AS id, 'over-' || range::VARCHAR AS text, "
+        "[range::FLOAT, (range + 2)::FLOAT]::FLOAT[2] AS vector "
+        "FROM range(5)"
+    )
+
+    rel_initial = con.sql(initial_sql)
+    rel_append = con.sql(append_sql)
+    rel_upsert = con.sql(upsert_sql)
+    rel_overwrite = con.sql(overwrite_sql)
+
+    expected_initial = rel_initial.to_arrow_table()
+    expected_append = rel_append.to_arrow_table()
+    expected_upsert = rel_upsert.to_arrow_table()
+    expected_overwrite = rel_overwrite.to_arrow_table()
+
+    # to_scannable and data_to_reader match pa.Table behavior (including rescannable).
+    sc = to_scannable(rel_initial)
+    assert sc.rescannable
+    assert sc.num_rows == expected_initial.num_rows
+    assert sc.schema == expected_initial.schema
+    assert sc.reader().read_all() == expected_initial
+    assert sc.reader().read_all() == expected_initial
+    assert data_to_reader(rel_initial).read_all() == expected_initial
+
+    # create_table, add (append), merge_insert, and add (overwrite) match pa.Table.
+    duck_tbl = tmp_db.create_table("duck_parity", rel_initial)
+    arrow_tbl = tmp_db.create_table("arrow_parity", expected_initial)
+    assert duck_tbl.schema == arrow_tbl.schema
+    assert duck_tbl.to_arrow().sort_by("id") == arrow_tbl.to_arrow().sort_by("id")
+
+    duck_tbl.add(rel_append)
+    arrow_tbl.add(expected_append)
+    assert duck_tbl.to_arrow().sort_by("id") == arrow_tbl.to_arrow().sort_by("id")
+
+    duck_tbl.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(rel_upsert)
+    arrow_tbl.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(expected_upsert)
+    assert duck_tbl.to_arrow().sort_by("id") == arrow_tbl.to_arrow().sort_by("id")
+
+    duck_tbl.add(rel_overwrite, mode="overwrite")
+    arrow_tbl.add(expected_overwrite, mode="overwrite")
+    assert duck_tbl.schema == arrow_tbl.schema
+    assert duck_tbl.to_arrow().sort_by("id") == arrow_tbl.to_arrow().sort_by("id")
+
+    # Empty relation preserves schema with zero rows, matching pa.Table.
+    empty_rel = con.sql(
+        "SELECT range AS id, [1.0, 2.0]::FLOAT[2] AS vector FROM range(0)"
+    )
+    duck_empty = tmp_db.create_table("duck_empty", empty_rel)
+    arrow_empty = tmp_db.create_table("arrow_empty", empty_rel.to_arrow_table())
+    assert duck_empty.schema == arrow_empty.schema
+    assert duck_empty.count_rows() == 0
+
+    # Legacy DuckDB API fallbacks (fetch_arrow_table / arrow).
+    from lancedb.scannable import _duckdb_relation_to_arrow
+
+    expected_small = pa.table({"id": [1, 2]})
+
+    class _LegacyFetchArrowTable:
+        def fetch_arrow_table(self):
+            return expected_small
+
+    class _LegacyArrowTable:
+        def arrow(self):
+            return expected_small
+
+    class _LegacyArrowReader:
+        def arrow(self):
+            return expected_small.to_reader()
+
+    assert _duckdb_relation_to_arrow(_LegacyFetchArrowTable()) == expected_small
+    assert _duckdb_relation_to_arrow(_LegacyArrowTable()) == expected_small
+    assert _duckdb_relation_to_arrow(_LegacyArrowReader()) == expected_small
+
+
+def test_duckdb_relation_same_connection_embedding_writes_all_rows(tmp_db):
+    duckdb = pytest.importorskip("duckdb")
+    from lancedb.embeddings import EmbeddingFunctionRegistry, TextEmbeddingFunction
+    from lancedb.pydantic import LanceModel, Vector
+
+    con = duckdb.connect()
+    con.execute("CREATE TABLE lookup AS SELECT 7.0::FLOAT AS bonus")
+
+    registry = EmbeddingFunctionRegistry.get_instance()
+    func_name = "_test_duckdb_same_conn_embed"
+
+    class _SameConnEmbed(TextEmbeddingFunction):
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            # Query the same DuckDB connection while embeddings are generated.
+            bonus = con.sql("SELECT bonus FROM lookup").fetchall()[0][0]
+            return [[float(len(t)), float(bonus)] for t in texts]
+
+    registry.register(func_name)(_SameConnEmbed)
+    try:
+        fn = registry.get(func_name).create()
+
+        class _Doc(LanceModel):
+            id: int
+            text: str = fn.SourceField()
+            vector: Vector(2) = fn.VectorField()
+
+        n_rows = 140_000
+        rel = con.sql(f"SELECT range AS id, 'doc' AS text FROM range({n_rows})")
+        tbl = tmp_db.create_table("duck_same_conn_embed", data=rel, schema=_Doc)
+        assert tbl.count_rows() == n_rows
+
+        rel2 = con.sql(
+            f"SELECT (range + {n_rows}) AS id, 'doc' AS text FROM range({n_rows})"
+        )
+        tbl.add(rel2)
+        assert tbl.count_rows() == n_rows * 2
+        sample = tbl.head(1).to_pylist()[0]
+        assert sample["vector"] == [3.0, 7.0]
+    finally:
+        registry._functions.pop(func_name, None)
+
+
+def test_duckdb_relation_pragma_disable_optimizer_arrow_backed(tmp_db):
+    duckdb = pytest.importorskip("duckdb")
+
+    con = duckdb.connect()
+    con.execute("PRAGMA disable_optimizer")
+    rel_create = con.from_arrow(pa.table({"id": [1, 2, 3]}).to_reader())
+    tbl = tmp_db.create_table("duck_oneshot", rel_create)
+    assert tbl.to_arrow()["id"].to_pylist() == [1, 2, 3]
+
+    rel_add = con.from_arrow(pa.table({"id": [4, 5, 6]}).to_reader())
+    tbl.add(rel_add)
+    assert tbl.to_arrow().sort_by("id")["id"].to_pylist() == [1, 2, 3, 4, 5, 6]
+
+
+@pytest.mark.asyncio
+async def test_duckdb_relation_async_ingest(mem_db_async):
+    duckdb = pytest.importorskip("duckdb")
+
+    con = duckdb.connect()
+    rel = con.sql("SELECT range AS id, range::DOUBLE AS val FROM range(12)")
+    expected = rel.to_arrow_table()
+
+    tbl = await mem_db_async.create_table("async_duck", rel)
+    assert (await tbl.to_arrow()).sort_by("id") == expected.sort_by("id")
+
+    await tbl.add(rel)
+    assert await tbl.count_rows() == 24
+
+
+def test_duckdb_detection_stays_lazy(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    import lancedb.scannable as scannable_mod
+
+    monkeypatch.setitem(sys.modules, "duckdb", None)
+    monkeypatch.setattr(scannable_mod, "_registered_modules", set())
+    scannable_mod._register_optional_converters()
+    assert not scannable_mod._is_duckdb_relation(object())
+
+    code = (
+        "import sys, lancedb; "
+        f"db = lancedb.connect({str(tmp_path)!r}); "
+        "t = db.create_table('plain', [{'id': 1}]); "
+        "t.add([{'id': 2}]); "
+        "assert 'duckdb' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
