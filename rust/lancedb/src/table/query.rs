@@ -275,8 +275,12 @@ pub(crate) fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
         return true;
     }
 
-    // QueryTable rejects dynamic projections and always auto-projects search scores.
+    // QueryTable rejects dynamic projections, treats empty projections as all
+    // columns, serializes Select::Expr into an unordered HashMap of aliases,
+    // and always auto-projects search scores.
     if matches!(&base.select, Select::Dynamic(_))
+        || matches!(&base.select, Select::Columns(cols) if cols.is_empty())
+        || matches!(&base.select, Select::Expr(pairs) if pairs.is_empty() || pairs.len() > 1)
         || (base.disable_scoring_autoprojection
             && (base.full_text_search.is_some() || matches!(query, AnyQuery::VectorQuery(_))))
     {
@@ -364,10 +368,6 @@ pub(crate) fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
                 || (vector_query.base.fast_search
                     && vector_query.use_index
                     && vector_query.distance_type.is_some())
-                // DirectoryNamespace treats empty projections as all columns and
-                // serializes Select::Expr into an unordered HashMap of aliases.
-                || matches!(&vector_query.base.select, Select::Columns(cols) if cols.is_empty())
-                || matches!(&vector_query.base.select, Select::Expr(pairs) if pairs.is_empty() || pairs.len() > 1)
                 || (!vector_query.query_vector.is_empty()
                     && vector_query
                         .query_vector
@@ -3523,6 +3523,77 @@ mod tests {
             .map(|f| f.name().as_str())
             .collect();
         assert_eq!(actual_names, expected_names);
+
+        // Plain queries with empty or multi-alias Select::Expr projections also fall
+        // back locally so they match output_schema() instead of hitting DirectoryNamespace's
+        // empty-projection or unordered HashMap alias limitations.
+        let empty_plain = AnyQuery::Query(QueryRequest {
+            select: Select::columns(&[] as &[&str]),
+            limit: Some(2),
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&empty_plain));
+
+        let empty_expr_plain = AnyQuery::Query(QueryRequest {
+            select: Select::Expr(vec![]),
+            limit: Some(2),
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&empty_expr_plain));
+
+        let single_expr_plain = AnyQuery::Query(QueryRequest {
+            select: Select::expr_projection(&[("only_col", col("id"))]),
+            limit: Some(2),
+            ..Default::default()
+        });
+        assert!(!requires_local_namespace_execution(&single_expr_plain));
+
+        let plain_empty_query = push_tbl
+            .query()
+            .select(Select::columns(&[] as &[&str]))
+            .limit(2);
+        let plain_empty_expected = plain_empty_query.output_schema().await.unwrap();
+        let plain_empty_batches = plain_empty_query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            plain_empty_batches[0].schema_ref().fields().len(),
+            plain_empty_expected.fields().len()
+        );
+        assert!(plain_empty_batches[0].schema_ref().fields().is_empty());
+
+        let plain_expr_query = push_tbl
+            .query()
+            .select(Select::expr_projection(&[
+                ("z_col", col("id")),
+                ("a_col", col("id")),
+                ("m_col", col("id")),
+            ]))
+            .limit(2);
+        let plain_expr_expected = plain_expr_query.output_schema().await.unwrap();
+        let plain_expr_expected_names: Vec<&str> = plain_expr_expected
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        let plain_expr_batches = plain_expr_query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let plain_expr_actual_names: Vec<&str> = plain_expr_batches[0]
+            .schema_ref()
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(plain_expr_actual_names, plain_expr_expected_names);
 
         // fast_search metric mismatch preserves Embedded error diagnostic (#5169)
         emb_tbl
