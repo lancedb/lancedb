@@ -144,6 +144,10 @@ export type VoyageAIOptions = {
   baseUrl?: string;
 };
 
+const VOYAGE_OPTION_NAMES: ReadonlySet<string> = new Set<keyof VoyageAIOptions>(
+  ["apiKey", "model", "outputDimension", "truncation", "baseUrl"],
+);
+
 /**
  * An embedding function backed by the Voyage AI REST API.
  */
@@ -176,6 +180,17 @@ export class VoyageAIEmbeddingFunction extends EmbeddingFunction<
     },
   ) {
     super();
+    // Options can come from another SDK's table metadata. Ignoring an option
+    // like Python's `name` could silently embed with a different model.
+    const unknownOptions = Object.keys(optionsRaw).filter(
+      (key) => !VOYAGE_OPTION_NAMES.has(key),
+    );
+    if (unknownOptions.length > 0) {
+      throw new Error(
+        `Unsupported VoyageAI options: ${unknownOptions.join(", ")}. ` +
+          "Use Node.js VoyageAI options when restoring an embedding function.",
+      );
+    }
     const options = this.resolveVariables(optionsRaw);
 
     const apiKey = options?.apiKey ?? process.env.VOYAGE_API_KEY;

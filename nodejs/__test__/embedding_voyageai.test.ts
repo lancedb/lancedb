@@ -273,6 +273,36 @@ describe("VoyageAIEmbeddingFunction", () => {
     });
   });
 
+  it.each([
+    ["name", "voyage-finance-2"],
+    ["output_dimension", 512],
+  ])(
+    "rejects Python metadata containing %s before embedding",
+    async (key, value) => {
+      process.env.VOYAGE_API_KEY = "pa-test";
+      const metadata = new Map([
+        [
+          "embedding_functions",
+          JSON.stringify([
+            {
+              name: "voyageai",
+              // biome-ignore lint/style/useNamingConvention: Python table metadata
+              source_column: "text",
+              // biome-ignore lint/style/useNamingConvention: Python table metadata
+              vector_column: "vector",
+              model: { [key]: value },
+            },
+          ]),
+        ],
+      ]);
+
+      await expect(
+        embedding.getRegistry().parseFunctions(metadata),
+      ).rejects.toThrow(new RegExp(`Unsupported VoyageAI options.*${key}`));
+      expect(calls).toHaveLength(0);
+    },
+  );
+
   it("enforces allowEndpoint for restored custom baseUrl and surfaces HTTP errors", async () => {
     const registry = embedding.getRegistry();
     registry.setVar("voyage_api_key", "pa-test");
