@@ -54,7 +54,7 @@ import {
   getRegistry,
   register,
 } from "../lancedb/embedding";
-import { type FtsOptions, Index } from "../lancedb/indices";
+import { type FtsOptions, Index, type IndexOptions } from "../lancedb/indices";
 import {
   experimentalFunctionsEnabled,
   tokenize as nativeTokenize,
@@ -2878,6 +2878,46 @@ describe("When creating an index", () => {
     );
     await tbl.createIndex("id", { replace: true });
   });
+
+  it.each(["createIndex", "createIndexAsync"] as const)(
+    "should keep an existing index with existOk (%s)",
+    async (method) => {
+      const create = async (column: string, options: Partial<IndexOptions>) => {
+        if (method === "createIndex") {
+          await tbl.createIndex(column, options);
+        } else {
+          await (await tbl.createIndexAsync(column, options)).wait();
+        }
+      };
+      // Creates the index when it does not exist yet.
+      await create("id", { existOk: true });
+      const version = await tbl.version();
+      const indices = await tbl.listIndices();
+      expect(indices.map((index) => index.name)).toEqual(["id_idx"]);
+
+      // existOk wins over replace and keeps the existing definition.
+      await create("id", {
+        config: Index.bitmap(),
+        replace: true,
+        existOk: true,
+      });
+      await create("id", { replace: false, existOk: true });
+      // An existing name is kept before the new column is validated.
+      await create("missing", { name: "id_idx", existOk: true });
+      expect(await tbl.version()).toBe(version);
+      expect(await tbl.listIndices()).toEqual(indices);
+
+      // Without existOk the existing behavior is unchanged.
+      await expect(
+        create("id", { replace: false, existOk: false }),
+      ).rejects.toThrow("already exists");
+      await create("id", {});
+      expect(await tbl.version()).toBeGreaterThan(version);
+      expect((await tbl.listIndices())[0].indexUuid).not.toBe(
+        indices[0].indexUuid,
+      );
+    },
+  );
 
   test("should create a scalar index on scalar columns", async () => {
     await tbl.createIndex("id");

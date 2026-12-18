@@ -486,6 +486,10 @@ The index name defaults to `${column}_idx`. Set [IndexOptions.name](../interface
 to use a custom name.
 See [IndexOptions.name](../interfaces/IndexOptions.md#name) for legacy-name cleanup guidance.
 
+Set [IndexOptions.existOk](../interfaces/IndexOptions.md#existok) to keep an existing index with the same
+name instead of replacing it. A skipped creation does not rebuild the index
+or add a table version.
+
 On LanceDB Embedded tables the index is built before the returned promise
 resolves. On LanceDB Enterprise tables it resolves once the build is
 scheduled. Until the build finishes, a vector index may be missing from
@@ -564,6 +568,8 @@ In LanceDB Enterprise, the returned job tracks this submission only if the
 server returns a job ID. If it does not, the job is already complete and
 does not wait for the background build; use [Table.waitForIndex](Table.md#waitforindex) and
 account for the replacement caveat described in [Table.createIndex](Table.md#createindex).
+The same applies when [IndexOptions.existOk](../interfaces/IndexOptions.md#existok) skips the creation: the
+returned job is complete and does not wait for an existing build.
 
 #### Parameters
 
