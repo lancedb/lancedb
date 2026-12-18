@@ -383,13 +383,28 @@ pub fn with_field_name_replaced(schema: &Schema, target: &str, replacement: &str
     Schema::new(fields)
 }
 
-/// Normalize the scores column to have values between 0 and 1.
+/// Normalize the scores column to have values between 0 and 1, using 0 for ties.
 ///
 /// Expects the `column` argument to be type Float32 and will panic if it's not
 pub fn normalize_scores(
     results: RecordBatch,
     column: &str,
     invert: Option<bool>,
+) -> Result<RecordBatch> {
+    normalize_scores_with_tie(results, column, invert, 0.0)
+}
+
+/// Normalize the scores column to have values between 0 and 1.
+///
+/// When all non-null scores are equal, replaces them with `tie_value`. Nulls remain
+/// null. Inversion, when requested, is applied after normalization.
+///
+/// Expects the `column` argument to be type Float32 and will panic if it's not
+pub fn normalize_scores_with_tie(
+    results: RecordBatch,
+    column: &str,
+    invert: Option<bool>,
+    tie_value: f32,
 ) -> Result<RecordBatch> {
     let scores = results.column_by_name(column).ok_or(Error::InvalidInput {
         message: format!(
@@ -415,14 +430,17 @@ pub fn normalize_scores(
     // Scale nearly equal scores by their magnitude to avoid amplifying rounding
     // errors. The denominator must cover the full span when scores cross zero.
     let span = max - min;
-    let denominator = if span < 10e-5 {
-        span.max(min.abs()).max(max.abs())
+    if max == min {
+        scores = scores
+            .iter()
+            .map(|score| score.map(|_| tie_value))
+            .collect();
     } else {
-        span
-    };
-
-    // A zero denominator means every non-null score is already zero.
-    if denominator != 0.0 {
+        let denominator = if span < 10e-5 {
+            span.max(min.abs()).max(max.abs())
+        } else {
+            span
+        };
         let tmp = div(
             &sub(&scores, &Float32Array::new_scalar(min))?,
             &Float32Array::new_scalar(denominator),
@@ -698,6 +716,38 @@ mod test {
                 "{input:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_normalize_scores_with_tie_value() {
+        for input in [
+            vec![Some(2.1)],
+            vec![Some(2.1), Some(2.1), Some(2.1)],
+            vec![Some(0.0), Some(0.0), Some(0.0)],
+            vec![Some(2.1), None, Some(2.1)],
+        ] {
+            let batch = RecordBatch::try_from_iter([(
+                "score",
+                Arc::new(Float32Array::from(input.clone())) as ArrayRef,
+            )])
+            .unwrap();
+            let result = normalize_scores_with_tie(batch, "score", None, 1.0).unwrap();
+            let scores: Float32Array = downcast_array(result.column(0));
+            let expected = input
+                .iter()
+                .map(|score| score.map(|_| 1.0))
+                .collect::<Vec<_>>();
+            assert_eq!(scores.iter().collect::<Vec<_>>(), expected, "{input:?}");
+        }
+
+        let batch = RecordBatch::try_from_iter([(
+            "score",
+            Arc::new(Float32Array::from(vec![2.1, 2.1])) as ArrayRef,
+        )])
+        .unwrap();
+        let result = normalize_scores_with_tie(batch, "score", None, 0.0).unwrap();
+        let scores: Float32Array = downcast_array(result.column(0));
+        assert_eq!(scores.values().as_ref(), &[0.0, 0.0]);
     }
 
     #[test]
