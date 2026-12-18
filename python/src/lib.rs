@@ -114,6 +114,9 @@ pub fn _lancedb(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Table>()?;
     m.add_class::<table::StagedWrite>()?;
     m.add_class::<table::TableDelta>()?;
+    m.add_class::<table::CompactionStats>()?;
+    m.add_class::<table::RemovalStats>()?;
+    m.add_class::<table::OptimizeStats>()?;
     m.add_class::<crate::oauth::PyOAuthSession>()?;
     m.add_class::<crate::oauth::PySessionStatus>()?;
     m.add_class::<crate::oauth::PySessionLogout>()?;
