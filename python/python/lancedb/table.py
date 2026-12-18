@@ -43,6 +43,7 @@ from lancedb.scannable import (
     Scannable,
     _check_no_added_children,
     _checked_batches,
+    _check_reader_batch_types,
     _dataset_scanner_kwargs,
     _duckdb_relation_to_arrow,
     _hf_batches,
@@ -2193,8 +2194,9 @@ def _cast_to_target_schema(
         reader.schema, target_schema if extension_schema is None else extension_schema
     )
     if reader.schema.equals(target_schema, check_metadata=True):
-        # Fast path when the schemas are already the same
-        return reader
+        # The advertised stream schema matches; verify the actual batch types
+        # before passing the reader through without a cast.
+        return _check_reader_batch_types(reader)
 
     fields = _align_field_types(list(iter(reader.schema)), list(iter(target_schema)))
     reordered_schema = pa.schema(fields, metadata=target_schema.metadata)

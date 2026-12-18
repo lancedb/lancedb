@@ -522,11 +522,67 @@ def _to_scannable_for_append(data, target_schema: pa.Schema) -> Scannable:
     return converter(data)
 
 
+def _same_reader_type(left: pa.DataType, right: pa.DataType) -> bool:
+    """Compare stream types while allowing nested field nullability differences."""
+    if isinstance(left, pa.BaseExtensionType) and isinstance(
+        right, pa.BaseExtensionType
+    ):
+        return left.extension_name == right.extension_name and _same_reader_type(
+            left.storage_type, right.storage_type
+        )
+    if left.equals(right):
+        return True
+    if left.id != right.id:
+        return False
+    if isinstance(left, pa.DictionaryType) and isinstance(right, pa.DictionaryType):
+        return (
+            left.index_type == right.index_type
+            and left.ordered == right.ordered
+            and _same_reader_type(left.value_type, right.value_type)
+        )
+    if left.num_fields == 0 or left.num_fields != right.num_fields:
+        return False
+    if pa.types.is_fixed_size_list(left) and left.list_size != right.list_size:
+        return False
+    if pa.types.is_union(left) and (
+        left.mode != right.mode or left.type_codes != right.type_codes
+    ):
+        return False
+    if pa.types.is_map(left) and left.keys_sorted != right.keys_sorted:
+        return False
+    return all(
+        left.field(i).name == right.field(i).name
+        and _same_reader_type(left.field(i).type, right.field(i).type)
+        for i in range(left.num_fields)
+    )
+
+
+def _check_reader_batch_types(reader: pa.RecordBatchReader) -> pa.RecordBatchReader:
+    schema = reader.schema
+
+    def batches():
+        for batch in reader:
+            # The Arrow C stream advertises one schema for every batch. A type
+            # mismatch can otherwise reinterpret the batch's buffers as that type.
+            if batch.schema.names != schema.names or not all(
+                _same_reader_type(actual, expected)
+                for actual, expected in zip(batch.schema.types, schema.types)
+            ):
+                raise ValueError(
+                    "Input RecordBatchReader yielded a batch with different field types"
+                    f"\nExpected:\n{schema}\nGot:\n{batch.schema}"
+                )
+            yield batch
+
+    return pa.RecordBatchReader.from_batches(schema, batches())
+
+
 @to_scannable.register(pa.RecordBatchReader)
 def _from_reader(data: pa.RecordBatchReader) -> Scannable:
-    # RecordBatchReader can only be consumed once - not rescannable
+    # RecordBatchReader can only be consumed once - not rescannable.
+    reader = _check_reader_batch_types(data)
     return Scannable(
-        schema=data.schema, num_rows=None, reader=lambda: data, rescannable=False
+        schema=reader.schema, num_rows=None, reader=lambda: reader, rescannable=False
     )
 
 
