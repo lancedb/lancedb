@@ -6,7 +6,8 @@
 
 # Class: BlobFile
 
-A lazy handle to blob bytes. Create one with [Table.fetchBlobFiles](Table.md#fetchblobfiles).
+A lazy handle to blob bytes. Create one with [Table.fetchBlobFiles](Table.md#fetchblobfiles) or
+[Table.takeBlobFiles](Table.md#takeblobfiles).
 
 ## Methods
 

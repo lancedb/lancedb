@@ -1965,6 +1965,62 @@ console.log(tags); // { "v1": { version: 1, manifestSize: ... } }
 
 ***
 
+### takeBlobFiles()
+
+```ts
+takeBlobFiles(
+   _column,
+   _offsets,
+   _options?): Promise<(null | BlobFile)[]>
+```
+
+Opens lazy blob handles for `column` by zero-based row position among the
+rows visible in the table's current checkout.
+
+Handles follow the order of `offsets`, and a repeated offset gets its own
+handle with its own cursor. A null blob returns `null`. An empty blob
+returns a handle whose `size()` is `0n`. One invalid or out-of-range offset
+rejects the whole call. An empty array returns `[]`.
+
+Offsets count live rows, so their meaning can change after deletions or
+compaction. Returned handles stay bound to the version selected when they
+were opened, which must remain available until reads finish.
+
+LanceDB Embedded supports Blob v1 and v2. LanceDB Enterprise requires
+Blob v2 on a native table and a gateway that verifies query snapshots.
+Realtime/MemWAL tables are not supported. When Enterprise direct Blob reads
+are enabled, eligible ranges at or above the client's threshold can use
+them. The client threshold defaults to 32 MiB.
+
+#### Parameters
+
+* **\_column**: `string`
+
+* **\_offsets**: readonly `number`[]
+
+* **\_options?**: [`BlobReadOptions`](../type-aliases/BlobReadOptions.md)
+
+#### Returns
+
+`Promise`&lt;(`null` \| [`BlobFile`](BlobFile.md))[]&gt;
+
+#### Throws
+
+If an offset is not a non-negative safe integer, or is out of range.
+
+#### Example
+
+```ts
+for (const video of await table.takeBlobFiles("video", [5, 1, 5])) {
+  if (video) {
+    const header = await video.read(4096n);
+    await video.close();
+  }
+}
+```
+
+***
+
 ### takeOffsets()
 
 ```ts
