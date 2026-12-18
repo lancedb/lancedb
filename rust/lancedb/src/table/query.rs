@@ -392,7 +392,7 @@ fn is_namespace_pushdown_query_vector(arr: &Arc<dyn arrow_array::Array>) -> bool
         .downcast_ref::<arrow_array::FixedSizeListArray>()
     {
         return fsl.len() == 1
-            && !fsl.values().is_empty()
+            && fsl.value_length() > 0
             && fsl.values().as_any().is::<arrow_array::Float32Array>();
     }
     false
@@ -1974,7 +1974,15 @@ fn array_to_f32_vec(arr: &Arc<dyn arrow_array::Array>) -> Result<Vec<f32>> {
         .as_any()
         .downcast_ref::<arrow_array::FixedSizeListArray>()
     {
-        let values = fsl.values();
+        if fsl.len() != 1 {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "FixedSizeList query vector must contain exactly 1 vector, got {}",
+                    fsl.len()
+                ),
+            });
+        }
+        let values = fsl.value(0);
         if values.null_count() > 0 {
             return Err(Error::InvalidInput {
                 message: "query vector must not contain null values".to_string(),
@@ -7288,6 +7296,23 @@ mod tests {
         let err = array_to_f32_vec(&fsl_with_null)
             .expect_err("expected null FixedSizeListArray element to fail");
         assert!(matches!(err, Error::InvalidInput { ref message } if message.contains("null")));
+
+        // Sliced FixedSizeListArray must read only its sliced row (ignoring earlier rows/nulls).
+        let multi_row_fsl = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            vec![
+                Some(vec![Some(1.0_f32), None]),
+                Some(vec![Some(3.0_f32), Some(4.0_f32)]),
+            ],
+            2,
+        );
+        let sliced: Arc<dyn arrow_array::Array> = Arc::new(multi_row_fsl.slice(1, 1));
+        assert!(is_namespace_pushdown_query_vector(&sliced));
+        assert_eq!(array_to_f32_vec(&sliced).unwrap(), vec![3.0_f32, 4.0_f32]);
+
+        let multi_row_arc: Arc<dyn arrow_array::Array> = Arc::new(multi_row_fsl);
+        let err = array_to_f32_vec(&multi_row_arc)
+            .expect_err("expected multi-row FixedSizeListArray to fail");
+        assert!(matches!(err, Error::InvalidInput { .. }));
     }
 
     #[derive(Debug)]
