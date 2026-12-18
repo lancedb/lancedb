@@ -197,7 +197,11 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
         embedding: Any, idx: int, expected_dims: Optional[int]
     ) -> int:
         if isinstance(embedding, np.ndarray):
-            if embedding.ndim != 1 or embedding.dtype.kind not in ("i", "u", "f"):
+            if (
+                embedding.ndim != 1
+                or embedding.dtype.kind not in ("i", "u", "f")
+                or not np.isfinite(embedding).all()
+            ):
                 raise ValueError(f"OCI returned invalid embedding at index {idx}")
             dims = int(embedding.shape[0])
         elif isinstance(embedding, Sequence) and not isinstance(
@@ -206,6 +210,7 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
             if not all(
                 not isinstance(value, (bool, np.bool_, np.timedelta64))
                 and isinstance(value, (Real, np.integer, np.floating))
+                and -np.inf < value < np.inf
                 for value in embedding
             ):
                 raise ValueError(f"OCI returned invalid embedding at index {idx}")
