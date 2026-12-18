@@ -10,6 +10,7 @@ import {
   Field,
   Int32,
   Int64,
+  List,
   Map_,
   Schema,
   Struct,
@@ -70,7 +71,7 @@ describe("cross-realm Date and Map support", () => {
         new Map_(
           new Field(
             "entries",
-            new Struct([
+            new Struct<{ key: Utf8; value: Int32 }>([
               new Field("key", new Utf8(), false),
               new Field("value", new Int32(), true),
             ]),
@@ -96,7 +97,7 @@ describe("cross-realm Date and Map support", () => {
         new Map_(
           new Field(
             "entries",
-            new Struct([
+            new Struct<{ key: Utf8; value: Int64 }>([
               new Field("key", new Utf8(), false),
               new Field("value", new Int64(), true),
             ]),
@@ -143,5 +144,60 @@ describe("cross-realm Date and Map support", () => {
       { id: 1, value: 99 },
       { id: 2, value: 25 },
     ]);
+  });
+
+  it("preserves cross-realm Map values used for Struct columns, including inside lists and maps", async () => {
+    const structType = new Struct<{ name: Utf8 }>([
+      new Field("name", new Utf8(), true),
+    ]);
+    const listStructSchema = new Schema([
+      new Field("item", structType, true),
+      new Field("items", new List(new Field("item", structType, true)), true),
+      new Field(
+        "byKey",
+        new Map_(
+          new Field(
+            "entries",
+            new Struct<{ key: Utf8; value: typeof structType }>([
+              new Field("key", new Utf8(), false),
+              new Field("value", structType, true),
+            ]),
+            false,
+          ),
+        ),
+        true,
+      ),
+    ]);
+
+    const topStruct = vm.runInNewContext(
+      "new Map([['name', 'top-level']])",
+    ) as Map<string, string>;
+    const listStruct = vm.runInNewContext(
+      "new Map([['name', 'preserve-me']])",
+    ) as Map<string, string>;
+    const mapOfStruct = vm.runInNewContext(
+      "new Map([['k', new Map([['name', 'nested-in-map']])]])",
+    ) as Map<string, Map<string, string>>;
+
+    const tableData = makeArrowTable(
+      [{ item: topStruct, items: [listStruct], byKey: mapOfStruct }],
+      { schema: listStructSchema },
+    );
+    const rows = tableData.toArray();
+    expect(rows[0].item.name).toBe("top-level");
+    expect(rows[0].items.get(0).name).toBe("preserve-me");
+    expect(rows[0].byKey.k.name).toBe("nested-in-map");
+
+    // End-to-end persistence check via createTable + query
+    const db = await connect(tmpDir);
+    const persisted = await db.createTable(
+      "struct_maps",
+      [{ item: topStruct, items: [listStruct], byKey: mapOfStruct }],
+      { schema: listStructSchema },
+    );
+    const fetched = await persisted.query().toArray();
+    expect(fetched[0].item.name).toBe("top-level");
+    expect(fetched[0].items.get(0).name).toBe("preserve-me");
+    expect(fetched[0].byKey.k.name).toBe("nested-in-map");
   });
 });

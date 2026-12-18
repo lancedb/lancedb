@@ -670,8 +670,8 @@ function checkFixedSizeBinaryWidths(
     for (const [index, child] of type.children.entries()) {
       const field = Array.isArray(value)
         ? value[index]
-        : value.constructor === Map
-          ? (value as Map<string, unknown>).get(child.name)
+        : isPlainMap(value)
+          ? value.get(child.name)
           : (value as Record<string, unknown>)[child.name];
       checkFixedSizeBinaryWidths(field, child.type, column, row);
     }
@@ -766,8 +766,8 @@ function checkListAndBoolValues(
       if (!holdsCheckedValues(child.type)) continue;
       const field = Array.isArray(value)
         ? value[index]
-        : value.constructor === Map
-          ? (value as Map<string, unknown>).get(child.name)
+        : isPlainMap(value)
+          ? value.get(child.name)
           : (value as Record<string, unknown>)[child.name];
       checkListAndBoolValues(field, child.type, column, row);
     }
@@ -1310,6 +1310,18 @@ export async function resolveBlobInputs(
   });
 }
 
+function isPlainMap(value: unknown): value is Map<unknown, unknown> {
+  if (!utilTypes.isMap(value)) {
+    return false;
+  }
+  if (value instanceof Map) {
+    return value.constructor === Map;
+  }
+  const proto = Object.getPrototypeOf(value);
+  const rootProto = proto === null ? null : Object.getPrototypeOf(proto);
+  return rootProto !== null && Object.getPrototypeOf(rootProto) === null;
+}
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return (
     typeof value === "object" &&
@@ -1343,7 +1355,13 @@ function valueAtPath(datum: Record<string, unknown>, path: string[]): unknown {
     if (current == null) {
       return null;
     }
-    if (isObject(current) && hasField(current, key)) {
+    if (isPlainMap(current)) {
+      if (current.has(key)) {
+        current = current.get(key);
+      } else {
+        return undefined;
+      }
+    } else if (isObject(current) && hasField(current, key)) {
       current = current[key];
     } else {
       return undefined;
@@ -1803,11 +1821,22 @@ function numberConverter(
       name: child.name,
       convert: numberConverter(child.type),
     }));
-    if (children.every(({ convert }) => convert === undefined)) {
-      return undefined;
-    }
+    const hasChildConverter = children.some(
+      ({ convert }) => convert !== undefined,
+    );
     return (value) => {
-      if (!isObject(value)) {
+      if (isPlainMap(value)) {
+        if (!hasChildConverter && value instanceof Map) {
+          return value;
+        }
+        return new Map(
+          children.map(({ name, convert }) => [
+            name,
+            convert === undefined ? value.get(name) : convert(value.get(name)),
+          ]),
+        );
+      }
+      if (!hasChildConverter || !isObject(value)) {
         return value;
       }
       // Read every field by name, like Arrow's builder.  Copying the object
