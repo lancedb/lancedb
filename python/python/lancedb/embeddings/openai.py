@@ -10,7 +10,7 @@ from pydantic import Field, field_validator
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
-from .utils import MissingApiKeyError
+from .utils import MissingApiKeyError, MissingEmbeddingConfigError
 
 if TYPE_CHECKING:
     import numpy as np
@@ -222,7 +222,10 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
                 kwargs["azure_endpoint"] = self.azure_endpoint.rstrip("/")
             if self.api_version is not None:
                 kwargs["api_version"] = self.api_version
-            return openai.AzureOpenAI(**kwargs)
+            try:
+                return openai.AzureOpenAI(**kwargs)
+            except (openai.OpenAIError, ValueError) as exc:
+                raise MissingEmbeddingConfigError(str(exc)) from exc
 
         try:
             return openai.OpenAI(**kwargs)
