@@ -207,9 +207,12 @@ refresh reference for view refresh options.
 ## Resume a failed refresh job {#resume-refresh}
 
 On a preemptible pool, LanceDB Enterprise can replace a worker or start
-another attempt automatically. [Check the job list](/basics/jobs#managing)
-for the latest attempt of your refresh. If automatic recovery is pending
-or an attempt is queued or running, monitor it instead of submitting another job.
+another attempt automatically. Use the [job handle](/basics/jobs#snapshots)
+returned by the refresh to check its latest attempt. In Python, call
+`job.status()` and then read `job.job_id()` for the attempt ID on deployments
+that report it. `job.id()` can still identify the original operation.
+If automatic recovery is pending or an attempt is queued or running,
+monitor it instead of submitting another job.
 
 LanceDB can reuse confirmed outputs for unchanged inputs. Saved results
 may still be waiting for [publication](/feature-engineering/refresh-column#publication),
