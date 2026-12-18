@@ -287,14 +287,15 @@ pub(crate) fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
         return true;
     }
 
-    // The namespace QueryTable request cannot represent approx_mode, search_effort,
-    // query_parallelism, use_rte, order_by, scan_in_order, use_scalar_index or
-    // row addresses.
+    // The namespace QueryTable request cannot represent Substrait filters,
+    // approx_mode, search_effort, query_parallelism, use_rte, order_by,
+    // scan_in_order, use_scalar_index or row addresses.
     // RTE read routing lives only in `create_plan`, so a pushed-down query would
     // return stale base-only data.
     // Dropping order_by changes the top-K rows, and dropping scan_in_order loses
     // the guarantee of manifest order.
-    if subquery_filter::predicate(query.base().filter.as_ref()).is_some()
+    if matches!(base.filter, Some(QueryFilter::Substrait(_)))
+        || subquery_filter::predicate(query.base().filter.as_ref()).is_some()
         || query.requests_row_address()
         || query.base().disable_namespace_pushdown
         || query.base().reranker.is_some()
@@ -3603,6 +3604,24 @@ mod tests {
             .map(|f| f.name().as_str())
             .collect();
         assert_eq!(plain_expr_actual_names, plain_expr_expected_names);
+
+        // Substrait filters are unsupported by QueryTable and must fall back locally.
+        let substrait_plain = AnyQuery::Query(QueryRequest {
+            filter: Some(QueryFilter::Substrait(vec![1, 2, 3].into())),
+            limit: Some(2),
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&substrait_plain));
+
+        let substrait_vector = AnyQuery::VectorQuery(VectorQueryRequest {
+            base: QueryRequest {
+                filter: Some(QueryFilter::Substrait(vec![1, 2, 3].into())),
+                limit: Some(2),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&substrait_vector));
 
         // fast_search metric mismatch preserves Embedded error diagnostic (#5169)
         emb_tbl
