@@ -2557,6 +2557,13 @@ def test_remote_create_index_async_returns_job():
             "error_policy": "skip",
         },
         {"retry_policy": {"max_attempts": 1}, "error_policy": "fail"},
+        {"error_classification": {}},
+        {
+            "error_classification": {
+                "non_retryable": [{"exception_type": "builtins.ValueError"}]
+            },
+            "error_policy": "skip",
+        },
         {
             "where": "id % 2 = 0",
             "error_policy": "skip",
@@ -2602,6 +2609,12 @@ async def test_remote_refresh_async_returns_typed_terminal_result(
                 expected["retry_policy"] = lancedb.FunctionRetryPolicy.model_validate(
                     refresh_kwargs["retry_policy"]
                 ).model_dump(mode="json")
+            if "error_classification" in refresh_kwargs:
+                expected["error_classification"] = {
+                    "retryable": [],
+                    "non_retryable": [],
+                    **refresh_kwargs["error_classification"],
+                }
             if refresh_kwargs.get("error_policy") is not None:
                 expected["error_policy"] = refresh_kwargs["error_policy"]
             for key in (

@@ -303,6 +303,43 @@ class FunctionRetryPolicy(_RemoteValue):
         return self
 
 
+class FunctionErrorRule(_RemoteValue):
+    """Match a qualified exception class, a literal message substring, or both."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    exception_type: Optional[str] = None
+    message_contains: Optional[str] = None
+
+
+class FunctionErrorClassification(_RemoteValue):
+    """Select the errors eligible for platform-managed Function retries.
+
+    Rules within a list are alternatives. The selectors in a rule must match
+    the same exception. A non-retryable match in the selected exception chain
+    wins. Omitting all rules selects the platform transient preset. A terminal
+    error follows the refresh error policy and counts as a failed row under
+    ``skip``. Only apply retries to Functions whose partial work is safe to repeat.
+
+    >>> rules = FunctionErrorClassification(
+    ...     retryable=[FunctionErrorRule(message_contains="temporarily rate limited")],
+    ...     non_retryable=[FunctionErrorRule(exception_type="provider.InvalidKey")],
+    ... )
+    >>> rules.non_retryable[0].exception_type
+    'provider.InvalidKey'
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    retryable: tuple[FunctionErrorRule, ...] = ()
+    non_retryable: tuple[FunctionErrorRule, ...] = ()
+
+    @model_validator(mode="after")
+    def _validate_classification(self):
+        from ._lancedb import validate_function_error_classification
+
+        validate_function_error_classification(self.model_dump_json(exclude_none=True))
+        return self
+
+
 class FunctionArtifact(_RemoteValue):
     """Content-addressed Python artifact identity."""
 
@@ -1077,6 +1114,7 @@ class FunctionRegistrationRequest(_RemoteValue):
     total_gpu_count: Optional[_UInt32] = None
     row_timeout_seconds: Optional[float] = None
     retry_policy: Optional[FunctionRetryPolicy] = None
+    error_classification: Optional[FunctionErrorClassification] = None
     result_stability: Optional[_FunctionResultStability] = None
     secret_bindings: tuple[SecretBinding, ...] = ()
     storage_integration: Optional[str] = None
@@ -1084,6 +1122,14 @@ class FunctionRegistrationRequest(_RemoteValue):
     storage_integration_kms_key_arn: Optional[str] = None
     models: tuple[HuggingFaceModel, ...] = ()
     refresh_lock: bool = False
+
+    @model_validator(mode="after")
+    def _validate_retry_mode(self):
+        if self.retry_policy is not None and self.error_classification is not None:
+            raise ValueError(
+                "error_classification and retry_policy cannot be used together"
+            )
+        return self
 
     @field_validator("batch_size", mode="before")
     @classmethod
@@ -3743,6 +3789,7 @@ class _FunctionOptions(TypedDict, total=False):
     max_concurrency: Optional[int]
     row_timeout_seconds: Optional[float]
     retry_policy: Optional[FunctionRetryPolicy]
+    error_classification: Optional[FunctionErrorClassification]
     result_stability: _FunctionResultStability
     gpu: Optional[bool]
     gpu_class: Optional[str]
@@ -3933,6 +3980,7 @@ class FunctionDefinition:
         max_concurrency: Optional[int] = None,
         row_timeout_seconds: Optional[float] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
+        error_classification: Optional[FunctionErrorClassification] = None,
         result_stability: Optional[_FunctionResultStability] = None,
         gpu: Optional[bool] = None,
         gpu_class: Optional[str] = None,
@@ -4154,6 +4202,7 @@ class FunctionDefinition:
             total_gpu_count=total_gpu_count,
             row_timeout_seconds=row_timeout_seconds,
             retry_policy=retry_policy,
+            error_classification=error_classification,
             result_stability=result_stability,
             models=tuple(models),
         )
@@ -4383,6 +4432,7 @@ def function(
     max_concurrency: Optional[int] = None,
     row_timeout_seconds: Optional[float] = None,
     retry_policy: Optional[FunctionRetryPolicy] = None,
+    error_classification: Optional[FunctionErrorClassification] = None,
     result_stability: _FunctionResultStability = cast(
         _FunctionResultStability, _UNSET_RESULT_STABILITY
     ),
@@ -4626,6 +4676,10 @@ def function(
         Enterprise builds that require an explicit GPU deadline reject a
         refresh when neither the definition nor the refresh request sets one;
         a refresh value overrides the definition.
+    error_classification : FunctionErrorClassification, optional
+        Version default for retryable and non-retryable errors in LanceDB
+        Enterprise. The platform manages retry attempts and backoff.
+        Mutually exclusive with `retry_policy`.
     retry_policy : FunctionRetryPolicy, optional
         Retry selected failed calls inside the Function, with bounded attempts
         and backoff. A refresh may override this default. Retrying a partial
@@ -4808,6 +4862,7 @@ def function(
             max_concurrency=max_concurrency,
             row_timeout_seconds=row_timeout_seconds,
             retry_policy=retry_policy,
+            error_classification=error_classification,
             result_stability=declared_stability,
             gpu=gpu,
             gpu_class=gpu_class,
@@ -4846,6 +4901,8 @@ __all__ = [
     "FunctionParameter",
     "FunctionRegistrationRequest",
     "FunctionRetryPolicy",
+    "FunctionErrorClassification",
+    "FunctionErrorRule",
     "FunctionResultField",
     "FixedInitialization",
     "FunctionSignature",

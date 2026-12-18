@@ -94,6 +94,12 @@ class InvocationFailure(Exception):
         self.attempts = attempts
 
 
+class _PartialVectorizedOutput(Exception):
+    def __init__(self, error, rows):
+        self.error = error
+        self.markers = tuple(row for row in rows if isinstance(row, Exception))
+
+
 class _OomSubBatchError(Exception):
     """Release the failed sub-batch frame before a runtime attempts recovery."""
 
@@ -105,6 +111,8 @@ class _OomSubBatchError(Exception):
 MAX_RETRY_ATTEMPTS = 100
 MAX_RETRY_BACKOFF_SECONDS = 3600
 MAX_RETRY_EXCEPTION_CHAIN = 8
+MAX_CLASSIFICATION_RULES = 64
+MAX_CLASSIFICATION_SELECTOR_BYTES = 512
 
 
 def _retry_after_seconds(error):
@@ -272,7 +280,10 @@ class RetryPolicy:
         return bool(
             types.intersection(self.exception_types)
             or codes.intersection(self.error_codes)
-            or (self.pattern and self.pattern.search(_format_exception(error)))
+            or (
+                self.pattern
+                and self.pattern.search(_format_exception(error, limit=None))
+            )
             or (
                 self.transient
                 and (
@@ -326,6 +337,107 @@ class RetryPolicy:
         return None
 
 
+def _classification_chain(error):
+    seen = set()
+    while (
+        isinstance(error, BaseException)
+        and id(error) not in seen
+        and len(seen) < MAX_RETRY_EXCEPTION_CHAIN
+    ):
+        seen.add(id(error))
+        if isinstance(error, InvocationFailure):
+            error = error.error
+            continue
+        yield error
+        cause = BaseException.__cause__.__get__(error)
+        if cause is None and not BaseException.__suppress_context__.__get__(error):
+            cause = BaseException.__context__.__get__(error)
+        error = cause
+
+
+class ManagedRetryPolicy(RetryPolicy):
+    """Platform retry preset with caller-specified eligibility rules."""
+
+    def __init__(self, classification):
+        super().__init__({"transient": True})
+        if not isinstance(classification, dict) or classification.keys() - {
+            "retryable",
+            "non_retryable",
+        }:
+            raise InitializationError("invalid error_classification object")
+        self.retryable = self._rules(classification.get("retryable", []))
+        self.non_retryable = self._rules(classification.get("non_retryable", []))
+        if len(self.retryable) + len(self.non_retryable) > MAX_CLASSIFICATION_RULES:
+            raise InitializationError("error_classification supports at most 64 rules")
+
+    @staticmethod
+    def _rules(rules):
+        if not isinstance(rules, list) or len(rules) > MAX_CLASSIFICATION_RULES:
+            raise InitializationError("invalid error_classification rule list")
+        compiled = []
+        for rule in rules:
+            if not isinstance(rule, dict) or rule.keys() - {
+                "exception_type",
+                "message_contains",
+            }:
+                raise InitializationError("invalid error_classification rule")
+            name, text = rule.get("exception_type"), rule.get("message_contains")
+            selectors = tuple(s for s in (name, text) if s is not None)
+            if not selectors or any(
+                not isinstance(s, str)
+                or not 1 <= len(s.encode("utf-8")) <= MAX_CLASSIFICATION_SELECTOR_BYTES
+                for s in selectors
+            ):
+                raise InitializationError("invalid error_classification selector")
+            if name is not None:
+                module, _, cls = name.rpartition(".")
+                if not module or not cls:
+                    raise InitializationError(
+                        "error_classification requires a qualified class name"
+                    )
+            compiled.append((name, text))
+        return compiled
+
+    def matches(self, error):
+        retryable = False
+        chain = tuple(_classification_chain(error))
+        match_message = any(
+            text is not None for _, text in self.non_retryable + self.retryable
+        )
+        for item in chain:
+            try:
+                names = {
+                    f"{cls.__module__}.{cls.__qualname__}" for cls in type(item).__mro__
+                }
+            except Exception:
+                names = set()
+            message = None
+            if match_message:
+                try:
+                    message = str(item)
+                except Exception:
+                    pass
+
+            def matches_rule(rule):
+                name, text = rule
+                return (name is None or name in names) and (
+                    text is None or (message is not None and text in message)
+                )
+
+            if any(map(matches_rule, self.non_retryable)):
+                return False
+            retryable |= any(map(matches_rule, self.retryable))
+        if retryable:
+            return True
+        for item in chain:
+            try:
+                if self._matches_one(item):
+                    return True
+            except Exception:
+                continue
+        return False
+
+
 class InfrastructureError(ExecutionError):
     """An owned execution service failed independently of the Function input."""
 
@@ -363,14 +475,13 @@ def _reraise_control(exc):
 MAX_TRACEBACK_CHARS = 4096
 
 
-def _format_exception(exc):
+def _format_exception(exc, *, limit=MAX_TRACEBACK_CHARS):
     if isinstance(exc, InvocationFailure):
         exc = exc.error
     try:
         # Python permits lone surrogates; Arrow and Rust diagnostic strings do not.
-        return f"{type(exc).__name__}: {exc}".encode(
-            "utf-8", "backslashreplace"
-        ).decode("utf-8")
+        message = f"{type(exc).__name__}: {exc}"[:limit]
+        return message.encode("utf-8", "backslashreplace").decode("utf-8")[:limit]
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException:
@@ -397,7 +508,11 @@ def _format_traceback(exc):
 
 
 def _unwrapped_marker_error(error):
-    while isinstance(error, InvocationFailure) and isinstance(error.error, Exception):
+    for _ in range(MAX_RETRY_EXCEPTION_CHAIN):
+        if not isinstance(error, InvocationFailure) or not isinstance(
+            error.error, Exception
+        ):
+            break
         error = error.error
     return error
 
@@ -1027,7 +1142,7 @@ def _normalize_arrow_output(array, field):
     return array.cast(field.type)
 
 
-def _materialize_output(values):
+def _materialize_output(values, *, stop_on_partial_error=False):
     if _is_torch_tensor(values):
         return values
     if _is_numpy_ndarray(values) and values.ndim >= 1 and values.dtype.kind != "O":
@@ -1046,6 +1161,15 @@ def _materialize_output(values):
             tuple,
         ),
     ):
+        if stop_on_partial_error:
+            rows = []
+            try:
+                rows.extend(values)
+            except Exception as error:
+                if rows:
+                    raise _PartialVectorizedOutput(error, rows) from error
+                raise
+            return rows
         return list(values)
     return values
 
@@ -1170,6 +1294,7 @@ class Udf:
         execution_mode=MODE_AUTO,
         retry_policy=None,
         *,
+        error_classification=None,
         initialization=None,
         side_effects="none",
         call_limit=DEFAULT_ASYNC_CALL_LIMIT,
@@ -1177,7 +1302,18 @@ class Udf:
         self.side_effects = side_effects
         self._oom_batch_cap: int | None = None
         self.retry_policy = retry_policy
-        if retry_policy is not None and not isinstance(retry_policy, RetryPolicy):
+        if error_classification is not None:
+            if retry_policy is not None:
+                raise InitializationError(
+                    "error_classification and retry_policy cannot be used together"
+                )
+            if side_effects != "none":
+                raise InitializationError(
+                    "error_classification requires a Function "
+                    "without external side effects"
+                )
+            self.retry_policy = ManagedRetryPolicy(error_classification)
+        elif retry_policy is not None and not isinstance(retry_policy, RetryPolicy):
             self.retry_policy = RetryPolicy(retry_policy)
         self._replay_stats = None
         self.cancelled = lambda: False
@@ -1534,7 +1670,7 @@ class Udf:
                     exc.row = row
                     raise
                 except BaseException as exc:
-                    self._reraise_control(exc)
+                    self._raise_retry_control(exc)
                     raise ExecutionError(
                         _format_exception(exc),
                         row=row,
@@ -1580,7 +1716,7 @@ class Udf:
         try:
             values, attempts = self._invoke_vectorized(batch)
         except BaseException as exc:
-            self._reraise_control(exc)
+            self._raise_retry_control(exc)
             raise ExecutionError(
                 _format_exception(exc), attempts=getattr(exc, "attempts", 1)
             ) from exc
@@ -1619,7 +1755,7 @@ class Udf:
                 values = list(values)
         except BaseException as exc:
             values = None
-            self._reraise_control(exc)
+            self._raise_retry_control(exc)
             if self._is_oom(exc):
                 raise _OomSubBatchError(exc) from None
             if isinstance(exc, InvalidOutputError):
@@ -1909,7 +2045,7 @@ class Udf:
             try:
                 values, attempts = self._invoke_vectorized(piece)
             except BaseException as exc:
-                self._reraise_control(exc)
+                self._raise_retry_control(exc)
                 if isinstance(exc, InvocationFailure) and self.retry_policy is not None:
                     # The policy bounds the original invocation, not every node
                     # of a new bisection tree after that budget is exhausted.
@@ -1996,7 +2132,7 @@ class Udf:
                 raise value
             # A returned control exception retains the same propagation
             # semantics as one raised directly by the callable.
-            self._reraise_control(value)
+            self._raise_retry_control(value)
             clean = list(values) if clean is None else clean
             clean[row] = None
             markers[row] = value
@@ -2171,8 +2307,11 @@ class Udf:
                 raise InvocationCancelled("Function invocation cancelled")
             try:
                 values = self._attempt(admitted_call)
+            except _PartialVectorizedOutput as failure:
+                self._raise_retry_control(failure.error)
+                return None, attempts, failure.error
             except BaseException as exc:
-                self._reraise_control(exc)
+                self._raise_retry_control(exc)
                 error = _unwrapped_marker_error(exc)
                 continue
             values = self._materialize_batch_output(values)
@@ -2284,7 +2423,7 @@ class Udf:
                 field = self.output_schema.field(0)
                 _python_value_to_array(value, field, f"{field.name}[{row}]")
         except BaseException as error:
-            self._reraise_control(error)
+            self._raise_retry_control(error)
             if isinstance(error, InvocationFailure):
                 attempts = error.attempts
             if skip:
@@ -2332,7 +2471,7 @@ class Udf:
                 try:
                     return await self._apply_attempt_async(args), attempt
                 except Exception as error:
-                    self._reraise_control(error)
+                    self._raise_retry_control(error)
                     if policy is not None:
                         if attempt == maximum or not self._retry_matches(error):
                             raise InvocationFailure(error, attempt) from error
@@ -2375,7 +2514,7 @@ class Udf:
                         )
                         value = self._prepare_blob_value(value)
                 except BaseException as exc:
-                    self._reraise_control(exc)
+                    self._raise_retry_control(exc)
                     value = None
                     attempts = exc.attempts if isinstance(exc, InvocationFailure) else 1
                     errors.append(
@@ -2548,8 +2687,12 @@ class Udf:
 
     def _invoke_vectorized_once(self, batch):
         if self.mode == MODE_RECORD_BATCH:
-            return self.call(batch)
-        return self.call(*(batch.column(name) for name in self.params))
+            values = self.call(batch)
+        else:
+            values = self.call(*(batch.column(name) for name in self.params))
+        if isinstance(self.retry_policy, ManagedRetryPolicy):
+            return _materialize_output(values, stop_on_partial_error=True)
+        return values
 
     def _invoke(self, call, legacy_retry=True, retry_rows=1, *, skip_oom_retry=False):
         attempts = 0
@@ -2590,8 +2733,14 @@ class Udf:
                 raise InvocationCancelled("Function invocation cancelled")
             try:
                 return call()
+            except _PartialVectorizedOutput as failure:
+                error = failure.error
+                self._raise_retry_control(error)
+                if not should_retry(error):
+                    raise error from None
+                raise InvocationFailure(error, attempt) from error
             except Exception as error:
-                self._reraise_control(error)
+                self._raise_retry_control(error)
                 if not should_retry(error):
                     raise
                 if attempt == policy.max_attempts or not self._retry_matches(error):
@@ -2599,7 +2748,19 @@ class Udf:
                 policy.wait_before_retry(attempt, error, self.cancelled)
 
     def _retry_matches(self, error):
-        return not self._is_runtime_timeout(error) and self.retry_policy.matches(error)
+        if self._is_runtime_timeout(error) or (
+            isinstance(self.retry_policy, ManagedRetryPolicy) and self._is_oom(error)
+        ):
+            return False
+        return self.retry_policy.matches(error)
+
+    def _raise_retry_control(self, error):
+        self._reraise_control(error)
+        if isinstance(self.retry_policy, ManagedRetryPolicy):
+            for cause in _classification_chain(error):
+                self._reraise_control(cause)
+                if isinstance(cause, MemoryError):
+                    raise cause
 
     @staticmethod
     def _is_runtime_timeout(error):
@@ -2744,6 +2905,8 @@ class Udf:
 class SourceFunction:
     """The callable lifecycle used by a packaged Function."""
 
+    ERROR_CLASSIFICATION_VERSION = 1
+
     def __init__(
         self,
         entry,
@@ -2754,6 +2917,7 @@ class SourceFunction:
         error_policy,
         execution_mode=MODE_AUTO,
         retry_policy=None,
+        error_classification=None,
         side_effects="none",
         call_limit=DEFAULT_ASYNC_CALL_LIMIT,
         adapter=Udf,
@@ -2782,6 +2946,11 @@ class SourceFunction:
             raise InitializationError(
                 "a function entrypoint takes no initialization values"
             )
+        classification = (
+            {"error_classification": error_classification}
+            if error_classification is not None
+            else {}
+        )
         self.function = adapter(
             entry,
             input_schema,
@@ -2791,6 +2960,7 @@ class SourceFunction:
             initialization=values,
             side_effects=side_effects,
             call_limit=call_limit,
+            **classification,
         )
 
     def apply(self, batch, *, async_call_limit=None):

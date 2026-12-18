@@ -592,6 +592,24 @@ pub trait Database:
         }
         self.create_function_async(request, namespace_path).await
     }
+    /// Submit a Function creation job with optional version settings.
+    async fn create_function_async_with_options(
+        &self,
+        request: crate::function::FunctionRegistrationRequest,
+        namespace_path: &[String],
+        options: crate::function::FunctionRegistrationOptions,
+    ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
+        if options.error_classification.is_some() {
+            return function_catalog_not_supported();
+        }
+        self.create_function_async_with_result_stability(
+            request,
+            namespace_path,
+            options.result_stability,
+        )
+        .await
+    }
+
     /// List the operator-configured GPU classes available to Function workers.
     async fn list_gpu_classes(&self) -> Result<Vec<GpuClass>> {
         gpu_class_catalog_not_supported()

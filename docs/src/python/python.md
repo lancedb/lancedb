@@ -824,6 +824,8 @@ initialization after the Function version has been published.
 ::: lancedb.functions.FunctionRegistrationRequest
 
 ::: lancedb.functions.FunctionRetryPolicy
+::: lancedb.functions.FunctionErrorClassification
+::: lancedb.functions.FunctionErrorRule
 
 ::: lancedb.functions.FunctionArtifactRequest
 

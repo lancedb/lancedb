@@ -8,6 +8,7 @@ import pytest
 
 from lancedb._function_adapter import (
     ExecutionError,
+    InfrastructureError,
     MODE_ARROW_ARRAYS,
     MODE_RECORD_BATCH,
     InvalidOutputError,
@@ -158,3 +159,117 @@ def test_batch_generator_is_not_a_table(mode):
     assert not udf.is_table
     assert udf.apply(_batch(1, 2)).column(0).to_pylist() == [2, 4]
     assert udf.apply_skipping(_batch(3))[0].column(0).to_pylist() == [6]
+
+
+def test_classification_vetoes_outer_retry_match_without_replaying_lazy_output():
+    calls = []
+
+    def generate(count):
+        calls.append(len(count))
+        yield 1
+        try:
+            raise ValueError("quota exhausted")
+        except ValueError as cause:
+            raise RuntimeError("provider unavailable") from cause
+
+    output = pa.schema([pa.field("result", pa.int64(), nullable=False)])
+    options = {
+        "retryable": [{"message_contains": "provider unavailable"}],
+        "non_retryable": [
+            {"exception_type": "builtins.ValueError", "message_contains": "quota"}
+        ],
+    }
+    udf = Udf(generate, _INPUT, output, MODE_ARROW_ARRAYS, error_classification=options)
+    result, errors = udf.apply_skipping(_batch(1, 2))
+
+    assert calls == [2]
+    assert result.column(0).to_pylist() == [None, None]
+    assert [error[0] for error in errors] == [0, 1]
+    assert [error[3] for error in errors] == [1, 1]
+    assert "provider unavailable" in errors[0][1]
+    assert "quota exhausted" in errors[0][2]
+
+
+def test_classification_preserves_successful_rows_and_shared_marker_budget(monkeypatch):
+    calls = []
+
+    def apply(count):
+        rows = count.to_pylist()
+        calls.append(rows)
+        if len(calls) == 1:
+            raise RuntimeError("busy upstream")
+        if len(rows) > 1:
+            return [rows[0], RuntimeError("busy upstream"), ValueError("invalid")]
+        return [RuntimeError("busy upstream")]
+
+    monkeypatch.setattr("lancedb._function_adapter.random.uniform", lambda *_: 0)
+    output = pa.schema([pa.field("result", pa.int64(), nullable=False)])
+    udf = Udf(
+        apply,
+        _INPUT,
+        output,
+        MODE_ARROW_ARRAYS,
+        error_classification={
+            "retryable": [{"message_contains": "busy upstream"}],
+            "non_retryable": [{"exception_type": "builtins.ValueError"}],
+        },
+    )
+    result, errors = udf.apply_skipping(_batch(1, 2, 3))
+
+    assert calls == [[1, 2, 3], [1, 2, 3], [2]]
+    assert result.column(0).to_pylist() == [1, None, None]
+    assert [(error[0], error[3]) for error in errors] == [(1, 3), (2, 2)]
+
+
+@pytest.mark.parametrize("error_type", [InfrastructureError, MemoryError])
+def test_classification_cannot_turn_wrapped_infrastructure_failure_into_a_row_error(
+    error_type,
+):
+    def apply(count):
+        try:
+            raise error_type("worker resource unavailable")
+        except error_type as cause:
+            raise RuntimeError("busy upstream") from cause
+
+    output = pa.schema([pa.field("result", pa.int64(), nullable=False)])
+    udf = Udf(
+        apply,
+        _INPUT,
+        output,
+        MODE_ARROW_ARRAYS,
+        error_classification={"non_retryable": [{"message_contains": "busy upstream"}]},
+    )
+    with pytest.raises(error_type, match="worker resource unavailable"):
+        udf.apply_skipping(_batch(1, 2))
+
+
+def test_async_classification_matches_subclasses_and_respects_suppressed_context(
+    monkeypatch,
+):
+    class TemporaryError(LookupError):
+        pass
+
+    calls = []
+
+    async def apply(count):
+        calls.append(count)
+        if len(calls) == 1:
+            try:
+                raise ValueError("secret quota")
+            except ValueError:
+                raise TemporaryError("temporary") from None
+        return count * 2
+
+    monkeypatch.setattr("lancedb._function_adapter.random.uniform", lambda *_: 0)
+    output = pa.schema([pa.field("result", pa.int64(), nullable=False)])
+    udf = Udf(
+        apply,
+        _INPUT,
+        output,
+        error_classification={
+            "retryable": [{"exception_type": "builtins.LookupError"}],
+            "non_retryable": [{"message_contains": "secret quota"}],
+        },
+    )
+    assert udf.apply(_batch(2)).column(0).to_pylist() == [4]
+    assert calls == [2, 2]

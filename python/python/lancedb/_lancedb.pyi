@@ -976,6 +976,7 @@ class Table:
         gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[str] = None,
+        error_classification: Optional[str] = None,
         error_policy: Optional[str] = None,
         max_failed_fraction: Optional[float] = None,
         max_failed_rows: Optional[int] = None,
@@ -1007,6 +1008,7 @@ class Table:
         gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[str] = None,
+        error_classification: Optional[str] = None,
         error_policy: Optional[str] = None,
         max_failed_fraction: Optional[float] = None,
         max_failed_rows: Optional[int] = None,
@@ -1927,6 +1929,7 @@ class AuthzObject:
     def __repr__(self) -> str: ...
 
 def validate_function_retry_policy(json: str) -> None: ...
+def validate_function_error_classification(json: str) -> None: ...
 def _validate_conda_requirement(requirement: str) -> None: ...
 def shutdown_runtime(timeout_secs: float = 5.0) -> None: ...
 def _is_runtime_thread() -> bool: ...
