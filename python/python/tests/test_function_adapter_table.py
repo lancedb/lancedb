@@ -295,6 +295,72 @@ def test_classification_propagates_infrastructure_in_hidden_context(cause):
     assert calls == [2]
 
 
+def test_classified_async_timeout_can_retry(monkeypatch):
+    calls = []
+
+    async def apply(count):
+        calls.append(count)
+        if len(calls) == 1:
+            async with asyncio.timeout(0):
+                await asyncio.sleep(0)
+        return count
+
+    monkeypatch.setattr("lancedb._function_adapter.random.uniform", lambda *_: 0)
+    output = pa.schema([pa.field("result", pa.int64(), nullable=False)])
+    udf = Udf(apply, _INPUT, output, error_classification={})
+    result, errors = udf.apply_skipping(_batch(1))
+    assert result.column(0).to_pylist() == [1]
+    assert errors == []
+    assert calls == [1, 1]
+
+
+@pytest.mark.parametrize("control", [MemoryError, InfrastructureError])
+def test_classified_async_task_group_propagates_nested_infrastructure(control):
+    calls = []
+
+    async def apply(count):
+        calls.append(count)
+        if count == 1:
+
+            async def fail():
+                raise ExceptionGroup(
+                    "worker failures",
+                    [ValueError("invalid"), control("worker unavailable")],
+                )
+
+            async with asyncio.TaskGroup() as group:
+                group.create_task(fail())
+        return count
+
+    output = pa.schema([pa.field("result", pa.int64(), nullable=False)])
+    udf = Udf(apply, _INPUT, output, error_classification={})
+    with pytest.raises(control, match="worker unavailable"):
+        udf.apply_skipping(_batch(1, 2))
+    assert calls.count(1) == 1
+
+
+@pytest.mark.parametrize("mode", ["direct", "grouped", "wrapped"])
+def test_classified_async_propagates_genuine_cancellation(mode):
+    async def apply(count):
+        if mode == "grouped":
+            cancelled = asyncio.CancelledError()
+            timeout = TimeoutError()
+            timeout.__cause__ = cancelled
+            raise BaseExceptionGroup("cancelled", [timeout, cancelled])
+        asyncio.current_task().cancel()
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError as cancelled:
+            if mode == "wrapped":
+                raise TimeoutError from cancelled
+            raise
+
+    output = pa.schema([pa.field("result", pa.int64(), nullable=False)])
+    udf = Udf(apply, _INPUT, output, error_classification={})
+    with pytest.raises(InvocationCancelled, match="coroutine cancelled"):
+        udf.apply_skipping(_batch(1))
+
+
 @pytest.mark.parametrize("error_type", [InfrastructureError, MemoryError])
 def test_classification_cannot_turn_wrapped_infrastructure_failure_into_a_row_error(
     error_type,

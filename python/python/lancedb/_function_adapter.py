@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import contextvars
 import functools
 import inspect
@@ -32,6 +33,7 @@ TABLE_INPUT_ROW = "input_row"
 DEFAULT_TABLE_CHUNK_ROWS = 1024
 DEFAULT_TABLE_CHUNK_BYTES = 8 << 20
 _TABLE_END = object()
+_BASE_EXCEPTION_GROUP = getattr(builtins, "BaseExceptionGroup", ())
 MAX_ASYNC_CALL_LIMIT = 128
 CANCELLATION_POLL_SECONDS = 0.05
 EXECUTION_MODES = {
@@ -470,6 +472,14 @@ def _reraise_control(exc):
         ),
     ):
         raise exc
+
+
+def _async_cancellation_pending():
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        return False
+    return hasattr(task, "cancelling") and task.cancelling() > 0
 
 
 MAX_TRACEBACK_CHARS = 4096
@@ -2767,28 +2777,62 @@ class Udf:
             self._reraise_control(error)
             return
 
-        # Traceback display choices cannot hide runtime control errors.
-        pending = [error]
+        # Traceback display choices and exception groups cannot hide controls.
+        pending = [(error, False)]
         seen = set()
         while pending:
-            cause = pending.pop()
-            if not isinstance(cause, BaseException) or id(cause) in seen:
+            cause, timeout_context = pending.pop()
+            key = id(cause), timeout_context
+            if not isinstance(cause, BaseException) or key in seen:
                 continue
-            seen.add(id(cause))
-            self._reraise_control(cause)
+            seen.add(key)
+            if not (timeout_context and isinstance(cause, asyncio.CancelledError)):
+                self._reraise_control(cause)
             if isinstance(cause, MemoryError):
                 raise cause
+
+            explicit = BaseException.__cause__.__get__(cause)
+            context = BaseException.__context__.__get__(cause)
+            # asyncio raises TimeoutError from the cancellation it consumed.
+            # Only that edge and its duplicate context carry the translation.
+            consumes_cancel = isinstance(cause, TimeoutError) and isinstance(
+                explicit, asyncio.CancelledError
+            )
+            # The row watchdog can translate a timeout even if the user's
+            # cancellation cleanup raised an ordinary exception.
+            row_timeout = self._is_row_timeout_error(cause)
+            if (consumes_cancel or row_timeout) and _async_cancellation_pending():
+                consumes_cancel = False
+                row_timeout = False
+            timeout_context = timeout_context or row_timeout
             pending.extend(
                 (
-                    BaseException.__context__.__get__(cause),
-                    BaseException.__cause__.__get__(cause),
+                    (
+                        context,
+                        timeout_context or (consumes_cancel and context is explicit),
+                    ),
+                    (explicit, timeout_context or consumes_cancel),
                 )
             )
             if isinstance(cause, InvocationFailure):
-                pending.append(cause.error)
+                pending.append((cause.error, timeout_context))
+            if isinstance(cause, _BASE_EXCEPTION_GROUP):
+                members = _BASE_EXCEPTION_GROUP.exceptions.__get__(cause)
+                pending.extend(
+                    (
+                        member,
+                        timeout_context
+                        and not isinstance(member, asyncio.CancelledError),
+                    )
+                    for member in reversed(members)
+                )
 
     @staticmethod
     def _is_runtime_timeout(error):
+        return False
+
+    @staticmethod
+    def _is_row_timeout_error(error):
         return False
 
     @staticmethod
