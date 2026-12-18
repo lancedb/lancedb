@@ -20,7 +20,7 @@ import { getVariableRegistry } from "./registry";
 
 const MAX_RETRY_DELAY_MS = 60_000;
 
-async function retryWithExponentialBackoff<R>(
+export async function retryWithExponentialBackoff<R>(
   fn: () => Promise<R>,
   maxRetries: number,
   isRetryable: (error: unknown) => boolean,

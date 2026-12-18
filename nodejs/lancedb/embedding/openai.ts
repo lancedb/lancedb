@@ -9,6 +9,7 @@ import {
   batchTextsByTokenBudget,
   embedNonNullTexts,
   extractOrderedEmbeddings,
+  retryWithExponentialBackoff,
 } from "./embedding_function";
 import { registerBuiltIn } from "./registry";
 
@@ -85,10 +86,19 @@ export class OpenAIEmbeddingFunction extends EmbeddingFunction<
   }
 
   async computeSourceEmbeddings(data: string[]): Promise<number[][]> {
-    return embedNonNullTexts(data, (texts) => this.#embed(texts));
+    return embedNonNullTexts(data, (texts) => this.#embed(texts, 0));
   }
 
-  async #embed(data: string[]): Promise<number[][]> {
+  /** Retry failed OpenAI requests without resending completed batches. */
+  override async computeSourceEmbeddingsWithRetry(
+    data: string[],
+  ): Promise<number[][]> {
+    return embedNonNullTexts(data, (texts) =>
+      this.#embed(texts, this.maxRetries),
+    );
+  }
+
+  async #embed(data: string[], maxRetries: number): Promise<number[][]> {
     const embeddings: number[][] = [];
     for (const input of batchTextsByTokenBudget(
       data,
@@ -96,10 +106,11 @@ export class OpenAIEmbeddingFunction extends EmbeddingFunction<
       MAX_TOKENS_PER_REQUEST,
       MAX_TOKENS_PER_INPUT,
     )) {
-      const response = await this.#openai.embeddings.create({
-        model: this.#modelName,
-        input,
-      });
+      const response = await retryWithExponentialBackoff(
+        () => this.#openai.embeddings.create({ model: this.#modelName, input }),
+        maxRetries,
+        (error) => this.isRetryableError(error),
+      );
       for (const embedding of extractOrderedEmbeddings(
         "OpenAI",
         response?.data,

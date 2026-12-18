@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import timers = require("node:timers/promises");
+
 const create = jest.fn();
 
 jest.mock("openai", () =>
@@ -36,6 +38,63 @@ describe("OpenAIEmbeddingFunction", () => {
     expect(create.mock.calls.map(([args]) => args.input.length)).toEqual([
       2048, 2048, 904,
     ]);
+  });
+
+  describe("request retries", () => {
+    beforeEach(() => {
+      jest.spyOn(timers, "setTimeout").mockResolvedValue(undefined);
+      getRegistry().setVar("openai_api_key", "sk-test");
+    });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it("retries only the rate-limited batch and preserves row positions", async () => {
+      const func = new OpenAIEmbeddingFunction({
+        apiKey: "$var:openai_api_key",
+      });
+      const rows = Array.from({ length: 2048 }, (_, i) => String(i));
+      create
+        .mockResolvedValueOnce({
+          data: rows.map((_, i) => ({ embedding: [i] })),
+        })
+        .mockRejectedValueOnce({ status: 429 });
+
+      const result = await func.computeSourceEmbeddingsWithRetry([
+        ...rows,
+        null,
+        "last",
+      ] as string[]);
+
+      expect(create.mock.calls.map(([args]) => args.input)).toEqual([
+        rows,
+        ["last"],
+        ["last"],
+      ]);
+      expect(result.slice(-3)).toEqual([[2047], null, [0]]);
+    });
+
+    it.each([
+      { status: 429, retry: true, attempts: 2 },
+      { status: 400, retry: true, attempts: 1 },
+      { status: 429, retry: false, attempts: 1 },
+    ])(
+      "makes $attempts attempts for HTTP $status with retry=$retry",
+      async ({ status, retry, attempts }) => {
+        const func = new OpenAIEmbeddingFunction({
+          apiKey: "$var:openai_api_key",
+        });
+        func.maxRetries = 1;
+        const error = { status };
+        create.mockRejectedValue(error);
+        const result = retry
+          ? func.computeSourceEmbeddingsWithRetry(["row"])
+          : func.computeSourceEmbeddings(["row"]);
+        await expect(result).rejects.toBe(error);
+        expect(create).toHaveBeenCalledTimes(attempts);
+      },
+    );
   });
 
   it("splits at the request token limit while preserving null rows", async () => {
