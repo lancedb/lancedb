@@ -314,6 +314,98 @@ def test_classified_async_timeout_can_retry(monkeypatch):
     assert calls == [1, 1]
 
 
+@pytest.mark.parametrize("deadline", ["timeout", "wait_for", "task_group"])
+@pytest.mark.parametrize("explicit_cause", [False, True])
+def test_classified_async_cleanup_error_is_a_row_failure(deadline, explicit_cause):
+    async def apply(count):
+        if count == 2:
+            return count
+        started = asyncio.Event()
+
+        async def cleanup():
+            try:
+                started.set()
+                await asyncio.sleep(5)
+            except asyncio.CancelledError as cancel:
+                if explicit_cause:
+                    raise OSError("cleanup failed") from cancel
+                raise OSError("cleanup failed")
+
+        async def fail_sibling():
+            await started.wait()
+            raise ValueError("sibling failed")
+
+        if deadline == "timeout":
+            async with asyncio.timeout(0.01):
+                return await cleanup()
+        if deadline == "wait_for":
+            return await asyncio.wait_for(cleanup(), timeout=0.01)
+        async with asyncio.TaskGroup() as group:
+            group.create_task(cleanup())
+            group.create_task(fail_sibling())
+
+    output = pa.schema([pa.field("result", pa.int64(), nullable=False)])
+    udf = Udf(
+        apply,
+        _INPUT,
+        output,
+        error_classification={
+            "non_retryable": [{"exception_type": "builtins.OSError"}]
+        },
+    )
+    result, errors = udf.apply_skipping(_batch(1, 2))
+    assert result.column(0).to_pylist() == [None, 2]
+    ((row, _, traceback, attempts),) = errors
+    assert row == 0 and attempts == 1
+    assert "cleanup failed" in traceback
+
+
+@pytest.mark.parametrize("cleanup_error", [None, OSError, TimeoutError])
+def test_classified_async_timeout_after_handled_task_group_failure(
+    monkeypatch, cleanup_error
+):
+    attempts = []
+
+    async def bad_child():
+        raise ValueError("child failed")
+
+    async def apply(count):
+        attempts.append(count)
+        if len(attempts) == 1:
+            try:
+                async with asyncio.TaskGroup() as group:
+                    group.create_task(bad_child())
+            except* ValueError:
+                pass
+            async with asyncio.timeout(0):
+                try:
+                    await asyncio.sleep(0)
+                except asyncio.CancelledError as cancel:
+                    if cleanup_error is not None:
+                        raise cleanup_error("cleanup failed") from cancel
+                    raise
+        return count
+
+    monkeypatch.setattr("lancedb._function_adapter.random.uniform", lambda *_: 0)
+    output = pa.schema([pa.field("result", pa.int64(), nullable=False)])
+    classification = (
+        {}
+        if cleanup_error is None
+        else {"non_retryable": [{"exception_type": "builtins.OSError"}]}
+    )
+    udf = Udf(apply, _INPUT, output, error_classification=classification)
+    result, errors = udf.apply_skipping(_batch(1))
+    if cleanup_error is None:
+        assert result.column(0).to_pylist() == [1]
+        assert errors == []
+        assert attempts == [1, 1]
+    else:
+        assert result.column(0).to_pylist() == [None]
+        assert len(errors) == 1
+        assert "cleanup failed" in errors[0][1]
+        assert attempts == [1]
+
+
 @pytest.mark.parametrize("control", [MemoryError, InfrastructureError])
 def test_classified_async_task_group_propagates_nested_infrastructure(control):
     calls = []
@@ -339,9 +431,12 @@ def test_classified_async_task_group_propagates_nested_infrastructure(control):
     assert calls.count(1) == 1
 
 
-@pytest.mark.parametrize("mode", ["direct", "grouped", "wrapped"])
+@pytest.mark.parametrize("mode", ["direct", "grouped", "runtime"])
 def test_classified_async_propagates_genuine_cancellation(mode):
+    runtime_cancelled = False
+
     async def apply(count):
+        nonlocal runtime_cancelled
         if mode == "grouped":
             cancelled = asyncio.CancelledError()
             timeout = TimeoutError()
@@ -351,13 +446,15 @@ def test_classified_async_propagates_genuine_cancellation(mode):
         try:
             await asyncio.sleep(0)
         except asyncio.CancelledError as cancelled:
-            if mode == "wrapped":
+            if mode == "runtime":
+                runtime_cancelled = True
                 raise TimeoutError from cancelled
             raise
 
     output = pa.schema([pa.field("result", pa.int64(), nullable=False)])
     udf = Udf(apply, _INPUT, output, error_classification={})
-    with pytest.raises(InvocationCancelled, match="coroutine cancelled"):
+    udf.cancelled = lambda: runtime_cancelled
+    with pytest.raises(InvocationCancelled, match="cancelled"):
         udf.apply_skipping(_batch(1))
 
 

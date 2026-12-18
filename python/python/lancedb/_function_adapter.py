@@ -474,14 +474,6 @@ def _reraise_control(exc):
         raise exc
 
 
-def _async_cancellation_pending():
-    try:
-        task = asyncio.current_task()
-    except RuntimeError:
-        return False
-    return hasattr(task, "cancelling") and task.cancelling() > 0
-
-
 MAX_TRACEBACK_CHARS = 4096
 
 
@@ -2468,6 +2460,7 @@ class Udf:
 
     async def _invoke_async(self, args, *, legacy_retry):
         policy = self.retry_policy
+        managed = isinstance(policy, ManagedRetryPolicy)
         attempts = 0
         maximum, _ = self._async_retry_limits(legacy_retry)
         try:
@@ -2478,6 +2471,10 @@ class Udf:
                 try:
                     return await self._apply_attempt_async(args), attempt
                 except Exception as error:
+                    if managed and self.cancelled():
+                        raise InvocationCancelled(
+                            "Function invocation cancelled"
+                        ) from error
                     self._raise_retry_control(error)
                     if policy is not None:
                         if attempt == maximum or not self._retry_matches(error):
@@ -2777,62 +2774,35 @@ class Udf:
             self._reraise_control(error)
             return
 
-        # Traceback display choices and exception groups cannot hide controls.
-        pending = [(error, False)]
+        # A raw asyncio cancellation can also appear only in a traceback,
+        # for example after timeout translation or TaskGroup cleanup.
+        pending = [(error, True)]
         seen = set()
         while pending:
-            cause, timeout_context = pending.pop()
-            key = id(cause), timeout_context
+            cause, outcome = pending.pop()
+            key = id(cause), outcome
             if not isinstance(cause, BaseException) or key in seen:
                 continue
             seen.add(key)
-            if not (timeout_context and isinstance(cause, asyncio.CancelledError)):
+            if outcome or not isinstance(cause, asyncio.CancelledError):
                 self._reraise_control(cause)
             if isinstance(cause, MemoryError):
                 raise cause
 
-            explicit = BaseException.__cause__.__get__(cause)
-            context = BaseException.__context__.__get__(cause)
-            # asyncio raises TimeoutError from the cancellation it consumed.
-            # Only that edge and its duplicate context carry the translation.
-            consumes_cancel = isinstance(cause, TimeoutError) and isinstance(
-                explicit, asyncio.CancelledError
-            )
-            # The row watchdog can translate a timeout even if the user's
-            # cancellation cleanup raised an ordinary exception.
-            row_timeout = self._is_row_timeout_error(cause)
-            if (consumes_cancel or row_timeout) and _async_cancellation_pending():
-                consumes_cancel = False
-                row_timeout = False
-            timeout_context = timeout_context or row_timeout
             pending.extend(
                 (
-                    (
-                        context,
-                        timeout_context or (consumes_cancel and context is explicit),
-                    ),
-                    (explicit, timeout_context or consumes_cancel),
+                    (BaseException.__context__.__get__(cause), False),
+                    (BaseException.__cause__.__get__(cause), False),
                 )
             )
             if isinstance(cause, InvocationFailure):
-                pending.append((cause.error, timeout_context))
+                pending.append((cause.error, outcome))
             if isinstance(cause, _BASE_EXCEPTION_GROUP):
                 members = _BASE_EXCEPTION_GROUP.exceptions.__get__(cause)
-                pending.extend(
-                    (
-                        member,
-                        timeout_context
-                        and not isinstance(member, asyncio.CancelledError),
-                    )
-                    for member in reversed(members)
-                )
+                pending.extend((member, outcome) for member in reversed(members))
 
     @staticmethod
     def _is_runtime_timeout(error):
-        return False
-
-    @staticmethod
-    def _is_row_timeout_error(error):
         return False
 
     @staticmethod
