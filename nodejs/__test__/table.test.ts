@@ -6852,6 +6852,16 @@ it("passes cleanupOlderThan to the native binding as an absolute timestamp", asy
   expect(optimize).toHaveBeenCalledWith(cutoff.getTime(), true, undefined);
 });
 
+it("rejects an invalid Date for cleanupOlderThan before calling native optimize", async () => {
+  const optimize = jest.fn();
+  const table = new LocalTable({ optimize } as never);
+
+  await expect(
+    table.optimize({ cleanupOlderThan: new Date("invalid") }),
+  ).rejects.toThrow("cleanupOlderThan is an invalid Date");
+  expect(optimize).not.toHaveBeenCalled();
+});
+
 it("forwards per-job compaction options to the native binding", async () => {
   const optimize = jest.fn().mockResolvedValue({});
   const table = new LocalTable({ optimize } as never);
