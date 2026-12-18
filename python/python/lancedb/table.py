@@ -1684,6 +1684,7 @@ def _iterator_to_reader(
         try:
             if resolved_nulls:
                 _check_no_added_children(table.schema, schema)
+            if resolved_nulls or not table.schema.equals(schema):
                 table = _without_list_views(table)
             if overwrite_schema is not None and not table.schema.equals(
                 schema, check_metadata=True

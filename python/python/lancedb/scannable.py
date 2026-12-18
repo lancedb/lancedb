@@ -612,6 +612,7 @@ def _from_iterable(
                 batch = _align_batch_columns(batch, schema)
             if resolved_nulls:
                 _check_no_added_children(batch.schema, schema)
+            if resolved_nulls or batch.schema != schema:
                 batch = _without_list_views(batch)
             if batch.schema != schema:
                 try:
