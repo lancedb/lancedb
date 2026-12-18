@@ -186,9 +186,17 @@ pub(crate) async fn hybrid_base_snapshot(
     fts: &AnyQuery,
     vector: &AnyQuery,
 ) -> Result<Option<Arc<dyn super::BaseTable>>> {
-    // QueryTable does not accept a revision. Leave requests eligible for
-    // namespace execution on their existing routing path.
-    if allows_namespace_query(table, fts) || allows_namespace_query(table, vector) {
+    // QueryTable does not accept a revision. Only leave hybrid queries on the
+    // namespace pushdown path when both legs are eligible; if either leg falls
+    // back locally (for example, a binary vector column), pin both legs to one
+    // local snapshot so they cannot read different versions.
+    if resolve_namespace_query_admission(table, fts)
+        .await?
+        .is_some()
+        && resolve_namespace_query_admission(table, vector)
+            .await?
+            .is_some()
+    {
         return Ok(None);
     }
     let snapshot = table.dataset.new_query_snapshot().await?;
@@ -3636,15 +3644,25 @@ mod tests {
             ));
         let bin_schema = Arc::new(arrow_schema::Schema::new(vec![
             arrow_schema::Field::new("id", DataType::Int32, false),
+            arrow_schema::Field::new("text", DataType::Utf8, false),
             arrow_schema::Field::new("vector", bin_vectors.data_type().clone(), false),
         ]));
         let bin_batch = RecordBatch::try_new(
             bin_schema,
-            vec![Arc::new(Int32Array::from(vec![10, 20])), bin_vectors],
+            vec![
+                Arc::new(Int32Array::from(vec![10, 20])),
+                Arc::new(StringArray::from(vec!["hello world", "goodbye world"])),
+                bin_vectors,
+            ],
         )
         .unwrap();
-        embedded
+        let bin_emb = embedded
             .create_table("bin_vec", bin_batch)
+            .execute()
+            .await
+            .unwrap();
+        bin_emb
+            .create_index(&["text"], Index::FTS(Default::default()))
             .execute()
             .await
             .unwrap();
@@ -3661,6 +3679,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(collect_i32(&bin_rows), vec![10]);
+
+        // Hybrid search with explicit reranker on a binary vector column must
+        // keep both legs on the same local snapshot (zero QueryTable calls).
+        let bin_ns_client = Arc::new(CountingNamespaceClient::default());
+        let mut bin_native = bin_push.as_native().unwrap().clone();
+        bin_native.namespace_client = Some(bin_ns_client.clone());
+        bin_native
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+        let bin_counted =
+            crate::Table::from(Arc::new(bin_native) as Arc<dyn crate::table::BaseTable>);
+        let hybrid_bin_rows = bin_counted
+            .vector_search(&[0.0_f32, 0.0])
+            .unwrap()
+            .distance_type(DistanceType::Hamming)
+            .full_text_search(crate::index::scalar::FullTextSearchQuery::new(
+                "hello".to_string(),
+            ))
+            .rerank(Arc::new(crate::rerankers::rrf::RRFReranker::default()))
+            .limit(1)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_i32(&hybrid_bin_rows), vec![10]);
+        assert_eq!(bin_ns_client.query_table_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
