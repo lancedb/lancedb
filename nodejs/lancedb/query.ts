@@ -112,6 +112,14 @@ function blobProjectionSource(sql: string): string {
   return parts.some((part) => part.includes(".")) ? sql : parts.join(".");
 }
 
+function selectsRowId(projection: [string, string][] | undefined): boolean {
+  return (
+    projection?.some(
+      ([output, source]) => output === "_rowid" && source.trim() === "_rowid",
+    ) ?? false
+  );
+}
+
 function blobSources(
   blobColumns: string[],
   projection: [string, string][] | undefined,
@@ -938,10 +946,11 @@ export class QueryBase<
     if (context === undefined) {
       return this.collect(options, false);
     }
+    const keepRowId = context.withRowId || selectsRowId(context.projection);
     if (!context.table.isNative()) {
       // Request row IDs in the same query so newly added Blob columns can be
       // fetched without rerunning the query against a different snapshot.
-      const addRowId = !context.withRowId;
+      const addRowId = !keepRowId;
       const table = await this.collect(options, addRowId);
       const sources = projectedBlobSources(table.schema, context.projection);
       if (sources.length === 0) {
@@ -978,7 +987,7 @@ export class QueryBase<
       if (sources.length === 0) {
         return this.collect(options, false);
       }
-      const addRowId = !context.withRowId;
+      const addRowId = !keepRowId;
       const table = await this.collect(options, addRowId);
       if ((await context.table.version()) === version) {
         return readBlobBytes(table, sources, snapshot, addRowId);
