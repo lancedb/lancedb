@@ -359,7 +359,13 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             raise ValueError(
                 "Query must be a string, image to image search is not supported"
             )
-        return self.generate_text_embeddings([query])
+        embeddings = self.generate_text_embeddings([query])
+        if len(embeddings) != 1:
+            raise ValueError(
+                f"{type(self).__name__} returned {len(embeddings)} embeddings "
+                "for 1 inputs"
+            )
+        return embeddings
 
     def compute_source_embeddings(
         self, images: IMAGES, *args, **kwargs
@@ -375,5 +381,13 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         """
         images = self.sanitize_input(images)
         valid = [image for image in images if image is not None]
-        rows = iter(self.generate_image_embeddings(valid))
+        if not valid:
+            return [None] * len(images)
+        embeddings = self.generate_image_embeddings(valid)
+        if len(embeddings) != len(valid):
+            raise ValueError(
+                f"{type(self).__name__} returned {len(embeddings)} embeddings "
+                f"for {len(valid)} inputs"
+            )
+        rows = iter(embeddings)
         return [None if image is None else next(rows) for image in images]
