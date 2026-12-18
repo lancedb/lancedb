@@ -563,6 +563,11 @@ vector and FTS scores are made comparable before reranking:
 - `normalize="score"` (the default); normalizes the raw vector and FTS scores directly.
 - `normalize="rank"`; converts each result list to ranks first, then normalizes.
 
+When every score in a result list is equal, such as for a single full-text
+match, normalization assigns every full-text `_score` 1.0 (the best full-text
+score) and every vector `_distance` 0.0 (the closest distance). This rule
+applies to the inputs custom rerankers receive in both normalization modes.
+
 Normalization matters for algorithms that use raw scores, such as linear
 combination. RRF uses rank positions instead. Compare normalization settings
 only when the chosen reranker uses those scores.
