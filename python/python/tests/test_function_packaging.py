@@ -1639,6 +1639,9 @@ def test_module_factory_worker_api_schema_only_and_legacy_bytes(helper_package):
 
                 def blob_rows(value: Reader) -> Table:
                     yield {"value": value.size()}
+
+                def binary_rows(value: bytes) -> Table:
+                    yield {"value": len(value)}
             """,
         },
     )
@@ -1667,6 +1670,35 @@ def test_module_factory_worker_api_schema_only_and_legacy_bytes(helper_package):
     with pytest.raises(TypeError, match="cannot take Blob inputs"):
         FunctionDefinition.from_module(
             module.blob_rows, worker_api=True, code=[module], output_schema=schema
+        )
+    binary_rows = FunctionDefinition.from_module(
+        module.binary_rows, worker_api=True, code=[module], output_schema=schema
+    )
+    assert binary_rows.registration_request.signature.output.kind == "table"
+    assert binary_rows.registration_request.signature.inputs[0].arrow_type == "binary"
+    assert binary_rows.registration_request.signature.inputs[0].blob_access is None
+    serialized_input = json.loads(binary_rows.registration_request.to_canonical_json())[
+        "signature"
+    ]["inputs"][0]
+    assert serialized_input == {
+        "name": "value",
+        "arrow_type": "binary",
+        "nullable": False,
+    }
+    assert "blob_access" not in serialized_input
+    with pytest.raises(TypeError, match="cannot take Blob inputs"):
+        FunctionDefinition.from_module(
+            module.binary_rows,
+            worker_api=True,
+            code=[module],
+            input_schema=pa.schema(
+                [
+                    module.schema_field.with_name("value").with_metadata(
+                        {b"ARROW:extension:name": b"lance.blob.v2"}
+                    )
+                ]
+            ),
+            output_schema=schema,
         )
 
 
