@@ -40,14 +40,17 @@ from urllib.parse import urlparse
 
 from lancedb.scannable import (
     Scannable,
+    _check_no_added_children,
     _checked_batches,
     _dataset_scanner_kwargs,
     _duckdb_relation_to_arrow,
     _hf_batches,
     _is_duckdb_relation,
     _register_optional_converters,
+    _resolve_null_types,
     _table_from_batches,
     _to_scannable_for_append,
+    _without_list_views,
     to_scannable,
 )
 
@@ -1635,6 +1638,13 @@ def _iterator_to_reader(
         partial_merge=partial_merge,
     )
     schema = first.schema
+    resolved_nulls = False
+    if target_schema is not None and not defer_nulls:
+        resolved = _resolve_null_types(schema, target_schema)
+        if not resolved.equals(schema):
+            first = first.read_all().cast(resolved).to_reader()
+            schema = resolved
+            resolved_nulls = True
     buffered_tables: Optional[deque[pa.Table]] = None
     provisional_columns: set[str] = set()
     if defer_nulls and _has_provisional_overwrite_null(schema, overwrite_schema):
@@ -1667,6 +1677,9 @@ def _iterator_to_reader(
 
     def _cast_batch_table(table: pa.Table) -> pa.Table:
         try:
+            if resolved_nulls:
+                _check_no_added_children(table.schema, schema)
+                table = _without_list_views(table)
             if overwrite_schema is not None and not table.schema.equals(
                 schema, check_metadata=True
             ):
