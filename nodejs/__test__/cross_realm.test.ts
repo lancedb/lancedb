@@ -200,4 +200,87 @@ describe("cross-realm Date and Map support", () => {
     expect(fetched[0].items.get(0).name).toBe("preserve-me");
     expect(fetched[0].byKey.k.name).toBe("nested-in-map");
   });
+
+  it("validates unknown fields, preserves sibling struct fields, and normalizes positional structs for cross-realm Maps", () => {
+    // Unknown direct field on a Map used as a struct
+    const singleFieldSchema = new Schema([
+      new Field(
+        "item",
+        new Struct<{ name: Utf8 }>([new Field("name", new Utf8(), true)]),
+        true,
+      ),
+    ]);
+    const mapWithExtra = vm.runInNewContext(
+      "new Map([['name', 'kept'], ['extra', 'lost']])",
+    ) as Map<string, string>;
+    expect(() =>
+      makeArrowTable([{ item: mapWithExtra }], { schema: singleFieldSchema }),
+    ).toThrow("Found field not in schema: item.extra");
+
+    // Unknown field in a collection beneath a Map used as a struct
+    const childStruct = new Struct<{ name: Utf8 }>([
+      new Field("name", new Utf8(), true),
+    ]);
+    const nestedCollectionSchema = new Schema([
+      new Field(
+        "item",
+        new Struct<{ children: List<typeof childStruct> }>([
+          new Field(
+            "children",
+            new List(new Field("item", childStruct, true)),
+            true,
+          ),
+        ]),
+        true,
+      ),
+    ]);
+    const mapWithBadChild = vm.runInNewContext(
+      "new Map([['children', [{ name: 'kept', extra: 'lost' }]]])",
+    ) as Map<string, unknown>;
+    expect(() =>
+      makeArrowTable([{ item: mapWithBadChild }], {
+        schema: nestedCollectionSchema,
+      }),
+    ).toThrow("Found field not in schema: item.children[0].extra");
+
+    // Declared struct field supplied only via a cross-realm Map in a later row
+    const twoFieldStruct = new Struct<{ a: Utf8; b: Utf8 }>([
+      new Field("a", new Utf8(), true),
+      new Field("b", new Utf8(), true),
+    ]);
+    const twoFieldSchema = new Schema([
+      new Field("item", twoFieldStruct, true),
+    ]);
+    const secondRowMap = vm.runInNewContext("new Map([['b', 'B']])") as Map<
+      string,
+      string
+    >;
+    const mixedRows = makeArrowTable(
+      [{ item: { a: "A" } }, { item: secondRowMap }],
+      { schema: twoFieldSchema },
+    );
+    expect(mixedRows.get(0)?.item.a).toBe("A");
+    expect(mixedRows.get(0)?.item.b).toBeNull();
+    expect(mixedRows.get(1)?.item.a).toBeNull();
+    expect(mixedRows.get(1)?.item.b).toBe("B");
+
+    // Positional struct array containing a cross-realm Map
+    const outerStruct = new Struct<{ child: typeof childStruct }>([
+      new Field("child", childStruct, true),
+    ]);
+    const positionalSchema = new Schema([
+      new Field(
+        "items",
+        new List(new Field("element", outerStruct, true)),
+        true,
+      ),
+    ]);
+    const foreignInnerMap = vm.runInNewContext(
+      "new Map([['name', 'keep']])",
+    ) as Map<string, string>;
+    const positionalTable = makeArrowTable([{ items: [[foreignInnerMap]] }], {
+      schema: positionalSchema,
+    });
+    expect(positionalTable.get(0)?.items.get(0).child.name).toBe("keep");
+  });
 });

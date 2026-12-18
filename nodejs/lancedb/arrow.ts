@@ -1825,6 +1825,24 @@ function numberConverter(
       ({ convert }) => convert !== undefined,
     );
     return (value) => {
+      if (Array.isArray(value)) {
+        if (!hasChildConverter) {
+          return value;
+        }
+        let changed = false;
+        const next = value.map((item, index) => {
+          const convert = children[index]?.convert;
+          if (convert === undefined) {
+            return item;
+          }
+          const converted = convert(item);
+          if (!Object.is(converted, item)) {
+            changed = true;
+          }
+          return converted;
+        });
+        return changed ? next : value;
+      }
       if (isPlainMap(value)) {
         if (!hasChildConverter && value instanceof Map) {
           return value;
