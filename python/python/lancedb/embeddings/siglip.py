@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-import concurrent.futures
 import io
 import os
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
@@ -11,7 +10,6 @@ import warnings
 
 import numpy as np
 import pyarrow as pa
-from tqdm import tqdm
 from pydantic import Field, PrivateAttr
 
 from ..util import attempt_import_or_raise
@@ -102,30 +100,24 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
     def compute_source_embeddings(
         self, images: IMAGES, *args, **kwargs
     ) -> List[Optional[np.ndarray]]:
-        images = self.sanitize_input(images)
-        embeddings = []
+        return self._embed_images_in_batches(
+            images,
+            self.generate_image_embedding,
+            batch_size=self.batch_size,
+            max_retries=0,
+            description="SigLIP Embedding",
+        )
 
-        for i in range(0, len(images), self.batch_size):
-            j = min(i + self.batch_size, len(images))
-            batch = images[i:j]
-            embeddings.extend(self._parallel_get(batch))
-        return embeddings
-
-    def _parallel_get(
-        self, images: Union[List[str], List[bytes]]
-    ) -> List[Optional[np.ndarray]]:
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            # A null row has no embedding; don't try to load it as an image.
-            futures = [
-                None
-                if image is None
-                else executor.submit(self.generate_image_embedding, image)
-                for image in images
-            ]
-            return [
-                None if f is None else f.result()
-                for f in tqdm(futures, desc="SigLIP Embedding")
-            ]
+    def compute_source_embeddings_with_retry(
+        self, images: IMAGES, *args, **kwargs
+    ) -> List[Optional[np.array]]:
+        return self._embed_images_in_batches(
+            images,
+            self.generate_image_embedding,
+            batch_size=self.batch_size,
+            max_retries=self.max_retries,
+            description="SigLIP Embedding",
+        )
 
     def generate_image_embedding(
         self, image: Union[str, bytes, "PIL.Image.Image"]

@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
-import concurrent.futures
 import io
 import os
 import urllib.parse as urlparse
@@ -13,7 +12,6 @@ from urllib.request import url2pathname
 import numpy as np
 import pyarrow as pa
 from pydantic import Field, PrivateAttr
-from tqdm import tqdm
 
 from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
@@ -126,31 +124,25 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
         """
         Get the embeddings for the given images
         """
-        images = self.sanitize_input(images)
-        embeddings = []
-        for i in range(0, len(images), self.batch_size):
-            j = min(i + self.batch_size, len(images))
-            batch = images[i:j]
-            embeddings.extend(self._parallel_get(batch))
-        return embeddings
+        return self._embed_images_in_batches(
+            images,
+            self.generate_image_embedding,
+            batch_size=self.batch_size,
+            max_retries=0,
+        )
 
-    def _parallel_get(
-        self, images: Union[List[str], List[bytes]]
-    ) -> List[Optional[np.ndarray]]:
-        """
-        Issue concurrent requests to retrieve the image data
-        """
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            # A null row has no embedding; don't try to load it as an image.
-            futures = [
-                None
-                if image is None
-                else executor.submit(self.generate_image_embedding, image)
-                for image in images
-            ]
-            return [
-                None if future is None else future.result() for future in tqdm(futures)
-            ]
+    def compute_source_embeddings_with_retry(
+        self,
+        images: Union[IMAGES, os.PathLike[str], "PIL.Image.Image"],
+        *args,
+        **kwargs,
+    ) -> List[Optional[np.array]]:
+        return self._embed_images_in_batches(
+            images,
+            self.generate_image_embedding,
+            batch_size=self.batch_size,
+            max_retries=self.max_retries,
+        )
 
     def generate_image_embedding(
         self, image: Union[str, bytes, os.PathLike[str], "PIL.Image.Image"]

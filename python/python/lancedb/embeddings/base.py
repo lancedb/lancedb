@@ -13,6 +13,7 @@ from lancedb.util import add_note
 import numpy as np
 import pyarrow as pa
 from pydantic import BaseModel, Field, PrivateAttr
+from tqdm import tqdm
 
 from .utils import (
     TEXT,
@@ -618,6 +619,36 @@ class ImageEmbeddingFunction(EmbeddingFunction):
     image_download_max_bytes: int = Field(
         default=_DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES, gt=0
     )
+
+    def _embed_images_in_batches(
+        self,
+        images,
+        encode: Callable,
+        *,
+        batch_size: int,
+        max_retries: int,
+        description: Optional[str] = None,
+    ) -> list:
+        images = self.sanitize_input(images)
+        failed = threading.Event()
+        compute = retry_with_exponential_backoff(
+            encode, max_retries=max_retries, stop=failed
+        )
+        embeddings = []
+        for start in range(0, len(images), batch_size):
+            batch = images[start : start + batch_size]
+            with tqdm(total=len(batch), desc=description) as progress:
+
+                def embed_slice(first, _last):
+                    image = batch[first]
+                    result = None if image is None else compute(image)
+                    with progress.get_lock():
+                        progress.update(1)
+                    return [result]
+
+                bounds = [(i, i + 1) for i in range(len(batch))]
+                embeddings.extend(self._run_slices(bounds, embed_slice, failed))
+        return embeddings
 
     def _fetch_image_url(self, url: str) -> bytes:
         if not self.allow_image_downloads:
