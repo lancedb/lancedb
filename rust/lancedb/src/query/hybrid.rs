@@ -9,6 +9,7 @@ use arrow::compute::{
 use arrow_array::{
     Array, BooleanArray, Float32Array, Int32Array, RecordBatch,
     cast::{AsArray, downcast_array},
+    new_null_array,
     types::{Float32Type, Int32Type, UInt64Type},
 };
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef, SortOptions};
@@ -148,6 +149,27 @@ pub fn query_index_field_of(schema: &Schema) -> Option<FieldRef> {
         .map(|field| Arc::new(field.clone()))
 }
 
+/// The `query_index` field when `vec_results` holds the rows of several query
+/// vectors, which a hybrid search fuses with the full-text results one query
+/// vector at a time. The full-text search never runs several queries, but when
+/// it returns no batches its schema is built from the vector search's and can
+/// carry `query_index`; the returned full-text results drop that column.
+pub fn batched_query_index(
+    num_query_vectors: usize,
+    vec_results: &RecordBatch,
+    mut fts_results: RecordBatch,
+) -> (Option<FieldRef>, RecordBatch) {
+    let field = (num_query_vectors > 1)
+        .then(|| query_index_field(vec_results))
+        .flatten();
+    if field.is_some()
+        && let Ok(index) = fts_results.schema().index_of(QUERY_INDEX)
+    {
+        fts_results.remove_column(index);
+    }
+    (field, fts_results)
+}
+
 /// Prepend `query_index` to `schema` when it lacks it. A vector search that returns
 /// no batches has its schema rebuilt from the other leg, which loses the column.
 pub fn with_query_index_field(schema: SchemaRef, query_index: Option<FieldRef>) -> SchemaRef {
@@ -198,34 +220,70 @@ pub fn with_query_index(
     Ok(RecordBatch::try_new(Arc::new(schema), columns)?)
 }
 
-/// Concatenate the per-query pages of a batched hybrid search. A column is nullable
-/// in the result if it is nullable on any page, since restoring original scores
-/// makes a column nullable only on the pages where a search missed a row.
+/// Concatenate the per-query pages of a batched hybrid search.
+///
+/// Pages are aligned by column name, since a custom reranker may return
+/// different columns for different query vectors (for example `_distance` on
+/// one page and `_score` on another). A column missing from a page is null on
+/// that page's rows, and a column is nullable in the result if it is nullable
+/// on any page or missing from one. Columns keep the order in which they first
+/// appear. A column whose type differs between pages is an error.
 pub fn concat_query_pages(pages: &[RecordBatch]) -> Result<RecordBatch> {
     let Some(first) = pages.first() else {
         return Err(Error::Runtime {
             message: "a batched hybrid search needs at least one query vector".to_string(),
         });
     };
-    let first_schema = first.schema();
-    let fields = first_schema
-        .fields()
-        .iter()
-        .enumerate()
-        .map(|(i, field)| {
-            let nullable = pages
-                .iter()
-                .any(|page| page.schema().field(i).is_nullable());
-            Arc::new(field.as_ref().clone().with_nullable(nullable))
-        })
-        .collect::<Vec<_>>();
+    let mut fields: Vec<Field> = Vec::new();
+    for page in pages {
+        for field in page.schema().fields() {
+            match fields.iter_mut().find(|known| known.name() == field.name()) {
+                Some(known) if known.data_type() != field.data_type() => {
+                    return Err(Error::Runtime {
+                        message: format!(
+                            "the reranker returned column {} as {} for one query vector and as {} \
+                             for another",
+                            field.name(),
+                            known.data_type(),
+                            field.data_type()
+                        ),
+                    });
+                }
+                Some(known) => {
+                    if field.is_nullable() {
+                        known.set_nullable(true);
+                    }
+                }
+                None => fields.push(field.as_ref().clone()),
+            }
+        }
+    }
+    for field in &mut fields {
+        if pages
+            .iter()
+            .any(|page| page.column_by_name(field.name()).is_none())
+        {
+            field.set_nullable(true);
+        }
+    }
     let schema = Arc::new(Schema::new_with_metadata(
         fields,
-        first_schema.metadata().clone(),
+        first.schema().metadata().clone(),
     ));
     let pages = pages
         .iter()
-        .map(|page| RecordBatch::try_new(schema.clone(), page.columns().to_vec()))
+        .map(|page| {
+            let columns = schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    page.column_by_name(field.name())
+                        .cloned()
+                        .unwrap_or_else(|| new_null_array(field.data_type(), page.num_rows()))
+                })
+                .collect::<Vec<_>>();
+            RecordBatch::try_new(schema.clone(), columns)
+        })
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(concat_batches(&schema, &pages)?)
 }
@@ -649,6 +707,75 @@ mod test {
                 "{input:?}"
             );
         }
+    }
+
+    #[test]
+    fn concat_query_pages_aligns_columns_by_name() {
+        // A custom reranker can return the vector leg for one query vector and
+        // the full-text leg for another.
+        let vector_page = RecordBatch::try_from_iter([
+            (QUERY_INDEX, Arc::new(Int32Array::from(vec![0])) as ArrayRef),
+            (DIST_COL, Arc::new(Float32Array::from(vec![0.25]))),
+        ])
+        .unwrap();
+        let fts_page = RecordBatch::try_from_iter([
+            (QUERY_INDEX, Arc::new(Int32Array::from(vec![1])) as ArrayRef),
+            (SCORE_COL, Arc::new(Float32Array::from(vec![0.75]))),
+        ])
+        .unwrap();
+
+        let combined = concat_query_pages(&[vector_page, fts_page]).unwrap();
+
+        let names = combined
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec![QUERY_INDEX, DIST_COL, SCORE_COL]);
+        let schema = combined.schema();
+        assert!(!schema.field(0).is_nullable());
+        assert!(schema.field(1).is_nullable());
+        assert!(schema.field(2).is_nullable());
+        let distances = combined[DIST_COL].as_primitive::<Float32Type>();
+        assert_eq!(distances.value(0), 0.25);
+        assert!(distances.is_null(1));
+        let scores = combined[SCORE_COL].as_primitive::<Float32Type>();
+        assert!(scores.is_null(0));
+        assert_eq!(scores.value(1), 0.75);
+    }
+
+    #[test]
+    fn concat_query_pages_rejects_a_column_with_two_types() {
+        let page = |scores: ArrayRef| {
+            RecordBatch::try_from_iter([
+                (QUERY_INDEX, Arc::new(Int32Array::from(vec![0])) as ArrayRef),
+                (SCORE_COL, scores),
+            ])
+            .unwrap()
+        };
+        let pages = [
+            page(Arc::new(Float32Array::from(vec![0.5]))),
+            page(Arc::new(StringArray::from(vec!["0.5"]))),
+        ];
+        assert!(concat_query_pages(&pages).is_err());
+    }
+
+    #[test]
+    fn batched_query_index_drops_query_index_from_an_empty_fts_leg() {
+        let vec_results = vector_hits(vec![0, 1], vec![0.1, 0.2]);
+        // An FTS leg with no batches gets its schema from the vector leg.
+        let fts_schema = with_field_name_replaced(&vec_results.schema(), DIST_COL, SCORE_COL);
+        let fts_results = RecordBatch::new_empty(Arc::new(fts_schema));
+
+        let (field, fts) = batched_query_index(2, &vec_results, fts_results.clone());
+        assert_eq!(field.unwrap().name(), QUERY_INDEX);
+        assert!(fts.schema().field_with_name(QUERY_INDEX).is_err());
+
+        // A single query vector is fused as before.
+        let (field, fts) = batched_query_index(1, &vec_results, fts_results);
+        assert!(field.is_none());
+        assert!(fts.schema().field_with_name(QUERY_INDEX).is_ok());
     }
 
     #[test]

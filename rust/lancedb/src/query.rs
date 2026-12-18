@@ -2262,6 +2262,13 @@ impl VectorQuery {
     /// will contain the index of the query vector that was used to generate the
     /// result.
     ///
+    /// In a hybrid search (with [`QueryBase::full_text_search`]), each query
+    /// vector runs as its own hybrid search: the reranker is called once per
+    /// query vector, with that vector's results and the full-text results. A
+    /// query vector that finds no vector matches still gets the full-text
+    /// matches. As in a batched vector search, `limit` and `offset` apply to
+    /// each query vector, so the result has up to `limit` rows per query vector.
+    ///
     /// NaN and infinite components are rejected with [`Error::InvalidInput`]
     /// after conversion to Float32, in both LanceDB Embedded and LanceDB Enterprise.
     pub fn add_query_vector(mut self, vector: impl IntoQueryVector) -> Result<Self> {
@@ -2743,12 +2750,8 @@ impl VectorQuery {
             .query();
 
         let num_query_vectors = self.request.query_vector.len();
-        let query_index_field =
-            if num_query_vectors > 1 && hybrid::query_index_field(&fts_results).is_none() {
-                hybrid::query_index_field(&vec_results)
-            } else {
-                None
-            };
+        let (query_index_field, fts_results) =
+            hybrid::batched_query_index(num_query_vectors, &vec_results, fts_results);
         let mut results = if let Some(field) = query_index_field {
             // Independent query vectors: fuse each one with the full-text results on
             // its own, as if it had been run alone. A query vector whose vector
@@ -2962,13 +2965,8 @@ impl VectorQuery {
 
         // A batched hybrid search fuses each query vector on its own and puts
         // `query_index` back first; see `run_hybrid`.
-        let query_index_field = if self.request.query_vector.len() > 1
-            && hybrid::query_index_field(&fts_results).is_none()
-        {
-            hybrid::query_index_field(&vec_results)
-        } else {
-            None
-        };
+        let (query_index_field, fts_results) =
+            hybrid::batched_query_index(self.request.query_vector.len(), &vec_results, fts_results);
         if query_index_field.is_some() {
             vec_results = hybrid::rows_of_query(&vec_results, 0)?;
         }
@@ -6928,6 +6926,30 @@ mod tests {
             }
             assert_eq!(ids, HashMap::from([(0, vec![0, 1]), (1, vec![0, 1])]));
         }
+
+        // The reverse: a full-text search that finds nothing still fuses each
+        // query vector on its own, so the limit applies to each one.
+        let query = table
+            .query()
+            .nearest_to(&[0.0f32, 0.0])
+            .unwrap()
+            .add_query_vector(&[10.0f32, 10.0])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new("cherry".to_string()))
+            .limit(1);
+        let planned = query.output_schema().await.unwrap();
+        let results = query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(planned.fields(), results[0].schema().fields());
+        assert_eq!(
+            ids_per_query(results),
+            HashMap::from([(0, vec![0]), (1, vec![1])])
+        );
     }
 
     #[tokio::test]
