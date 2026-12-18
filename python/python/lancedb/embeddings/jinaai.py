@@ -106,13 +106,12 @@ class JinaEmbeddings(ImageEmbeddingFunction):
             inputs = inputs.to_pylist()
         elif isinstance(inputs, pa.ChunkedArray):
             inputs = inputs.combine_chunks().to_pylist()
-        else:
-            if isinstance(inputs, list):
-                inputs = inputs
-            else:
-                PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
-                if isinstance(inputs, PIL_Image.Image):
-                    inputs = [inputs]
+        elif isinstance(inputs, np.ndarray):
+            inputs = [inputs.item()] if inputs.ndim == 0 else inputs.tolist()
+        elif not isinstance(inputs, list):
+            PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
+            if isinstance(inputs, PIL_Image.Image):
+                inputs = [inputs]
         return inputs
 
     @staticmethod
@@ -253,7 +252,9 @@ class JinaEmbeddings(ImageEmbeddingFunction):
     ) -> List[np.array]:
         return self._generate_embeddings(input=texts)
 
-    def _generate_embeddings(self, input: List, *args, **kwargs) -> List[np.array]:
+    def _generate_embeddings(
+        self, input: Union[List, np.ndarray], *args, **kwargs
+    ) -> List[np.array]:
         """
         Get the embeddings for the given texts
 
@@ -262,6 +263,8 @@ class JinaEmbeddings(ImageEmbeddingFunction):
         texts: list[str] or np.ndarray (of str)
             The texts to embed
         """
+        if isinstance(input, np.ndarray):
+            input = [input.item()] if input.ndim == 0 else input.tolist()
         if len(input) == 0:
             return []
 

@@ -546,3 +546,59 @@ def test_jina_rejects_malformed_embedding_items(data: list[Any], match: str) -> 
 
     with pytest.raises(ValueError, match=match):
         func.generate_text_embeddings(["hello"])
+
+
+def test_jina_numpy_array_inputs_serialize_as_json_without_pillow(monkeypatch) -> None:
+    import json
+
+    import numpy as np
+    import requests
+    from requests.adapters import BaseAdapter
+
+    sent_payloads: list[dict[str, Any]] = []
+
+    class RecordingAdapter(BaseAdapter):
+        def send(self, request, **kwargs):
+            payload = json.loads(request.body.decode("utf-8"))
+            sent_payloads.append(payload)
+            resp = requests.Response()
+            resp.status_code = 200
+            resp._content = json.dumps(
+                {
+                    "data": [
+                        {"index": i, "embedding": [float(i), 0.5]}
+                        for i in range(len(payload["input"]))
+                    ]
+                }
+            ).encode("utf-8")
+            return resp
+
+        def close(self):
+            pass
+
+    def fail_pillow_import(module: str, *args, **kwargs):
+        raise AssertionError(f"unexpected optional import: {module}")
+
+    monkeypatch.setattr(
+        "lancedb.embeddings.jinaai.attempt_import_or_raise", fail_pillow_import
+    )
+
+    session = requests.Session()
+    session.mount("https://", RecordingAdapter())
+
+    func: Any = JinaEmbeddings(api_key="test-key")
+    func.__dict__["_session"] = session
+
+    assert func.generate_text_embeddings(np.array(["hello", "world"])) == [
+        [0.0, 0.5],
+        [1.0, 0.5],
+    ]
+    assert sent_payloads[-1] == {"input": ["hello", "world"], "model": func.name}
+
+    assert func.generate_text_embeddings(np.array("single")) == [[0.0, 0.5]]
+    assert sent_payloads[-1] == {"input": ["single"], "model": func.name}
+
+    assert func.compute_source_embeddings(
+        np.array(["hello", None, "world"], dtype=object)
+    ) == [[0.0, 0.5], None, [1.0, 0.5]]
+    assert sent_payloads[-1] == {"input": ["hello", "world"], "model": func.name}
