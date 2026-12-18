@@ -85,10 +85,7 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         ).to(self.device)
 
         with torch.no_grad():
-            text_features = self._model.get_text_features(**text_inputs)
-            if self.normalize:
-                text_features = text_features / text_features.norm(dim=-1, keepdim=True)
-            return text_features.cpu().detach().numpy().squeeze()
+            return self._feature_vector(self._model.get_text_features(**text_inputs))
 
     def sanitize_input(self, images: IMAGES) -> Union[List[bytes], np.ndarray]:
         if isinstance(images, (str, bytes)):
@@ -137,14 +134,20 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
     def _encode_and_normalize_image(self, image_tensor: "torch.Tensor") -> np.ndarray:
         torch = self._torch
         with torch.no_grad():
-            image_features = self._model.get_image_features(
-                image_tensor.to(self.device)
+            return self._feature_vector(
+                self._model.get_image_features(image_tensor.to(self.device))
             )
-            if self.normalize:
-                image_features = image_features / image_features.norm(
-                    dim=-1, keepdim=True
-                )
-            return image_features.cpu().detach().numpy().squeeze()
+
+    def _feature_vector(self, features) -> np.ndarray:
+        # Transformers 4 returns a tensor. Transformers 5 returns a model
+        # output or a tuple of (last_hidden_state, pooler_output, ...).
+        if isinstance(features, tuple):
+            features = features[1]
+        else:
+            features = getattr(features, "pooler_output", features)
+        if self.normalize:
+            features = features / features.norm(dim=-1, keepdim=True)
+        return features.cpu().detach().numpy().squeeze()
 
     def _to_pil(self, image: Union[str, bytes, "PIL.Image.Image"]):
         PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
