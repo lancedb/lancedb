@@ -6919,24 +6919,46 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         from lancedb.table import _requires_local_namespace_execution
 
         operations = getattr(self._table, "_pushdown_operations", None)
-        if (
-            isinstance(operations, (set, frozenset))
-            and "QueryTable" in operations
-            and (
-                _requires_local_namespace_execution(
-                    self._vector_query.to_query_object()
-                )
-                or _requires_local_namespace_execution(
-                    self._fts_query.to_query_object()
-                )
-            )
-        ):
-            # Both ranks must describe the same snapshot for row-ID fusion.
-            self._vector_query._force_local_namespace_execution()
-            self._fts_query._force_local_namespace_execution()
+        if isinstance(operations, (set, frozenset)) and "QueryTable" in operations:
+            vector_request = self._vector_query.to_query_object()
+            fts_request = self._fts_query.to_query_object()
+            if (
+                _requires_local_namespace_execution(vector_request)
+                or _requires_local_namespace_execution(fts_request)
+                or self._namespace_vector_requires_local(vector_request, schema)
+            ):
+                # Both ranks must describe the same snapshot for row-ID fusion.
+                self._vector_query._force_local_namespace_execution()
+                self._fts_query._force_local_namespace_execution()
 
         if self._reranker is None:
             self._reranker = RRFReranker()
+
+    def _namespace_vector_requires_local(
+        self, query: Query, schema: Optional[pa.Schema]
+    ) -> bool:
+        """Mirror native namespace admission for the vector column's type."""
+        schema = self._table.schema if schema is None else schema
+        vectors = query.vector
+        if vectors is None or len(vectors) == 0:
+            return True
+        dimension = len(vectors[0]) if isinstance(vectors[0], list) else len(vectors)
+        try:
+            column = query.vector_column or inf_vector_column_query(
+                schema, dim=dimension
+            )
+            column_type = schema
+            for name in _parse_field_path(column):
+                column_type = column_type.field(name).type
+        except (KeyError, ValueError):
+            # Let Embedded query execution report invalid column selection.
+            return True
+        if isinstance(column_type, pa.FixedShapeTensorType):
+            column_type = column_type.storage_type
+        return not (
+            pa.types.is_fixed_size_list(column_type)
+            and pa.types.is_float32(column_type.value_type)
+        )
 
 
 _BUILTIN_SYNC_TO_ARROW = frozenset(

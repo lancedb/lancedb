@@ -2969,6 +2969,41 @@ def test_namespace_hybrid_vector_fallback_keeps_consistent_snapshot(
     assert calls == []
 
 
+@pytest.mark.parametrize("dtype", [pa.float16(), pa.float64(), pa.float32()])
+def test_builtin_namespace_hybrid_vector_type_snapshot(tmp_path, dtype):
+    from lancedb.index import FTS
+
+    db = lancedb.connect(tmp_path)
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("vector", pa.list_(dtype, 2)),
+            ("text", pa.string()),
+        ]
+    )
+    original = db.create_table(
+        "t", [{"id": 1, "vector": [0.0, 0.0], "text": "hello"}], schema=schema
+    )
+    original.create_index("text", config=FTS())
+    table = lancedb.connect_namespace(
+        "dir",
+        {"root": str(tmp_path), "manifest_enabled": "false"},
+        namespace_client_pushdown_operations=["QueryTable"],
+    ).open_table("t")
+    assert table.count_rows() == 1
+    replacement = db.create_table(
+        "t",
+        [{"id": 2, "vector": [100.0, 100.0], "text": "hello"}],
+        schema=schema,
+        mode="overwrite",
+    )
+    replacement.create_index("text", config=FTS())
+    query = table.search(query_type="hybrid").vector([0.0, 0.0]).text("hello")
+    expected = {2} if dtype == pa.float32() else {1}
+    assert set(query.to_arrow()["id"].to_pylist()) == expected
+    assert set(query.to_batches().read_all()["id"].to_pylist()) == expected
+
+
 @pytest.mark.parametrize(
     "case",
     ["combined_fields", "auto_fuzziness", "document_granularity"],
