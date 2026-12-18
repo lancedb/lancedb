@@ -66,6 +66,26 @@ pub trait Scannable: Send {
     ///
     /// Returns [`Error::NotSupported`] if this source cannot be split, or
     /// [`Error::InvalidInput`] if `max_rows` is `0`.
+    ///
+    /// # Example
+    ///
+    /// Scan the returned chunks in order, processing each batch as it arrives:
+    ///
+    /// ```rust
+    /// use futures::TryStreamExt;
+    /// use lancedb::data::scannable::Scannable;
+    ///
+    /// async fn count_rows(source: &dyn Scannable) -> lancedb::Result<usize> {
+    ///     let mut rows = 0;
+    ///     for mut chunk in source.split(1_024)? {
+    ///         let mut batches = chunk.scan_as_stream();
+    ///         while let Some(batch) = batches.try_next().await? {
+    ///             rows += batch.num_rows();
+    ///         }
+    ///     }
+    ///     Ok(rows)
+    /// }
+    /// ```
     fn split(&self, max_rows: usize) -> Result<Vec<Box<dyn Scannable>>> {
         validate_split_max_rows(max_rows)?;
         Err(Error::NotSupported {
@@ -1792,7 +1812,7 @@ mod tests {
                 arrow_schema::Field::new("a", arrow_schema::DataType::Int64, true),
                 arrow_schema::Field::new("b", arrow_schema::DataType::Int64, true),
             ]));
-            let schema_ba = Arc::new(arrow_schema::Schema::new(vec![
+            let reordered_schema = Arc::new(arrow_schema::Schema::new(vec![
                 arrow_schema::Field::new("b", arrow_schema::DataType::Int64, true),
                 arrow_schema::Field::new("a", arrow_schema::DataType::Int64, true),
             ]));
@@ -1806,7 +1826,7 @@ mod tests {
             )
             .unwrap();
             let b1 = RecordBatch::try_new(
-                schema_ba,
+                reordered_schema,
                 vec![
                     Arc::new(Int64Array::from(vec![30, 40])) as ArrayRef,
                     Arc::new(Int64Array::from(vec![3, 4])) as ArrayRef,
