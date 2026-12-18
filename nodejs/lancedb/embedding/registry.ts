@@ -69,6 +69,16 @@ export class EmbeddingFunctionRegistry {
   #trustedConfigs = new Set<string>();
   #restored = new WeakSet<EmbeddingFunction>();
   #resolvingFromMetadata = false;
+  #generation = 0;
+
+  /**
+   * @ignore
+   * Monotonic counter incremented when registry definitions, variables, or
+   * trust approvals change.
+   */
+  get cacheGeneration(): number {
+    return this.#generation;
+  }
 
   /**
    * Get the number of registered functions
@@ -103,6 +113,7 @@ export class EmbeddingFunctionRegistry {
       if (options.safeToRestore) {
         self.#safeToRestore.add(alias);
       }
+      self.#generation += 1;
       Reflect.defineMetadata("lancedb::embedding::name", alias, ctor);
       return ctor;
     };
@@ -114,6 +125,7 @@ export class EmbeddingFunctionRegistry {
   >(name: string, ctor: T): T {
     this.#functions.set(name, ctor);
     this.#safeToRestore.add(name);
+    this.#generation += 1;
     Reflect.defineMetadata("lancedb::embedding::name", name, ctor);
     return ctor;
   }
@@ -165,6 +177,7 @@ export class EmbeddingFunctionRegistry {
     this.#trustedConfigs.clear();
     // Keep #restored so retained metadata-derived instances cannot grant trust after reset.
     getBuiltInFunctions(this).clear();
+    this.#generation += 1;
   }
 
   /**
@@ -187,6 +200,7 @@ export class EmbeddingFunctionRegistry {
     } else {
       this.#allowedModels.add(modelKey(model, revision));
     }
+    this.#generation += 1;
   }
 
   /**
@@ -198,6 +212,7 @@ export class EmbeddingFunctionRegistry {
    */
   allowEndpoint(url: string): void {
     this.#allowedEndpoints.add(normalizeUrl(url));
+    this.#generation += 1;
   }
 
   /**
@@ -215,6 +230,7 @@ export class EmbeddingFunctionRegistry {
    */
   allowFunction(name: string): void {
     this.#allowedFunctions.add(name);
+    this.#generation += 1;
   }
 
   /**
@@ -369,15 +385,27 @@ export class EmbeddingFunctionRegistry {
     }
     const ctor = func.constructor as EmbeddingFunctionConstructor;
     const options = func.toJSON();
+    let changed = false;
     if (!this.#safeToRestore.has(name)) {
-      this.#trustedConfigs.add(configKey(name, options));
+      const key = configKey(name, options);
+      if (!this.#trustedConfigs.has(key)) {
+        this.#trustedConfigs.add(key);
+        changed = true;
+      }
     }
     const publicOptions = this.#resolvePublicOptions(
       options,
       sensitiveKeysOf(ctor),
     );
     for (const [model, revision] of ctor.loadedModels?.(publicOptions) ?? []) {
-      this.#allowedModels.add(modelKey(model, revision));
+      const key = modelKey(model, revision);
+      if (!this.#allowedModels.has(key)) {
+        this.#allowedModels.add(key);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.#generation += 1;
     }
     for (const url of ctor.endpoints?.(publicOptions) ?? []) {
       this.allowEndpoint(url);
@@ -484,6 +512,7 @@ export class EmbeddingFunctionRegistry {
     } else {
       this.#secretVariables.delete(name);
     }
+    this.#generation += 1;
   }
 
   /**
@@ -525,7 +554,8 @@ function normalizeUrl(url: string): string {
   return url.replace(/\/+$/, "");
 }
 
-function configKey(name: string, options: FunctionOptions): string {
+/** @ignore */
+export function configKey(name: string, options: FunctionOptions): string {
   return JSON.stringify([name, sortKeys(options)]);
 }
 

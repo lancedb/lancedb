@@ -56,6 +56,7 @@ import {
   isBlobField,
   withBlobBytes,
 } from "./blob";
+import { type TableEmbeddingFunctionCache } from "./embedding/cache";
 import { type EmbeddingFunction } from "./embedding/embedding_function";
 import {
   EmbeddingFunctionConfig,
@@ -2076,6 +2077,7 @@ async function applyEmbeddingsFromMetadata(
   table: ArrowTable,
   schema: Schema,
   useDestinationVectorType: boolean,
+  embeddingCache?: TableEmbeddingFunctionCache,
 ): Promise<ArrowTable> {
   const registry = getRegistry();
   const functions = parseEmbeddingMetadata(
@@ -2102,10 +2104,15 @@ async function applyEmbeddingsFromMetadata(
         `Cannot apply embedding function because the source column '${sourceColumn}' was not present in the data`,
       );
     }
-    const resolved = await registry.parseFunctions(
-      new Map([["embedding_functions", JSON.stringify([entry])]]),
-    );
-    const embedding = resolved.get(vectorColumn)!.function;
+    let embedding: EmbeddingFunction;
+    if (embeddingCache !== undefined) {
+      embedding = await embeddingCache.resolve(entry);
+    } else {
+      const resolved = await registry.parseFunctions(
+        new Map([["embedding_functions", JSON.stringify([entry])]]),
+      );
+      embedding = resolved.get(vectorColumn)!.function;
+    }
     const schemaType = schema.fields.find((f) => f.name === vectorColumn)!.type;
     const { vectors, vectorType } = await embedMissingRows(
       source,
@@ -2154,7 +2161,10 @@ async function applyEmbeddings<T>(
   table: ArrowTable,
   embeddings?: EmbeddingFunctionConfig,
   schema?: SchemaLike,
-  options?: { useDestinationVectorType: boolean },
+  options?: {
+    useDestinationVectorType?: boolean;
+    embeddingCache?: TableEmbeddingFunctionCache;
+  },
 ): Promise<ArrowTable> {
   if (schema !== undefined && schema !== null) {
     const target = sanitizeSchema(schema);
@@ -2177,6 +2187,7 @@ async function applyEmbeddings<T>(
       table,
       schema as Schema,
       options?.useDestinationVectorType ?? false,
+      options?.embeddingCache,
     );
   } else if (embeddings == null || embeddings === undefined) {
     return table;
@@ -2331,7 +2342,10 @@ export async function convertToTable(
   data: Array<Record<string, unknown>>,
   embeddings?: EmbeddingFunctionConfig,
   makeTableOptions?: Partial<MakeArrowTableOptions>,
-  internalOptions?: { schemaTrusted?: boolean },
+  internalOptions?: {
+    schemaTrusted?: boolean;
+    embeddingCache?: TableEmbeddingFunctionCache;
+  },
 ): Promise<ArrowTable> {
   let processedData = data;
 
@@ -2358,7 +2372,9 @@ export async function convertToTable(
     undefined,
     internalOptions,
   );
-  return await applyEmbeddings(table, embeddings, makeTableOptions?.schema);
+  return await applyEmbeddings(table, embeddings, makeTableOptions?.schema, {
+    embeddingCache: internalOptions?.embeddingCache,
+  });
 }
 
 /** Creates the Arrow Type for a Vector column with dimension `dim` */
@@ -2524,7 +2540,10 @@ export async function fromDataToBuffer(
   data: Data,
   embeddings?: EmbeddingFunctionConfig,
   schema?: Schema,
-  internalOptions?: { schemaTrusted?: boolean },
+  internalOptions?: {
+    schemaTrusted?: boolean;
+    embeddingCache?: TableEmbeddingFunctionCache;
+  },
 ): Promise<Buffer> {
   if (schema !== undefined && schema !== null) {
     schema = sanitizeSchema(schema);
@@ -2546,6 +2565,7 @@ export async function fromDataToBuffer(
       return serializeTableToBuffer(
         await applyEmbeddings(alignedTable, embeddings, schema, {
           useDestinationVectorType: true,
+          embeddingCache: internalOptions?.embeddingCache,
         }),
       );
     } else {
