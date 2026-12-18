@@ -76,95 +76,202 @@ routine delete example. See [Compaction](/maintenance/compaction) and
 
 ## Permanently erase deleted data {#permanent-erasure}
 
-Deleting rows removes them from current query results, but it is a soft delete.
-The current table version records deleted row addresses while the data files can
-still contain the deleted values. To meet erasure obligations such as GDPR Article 17
-("without undue delay"), schedule a job that completes all three
-steps: rewrite the data files without deleted rows, prune old versions and
-unreferenced files, and remove deleted values from indexes. None of these steps
-is guaranteed until the whole workflow finishes.
+Deleting rows removes them from current queries. The current table version
+records the deletion, but data files, [Managed blob objects](#permanent-erasure-managed-blobs),
+older versions, and indexes can still contain those values.
+
+Schedule maintenance to rewrite affected data files, rebuild affected indexes,
+and prune the versions and files that still contain deleted data. A successful
+maintenance call or job is not proof of physical removal. Use the
+[verification checklist](#permanent-erasure-verify) before marking erasure complete.
 
 ### LanceDB Embedded {#permanent-erasure-embedded}
 
 In LanceDB Embedded, `optimize()` runs compaction, pruning, and index
-maintenance. Compaction only rewrites a fragment when its deleted-row fraction
-reaches `materialize_deletions_threshold`, which defaults to `0.1`. Set the
-threshold to `0` in the scheduled erasure job so every fragment with deleted
-rows is rewritten. For example, run this daily after deletes are committed:
+maintenance. The default `materialize_deletions_threshold` is `0.1`. With
+`materialize_deletions` enabled, set the threshold to `0` to make every fragment
+with deleted rows eligible for rewriting. This does not rewrite shared Managed
+blob objects.
+
+<Warning>
+The examples use zero retention to make older versions eligible immediately.
+Only use this after coordinating with readers and writers that might depend on
+those versions. Keep a longer retention window if they still need that history.
+</Warning>
 
 <CodeGroup>
 <CodeBlock filename="Python" language="python" icon="python">
 {PyPermanentEraseDeletedRows}
 </CodeBlock>
+
+```rust Rust icon="rust"
+use lancedb::table::{CompactionOptions, OptimizeAction, optimize::Duration};
+
+table
+    .optimize(OptimizeAction::Compact {
+        options: CompactionOptions {
+            materialize_deletions: true,
+            materialize_deletions_threshold: 0.0,
+            ..Default::default()
+        },
+        remap_options: None,
+    })
+    .await?;
+
+table
+    .optimize(OptimizeAction::Prune {
+        older_than: Some(Duration::zero()),
+        delete_unverified: Some(false),
+        error_if_tagged_old_versions: Some(true),
+    })
+    .await?;
+```
 </CodeGroup>
 
-- `cleanup_older_than` prunes old versions that still reference the
-  pre-compaction files. Its default is 7 days. A shorter window, including
-  `timedelta(0)`, removes old versions promptly but breaks readers and writers
-  still using them, so coordinate concurrent users first. Tagged versions are
-  retained regardless of age; delete or move any tag pointing at a version
-  containing erased data. Cleanup also retains files from failed transactions
-  newer than 7 days unless `delete_unverified=True`, which is unsafe while any
-  other process may write to the table. Only enable it after confirming no
-  writers are active.
+- Python's `cleanup_older_than` and Rust's `older_than` default to 7 days.
+  Tagged versions are retained regardless of age. The Rust example reports an
+  error if old tagged versions would be kept. Review tags that still point to
+  affected versions before pruning. [Unverified files](/maintenance/cleanup#unverified)
+  younger than 7 days can also remain; the examples keep that protection on.
 - Indexes can contain copies of indexed values, including vector, full-text, and
-  scalar indexes. `optimize()` runs index maintenance, but on tables with
-  stable row IDs compaction does not remap index entries. Rebuild affected
-  indexes with their original configuration and `replace=True` after
-  compaction, for example with `table.create_index(..., replace=True)` or
-  `table.create_fts_index(..., replace=True)`. Because `optimize()` prunes
-  before index optimization, run cleanup after the rebuild or call `optimize()`
-  again so versions and superseded index files created before the rebuild are
-  also removed.
+  scalar indexes. On tables with stable row IDs, compaction does not remap index
+  entries. Rebuild affected indexes with their original configuration, for
+  example with Python's `table.create_index(..., replace=True)` or
+  `table.create_fts_index(..., replace=True)`. Run pruning again after the
+  rebuild so that versions referencing the superseded index files can expire.
 
-The Python API exposes the deletion compaction settings through
-`compaction_options`; Rust uses `CompactionOptions` with
-`OptimizeAction::Compact`, then `OptimizeAction::Prune`. TypeScript's
-`optimize()` does not expose `materialize_deletions_threshold`.
+TypeScript's Embedded `optimize()` does not expose
+`materialize_deletions_threshold`. If the available maintenance settings
+cannot rewrite affected fragments, see [Copy live data to an independent table](#permanent-erasure-independent-copy).
 
 ### LanceDB Enterprise {#permanent-erasure-enterprise}
 
 In LanceDB Enterprise, `optimize()` submits compaction only. It does not prune
-old versions, and its per-job compaction options do not expose
-`materialize_deletions_threshold`. Schedule the following workflow:
+old versions or wait for compaction to finish. Use the job-returning SDK methods
+on a compatible deployment.
 
 1. Delete rows with `table.delete(...)` or SQL `DELETE`.
-2. Submit a manual compaction job with `compact_async()` (or SQL
-   `OPTIMIZE ... REWRITE DATA`) and wait for it to complete. Compaction uses the
-   default deletion threshold and does not guarantee rewriting a fragment whose
-   deleted fraction is below that threshold.
-3. After compaction completes, submit manual cleanup with
-   `cleanup_async(min_age_seconds=0)` to prune old versions and their files.
-   Follow the [coordination requirements](/maintenance/cleanup#enterprise-manual-cleanup):
-   disable automatic cleanup, drain workers, and prevent concurrent writes, tag
-   changes, branch creation, and restores while it runs.
-4. Rebuild indexes that contain erased values and wait for the resulting index
-   or remap jobs to finish, or drop and recreate the affected indexes. Submit
-   cleanup again afterward so versions superseded by the rebuild and their old
-   index files are pruned.
+2. Submit manual compaction (`compact_async()` in Python/Rust,
+   `compactAsync()` in TypeScript) and inspect the result after waiting.
+   `more_work` means the job's source-row budget left eligible work;
+   `partial_commit` or a nonzero `rows_failed` means some planned rewrites
+   did not commit. Stop and keep erasure pending. Inspect the job, address
+   the failure or adjust the budget as needed, and verify progress when
+   resubmitting compaction. Even a result reporting 100% only covers the work
+   planned for that job. See [compaction job results](/maintenance/compaction#compaction-jobs).
+   The per-job options cannot lower the deletion threshold to rewrite fragments
+   below it.
+3. Follow the [manual cleanup coordination requirements](/maintenance/cleanup#enterprise-manual-cleanup)
+   before submitting cleanup: disable automatic cleanup, drain existing workers,
+   and coordinate access, including writes, tags, branches, and restores.
+   Wait for cleanup and inspect the result. A nonzero failed-delete count
+   means some objects remain; an unknown count is not zero.
+4. Rebuild affected indexes and wait for the resulting index or remap jobs to
+   finish, or drop and recreate the affected indexes. Run cleanup again
+   after the rebuild with the same result checks, so versions and files
+   superseded by the rebuild can be removed.
+
+These examples stop on incomplete results. Passing both job checks means you
+can proceed to index maintenance and storage verification; it does not establish
+that erasure is complete.
 
 <CodeGroup>
 ```python Python icon="python"
-compaction = table.compact_async()
-compaction.wait()
+compaction = table.compact_async().wait()
+if compaction.more_work or compaction.partial_commit or compaction.rows_failed:
+    raise RuntimeError("Erasure pending: compaction left work or uncommitted rows")
 
-cleanup = table.cleanup_async(min_age_seconds=0)
-cleanup.wait()
+cleanup = table.cleanup_async(min_age_seconds=0).wait()
+if not cleanup.statistics_complete or cleanup.failed_deletes != 0:
+    raise RuntimeError("Erasure pending: cleanup deletion outcome is incomplete")
 ```
 
 ```python Python async icon="python"
-compaction = await table.compact_async()
-await compaction.wait()
+compaction_job = await table.compact_async()
+compaction = await compaction_job.wait()
+if compaction.more_work or compaction.partial_commit or compaction.rows_failed:
+    raise RuntimeError("Erasure pending: compaction left work or uncommitted rows")
 
-cleanup = await table.cleanup_async(min_age_seconds=0)
-await cleanup.wait()
+cleanup_job = await table.cleanup_async(min_age_seconds=0)
+cleanup = await cleanup_job.wait()
+if not cleanup.statistics_complete or cleanup.failed_deletes != 0:
+    raise RuntimeError("Erasure pending: cleanup deletion outcome is incomplete")
+```
+
+```typescript TypeScript icon="square-js"
+const compaction = await (await table.compactAsync()).wait();
+if (
+  compaction.moreWork || compaction.partialCommit || compaction.rowsFailed !== 0
+) {
+  throw new Error("Erasure pending: compaction left work or uncommitted rows");
+}
+
+const cleanup = await (await table.cleanupAsync({ minAgeSeconds: 0 })).wait();
+if (!cleanup.statisticsComplete || cleanup.failedDeletes !== 0) {
+  throw new Error("Erasure pending: cleanup deletion outcome is incomplete");
+}
+```
+
+```rust Rust icon="rust"
+use lancedb::{Table, table::CleanupOptions};
+
+async fn run_maintenance(table: &Table) -> Result<(), Box<dyn std::error::Error>> {
+    let compaction = table.compact_async(Default::default()).await?.wait().await?;
+    if compaction.more_work || compaction.partial_commit || compaction.rows_failed != 0 {
+        return Err("Erasure pending: compaction left work or uncommitted rows".into());
+    }
+
+    let cleanup = table
+        .cleanup_async(CleanupOptions::new().min_age_seconds(0))
+        .await?
+        .wait()
+        .await?;
+    if !cleanup.statistics_complete || cleanup.failed_deletes != Some(0) {
+        return Err("Erasure pending: cleanup deletion outcome is incomplete".into());
+    }
+    Ok(())
+}
 ```
 </CodeGroup>
 
-If you need a strict guarantee that also rewrites fragments below the default
-compaction threshold, copy the live rows into a new table, drop the old table,
-and expire the old table's backups and retained versions. Dropping the old table
-does not remove copies held by a clone or a branch, so drop those too.
+If cleanup fails or its outcome is unknown, review the job and remaining
+objects with your deployment or storage administrator. Reconcile what was
+already removed, fix the cause, and retry eligible cleanup under the same
+coordination requirements. A timeout leaves the job running; inspect it before
+submitting another. Cleanup statistics exclude best-effort auxiliary sweeps,
+even when the reported failure count is zero.
+
+### Shared Managed blob packs {#permanent-erasure-managed-blobs}
+
+Compaction preserves [Managed Blob v2](/management/table#managed-blobs)
+descriptors and their payload objects. Cleanup deletes whole objects.
+When a surviving row references a shared pack, the pack remains, including
+any bytes from deleted rows. Repeating compaction or cleanup does not remove
+that live reference. Never delete Managed `_blobs/` objects directly.
+
+Removing those bytes requires rewriting the surviving payloads so they no
+longer refer to the old pack, then safely retiring all references to it.
+Use the independent-copy workflow below if your deployment does not provide a
+supported payload rewrite.
+
+### Copy live data to an independent table {#permanent-erasure-independent-copy}
+
+If maintenance cannot rewrite the affected data (for example, in a shared
+Managed blob pack or a fragment below the Enterprise deletion threshold), read
+only live rows from the current snapshot and insert them into a new table with
+independent storage. For Blob v2, use a supported
+[blob read API](/management/table#multimodal-read-blobs) to materialize each live
+payload as bytes, and [ingest the bytes](/management/table#multimodal-blob-v2-ingest)
+into the new table. Copying only descriptors or using a shallow clone leaves
+references rather than independent payloads. Check the blob read API's support
+for your table type and deployment. If you cannot materialize every needed
+payload, this workflow cannot establish erasure for that table.
+
+Coordinate writes, verify the new table's live rows and payloads, and switch
+readers and writers before retiring the old table. Dropping the old catalog
+entry alone is insufficient: check for background
+[object teardown](/basics/jobs#teardown) and verify removal from the underlying
+storage. Account for retained references and copies separately.
 
 ### Copies outside table history {#permanent-erasure-copies}
 
@@ -172,15 +279,27 @@ Cleanup protects files still referenced by retained versions or indexes.
 Only unreferenced files are eligible for removal, subject to the cleanup policy.
 Other copies can still retain deleted data:
 
-- **Object storage versioning and replication:** bucket versioning, noncurrent
-  object versions, cross-region replication, and storage snapshots retain old
-  data files. Configure lifecycle expiration for these copies under your
-  erasure policy.
-- **Backups:** independent backups and snapshots must be expired or deleted
-  separately. Pruning table versions does not modify them.
-- **Clones, branches, and tags:** clones and branches can reference the old
-  files, and tagged versions are retained by cleanup. Delete or move tags and
-  drop branches and clones that still reference erased data.
+- **Object storage versioning and replication:** noncurrent object versions,
+  replicas, and storage snapshots can retain old files after the current
+  objects are deleted. Review retention and verify expiration separately.
+- **Backups and exports:** pruning a table does not modify independent
+  backups, snapshots, or exports. Verify their retention and removal separately.
+- **Clones, branches, and tags:** shallow clones and branches can still reference
+  old files. Tagged versions are protected. Resolve these references before
+  counting the referenced files as removed.
+- **External blob objects:** a reference to an externally owned payload is not
+  a table-owned object. Table maintenance does not remove the external payload.
+
+### Verify physical removal {#permanent-erasure-verify}
+
+First confirm the deletion predicate matches no rows in the current table.
+Then check retained versions, affected index files, and any blob packs that
+contained the deleted values. Using storage inventory or your deployment
+administrator's evidence, check that affected data, index, and blob objects
+are gone from the storage in scope, including retained object versions and
+replicas. Check independent copies separately. If references remain, deletion
+failed, or removal cannot be verified, keep erasure pending. Neither a query
+returning no rows nor bytes-removed statistics alone establish physical removal.
 
 ## Complete write workflow {#complete-example}
 
