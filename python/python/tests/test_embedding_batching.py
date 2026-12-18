@@ -73,6 +73,40 @@ def lengths(embeddings):
     return [None if e is None else int(e[0]) for e in embeddings]
 
 
+@pytest.mark.parametrize("provider", ["open-clip", "siglip"])
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_source_embeddings_with_retry"]
+)
+@pytest.mark.parametrize("concurrency", [1, 2])
+def test_image_embedding_concurrency_bounds_model_calls(
+    provider, method, concurrency, monkeypatch
+):
+    func = (
+        get_registry()
+        .get(provider)
+        .model_construct(batch_size=3, max_concurrency=concurrency, max_retries=0)
+    )
+    active = peak = 0
+    lock = threading.Lock()
+
+    def encode(self, image):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            time.sleep(0.02)
+            return [float(image)]
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(type(func), "generate_image_embedding", encode)
+    result = getattr(func, method)(["1", "2", None, "3", "4", "5"])
+    assert result == [[1.0], [2.0], None, [3.0], [4.0], [5.0]]
+    assert peak == concurrency
+
+
 def test_whole_input_is_one_call_without_batch_size():
     func, calls, _ = make_function()
     result = func.compute_source_embeddings_with_retry(pa.array(TEXTS))
