@@ -1831,6 +1831,15 @@ selects the higher version. For reproducible reports, record
 `table.current_branch()` and `table.version` for each input after checkout.
 To read the same snapshot again, pass both values to
 `db.open_table(name, branch=branch, version=version)`.
+
+In TypeScript, pass a `Date` to `table.checkout(cutoff)`. A `Date` has
+millisecond precision, so the cutoff includes the whole millisecond and a
+timestamp from `table.listVersions()` selects its own version. A commit later in
+the same millisecond also qualifies. An invalid `Date`, or a cutoff with no
+retained version, rejects with an error. To read the same snapshot again, record
+`table.currentBranch()` and `await table.version()` after checkout. To read it
+again, call
+`db.openTable(name, undefined, { branch: branch ?? undefined, version })`.
 */}
 
 #### Restore a Version Snapshot {#versioning-restore-a-version-snapshot}

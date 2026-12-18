@@ -4269,6 +4269,66 @@ describe("when dealing with versioning", () => {
     );
   });
 
+  // Keeps consecutive commits in different milliseconds
+  const nextMillisecond = () => new Promise((r) => setTimeout(r, 5));
+
+  it("can checkout by timestamp", async () => {
+    const con = await connect(tmpDir.name);
+    const table = await con.createTable("vectors", [{ id: 1 }]);
+    await nextMillisecond();
+    const between = new Date();
+    await nextMillisecond();
+    await table.add([{ id: 2 }]);
+    await nextMillisecond();
+    await table.add([{ id: 3 }]);
+    const versions = await table.listVersions();
+
+    await table.checkout(between);
+    expect(await table.version()).toBe(1);
+    expect(await table.countRows()).toBe(1);
+    await expect(table.add([{ id: 4 }])).rejects.toThrow(
+      "table cannot be modified when a specific version is checked out",
+    );
+
+    // Each version's own timestamp selects that version
+    for (const { version, timestamp } of versions) {
+      await table.checkout(timestamp);
+      expect(await table.version()).toBe(version);
+    }
+
+    // A failed checkout leaves the handle where it was
+    await table.checkout(2);
+    await expect(
+      table.checkout(new Date(versions[0].timestamp.getTime() - 1)),
+    ).rejects.toThrow("No table version is available at or before");
+    await expect(table.checkout(new Date(Number.NaN))).rejects.toThrow(
+      "checkout timestamp is an invalid Date",
+    );
+    await expect(table.checkout(new Date(8.64e15))).rejects.toThrow(
+      "checkout timestamp is out of range",
+    );
+    expect(await table.version()).toBe(2);
+
+    await table.checkoutLatest();
+    expect(await table.countRows()).toBe(3);
+  });
+
+  it("checks out by timestamp on the handle's branch", async () => {
+    const con = await connect(tmpDir.name);
+    const table = await con.createTable("vectors", [{ id: 1 }]);
+    const branch = await (await table.branches()).create("exp");
+    await branch.add([{ id: 2 }]);
+    const branchTime = (await branch.listVersions()).at(-1)!;
+    await nextMillisecond();
+    await branch.add([{ id: 3 }]);
+    await table.add([{ id: 4 }, { id: 5 }, { id: 6 }]);
+
+    await branch.checkout(branchTime.timestamp);
+    expect(branch.currentBranch()).toBe("exp");
+    expect(await branch.version()).toBe(branchTime.version);
+    expect(await branch.countRows()).toBe(2);
+  });
+
   it("rejects a fractional checkout version", async () => {
     const con = await connect(tmpDir.name);
     const table = await con.createTable("vectors", [

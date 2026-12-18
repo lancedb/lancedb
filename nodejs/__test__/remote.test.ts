@@ -4394,6 +4394,42 @@ describe("table overrides", () => {
     },
   );
 
+  it("checks out by timestamp with millisecond precision", async () => {
+    const versions = [
+      { version: 1, timestamp: "2026-01-02T03:04:05.122Z" },
+      // The last nanosecond of the .123 millisecond, then the next millisecond
+      { version: 2, timestamp: "2026-01-02T03:04:05.123999999Z" },
+      { version: 3, timestamp: "2026-01-02T03:04:05.124Z" },
+    ];
+    await withMockDatabase(
+      (req, res) => {
+        let body = "";
+        req.on("data", (chunk) => {
+          body += chunk;
+        });
+        req.on("end", () => {
+          const payload = req.url?.includes("/version/list/")
+            ? { versions }
+            : {
+                version: JSON.parse(body || "{}").version ?? 3,
+                schema: { fields: [] },
+              };
+          res.writeHead(200).end(JSON.stringify(payload));
+        });
+      },
+      async (db) => {
+        const table = await db.openTable("test");
+        await table.checkout(new Date("2026-01-02T03:04:05.123Z"));
+        expect(await table.version()).toBe(2);
+        await table.checkout(new Date("2026-01-02T03:04:05.122Z"));
+        expect(await table.version()).toBe(1);
+        await expect(
+          table.checkout(new Date("2026-01-02T03:04:05.121Z")),
+        ).rejects.toThrow("No table version is available at or before");
+      },
+    );
+  });
+
   it("rejects writes on historical and closed handles before HTTP", async () => {
     const requests: string[] = [];
     await withMockDatabase(
