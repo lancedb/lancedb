@@ -3052,7 +3052,17 @@ impl<S: HttpSend> RemoteTable<S> {
             request = request.header(QUERY_SNAPSHOT_HEADER, identity);
         }
         let freshness = snapshot.read.freshness;
-        let (request_id, response) = self.client.send(freshness.apply(request)).await?;
+        let _permit = self
+            .client
+            .blob_request_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("blob request semaphore is never closed");
+        let (request_id, response) = self
+            .client
+            .send_with_retry(freshness.apply(request), None, true)
+            .await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -3063,16 +3073,6 @@ impl<S: HttpSend> RemoteTable<S> {
                 status_code: Some(StatusCode::BAD_REQUEST),
                 ..
             }) if source.to_string().contains("missing field `row_ids`") => return Ok(None),
-            Err(Error::Http {
-                source,
-                status_code: Some(StatusCode::SERVICE_UNAVAILABLE),
-                ..
-            }) if source
-                .to_string()
-                .contains("plan executors must be upgraded to resolve blob locations") =>
-            {
-                return Ok(None);
-            }
             Err(error) => return Err(error),
         };
         #[derive(Deserialize)]
@@ -4104,7 +4104,6 @@ mod tests {
     #[case::metadata(200, r#"{"metadata_only":true,"sizes":[4]}"#, 2)]
     #[case::old_request(400, "missing field `row_ids` at line 1 column 95", 3)]
     #[case::old_route(404, "", 3)]
-    #[case::old_executor(503, "plan executors must be upgraded to resolve blob locations", 3)]
     #[case::old_locations(200, r#"{"sources":[{"url":"https://objects.example/ignored"}],"items":[{"kind":"presigned","source_index":0,"offset":0,"size":99}],"sizes":[99]}"#, 3)]
     #[tokio::test]
     async fn remote_blob_files_pin_metadata_and_fallback_across_chunks(
