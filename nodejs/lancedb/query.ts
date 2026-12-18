@@ -1420,7 +1420,9 @@ export class StandardQueryBase<
     return this;
   }
 
+  /** @hidden */
   protected currentPageToken?: string;
+  /** @hidden */
   protected paginationConfigured = false;
 
   /**
