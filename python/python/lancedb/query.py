@@ -8890,6 +8890,8 @@ class AsyncVectorQueryBase:
         data and the recall that you need to achieve.
         """
         self._inner.ef(ef)
+        # Kept in Python so a hybrid query can read it without an FFI call.
+        self._ef = ef
         return self
 
     def approx_mode(self, approx_mode: Literal["fast", "normal", "accurate"]) -> Self:
@@ -8953,6 +8955,7 @@ class AsyncVectorQueryBase:
         uncompressed vector.
         """
         self._inner.refine_factor(refine_factor)
+        self._refine_factor = refine_factor
         return self
 
     def distance_type(self, distance_type: str) -> Self:
@@ -9009,6 +9012,8 @@ class AsyncVectorQuery(
         self._reranker = None
         self._query_string = None
         self._force_local_namespace: bool = False
+        self._ef: Optional[int] = None
+        self._refine_factor: Optional[int] = None
 
     def _force_local_namespace_execution(self) -> "AsyncVectorQuery":
         """Mark this vector query to always execute locally (never namespace pushdown).
@@ -9106,27 +9111,29 @@ class AsyncVectorQuery(
             columns = []
 
         if isinstance(query, str):
-            return self._inherit_query_options(
-                AsyncHybridQuery(
-                    self._inner.nearest_to_text(
-                        {
-                            "query": query,
-                            "columns": columns,
-                            "operator": fts_query.operator,
-                        }
-                    ),
-                    self._table,
-                    reranker=self._reranker,
-                )
+            hybrid = AsyncHybridQuery(
+                self._inner.nearest_to_text(
+                    {
+                        "query": query,
+                        "columns": columns,
+                        "operator": fts_query.operator,
+                    }
+                ),
+                self._table,
+                reranker=self._reranker,
             )
-        # FullTextQuery object
-        return self._inherit_query_options(
-            AsyncHybridQuery(
+        else:
+            # FullTextQuery object
+            hybrid = AsyncHybridQuery(
                 self._inner.nearest_to_text({"query": query, "columns": columns}),
                 self._table,
                 reranker=self._reranker,
             )
-        )
+        # `ef` and `refine_factor` set before the conversion live on the inner
+        # query, and the hybrid builder tracks them in Python.
+        hybrid._ef = self._ef
+        hybrid._refine_factor = self._refine_factor
+        return self._inherit_query_options(hybrid)
 
     def _vector_batch_input(self) -> Optional[tuple[Optional[str], int]]:
         if hasattr(self._inner, "_multivector_meta"):
@@ -9306,6 +9313,8 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         # WAL-PK-FUSION: delete.
         # Set by `_create_child_queries` when the legs are fused on the key.
         self._pk_fusion: Optional[_wal_hybrid.PkFusion] = None
+        self._ef: Optional[int] = None
+        self._refine_factor: Optional[int] = None
 
     def rerank(
         self,
@@ -9496,15 +9505,10 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         vec_query.offset(0)
         # The window can exceed an explicit `ef` that fit the caller's own page.
         # Raise `ef` on the vector side to cover it (never on the FTS side).
-        vec_request = vec_query._inner.to_query_request()
-        if vec_request.ef is not None:
+        if self._ef is not None:
             vec_query.ef(
                 _hybrid_vector_ef(
-                    limit,
-                    offset,
-                    self._reranker,
-                    vec_request.ef,
-                    vec_request.refine_factor,
+                    limit, offset, self._reranker, self._ef, self._refine_factor
                 )
             )
 

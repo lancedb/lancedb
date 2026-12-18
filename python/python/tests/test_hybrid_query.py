@@ -1784,7 +1784,8 @@ def test_hybrid_query_explicit_ef_with_hnsw(tmpdir_factory, limit, ef, refine_fa
         return builder
 
     assert len(query(limit).to_list()) == limit
-    with pytest.raises(ValueError, match=_EF_TOO_SMALL):
+    # The native KNN layer can wrap the error in a RuntimeError.
+    with pytest.raises((ValueError, RuntimeError), match=_EF_TOO_SMALL):
         query(20).to_list()
 
 
@@ -1811,8 +1812,16 @@ async def test_async_hybrid_query_explicit_ef_with_hnsw(
         return builder
 
     assert len(await query(limit).to_list()) == limit
-    with pytest.raises(ValueError, match=_EF_TOO_SMALL):
+    # The native KNN layer can wrap the error in a RuntimeError.
+    with pytest.raises((ValueError, RuntimeError), match=_EF_TOO_SMALL):
         await query(20).to_list()
+
+    # `ef` and `refine_factor` set on the vector query before it becomes a
+    # hybrid query are honored too.
+    builder = table.query().nearest_to([0.5, 0.5]).limit(limit).ef(ef)
+    if refine_factor is not None:
+        builder = builder.refine_factor(refine_factor)
+    assert len(await builder.nearest_to_text("match").to_list()) == limit
 
 
 def _stable_top_rows():
