@@ -5149,6 +5149,22 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             fts_columns = [fts_columns]
         self._fts_columns = fts_columns
         self._wand_factor = None
+        self._force_local_namespace = False
+
+    def _force_local_namespace_execution(self) -> "LanceFtsQueryBuilder":
+        """Mark this FTS query to always execute locally (never namespace pushdown).
+
+        This is an internal method used by LanceHybridQueryBuilder to keep the
+        vector and FTS legs on the same local Embedded table snapshot when a
+        vector-side option prevents namespace pushdown.
+
+        Returns
+        -------
+        LanceFtsQueryBuilder
+            self
+        """
+        self._force_local_namespace = True
+        return self
 
     def limit(self, limit: int | None) -> Self:
         # Legacy FTS terminals normalize zero to an unspecified limit. Preserve
@@ -5265,36 +5281,37 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         return self
 
     def to_query_object(self) -> Query:
-        return self._attach_pagination(
-            Query(
-                columns=self._columns,
-                filter=self._where,
-                limit=self._limit,
-                postfilter=self._postfilter,
-                with_row_id=self._with_row_id,
-                with_row_address=self._with_row_address,
-                fragments=self._fragments,
-                fragment_ids=self._fragment_ids,
-                use_rte=self._use_rte,
-                use_scalar_index=self._use_scalar_index,
-                full_text_query=FullTextSearchQuery(
-                    query=self._query_with_phrase_semantics(),
-                    columns=self._fts_columns,
-                    wand_factor=self._wand_factor,
-                    operator=self._operator,
-                ),
-                offset=self._offset,
-                fast_search=self._fast_search,
-                ordered=False
-                if not self._ordered_results and self._reranker is None
-                else None,
-                order_by=self._order_by,
-                io_buffer_size=self._io_buffer_size,
-                batch_readahead=self._batch_readahead,
-                fragment_readahead=self._fragment_readahead,
-                batch_size_bytes=self._batch_size_bytes,
-            )
+        query = Query(
+            columns=self._columns,
+            filter=self._where,
+            limit=self._limit,
+            postfilter=self._postfilter,
+            with_row_id=self._with_row_id,
+            with_row_address=self._with_row_address,
+            fragments=self._fragments,
+            fragment_ids=self._fragment_ids,
+            use_rte=self._use_rte,
+            use_scalar_index=self._use_scalar_index,
+            full_text_query=FullTextSearchQuery(
+                query=self._query_with_phrase_semantics(),
+                columns=self._fts_columns,
+                wand_factor=self._wand_factor,
+                operator=self._operator,
+            ),
+            offset=self._offset,
+            fast_search=self._fast_search,
+            ordered=False
+            if not self._ordered_results and self._reranker is None
+            else None,
+            order_by=self._order_by,
+            io_buffer_size=self._io_buffer_size,
+            batch_readahead=self._batch_readahead,
+            fragment_readahead=self._fragment_readahead,
+            batch_size_bytes=self._batch_size_bytes,
         )
+        if self._force_local_namespace:
+            query._force_local_namespace = True
+        return self._attach_pagination(query)
 
     def output_schema(self) -> pa.Schema:
         """
@@ -6863,6 +6880,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             self._vector_query.search_effort(self._search_effort)
         if self._query_parallelism is not None:
             self._vector_query.query_parallelism(self._query_parallelism)
+            # Keep both hybrid legs on the same Embedded snapshot when
+            # query_parallelism prevents namespace QueryTable pushdown.
+            self._fts_query._force_local_namespace_execution()
         if self._minimum_nprobes is not None:
             self._vector_query.minimum_nprobes(self._minimum_nprobes)
         if self._maximum_nprobes is not None:
@@ -8718,6 +8738,23 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         super().__init__(inner, table)
         self._inner = inner
         self._reranker = None
+        self._force_local_namespace: bool = False
+
+    def _force_local_namespace_execution(self) -> "AsyncFTSQuery":
+        """Mark this FTS query to always execute locally (never namespace pushdown).
+
+        Mirrors AsyncVectorQuery._force_local_namespace_execution() so
+        sync-to-async translation disables Rust-level namespace pushdown too.
+
+        Returns
+        -------
+        AsyncFTSQuery
+            self
+        """
+        self._force_local_namespace = True
+        if hasattr(self._inner, "_disable_namespace_pushdown"):
+            self._inner._disable_namespace_pushdown()
+        return self
 
     async def count_rows(self) -> int:
         """Count all full-text matches satisfying the query's filter.

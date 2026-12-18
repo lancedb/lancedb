@@ -239,8 +239,8 @@ def _requires_local_namespace_execution(
         # Namespace QueryTable cannot represent non-default wand_factor values.
         # wand_factor=1.0 is equivalent to None and remains eligible for pushdown.
         or _fts_forces_local
-        # A hybrid vector subquery carries this sentinel when its FTS sibling
-        # requires local execution, ensuring both legs use the same snapshot.
+        # A hybrid subquery carries this sentinel when its sibling leg requires
+        # Embedded execution, ensuring both legs use the same snapshot.
         or query._force_local_namespace
         # Namespace QueryTable requests have no local scanner memory bound fields.
         or query.io_buffer_size is not None

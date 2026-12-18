@@ -10,8 +10,12 @@ import numpy as np
 import pyarrow as pa
 import pytest
 from lancedb.index import FTS, IvfFlat
-from lancedb.namespace import _query_to_namespace_request
-from lancedb.query import Query
+from lancedb.namespace import (
+    LanceNamespace,
+    LanceNamespaceDBConnection,
+    _query_to_namespace_request,
+)
+from lancedb.query import FullTextSearchQuery, Query
 from lancedb.table import _requires_local_namespace_execution
 from utils import start_server_thread
 
@@ -339,3 +343,113 @@ async def test_enterprise_rejects_explicit_setting_async():
         assert (await table.query().nearest_to(QUERY).to_arrow()).num_rows == 1
         assert len(bodies) == 1
         assert "query_parallelism" not in bodies[0]
+
+
+@pytest.mark.parametrize("setting", EXPLICIT_SETTINGS)
+def test_sync_namespace_hybrid_keeps_both_legs_on_one_snapshot(tmp_path, setting):
+    pytest.importorskip("lance.namespace")
+    from lance.namespace import DirectoryNamespace
+    from lance_namespace import DescribeTableResponse
+
+    db = lancedb.connect(tmp_path)
+    original = db.create_table("t", [{"id": 1, "vector": [0.0, 0.0], "text": "hello"}])
+    original.create_index("text", config=FTS())
+    backend = DirectoryNamespace(root=str(tmp_path), manifest_enabled="false")
+    calls = []
+
+    class Namespace(LanceNamespace):
+        def namespace_id(self):
+            return f"parallelism:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            calls.append(request)
+            return backend.query_table(request).data
+
+    table = LanceNamespaceDBConnection(
+        Namespace(), namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t")
+    assert table.count_rows() == 1
+
+    replacement = db.create_table(
+        "t",
+        [{"id": 2, "vector": [100.0, 100.0], "text": "hello"}],
+        mode="overwrite",
+    )
+    replacement.create_index("text", config=FTS())
+
+    query = (
+        table.search(query_type="hybrid")
+        .vector([0.0, 0.0])
+        .text("hello")
+        .query_parallelism(setting)
+        .limit(10)
+    )
+    assert set(query.to_arrow()["id"].to_pylist()) == {1}
+    assert set(query.to_batches().read_all()["id"].to_pylist()) == {1}
+    assert calls == []
+
+    # Resetting restores standard QueryTable pushdown for both legs.
+    reset_result = query.query_parallelism(None).to_arrow()
+    assert set(reset_result["id"].to_pylist()) == {2}
+    assert len(calls) == 2
+
+
+def test_sync_fts_force_local_propagates_to_rust_async_query(tmp_path, monkeypatch):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("t", [{"id": 1, "vector": [0.0, 0.0], "text": "hello"}])
+    table.create_index("text", config=FTS())
+
+    hybrid = (
+        table.search(query_type="hybrid")
+        .vector([0.0, 0.0])
+        .text("hello")
+        .query_parallelism(1)
+    )
+    hybrid._create_query_builders()
+    fts_query = hybrid._fts_query.to_query_object()
+    assert fts_query._force_local_namespace is True
+    assert _requires_local_namespace_execution(fts_query) is True
+
+    # Resetting leaves the FTS leg eligible for namespace pushdown again.
+    hybrid.query_parallelism(None)._create_query_builders()
+    reset_fts_query = hybrid._fts_query.to_query_object()
+    assert reset_fts_query._force_local_namespace is False
+    assert _requires_local_namespace_execution(reset_fts_query) is False
+
+    disabled_calls = 0
+    original_query = table._table.query
+
+    def tracked_query(*args, **kwargs):
+        q = original_query(*args, **kwargs)
+        orig_nearest_to_text = q.nearest_to_text
+
+        def wrapped_nearest_to_text(*n_args, **n_kwargs):
+            async_fts = orig_nearest_to_text(*n_args, **n_kwargs)
+            inner = async_fts._inner
+
+            class InnerProxy:
+                def _disable_namespace_pushdown(self):
+                    nonlocal disabled_calls
+                    disabled_calls += 1
+                    return inner._disable_namespace_pushdown()
+
+                def __getattr__(self, name):
+                    return getattr(inner, name)
+
+            monkeypatch.setattr(async_fts, "_inner", InnerProxy())
+            return async_fts
+
+        monkeypatch.setattr(q, "nearest_to_text", wrapped_nearest_to_text)
+        return q
+
+    monkeypatch.setattr(table._table, "query", tracked_query)
+    forced_query = Query(
+        full_text_query=FullTextSearchQuery(query="hello", columns=["text"]),
+    )
+    forced_query._force_local_namespace = True
+    async_fts = table._table._sync_query_to_async(forced_query)
+    assert async_fts._force_local_namespace is True
+    assert disabled_calls == 1
