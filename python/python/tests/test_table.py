@@ -10167,6 +10167,19 @@ def test_add_columns_reader_error_is_atomic(mem_db):
     assert table.to_arrow().equals(before)
 
 
+def test_add_columns_reader_mismatched_type_is_atomic(mem_db):
+    table = mem_db.create_table("t", [{"id": 0}])
+    reader = pa.RecordBatchReader.from_batches(
+        pa.schema([("score", pa.int64())]),
+        [pa.record_batch({"score": [1.5]})],
+    )
+    version = table.version
+    with pytest.raises((ValueError, RuntimeError), match="different field types"):
+        table.add_columns(reader)
+    assert table.version == version
+    assert table.to_arrow().to_pylist() == [{"id": 0}]
+
+
 def test_add_columns_reader_collision_is_atomic(mem_db):
     table = mem_db.create_table("column_collision", pa.table({"id": [0, 1]}))
     before, version = table.to_arrow(), table.version

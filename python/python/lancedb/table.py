@@ -12589,7 +12589,7 @@ class AsyncTable:
         if isinstance(transforms, Mapping) and not is_columnar_mapping(transforms):
             return await self._inner.add_columns(list(transforms.items()))
         return await self._inner.add_columns_from_reader(
-            _into_pyarrow_reader(transforms)
+            _check_reader_batch_types(_into_pyarrow_reader(transforms))
         )
 
     async def refresh_column(
