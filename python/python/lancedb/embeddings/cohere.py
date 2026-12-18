@@ -37,6 +37,18 @@ def _is_redirect_error(error: Exception) -> bool:
 MAX_BATCH_SIZE = 96
 
 
+def _validate_vector(vector, api_version: str) -> None:
+    if (
+        not isinstance(vector, list)
+        or not vector
+        or any(
+            type(value) not in (int, float) or not -np.inf < value < np.inf
+            for value in vector
+        )
+    ):
+        raise ValueError(f"Cohere API {api_version} returned an invalid vector")
+
+
 def _sdk_batches_embed(client) -> bool:
     """Whether ``client.embed`` already splits its input into batches.
 
@@ -301,6 +313,8 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
                 raise ValueError(
                     "Cohere API v1 returned an unexpected number of vectors"
                 )
+            for vector in vectors:
+                _validate_vector(vector, "v1")
             return vectors
 
         return self._run_slices(bounds, embed_slice, failed)
@@ -378,6 +392,8 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
                 raise ValueError(
                     "Cohere API v2 returned an unexpected number of vectors"
                 )
+            for vector in vectors:
+                _validate_vector(vector, "v2")
             if any(len(vector) != self.ndims() for vector in vectors):
                 raise ValueError(
                     f"Cohere API v2 returned a vector with an unexpected dimension "

@@ -696,18 +696,20 @@ class TextEmbeddingFunction(EmbeddingFunction):
         # A null text has no embedding. Pass only real texts to the function so none
         # of them has to deal with null, then put None back in its place.
         present = [i for i, text in enumerate(texts) if text is not None]
-        if len(present) == len(texts):
-            return generate(texts)
+        all_present = len(present) == len(texts)
+        if not all_present and not present:
+            return [None] * len(texts)
+        generated = generate(texts if all_present else [texts[i] for i in present])
+        if len(generated) != len(present):
+            raise ValueError(
+                f"{type(self).__name__} returned {len(generated)} embeddings "
+                f"for {len(present)} inputs"
+            )
+        if all_present:
+            return generated
         embeddings = [None] * len(texts)
-        if present:
-            generated = generate([texts[i] for i in present])
-            if len(generated) != len(present):
-                raise ValueError(
-                    f"{type(self).__name__} returned {len(generated)} embeddings "
-                    f"for {len(present)} inputs"
-                )
-            for i, embedding in zip(present, generated):
-                embeddings[i] = embedding
+        for i, embedding in zip(present, generated):
+            embeddings[i] = embedding
         return embeddings
 
     @abstractmethod

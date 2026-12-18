@@ -299,7 +299,17 @@ class JinaEmbeddings(ImageEmbeddingFunction):
                 raise ValueError(
                     f"Jina embedding item at index {index} is missing 'embedding'"
                 )
-            embeddings[index] = item["embedding"]
+            vector = item["embedding"]
+            if (
+                not isinstance(vector, list)
+                or not vector
+                or any(
+                    type(value) not in (int, float) or not -np.inf < value < np.inf
+                    for value in vector
+                )
+            ):
+                raise ValueError(f"Jina returned an invalid embedding at index {index}")
+            embeddings[index] = vector
         if len(embeddings) != len(input):
             raise ValueError(
                 f"Jina returned {len(embeddings)} embeddings for {len(input)} inputs"
