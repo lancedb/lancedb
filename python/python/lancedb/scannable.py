@@ -143,11 +143,38 @@ def _added_child(
     return None
 
 
+def _duplicate_child(data_type: pa.DataType, path: str) -> Optional[str]:
+    if pa.types.is_struct(data_type):
+        names = [field.name for field in data_type]
+        for i, name in enumerate(names):
+            if name in names[:i]:
+                return f"{path}.{name}"
+        for field in data_type:
+            found = _duplicate_child(field.type, f"{path}.{field.name}")
+            if found is not None:
+                return found
+        return None
+    if pa.types.is_map(data_type):
+        return _duplicate_child(data_type.key_type, path) or _duplicate_child(
+            data_type.item_type, path
+        )
+    if _is_list_like(data_type):
+        return _duplicate_child(data_type.value_type, path)
+    return None
+
+
 def _check_no_added_children(schema: pa.Schema, stream_schema: pa.Schema) -> None:
     """Reject struct children that a later batch has but the stream schema lacks.
 
-    Casting the batch to the stream schema would drop their values.
+    Casting the batch to the stream schema would drop their values. A struct
+    with the same child twice is rejected too, since the cast keeps only one.
     """
+    for field in schema:
+        path = _duplicate_child(field.type, field.name)
+        if path is not None:
+            raise ValueError(
+                f"Input iterator yielded a batch with field '{path}' more than once"
+            )
     stream_fields = {field.name: field for field in stream_schema}
     for field in schema:
         if field.name not in stream_fields:

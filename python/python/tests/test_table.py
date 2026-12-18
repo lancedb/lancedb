@@ -1018,6 +1018,30 @@ def test_iterator_rejects_child_growth_in_a_map_key(mem_db: DBConnection, operat
 
 
 @pytest.mark.parametrize("operation", ["add", "create"])
+def test_iterator_rejects_duplicate_struct_children(mem_db: DBConnection, operation):
+    point = pa.struct([("x", pa.int64())])
+    schema = pa.schema([("note", pa.string()), ("point", point)])
+    first = pa.record_batch(
+        {"note": [None], "point": pa.StructArray.from_arrays([[0]], names=["x"])}
+    )
+    # The cast to the stream schema would keep only the first x.
+    second = pa.record_batch(
+        {
+            "note": ["n"],
+            "point": pa.StructArray.from_arrays([[1], [2]], names=["x", "x"]),
+        }
+    )
+    with pytest.raises((ValueError, RuntimeError), match="more than once"):
+        if operation == "add":
+            table = mem_db.create_table("t", schema=schema)
+            table.add(iter([first, second]))
+        else:
+            mem_db.create_table("t", iter([first, second]), schema=schema)
+    if operation == "add":
+        assert table.count_rows() == 0
+
+
+@pytest.mark.parametrize("operation", ["add", "create"])
 @pytest.mark.parametrize("view", [pa.list_view, pa.large_list_view])
 def test_iterator_keeps_list_view_values(mem_db: DBConnection, operation, view):
     schema = pa.schema([("note", pa.string()), ("items", pa.list_(pa.int64()))])
