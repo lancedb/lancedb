@@ -609,11 +609,15 @@ impl Table {
         self.inner.blob_columns().await
     }
 
-    /// Register additional storage bases on the latest version of an Embedded table.
+    /// Register additional storage bases on the latest version of the table.
     ///
     /// Use a non-root base to register a prefix for external blob URIs. Each
     /// base must have a nonempty path. Lance assigns an ID when the input
-    /// base's ID is zero. Passing no bases is a no-op on an Embedded table.
+    /// base's ID is zero. Passing no bases is a no-op.
+    ///
+    /// On LanceDB Enterprise tables, `is_dataset_root` must be `false` and
+    /// explicit non-zero base IDs are rejected; each cloud prefix must be
+    /// authorized by a storage integration.
     ///
     /// ```
     /// # use lancedb::{BasePath, Result, Table};
@@ -627,9 +631,11 @@ impl Table {
         self.inner.add_bases(bases).await
     }
 
-    /// List the storage bases registered in the current checkout of an Embedded table.
+    /// List the storage bases registered in the current checkout of the table.
     ///
     /// The result includes the IDs stored in the current version's manifest.
+    /// On LanceDB Enterprise tables, only external bases visible to the table
+    /// are returned (internal branch/clone/placement bases are omitted).
     /// Ordering is unspecified.
     ///
     /// ```
