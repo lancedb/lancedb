@@ -63,6 +63,7 @@ class SchemaInferrer {
         record,
         [],
         this.providedSchema,
+        row,
       )) {
         this.observe(path, value, row);
       }
@@ -523,19 +524,27 @@ function* recordPathsAndValues(
   record: Record<string, unknown> | Map<unknown, unknown>,
   path: string[] = [],
   schema?: Schema,
+  row = 0,
 ): Generator<[string[], unknown]> {
   const entries: Iterable<[unknown, unknown]> = isPlainMap(record)
     ? record.entries()
     : Object.entries(record);
   for (const [rawName, value] of entries) {
-    const name = String(rawName);
-    const nextPath = [...path, name];
+    if (value === undefined) {
+      continue;
+    }
+    if (typeof rawName !== "string") {
+      throw new Error(
+        `Found field not in schema: ${[...path, String(rawName)].join(".")} at row ${row}`,
+      );
+    }
+    const nextPath = [...path, rawName];
     if (
       isRecord(value) ||
       (isPlainMap(value) && value.size > 0 && isStructAtPath(schema, nextPath))
     ) {
-      yield* recordPathsAndValues(value, nextPath, schema);
-    } else if (value !== undefined) {
+      yield* recordPathsAndValues(value, nextPath, schema, row);
+    } else {
       yield [nextPath, value];
     }
   }
@@ -748,7 +757,7 @@ function assertKnownFields(
       const field = type.children.find((candidate) => candidate.name === name);
       if (field === undefined) {
         throw new Error(
-          `Found field not in schema: ${label}.${name} at row ${row}`,
+          `Found field not in schema: ${label}.${String(name)} at row ${row}`,
         );
       }
       if (!isBlobField(field)) {

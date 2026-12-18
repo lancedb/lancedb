@@ -282,5 +282,22 @@ describe("cross-realm Date and Map support", () => {
       schema: positionalSchema,
     });
     expect(positionalTable.get(0)?.items.get(0).child.name).toBe("keep");
+
+    // Non-string Map key must not coerce to a string field name in a Struct
+    const numericFieldNameSchema = new Schema([
+      new Field(
+        "item",
+        new Struct<{ "1": Utf8 }>([new Field("1", new Utf8(), true)]),
+        true,
+      ),
+    ]);
+    const numericKeyMap = vm.runInNewContext(
+      "new Map([[1, 'preserve-me']])",
+    ) as Map<unknown, string>;
+    expect(() =>
+      makeArrowTable([{ item: numericKeyMap }], {
+        schema: numericFieldNameSchema,
+      }),
+    ).toThrow("Found field not in schema: item.1");
   });
 });
