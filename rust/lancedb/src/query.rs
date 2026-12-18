@@ -2264,10 +2264,11 @@ impl VectorQuery {
     ///
     /// In a hybrid search (with [`QueryBase::full_text_search`]), each query
     /// vector runs as its own hybrid search: the reranker is called once per
-    /// query vector, with that vector's results and the full-text results. A
-    /// query vector that finds no vector matches still gets the full-text
-    /// matches. As in a batched vector search, `limit` and `offset` apply to
-    /// each query vector, so the result has up to `limit` rows per query vector.
+    /// query vector, with that vector's results and the full-text results, and
+    /// must return the same columns each time. A query vector that finds no
+    /// vector matches still gets the full-text matches. As in a batched vector
+    /// search, `limit` and `offset` apply to each query vector, so the result
+    /// has up to `limit` rows per query vector.
     ///
     /// NaN and infinite components are rejected with [`Error::InvalidInput`]
     /// after conversion to Float32, in both LanceDB Embedded and LanceDB Enterprise.
@@ -6950,6 +6951,55 @@ mod tests {
             ids_per_query(results),
             HashMap::from([(0, vec![0]), (1, vec![1])])
         );
+
+        // A custom reranker can return different columns for different query
+        // vectors. Planning runs it once, on empty inputs, so a batch whose
+        // pages disagree is rejected rather than returning a schema that
+        // `output_schema()` did not report.
+        #[derive(Debug)]
+        struct NonEmptyLeg;
+
+        #[async_trait::async_trait]
+        impl Reranker for NonEmptyLeg {
+            async fn rerank_hybrid(
+                &self,
+                _query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                let batch = if vector_results.num_rows() == 0 && fts_results.num_rows() > 0 {
+                    fts_results
+                } else {
+                    vector_results
+                };
+                let scores = Arc::new(Float32Array::from(vec![1.0; batch.num_rows()]));
+                let mut fields = batch.schema().fields().to_vec();
+                fields.push(Arc::new(ArrowField::new(
+                    "_relevance_score",
+                    DataType::Float32,
+                    false,
+                )));
+                let mut columns = batch.columns().to_vec();
+                columns.push(scores);
+                Ok(RecordBatch::try_new(
+                    Arc::new(ArrowSchema::new(fields)),
+                    columns,
+                )?)
+            }
+        }
+
+        let query = hybrid([0.0, 0.0], [100.0, 100.0])
+            .distance_range(None, Some(1.0))
+            .select(Select::columns(&["id"]))
+            .rerank(Arc::new(NonEmptyLeg))
+            .limit(10);
+        let planned = query.output_schema().await.unwrap();
+        assert!(planned.field_with_name("_score").is_err());
+        let err = match query.execute().await {
+            Ok(stream) => stream.try_collect::<Vec<_>>().await.unwrap_err(),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("different columns"), "{err}");
     }
 
     #[tokio::test]

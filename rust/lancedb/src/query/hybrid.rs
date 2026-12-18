@@ -9,7 +9,6 @@ use arrow::compute::{
 use arrow_array::{
     Array, BooleanArray, Float32Array, Int32Array, RecordBatch,
     cast::{AsArray, downcast_array},
-    new_null_array,
     types::{Float32Type, Int32Type, UInt64Type},
 };
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef, SortOptions};
@@ -222,68 +221,60 @@ pub fn with_query_index(
 
 /// Concatenate the per-query pages of a batched hybrid search.
 ///
-/// Pages are aligned by column name, since a custom reranker may return
-/// different columns for different query vectors (for example `_distance` on
-/// one page and `_score` on another). A column missing from a page is null on
-/// that page's rows, and a column is nullable in the result if it is nullable
-/// on any page or missing from one. Columns keep the order in which they first
-/// appear. A column whose type differs between pages is an error.
+/// Every page must have the same columns, with the same names, types and order.
+/// `output_schema()` runs the reranker once, on empty inputs, so a reranker that
+/// returns different columns for different query vectors (for example the
+/// vector leg's `_distance` for one and the full-text leg's `_score` for
+/// another) would return a schema it did not report; such pages are rejected.
+/// A column is nullable in the result if it is nullable on any page, since
+/// restoring original scores makes a column nullable only on the pages where a
+/// search missed a row.
 pub fn concat_query_pages(pages: &[RecordBatch]) -> Result<RecordBatch> {
     let Some(first) = pages.first() else {
         return Err(Error::Runtime {
             message: "a batched hybrid search needs at least one query vector".to_string(),
         });
     };
-    let mut fields: Vec<Field> = Vec::new();
-    for page in pages {
-        for field in page.schema().fields() {
-            match fields.iter_mut().find(|known| known.name() == field.name()) {
-                Some(known) if known.data_type() != field.data_type() => {
-                    return Err(Error::Runtime {
-                        message: format!(
-                            "the reranker returned column {} as {} for one query vector and as {} \
-                             for another",
-                            field.name(),
-                            known.data_type(),
-                            field.data_type()
-                        ),
-                    });
-                }
-                Some(known) => {
-                    if field.is_nullable() {
-                        known.set_nullable(true);
-                    }
-                }
-                None => fields.push(field.as_ref().clone()),
-            }
-        }
-    }
-    for field in &mut fields {
-        if pages
+    let first_schema = first.schema();
+    let columns_of = |schema: &Schema| {
+        schema
+            .fields()
             .iter()
-            .any(|page| page.column_by_name(field.name()).is_none())
-        {
-            field.set_nullable(true);
+            .map(|field| format!("{}: {}", field.name(), field.data_type()))
+            .collect::<Vec<_>>()
+    };
+    let first_columns = columns_of(&first_schema);
+    for page in &pages[1..] {
+        let columns = columns_of(&page.schema());
+        if columns != first_columns {
+            return Err(Error::Runtime {
+                message: format!(
+                    "the reranker returned different columns for different query vectors \
+                     in a batched hybrid search: [{}] and [{}]",
+                    first_columns.join(", "),
+                    columns.join(", ")
+                ),
+            });
         }
     }
+    let fields = first_schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            let nullable = pages
+                .iter()
+                .any(|page| page.schema().field(i).is_nullable());
+            Arc::new(field.as_ref().clone().with_nullable(nullable))
+        })
+        .collect::<Vec<_>>();
     let schema = Arc::new(Schema::new_with_metadata(
         fields,
-        first.schema().metadata().clone(),
+        first_schema.metadata().clone(),
     ));
     let pages = pages
         .iter()
-        .map(|page| {
-            let columns = schema
-                .fields()
-                .iter()
-                .map(|field| {
-                    page.column_by_name(field.name())
-                        .cloned()
-                        .unwrap_or_else(|| new_null_array(field.data_type(), page.num_rows()))
-                })
-                .collect::<Vec<_>>();
-            RecordBatch::try_new(schema.clone(), columns)
-        })
+        .map(|page| RecordBatch::try_new(schema.clone(), page.columns().to_vec()))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(concat_batches(&schema, &pages)?)
 }
@@ -710,7 +701,7 @@ mod test {
     }
 
     #[test]
-    fn concat_query_pages_aligns_columns_by_name() {
+    fn concat_query_pages_rejects_pages_with_different_columns() {
         // A custom reranker can return the vector leg for one query vector and
         // the full-text leg for another.
         let vector_page = RecordBatch::try_from_iter([
@@ -723,26 +714,8 @@ mod test {
             (SCORE_COL, Arc::new(Float32Array::from(vec![0.75]))),
         ])
         .unwrap();
-
-        let combined = concat_query_pages(&[vector_page, fts_page]).unwrap();
-
-        let names = combined
-            .schema()
-            .fields()
-            .iter()
-            .map(|field| field.name().clone())
-            .collect::<Vec<_>>();
-        assert_eq!(names, vec![QUERY_INDEX, DIST_COL, SCORE_COL]);
-        let schema = combined.schema();
-        assert!(!schema.field(0).is_nullable());
-        assert!(schema.field(1).is_nullable());
-        assert!(schema.field(2).is_nullable());
-        let distances = combined[DIST_COL].as_primitive::<Float32Type>();
-        assert_eq!(distances.value(0), 0.25);
-        assert!(distances.is_null(1));
-        let scores = combined[SCORE_COL].as_primitive::<Float32Type>();
-        assert!(scores.is_null(0));
-        assert_eq!(scores.value(1), 0.75);
+        let err = concat_query_pages(&[vector_page, fts_page]).unwrap_err();
+        assert!(err.to_string().contains("different columns"), "{err}");
     }
 
     #[test]
@@ -759,6 +732,21 @@ mod test {
             page(Arc::new(StringArray::from(vec!["0.5"]))),
         ];
         assert!(concat_query_pages(&pages).is_err());
+    }
+
+    #[test]
+    fn concat_query_pages_merges_nullability() {
+        let page = |nullable: bool| {
+            let schema = Schema::new(vec![Field::new(DIST_COL, DataType::Float32, nullable)]);
+            RecordBatch::try_new(
+                Arc::new(schema),
+                vec![Arc::new(Float32Array::from(vec![0.5])) as ArrayRef],
+            )
+            .unwrap()
+        };
+        let combined = concat_query_pages(&[page(false), page(true)]).unwrap();
+        assert!(combined.schema().field(0).is_nullable());
+        assert_eq!(combined.num_rows(), 2);
     }
 
     #[test]
