@@ -841,6 +841,30 @@ export interface RTreeOptions {
   pageSize?: number;
 }
 
+// Every key of `FtsOptions`, in a record type so the compiler fails if a key is
+// added to `FtsOptions` without being added here (or removed from one and not
+// the other).
+const FTS_OPTION_KEYS: Record<keyof FtsOptions, true> = {
+  withPosition: true,
+  baseTokenizer: true,
+  language: true,
+  maxTokenLength: true,
+  lowercase: true,
+  stem: true,
+  removeStopWords: true,
+  customStopWords: true,
+  asciiFolding: true,
+  ngramMinLength: true,
+  ngramMaxLength: true,
+  prefixOnly: true,
+  blockSize: true,
+  analyzer: true,
+  splitIdentifiers: true,
+  splitOnNumerics: true,
+  preserveOriginal: true,
+  indexOperators: true,
+};
+
 export class Index {
   private readonly inner: LanceDbIndex;
   private constructor(inner: LanceDbIndex) {
@@ -1180,8 +1204,31 @@ export class Index {
    * The results of a full text search are ordered by relevance measured by BM25.
    *
    * You can combine filters with full text search.
+   *
+   * Option names that are not part of {@link FtsOptions} throw, so a misspelled
+   * option such as `splitIdentifier` fails here instead of silently building an
+   * index with the default settings. If you share one options object between
+   * `Index.fts()` and other calls, pass only the FTS options:
+   *
+   * @example
+   * ```ts
+   * const { name, ...ftsOptions } = { lowercase: true, name: "body_fts" };
+   * await table.createIndex("body", {
+   *   name,
+   *   config: Index.fts(ftsOptions),
+   * });
+   * ```
    */
   static fts(options?: Partial<FtsOptions>) {
+    const unknown = Object.keys(options ?? {}).filter(
+      (key) => !Object.hasOwn(FTS_OPTION_KEYS, key),
+    );
+    if (unknown.length > 0) {
+      throw new Error(
+        `Unknown FTS option(s): ${unknown.join(", ")}. ` +
+          `Supported options: ${Object.keys(FTS_OPTION_KEYS).join(", ")}`,
+      );
+    }
     return new Index(
       LanceDbIndex.fts(
         options?.withPosition,
