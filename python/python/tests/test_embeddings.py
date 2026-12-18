@@ -2746,6 +2746,24 @@ def test_imagebind_file_extension_case(fake_imagebind, value, modality):
     assert list(model.call_args.args[0]) == [modality]
 
 
+@pytest.mark.parametrize(
+    "queries, expected",
+    [
+        ("cat.jpg", [[7.0, 1.0]]),
+        (["cat", "kitten"], [[3.0, 0.0], [6.0, 0.0]]),
+        (
+            ["cat.jpg", "purr.WAV", "cat", "kitten.png"],
+            [[7.0, 1.0], [8.0, 2.0], [3.0, 0.0], [10.0, 1.0]],
+        ),
+        ([], []),
+    ],
+)
+def test_imagebind_query_embeddings(fake_imagebind, queries, expected):
+    embeddings = fake_imagebind.compute_query_embeddings(queries)
+
+    assert [embedding.tolist() for embedding in embeddings] == expected
+
+
 def test_colpali_source_embeddings_skip_null_rows(monkeypatch):
     from lancedb.embeddings import colpali
 

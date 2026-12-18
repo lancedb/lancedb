@@ -67,23 +67,17 @@ class ImageBindEmbeddings(EmbeddingFunction):
         return self._ndims
 
     def compute_query_embeddings(
-        self, query: Union[str], *args, **kwargs
-    ) -> List[np.ndarray]:
+        self, query: TEXT, *args, **kwargs
+    ) -> List[Optional[np.ndarray]]:
         """
-        Compute the embeddings for a given user query
+        Compute one embedding per query in input order.
 
         Parameters
         ----------
-        query : Union[str]
-            The query to embed. A query can be either text, image paths or audio paths.
+        query : TEXT
+            A single query or a batch of text, image paths, and audio paths.
         """
-        query = self.sanitize_input(query)
-        if query[0].lower().endswith(self._audio_extensions):
-            return [self.generate_audio_embeddings(query)]
-        elif query[0].lower().endswith(self._image_extensions):
-            return [self.generate_image_embeddings(query)]
-        else:
-            return [self.generate_text_embeddings(query)]
+        return self.compute_source_embeddings(query)
 
     def generate_image_embeddings(self, image: IMAGES) -> np.ndarray:
         torch = attempt_import_or_raise("torch")
