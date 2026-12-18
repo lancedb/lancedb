@@ -202,6 +202,9 @@ fn parse_endpoint_with_schemes(
     }
 
     let (host, port) = split_host_port(authority, addr)?;
+    if host.is_empty() {
+        bail!("Server address '{addr}' is missing a host");
+    }
     let port = port.unwrap_or(if scheme_was_explicit {
         scheme.default_port()
     } else {
@@ -1510,6 +1513,12 @@ mod tests {
         assert!(parse_endpoint("localhost:notaport", DEFAULT_SQL_PORT).is_err());
         assert!(parse_endpoint("https://", DEFAULT_HTTP_PORT).is_err());
         assert!(parse_endpoint("[::1:10024", DEFAULT_HTTP_PORT).is_err());
+        assert!(parse_endpoint(":10024", DEFAULT_HTTP_PORT).is_err());
+        assert!(parse_endpoint("https://:443", DEFAULT_HTTP_PORT).is_err());
+        assert!(parse_endpoint("[]:10024", DEFAULT_HTTP_PORT).is_err());
+        assert!(parse_endpoint("https://[]", DEFAULT_HTTP_PORT).is_err());
+        assert!(parse_grpc_endpoint("grpc://:10025", DEFAULT_SQL_PORT).is_err());
+        assert!(parse_grpc_endpoint("[]:10025", DEFAULT_SQL_PORT).is_err());
     }
 
     #[test]
