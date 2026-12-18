@@ -2756,7 +2756,7 @@ def test_chained_rerankers_with_duplicate_relevance_score(mocker):
     lc = LinearCombinationReranker(weight=0.5, return_score="all")
     lc_out = lc.rerank_hybrid("q", stage1, empty_fts)
     assert lc_out.num_rows == 3
-    assert lc_out.column_names.count("_relevance_score") == 2
+    assert lc_out.column_names.count("_relevance_score") == 1
 
 
 class _RecordingVectorReranker(Reranker):

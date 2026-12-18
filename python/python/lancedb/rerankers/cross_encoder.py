@@ -103,8 +103,8 @@ class CrossEncoderReranker(Reranker):
             np.isfinite(scores) & (np.abs(scores) <= np.finfo(np.float32).max)
         ):
             raise ValueError("Cross-encoder scores must be finite float32 values")
-        result_set = result_set.append_column(
-            "_relevance_score", pa.array(scores, type=pa.float32())
+        result_set = self._set_relevance_scores(
+            result_set, pa.array(scores, type=pa.float32())
         )
 
         return result_set
