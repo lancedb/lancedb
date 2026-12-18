@@ -2479,6 +2479,28 @@ def open_clip_image_table(tmp_path, monkeypatch):
     return Frames, image_path, text_encoder, preprocess_image
 
 
+@pytest.mark.parametrize("input_kind", ["path", "pil", "str", "bytes"])
+def test_open_clip_single_source_image(open_clip_image_table, input_kind):
+    from PIL import Image
+
+    from lancedb.embeddings.open_clip import OpenClipEmbeddings
+
+    _, image_path, _, preprocess_image = open_clip_image_table
+    embedder = OpenClipEmbeddings()
+    with Image.open(image_path) as image:
+        source = {
+            "path": image_path,
+            "pil": image,
+            "str": str(image_path),
+            "bytes": image_path.read_bytes(),
+        }[input_kind]
+        actual = embedder.compute_source_embeddings(source)
+        assert len(actual) == 1
+        np.testing.assert_array_equal(actual[0], [1.0, 0.0])
+        assert image.getpixel((0, 0)) == (255, 0, 0)
+    preprocess_image.assert_called_once()
+
+
 def test_open_clip_image_path_search(tmp_path, open_clip_image_table):
     from PIL import Image
 

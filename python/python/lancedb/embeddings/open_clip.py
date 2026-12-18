@@ -99,20 +99,29 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
                 text_features /= text_features.norm(dim=-1, keepdim=True)
             return text_features.cpu().numpy().squeeze()
 
-    def sanitize_input(self, images: IMAGES) -> Union[List[bytes], np.ndarray]:
+    def sanitize_input(
+        self, images: Union[IMAGES, os.PathLike[str], "PIL.Image.Image"]
+    ) -> Union[List[bytes], np.ndarray]:
         """
         Sanitize the input to the embedding function.
         """
-        if isinstance(images, (str, bytes)):
+        if isinstance(images, (str, bytes, os.PathLike)):
             images = [images]
         elif isinstance(images, pa.Array):
             images = images.to_pylist()
         elif isinstance(images, pa.ChunkedArray):
             images = images.combine_chunks().to_pylist()
+        elif not isinstance(images, (list, np.ndarray)):
+            PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
+            if isinstance(images, PIL_Image.Image):
+                images = [images]
         return images
 
     def compute_source_embeddings(
-        self, images: IMAGES, *args, **kwargs
+        self,
+        images: Union[IMAGES, os.PathLike[str], "PIL.Image.Image"],
+        *args,
+        **kwargs,
     ) -> List[Optional[np.array]]:
         """
         Get the embeddings for the given images
