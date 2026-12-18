@@ -114,3 +114,25 @@ def test_gemini_multimodal_skips_empty_sources(gemini):
     with pytest.raises(ValueError, match="non-empty query"):
         model.compute_query_embeddings(b"")
     embed_content.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("values", "expected_message"),
+    [
+        ([0.1] * 127 + [float("nan")], "non-finite embedding values at index 0"),
+        ([0.1] * 127 + [float("inf")], "non-finite embedding values at index 0"),
+        ([0.1] * 127 + [1e40], "non-finite embedding values at index 0"),
+        ([True] * 128, "non-numeric embedding values at index 0"),
+        (["0.1"] * 128, "non-numeric embedding values at index 0"),
+    ],
+)
+def test_gemini_multimodal_rejects_nonfinite_and_nonnumeric_values(
+    gemini, values, expected_message
+):
+    model, embed_content = gemini
+    embed_content.return_value = SimpleNamespace(
+        embeddings=[SimpleNamespace(values=values)]
+    )
+
+    with pytest.raises(ValueError, match=expected_message):
+        model.compute_query_embeddings("query")
