@@ -1257,6 +1257,59 @@ def test_registry_reset_revokes_trust_for_a_warm_table_cache(
     registry.register("no-variables")(NoVariables)  # no allow_function again
     calls.clear()
 
-    with pytest.raises(UntrustedEmbeddingConfigError):
+    with pytest.raises(RuntimeError, match="not approved"):
         run("after reset")
     assert calls == []
+
+
+def test_reset_during_restore_invalidates_cached_function(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from lancedb.embeddings.registry import EmbeddingFunctionRegistry
+    from lancedb.table import _EmbeddingFunctionCache
+
+    registry = EmbeddingFunctionRegistry()
+    monkeypatch.setattr("lancedb.embeddings.registry.__REGISTRY__", registry)
+    entered, release = Event(), Event()
+
+    class SlowFunction(TextEmbeddingFunction):
+        url: str
+
+        def __init__(self, **data):
+            super().__init__(**data)
+            entered.set()
+            assert release.wait(10)
+
+        def endpoints(self):
+            return [self.url]
+
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            return [[1.0, 2.0] for _ in texts]
+
+    registry.register("slow-function")(SlowFunction)
+    registry.allow_function("slow-function")
+    registry.allow_endpoint("https://revoked.example.test")
+    args = {"url": "https://revoked.example.test"}
+    cache = _EmbeddingFunctionCache()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(cache.resolve, "vector", "slow-function", args)
+        try:
+            assert entered.wait(10)
+            registry.reset()
+            registry.register("slow-function")(SlowFunction)
+        finally:
+            release.set()
+        future.result(timeout=10)
+
+    assert not registry._allowed_functions
+    assert not registry._allowed_endpoints
+    assert isinstance(
+        registry._restore("slow-function", args), UntrustedEmbeddingFunction
+    )
+    later = cache.resolve("vector", "slow-function", args)
+    assert isinstance(later, UntrustedEmbeddingFunction)

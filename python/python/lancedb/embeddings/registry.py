@@ -327,6 +327,7 @@ class EmbeddingFunctionRegistry:
         the table controls `args`, so settings that run model code or send data
         elsewhere must already be trusted by this process.
         """
+        reset_generation = self._reset_generation
         variable_tokens = {
             variable_name: self._variable_versions.get(variable_name)
             for variable_name in _variable_names(args)
@@ -364,7 +365,7 @@ class EmbeddingFunctionRegistry:
             func._original_args = args
             func._registry_name = name
             func._registry_variable_tokens = variable_tokens
-            func._registry_generation = self._reset_generation
+            func._registry_generation = reset_generation
             return func
         if inspectable:
             # Unresolved sensitive values stand in for the real ones, so
@@ -427,7 +428,7 @@ class EmbeddingFunctionRegistry:
         func._original_args = args
         func._registry_name = name
         func._registry_variable_tokens = variable_tokens
-        func._registry_generation = self._reset_generation
+        func._registry_generation = reset_generation
         return func
 
     def _function_approved(self, name: str, args: dict) -> bool:
