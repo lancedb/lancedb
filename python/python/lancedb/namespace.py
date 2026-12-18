@@ -196,6 +196,9 @@ def _bind_structured_fts_payload_columns(
 def _query_to_namespace_request(
     table_id: List[str],
     query: "Query",
+    *,
+    branch: Optional[str] = None,
+    version: Optional[int] = None,
 ) -> QueryTableRequest:
     """
     Convert a LanceDB Query object to a QueryTableRequest for server-side query.
@@ -206,6 +209,12 @@ def _query_to_namespace_request(
         The table identifier (namespace path + table name)
     query : Query
         The LanceDB Query object to convert
+    branch : str, optional
+        The branch the querying table handle is scoped to. ``None`` selects
+        the main branch server-side.
+    version : int, optional
+        An explicitly pinned table version (from ``checkout``). ``None``
+        leaves the version unset so the server reads the branch's latest.
 
     Returns
     -------
@@ -373,6 +382,13 @@ def _query_to_namespace_request(
         kwargs["fast_search"] = query.fast_search
     if query.distance_type is not None:
         kwargs["distance_type"] = query.distance_type
+    # Carry the handle's snapshot selectors so the server reads the branch
+    # and pinned version the caller selected. Live reads leave both unset:
+    # branch=None selects main, version=None reads the branch's latest.
+    if branch is not None:
+        kwargs["branch"] = branch
+    if version is not None:
+        kwargs["version"] = version
 
     if kwargs.get("maximum_nprobes") == 0:
         # The generated 0.13 model rejects LanceDB's unbounded sentinel;
@@ -388,6 +404,9 @@ def _execute_server_side_query(
     namespace_client: LanceNamespace,
     table_id: List[str],
     query: "Query",
+    *,
+    branch: Optional[str] = None,
+    version: Optional[int] = None,
 ) -> pa.RecordBatchReader:
     """
     Execute a query on the namespace server and return results as RecordBatchReader.
@@ -400,13 +419,25 @@ def _execute_server_side_query(
         The table identifier (namespace path + table name)
     query : Query
         The LanceDB Query object
+    branch : str, optional
+        The branch the querying table handle is scoped to
+    version : int, optional
+        An explicitly pinned table version; unset for live reads
 
     Returns
     -------
     pa.RecordBatchReader
         The query results as a RecordBatchReader
+
+    Raises
+    ------
+    Exception
+        Errors from the namespace client (including authorization denials)
+        propagate to the caller; there is no Embedded fallback.
     """
-    request = _query_to_namespace_request(table_id, query)
+    request = _query_to_namespace_request(
+        table_id, query, branch=branch, version=version
+    )
     ipc_bytes = namespace_client.query_table(request)
     return _arrow_ipc_to_record_batch_reader(ipc_bytes)
 
@@ -627,7 +658,10 @@ class LanceNamespaceDBConnection(DBConnection):
             Supported values:
 
             - "QueryTable": Execute queries on the namespace server via
-              namespace.query_table() instead of locally. Queries with a
+              namespace.query_table() instead of locally. The request
+              carries the table handle's branch and any explicitly pinned
+              version, so branch and checked-out reads run server-side on
+              the selected snapshot. Queries with a
               nonempty ``order_by`` or an explicit ``scan_in_order(True)``
               execute on the client and require access to the table storage.
             - "CreateTable": Execute table creation on the namespace server via
@@ -1373,7 +1407,10 @@ class AsyncLanceNamespaceDBConnection:
             Supported values:
 
             - "QueryTable": Execute queries on the namespace server via
-              namespace.query_table() instead of locally. Queries with a
+              namespace.query_table() instead of locally. The request
+              carries the table handle's branch and any explicitly pinned
+              version, so branch and checked-out reads run server-side on
+              the selected snapshot. Queries with a
               nonempty ``order_by`` or an explicit ``scan_in_order(True)``
               execute on the client and require access to the table storage.
             - "CreateTable": Execute table creation on the namespace server via
@@ -1595,6 +1632,7 @@ class AsyncLanceNamespaceDBConnection:
             pushdown_operations=self._namespace_client_pushdown_operations,
             route_pushdown_to_rust=self._route_pushdown_to_rust,
             storage_options=caller_storage_options,
+            checkout_version=version,
         )
 
     async def create_materialized_view(
@@ -2070,7 +2108,10 @@ def connect_namespace(
         Supported values:
 
         - "QueryTable": Execute queries on the namespace server via
-          namespace.query_table() instead of locally. Queries with a nonempty
+          namespace.query_table() instead of locally. The request carries
+          the table handle's branch and any explicitly pinned version, so
+          branch and checked-out reads run server-side on the selected
+          snapshot. Queries with a nonempty
           ``order_by`` or an explicit ``scan_in_order(True)`` execute on the
           client and require access to the table storage.
         - "CreateTable": Execute table creation on the namespace server via
@@ -2187,7 +2228,10 @@ def connect_namespace_async(
         Supported values:
 
         - "QueryTable": Execute queries on the namespace server via
-          namespace.query_table() instead of locally. Queries with a nonempty
+          namespace.query_table() instead of locally. The request carries
+          the table handle's branch and any explicitly pinned version, so
+          branch and checked-out reads run server-side on the selected
+          snapshot. Queries with a nonempty
           ``order_by`` or an explicit ``scan_in_order(True)`` execute on the
           client and require access to the table storage.
         - "CreateTable": Execute table creation on the namespace server via

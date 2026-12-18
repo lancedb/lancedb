@@ -1157,6 +1157,29 @@ def _is_remote_query_table(table: Any) -> bool:
     return not async_table._inner._is_native()
 
 
+def _plain_scan_bypasses_querytable_pushdown(table: Any) -> bool:
+    """Whether a direct dataset scan would bypass QueryTable pushdown.
+
+    True when QueryTable pushdown is configured (Python client or
+    Rust-routed) and the handle is scoped to a branch or pinned to a
+    version: the scan would read that snapshot in Embedded instead of
+    letting the namespace server authorize and execute the query with the
+    handle's selectors. Callers return ``None`` so the normal query path
+    dispatches instead.
+    """
+    if table is None:
+        return False
+    if "QueryTable" not in (getattr(table, "_pushdown_operations", None) or set()):
+        return False
+    if getattr(table, "_namespace_client", None) is None and not getattr(
+        table, "_route_pushdown_to_rust", False
+    ):
+        return False
+    branch = table.current_branch() if hasattr(table, "current_branch") else None
+    version = getattr(table, "_checkout_version", None)
+    return branch is not None or version is not None
+
+
 def _result_tracking(value: bool | int, table: Any) -> tuple[bool, int | None]:
     track, cap = _track_total_hits(value)
     if track and table is not None and _is_remote_query_table(table):
@@ -4258,6 +4281,8 @@ class LanceQueryBuilder(ABC):
     ) -> Optional["pd.DataFrame"]:
         query = self._execution_query_object()
         if not _query_is_plain_scan(query):
+            return None
+        if _plain_scan_bypasses_querytable_pushdown(self._table):
             return None
         schema = self._table.schema if _schema is None else _schema
         blob_sources = (
@@ -7813,6 +7838,8 @@ class AsyncQueryBase(object):
     ) -> Optional["pd.DataFrame"]:
         if self._table is None:
             return None
+        if _plain_scan_bypasses_querytable_pushdown(self._table):
+            return None
 
         query = self.to_query_object()
         if not _query_is_plain_scan(query):
@@ -8007,6 +8034,11 @@ class AsyncQueryBase(object):
         """
         self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("analyze_plan()")
+        if self._table is not None:
+            # analyze_plan executes in Embedded; on a branch or pinned
+            # handle with QueryTable pushdown configured that would bypass
+            # server authorization (the protocol has no analysis operation).
+            self._table._ensure_analyze_plan_allowed()
         return await self._inner.analyze_plan(distributed_metrics)
 
 
@@ -8579,6 +8611,16 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         """
         self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("count_rows()")
+        if self._table is not None:
+            # Count through QueryTable pushdown when it applies, so the
+            # server authorizes the count on the handle's branch/pinned
+            # snapshot. Counting ignores limit and offset.
+            query = self.to_query_object()
+            query.limit = 2**31 - 1
+            query.offset = None
+            if self._table._uses_python_query_pushdown(query):
+                reader = await self._table._execute_query(query)
+                return sum(batch.num_rows for batch in reader)
         try:
             return await self._inner.count_rows()
         except Exception as error:

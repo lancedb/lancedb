@@ -207,7 +207,11 @@ def _requires_local_namespace_execution(
         and _unsupported_namespace_fts_feature(_fts_inner) is not None
     )
     return (
-        (isinstance(query.filter, str) and _uses_sql_subquery_filter(query.filter))
+        # DirectoryNamespace::query_table treats k = 0 as unbounded for
+        # non-vector scans (including FTS), so a zero limit must run in
+        # Embedded. Mirrors the Rust admission check.
+        query.limit == 0
+        or (isinstance(query.filter, str) and _uses_sql_subquery_filter(query.filter))
         or query.take_offsets is not None
         or query.take_row_ids is not None
         or (
@@ -244,6 +248,50 @@ def _requires_local_namespace_execution(
         or query.batch_readahead is not None
         or query.fragment_readahead is not None
         or query.batch_size_bytes is not None
+        # The request has no use_rte field; RTE routing lives in Embedded
+        # plan creation, so pushing down would silently omit un-compacted
+        # rows. Mirrors the Rust admission check.
+        or query.use_rte is not None
+    )
+
+
+def _querytable_pushdown_configured(
+    namespace_client: Optional[Any],
+    pushdown_operations: set,
+    route_pushdown_to_rust: bool,
+) -> bool:
+    """Whether QueryTable pushdown is configured for a table handle.
+
+    Covers both dispatch routes: a Python namespace client, or Rust-routed
+    pushdown for natively built namespace connections (where the Python
+    side holds no client).
+    """
+    return "QueryTable" in pushdown_operations and (
+        namespace_client is not None or route_pushdown_to_rust
+    )
+
+
+def _check_analyze_plan_allowed(
+    branch: Optional[str], version: Optional[int], pushdown_configured: bool
+) -> None:
+    """Fail clearly when analyze_plan would bypass QueryTable pushdown.
+
+    The namespace QueryTable protocol has no plan-analysis operation, so
+    analyze_plan can only execute in Embedded. On a branch or pinned-version
+    handle with pushdown configured, that would scan the selected snapshot
+    outside server authorization and auditing, so it must fail instead.
+    Main-branch live handles keep the existing Embedded behavior.
+    """
+    if not pushdown_configured or (branch is None and version is None):
+        return
+    selector = f"branch {branch!r}" if branch is not None else f"version {version}"
+    raise ValueError(
+        f"Cannot run analyze_plan() on {selector} with QueryTable pushdown "
+        "configured: the namespace QueryTable protocol has no plan-analysis "
+        "operation, so the plan would execute in Embedded without server "
+        "authorization or auditing. Disable QueryTable pushdown to analyze "
+        "this snapshot, or run analyze_plan() on the main branch's latest "
+        "version."
     )
 
 
@@ -7597,6 +7645,14 @@ class LanceTable(Table):
         self._branch = self.current_branch()
 
     def count_rows(self, filter: Optional[Union[str, Expr]] = None) -> int:
+        # Dispatch at this level: the inner AsyncTable holds no namespace
+        # client, so delegating would count in Embedded and bypass server
+        # authorization on branch/pinned handles.
+        sql = _filter_to_sql(filter)
+        query = Query(filter=sql) if sql is not None else Query()
+        if self._uses_python_query_pushdown(query):
+            reader = self._execute_query(query)
+            return sum(batch.num_rows for batch in reader)
         return LOOP.run(self._table.count_rows(filter))
 
     def __repr__(self) -> str:
@@ -7619,6 +7675,10 @@ class LanceTable(Table):
 
     def head(self, n=5) -> pa.Table:
         """Return the first n rows of the table."""
+        n = _validate_u32_query_option(n, "limit")
+        query = Query(limit=n)
+        if self._uses_python_query_pushdown(query):
+            return self._execute_query(query).read_all()
         if self._can_scan_directly():
             # Validate like AsyncTable.head: the sync limit accepts values that
             # the async limit rejects.
@@ -7672,6 +7732,20 @@ class LanceTable(Table):
             return self.to_arrow().to_pandas(**kwargs)
 
         if blob_mode == "bytes" and schema_has_blob_field(self.schema):
+            return self.search().to_pandas(blob_mode=blob_mode, **kwargs)
+
+        branch, version = self._querytable_selectors()
+        if (
+            branch is not None or version is not None
+        ) and _querytable_pushdown_configured(
+            self._namespace_client,
+            self._pushdown_operations,
+            self._route_pushdown_to_rust,
+        ):
+            # The Lance scanner below would read the selected snapshot in
+            # Embedded, bypassing server authorization. Route through the
+            # query path so QueryTable pushdown carries the selectors (blob
+            # modes the protocol cannot bind to a snapshot raise there).
             return self.search().to_pandas(blob_mode=blob_mode, **kwargs)
 
         return self.to_lance().to_pandas(blob_mode=blob_mode, **kwargs)
@@ -8796,16 +8870,36 @@ class LanceTable(Table):
         """
         return LOOP.run(self._table.update(values, where=where, updates_sql=values_sql))
 
+    def _querytable_selectors(self) -> tuple[Optional[str], Optional[int]]:
+        """The (branch, pinned version) selectors for QueryTable pushdown.
+
+        ``_checkout_version`` is set only by an explicit checkout (including
+        branch checkout with a version), so live handles send no version
+        and the server reads the branch's latest.
+        """
+        return self.current_branch(), self._checkout_version
+
+    def _ensure_analyze_plan_allowed(self) -> None:
+        branch, version = self._querytable_selectors()
+        _check_analyze_plan_allowed(
+            branch,
+            version,
+            _querytable_pushdown_configured(
+                self._namespace_client,
+                self._pushdown_operations,
+                self._route_pushdown_to_rust,
+            ),
+        )
+
     def _uses_python_query_pushdown(self, query: Query) -> bool:
-        # Branch queries run locally: the server-side query protocol can't
-        # carry a branch yet.
-        # TODO: push down server-side once it can (with remote table support).
+        # Branch and pinned-version handles push down too: the request
+        # carries the handle's branch and explicitly pinned version, so the
+        # server authorizes and reads the selected snapshot.
         return (
             _should_push_down_query_table(
                 self._namespace_client, self._pushdown_operations
             )
             and not self._route_pushdown_to_rust
-            and self.current_branch() is None
             and not _requires_local_namespace_execution(query, self._table)
         )
 
@@ -8820,7 +8914,10 @@ class LanceTable(Table):
             from lancedb.namespace import _execute_server_side_query
 
             table_id = self._namespace_path + [self.name]
-            return _execute_server_side_query(self._namespace_client, table_id, query)
+            branch, version = self._querytable_selectors()
+            return _execute_server_side_query(
+                self._namespace_client, table_id, query, branch=branch, version=version
+            )
 
         async_iter = LOOP.run(
             self._table._execute_query(query, batch_size=batch_size, timeout=timeout)
@@ -8862,7 +8959,7 @@ class LanceTable(Table):
         *,
         timeout: Optional[timedelta] = None,
     ) -> pa.Table:
-        # Keep the Python namespace pushdown path, including its branch rule.
+        # Keep the Python namespace pushdown path, including its selectors.
         if self._uses_python_query_pushdown(query):
             return self._execute_query(query, timeout=timeout).read_all()
 
@@ -8886,6 +8983,7 @@ class LanceTable(Table):
         *,
         distributed_metrics: AnalyzePlanDistributedMetrics = "aggregate",
     ) -> str:
+        self._ensure_analyze_plan_allowed()
         return LOOP.run(
             self._table._analyze_plan(query, distributed_metrics=distributed_metrics)
         )
@@ -10294,6 +10392,7 @@ class AsyncTable:
         allow_external_blob_outside_bases: bool = False,
         storage_options: Optional[Dict[str, str]] = None,
         session: Optional[Any] = None,
+        checkout_version: Optional[int] = None,
     ):
         """Create a new AsyncTable object.
 
@@ -10314,6 +10413,11 @@ class AsyncTable:
         self._allow_external_blob_outside_bases = allow_external_blob_outside_bases
         self._storage_options = dict(storage_options) if storage_options else None
         self._session = session
+        # The native table reports its current branch and version, but not
+        # whether the version is pinned by an explicit checkout. Track the
+        # pin here (mirroring LanceTable) so QueryTable pushdown can send
+        # the version only for pinned handles.
+        self._checkout_version: Optional[int] = checkout_version
 
     def _ensure_mutable(self):
         if hasattr(self._inner, "_ensure_mutable"):
@@ -10337,6 +10441,7 @@ class AsyncTable:
         pushdown_operations: Optional[set] = None,
         route_pushdown_to_rust: bool = False,
         storage_options: Optional[Dict[str, str]] = None,
+        checkout_version: Optional[int] = None,
     ) -> "AsyncTable":
         self._namespace_path = namespace_path or []
         self._namespace_client = namespace_client
@@ -10345,7 +10450,36 @@ class AsyncTable:
         self._route_pushdown_to_rust = route_pushdown_to_rust
         if storage_options is not None:
             self._storage_options = dict(storage_options)
+        self._checkout_version = checkout_version
         return self
+
+    def _querytable_selectors(self) -> tuple[Optional[str], Optional[int]]:
+        """The (branch, pinned version) selectors for QueryTable pushdown."""
+        return self.current_branch(), self._checkout_version
+
+    def _ensure_analyze_plan_allowed(self) -> None:
+        branch, version = self._querytable_selectors()
+        _check_analyze_plan_allowed(
+            branch,
+            version,
+            _querytable_pushdown_configured(
+                self._namespace_client,
+                self._pushdown_operations,
+                self._route_pushdown_to_rust,
+            ),
+        )
+
+    def _uses_python_query_pushdown(self, query: Query) -> bool:
+        # Branch and pinned-version handles push down too: the request
+        # carries the handle's branch and explicitly pinned version, so the
+        # server authorizes and reads the selected snapshot.
+        return (
+            _should_push_down_query_table(
+                self._namespace_client, self._pushdown_operations
+            )
+            and not self._route_pushdown_to_rust
+            and not _requires_local_namespace_execution(query, self)
+        )
 
     def __repr__(self):
         return self._inner.__repr__()
@@ -10607,7 +10741,16 @@ class AsyncTable:
         filter: str or [Expr][lancedb.expr.Expr], optional
             A SQL where clause or expression to filter the rows to count.
         """
-        return await self._inner.count_rows(_filter_to_sql(filter))
+        sql = _filter_to_sql(filter)
+        query = Query(filter=sql) if sql is not None else Query()
+        if self._uses_python_query_pushdown(query):
+            # The QueryTable protocol has no count operation, so count the
+            # rows of the server-side query. The request carries the
+            # handle's branch/pinned-version selectors, and namespace
+            # errors propagate instead of falling back to Embedded.
+            reader = await self._execute_query(query)
+            return sum(batch.num_rows for batch in reader)
+        return await self._inner.count_rows(sql)
 
     async def head(self, n=5) -> pa.Table:
         """
@@ -10618,6 +10761,10 @@ class AsyncTable:
         n: int, default 5
             The number of rows to return.
         """
+        n = _validate_u32_query_option(n, "limit")
+        query = Query(limit=n)
+        if self._uses_python_query_pushdown(query):
+            return (await self._execute_query(query)).read_all()
         return await self.query().limit(n).to_arrow()
 
     def query(self) -> AsyncQuery:
@@ -10785,6 +10932,29 @@ class AsyncTable:
             return (await self.to_arrow()).to_pandas(**kwargs)
         if blob_mode == "bytes" and schema_has_blob_field(schema):
             return await self.query().to_pandas(blob_mode=blob_mode, **kwargs)
+        branch, version = self._querytable_selectors()
+        if (
+            branch is not None or version is not None
+        ) and _querytable_pushdown_configured(
+            self._namespace_client,
+            self._pushdown_operations,
+            self._route_pushdown_to_rust,
+        ):
+            # The Lance scanner below would read the selected snapshot in
+            # Embedded, bypassing server authorization. Rust-routed
+            # pushdown can execute the query server-side; the Python
+            # QueryTable route cannot bind lazy blob handles to the
+            # server-side snapshot, so fail clearly there.
+            if self._route_pushdown_to_rust:
+                return await self.query().to_pandas(blob_mode=blob_mode, **kwargs)
+            raise NotImplementedError(
+                "to_pandas() with blob_mode='lazy' on a branch or "
+                "pinned-version handle with QueryTable pushdown configured "
+                "cannot bind lazy blob handles to the server-side snapshot. "
+                "Use blob_mode='descriptions' to inspect descriptors, or "
+                "disable QueryTable pushdown to read this snapshot in "
+                "Embedded."
+            )
         return (await self.to_lance()).to_pandas(blob_mode=blob_mode, **kwargs)
 
     async def to_arrow(
@@ -11970,17 +12140,14 @@ class AsyncTable:
         batch_size: Optional[int] = None,
         timeout: Optional[timedelta] = None,
     ) -> pa.RecordBatchReader:
-        if (
-            _should_push_down_query_table(
-                self._namespace_client, self._pushdown_operations
-            )
-            and not self._route_pushdown_to_rust
-            and not _requires_local_namespace_execution(query, self)
-        ):
+        if self._uses_python_query_pushdown(query):
             from lancedb.namespace import _execute_server_side_query
 
             table_id = self._namespace_path + [self.name]
-            return _execute_server_side_query(self._namespace_client, table_id, query)
+            branch, version = self._querytable_selectors()
+            return _execute_server_side_query(
+                self._namespace_client, table_id, query, branch=branch, version=version
+            )
 
         # The sync table calls into this method, so we need to map the
         # query to the async version of the query and run that here. This is only
@@ -11999,13 +12166,7 @@ class AsyncTable:
         *,
         timeout: Optional[timedelta] = None,
     ) -> pa.Table:
-        if (
-            _should_push_down_query_table(
-                self._namespace_client, self._pushdown_operations
-            )
-            and not self._route_pushdown_to_rust
-            and not _requires_local_namespace_execution(query, self)
-        ):
+        if self._uses_python_query_pushdown(query):
             return (await self._execute_query(query, timeout=timeout)).read_all()
 
         async_query = self._sync_query_to_async(query)
@@ -12024,6 +12185,7 @@ class AsyncTable:
         distributed_metrics: AnalyzePlanDistributedMetrics = "aggregate",
     ) -> str:
         # This method is used by the sync table
+        self._ensure_analyze_plan_allowed()
         async_query = self._sync_query_to_async(query)
         return await async_query.analyze_plan(distributed_metrics)
 
@@ -13113,11 +13275,25 @@ class AsyncTable:
 
     async def _checkout_current(self) -> "AsyncTable":
         """Return an independent handle pinned to the currently selected snapshot."""
-        return AsyncTable(await self._inner._checkout_current(), session=self._session)
+        pinned = AsyncTable(
+            await self._inner._checkout_current(),
+            namespace_path=self._namespace_path,
+            namespace_client=self._namespace_client,
+            namespace_conn=self._namespace_conn,
+            pushdown_operations=self._pushdown_operations,
+            route_pushdown_to_rust=self._route_pushdown_to_rust,
+            base_store_params=self._base_store_params,
+            allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
+            storage_options=self._storage_options,
+            session=self._session,
+        )
+        pinned._checkout_version = await pinned.version()
+        return pinned
 
     async def _checkout_snapshot(self, branch: Optional[str], version: int) -> None:
         """Reopen a snapshot while retaining the handle's original branch."""
         await self._inner._checkout_snapshot(branch, version)
+        self._checkout_version = version
 
     async def _tracking_branch_identifier(self) -> Optional[str]:
         """Serialize the original branch identity for reopening."""
@@ -13208,6 +13384,9 @@ class AsyncTable:
                 )
             else:
                 raise
+        # Record the resolved pin so QueryTable pushdown sends this version
+        # (tags and timestamps resolve to a concrete version here).
+        self._checkout_version = await self.version()
 
     async def checkout_latest(self):
         """
@@ -13218,6 +13397,7 @@ class AsyncTable:
         It can also be used to undo a `[Self::checkout]` operation
         """
         await self._inner.checkout_latest()
+        self._checkout_version = None
 
     async def restore(self, version: Optional[int | str] = None):
         """
@@ -13237,6 +13417,7 @@ class AsyncTable:
         out state and the read_consistency_interval, if any, will apply.
         """
         await self._inner.restore(version)
+        self._checkout_version = None
 
     def take_offsets(
         self,
@@ -14499,6 +14680,8 @@ class AsyncBranches:
             allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
             storage_options=self._storage_options,
             session=self._session,
+            # A freshly created branch handle tracks the branch's latest.
+            checkout_version=None,
         )
 
     async def checkout(self, name: str, version: Optional[int] = None) -> "AsyncTable":
@@ -14524,6 +14707,7 @@ class AsyncBranches:
             allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
             storage_options=self._storage_options,
             session=self._session,
+            checkout_version=version,
         )
 
     async def delete(self, name: str) -> None:
