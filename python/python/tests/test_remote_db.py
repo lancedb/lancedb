@@ -5,7 +5,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import contextlib
 import copy
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import http.server
 import io
 import inspect
@@ -1378,6 +1378,181 @@ def test_remote_connection_serializes():
         assert isinstance(serialized["client_config"], dict)
         restored = lancedb.deserialize_conn(db.serialize())
         assert restored.table_names() == []
+
+
+def _parse_rfc3339(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+@pytest.mark.parametrize(
+    "interval,expected_seconds",
+    [
+        (timedelta(0), 0.0),
+        (timedelta(seconds=5), 5.0),
+    ],
+)
+def test_remote_connection_serializes_read_consistency_interval(
+    interval, expected_seconds
+):
+    seen_min_timestamps = []
+
+    def handler(request):
+        request.close_connection = True
+        if request.path == "/v1/table/test/describe/":
+            request.send_response(200)
+            request.send_header("Content-Type", "application/json")
+            request.end_headers()
+            payload = json.dumps(
+                {
+                    "version": 1,
+                    "schema": {
+                        "fields": [
+                            {"name": "id", "type": {"type": "int64"}, "nullable": False}
+                        ]
+                    },
+                }
+            )
+            request.wfile.write(payload.encode())
+        elif request.path == "/v1/table/test/count_rows/":
+            min_ts = request.headers.get("x-lancedb-min-timestamp")
+            seen_min_timestamps.append(min_ts)
+            # Simulate a lagging snapshot returning 1 row without the header
+            # and a fresh snapshot returning 2 rows when the header is present.
+            count = 2 if min_ts is not None else 1
+            request.send_response(200)
+            request.send_header("Content-Type", "application/json")
+            request.end_headers()
+            request.wfile.write(json.dumps(count).encode())
+        else:
+            request.send_response(404)
+            request.end_headers()
+
+    with http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), make_mock_http_handler(handler)
+    ) as server:
+        port = server.server_address[1]
+        handle = start_server_thread(server)
+        try:
+            db = lancedb.connect(
+                "db://dev",
+                api_key="fake",
+                host_override=f"http://127.0.0.1:{port}",
+                read_consistency_interval=interval,
+                client_config={
+                    "retry_config": {"retries": 0},
+                    "timeout_config": {"connect_timeout": 1},
+                },
+            )
+            with pytest.raises(NotImplementedError):
+                _ = db.read_consistency_interval
+
+            table = db.open_table("test")
+            before = datetime.now(timezone.utc)
+            assert table.count_rows() == 2
+            after = datetime.now(timezone.utc)
+            assert seen_min_timestamps[-1] is not None
+            initial_ts = _parse_rfc3339(seen_min_timestamps[-1])
+            assert (
+                before - interval - timedelta(seconds=1)
+                <= initial_ts
+                <= after - interval + timedelta(seconds=1)
+            )
+
+            raw = db.serialize()
+            parsed = json.loads(raw)
+            assert "read_consistency_interval_seconds" in parsed
+            assert not isinstance(parsed["read_consistency_interval_seconds"], bool)
+            assert parsed["read_consistency_interval_seconds"] == expected_seconds
+
+            restored = lancedb.deserialize_conn(raw)
+            with pytest.raises(NotImplementedError):
+                _ = restored.read_consistency_interval
+
+            seen_min_timestamps.clear()
+            before = datetime.now(timezone.utc)
+            assert restored.open_table("test").count_rows() == 2
+            after = datetime.now(timezone.utc)
+            assert seen_min_timestamps == [seen_min_timestamps[0]]
+            assert seen_min_timestamps[0] is not None
+            restored_ts = _parse_rfc3339(seen_min_timestamps[0])
+            assert (
+                before - interval - timedelta(seconds=1)
+                <= restored_ts
+                <= after - interval + timedelta(seconds=1)
+            )
+
+            worker_table = pickle.loads(pickle.dumps(table))
+            seen_min_timestamps.clear()
+            before = datetime.now(timezone.utc)
+            assert worker_table.count_rows() == 2
+            after = datetime.now(timezone.utc)
+            assert seen_min_timestamps == [seen_min_timestamps[0]]
+            assert seen_min_timestamps[0] is not None
+            worker_ts = _parse_rfc3339(seen_min_timestamps[0])
+            assert (
+                before - interval - timedelta(seconds=1)
+                <= worker_ts
+                <= after - interval + timedelta(seconds=1)
+            )
+        finally:
+            server.shutdown()
+            handle.join()
+
+
+def test_remote_connection_deserialize_legacy_payload_without_read_consistency():
+    seen_min_timestamps = []
+
+    def handler(request):
+        request.close_connection = True
+        if request.path == "/v1/table/test/describe/":
+            request.send_response(200)
+            request.send_header("Content-Type", "application/json")
+            request.end_headers()
+            payload = json.dumps(
+                {
+                    "version": 1,
+                    "schema": {
+                        "fields": [
+                            {"name": "id", "type": {"type": "int64"}, "nullable": False}
+                        ]
+                    },
+                }
+            )
+            request.wfile.write(payload.encode())
+        elif request.path == "/v1/table/test/count_rows/":
+            min_ts = request.headers.get("x-lancedb-min-timestamp")
+            seen_min_timestamps.append(min_ts)
+            count = 2 if min_ts is not None else 1
+            request.send_response(200)
+            request.send_header("Content-Type", "application/json")
+            request.end_headers()
+            request.wfile.write(json.dumps(count).encode())
+        else:
+            request.send_response(404)
+            request.end_headers()
+
+    with mock_lancedb_connection(handler) as db:
+        parsed = json.loads(db.serialize())
+        assert "read_consistency_interval_seconds" not in parsed
+
+        # Simulate an older serialized payload omitting the field.
+        legacy_payload = json.dumps(parsed)
+        restored = lancedb.deserialize_conn(legacy_payload)
+        assert restored.open_table("test").count_rows() == 1
+        assert seen_min_timestamps == [None]
+        assert "read_consistency_interval_seconds" not in json.loads(
+            restored.serialize()
+        )
+
+        # Explicit null also decodes to None.
+        parsed["read_consistency_interval_seconds"] = None
+        seen_min_timestamps.clear()
+        restored_null = lancedb.deserialize_conn(json.dumps(parsed))
+        assert restored_null.open_table("test").count_rows() == 1
+        assert seen_min_timestamps == [None]
+        assert "read_consistency_interval_seconds" not in json.loads(
+            restored_null.serialize()
+        )
 
 
 def test_remote_table_is_picklable():
