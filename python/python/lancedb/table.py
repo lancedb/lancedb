@@ -7,6 +7,7 @@ import asyncio
 import inspect
 import json
 import logging
+import threading
 import deprecation
 import warnings
 from abc import ABC, abstractmethod
@@ -1753,6 +1754,72 @@ def _typed_batches(batches: Iterator, schema: pa.Schema) -> Iterator:
         yield schema.empty_table()
 
 
+class _EmbeddingFunctionCache:
+    """
+    Keeps restored embedding functions alive for the lifetime of a table.
+
+    Writes and queries share it, so repeated calls reuse one instance (and one
+    loaded model) per vector column. Functions are restored lazily, one column
+    at a time, so precomputed vectors never trigger a restore. An entry is
+    restored again when its configuration changed, when it was blocked as an
+    UntrustedEmbeddingFunction, when a variable it references was updated, or
+    when the registry was reset.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._entries: dict[str, EmbeddingFunction] = {}
+
+    @staticmethod
+    def _is_fresh(
+        registry: EmbeddingFunctionRegistry,
+        func: EmbeddingFunction,
+        name: str,
+        args: dict,
+    ) -> bool:
+        return (
+            func._registry_name == name
+            and func._original_args == args
+            and not isinstance(func, UntrustedEmbeddingFunction)
+            and func._registry_generation == registry._reset_generation
+            and all(
+                registry._variable_versions.get(variable) is token
+                for variable, token in func._registry_variable_tokens.items()
+            )
+        )
+
+    def resolve(
+        self,
+        vector_column: str,
+        name: str,
+        args: dict,
+        current: Optional[EmbeddingFunction] = None,
+    ) -> EmbeddingFunction:
+        """Return the function for a column, restoring it if it is stale.
+
+        `current` is a function restored elsewhere (such as a pinned snapshot's
+        seed) that is adopted when this cache has nothing for the column.
+        """
+        registry = EmbeddingFunctionRegistry.get_instance()
+        with self._lock:
+            func = self._entries.get(vector_column)
+            if func is None:
+                func = current
+            if func is not None and self._is_fresh(registry, func, name, args):
+                self._entries[vector_column] = func
+                return func
+            func = registry._restore(name, args)
+            self._entries[vector_column] = func
+            return func
+
+    def retain(self, vector_columns: Iterable[str]) -> None:
+        """Drop functions for columns that no longer have an embedding config."""
+        keep = set(vector_columns)
+        with self._lock:
+            for column in [c for c in self._entries if c not in keep]:
+                del self._entries[column]
+
+
 async def _prepare_add_data(
     data: DATA,
     schema: pa.Schema,
@@ -1761,6 +1828,7 @@ async def _prepare_add_data(
     fill_value: Optional[float],
     *,
     inherit_embeddings_on_overwrite: bool = True,
+    embedding_cache: Optional[_EmbeddingFunctionCache] = None,
 ) -> Scannable:
     if on_bad_vectors is None:
         on_bad_vectors = "error"
@@ -1823,6 +1891,7 @@ async def _prepare_add_data(
                 on_bad_vectors=on_bad_vectors,
                 fill_value=fill_value,
                 allow_subschema=True,
+                embedding_cache=embedding_cache,
             )
         elif isinstance(data, pa.RecordBatchReader):
             data = _into_pyarrow_reader(data, schema)
@@ -1915,6 +1984,7 @@ def _sanitize_data(
     allow_subschema: bool = False,
     partial_merge: bool = False,
     overwrite_schema: Optional[pa.Schema] = None,
+    embedding_cache: Optional[_EmbeddingFunctionCache] = None,
 ) -> pa.RecordBatchReader:
     """
     Handle input data, applying all standard transformations.
@@ -1945,6 +2015,9 @@ def _sanitize_data(
         existing JSON, map, and blob fields as type hints for Python input.
     metadata : Optional[dict], default None
         The embedding metadata to add to the schema.
+    embedding_cache : Optional[_EmbeddingFunctionCache], default None
+        Table-scoped cache of restored embedding functions. When omitted, each
+        call restores its own instances.
     on_bad_vectors : Literal["error", "drop", "fill", "null"], default "error"
         How to handle vectors with incorrect sizes, NaNs, or null elements.
     fill_value : float, default 0.0
@@ -1976,6 +2049,7 @@ def _sanitize_data(
         inherited_embeddings if inherited_embeddings is not None else target_schema,
         metadata=metadata,
         infer_schema=overwrite_schema is not None,
+        embedding_cache=embedding_cache,
     )
 
     # This happens before the cast so we can fix vector columns with
@@ -2928,6 +3002,7 @@ def _append_vector_columns(
     *,
     metadata: Optional[dict] = None,
     infer_schema: bool = False,
+    embedding_cache: Optional[_EmbeddingFunctionCache] = None,
 ) -> pa.RecordBatchReader:
     """
     Use the embedding function to automatically embed the source columns and add the
@@ -2955,10 +3030,15 @@ def _append_vector_columns(
     def embedding_function(vector_column: str) -> EmbeddingFunction:
         if vector_column not in functions:
             config = active_functions[vector_column]
-            registry = EmbeddingFunctionRegistry.get_instance()
-            functions[vector_column] = registry._restore(
-                config["name"], config["model"]
-            )
+            if embedding_cache is not None:
+                functions[vector_column] = embedding_cache.resolve(
+                    vector_column, config["name"], config["model"]
+                )
+            else:
+                registry = EmbeddingFunctionRegistry.get_instance()
+                functions[vector_column] = registry._restore(
+                    config["name"], config["model"]
+                )
         return functions[vector_column]
 
     fields = list(reader.schema)
@@ -3435,6 +3515,17 @@ class Table(ABC):
     _embedding_functions_cache: (
         tuple[bytes | None, Dict[str, EmbeddingFunctionConfig]] | None
     ) = None
+    _own_embedding_function_cache: Optional[_EmbeddingFunctionCache] = None
+
+    @property
+    def _embedding_function_cache(self) -> _EmbeddingFunctionCache:
+        """Restored embedding functions, shared by writes and queries."""
+        table = getattr(self, "_table", None)
+        if isinstance(table, AsyncTable):
+            return table._embedding_function_cache
+        if self._own_embedding_function_cache is None:
+            self._own_embedding_function_cache = _EmbeddingFunctionCache()
+        return self._own_embedding_function_cache
 
     def _get_embedding_functions(
         self, schema: Optional[pa.Schema] = None
@@ -3442,29 +3533,30 @@ class Table(ABC):
         metadata = (self.schema if schema is None else schema).metadata
         raw = (metadata or {}).get(b"embedding_functions")
         cached = self._embedding_functions_cache
-        registry = EmbeddingFunctionRegistry.get_instance()
+        function_cache = self._embedding_function_cache
         if cached is None or cached[0] != raw:
-            functions = registry.parse_functions(metadata)
+            functions = {
+                obj["vector_column"]: EmbeddingFunctionConfig(
+                    vector_column=obj["vector_column"],
+                    source_column=obj["source_column"],
+                    function=function_cache.resolve(
+                        obj["vector_column"], obj["name"], obj["model"]
+                    ),
+                )
+                for obj in _parse_embedding_function_metadata(metadata)
+            }
+            function_cache.retain(functions)
             cached = self._embedding_functions_cache = (raw, functions)
         else:
-            # Refresh blocked configs and changed variable bindings, while
-            # keeping other models loaded.
-            restored = {
-                column: config.model_copy(
-                    update={
-                        "function": registry._restore(
-                            config.function._registry_name,
-                            config.function._original_args,
-                        )
-                    }
+            # Re-check each cached function, keeping fresh models loaded.
+            restored = {}
+            for column, config in cached[1].items():
+                func = config.function
+                fresh = function_cache.resolve(
+                    column, func._registry_name, func._original_args, func
                 )
-                for column, config in cached[1].items()
-                if isinstance(config.function, UntrustedEmbeddingFunction)
-                or any(
-                    registry._variable_versions.get(name) is not token
-                    for name, token in config.function._registry_variable_tokens.items()
-                )
-            }
+                if fresh is not func:
+                    restored[column] = config.model_copy(update={"function": fresh})
             if restored:
                 functions = {**cached[1], **restored}
                 cached = self._embedding_functions_cache = (raw, functions)
@@ -10364,6 +10456,9 @@ class AsyncTable:
         self._allow_external_blob_outside_bases = allow_external_blob_outside_bases
         self._storage_options = dict(storage_options) if storage_options else None
         self._session = session
+        # Restored embedding functions live as long as this table, so repeated
+        # writes (and queries through LanceTable) reuse their loaded models.
+        self._embedding_function_cache = _EmbeddingFunctionCache()
 
     def _ensure_mutable(self):
         if hasattr(self._inner, "_ensure_mutable"):
@@ -11433,7 +11528,12 @@ class AsyncTable:
         """
         schema = await self.schema()
         data = await _prepare_add_data(
-            data, schema, mode or "append", on_bad_vectors, fill_value
+            data,
+            schema,
+            mode or "append",
+            on_bad_vectors,
+            fill_value,
+            embedding_cache=self._embedding_function_cache,
         )
         progress, owns = _normalize_progress(progress)
         try:
@@ -12107,6 +12207,7 @@ class AsyncTable:
             fill_value=fill_value,
             allow_subschema=True,
             partial_merge=True,
+            embedding_cache=self._embedding_function_cache,
         )
         if isinstance(data, pa.Table):
             data = pa.RecordBatchReader.from_batches(data.schema, data.to_batches())
