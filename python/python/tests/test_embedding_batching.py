@@ -573,3 +573,22 @@ def test_add_embeds_in_slices_and_keeps_rows_aligned(tmp_path):
     # The settings come back with the table.
     restored = db.open_table("docs").embedding_functions["vector"].function
     assert (restored.batch_size, restored.max_concurrency) == (100, 4)
+
+
+@pytest.mark.parametrize("provider", ["open-clip", "siglip"])
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_source_embeddings_with_retry"]
+)
+def test_image_embedding_numpy_scalar_input(provider, method, monkeypatch):
+    func = get_registry().get(provider).model_construct(batch_size=3, max_retries=0)
+    calls = []
+
+    def encode(self, image):
+        calls.append(image)
+        return [1.0, 2.0]
+
+    monkeypatch.setattr(type(func), "generate_image_embedding", encode)
+    compute = getattr(func, method)
+    assert compute(np.array(b"image")) == [[1.0, 2.0]]
+    assert compute(np.array(None, dtype=object)) == [None]
+    assert calls == [b"image"]

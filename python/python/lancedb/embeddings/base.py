@@ -630,6 +630,8 @@ class ImageEmbeddingFunction(EmbeddingFunction):
         description: Optional[str] = None,
     ) -> list:
         images = self.sanitize_input(images)
+        if isinstance(images, np.ndarray) and images.ndim == 0:
+            images = [images.item()]
         failed = threading.Event()
         compute = retry_with_exponential_backoff(
             encode, max_retries=max_retries, stop=failed
