@@ -2425,6 +2425,78 @@ describe("remote connection", () => {
     expect(createIndexBody?.["custom_stop_words"]).toEqual(["the"]);
   });
 
+  it.each(["createIndex", "createIndexAsync"] as const)(
+    "sends existOk as a query parameter (%s)",
+    async (method) => {
+      const requests: { query: string; body: Record<string, unknown> }[] = [];
+
+      await withMockDatabase(
+        (req, res) => {
+          const url = new URL(req.url ?? "", "http://localhost");
+          if (url.pathname.endsWith("/describe/")) {
+            res.writeHead(200, { "Content-Type": "application/json" }).end(
+              JSON.stringify({
+                name: "t",
+                version: 1,
+                schema: {
+                  fields: [
+                    { name: "id", type: { type: "int64" }, nullable: false },
+                  ],
+                },
+              }),
+            );
+            return;
+          }
+
+          if (url.pathname.endsWith("/create_index/")) {
+            let raw = "";
+            req.on("data", (chunk) => {
+              raw += chunk;
+            });
+            req.on("end", () => {
+              requests.push({ query: url.search, body: JSON.parse(raw) });
+              res
+                .writeHead(200, { "Content-Type": "application/json" })
+                .end("{}");
+            });
+            return;
+          }
+
+          res.writeHead(404).end();
+        },
+        async (db) => {
+          const table = await db.openTable("t");
+          for (const existOk of [undefined, false, true]) {
+            const options = {
+              config: Index.btree(),
+              replace: true,
+              existOk,
+            };
+            if (method === "createIndex") {
+              await table.createIndex("id", options);
+            } else {
+              await (await table.createIndexAsync("id", options)).wait();
+            }
+          }
+        },
+      );
+
+      expect(requests.map((request) => request.query)).toEqual([
+        "",
+        "",
+        "?exist_ok=true",
+      ]);
+      expect(requests.map((request) => request.body.replace)).toEqual([
+        undefined,
+        undefined,
+        false,
+      ]);
+      for (const { body } of requests) {
+        expect(body).not.toHaveProperty("exist_ok");
+      }
+    },
+  );
+
   it("sends RTree options to remote tables", async () => {
     const createIndexBodies: Record<string, unknown>[] = [];
 

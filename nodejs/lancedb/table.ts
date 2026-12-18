@@ -742,6 +742,10 @@ export abstract class Table {
    * to use a custom name.
    * See {@link IndexOptions.name} for legacy-name cleanup guidance.
    *
+   * Set {@link IndexOptions.existOk} to keep an existing index with the same
+   * name instead of replacing it. A skipped creation does not rebuild the index
+   * or add a table version.
+   *
    * On LanceDB Embedded tables the index is built before the returned promise
    * resolves. On LanceDB Enterprise tables it resolves once the build is
    * scheduled. Until the build finishes, a vector index may be missing from
@@ -799,6 +803,8 @@ export abstract class Table {
    * server returns a job ID. If it does not, the job is already complete and
    * does not wait for the background build; use {@link Table.waitForIndex} and
    * account for the replacement caveat described in {@link Table.createIndex}.
+   * The same applies when {@link IndexOptions.existOk} skips the creation: the
+   * returned job is complete and does not wait for an existing build.
    */
   abstract createIndexAsync(
     column: string,
@@ -2189,6 +2195,7 @@ export class LocalTable extends Table {
       options?.waitTimeoutSeconds,
       options?.name,
       options?.train,
+      options?.existOk,
     );
   }
 
@@ -2212,6 +2219,7 @@ export class LocalTable extends Table {
         options?.waitTimeoutSeconds,
         options?.name,
         options?.train,
+        options?.existOk,
       ),
     );
   }

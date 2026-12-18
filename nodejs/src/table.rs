@@ -388,6 +388,7 @@ impl Table {
         Ok(res.into())
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[napi(catch_unwind)]
     pub async fn create_index(
         &self,
@@ -397,6 +398,7 @@ impl Table {
         wait_timeout_s: Option<i64>,
         name: Option<String>,
         train: Option<bool>,
+        exist_ok: Option<bool>,
     ) -> napi::Result<()> {
         let lancedb_index = if let Some(index) = index {
             index.consume()?
@@ -421,9 +423,13 @@ impl Table {
         if let Some(train) = train {
             builder = builder.train(train);
         }
+        if let Some(exist_ok) = exist_ok {
+            builder = builder.exist_ok(exist_ok);
+        }
         builder.execute().await.default_error()
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[napi(catch_unwind)]
     pub async fn create_index_async(
         &self,
@@ -433,6 +439,7 @@ impl Table {
         wait_timeout_s: Option<i64>,
         name: Option<String>,
         train: Option<bool>,
+        exist_ok: Option<bool>,
     ) -> napi::Result<crate::job::Job> {
         let lancedb_index = if let Some(index) = index {
             index.consume()?
@@ -456,6 +463,9 @@ impl Table {
         }
         if let Some(train) = train {
             builder = builder.train(train);
+        }
+        if let Some(exist_ok) = exist_ok {
+            builder = builder.exist_ok(exist_ok);
         }
         let job = builder.execute_async().await.default_error()?;
         Ok(crate::job::Job::new(job))
