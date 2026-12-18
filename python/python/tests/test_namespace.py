@@ -2917,6 +2917,51 @@ def test_query_table_pushdown_serializes_structured_fts_queries(tmp_path):
 
 
 @pytest.mark.parametrize(
+    "option,value",
+    [("search_effort", 0.5), ("approx_mode", "fast"), ("fast_search", True)],
+)
+def test_namespace_hybrid_vector_fallback_keeps_consistent_snapshot(
+    tmp_path, option, value
+):
+    pytest.importorskip("lance.namespace")
+    from lance.namespace import DirectoryNamespace
+    from lancedb.index import FTS
+
+    db = lancedb.connect(tmp_path)
+    original = db.create_table("t", [{"id": 1, "vector": [0.0, 0.0], "text": "hello"}])
+    original.create_index("text", config=FTS())
+    backend = DirectoryNamespace(root=str(tmp_path), manifest_enabled="false")
+    calls = []
+
+    class Namespace(LanceNamespace):
+        def namespace_id(self):
+            return f"vector-fallback:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            calls.append(request)
+            return backend.query_table(request).data
+
+    table = LanceNamespaceDBConnection(
+        Namespace(), namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t")
+    assert table.count_rows() == 1
+
+    replacement = db.create_table(
+        "t", [{"id": 2, "vector": [100.0, 100.0], "text": "hello"}], mode="overwrite"
+    )
+    replacement.create_index("text", config=FTS())
+
+    query = table.search(query_type="hybrid").vector([0.0, 0.0]).text("hello")
+    query = getattr(query, option)(value)
+    assert set(query.to_arrow()["id"].to_pylist()) == {1}
+    assert set(query.to_batches().read_all()["id"].to_pylist()) == {1}
+    assert calls == []
+
+
+@pytest.mark.parametrize(
     "case",
     ["combined_fields", "auto_fuzziness", "document_granularity"],
 )
