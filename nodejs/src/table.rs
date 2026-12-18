@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 
 use lancedb::ipc::{ipc_file_to_batches, ipc_file_to_schema};
 use lancedb::table::OptimizeOptions as IndexOptimizeOptions;
@@ -1242,6 +1242,25 @@ impl Table {
     pub async fn checkout(&self, version: i64) -> napi::Result<()> {
         self.inner_ref()?
             .checkout(version as u64)
+            .await
+            .default_error()
+    }
+
+    /// Check out the table as of a JavaScript `Date`, given in milliseconds.
+    #[napi(catch_unwind)]
+    pub async fn checkout_as_of(&self, timestamp_ms: i64) -> napi::Result<()> {
+        // Version timestamps are finer than milliseconds and a `Date` drops the
+        // rest, so include the whole millisecond. Without this, a version's own
+        // reported timestamp would select the version before it.
+        let cutoff = DateTime::from_timestamp_millis(timestamp_ms)
+            .and_then(|start| start.checked_add_signed(TimeDelta::nanoseconds(999_999)))
+            .ok_or_else(|| {
+                napi::Error::from_reason(format!(
+                    "checkout timestamp is out of range: {timestamp_ms}"
+                ))
+            })?;
+        self.inner_ref()?
+            .checkout_as_of(cutoff)
             .await
             .default_error()
     }

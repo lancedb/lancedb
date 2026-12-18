@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { isDate } from "node:util/types";
 import {
   CleanupOptions,
   CleanupPlan,
@@ -1694,7 +1695,20 @@ export abstract class Table {
    * snapshot from another branch is rejected before writing. Use
    * {@link Branches.checkout} to open that branch before restoring its tag.
    *
-   * @param {number | string} version The version to checkout, could be version number or tag
+   * A `Date` selects the highest retained version on this handle's current
+   * branch whose reported commit time is at or before the cutoff. A `Date` has
+   * millisecond precision and commit times can be finer, so the cutoff includes
+   * the whole millisecond. This means a timestamp from `listVersions()` selects
+   * its own version. It also means a commit later in the same millisecond
+   * qualifies, and the highest such version wins. To read the same snapshot
+   * again, record `currentBranch()` and `version()` after checkout and pass them
+   * to {@link Connection#openTable} as
+   * `{ branch: branch ?? undefined, version }`.
+   *
+   * @param {number | string | Date} version The version to check out: a version
+   * number, a tag, or a timestamp
+   * @throws If `version` is an invalid `Date`, or no retained version exists at
+   * or before it
    * @example
    * ```typescript
    * import * as lancedb from "@lancedb/lancedb"
@@ -1707,10 +1721,15 @@ export abstract class Table {
    * console.log(table.display());
    * await table.add([{ vector: [0.5, 0.2], type: "vector" }]);
    * await table.checkout(1);
-   * console.log(await table.version()); // 2
+   * console.log(await table.version()); // 1
+   *
+   * // Pin the table to the version that is current at this moment
+   * await table.checkoutLatest();
+   * const cutoff = new Date();
+   * await table.checkout(cutoff);
    * ```
    */
-  abstract checkout(version: number | string): Promise<void>;
+  abstract checkout(version: number | string | Date): Promise<void>;
 
   /**
    * Checkout the latest version of the table. _This is an in-place operation._
@@ -2724,9 +2743,16 @@ export class LocalTable extends Table {
     return await this.inner.version();
   }
 
-  async checkout(version: number | string): Promise<void> {
+  async checkout(version: number | string | Date): Promise<void> {
     if (typeof version === "string") {
       return this.inner.checkoutTag(version);
+    }
+    if (isDate(version)) {
+      const timestampMs = version.getTime();
+      if (Number.isNaN(timestampMs)) {
+        throw new Error("checkout timestamp is an invalid Date");
+      }
+      return this.inner.checkoutAsOf(timestampMs);
     }
     validateNonNegativeInteger(version, "version");
     return this.inner.checkout(version);

@@ -253,14 +253,30 @@ In LanceDB Embedded, a tag can select a read-only snapshot on another branch.
 snapshot from another branch is rejected before writing. Use
 [Branches.checkout](Branches.md#checkout) to open that branch before restoring its tag.
 
+A `Date` selects the highest retained version on this handle's current
+branch whose reported commit time is at or before the cutoff. A `Date` has
+millisecond precision and commit times can be finer, so the cutoff includes
+the whole millisecond. This means a timestamp from `listVersions()` selects
+its own version. It also means a commit later in the same millisecond
+qualifies, and the highest such version wins. To read the same snapshot
+again, record `currentBranch()` and `version()` after checkout and pass them
+to [Connection#openTable](Connection.md#opentable) as
+`{ branch: branch ?? undefined, version }`.
+
 #### Parameters
 
-* **version**: `string` \| `number`
-    The version to checkout, could be version number or tag
+* **version**: `string` \| `number` \| `Date`
+    The version to check out: a version
+    number, a tag, or a timestamp
 
 #### Returns
 
 `Promise`&lt;`void`&gt;
+
+#### Throws
+
+If `version` is an invalid `Date`, or no retained version exists at
+or before it
 
 #### Example
 
@@ -275,7 +291,12 @@ console.log(await table.version()); // 1
 console.log(table.display());
 await table.add([{ vector: [0.5, 0.2], type: "vector" }]);
 await table.checkout(1);
-console.log(await table.version()); // 2
+console.log(await table.version()); // 1
+
+// Pin the table to the version that is current at this moment
+await table.checkoutLatest();
+const cutoff = new Date();
+await table.checkout(cutoff);
 ```
 
 ***
