@@ -342,6 +342,7 @@ class Connection(object):
         namespace_path: Optional[List[str]] = None,
         *,
         exist_ok: bool = False,
+        checkout_project: Optional[tuple[str, str]] = None,
     ) -> Job: ...
     async def get_function(
         self,

@@ -1255,6 +1255,14 @@ pub struct FunctionRegistrationOptions {
     pub error_classification: Option<FunctionErrorClassification>,
 }
 
+/// Lock documents supplied with a checkout Function through a language binding.
+#[doc(hidden)]
+#[derive(Clone, Serialize)]
+pub struct FunctionCheckoutLock {
+    pub pyproject_toml: String,
+    pub uv_lock: String,
+}
+
 impl FunctionRegistrationRequest {
     /// Decode a registration request supplied by an SDK language binding.
     /// Nonempty environment build settings are rejected by this typed API.

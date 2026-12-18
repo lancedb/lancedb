@@ -788,6 +788,44 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.functions.FunctionDefinition
 
+### Register a Function from a checkout
+
+Use a clean Git checkout with a static `uv_build` project and a committed
+`uv.lock`. Put `pyarrow` in the project's runtime dependencies and the LanceDB
+SDK in its default authoring dependency group. Export a Function definition
+from a module included in the project wheel.
+
+```python
+# acme/scoring.py
+def score(value: int) -> int:
+    return value + 1
+```
+
+```python
+# acme/registration.py
+from lancedb import FunctionDefinition
+from .scoring import score
+
+score_function = FunctionDefinition.from_module(score)
+```
+
+```python
+from lancedb import CheckoutProject
+
+project = CheckoutProject.from_checkout("./acme-project")
+version = db.create_function_from_checkout(
+    project, "acme.registration", "score_function"
+)
+```
+
+The SDK imports the selected module locally from the built wheel. Register
+trusted checkouts only. The server installs the wheel alongside the locked
+dependencies. An edit to the packaged source can create a new Function version
+while reusing the dependency layers. This path requires an Enterprise deployment
+with checkout Function support.
+
+::: lancedb.CheckoutProject
+
 ### Worker types in Python module Functions
 
 Use `@lancedb.function(source="module")` to declare a Function in the Python

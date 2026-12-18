@@ -1154,12 +1154,13 @@ impl Connection {
         })
     }
 
-    #[pyo3(signature = (request_json, namespace_path=None, *, exist_ok=false))]
+    #[pyo3(signature = (request_json, namespace_path=None, *, exist_ok=false, checkout_project=None))]
     pub fn create_function_async(
         self_: PyRef<'_, Self>,
         request_json: String,
         namespace_path: Option<Vec<String>>,
         exist_ok: bool,
+        checkout_project: Option<(String, String)>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.get_inner()?.clone();
         let (mut request, options) =
@@ -1168,11 +1169,24 @@ impl Connection {
         request.exist_ok = exist_ok;
         let namespace_path = namespace_path.unwrap_or_default();
         future_into_py(self_.py(), async move {
-            inner
-                .create_function_async_with_options(request, &namespace_path, options)
-                .await
-                .infer_error()
-                .map(crate::job::Job::new_typed)
+            let job = if let Some((pyproject_toml, uv_lock)) = checkout_project {
+                inner
+                    .create_checkout_function_async(
+                        request,
+                        &namespace_path,
+                        options,
+                        lancedb::function::FunctionCheckoutLock {
+                            pyproject_toml,
+                            uv_lock,
+                        },
+                    )
+                    .await
+            } else {
+                inner
+                    .create_function_async_with_options(request, &namespace_path, options)
+                    .await
+            };
+            job.infer_error().map(crate::job::Job::new_typed)
         })
     }
 

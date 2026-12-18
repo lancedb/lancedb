@@ -38,6 +38,7 @@ from lancedb.remote import ClientConfig, RetryConfig, TimeoutConfig, TlsConfig
 import pyarrow as pa
 
 from ..common import DATA
+from .._function_checkout import CheckoutProject
 from lancedb.listing import Listing, NamespaceListing, TableListing
 from ..db import (
     DBConnection,
@@ -1068,6 +1069,22 @@ class RemoteDBConnection(DBConnection):
         [DBConnection.list_gpu_classes][lancedb.db.DBConnection.list_gpu_classes].
         """
         return LOOP.run(self._conn.list_gpu_classes())
+
+    @override
+    def create_function_from_checkout_async(
+        self,
+        project: CheckoutProject,
+        module: str,
+        export: str,
+        *,
+        namespace_path: Optional[List[str]] = None,
+    ) -> Job[FunctionVersion]:
+        job = LOOP.run(
+            self._conn.create_function_from_checkout_async(
+                project, module, export, namespace_path=namespace_path
+            )
+        )
+        return Job(job)
 
     @override
     def create_function_async(

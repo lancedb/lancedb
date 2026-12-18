@@ -50,6 +50,7 @@ from .job import AsyncJob, Job, JobState
 from .sql import AsyncQuery as AsyncSqlQuery
 from .sql import Query as SqlQuery
 from .sql import QueryDescription
+from ._function_checkout import CheckoutProject as CheckoutProject
 from .functions import (
     FunctionErrors as FunctionErrors,
     AsyncFunctionErrors as AsyncFunctionErrors,
@@ -726,6 +727,7 @@ __all__ = [
     "AsyncLanceNamespaceDBConnection",
     "AsyncTable",
     "AsyncStagedWrite",
+    "CheckoutProject",
     "StagedWrite",
     "CompactionOptions",
     "FtsToken",
