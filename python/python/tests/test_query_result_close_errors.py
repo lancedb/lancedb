@@ -289,3 +289,44 @@ def test_sync_query_result_over_async_preserves_primary_error_when_close_fails()
     with pytest.raises(RuntimeError, match="async-backed sync read failed") as meta_exc:
         result.metadata()
     assert meta_exc.value is primary
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_read", [False, True])
+async def test_async_query_result_closes_legacy_generator(during_read):
+    from lancedb.arrow import AsyncRecordBatchReader
+
+    batch = pa.record_batch({"id": [1]})
+    started = asyncio.Event()
+    unblock = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def batches():
+        try:
+            yield batch
+            started.set()
+            await unblock.wait()
+            yield batch
+        finally:
+            closed.set()
+
+    generator = batches()
+    reader = AsyncRecordBatchReader._from_batches(batch.schema, generator)
+    result = AsyncQueryResult(None, reader)
+    assert await anext(result) == batch
+    if during_read:
+        pending = asyncio.create_task(anext(result))
+        await started.wait()
+        await result.close()
+        unblock.set()
+        with pytest.raises(MetadataCancelled):
+            await pending
+    else:
+        await result.close()
+
+    assert closed.is_set()
+    with pytest.raises(MetadataCancelled):
+        result.metadata()
+    with pytest.raises(MetadataCancelled):
+        await anext(result)
+    await result.close()
