@@ -613,6 +613,20 @@ def _(value: pa.Scalar):
     return value_to_sql(value.as_py())
 
 
+@value_to_sql.register(pa.TimestampScalar)
+def _(value: pa.TimestampScalar):
+    if not value.is_valid:
+        return value_to_sql(None)
+    if value.type.unit != "ns":
+        return value_to_sql(value.as_py())
+    # Arrow can format nanoseconds directly, without a pandas Timestamp.
+    # Use UTC for zoned values so the literal preserves the instant.
+    timestamp = (
+        value.cast(pa.timestamp("ns", "UTC")) if value.type.tz is not None else value
+    )
+    return value_to_sql(timestamp.cast(pa.string()).as_py().replace(" ", "T", 1))
+
+
 @value_to_sql.register(pa.DictionaryScalar)
 def _(value: pa.DictionaryScalar):
     # Decode to an Arrow scalar so the typed serializers keep its precision.
