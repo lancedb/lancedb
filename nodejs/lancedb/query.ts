@@ -25,6 +25,7 @@ import {
   TimeoutError as LanceTimeoutError,
   UnsupportedMetadataError,
   bindErrorTranslator,
+  materializeLanceError,
 } from "./errors";
 import { Expr } from "./expr";
 import { type IvfPqOptions } from "./indices";
@@ -2301,14 +2302,16 @@ export class MatchQuery implements FullTextQuery {
     }
     validateU32Integer(options?.maxExpansions, "maxExpansions");
     validateU32Integer(options?.prefixLength, "prefixLength");
-    this.inner = JsFullTextQuery.matchQuery(
-      query,
-      column,
-      options?.boost ?? 1.0,
-      fuzziness,
-      options?.maxExpansions ?? 50,
-      options?.operator ?? Operator.Or,
-      options?.prefixLength ?? 0,
+    this.inner = createNativeFullTextQuery(() =>
+      JsFullTextQuery.matchQuery(
+        query,
+        column,
+        options?.boost ?? 1.0,
+        fuzziness,
+        options?.maxExpansions ?? 50,
+        options?.operator ?? Operator.Or,
+        options?.prefixLength ?? 0,
+      ),
     );
   }
 
@@ -2330,7 +2333,9 @@ export class PhraseQuery implements FullTextQuery {
    */
   constructor(query: string, column: string, options?: { slop?: number }) {
     validateU32Integer(options?.slop, "slop");
-    this.inner = JsFullTextQuery.phraseQuery(query, column, options?.slop ?? 0);
+    this.inner = createNativeFullTextQuery(() =>
+      JsFullTextQuery.phraseQuery(query, column, options?.slop ?? 0),
+    );
   }
 
   queryType(): FullTextQueryType {
@@ -2359,10 +2364,12 @@ export class BoostQuery implements FullTextQuery {
       negativeBoost?: number;
     },
   ) {
-    this.inner = JsFullTextQuery.boostQuery(
-      positive.inner,
-      negative.inner,
-      options?.negativeBoost,
+    this.inner = createNativeFullTextQuery(() =>
+      JsFullTextQuery.boostQuery(
+        positive.inner,
+        negative.inner,
+        options?.negativeBoost,
+      ),
     );
   }
 
@@ -2391,11 +2398,13 @@ export class MultiMatchQuery implements FullTextQuery {
       operator?: Operator;
     },
   ) {
-    this.inner = JsFullTextQuery.multiMatchQuery(
-      query,
-      columns,
-      options?.boosts,
-      options?.operator ?? Operator.Or,
+    this.inner = createNativeFullTextQuery(() =>
+      JsFullTextQuery.multiMatchQuery(
+        query,
+        columns,
+        options?.boosts,
+        options?.operator ?? Operator.Or,
+      ),
     );
   }
 
@@ -2414,12 +2423,24 @@ export class BooleanQuery implements FullTextQuery {
    * Occur specifies whether the query must match, or should match.
    */
   constructor(queries: [Occur, FullTextQuery][]) {
-    this.inner = JsFullTextQuery.booleanQuery(
-      queries.map(([occur, query]) => [occur, query.inner]),
+    this.inner = createNativeFullTextQuery(() =>
+      JsFullTextQuery.booleanQuery(
+        queries.map(([occur, query]) => [occur, query.inner]),
+      ),
     );
   }
 
   queryType(): FullTextQueryType {
     return FullTextQueryType.Boolean;
+  }
+}
+
+function createNativeFullTextQuery(
+  build: () => JsFullTextQuery,
+): JsFullTextQuery {
+  try {
+    return build();
+  } catch (error) {
+    throw materializeLanceError(error);
   }
 }
