@@ -1048,6 +1048,17 @@ def test_order_by_plain_query(mem_db):
     ]
 
 
+def test_order_by_copies_column_ordering(mem_db):
+    table = mem_db.create_table("ordering_snapshot", [{"id": 2}, {"id": 1}])
+    ordering = ColumnOrdering(column_name="id")
+    query = table.search().order_by(ordering)
+
+    assert [row["id"] for row in query.to_list()] == [1, 2]
+    ordering.ascending = False
+    assert [row["id"] for row in query.to_list()] == [1, 2]
+    assert [row["id"] for row in table.search().order_by(ordering).to_list()] == [2, 1]
+
+
 @pytest.mark.asyncio
 async def test_order_by_async_query(mem_db_async: AsyncConnection):
     table = await mem_db_async.create_table(
