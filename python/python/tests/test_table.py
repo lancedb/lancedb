@@ -7889,6 +7889,249 @@ async def test_add_map_of_json_values(mem_db_async: AsyncConnection):
     assert matched.column("id").to_pylist() == [2]
 
 
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+def test_json_serialization_plan_handles_map_fields():
+    json_item = pa.field(
+        "item", pa.string(), metadata={b"ARROW:extension:name": b"arrow.json"}
+    )
+    json_key = pa.field(
+        "key",
+        pa.string(),
+        nullable=False,
+        metadata={b"ARROW:extension:name": b"arrow.json"},
+    )
+    schema = pa.schema(
+        [
+            pa.field("plain_map", pa.map_(pa.string(), pa.int64())),
+            pa.field("json_map", pa.map_(pa.string(), json_item, keys_sorted=True)),
+            pa.field(
+                "map_of_struct",
+                pa.map_(pa.string(), pa.struct([pa.field("payload", pa.json_())])),
+            ),
+            pa.field(
+                "list_of_map",
+                pa.list_(pa.map_(pa.string(), json_item)),
+            ),
+            pa.field(
+                "map_of_list",
+                pa.map_(pa.string(), pa.list_(json_item)),
+            ),
+            pa.field("json_key_map", pa.map_(json_key, pa.string())),
+        ]
+    )
+
+    plans = table_module._json_serialization_plans(schema)
+
+    assert set(plans) == {
+        "json_map",
+        "map_of_struct",
+        "list_of_map",
+        "map_of_list",
+        "json_key_map",
+    }
+    assert plans["json_map"].map_key is None
+    assert plans["json_map"].map_item is not None
+    rebuilt = table_module._json_text_field_from_plan(plans["json_map"])
+    assert pa.types.is_map(rebuilt.type)
+    assert rebuilt.type.keys_sorted is True
+    assert rebuilt.type.item_field.metadata == {b"ARROW:extension:name": b"arrow.json"}
+
+    assert plans["json_key_map"].map_key is not None
+    assert plans["json_key_map"].map_item is None
+    rebuilt_key = table_module._json_text_field_from_plan(plans["json_key_map"])
+    assert rebuilt_key.type.key_field.metadata == {
+        b"ARROW:extension:name": b"arrow.json"
+    }
+
+    assert plans["map_of_struct"].map_item is not None
+    assert plans["map_of_struct"].map_item.children is not None
+    assert set(plans["map_of_struct"].map_item.children) == {"payload"}
+
+    assert plans["list_of_map"].item is not None
+    assert plans["list_of_map"].item.map_item is not None
+
+    assert plans["map_of_list"].map_item is not None
+    assert plans["map_of_list"].map_item.item is not None
+
+    preserved = table_module._preserve_overwrite_field(
+        pa.field("json_map", pa.null()),
+        schema.field("json_map"),
+        infer_json=True,
+        resolve_nulls=True,
+    )
+    assert pa.types.is_map(preserved.type)
+    assert preserved.type.keys_sorted is True
+    assert preserved.type.item_field.metadata == {
+        b"ARROW:extension:name": b"arrow.json"
+    }
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+def test_serialize_json_value_map_cases():
+    json_item = pa.field(
+        "item", pa.string(), metadata={b"ARROW:extension:name": b"arrow.json"}
+    )
+    json_key = pa.field(
+        "key",
+        pa.string(),
+        nullable=False,
+        metadata={b"ARROW:extension:name": b"arrow.json"},
+    )
+    map_plan = table_module._json_serialization_plan(
+        pa.field("m", pa.map_(pa.string(), json_item))
+    )
+    assert map_plan is not None
+
+    pre_serialized = '{"already": true}'
+    original_dict = {"a": {"nested": 1}, "b": None, "c": pre_serialized}
+    serialized_dict = table_module._serialize_json_value(original_dict, map_plan)
+    assert serialized_dict == {
+        "a": '{"nested": 1}',
+        "b": None,
+        "c": pre_serialized,
+    }
+    assert serialized_dict["c"] is pre_serialized
+    assert original_dict["a"] == {"nested": 1}
+
+    unchanged_dict = {"c": pre_serialized, "b": None}
+    assert (
+        table_module._serialize_json_value(unchanged_dict, map_plan) is unchanged_dict
+    )
+
+    entries_list = [("a", {"nested": 1}), ("b", None), ("c", pre_serialized)]
+    serialized_entries = table_module._serialize_json_value(entries_list, map_plan)
+    assert serialized_entries == [
+        ("a", '{"nested": 1}'),
+        ("b", None),
+        ("c", pre_serialized),
+    ]
+    assert serialized_entries[2][1] is pre_serialized
+    assert entries_list[0] == ("a", {"nested": 1})
+
+    entries_tuple = (("a", [1, 2]),)
+    assert table_module._serialize_json_value(entries_tuple, map_plan) == [
+        ("a", "[1, 2]")
+    ]
+
+    malformed = [("only_key",)]
+    assert table_module._serialize_json_value(malformed, map_plan) is malformed
+    assert table_module._serialize_json_value(None, map_plan) is None
+
+    key_plan = table_module._json_serialization_plan(
+        pa.field("mk", pa.map_(json_key, pa.string()))
+    )
+    assert key_plan is not None
+    assert table_module._serialize_json_value([({"k": 1}, "v")], key_plan) == [
+        ('{"k": 1}', "v")
+    ]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+def test_create_and_add_python_objects_in_map_json(mem_db: DBConnection):
+    pd = pytest.importorskip("pandas")
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field(
+                "m",
+                pa.map_(
+                    pa.string(),
+                    pa.field(
+                        "item",
+                        pa.string(),
+                        metadata={b"ARROW:extension:name": b"arrow.json"},
+                    ),
+                ),
+            ),
+        ]
+    )
+    table = mem_db.create_table(
+        "json_map_python_objects",
+        [
+            {"id": 1, "m": {"k": {"nested": 1}, "empty": None}},
+            {"id": 2, "m": [("k2", '{"pre": 2}')]},
+        ],
+        schema=schema,
+    )
+    table.add(
+        [
+            {"id": 3, "m": {"k3": {"nested": 3}}},
+            {"id": 4, "m": [("k4", [10, 20])]},
+        ]
+    )
+    table.add(
+        pd.DataFrame(
+            {
+                "id": [5],
+                "m": [{"k5": {"from": "df"}}],
+            }
+        )
+    )
+
+    rows = sorted(table.search().to_list(parse_json=True), key=lambda row: row["id"])
+    assert rows == [
+        {"id": 1, "m": [("k", {"nested": 1}), ("empty", None)]},
+        {"id": 2, "m": [("k2", {"pre": 2})]},
+        {"id": 3, "m": [("k3", {"nested": 3})]},
+        {"id": 4, "m": [("k4", [10, 20])]},
+        {"id": 5, "m": [("k5", {"from": "df"})]},
+    ]
+
+    matched = (
+        table.search()
+        .where("json_extract(element_at(m, 'k5')[1], '$.from') = '\"df\"'")
+        .to_list()
+    )
+    assert [row["id"] for row in matched] == [5]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+@pytest.mark.asyncio
+async def test_add_nested_map_json_containers(mem_db_async: AsyncConnection):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field(
+                "map_of_struct",
+                pa.map_(pa.string(), pa.struct([pa.field("payload", pa.json_())])),
+            ),
+            pa.field(
+                "list_of_map",
+                pa.list_(pa.map_(pa.string(), pa.json_())),
+            ),
+            pa.field(
+                "map_of_list",
+                pa.map_(pa.string(), pa.list_(pa.json_())),
+            ),
+        ]
+    )
+    table = await mem_db_async.create_table(
+        "nested_map_json_containers",
+        schema=schema,
+        storage_options={"new_table_data_storage_version": "2.2"},
+    )
+    await table.add(
+        [
+            {
+                "id": 1,
+                "map_of_struct": {"a": {"payload": {"nested": 1}}},
+                "list_of_map": [{"b": {"nested": 2}}, [("c", {"nested": 3})]],
+                "map_of_list": {"d": [{"nested": 4}, '{"pre": 5}']},
+            }
+        ]
+    )
+
+    rows = await table.query().to_list(parse_json=True)
+    assert rows == [
+        {
+            "id": 1,
+            "map_of_struct": [("a", {"payload": {"nested": 1}})],
+            "list_of_map": [[("b", {"nested": 2})], [("c", {"nested": 3})]],
+            "map_of_list": [("d", [{"nested": 4}, {"pre": 5}])],
+        }
+    ]
+
+
 def test_create_with_embedding_function(mem_db: DBConnection):
     class MyTable(LanceModel):
         text: str
