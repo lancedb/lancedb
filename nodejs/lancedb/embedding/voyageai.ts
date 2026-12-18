@@ -9,6 +9,7 @@ import {
   batchTextsByTokenBudget,
   embedNonNullTexts,
   extractOrderedEmbeddings,
+  retryWithExponentialBackoff,
 } from "./embedding_function";
 import { registerBuiltIn } from "./registry";
 
@@ -261,6 +262,15 @@ export class VoyageAIEmbeddingFunction extends EmbeddingFunction<
     return embedNonNullTexts(data, (texts) => this.#embed(texts, "document"));
   }
 
+  /** Retry failed VoyageAI requests without resending completed batches. */
+  override async computeSourceEmbeddingsWithRetry(
+    data: string[],
+  ): Promise<number[][]> {
+    return embedNonNullTexts(data, (texts) =>
+      this.#embed(texts, "document", this.maxRetries),
+    );
+  }
+
   async computeQueryEmbeddings(data: string): Promise<number[]> {
     if (typeof data !== "string") {
       throw new Error("Data must be a string");
@@ -271,6 +281,7 @@ export class VoyageAIEmbeddingFunction extends EmbeddingFunction<
   async #embed(
     texts: string[],
     inputType: "document" | "query",
+    maxRetries?: number,
   ): Promise<number[][]> {
     if (texts.length === 0) {
       return [];
@@ -287,7 +298,13 @@ export class VoyageAIEmbeddingFunction extends EmbeddingFunction<
       spec.tokenLimit,
       MAX_TOKENS_PER_INPUT,
     )) {
-      const batchEmbeddings = await this.#requestBatch(batch, inputType, spec);
+      const request = () => this.#requestBatch(batch, inputType, spec);
+      const batchEmbeddings =
+        maxRetries === undefined
+          ? await request()
+          : await retryWithExponentialBackoff(request, maxRetries, (error) =>
+              this.isRetryableError(error),
+            );
       for (const embedding of batchEmbeddings) {
         embeddings.push(embedding);
       }
@@ -348,11 +365,12 @@ export class VoyageAIEmbeddingFunction extends EmbeddingFunction<
       } catch {
         detail = "";
       }
-      throw new Error(
+      const error = new Error(
         detail
           ? `VoyageAI API error (${response.status}): ${detail}`
           : `VoyageAI API error (${response.status})`,
       );
+      throw Object.assign(error, { status: response.status });
     }
 
     const payload = (await response.json()) as VoyageEmbeddingResponse;

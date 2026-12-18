@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import timers = require("node:timers/promises");
 import * as tmp from "tmp";
 import { connect, embedding } from "../lancedb";
 import { Float32, Utf8 } from "../lancedb/arrow";
@@ -204,6 +205,71 @@ describe("VoyageAIEmbeddingFunction", () => {
     expect(embeddings[999]).toEqual([999]);
     expect(embeddings[1000]).toEqual([1000]);
     expect(embeddings[2049]).toEqual([2049]);
+  });
+
+  describe("request retries", () => {
+    beforeEach(() => {
+      jest.spyOn(timers, "setTimeout").mockResolvedValue(undefined);
+      process.env.VOYAGE_API_KEY = "pa-test";
+    });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it("retries only the rate-limited document batch", async () => {
+      const func = new VoyageAIEmbeddingFunction();
+      const respond = mockResponder;
+      mockResponder = async (call) =>
+        calls.length === 2
+          ? new Response("rate limited", { status: 429 })
+          : respond(call);
+      const rows = Array.from({ length: 1000 }, (_, i) => String(i));
+      const result = await func.computeSourceEmbeddingsWithRetry([
+        ...rows,
+        null,
+        "last",
+      ] as string[]);
+
+      expect(calls.map(({ body }) => (body.input as string[]).length)).toEqual([
+        1000, 1, 1,
+      ]);
+      expect(calls[2].body.input).toEqual(["last"]);
+      expect(result.slice(-3)).toEqual([[999.5, 1000.5], null, [0.5, 1.5]]);
+    });
+
+    it.each(["query", "document"])(
+      "fails immediately on a %s authentication error",
+      async (type) => {
+        const func = new VoyageAIEmbeddingFunction();
+        mockResponder = async () =>
+          new Response("unauthorized", { status: 401 });
+        const result =
+          type === "query"
+            ? func.computeQueryEmbeddingsWithRetry("text")
+            : func.computeSourceEmbeddingsWithRetry(["text"]);
+        await expect(result).rejects.toMatchObject({
+          status: 401,
+          message: "VoyageAI API error (401): unauthorized",
+        });
+        expect(calls).toHaveLength(1);
+      },
+    );
+
+    it("applies the document retry budget only once", async () => {
+      const func = new VoyageAIEmbeddingFunction();
+      func.maxRetries = 1;
+      mockResponder = async () => new Response(null, { status: 429 });
+      await expect(func.computeSourceEmbeddings(["text"])).rejects.toThrow(
+        /429/,
+      );
+      expect(calls).toHaveLength(1);
+      calls = [];
+      await expect(
+        func.computeSourceEmbeddingsWithRetry(["text"]),
+      ).rejects.toThrow(/429/);
+      expect(calls).toHaveLength(2);
+    });
   });
 
   it("supports query embeddings, multimodal models, and contextualized models", async () => {
