@@ -6925,7 +6925,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             if (
                 _requires_local_namespace_execution(vector_request)
                 or _requires_local_namespace_execution(fts_request)
-                or self._namespace_vector_requires_local(vector_request, schema)
+                or (
+                    getattr(self._table, "_route_pushdown_to_rust", False)
+                    and self._namespace_vector_requires_local(vector_request, schema)
+                )
             ):
                 # Both ranks must describe the same snapshot for row-ID fusion.
                 self._vector_query._force_local_namespace_execution()

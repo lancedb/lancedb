@@ -2970,7 +2970,10 @@ def test_namespace_hybrid_vector_fallback_keeps_consistent_snapshot(
 
 
 @pytest.mark.parametrize("dtype", [pa.float16(), pa.float64(), pa.float32()])
-def test_builtin_namespace_hybrid_vector_type_snapshot(tmp_path, dtype):
+@pytest.mark.parametrize("builtin", [False, True])
+def test_namespace_hybrid_vector_type_snapshot(tmp_path, dtype, builtin):
+    pytest.importorskip("lance.namespace")
+    from lance.namespace import DirectoryNamespace
     from lancedb.index import FTS
 
     db = lancedb.connect(tmp_path)
@@ -2985,11 +2988,30 @@ def test_builtin_namespace_hybrid_vector_type_snapshot(tmp_path, dtype):
         "t", [{"id": 1, "vector": [0.0, 0.0], "text": "hello"}], schema=schema
     )
     original.create_index("text", config=FTS())
-    table = lancedb.connect_namespace(
-        "dir",
-        {"root": str(tmp_path), "manifest_enabled": "false"},
-        namespace_client_pushdown_operations=["QueryTable"],
-    ).open_table("t")
+    calls = []
+    if builtin:
+        table = lancedb.connect_namespace(
+            "dir",
+            {"root": str(tmp_path), "manifest_enabled": "false"},
+            namespace_client_pushdown_operations=["QueryTable"],
+        ).open_table("t")
+    else:
+        backend = DirectoryNamespace(root=str(tmp_path), manifest_enabled="false")
+
+        class Namespace(LanceNamespace):
+            def namespace_id(self):
+                return f"vector-type:{tmp_path}"
+
+            def describe_table(self, request):
+                return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+            def query_table(self, request):
+                calls.append(request)
+                return backend.query_table(request).data
+
+        table = LanceNamespaceDBConnection(
+            Namespace(), namespace_client_pushdown_operations=["QueryTable"]
+        ).open_table("t")
     assert table.count_rows() == 1
     replacement = db.create_table(
         "t",
@@ -2999,9 +3021,11 @@ def test_builtin_namespace_hybrid_vector_type_snapshot(tmp_path, dtype):
     )
     replacement.create_index("text", config=FTS())
     query = table.search(query_type="hybrid").vector([0.0, 0.0]).text("hello")
-    expected = {2} if dtype == pa.float32() else {1}
+    expected = {2} if not builtin or dtype == pa.float32() else {1}
     assert set(query.to_arrow()["id"].to_pylist()) == expected
     assert set(query.to_batches().read_all()["id"].to_pylist()) == expected
+    if not builtin:
+        assert len(calls) == 4
 
 
 @pytest.mark.parametrize(
