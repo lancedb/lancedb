@@ -544,6 +544,7 @@ impl<S: HttpSend> RemoteDatabase<S> {
 
         let mut names = Vec::new();
         let mut page_token: Option<String> = None;
+        let mut seen_tokens = HashSet::new();
         loop {
             let mut req = self.client.get(&path);
             if let Some(ref token) = page_token {
@@ -557,9 +558,9 @@ impl<S: HttpSend> RemoteDatabase<S> {
             // that reads an empty token as "start from the beginning" would hand back the
             // first page again.
             match response.page_token.filter(|token| !token.is_empty()) {
-                // A server that repeated a token would never finish; treat that as the end
-                // rather than looping on it.
-                Some(token) if Some(&token) != page_token.as_ref() => page_token = Some(token),
+                // A server that repeated any earlier token would never finish; treat that as
+                // the end rather than looping on it.
+                Some(token) if seen_tokens.insert(token.clone()) => page_token = Some(token),
                 _ => break,
             }
         }
@@ -2388,6 +2389,40 @@ mod tests {
         // The guard bounds the walk instead of letting it run forever. The repeat is the
         // server breaking the token contract and is not papered over here.
         assert_eq!(names, vec!["a", "a"]);
+    }
+
+    #[rstest::rstest]
+    #[case(vec![])]
+    #[case(vec!["ns".to_string()])]
+    #[tokio::test]
+    async fn test_table_names_stops_on_a_multi_step_token_cycle(#[case] namespace: Vec<String>) {
+        // A server cycling tok-a -> tok-b -> tok-a must terminate instead of looping forever.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_handler = calls.clone();
+        let conn = Connection::new_with_handler(move |request| {
+            let step = calls_for_handler.fetch_add(1, Ordering::SeqCst);
+            let token = request
+                .url()
+                .query_pairs()
+                .find(|(k, _)| k == "page_token")
+                .map(|(_, v)| v.into_owned());
+            let body = match (step, token.as_deref()) {
+                (0, None) => r#"{"tables": ["a"], "page_token": "tok-a"}"#,
+                (1, Some("tok-a")) => r#"{"tables": ["b"], "page_token": "tok-b"}"#,
+                (2, Some("tok-b")) => r#"{"tables": ["c"], "page_token": "tok-a"}"#,
+                other => panic!("unexpected pagination step: {other:?}"),
+            };
+            http::Response::builder().status(200).body(body).unwrap()
+        });
+
+        let names = conn
+            .table_names()
+            .namespace(namespace)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(names, vec!["a", "b", "c"]);
     }
 
     #[rstest::rstest]
