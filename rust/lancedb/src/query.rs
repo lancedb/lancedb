@@ -1705,6 +1705,13 @@ pub struct Query {
 }
 
 impl Query {
+    /// Bind this request to an independent snapshot of the same table.
+    #[doc(hidden)]
+    pub fn with_query_snapshot(mut self, snapshot: &crate::Table) -> Self {
+        self.parent = snapshot.base_table().clone();
+        self
+    }
+
     pub(crate) fn new(parent: Arc<dyn BaseTable>) -> Self {
         Self {
             parent,
@@ -2191,6 +2198,13 @@ pub struct VectorQuery {
 }
 
 impl VectorQuery {
+    /// Bind this request to an independent snapshot of the same table.
+    #[doc(hidden)]
+    pub fn with_query_snapshot(mut self, snapshot: &crate::Table) -> Self {
+        self.parent = snapshot.base_table().clone();
+        self
+    }
+
     fn new(base: Query) -> Self {
         Self {
             parent: base.parent,
@@ -3610,6 +3624,13 @@ pub(crate) fn validate_take_scan_in_order(request: &QueryRequest) -> Result<()> 
 }
 
 impl TakeQuery {
+    /// Bind this request to an independent snapshot of the same table.
+    #[doc(hidden)]
+    pub fn with_query_snapshot(mut self, snapshot: &crate::Table) -> Self {
+        self.parent = snapshot.base_table().clone();
+        self
+    }
+
     /// Create a new `TakeQuery` that will return rows at the given offsets.
     ///
     /// See [`crate::Table::take_offsets`] for more details.

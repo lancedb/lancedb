@@ -2723,6 +2723,89 @@ def test_sync_blob_batches_fetch_at_query_snapshot(tmp_path, monkeypatch, kind):
     }
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["scan", "vector", "take", "fts", "hybrid"])
+async def test_async_blob_reader_keeps_query_snapshot(kind):
+    db = await lancedb.connect_async(
+        "memory:///", storage_options={"new_table_enable_stable_row_ids": "true"}
+    )
+    table = await db.create_table(
+        "photos",
+        schema=pa.schema(
+            [
+                pa.field("id", pa.int64()),
+                pa.field("generation", pa.int64()),
+                pa.field("caption", pa.string()),
+                pa.field("vector", pa.list_(pa.float32(), 2)),
+                lancedb.blob("image"),
+            ]
+        ),
+    )
+    row = {"id": 1, "vector": [1.0, 0.0], "caption": "photo"}
+    await table.add([{**row, "generation": 1, "image": b"old"}])
+    if kind in ("fts", "hybrid"):
+        await table.create_index("caption", config=FTS(with_position=False))
+    old_version = await table.version()
+    await (
+        table.merge_insert("id")
+        .when_matched_update_all()
+        .execute([{**row, "generation": 2, "image": b"new"}])
+    )
+    query = table.query().where("id = 1")
+    if kind == "take":
+        query = table.take_offsets([0])
+    if kind in ("vector", "hybrid"):
+        query = query.nearest_to([1.0, 0.0])
+    if kind in ("fts", "hybrid"):
+        query = query.nearest_to_text("photo", columns=["caption"])
+    query = query.select(["generation", "image"])
+    reader = await query.to_batches(max_batch_length=1, blob_mode="bytes")
+    # Stable row ids refer to different bytes after moving the original handle.
+    await table.checkout(old_version)
+    control = await query.to_arrow(blob_mode="bytes")
+    assert list(
+        zip(control["generation"].to_pylist(), control["image"].to_pylist())
+    ) == [(1, b"old")]
+    result = pa.Table.from_batches(await reader.read_all(), schema=reader.schema)
+    assert list(zip(result["generation"].to_pylist(), result["image"].to_pylist())) == [
+        (2, b"new")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_async_blob_to_pandas_reads_schema_from_query_snapshot(monkeypatch):
+    pytest.importorskip("pandas")
+    db = await lancedb.connect_async(
+        "memory:///", storage_options={"new_table_enable_stable_row_ids": "true"}
+    )
+    table = await db.create_table(
+        "photos", schema=pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
+    )
+    await table.add([{"id": 1, "image": b"old"}])
+    old_version = await table.version()
+    await (
+        table.merge_insert("id")
+        .when_matched_update_all()
+        .execute([{"id": 1, "image": b"new"}])
+    )
+
+    schema_calls = []
+    table_type = type(table)
+    original_schema = table_type.schema
+
+    async def schema_after_checkout(handle):
+        schema_calls.append(handle)
+        if len(schema_calls) == 1:
+            await table.checkout(old_version)
+        return await original_schema(handle)
+
+    monkeypatch.setattr(table_type, "schema", schema_after_checkout)
+    result = await table.query().to_pandas(blob_mode="bytes")
+    assert result["image"].tolist() == [b"new"]
+    assert len(schema_calls) == 1
+    assert schema_calls[0] is not table
+
+
 @pytest.mark.parametrize("with_row_id", [None, True, False])
 @pytest.mark.parametrize("blob_mode", ["bytes", "descriptions"])
 @pytest.mark.parametrize("shape", ["scan", "vector", "fts", "hybrid"])
