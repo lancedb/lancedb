@@ -157,7 +157,7 @@ fn has_metric_details(name: &str) -> bool {
         || name.eq_ignore_ascii_case("lance.index.VectorIndexDetails")
 }
 
-fn may_be_vector_index(index: &IndexMetadata) -> bool {
+pub(super) fn may_be_vector_index(index: &IndexMetadata) -> bool {
     index.index_details.as_ref().is_none_or(|details| {
         details.type_url.rsplit_once('/').is_some_and(|(_, name)| {
             has_metric_details(name) || name.eq_ignore_ascii_case(LEGACY_VECTOR_DETAILS)
@@ -165,7 +165,7 @@ fn may_be_vector_index(index: &IndexMetadata) -> bool {
     })
 }
 
-fn metric_from_index_metadata(index: &IndexMetadata) -> Option<DistanceType> {
+pub(super) fn metric_from_index_metadata(index: &IndexMetadata) -> Option<DistanceType> {
     let details = index.index_details.as_ref()?;
     let (_, name) = details.type_url.rsplit_once('/')?;
     if details.value.is_empty() || !has_metric_details(name) {

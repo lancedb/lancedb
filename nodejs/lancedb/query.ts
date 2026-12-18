@@ -24,6 +24,7 @@ import {
   InvalidInputError,
   TimeoutError as LanceTimeoutError,
   NotSupportedError,
+  PaginationError,
   UnsupportedMetadataError,
   bindErrorTranslator,
   materializeLanceError,
@@ -661,9 +662,14 @@ async function awaitWithDeadline<T>(
   }
 }
 
+type PreparePaginationContext = {
+  isPaginated: boolean;
+  pageToken?: string;
+};
+
 type PrepareQuery<T> = (
   trackTotalHits: boolean,
-  hasPageToken?: boolean,
+  pagination?: PreparePaginationContext,
   deadlineMs?: number,
   targetVectorColumn?: string,
 ) => Promise<T>;
@@ -779,8 +785,8 @@ export class QueryBase<
   /**
    * @hidden
    */
-  protected hasPageToken(): boolean {
-    return false;
+  protected getPaginationContext(): PreparePaginationContext {
+    return { isPaginated: false };
   }
 
   /**
@@ -817,7 +823,7 @@ export class QueryBase<
       const inner = bindErrorTranslator(
         await this.deferred.prepare(
           trackTotalHits,
-          this.hasPageToken(),
+          this.getPaginationContext(),
           deadlineMs,
           targetVectorColumn ?? this.getTargetVectorColumn(),
         ),
@@ -1414,13 +1420,18 @@ export class StandardQueryBase<
     return this;
   }
 
-  private pageTokenSet = false;
+  protected currentPageToken?: string;
+  protected paginationConfigured = false;
 
   /**
    * @hidden
    */
-  protected override hasPageToken(): boolean {
-    return this.pageTokenSet;
+  protected override getPaginationContext(): PreparePaginationContext {
+    return {
+      isPaginated:
+        this.paginationConfigured || this.currentPageToken !== undefined,
+      pageToken: this.currentPageToken,
+    };
   }
 
   /**
@@ -1473,6 +1484,7 @@ export class StandardQueryBase<
     if (pageSize <= 0) {
       throw new InvalidInputError("pageSize must be greater than 0");
     }
+    this.paginationConfigured = true;
     this.doCall((inner: NativeQueryType) => inner.paginate(pageSize));
     if (options?.pageToken !== undefined) {
       this.pageToken(options.pageToken);
@@ -1487,7 +1499,7 @@ export class StandardQueryBase<
    * Resume a cursor-paginated query from the previous page's opaque token.
    */
   pageToken(token: string): this {
-    this.pageTokenSet = token.length > 0;
+    this.currentPageToken = token.length > 0 ? token : undefined;
     this.doCall((inner: NativeQueryType) => inner.pageToken(token));
     return this;
   }
@@ -1497,6 +1509,7 @@ export class StandardQueryBase<
    */
   maxResults(maxResults: number): this {
     validateU32Integer(maxResults, "maxResults");
+    this.paginationConfigured = true;
     this.doCall((inner: NativeQueryType) => inner.maxResults(maxResults));
     return this;
   }
@@ -1652,6 +1665,7 @@ export interface ExecutableQuery {}
  */
 export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
   private targetVectorColumn?: string;
+  private hasMultipleQueryVectors = false;
 
   /**
    * @hidden
@@ -1683,6 +1697,12 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
     targetVectorColumn?: string,
   ): Promise<NativeVectorQuery> {
     if (trackTotalHits) throw unsupportedVectorMetadata();
+    if (this.hasMultipleQueryVectors && this.paginationConfigured) {
+      throw new PaginationError(
+        "vector search cursor pagination does not support multi-vector / batch queries",
+        { code: "unsupported" },
+      );
+    }
     return super.getInner(
       false,
       deadlineMs,
@@ -2010,6 +2030,12 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
         deadlineMs,
         targetVectorColumn,
       ) => {
+        if (this.paginationConfigured) {
+          throw new PaginationError(
+            "vector search cursor pagination does not support multi-vector / batch queries",
+            { code: "unsupported" },
+          );
+        }
         // The new query already checked the bounds, including ones set on
         // this builder after this call, before it calls prepare.
         const inner = await this.getInner(
@@ -2027,15 +2053,19 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
       };
       // A string vector search may still need to call an embedding provider.
       // Keep that work behind the terminal operation even for batch queries.
-      const query = new VectorQuery(
+      const next = new VectorQuery(
         this.deferred ? prepare : prepare(false),
         this.blobContext,
       );
       if (this.deferred) {
-        query.sourceScanMemoryBounds = () => this.activeScanMemoryBounds();
+        next.sourceScanMemoryBounds = () => this.activeScanMemoryBounds();
       }
-      return query;
+      next.hasMultipleQueryVectors = true;
+      next.paginationConfigured = this.paginationConfigured;
+      next.currentPageToken = this.currentPageToken;
+      return next;
     } else {
+      this.hasMultipleQueryVectors = true;
       this.doVectorCall((inner) => addQueryVectorToNative(inner, vector));
       return this;
     }
@@ -2221,6 +2251,60 @@ async function snapshotEmbeddingRoute(
   };
 }
 
+type PageTokenCursorKind =
+  | "vector_frontier"
+  | "fts_search_after"
+  | "incompatible"
+  | "invalid";
+
+function inspectPageTokenCursorKind(pageToken: string): PageTokenCursorKind {
+  if (!pageToken.startsWith("lpt1.")) {
+    return "invalid";
+  }
+  const encoded = pageToken.slice("lpt1.".length);
+  if (encoded.length === 0) {
+    return "invalid";
+  }
+  try {
+    const json = Buffer.from(encoded, "base64url").toString("utf8");
+    const parsed = JSON.parse(json) as {
+      v?: unknown;
+      cursor?: { kind?: unknown };
+    };
+    if (parsed?.v !== 1 || typeof parsed?.cursor?.kind !== "string") {
+      return "invalid";
+    }
+    if (parsed.cursor.kind === "vector_frontier") {
+      return "vector_frontier";
+    }
+    if (parsed.cursor.kind === "fts_search_after") {
+      return "fts_search_after";
+    }
+    return "incompatible";
+  } catch {
+    return "invalid";
+  }
+}
+
+async function resolvePinnedEmbeddingMetadata(
+  table: NativeTable,
+  pageToken: string,
+  checkDeadline: () => void,
+): Promise<string | undefined> {
+  if (!table.isNative()) {
+    throw new PaginationError(
+      "client-side embedding cursor pagination is not supported on Enterprise tables; pass an explicit query vector",
+      { code: "unsupported" },
+    );
+  }
+  const schemaBuf =
+    await bindErrorTranslator(table).schemaForPageToken(pageToken);
+  checkDeadline();
+  const schema = tableFromIPC(schemaBuf).schema;
+  checkDeadline();
+  return schema.metadata.get("embedding_functions");
+}
+
 export function createAutoQuery(
   table: NativeTable,
   query: string,
@@ -2234,7 +2318,7 @@ export function createAutoQuery(
 
   const createInner = async (
     trackTotalHits: boolean,
-    hasPageToken = false,
+    pagination?: PreparePaginationContext,
     deadlineMs?: number,
   ): Promise<NativeQuery | NativeVectorQuery> => {
     const checkDeadline = createPreparationDeadlineCheck(deadlineMs);
@@ -2244,14 +2328,48 @@ export function createAutoQuery(
       );
     }
     checkDeadline();
-    if (hasPageToken) {
-      // Continuations must not resolve a fresh latest snapshot or re-route to
-      // vector search based on newer schema metadata; keep the table handle's
-      // version semantics (unpinned latest or caller's explicit checkout) so
-      // the token pins the original snapshot.
-      const inner = table.query();
-      inner.fullTextSearch({ query, columns });
-      return inner;
+    const pageToken = pagination?.pageToken;
+    if (pageToken !== undefined) {
+      const kind = inspectPageTokenCursorKind(pageToken);
+      if (kind === "fts_search_after") {
+        // Continuations must not resolve a fresh latest snapshot or re-route to
+        // vector search based on newer schema metadata; keep the table handle's
+        // version semantics so the token pins the original snapshot.
+        const inner = table.query();
+        inner.fullTextSearch({ query, columns });
+        return inner;
+      }
+      if (kind === "vector_frontier") {
+        if (trackTotalHits) throw unsupportedVectorMetadata();
+        const metadata = await resolvePinnedEmbeddingMetadata(
+          table,
+          pageToken,
+          checkDeadline,
+        );
+        if (metadata === undefined) {
+          throw new PaginationError(
+            "page_token vector cursor does not match pinned snapshot schema (no embedding functions defined)",
+            { code: "query_mismatch" },
+          );
+        }
+        const embedding = await getCachedEmbedding(
+          metadata,
+          undefined,
+          deadlineMs,
+          (checkEntryDeadline) => getEmbedding(metadata, checkEntryDeadline),
+        );
+        checkDeadline();
+        return nearestToEmbedding(table.query(), embedding);
+      }
+      if (kind === "incompatible") {
+        throw new PaginationError(
+          "page_token cursor kind does not match search query",
+          { code: "query_mismatch" },
+        );
+      }
+      throw new PaginationError("Invalid page token", {
+        code: "invalid_token",
+      });
     }
     const route = await snapshotEmbeddingRoute(table, checkDeadline);
     if (route.embeddingMetadata === undefined) {
@@ -2260,6 +2378,12 @@ export function createAutoQuery(
       return inner;
     }
 
+    if (pagination?.isPaginated && !table.isNative()) {
+      throw new PaginationError(
+        "client-side embedding cursor pagination is not supported on Enterprise tables; pass an explicit query vector",
+        { code: "unsupported" },
+      );
+    }
     if (trackTotalHits) throw unsupportedVectorMetadata();
     const metadata = route.embeddingMetadata;
     const embedding = await getCachedEmbedding(
@@ -2294,9 +2418,56 @@ export function createEmbeddingQuery(
 ): VectorQuery {
   const getCachedEmbedding = createEmbeddingCache();
   return new VectorQuery(
-    async (_trackTotalHits, _hasPageToken, deadlineMs, targetColumn) => {
+    async (_trackTotalHits, pagination, deadlineMs, targetColumn) => {
       const checkDeadline = createPreparationDeadlineCheck(deadlineMs);
       checkDeadline();
+      if (pagination?.isPaginated && !table.isNative()) {
+        throw new PaginationError(
+          "client-side embedding cursor pagination is not supported on Enterprise tables; pass an explicit query vector",
+          { code: "unsupported" },
+        );
+      }
+      const pageToken = pagination?.pageToken;
+      if (pageToken !== undefined) {
+        if (fullTextQuery) {
+          throw new PaginationError(
+            "hybrid search cursor pagination is not supported",
+            { code: "unsupported" },
+          );
+        }
+        const kind = inspectPageTokenCursorKind(pageToken);
+        if (kind === "invalid") {
+          throw new PaginationError("Invalid page token", {
+            code: "invalid_token",
+          });
+        }
+        if (kind !== "vector_frontier") {
+          throw new PaginationError(
+            "page_token cursor kind does not match vector search query",
+            { code: "query_mismatch" },
+          );
+        }
+        const metadata = await resolvePinnedEmbeddingMetadata(
+          table,
+          pageToken,
+          checkDeadline,
+        );
+        if (metadata === undefined) {
+          throw new PaginationError(
+            "page_token vector cursor does not match pinned snapshot schema (no embedding functions defined)",
+            { code: "query_mismatch" },
+          );
+        }
+        const resolved = await getCachedEmbedding(
+          metadata,
+          targetColumn,
+          deadlineMs,
+          (checkEntryDeadline) =>
+            getEmbedding(metadata, checkEntryDeadline, targetColumn),
+        );
+        checkDeadline();
+        return nearestToEmbedding(table.query(), resolved);
+      }
       const route = await snapshotEmbeddingRoute(table, checkDeadline);
       if (route.embeddingMetadata === undefined) {
         throw new Error("No embedding functions are defined in the table");

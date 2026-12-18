@@ -351,13 +351,24 @@ def test_sync_d1_guards_and_error_types(tmp_path):
             2
         ).explain_plan()
 
-    # Vector and hybrid search fail closed with PaginationUnsupportedError.
-    with pytest.raises(PaginationUnsupportedError):
-        table.search([1.0, 0.0]).paginate(2).to_page()
+    # Hybrid and multi-vector search fail closed with PaginationUnsupportedError;
+    # single-vector search paginates end-to-end across pages.
+    vp1 = table.search([1.0, 0.0]).paginate(2).to_page()
+    assert len(vp1) == 2
+    assert vp1.has_more is True
+    vp2 = table.search([1.0, 0.0]).paginate(2, page_token=vp1.next_page_token).to_page()
+    assert len(vp2) == 1
+    assert vp2.has_more is False
+    assert sorted([r["id"] for r in vp1.to_list() + vp2.to_list()]) == [1, 2, 3]
+
     with pytest.raises(PaginationUnsupportedError):
         table.search(query_type="hybrid").vector([1.0, 0.0]).text("hello").paginate(
             2
         ).to_page()
+    with pytest.raises(PaginationUnsupportedError):
+        table.search([[1.0, 0.0], [0.0, 1.0]]).paginate(2).to_page()
+    with pytest.raises(ValueError):
+        table.search([1.0, 0.0]).limit(5).paginate(2).to_page()
 
     # Namespace query pushdown fails closed with PaginationUnsupportedError.
     orig_pushdown = table._uses_python_query_pushdown
@@ -395,6 +406,49 @@ def test_sync_d1_guards_and_error_types(tmp_path):
         recreated.add([{"id": 200, "text": "more", "vector": [1.0, 1.0]}])
     with pytest.raises(SnapshotMismatchError):
         recreated.search().paginate(1, page_token=old_token).to_page()
+
+
+@pytest.mark.asyncio
+async def test_async_vector_pagination_pinned_snapshot_and_max_results(tmp_path):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table(
+        "vec_items",
+        data=[
+            {"id": 1, "vector": [0.0, 0.0]},
+            {"id": 2, "vector": [1.0, 0.0]},
+            {"id": 3, "vector": [2.0, 0.0]},
+            {"id": 4, "vector": [3.0, 0.0]},
+        ],
+    )
+
+    p1 = await table.query().nearest_to([0.0, 0.0]).paginate(2).to_page()
+    assert [row["id"] for row in p1.to_list()] == [1, 2]
+    assert p1.has_more is True
+
+    # Intervening closer append must not leak into pinned page 2.
+    await table.add([{"id": 99, "vector": [0.0, 0.0]}])
+    p2 = (
+        await table.query()
+        .nearest_to([0.0, 0.0])
+        .paginate(2, page_token=p1.next_page_token)
+        .to_page()
+    )
+    assert [row["id"] for row in p2.to_list()] == [3, 4]
+    assert p2.has_more is False
+
+    capped = (
+        await table.query().nearest_to([0.0, 0.0]).paginate(2, max_results=3).to_page()
+    )
+    assert len(capped) == 2
+    assert capped.has_more is True
+    capped2 = (
+        await table.query()
+        .nearest_to([0.0, 0.0])
+        .paginate(2, page_token=capped.next_page_token, max_results=3)
+        .to_page()
+    )
+    assert len(capped2) == 1
+    assert capped2.has_more is False
 
 
 @pytest.mark.asyncio
@@ -451,7 +505,7 @@ async def test_async_three_row_default_options_tokens_cancellation_and_to_page(
     with pytest.raises(ValueError):
         await table.query().paginate(2).offset(0).to_page()
     with pytest.raises(PaginationUnsupportedError):
-        await table.query().nearest_to([1.0, 0.0]).paginate(2).to_page()
+        await table.query().nearest_to([[1.0, 0.0], [0.0, 1.0]]).paginate(2).to_page()
     with pytest.raises(PaginationUnsupportedError):
         await table.query().paginate(2).explain_plan()
     with pytest.raises(PaginationUnsupportedError):
@@ -482,6 +536,8 @@ async def test_async_three_row_default_options_tokens_cancellation_and_to_page(
     with pytest.raises(ValueError, match="to_page"):
         await fts_query.to_arrow()
     with pytest.raises(PaginationUnsupportedError):
+        await table.query().paginate(1).nearest_to([[1.0, 0.0], [0.0, 1.0]]).to_page()
+    with pytest.raises(ValueError):
         await table.query().paginate(1).nearest_to([1.0, 0.0]).to_page()
 
 
