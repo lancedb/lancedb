@@ -1337,6 +1337,22 @@ export abstract class Table {
   ): Promise<Job>;
 
   /**
+   * Resume a failed Function refresh on this table's current branch.
+   * Requires a LanceDB Enterprise server that supports job recovery.
+   * The server can reject the request if replay would be unsafe.
+   *
+   * @returns The successor job. Call its `wait()` method for the refresh result.
+   * @example
+   * ```ts
+   * const job = await table.resumeRefresh(failedJobId);
+   * const result = await job.wait();
+   * ```
+   */
+  async resumeRefresh(_jobId: string): Promise<Job<RefreshColumnJobResult>> {
+    throw new Error("resuming a Function refresh requires LanceDB Enterprise");
+  }
+
+  /**
    * List the per-row errors recorded by Function refreshes on this table.
    *
    * On LanceDB Enterprise with workflow version 1 or later, the default
@@ -2579,6 +2595,15 @@ export class LocalTable extends Table {
     options?: RefreshColumnOptions,
   ): Promise<Job> {
     return new Job(await this.inner.refreshColumnAsync(column, options));
+  }
+
+  override async resumeRefresh(
+    jobId: string,
+  ): Promise<Job<RefreshColumnJobResult>> {
+    return new Job(
+      await this.inner.resumeRefresh(jobId),
+      decodeRefreshColumnJobResult,
+    );
   }
 
   async functionErrors(

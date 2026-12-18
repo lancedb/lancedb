@@ -1846,6 +1846,35 @@ out state and the read_consistency_interval, if any, will apply.
 
 ***
 
+### resumeRefresh()
+
+```ts
+resumeRefresh(_jobId): Promise<Job<RefreshColumnJobResult>>
+```
+
+Resume a failed Function refresh on this table's current branch.
+Requires a LanceDB Enterprise server that supports job recovery.
+The server can reject the request if replay would be unsafe.
+
+#### Parameters
+
+* **\_jobId**: `string`
+
+#### Returns
+
+`Promise`&lt;[`Job`](Job.md)&lt;[`RefreshColumnJobResult`](../interfaces/RefreshColumnJobResult.md)&gt;&gt;
+
+The successor job. Call its `wait()` method for the refresh result.
+
+#### Example
+
+```ts
+const job = await table.resumeRefresh(failedJobId);
+const result = await job.wait();
+```
+
+***
+
 ### retryFailed()
 
 ```ts

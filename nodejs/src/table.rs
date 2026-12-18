@@ -905,6 +905,16 @@ impl Table {
     }
 
     #[napi(catch_unwind)]
+    pub async fn resume_refresh(&self, job_id: String) -> napi::Result<crate::job::Job> {
+        let job = self
+            .inner_ref()?
+            .resume_refresh(job_id)
+            .await
+            .default_error()?;
+        Ok(crate::job::Job::new_typed(job))
+    }
+
+    #[napi(catch_unwind)]
     pub async fn function_errors(
         &self,
         options: Option<FunctionErrorsOptions>,
