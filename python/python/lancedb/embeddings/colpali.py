@@ -124,6 +124,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             self.pooling_strategy,
             self.pooling_func,
             self.quantization_config,
+            self.offload_folder,
         )
 
     def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
@@ -138,6 +139,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         pooling_strategy: Optional[str],
         pooling_func: Optional[Callable],
         quantization_config: Optional[Any],
+        offload_folder: Optional[str] = None,
     ):
         """
         Initialize and cache the ColPali model, processor, and token pooler.
@@ -192,6 +194,8 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             # Place quantized weights while loading; casting them afterwards
             # is not supported by Transformers' bitsandbytes integration.
             model_kwargs["device_map"] = {"": device}
+        if offload_folder is not None:
+            model_kwargs["offload_folder"] = offload_folder
 
         model = model_class.from_pretrained(
             model_name,
