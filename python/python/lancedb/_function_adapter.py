@@ -340,6 +340,7 @@ class RetryPolicy:
 
 
 def _classification_chain(error):
+    """Follow causes and contexts for user rules. The control scan handles groups."""
     seen = set()
     while (
         isinstance(error, BaseException)

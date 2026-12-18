@@ -14,6 +14,7 @@ from lancedb._function_adapter import (
     MODE_RECORD_BATCH,
     InvalidOutputError,
     InvocationCancelled,
+    ManagedRetryPolicy,
     Udf,
 )
 
@@ -204,6 +205,55 @@ def test_classification_vetoes_outer_retry_match_without_replaying_lazy_output()
     assert [error[3] for error in errors] == [1, 1]
     assert "provider unavailable" in errors[0][1]
     assert "quota exhausted" in errors[0][2]
+
+
+def test_classification_matches_group_on_cause_chain_and_leaves_its_members_out():
+    permanent = ValueError("permanent")
+    timeout = TimeoutError("provider timed out")
+    rule = ManagedRetryPolicy(
+        {"non_retryable": [{"exception_type": "builtins.ValueError"}]}
+    )
+    timeout.__cause__ = permanent
+    assert not rule.matches(timeout)
+
+    timeout.__cause__ = ExceptionGroup("provider errors", [permanent])
+    assert rule.matches(timeout)
+
+    group_rule = ManagedRetryPolicy(
+        {"non_retryable": [{"exception_type": "builtins.ExceptionGroup"}]}
+    )
+    assert not group_rule.matches(timeout)
+
+
+@pytest.mark.parametrize("return_marker", [False, True])
+def test_classified_batch_skip_uses_the_failed_call_or_returned_row(return_marker):
+    calls = []
+
+    def apply(count):
+        rows = count.to_pylist()
+        calls.append(rows)
+        if return_marker:
+            return [ValueError("invalid") if row == 3 else row for row in rows]
+        if 3 in rows:
+            raise ValueError("invalid")
+        return rows
+
+    output = pa.schema([pa.field("result", pa.int64(), nullable=False)])
+    udf = Udf(apply, _INPUT, output, MODE_ARROW_ARRAYS, error_classification={})
+    result, errors = udf.apply_skipping(_batch(1, 2, 3, 4))
+
+    assert calls == [[1, 2, 3, 4]]
+    if return_marker:
+        assert result.column(0).to_pylist() == [1, 2, None, 4]
+        assert [(error[0], error[3]) for error in errors] == [(2, 1)]
+    else:
+        assert result.column(0).to_pylist() == [None, None, None, None]
+        assert [(error[0], error[3]) for error in errors] == [
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (3, 1),
+        ]
 
 
 def test_classification_preserves_successful_rows_and_shared_marker_budget(monkeypatch):

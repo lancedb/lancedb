@@ -315,10 +315,17 @@ class FunctionErrorClassification(_RemoteValue):
     """Select the errors eligible for platform-managed Function retries.
 
     Rules within a list are alternatives. The selectors in a rule must match
-    the same exception. A non-retryable match in the selected exception chain
-    wins. Omitting all rules selects the platform transient preset. A terminal
-    error follows the refresh error policy and counts as a failed row under
-    ``skip``. Only apply retries to Functions whose partial work is safe to repeat.
+    the same exception. The matcher follows explicit causes or unsuppressed
+    contexts. It can match an ``ExceptionGroup`` on that chain by the group's
+    own class or message. Inspection of group members is reserved for control
+    failures, such as cancellation and infrastructure errors. A non-retryable
+    match anywhere on the chain wins. Omitting all rules selects the platform
+    transient preset.
+
+    Under ``skip``, a terminal exception raised by a vectorized call records a
+    failure for every row in that call. Return exception markers for individual
+    rows to retain the other results. Only apply retries to Functions whose
+    partial work is safe to repeat.
 
     >>> rules = FunctionErrorClassification(
     ...     retryable=[FunctionErrorRule(message_contains="temporarily rate limited")],
