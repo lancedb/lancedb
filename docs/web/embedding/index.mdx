@@ -391,3 +391,5 @@ In TypeScript, anyone who can write a table controls the embedding options store
 When a table is opened in a new process, a custom embedding function only computes embeddings once you trust its options, with `getRegistry().allowFunction("my-embedder")`.
 If the function's options can't make it load an arbitrary model or send data to an arbitrary URL, register it with `register("my-embedder", { safeToRestore: true })` instead.
 A function that can should report those models from a static `loadedModels(options)` method, and those URLs from a static `endpoints(options)` method, so each one needs approval.
+
+In TypeScript, each table handle retains its restored embedding functions across writes and searches until schema or registry invalidation or `close()`. Custom implementations should support repeated and overlapping calls on the same instance.

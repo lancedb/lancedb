@@ -494,3 +494,38 @@ def test_cohere_v1_rejects_wrong_total_from_sdk_batching(monkeypatch):
 
     with pytest.raises(ValueError, match="v1 returned an unexpected number"):
         func.compute_source_embeddings([str(i) for i in range(97)])
+
+
+@pytest.mark.parametrize(
+    "vector",
+    [
+        None,
+        [],
+        "bad",
+        [None, 1],
+        [True, 1],
+        [float("nan"), 1],
+        [float("inf"), 1],
+        [-float("inf"), 1],
+        [1, "bad"],
+    ],
+)
+@pytest.mark.parametrize("api", ["v1", "v2"])
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_query_embeddings"]
+)
+def test_cohere_rejects_invalid_vector_values(monkeypatch, vector, api, method):
+    if api == "v1":
+        _mock_v1_client(monkeypatch, lambda texts: SimpleNamespace(embeddings=[vector]))
+        func = CohereEmbeddingFunction.create()
+    else:
+        func = CohereEmbeddingFunction.model_construct(
+            base_url="https://example.com", output_dimension=2, api_key="key"
+        )
+        func.__dict__["_v2_client"] = SimpleNamespace(
+            embed=lambda **kwargs: SimpleNamespace(
+                embeddings=SimpleNamespace(float=[vector])
+            )
+        )
+    with pytest.raises(ValueError, match=f"{api} returned an invalid vector"):
+        getattr(func, method)("hello")

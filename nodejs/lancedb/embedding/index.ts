@@ -13,6 +13,7 @@ import {
 
 type OpenAIModule = typeof import("./openai");
 type TransformersModule = typeof import("./transformers");
+type VoyageAIModule = typeof import("./voyageai");
 
 export {
   FieldOptions,
@@ -56,6 +57,11 @@ function initializeBuiltInProviders() {
     const { TransformersEmbeddingFunction } =
       require("./transformers") as TransformersModule;
     registerBuiltIn("huggingface", TransformersEmbeddingFunction);
+  }
+  if (!registry.get("voyageai")) {
+    const { VoyageAIEmbeddingFunction } =
+      require("./voyageai") as VoyageAIModule;
+    registerBuiltIn("voyageai", VoyageAIEmbeddingFunction);
   }
 }
 

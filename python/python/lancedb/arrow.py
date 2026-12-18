@@ -74,6 +74,11 @@ class AsyncRecordBatchReader:
     async def __anext__(self) -> pa.RecordBatch:
         return await self._inner.__anext__()
 
+    async def _close(self) -> None:
+        close = getattr(self._inner, "aclose", None)
+        if close is not None:
+            await close()
+
     @staticmethod
     async def _async_iter_from_table(
         table: pa.Table, max_batch_length: Optional[int] = None

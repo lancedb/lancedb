@@ -44,9 +44,13 @@ import {
   QueryResult,
   normalizeTrackTotalHits,
 } from "./query_result";
-import { RRFReranker, Reranker } from "./rerankers";
+import {
+  LinearCombinationReranker,
+  RRFReranker,
+  type Reranker,
+} from "./rerankers";
 
-export async function* RecordBatchIterator(
+async function* iterateRecordBatches(
   promisedInner: Promise<NativeBatchIterator>,
 ) {
   const inner = bindErrorTranslator(await promisedInner);
@@ -64,6 +68,15 @@ export async function* RecordBatchIterator(
 
     yield batches[0];
   }
+}
+
+export function RecordBatchIterator(
+  promisedInner: Promise<NativeBatchIterator>,
+) {
+  // Attach a rejection handler eagerly because the async generator body does
+  // not run until the caller begins iterating.
+  void promisedInner.catch(() => undefined);
+  return iterateRecordBatches(promisedInner);
 }
 
 /**
@@ -580,6 +593,31 @@ function addQueryVectorToNative(
   }
 }
 
+function parseQueryDeadline(timeoutMs?: number): number | undefined {
+  if (timeoutMs === undefined) {
+    return undefined;
+  }
+  validateU32Integer(timeoutMs, "timeoutMs");
+  if (timeoutMs === 0) {
+    throw new LanceTimeoutError("Query timeout after 0 ms");
+  }
+  return Date.now() + timeoutMs;
+}
+
+function remainingQueryTimeoutMs(
+  deadlineMs: number | undefined,
+  timeoutMs: number | undefined,
+): number | undefined {
+  if (deadlineMs === undefined) {
+    return undefined;
+  }
+  const remainingMs = Math.max(0, Math.ceil(deadlineMs - Date.now()));
+  if (remainingMs === 0) {
+    throw new LanceTimeoutError(`Query timeout after ${timeoutMs} ms`);
+  }
+  return remainingMs;
+}
+
 const MAX_NODE_TIMEOUT_MS = 0x7fffffff;
 
 async function awaitWithDeadline<T>(
@@ -994,18 +1032,36 @@ export class QueryBase<
   /**
    * @hidden
    */
+  protected async prepareForExecution(
+    trackTotalHits: boolean,
+    timeoutMs?: number,
+  ): Promise<{ inner: NativeQueryType; remainingMs?: number }> {
+    const deadlineMs = parseQueryDeadline(timeoutMs);
+    const inner =
+      deadlineMs !== undefined
+        ? await awaitWithDeadline(
+            this.getInner(trackTotalHits, deadlineMs),
+            deadlineMs,
+            timeoutMs!,
+          )
+        : await this.getInner(trackTotalHits);
+    const remainingMs = remainingQueryTimeoutMs(deadlineMs, timeoutMs);
+    return { inner, remainingMs };
+  }
+
+  /**
+   * @hidden
+   */
   protected async nativeExecute(
     options?: Partial<QueryExecutionOptions>,
     withRowId = false,
   ): Promise<NativeBatchIterator> {
     validateU32Integer(options?.maxBatchLength, "maxBatchLength");
-    validateU32Integer(options?.timeoutMs, "timeoutMs");
-    const inner = await this.getInner();
-    return inner.execute(
-      options?.maxBatchLength,
+    const { inner, remainingMs } = await this.prepareForExecution(
+      false,
       options?.timeoutMs,
-      withRowId,
     );
+    return inner.execute(options?.maxBatchLength, remainingMs, withRowId);
   }
 
   /**
@@ -1039,32 +1095,12 @@ export class QueryBase<
       }
     }
     const [track, cap] = normalizeTrackTotalHits(options?.trackTotalHits);
-    const timeoutMs = options?.timeoutMs;
-    if (timeoutMs !== undefined) {
-      validateU32Integer(timeoutMs, "timeoutMs");
-      if (timeoutMs === 0) {
-        throw new LanceTimeoutError("Query timeout after 0 ms");
-      }
-    }
-    const deadlineMs =
-      timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
-    const query =
-      deadlineMs !== undefined
-        ? await awaitWithDeadline(
-            this.getInner(track, deadlineMs),
-            deadlineMs,
-            timeoutMs!,
-          )
-        : await this.getInner(track);
-    const remainingMs =
-      deadlineMs !== undefined
-        ? Math.max(0, Math.ceil(deadlineMs - Date.now()))
-        : undefined;
-    if (remainingMs === 0) {
-      throw new LanceTimeoutError(`Query timeout after ${timeoutMs} ms`);
-    }
+    const { inner, remainingMs } = await this.prepareForExecution(
+      track,
+      options?.timeoutMs,
+    );
     return new QueryResult(
-      await query.executeWithMetadata(track, cap, remainingMs),
+      await inner.executeWithMetadata(track, cap, remainingMs),
     );
   }
 
@@ -1130,20 +1166,32 @@ export class QueryBase<
       );
       return readBlobBytes(table, sources, snapshot, addRowId);
     }
+    const timeoutMs = options?.timeoutMs;
+    const deadlineMs = parseQueryDeadline(timeoutMs);
+    const bounded = <T>(promise: Promise<T>): Promise<T> =>
+      deadlineMs !== undefined
+        ? awaitWithDeadline(promise, deadlineMs, timeoutMs!)
+        : promise;
+    const remainingOptions = (): Partial<QueryExecutionOptions> | undefined => {
+      const remainingMs = remainingQueryTimeoutMs(deadlineMs, timeoutMs);
+      return remainingMs === undefined
+        ? options
+        : { ...options, timeoutMs: remainingMs };
+    };
     for (let attempt = 1; ; attempt++) {
       // The snapshot pins the bytes. The query runs on the live table, so an
       // unchanged version afterwards proves it read the snapshot's version.
-      const snapshot = await context.table.querySnapshot();
-      const version = await snapshot.version();
+      const snapshot = await bounded(context.table.querySnapshot());
+      const version = await bounded(snapshot.version());
       const sources = blobSources(
-        await snapshot.blobColumns(),
+        await bounded(snapshot.blobColumns()),
         context.projection,
       );
       if (sources.length === 0) {
-        return this.collect(options, false);
+        return this.collect(remainingOptions(), false);
       }
       const addRowId = !keepRowId;
-      const table = await this.collect(options, addRowId);
+      const table = await this.collect(remainingOptions(), addRowId);
       if ((await context.table.version()) === version) {
         return readBlobBytes(table, sources, snapshot, addRowId);
       }
@@ -1382,32 +1430,12 @@ export class StandardQueryBase<
       }
     }
     const [track, cap] = normalizeTrackTotalHits(options?.trackTotalHits);
-    const timeoutMs = options?.timeoutMs;
-    if (timeoutMs !== undefined) {
-      validateU32Integer(timeoutMs, "timeoutMs");
-      if (timeoutMs === 0) {
-        throw new LanceTimeoutError("Query timeout after 0 ms");
-      }
-    }
-    const deadlineMs =
-      timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
-    const query =
-      deadlineMs !== undefined
-        ? await awaitWithDeadline(
-            this.getInner(track, deadlineMs),
-            deadlineMs,
-            timeoutMs!,
-          )
-        : await this.getInner(track);
-    const remainingMs =
-      deadlineMs !== undefined
-        ? Math.max(0, Math.ceil(deadlineMs - Date.now()))
-        : undefined;
-    if (remainingMs === 0) {
-      throw new LanceTimeoutError(`Query timeout after ${timeoutMs} ms`);
-    }
+    const { inner, remainingMs } = await this.prepareForExecution(
+      track,
+      options?.timeoutMs,
+    );
     const result = new QueryResult(
-      await query.executePageWithMetadata(track, cap, remainingMs),
+      await inner.executePageWithMetadata(track, cap, remainingMs),
     );
     const batches: RecordBatch[] = [];
     try {
@@ -1952,10 +1980,14 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
         (value) => ({ status: "fulfilled" as const, value }),
         (reason) => ({ status: "rejected" as const, reason }),
       );
-      const prepare = async () => {
+      const prepare: PrepareQuery<NativeVectorQuery> = async (
+        _trackTotalHits,
+        _hasPageToken,
+        deadlineMs,
+      ) => {
         // The new query already checked the bounds, including ones set on
         // this builder after this call, before it calls prepare.
-        const inner = await this.getInner(false, undefined, false);
+        const inner = await this.getInner(false, deadlineMs, false);
         const outcome = await settledVector;
         if (outcome.status === "rejected") {
           throw outcome.reason;
@@ -1966,7 +1998,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
       // A string vector search may still need to call an embedding provider.
       // Keep that work behind the terminal operation even for batch queries.
       const query = new VectorQuery(
-        this.deferred ? prepare : prepare(),
+        this.deferred ? prepare : prepare(false),
         this.blobContext,
       );
       if (this.deferred) {
@@ -2034,9 +2066,11 @@ function nativeRerankerCallbacks(
           return fromRecordBatchToBuffer(await rerankFts(args.query, results));
         }
       : undefined,
-    // The built-in RRF reranker passes `_distance` and `_score` through, so the
-    // hybrid query reports their original values. Other rerankers keep their output.
-    reranker instanceof RRFReranker,
+    // Built-in fusion rerankers pass `_distance` and `_score` through when
+    // kept, so the hybrid query reports their original values. Other rerankers
+    // keep their output.
+    reranker instanceof RRFReranker ||
+      reranker instanceof LinearCombinationReranker,
     // Only the built-in RRF reranker itself, not a subclass, gets the default
     // hybrid candidate window. Other rerankers score every candidate they are
     // given, so they keep `limit + offset` per side.

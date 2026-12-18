@@ -45,7 +45,8 @@ import {
   runWithSignal,
   toNativeBlobDescriptor,
 } from "./blob";
-import { getRegistry } from "./embedding/registry";
+import { TableEmbeddingFunctionCache } from "./embedding/cache";
+import { parseEmbeddingMetadata } from "./embedding/registry";
 import {
   bindErrorTranslator,
   installLanceErrorTranslation,
@@ -63,7 +64,7 @@ import {
 import { IndexBuildProgressEvent, IndexOptions } from "./indices";
 import { Job } from "./job";
 import { validateNonNegativeInteger } from "./materialized_view";
-import { MergeInsertBuilder } from "./merge";
+import { MergeInsertBuilder, createMergeInsertBuilder } from "./merge";
 import {
   AddColumnsResult,
   AddColumnsSql,
@@ -2114,6 +2115,7 @@ function wrapIndexProgress(
 
 export class LocalTable extends Table {
   private readonly inner: _NativeTable;
+  private readonly embeddingCache = new TableEmbeddingFunctionCache();
 
   constructor(inner: _NativeTable) {
     super();
@@ -2127,6 +2129,7 @@ export class LocalTable extends Table {
   }
 
   close(): void {
+    this.embeddingCache.clear();
     this.inner.close();
   }
 
@@ -2151,7 +2154,12 @@ export class LocalTable extends Table {
       throw new Error("retries must be an integer between 0 and 255");
     }
     const mode = options?.mode ?? "append";
-    const buffer = await addDataToBuffer(data, mode, () => this.inner.schema());
+    const buffer = await addDataToBuffer(
+      data,
+      mode,
+      () => this.inner.schema(),
+      this.embeddingCache,
+    );
     // Wrap the user callback so a thrown error doesn't surface as an
     // unhandled exception (the callback fires from a napi threadsafe
     // function — exceptions there crash the process).
@@ -2183,11 +2191,17 @@ export class LocalTable extends Table {
   async beginWrite(
     mode: AddDataOptions["mode"] = "append",
   ): Promise<StagedWrite> {
-    return new StagedWrite(await this.inner.beginWrite(mode));
+    return new StagedWrite(
+      await this.inner.beginWrite(mode),
+      this.embeddingCache,
+    );
   }
 
   async openWrite(writeId: string): Promise<StagedWrite> {
-    return new StagedWrite(await this.inner.openWrite(writeId));
+    return new StagedWrite(
+      await this.inner.openWrite(writeId),
+      this.embeddingCache,
+    );
   }
 
   async update(
@@ -2513,19 +2527,27 @@ export class LocalTable extends Table {
       emptyError: string,
       checkDeadline?: () => void,
     ) => {
-      const functions = await getRegistry().parseFunctions(
-        new Map([["embedding_functions", metadata]]),
-      );
-      checkDeadline?.();
+      const entries = parseEmbeddingMetadata(metadata);
+      this.embeddingCache.retain(entries.map((entry) => entry.vectorColumn));
       // TODO: Support multiple embedding functions
-      const embeddingFunc = functions.values().next().value;
-      if (!embeddingFunc) {
+      const entry = entries[0];
+      if (!entry) {
         throw new Error(emptyError);
       }
+      const resolved = await this.embeddingCache.resolveDeferred(
+        entry,
+        emptyError,
+      );
+      try {
+        checkDeadline?.();
+        resolved.commit();
+      } catch (error) {
+        resolved.discard();
+        throw error;
+      }
       return {
-        column: embeddingFunc.vectorColumn,
-        vector:
-          await embeddingFunc.function.computeQueryEmbeddingsWithRetry(query),
+        column: entry.vectorColumn,
+        vector: await resolved.function.computeQueryEmbeddingsWithRetry(query),
       };
     };
 
@@ -3036,10 +3058,11 @@ export class LocalTable extends Table {
 
   mergeInsert(on: string | string[]): MergeInsertBuilder {
     on = Array.isArray(on) ? on : [on];
-    return new MergeInsertBuilder(
+    return createMergeInsertBuilder(
       this.inner.mergeInsert(on),
       undefined,
       this.inner.schema(),
+      this.embeddingCache,
     );
   }
 
@@ -3224,16 +3247,43 @@ function isSchemaLike(value: unknown): value is SchemaLike {
   );
 }
 
+function retainEmbeddingColumns(
+  embeddingCache: TableEmbeddingFunctionCache | undefined,
+  schema: Schema,
+): void {
+  if (embeddingCache === undefined) {
+    return;
+  }
+  const raw = schema.metadata.get("embedding_functions");
+  embeddingCache.retain(
+    raw === undefined
+      ? []
+      : parseEmbeddingMetadata(raw).map((entry) => entry.vectorColumn),
+  );
+}
+
 async function addDataToBuffer(
   data: Data,
   mode: AddDataOptions["mode"],
   inputSchemaBytes: () => Promise<Buffer>,
+  embeddingCache?: TableEmbeddingFunctionCache,
 ): Promise<Buffer> {
   if (mode === "overwrite" && isArrowTable(data)) {
-    return fromDataToBuffer(data, undefined, sanitizeSchema(data.schema));
+    const schema = sanitizeSchema(data.schema);
+    retainEmbeddingColumns(embeddingCache, schema);
+    return fromDataToBuffer(
+      data,
+      undefined,
+      schema,
+      embeddingCache !== undefined ? { embeddingCache } : undefined,
+    );
   }
   const schema = tableFromIPC(await inputSchemaBytes()).schema;
-  return fromDataToBuffer(data, undefined, schema, { schemaTrusted: true });
+  retainEmbeddingColumns(embeddingCache, schema);
+  return fromDataToBuffer(data, undefined, schema, {
+    schemaTrusted: true,
+    embeddingCache,
+  });
 }
 
 /**
@@ -3243,10 +3293,15 @@ async function addDataToBuffer(
  */
 export class StagedWrite {
   readonly #inner: NativeStagedWrite;
+  readonly #embeddingCache?: TableEmbeddingFunctionCache;
 
   /** @hidden */
-  constructor(inner: NativeStagedWrite) {
+  constructor(
+    inner: NativeStagedWrite,
+    embeddingCache?: TableEmbeddingFunctionCache,
+  ) {
     this.#inner = bindErrorTranslator(inner);
+    this.#embeddingCache = embeddingCache;
   }
 
   /** The opaque identifier to pass to {@link Table.openWrite}. */
@@ -3266,8 +3321,11 @@ export class StagedWrite {
    * nested field metadata are supported.
    */
   async add(data: Data, options?: { idempotencyKey?: string }): Promise<void> {
-    const buffer = await addDataToBuffer(data, this.#inner.mode, () =>
-      this.#inner.inputSchema(),
+    const buffer = await addDataToBuffer(
+      data,
+      this.#inner.mode,
+      () => this.#inner.inputSchema(),
+      this.#embeddingCache,
     );
     await this.#inner.add(buffer, options?.idempotencyKey);
   }
