@@ -716,7 +716,20 @@ class LanceModel(pydantic.BaseModel):
     @classmethod
     def parse_embedding_functions(cls) -> List["EmbeddingFunctionConfig"]:
         """
-        Parse the embedding functions from this model.
+        Infer source and vector column pairs for each embedding function instance.
+
+        A single source feeds every vector column that uses the same instance.
+        With multiple sources, the first source pairs with the first vector,
+        the second source with the second vector, and so on in declaration order.
+
+        Passing explicit ``EmbeddingFunctionConfig`` mappings to ``create_table``
+        through ``embedding_functions`` overrides this inference.
+
+        Raises
+        ------
+        ValueError
+            If a vector column shares an instance with multiple sources and
+            the number of source and vector columns differs.
         """
         from .embeddings import EmbeddingFunctionConfig
 

@@ -2905,10 +2905,17 @@ def _append_vector_columns(
         metadata = _merge_metadata(reader.schema.metadata, metadata)
     else:
         metadata = _merge_metadata(schema.metadata, metadata)
-    configs = {
-        config["vector_column"]: config
-        for config in _parse_embedding_function_metadata(metadata)
-    }
+    configs = {}
+    conflicting_sources = set()
+    for config in _parse_embedding_function_metadata(metadata):
+        vector = config["vector_column"]
+        previous = configs.get(vector)
+        if (
+            previous is not None
+            and previous["source_column"] != config["source_column"]
+        ):
+            conflicting_sources.add(vector)
+        configs[vector] = config
     active_functions = {
         vector_column: config
         for vector_column, config in configs.items()
@@ -3002,6 +3009,15 @@ def _append_vector_columns(
                             )
                     continue
                 if vectors is None or vectors.null_count:
+                    if vector_column in conflicting_sources:
+                        warnings.warn(
+                            f"Multiple source columns map to {vector_column!r} in "
+                            "the table's embedding metadata. Using the last source "
+                            f"column, {config['source_column']!r}.",
+                            UserWarning,
+                            stacklevel=2,
+                        )
+                        conflicting_sources.remove(vector_column)
                     func = embedding_function(vector_column)
                     source = batch[config["source_column"]]
                     missing_rows = None

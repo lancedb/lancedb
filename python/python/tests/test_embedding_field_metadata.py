@@ -153,6 +153,32 @@ def test_create_table_embedding_config_overrides_model_inference(
     assert table.to_arrow()["vector"].to_pylist() == [[1.0, 0.0], [0.0, 1.0]]
 
 
+def test_add_warns_when_stored_sources_conflict(tmp_path, local_embedding):
+    function = LocalEmbedding.create(max_retries=0)
+
+    class Doc(LanceModel):
+        title: str
+        body: str
+        vector: Vector(2)
+
+    configs = [
+        EmbeddingFunctionConfig(
+            source_column=source, vector_column="vector", function=function
+        )
+        for source in ("title", "body")
+    ]
+    db = lancedb.connect(tmp_path)
+    db.create_table("docs", schema=Doc, embedding_functions=configs)
+    table = db.open_table("docs")
+    rows = [{"title": "alpha", "body": "beta"}]
+    with pytest.warns(
+        UserWarning, match="Multiple source columns.*'vector'.*'body'"
+    ) as caught:
+        table.add(iter([rows, rows]))
+    assert len(caught) == 1
+    assert table.to_arrow()["vector"].to_pylist() == [[0.0, 1.0], [0.0, 1.0]]
+
+
 def test_separate_functions_embed_their_own_source_columns(tmp_path, local_embedding):
     title_function = LocalEmbedding.create(max_retries=0)
     body_function = LocalEmbedding.create(max_retries=0)
