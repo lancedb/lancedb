@@ -206,8 +206,8 @@ def weak_lru(maxsize=128):
 
     Each live instance gets its own cache of up to ``maxsize`` results, so
     different instances never evict each other's entries. Instances that compare
-    equal share one cache. A cache is dropped when its instance is garbage
-    collected, so memory usage stays bounded.
+    equal share one cache. A cache is dropped when the last instance sharing
+    it is garbage collected, so memory usage stays bounded.
 
     Parameters
     ----------
@@ -235,22 +235,73 @@ def weak_lru(maxsize=128):
     """
 
     def wrapper(func):
-        caches = weakref.WeakKeyDictionary()
-        lock = threading.Lock()
+        # Buckets keep unequal objects with colliding hashes in separate groups.
+        groups = {}
+        lock = threading.RLock()
+
+        class InstanceKey:
+            # Each group has a separate LRU. Its instance key must stay equal
+            # even after the caller that first populated an entry is collected.
+            def __init__(self, instance):
+                self.ref = weakref.ref(instance)
+
+            def __hash__(self):
+                return 0
+
+            def __eq__(self, other):
+                return isinstance(other, InstanceKey)
+
+        class CacheGroup:
+            def __init__(self):
+                self.members = {}
+
+                @functools.lru_cache(maxsize)
+                def cached(key, *a, **kw):
+                    return func(key.ref(), *a, **kw)
+
+                self.cache = cached
+
+            def matches(self, instance):
+                # Compare live members by value; weak references are tracked
+                # by identity so equal instances can have separate lifetimes.
+                return any(
+                    (other := ref()) is not None
+                    and (other is instance or other == instance)
+                    for ref in tuple(self.members.values())
+                )
+
+            def add(self, instance, instance_hash):
+                identity = id(instance)
+                if identity in self.members:
+                    return
+
+                def remove(ref):
+                    with lock:
+                        if self.members.get(identity) is ref:
+                            del self.members[identity]
+                            if not self.members:
+                                bucket = groups[instance_hash]
+                                bucket.remove(self)
+                                if not bucket:
+                                    del groups[instance_hash]
+
+                self.members[identity] = weakref.ref(instance, remove)
 
         @functools.wraps(func)
         def inner(self, *args, **kwargs):
+            instance_hash = hash(self)
             with lock:
-                cache = caches.get(self)
-                if cache is None:
-
-                    @functools.lru_cache(maxsize)
-                    def _func(_self_ref, *a, **kw):
-                        return func(_self_ref(), *a, **kw)
-
-                    caches[self] = _func
-                    cache = _func
-            return cache(weakref.ref(self), *args, **kwargs)
+                for group in tuple(groups.get(instance_hash, ())):
+                    if group.matches(self):
+                        break
+                else:
+                    group = CacheGroup()
+                # A weakref callback may empty a bucket during lookup.
+                bucket = groups.setdefault(instance_hash, [])
+                if group not in bucket:
+                    bucket.append(group)
+                group.add(self, instance_hash)
+            return group.cache(InstanceKey(self), *args, **kwargs)
 
         return inner
 
