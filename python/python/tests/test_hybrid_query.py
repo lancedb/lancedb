@@ -2252,3 +2252,14 @@ def test_hybrid_query_fast_search(table_with_unindexed_rows: Table, use_kwarg: b
         fast = query().fast_search()
     ids = fast.to_arrow()["id"].to_pylist()
     assert sorted(ids) == list(range(1, 11))
+
+
+@pytest.mark.parametrize("bad_limit", [0, -1, None])
+def test_sync_hybrid_query_rejects_nonpositive_limit(tmpdir_factory, bad_limit):
+    db = lancedb.connect(str(tmpdir_factory.mktemp("data")))
+    table = db.create_table("t", _candidate_rows())
+    table.create_index("text", config=FTS(with_position=False))
+
+    query = table.search(query_type="hybrid").vector([0.5, 0.5]).text("match")
+    with pytest.raises(ValueError, match="Limit is required for ANN/KNN queries"):
+        query.limit(bad_limit)

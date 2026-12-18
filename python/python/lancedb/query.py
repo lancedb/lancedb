@@ -3443,7 +3443,8 @@ class LanceQueryBuilder(ABC):
         ------
         ValueError
             If the value is a boolean or a number that is not a whole number,
-            or if the query is a vector query and the value is ``None`` or <= 0.
+            or if the query is a vector or hybrid query and the value is
+            ``None`` or <= 0.
         TypeError
             If the value cannot be compared with a number, such as a string.
             Pass an ``int`` instead.
@@ -3453,7 +3454,7 @@ class LanceQueryBuilder(ABC):
         if limit is not None:
             limit = _normalize_sync_query_window(limit, "limit")
         if limit is None or limit <= 0:
-            if isinstance(self, LanceVectorQueryBuilder):
+            if isinstance(self, (LanceVectorQueryBuilder, LanceHybridQueryBuilder)):
                 raise ValueError("Limit is required for ANN/KNN queries")
             else:
                 self._limit = None
