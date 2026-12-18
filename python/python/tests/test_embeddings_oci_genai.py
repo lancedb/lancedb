@@ -495,3 +495,24 @@ def test_oci_genai_table_round_trip(fake_oci):
         "region": "us-ashburn-1",
         "auth_profile": "MYPROFILE",
     }
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("as_array", [False, True])
+@pytest.mark.parametrize("method", ["ndims", "source", "query"])
+def test_oci_rejects_nonfinite_embeddings(fake_oci, value, as_array, method):
+    embedding = [1.0, value]
+    if as_array:
+        embedding = np.array(embedding)
+    _client(fake_oci).embed_text.side_effect = [
+        SimpleNamespace(data=SimpleNamespace(embeddings=[embedding]))
+    ]
+    func = _create()
+    with pytest.raises(ValueError, match="invalid embedding at index 0"):
+        if method == "ndims":
+            func.ndims()
+        elif method == "source":
+            func.compute_source_embeddings(["hello"])
+        else:
+            func.compute_query_embeddings("hello")
+    assert "_resolved_ndims" not in func.__dict__
