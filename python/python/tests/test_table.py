@@ -9276,6 +9276,14 @@ async def test_sync_optimize_in_async(mem_db: DBConnection):
     assert opt_stats.prune is not None
 
 
+def test_optimize_stats_classes_are_importable():
+    from lancedb._lancedb import CompactionStats, OptimizeStats, RemovalStats
+
+    assert all(
+        isinstance(cls, type) for cls in (CompactionStats, RemovalStats, OptimizeStats)
+    )
+
+
 @pytest.mark.asyncio
 async def test_optimize(mem_db_async: AsyncConnection):
     table = await mem_db_async.create_table(
