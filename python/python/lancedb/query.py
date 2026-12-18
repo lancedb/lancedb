@@ -6748,9 +6748,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             self._vector_query.minimum_nprobes(self._minimum_nprobes)
         if self._maximum_nprobes is not None:
             self._vector_query.maximum_nprobes(self._maximum_nprobes)
-        if self._refine_factor:
+        if self._refine_factor is not None:
             self._vector_query.refine_factor(self._refine_factor)
-        if self._ef:
+        if self._ef is not None:
             self._vector_query.ef(
                 _hybrid_vector_ef(
                     limit,
