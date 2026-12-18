@@ -9475,10 +9475,10 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         """Reject an explicit zero limit before any work runs for this query.
 
         `_run_hybrid` checks the limit that `_create_child_queries`
-        derives, but Blob schema discovery and plan analysis do not go
-        through it, so they call this first instead. The effective limit
-        can sit on either sub-query (see `_create_child_queries`), so look
-        at both.
+        derives, but Blob schema discovery, plan explanation, and plan
+        analysis do not go through it, so they call this first instead.
+        The effective limit can sit on either sub-query (see
+        `_create_child_queries`), so look at both.
         """
         limit, _ = self._inner._limit_offset()
         if limit is None:
@@ -9771,6 +9771,9 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             raise PaginationUnsupportedError(
                 "explain_plan() does not support cursor pagination"
             )
+        # Plan explanation plans both legs (and sends Enterprise requests),
+        # so an explicit zero limit has to be rejected before either runs.
+        self._reject_explicit_zero_limit()
         fts_query, vec_query, _, _ = await self._create_child_queries()
         vector_plan = await vec_query.explain_plan(verbose)
         fts_plan = await fts_query.explain_plan(verbose)
@@ -9807,12 +9810,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         # Plan analysis executes both legs, so an explicit zero limit has
         # to be rejected before either of them runs.
         self._reject_explicit_zero_limit()
-        if self._has_pagination():
-            raise PaginationUnsupportedError(
-                "explain_plan() does not support cursor pagination"
-            )
         fts_query, vec_query, _, _ = await self._create_child_queries()
-
         results = ["Vector Search Query:"]
         results.append(await vec_query.analyze_plan(distributed_metrics))
         results.append("FTS Search Query:")

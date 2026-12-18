@@ -2054,6 +2054,57 @@ async def test_async_hybrid_query_empty_page_analyze_plan_does_not_execute(
     assert executions == []
 
 
+def _counting_leg_explain_plans():
+    # Count explain_plan calls on the two hybrid legs: a limit(0) page must
+    # be rejected before either leg builds or sends a plan.
+    executions = []
+    original_fts = AsyncFTSQuery.explain_plan
+    original_vec = AsyncVectorQuery.explain_plan
+
+    async def counting_fts(self, *args, **kwargs):
+        executions.append("fts")
+        return await original_fts(self, *args, **kwargs)
+
+    async def counting_vec(self, *args, **kwargs):
+        executions.append("vec")
+        return await original_vec(self, *args, **kwargs)
+
+    patchers = (
+        mock.patch.object(AsyncFTSQuery, "explain_plan", counting_fts),
+        mock.patch.object(AsyncVectorQuery, "explain_plan", counting_vec),
+    )
+    return executions, patchers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offset", [0, 2])
+async def test_async_hybrid_query_empty_page_explain_plan_does_not_execute(
+    tmpdir_factory, offset
+):
+    # explain_plan does not go through _run_hybrid: it plans both legs
+    # itself, so it has to reject an explicit zero limit before either leg
+    # runs, whatever the offset.
+    db = await lancedb.connect_async(str(tmpdir_factory.mktemp("data")))
+    table = await db.create_table("t", _candidate_rows())
+    await table.create_index("text", config=FTS(with_position=False))
+
+    executions, patchers = _counting_leg_explain_plans()
+    query = (
+        table.query()
+        .nearest_to([0.5, 0.5])
+        .nearest_to_text("match")
+        .offset(offset)
+        .limit(0)
+    )
+    with patchers[0], patchers[1]:
+        with pytest.raises(ValueError, match="k must be positive") as excinfo:
+            await query.explain_plan()
+    assert str(excinfo.value) == (
+        "k must be positive: a hybrid query needs limit(1) or more"
+    )
+    assert executions == []
+
+
 def _candidate_rows_with_blob():
     # _candidate_rows plus a blob v2 column, built from the storage struct
     # the way test_blob.py builds blob arrays.

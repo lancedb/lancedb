@@ -5934,9 +5934,11 @@ async def test_query_rerank_offset_fetches_only_independent_pages(asynchronous):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("offset", [0, 2])
 async def test_async_hybrid_zero_limit_sends_no_query(offset):
-    # An explicit limit(0) is rejected before schema discovery or retrieval,
-    # so the remote client never sends a /query/ request for an empty page.
+    # An explicit limit(0) is rejected before schema discovery, retrieval,
+    # or plan explanation, so the Enterprise client never sends a /query/
+    # or /explain_plan/ request for an empty page.
     query_ks = []
+    explain_paths = []
 
     def handler(request):
         if request.path.endswith("/describe/"):
@@ -5986,6 +5988,10 @@ async def test_async_hybrid_zero_limit_sends_no_query(offset):
                 writer.write_table(table)
             data = sink.getvalue().to_pybytes()
             content_type = "application/vnd.apache.arrow.file"
+        elif request.path.endswith("/explain_plan/"):
+            explain_paths.append(request.path)
+            data = b"MockPlan"
+            content_type = "text/plain"
         else:
             request.send_response(404)
             request.end_headers()
@@ -6006,7 +6012,13 @@ async def test_async_hybrid_zero_limit_sends_no_query(offset):
         )
         with pytest.raises(ValueError, match="k must be positive"):
             await query.to_arrow()
+        with pytest.raises(ValueError, match="k must be positive") as excinfo:
+            await query.explain_plan()
+        assert str(excinfo.value) == (
+            "k must be positive: a hybrid query needs limit(1) or more"
+        )
     assert query_ks == []
+    assert explain_paths == []
 
 
 @pytest.mark.parametrize("query_type", ["scan", "vector", "fts"])
