@@ -2,13 +2,51 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import io
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
 
 from lancedb.embeddings.siglip import SigLipEmbeddings
+
+
+@pytest.mark.parametrize("output_type", ["tensor", "model_output", "tuple"])
+def test_siglip_extracts_pooled_features(output_type: str) -> None:
+    class Tensor(np.ndarray):
+        def to(self, device=None):
+            return self
+
+        cpu = detach = to
+
+        def norm(self, *, dim, keepdim):
+            return np.linalg.norm(self, axis=dim, keepdims=keepdim)
+
+        def numpy(self):
+            return np.asarray(self)
+
+    class Encoding(dict):
+        def to(self, device):
+            return self
+
+    tensor = np.array([[3.0, 4.0]], dtype=np.float32).view(Tensor)
+    output: Any = tensor
+    if output_type == "model_output":
+        output = SimpleNamespace(pooler_output=tensor)
+    elif output_type == "tuple":
+        output = (np.zeros((1, 1, 2)).view(Tensor), tensor)
+
+    provider: Any = SigLipEmbeddings.model_construct()
+    provider._torch = SimpleNamespace(no_grad=nullcontext)
+    provider._processor = lambda **_: Encoding(input_ids=tensor)
+    provider._model = SimpleNamespace(
+        get_text_features=lambda **_: output,
+        get_image_features=lambda _: output,
+    )
+    np.testing.assert_allclose(provider.generate_text_embeddings("hello"), [0.6, 0.8])
+    np.testing.assert_allclose(provider._encode_and_normalize_image(tensor), [0.6, 0.8])
 
 
 def _make_siglip_provider(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, list[Any]]:
