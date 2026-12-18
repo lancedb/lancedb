@@ -5647,6 +5647,104 @@ class LanceEmptyQueryBuilder(LanceQueryBuilder):
         raise NotImplementedError("Reranking is not yet supported.")
 
 
+def _partition_by_query_index(vector_results: pa.Table) -> dict[Any, pa.Table]:
+    """Partition batched vector results by ``query_index`` in a single pass.
+
+    Drops ``query_index`` once, omits null ``query_index`` rows, and uses
+    zero-copy slices when each key occupies a single contiguous run.
+    Non-contiguous runs are stably grouped to preserve intra-query row order.
+    """
+    if vector_results.num_rows == 0:
+        return {}
+
+    query_indices = vector_results.column("query_index").combine_chunks()
+    if query_indices.null_count == len(query_indices):
+        return {}
+
+    base = vector_results.drop(["query_index"])
+    if query_indices.null_count > 0:
+        valid_mask = pc.is_valid(query_indices)
+        query_indices = pc.filter(query_indices, valid_mask)
+        base = base.filter(valid_mask)
+
+    if pa.types.is_integer(query_indices.type):
+        arr = query_indices.to_numpy(zero_copy_only=False)
+        n = len(arr)
+        if n == 1:
+            return {arr[0].item(): base}
+
+        change_points = np.flatnonzero(arr[1:] != arr[:-1]) + 1
+        starts = np.concatenate(([0], change_points))
+        ends = np.concatenate((change_points, [n]))
+        run_keys = arr[starts]
+        if len(np.unique(run_keys)) == len(run_keys):
+            return {
+                key.item(): base.slice(int(start), int(end - start))
+                for key, start, end in zip(run_keys, starts, ends)
+            }
+
+        order = np.argsort(arr, kind="stable")
+        sorted_keys = arr[order]
+        group_changes = np.flatnonzero(sorted_keys[1:] != sorted_keys[:-1]) + 1
+        group_starts = np.concatenate(([0], group_changes))
+        group_ends = np.concatenate((group_changes, [n]))
+        reordered = base.take(pa.array(order))
+        return {
+            sorted_keys[start].item(): reordered.slice(int(start), int(end - start))
+            for start, end in zip(group_starts, group_ends)
+        }
+
+    # Fallback for non-integer query_index Arrow types.
+    buckets: dict[Any, list[int]] = {}
+    for row_idx, key in enumerate(query_indices.to_pylist()):
+        buckets.setdefault(key, []).append(row_idx)
+    return {key: base.take(positions) for key, positions in buckets.items()}
+
+
+def _prepare_fts_results(
+    fts_results: pa.Table, norm: str
+) -> tuple[pa.Table, Optional[pa.ChunkedArray], Optional[pa.ChunkedArray]]:
+    """Capture original FTS scores and row IDs, then rank and normalize once."""
+    if fts_results.num_rows == 0:
+        return fts_results, None, None
+
+    # In fts higher scores represent relevance. Not inverting them here as
+    # rerankers might need to preserve this score to support `return_score="all"`.
+    score_i = fts_results.column_names.index("_score")
+    original_scores = fts_results.column(score_i)
+    original_score_row_ids = fts_results.column("_rowid")
+    if norm == "rank":
+        fts_results = LanceHybridQueryBuilder._rank(fts_results, "_score")
+    fts_results = fts_results.set_column(
+        score_i,
+        fts_results.field(score_i),
+        LanceHybridQueryBuilder._normalize_scores(
+            fts_results.column(score_i), tie_value=1.0
+        ),
+    )
+    return fts_results, original_scores, original_score_row_ids
+
+
+def _empty_hybrid_results(
+    fts_results: pa.Table,
+    vector_results: pa.Table,
+    reranker,
+    with_row_ids: bool,
+) -> pa.Table:
+    # Build a minimal empty table with the _relevance_score column.
+    combined_schema = pa.unify_schemas(
+        [vector_results.schema, fts_results.schema],
+    )
+    empty = combined_schema.empty_table()
+    empty = empty.append_column("_relevance_score", pa.array([], type=pa.float32()))
+    if not with_row_ids and "_rowid" in empty.column_names:
+        empty = empty.drop(["_rowid"])
+    # Match the columns a non-empty result has for this reranker. Call the
+    # base method so an override that assumes rows never sees the empty
+    # table (#3030).
+    return Reranker._keep_relevance_score(reranker, empty)
+
+
 class LanceHybridQueryBuilder(LanceQueryBuilder):
     """
     A query builder that performs hybrid vector and full text search.
@@ -6105,20 +6203,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         # If both result sets are empty (e.g. after hard filtering),
         # return early to avoid errors in reranking or score restoration.
         if vector_results.num_rows == 0 and fts_results.num_rows == 0:
-            # Build a minimal empty table with the _relevance_score column
-            combined_schema = pa.unify_schemas(
-                [vector_results.schema, fts_results.schema],
+            return _empty_hybrid_results(
+                fts_results, vector_results, reranker, with_row_ids
             )
-            empty = combined_schema.empty_table()
-            empty = empty.append_column(
-                "_relevance_score", pa.array([], type=pa.float32())
-            )
-            if not with_row_ids and "_rowid" in empty.column_names:
-                empty = empty.drop(["_rowid"])
-            # Match the columns a non-empty result has for this reranker. Call the
-            # base method so an override that assumes rows never sees the empty
-            # table (#3030).
-            return Reranker._keep_relevance_score(reranker, empty)
 
         if (
             batched_vector_query is not False
@@ -6128,40 +6215,73 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             # Independent vector searches: fuse each one with the text search
             # on its own, as if it had been run alone. A query whose vector
             # search found nothing still gets the text matches.
-            query_indices = vector_results["query_index"]
+            query_index_field = vector_results.schema.field("query_index")
+            query_index_type = query_index_field.type
+            partitioned = _partition_by_query_index(vector_results)
+            if partitioned:
+                empty_vector_results = next(iter(partitioned.values())).slice(0, 0)
+            else:
+                empty_vector_results = vector_results.drop(["query_index"]).slice(0, 0)
             if num_query_vectors is None:
-                batch = sorted(pc.unique(query_indices).drop_null().to_pylist())
+                batch = sorted(partitioned)
             else:
                 batch = range(num_query_vectors)
+            prepared_fts = _prepare_fts_results(fts_results, norm) if batch else None
             pages = []
             for query_index in batch:
-                page = LanceHybridQueryBuilder._combine_hybrid_results(
+                page = LanceHybridQueryBuilder._combine_single_hybrid_results(
                     fts_results=fts_results,
-                    vector_results=vector_results.filter(
-                        pc.equal(query_indices, query_index)
-                    ).drop(["query_index"]),
+                    vector_results=partitioned.get(query_index, empty_vector_results),
                     norm=norm,
                     fts_query=fts_query,
                     reranker=reranker,
                     limit=limit,
                     with_row_ids=with_row_ids,
                     offset=offset,
-                    batched_vector_query=False,
+                    prepared_fts=prepared_fts,
                 )
                 pages.append(
                     page.add_column(
                         0,
-                        vector_results.schema.field("query_index"),
-                        pa.array([query_index] * page.num_rows, query_indices.type),
+                        query_index_field,
+                        pa.array([query_index] * page.num_rows, query_index_type),
                     )
                 )
             return pa.concat_tables(pages, promote_options="default")
 
+        return LanceHybridQueryBuilder._combine_single_hybrid_results(
+            fts_results=fts_results,
+            vector_results=vector_results,
+            norm=norm,
+            fts_query=fts_query,
+            reranker=reranker,
+            limit=limit,
+            with_row_ids=with_row_ids,
+            offset=offset,
+            prepared_fts=None,
+        )
+
+    @staticmethod
+    def _combine_single_hybrid_results(
+        fts_results: pa.Table,
+        vector_results: pa.Table,
+        norm: str,
+        fts_query: str,
+        reranker,
+        limit: int,
+        with_row_ids: bool,
+        offset: Optional[int] = None,
+        prepared_fts: Optional[
+            tuple[pa.Table, Optional[pa.ChunkedArray], Optional[pa.ChunkedArray]]
+        ] = None,
+    ) -> pa.Table:
+        if vector_results.num_rows == 0 and fts_results.num_rows == 0:
+            return _empty_hybrid_results(
+                fts_results, vector_results, reranker, with_row_ids
+            )
+
         original_distances = None
         original_distance_row_ids = None
-        original_distance_query_indices = None
-        original_scores = None
-        original_score_row_ids = None
         # normalize the scores to be between 0 and 1, 0 being most relevant
         # We check whether the results (vector and FTS) are empty, because when
         # they are, they often are missing the _rowid column, which causes an error.
@@ -6171,12 +6291,6 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             distance_i = vector_results.column_names.index("_distance")
             original_distances = vector_results.column(distance_i)
             original_distance_row_ids = vector_results.column("_rowid")
-            if (
-                batched_vector_query is not False
-                and "query_index" in vector_results.column_names
-                and "query_index" not in fts_results.column_names
-            ):
-                original_distance_query_indices = vector_results.column("query_index")
             if norm == "rank":
                 vector_results = LanceHybridQueryBuilder._rank(
                     vector_results, "_distance"
@@ -6189,21 +6303,12 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
                 ),
             )
 
-        # In fts higher scores represent relevance. Not inverting them here as
-        # rerankers might need to preserve this score to support `return_score="all"`
-        if fts_results.num_rows > 0:
-            score_i = fts_results.column_names.index("_score")
-            original_scores = fts_results.column(score_i)
-            original_score_row_ids = fts_results.column("_rowid")
-            if norm == "rank":
-                fts_results = LanceHybridQueryBuilder._rank(fts_results, "_score")
-            fts_results = fts_results.set_column(
-                score_i,
-                fts_results.field(score_i),
-                LanceHybridQueryBuilder._normalize_scores(
-                    fts_results.column(score_i), tie_value=1.0
-                ),
+        if prepared_fts is None:
+            fts_results, original_scores, original_score_row_ids = _prepare_fts_results(
+                fts_results, norm
             )
+        else:
+            fts_results, original_scores, original_score_row_ids = prepared_fts
 
         results = reranker.rerank_hybrid(fts_query, vector_results, fts_results)
 
@@ -6217,7 +6322,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             # restore the original distances
             indices = LanceHybridQueryBuilder._distance_indices(
                 original_distance_row_ids,
-                original_distance_query_indices,
+                None,
                 results,
             )
             original_distances = pc.take(original_distances, indices)
