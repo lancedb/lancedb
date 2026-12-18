@@ -84,6 +84,38 @@ def _with_previous_scores(candidates, count):
 
 @pytest.mark.parametrize("provider", PROVIDERS)
 @pytest.mark.parametrize("return_score", ["relevance", "all"])
+@pytest.mark.parametrize("previous_scores", [1, 2])
+def test_rerank_vector_replaces_previous_scores(
+    provider, return_score, previous_scores
+):
+    candidates = _with_previous_scores(_vector_candidates(), previous_scores)
+    reranker = _make_reranker(provider, return_score)
+    hits = [
+        {"index": 0, "relevance_score": 0.1},
+        {"index": 1, "relevance_score": 0.9},
+    ]
+    if provider in ("cohere", "voyageai"):
+        reranker._client.rerank.return_value = SimpleNamespace(
+            results=[SimpleNamespace(**hit) for hit in hits]
+        )
+    elif provider == "jina":
+        reranker._client.post.return_value.json.return_value = {"results": hits}
+    else:
+        reranker._client.generate.return_value = {
+            "results": [
+                {"index": hit["index"], "score": hit["relevance_score"]} for hit in hits
+            ]
+        }
+
+    result = reranker.rerank_vector("query", candidates)
+    assert result["_rowid"].to_pylist() == [11, 10]
+    assert result.column_names.count("_relevance_score") == 1
+    assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.1])
+    assert ("_distance" in result.column_names) == (return_score == "all")
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
 @pytest.mark.parametrize("previous_scores", [0, 1, 2])
 def test_rerank_vector_empty_api_results(
     provider: str, return_score: str, previous_scores: int
