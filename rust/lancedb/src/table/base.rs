@@ -635,6 +635,13 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
         }
         self.refresh_column_async(column).await
     }
+    async fn refresh_columns(&self, _columns: &[String]) -> Result<Job> {
+        Err(Error::NotSupported {
+            message: DocLink::Functions
+                .append_to("Batch Function refresh requires LanceDB Enterprise support"),
+        })
+    }
+
     /// Resume a failed Function refresh on this table and branch.
     async fn resume_refresh(
         &self,

@@ -1605,6 +1605,33 @@ impl Table {
         self.inner.refresh_column(column.as_ref()).await
     }
 
+    /// Start one Enterprise refresh job for the specified Function columns.
+    ///
+    /// The server fills missing or stale results and executes selected
+    /// prerequisite bindings before the bindings that read them.
+    ///
+    /// ```no_run
+    /// # async fn refresh(table: &lancedb::Table) -> lancedb::Result<()> {
+    /// table.refresh_columns(["embedding", "category"]).await?.wait().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn refresh_columns(
+        &self,
+        columns: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<Job> {
+        let columns = columns
+            .into_iter()
+            .map(|column| column.as_ref().to_owned())
+            .collect::<Vec<_>>();
+        if columns.is_empty() {
+            return Err(Error::InvalidInput {
+                message: "refresh_columns requires at least one column".into(),
+            });
+        }
+        self.inner.refresh_columns(&columns).await
+    }
+
     /// Like [`Table::refresh_column`], with explicit refresh options.
     ///
     /// [`RefreshColumnOptions::batch_size()`] caps rows per Function call in

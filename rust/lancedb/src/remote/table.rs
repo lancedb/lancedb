@@ -389,6 +389,7 @@ struct FreshnessJob<S: HttpSend> {
 enum TrackedJobResult {
     None,
     RefreshColumn,
+    RefreshColumns,
 }
 
 #[async_trait]
@@ -499,6 +500,10 @@ impl<S: HttpSend> FreshnessJob<S> {
                                 })
                         })
                 }),
+                TrackedJobResult::RefreshColumns => result
+                    .value()
+                    .and_then(|value| value.get("published_version"))
+                    .and_then(serde_json::Value::as_u64),
             }
             .filter(|version| *version != 0);
             if let Some(version) = result_version {
@@ -1054,14 +1059,29 @@ impl<S: HttpSend> RemoteTable<S> {
     async fn submit_refresh(
         &self,
         operation: &str,
-        mut body: serde_json::Value,
+        body: serde_json::Value,
     ) -> Result<Job<crate::function::RefreshColumnResult>> {
+        let handle = self
+            .submit_refresh_handle(operation, body, TrackedJobResult::RefreshColumn)
+            .await?;
+        Ok(Job::new_typed(Box::new(handle)))
+    }
+
+    async fn submit_refresh_handle(
+        &self,
+        operation: &str,
+        mut body: serde_json::Value,
+        tracked_result: TrackedJobResult,
+    ) -> Result<FreshnessJob<S>> {
         self.apply_branch_body(&mut body);
         let request = self
             .client
             .post(&format!("/v1/table/{}/{operation}", self.identifier))
             .json(&body);
-        let (request_id, response) = self.send(request, true).await?;
+        // A lost batch submission response can hide an accepted job. Sending
+        // the request again could create another job after the first finishes.
+        let retry = !matches!(tracked_result, TrackedJobResult::RefreshColumns);
+        let (request_id, response) = self.send(request, retry).await?;
         // Preserve dependency errors: a deleted bound Function also returns 404.
         let response = self
             .client
@@ -1081,14 +1101,14 @@ impl<S: HttpSend> RemoteTable<S> {
                 status_code: None,
             })?;
 
-        Ok(Job::new_typed(Box::new(FreshnessJob {
+        Ok(FreshnessJob {
             inner: RemoteJob::new(self.client.clone(), response.job_id)
                 .with_function_refresh_wait(),
             freshness: self.freshness.clone(),
             version: self.version.clone(),
-            tracked_result: TrackedJobResult::RefreshColumn,
+            tracked_result,
             freshness_request: self.snapshot_freshness_headers(),
-        })))
+        })
     }
 
     fn index_job(&self, job_id: String) -> Job {
@@ -1465,6 +1485,10 @@ impl<S: HttpSend> RemoteTable<S> {
             .headers()
             .get("x-lancedb-batch-function-declaration")
             .is_some_and(|value| value == "1");
+        let batch_function_refresh = response
+            .headers()
+            .get("x-lancedb-batch-function-refresh")
+            .is_some_and(|value| value == "1");
 
         match response.text().await {
             Ok(body) => {
@@ -1478,6 +1502,7 @@ impl<S: HttpSend> RemoteTable<S> {
                     freshness_request.observe_version(&self.freshness, description.version);
                 }
                 description.batch_function_declaration = batch_function_declaration;
+                description.batch_function_refresh = batch_function_refresh;
                 Ok(description)
             }
             Err(err) => {
@@ -2670,6 +2695,8 @@ struct TableDescription {
     location: Option<String>,
     #[serde(skip)]
     batch_function_declaration: bool,
+    #[serde(skip)]
+    batch_function_refresh: bool,
 }
 
 /// Keep server-owned Function assignment columns out of client schemas.
@@ -5472,6 +5499,24 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         })?;
         body["column"] = serde_json::json!(column);
         self.submit_refresh("backfill_column", body).await
+    }
+
+    async fn refresh_columns(&self, columns: &[String]) -> Result<Job> {
+        self.check_mutable().await?;
+        if !self.describe().await?.batch_function_refresh {
+            return Err(Error::NotSupported {
+                message: crate::docs::DocLink::Functions
+                    .append_to("Batch Function refresh requires a compatible Enterprise server"),
+            });
+        }
+        let handle = self
+            .submit_refresh_handle(
+                "refresh_columns",
+                serde_json::json!({ "columns": columns }),
+                TrackedJobResult::RefreshColumns,
+            )
+            .await?;
+        Ok(Job::new(Box::new(handle)))
     }
 
     async fn resume_refresh(
@@ -14557,6 +14602,83 @@ mod tests {
                 if message.contains("refresh_column_async")),
             "{err:?}"
         );
+    }
+
+    #[rstest]
+    #[case(true)]
+    #[case(false)]
+    #[tokio::test]
+    async fn batch_refresh_checks_support_before_sending_one_request(#[case] supported: bool) {
+        let table =
+            Table::new_with_handler("my_table", move |request| match request.url().path() {
+                "/v1/table/my_table/describe/" => {
+                    let mut response = http::Response::builder().status(200);
+                    if supported {
+                        response = response.header("x-lancedb-batch-function-refresh", "1");
+                    }
+                    response
+                        .body(r#"{"version":1,"schema":{"fields":[],"metadata":{}}}"#)
+                        .unwrap()
+                }
+                "/v1/table/my_table/refresh_columns" if supported => {
+                    assert_eq!(request.method(), "POST");
+                    let body: serde_json::Value =
+                        serde_json::from_slice(request.body().unwrap().as_bytes().unwrap())
+                            .unwrap();
+                    assert_eq!(
+                        body,
+                        serde_json::json!({"columns": ["embedding", "category"]})
+                    );
+                    http::Response::builder()
+                        .status(202)
+                        .body(r#"{"job_id":"batch-job"}"#)
+                        .unwrap()
+                }
+                path => panic!("unexpected batch refresh request: {path}"),
+            });
+        let result = table.refresh_columns(["embedding", "category"]).await;
+        if supported {
+            assert_eq!(result.unwrap().id(), Some("batch-job"));
+        } else {
+            assert!(matches!(result, Err(Error::NotSupported { .. })));
+        }
+    }
+
+    #[rstest]
+    #[case(StatusCode::BAD_GATEWAY)]
+    #[case(StatusCode::GATEWAY_TIMEOUT)]
+    #[tokio::test]
+    async fn batch_refresh_does_not_replay_a_gateway_error(#[case] status: StatusCode) {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let submissions = attempts.clone();
+        let table =
+            Table::new_with_handler("my_table", move |request| match request.url().path() {
+                "/v1/table/my_table/describe/" => http::Response::builder()
+                    .status(200)
+                    .header("x-lancedb-batch-function-refresh", "1")
+                    .body(r#"{"version":1,"schema":{"fields":[],"metadata":{}}}"#)
+                    .unwrap(),
+                "/v1/table/my_table/refresh_columns" => {
+                    assert_eq!(request.method(), "POST");
+                    let response = http::Response::builder();
+                    if submissions.fetch_add(1, Ordering::SeqCst) == 0 {
+                        response.status(status).body("gateway error").unwrap()
+                    } else {
+                        response
+                            .status(202)
+                            .body(r#"{"job_id":"duplicate-job"}"#)
+                            .unwrap()
+                    }
+                }
+                path => panic!("unexpected batch refresh request: {path}"),
+            });
+
+        let result = table.refresh_columns(["embedding", "category"]).await;
+        assert!(matches!(
+            result,
+            Err(Error::Http { status_code: Some(actual), .. }) if actual == status
+        ));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 
     #[rstest]

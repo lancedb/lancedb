@@ -5775,6 +5775,19 @@ class Table(ABC):
             gpu_count=gpu_count,
         )
 
+    def refresh_columns(self, columns: Sequence[str]) -> Job[None]:
+        """Start one Enterprise job to fill missing or stale Function results.
+
+        The job refreshes selected prerequisites before the columns that depend
+        on them. Call `wait()` on the returned handle to wait for publication.
+
+        Examples
+        --------
+        >>> job = table.refresh_columns(["embedding", "category"])  # doctest: +SKIP
+        >>> job.wait()  # doctest: +SKIP
+        """
+        raise NotImplementedError("Batch Function refresh requires LanceDB Enterprise")
+
     @abstractmethod
     def refresh_column(
         self,
@@ -12958,6 +12971,12 @@ class AsyncTable:
             ),
             RefreshColumnJobResult.from_json,
         )
+
+    async def refresh_columns(self, columns: Sequence[str]) -> AsyncJob[None]:
+        """Submit [Table.refresh_columns][lancedb.table.Table.refresh_columns]."""
+        if isinstance(columns, (str, bytes, bytearray)):
+            raise TypeError("columns must be a sequence of column names")
+        return AsyncJob(await self._inner.refresh_columns(list(columns)))
 
     async def alter_columns(
         self, *alterations: Iterable[dict[str, Any]]
