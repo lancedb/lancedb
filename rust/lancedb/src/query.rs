@@ -90,35 +90,40 @@ const DEFAULT_HYBRID_RANK_WINDOW: usize = 50;
 /// they are given, so they keep `limit + offset`. `limit == 0` leaves both legs
 /// untouched so every backend keeps its zero-limit behavior.
 ///
-/// `vector_ef_cap`, from [`VectorQuery::hybrid_vector_ef_cap`], lowers the
-/// floor for the vector leg only. It never reduces the caller's own
-/// `limit + offset`.
+/// An HNSW index searches for `k * refine_factor` rows and rejects an `ef`
+/// below that. When the floor, not the caller's own `limit + offset`, pushes
+/// the vector leg past an explicit `ef`, that leg's `ef` is raised to match,
+/// so a query that worked with `limit + offset` rows keeps working. Other
+/// index types ignore `ef`. A caller's `limit + offset` that is already above
+/// `ef` leaves `ef` alone, so it fails as it would without the floor.
 fn set_hybrid_leg_window(
     fts: &mut QueryRequest,
     vector: &mut VectorQueryRequest,
     limit: usize,
     offset: usize,
     rank_window: bool,
-    vector_ef_cap: Option<usize>,
 ) {
     if limit == 0 {
         return;
     }
     fts.offset = None;
     vector.base.offset = None;
-    let window = limit.saturating_add(offset);
-    let floor = if rank_window {
-        DEFAULT_HYBRID_RANK_WINDOW
+    let requested = limit.saturating_add(offset);
+    let window = if rank_window {
+        requested.max(DEFAULT_HYBRID_RANK_WINDOW)
     } else {
-        0
+        requested
     };
-    let fts_window = window.max(floor);
-    let vector_window = window.max(vector_ef_cap.map_or(floor, |cap| floor.min(cap)));
-    if fts_window != limit {
-        fts.limit = Some(fts_window);
+    if window != limit {
+        fts.limit = Some(window);
+        vector.base.limit = Some(window);
     }
-    if vector_window != limit {
-        vector.base.limit = Some(vector_window);
+    if let Some(ef) = vector.ef {
+        let refine_factor = vector.refine_factor.unwrap_or(1).max(1) as usize;
+        let needed = window.saturating_mul(refine_factor);
+        if ef < needed && requested.saturating_mul(refine_factor) <= ef {
+            vector.ef = Some(needed);
+        }
     }
 }
 
@@ -2487,44 +2492,6 @@ impl VectorQuery {
             .is_none_or(|reranker| reranker.use_default_hybrid_rank_window())
     }
 
-    /// The most rows the vector leg of this hybrid query may ask for, when
-    /// the default window would otherwise exceed an explicit `ef`.
-    ///
-    /// Only an HNSW index uses `ef`: it searches for `k * refine_factor` rows
-    /// and rejects an `ef` below that. Without one `ef` is ignored, so neither
-    /// leg is capped. The index list is read only when the cap would change
-    /// the window. If it cannot be read, the cap applies, which can narrow the
-    /// window but never makes the query fail.
-    async fn hybrid_vector_ef_cap(
-        &self,
-        limit: usize,
-        offset: usize,
-        rank_window: bool,
-    ) -> Option<usize> {
-        let ef = self.request.ef?;
-        if limit == 0 || !rank_window || !self.request.use_index {
-            return None;
-        }
-        let refine_factor = self.request.refine_factor.unwrap_or(1).max(1) as usize;
-        let cap = ef / refine_factor;
-        if cap >= DEFAULT_HYBRID_RANK_WINDOW || limit.saturating_add(offset) >= cap {
-            return None;
-        }
-        let column = self.request.column.as_deref();
-        let hnsw = match self.parent.list_indices().await {
-            Ok(indices) => indices.iter().any(|index| {
-                matches!(
-                    index.index_type,
-                    crate::index::IndexType::IvfHnswPq
-                        | crate::index::IndexType::IvfHnswSq
-                        | crate::index::IndexType::IvfHnswFlat
-                ) && column.is_none_or(|column| index.columns.iter().any(|c| c == column))
-            }),
-            Err(_) => true,
-        };
-        hnsw.then_some(cap)
-    }
-
     async fn run_hybrid(
         &self,
         pk_fusion: Option<wal_fusion::PkFusion>,
@@ -2557,15 +2524,12 @@ impl VectorQuery {
         vector_query.request.base.disable_scoring_autoprojection = false;
         vector_query.request.base.full_text_search = None;
         vector_query.request.base.reranker = None;
-        let rank_window = self.hybrid_rank_window();
-        let vector_ef_cap = self.hybrid_vector_ef_cap(limit, offset, rank_window).await;
         set_hybrid_leg_window(
             &mut fts_query.request,
             &mut vector_query.request,
             limit,
             offset,
-            rank_window,
-            vector_ef_cap,
+            self.hybrid_rank_window(),
         );
         // Keep both hybrid legs on the same local snapshot whenever either leg
         // requires local execution instead of mixing server-latest pushdown
@@ -2762,15 +2726,12 @@ impl VectorQuery {
         vector_query.request.base.disable_scoring_autoprojection = false;
         vector_query.request.base.full_text_search = None;
         vector_query.request.base.reranker = None;
-        let rank_window = self.hybrid_rank_window();
-        let vector_ef_cap = self.hybrid_vector_ef_cap(limit, offset, rank_window).await;
         set_hybrid_leg_window(
             &mut fts_query.request,
             &mut vector_query.request,
             limit,
             offset,
-            rank_window,
-            vector_ef_cap,
+            self.hybrid_rank_window(),
         );
 
         let (fts_plan, vec_plan) = try_join!(
@@ -6471,8 +6432,8 @@ mod tests {
         }
     }
 
-    /// The default RRF window must not push the vector side past an explicit
-    /// `ef`, which an HNSW index rejects when it is below `k * refine_factor`.
+    /// The default RRF window must not make an HNSW query fail on an explicit
+    /// `ef` that suited the caller's own `limit + offset`.
     #[tokio::test]
     async fn test_hybrid_search_rank_window_respects_explicit_ef() {
         let rows = (0..60)
@@ -6490,11 +6451,18 @@ mod tests {
             .await
             .unwrap();
 
-        let results = collect_hybrid(rank_window_query(&table).limit(5).ef(10)).await;
-        assert_eq!(results.num_rows(), 5);
-        let results =
-            collect_hybrid(rank_window_query(&table).limit(5).ef(20).refine_factor(2)).await;
-        assert_eq!(results.num_rows(), 5);
+        for (limit, ef, refine_factor) in [(5, 10, None), (10, 10, None), (5, 10, Some(2))] {
+            let mut query = rank_window_query(&table).limit(limit).ef(ef);
+            if let Some(refine_factor) = refine_factor {
+                query = query.refine_factor(refine_factor);
+            }
+            let results = collect_hybrid(query).await;
+            assert_eq!(
+                results.num_rows(),
+                limit,
+                "limit({limit}).ef({ef}), refine_factor {refine_factor:?}"
+            );
+        }
 
         // A caller's own window above `ef` still fails, as it does without
         // the floor.

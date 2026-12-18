@@ -10204,50 +10204,35 @@ mod tests {
         }
     }
 
-    /// An explicit `ef` caps only the vector side, and only when the server
-    /// lists an HNSW index for it. `ef` means nothing to the full-text side,
-    /// and without an HNSW index it is ignored.
+    /// Both sides keep the 50-row window whatever `ef` is. When the window,
+    /// not the caller's own `limit + offset`, needs more than an explicit
+    /// `ef`, the vector request carries `ef = k * refine_factor`, so an HNSW
+    /// index accepts it. The full-text request never carries `ef`.
     #[tokio::test]
-    async fn test_remote_hybrid_ef_caps_only_an_hnsw_vector_side() {
-        let index_type = Arc::new(std::sync::Mutex::new("IVF_PQ"));
+    async fn test_remote_hybrid_raises_vector_ef_only_for_the_window() {
+        #[derive(Debug)]
+        struct Custom;
+
+        #[async_trait::async_trait]
+        impl crate::rerankers::Reranker for Custom {
+            async fn rerank_hybrid(
+                &self,
+                query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                crate::rerankers::rrf::RRFReranker::default()
+                    .rerank_hybrid(query, vector_results, fts_results)
+                    .await
+            }
+        }
+
         let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (listed, recorded) = (index_type.clone(), bodies.clone());
+        let recorded = bodies.clone();
         let table = Table::new_with_handler("my_table", move |request| {
-            let path = request.url().path().to_string();
-            if path.ends_with("/index/list/") {
-                let body = serde_json::json!({"indexes": [{
-                    "index_name": "vector_idx",
-                    "index_type": *listed.lock().unwrap(),
-                    "columns": ["vector"],
-                    "index_uuid": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
-                    "index_status": "done"
-                }]});
-                return http::Response::builder()
-                    .status(200)
-                    .body(body.to_string().into_bytes())
-                    .unwrap();
-            }
-            if path.ends_with("/describe/") {
-                let schema = Schema::new(vec![
-                    Field::new("text", DataType::Utf8, true),
-                    Field::new(
-                        "vector",
-                        DataType::FixedSizeList(
-                            Arc::new(Field::new("item", DataType::Float32, true)),
-                            2,
-                        ),
-                        true,
-                    ),
-                ]);
-                return http::Response::builder()
-                    .status(200)
-                    .body(describe_response(&schema).into_bytes())
-                    .unwrap();
-            }
-            assert!(path.ends_with("/query/"), "unexpected request path: {path}");
             let body = request_body_json(&request);
             let is_fts = body.get("full_text_query").is_some_and(|v| !v.is_null());
-            recorded.lock().unwrap().push((is_fts, body["k"].clone()));
+            recorded.lock().unwrap().push(body);
             let batch = leg(
                 if is_fts { "_score" } else { "_distance" },
                 vec!["a", "b"],
@@ -10259,28 +10244,46 @@ mod tests {
                 .unwrap()
         });
 
-        for (listed_type, vector_k) in [("IVF_PQ", 50), ("IVF_HNSW_SQ", 10)] {
-            *index_type.lock().unwrap() = listed_type;
+        // (custom reranker, limit, ef, refine_factor, k, vector ef sent)
+        for (custom, limit, ef, refine_factor, k, sent_ef) in [
+            (false, 5, 10, None, 50, 50),
+            (false, 10, 10, None, 50, 50),
+            (false, 5, 10, Some(2), 50, 100),
+            (false, 5, 100, None, 50, 100),
+            // The caller's own window is above `ef`: left alone.
+            (false, 20, 10, None, 50, 10),
+            // No window for a custom reranker, so no reason to touch `ef`.
+            (true, 5, 1, None, 5, 1),
+        ] {
             bodies.lock().unwrap().clear();
-            hybrid(&table)
-                .limit(5)
-                .ef(10)
+            let mut query = hybrid(&table).limit(limit).ef(ef);
+            if let Some(refine_factor) = refine_factor {
+                query = query.refine_factor(refine_factor);
+            }
+            if custom {
+                query = query.rerank(Arc::new(Custom));
+            }
+            query
                 .execute()
                 .await
                 .unwrap()
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap();
-            let mut recorded = bodies.lock().unwrap().clone();
-            recorded.sort_by_key(|(is_fts, _)| *is_fts);
-            assert_eq!(
-                recorded,
-                vec![
-                    (false, serde_json::json!(vector_k)),
-                    (true, serde_json::json!(50))
-                ],
-                "{listed_type}"
-            );
+            let label = format!("custom={custom} limit({limit}).ef({ef}) refine {refine_factor:?}");
+            let recorded = bodies.lock().unwrap();
+            assert_eq!(recorded.len(), 2, "{label}");
+            for body in recorded.iter() {
+                assert_eq!(body["k"], serde_json::json!(k), "{label}: {body}");
+                if body.get("full_text_query").is_some_and(|v| !v.is_null()) {
+                    assert!(
+                        body.get("ef").is_none_or(|v| v.is_null()),
+                        "{label}: {body}"
+                    );
+                } else {
+                    assert_eq!(body["ef"], serde_json::json!(sent_ef), "{label}: {body}");
+                }
+            }
         }
     }
 
