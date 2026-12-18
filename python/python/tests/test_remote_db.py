@@ -7904,7 +7904,7 @@ def test_remote_blob_file_matches_file_error_and_range_contract():
 def test_remote_blob_fetch_accepts_metadata_free_query_table(api):
     hits = pa.table({"_rowid": pa.array([10, 20, 30], type=pa.uint64())})
 
-    with blob_remote_table(descriptor_identity_header=None) as table:
+    with blob_remote_table(snapshot_supported=False) as table:
         if api == "fetch_blobs":
             assert table.fetch_blobs("image", hits).to_pylist() == [
                 b"alpha",

@@ -5034,9 +5034,13 @@ class Table(ABC):
         """Open lazy, seekable :class:`~lancedb._blob.BlobFile` handles.
 
         LanceDB Embedded supports both legacy blob v1 and blob v2 columns.
-        Prefer this over :meth:`fetch_blobs` for large payloads. ``row_ids`` is
-        a ``list[int]``, an integer Arrow array or chunked array, or a query
-        ``pyarrow.Table`` carrying row identity via ``_rowid`` or a
+        Use handles for large files or partial reads on demand. For batches of
+        small or medium blobs, use :meth:`fetch_blobs` for whole values or
+        :meth:`fetch_blob_ranges` for known byte ranges. Both batch methods
+        materialize the requested bytes in memory.
+
+        Pass ``row_ids`` as a ``list[int]``, an integer Arrow array or chunked
+        array, or a query ``pyarrow.Table`` carrying row identity via ``_rowid`` or a
         ``_lance_row_id`` field on the blob descriptor. Null blob values return
         ``None``. LanceDB Enterprise requires server version 0.5.0 or newer.
         ``buffer_size`` controls sequential read-ahead in bytes (default 512 KiB).
@@ -5058,8 +5062,9 @@ class Table(ABC):
         responses, and plain lists are read from the table's current snapshot.
         Partial snapshot metadata is rejected. A snapshot-bound handle fails
         explicitly when the serving node cannot echo the query snapshot
-        identity; the 0.5.0 floor covers the basic remote Blob API but not that
-        echo. Row positions are not row IDs: call
+        identity and version. The 0.5.0 floor covers the basic Enterprise Blob
+        API. Snapshot verification requires support on every serving node.
+        Row positions are not row IDs: call
         ``table.take_offsets(offsets, with_row_id=True)`` first and pass the
         resulting ``_rowid`` values.
         """
