@@ -155,6 +155,20 @@ pub trait Reranker: std::fmt::Debug + Sync + Send {
         false
     }
 
+    /// Whether a hybrid query using this reranker fetches the default candidate
+    /// window from each search before reranking.
+    ///
+    /// Rank fusion needs more candidates than the page it returns: with only
+    /// `limit + offset` rows per search, a smaller limit can change the top
+    /// result. When this returns `true`, each search fetches at least 50 rows
+    /// (fewer only if an explicit `ef` requires it). The default, `false`,
+    /// gives each search `limit + offset` rows, since a reranker such as a
+    /// model scores every row it receives. [`RRFReranker`](rrf::RRFReranker)
+    /// returns `true`, as does a hybrid query with no reranker set.
+    fn use_default_hybrid_rank_window(&self) -> bool {
+        false
+    }
+
     fn merge_results(
         &self,
         vector_results: RecordBatch,

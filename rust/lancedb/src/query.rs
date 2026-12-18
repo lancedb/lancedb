@@ -73,6 +73,60 @@ pub(crate) mod wal_fusion; // WAL-PK-FUSION: delete with the module.
 
 pub(crate) const DEFAULT_TOP_K: usize = 10;
 
+/// Minimum number of rows each side of a hybrid query fetches before the
+/// default RRF fusion. Fusion needs a candidate window larger than the page
+/// it returns: with only `limit + offset` rows per side, asking for fewer
+/// results can return a different top result instead of a shorter list.
+/// Python uses the same value (`DEFAULT_HYBRID_RANK_WINDOW`).
+const DEFAULT_HYBRID_RANK_WINDOW: usize = 50;
+
+/// Sets the limit and offset of the two legs of a hybrid query.
+///
+/// For a positive `limit`, the offset is applied after fusion, so each leg
+/// fetches the skipped prefix as well as the page, `limit + offset` rows.
+/// With RRF fusion (no reranker set, or one whose
+/// [`Reranker::use_default_hybrid_rank_window`] is `true`) each leg fetches at
+/// least [`DEFAULT_HYBRID_RANK_WINDOW`] rows. Other rerankers score every row
+/// they are given, so they keep `limit + offset`. `limit == 0` leaves both legs
+/// untouched so every backend keeps its zero-limit behavior.
+///
+/// An HNSW index searches for `k * refine_factor` rows and rejects an `ef`
+/// below that. When the floor, not the caller's own `limit + offset`, pushes
+/// the vector leg past an explicit `ef`, that leg's `ef` is raised to match,
+/// so a query that worked with `limit + offset` rows keeps working. Other
+/// index types ignore `ef`. A caller's `limit + offset` that is already above
+/// `ef` leaves `ef` alone, so it fails as it would without the floor.
+fn set_hybrid_leg_window(
+    fts: &mut QueryRequest,
+    vector: &mut VectorQueryRequest,
+    limit: usize,
+    offset: usize,
+    rank_window: bool,
+) {
+    if limit == 0 {
+        return;
+    }
+    fts.offset = None;
+    vector.base.offset = None;
+    let requested = limit.saturating_add(offset);
+    let window = if rank_window {
+        requested.max(DEFAULT_HYBRID_RANK_WINDOW)
+    } else {
+        requested
+    };
+    if window != limit {
+        fts.limit = Some(window);
+        vector.base.limit = Some(window);
+    }
+    if let Some(ef) = vector.ef {
+        let refine_factor = vector.refine_factor.unwrap_or(1).max(1) as usize;
+        let needed = window.saturating_mul(refine_factor);
+        if ef < needed && requested.saturating_mul(refine_factor) <= ef {
+            vector.ef = Some(needed);
+        }
+    }
+}
+
 /// Which columns should be retrieved from the database
 #[derive(Debug, Clone)]
 pub enum Select {
@@ -2428,6 +2482,16 @@ impl VectorQuery {
         .await
     }
 
+    /// Whether this hybrid query fuses with RRF and so gets the default
+    /// candidate window; see [`set_hybrid_leg_window`].
+    fn hybrid_rank_window(&self) -> bool {
+        self.request
+            .base
+            .reranker
+            .as_ref()
+            .is_none_or(|reranker| reranker.use_default_hybrid_rank_window())
+    }
+
     async fn run_hybrid(
         &self,
         pk_fusion: Option<wal_fusion::PkFusion>,
@@ -2460,19 +2524,13 @@ impl VectorQuery {
         vector_query.request.base.disable_scoring_autoprojection = false;
         vector_query.request.base.full_text_search = None;
         vector_query.request.base.reranker = None;
-        // For positive limits, offset must be applied after fusion/reranking rather
-        // than pushed into each leg independently (which would drop each leg's top
-        // `offset` candidates before fusion). Keep `limit == 0` untouched so every
-        // backend preserves its existing zero-limit behavior across offsets.
-        if limit > 0 {
-            fts_query.request.offset = None;
-            vector_query.request.base.offset = None;
-            if offset > 0 {
-                let sub_query_limit = limit.saturating_add(offset);
-                fts_query.request.limit = Some(sub_query_limit);
-                vector_query.request.base.limit = Some(sub_query_limit);
-            }
-        }
+        set_hybrid_leg_window(
+            &mut fts_query.request,
+            &mut vector_query.request,
+            limit,
+            offset,
+            self.hybrid_rank_window(),
+        );
         // Keep both hybrid legs on the same local snapshot whenever either leg
         // requires local execution instead of mixing server-latest pushdown
         // results with a local snapshot.
@@ -2668,15 +2726,13 @@ impl VectorQuery {
         vector_query.request.base.disable_scoring_autoprojection = false;
         vector_query.request.base.full_text_search = None;
         vector_query.request.base.reranker = None;
-        if limit > 0 {
-            fts_query.request.offset = None;
-            vector_query.request.base.offset = None;
-            if offset > 0 {
-                let sub_query_limit = limit.saturating_add(offset);
-                fts_query.request.limit = Some(sub_query_limit);
-                vector_query.request.base.limit = Some(sub_query_limit);
-            }
-        }
+        set_hybrid_leg_window(
+            &mut fts_query.request,
+            &mut vector_query.request,
+            limit,
+            offset,
+            self.hybrid_rank_window(),
+        );
 
         let (fts_plan, vec_plan) = try_join!(
             fts_query.create_plan(options.clone()),
@@ -5934,9 +5990,15 @@ mod tests {
         let texts = texts.iter().map(|e| e.unwrap()).collect::<HashSet<_>>();
         assert!(texts.contains("cat")); // should be close by vector search
         assert!(texts.contains("b")); // should be close by fts search
-        // Both rows rank first in one of the two search results.
+        // With the default RRF window both searches see every row. "b" ranks
+        // first in the text search and third in the vector search, and "cat"
+        // ranks first in the vector search only.
         let scores = batch["_relevance_score"].as_primitive::<Float32Type>();
-        assert_eq!(scores.values().as_ref(), &[1.0 / 61.0, 1.0 / 61.0]);
+        let expected = [1.0_f32 / 61.0 + 1.0 / 63.0, 1.0 / 61.0];
+        assert_eq!(scores.len(), expected.len());
+        for (score, expected) in scores.values().iter().zip(expected) {
+            assert!((score - expected).abs() < 1e-6, "{scores:?}");
+        }
 
         // ensure that this works correctly if there are no matching FTS results
         let fts_query = FullTextSearchQuery::new("z".to_string());
@@ -6204,6 +6266,218 @@ mod tests {
         }
     }
 
+    async fn rank_window_table(rows: &[(i32, &str, [f32; 2])]) -> Table {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("text", DataType::Utf8, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    2,
+                ),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        rows.iter()
+                            .map(|r| Some(r.2.iter().copied().map(Some).collect::<Vec<_>>())),
+                        2,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        let conn = connect("memory://").execute().await.unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+        table
+            .create_index(&["text"], Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+        table
+    }
+
+    fn rank_window_query(table: &Table) -> VectorQuery {
+        table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("apple".to_string()))
+            .nearest_to(&[0.0_f32, 0.0])
+            .unwrap()
+    }
+
+    async fn collect_hybrid(query: VectorQuery) -> RecordBatch {
+        let batches = query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        concat_batches(&batches[0].schema(), &batches).unwrap()
+    }
+
+    /// The default RRF fusion must see more candidates than the page it
+    /// returns, or a smaller `limit` changes the top result (#4758).
+    #[tokio::test]
+    async fn test_hybrid_search_top_result_does_not_depend_on_limit() {
+        // Row 0 is the nearest vector but has no text match, row 2 is the
+        // best text match but the farthest vector, and row 1 is second in
+        // both searches. Row 1 fuses first, but only if both searches
+        // return it.
+        let mut rows = vec![
+            (0, "zebra", [0.0, 0.0]),
+            (1, "apple banana", [1.0, 0.0]),
+            (2, "apple apple apple", [100.0, 100.0]),
+        ];
+        rows.extend((3..10).map(|id| (id, "zebra", [10.0 + id as f32, 0.0])));
+        let table = rank_window_table(&rows).await;
+
+        // An explicit `RRFReranker` gets the same window as the default. The
+        // vector column has no HNSW index, so `ef` is ignored and must not
+        // narrow either window.
+        for (explicit_rrf, ef) in [(false, None), (true, None), (false, Some(1))] {
+            for limit in [1, 2, 10] {
+                let mut query = rank_window_query(&table).limit(limit);
+                if explicit_rrf {
+                    query = query.rerank(Arc::new(RRFReranker::default()));
+                }
+                if let Some(ef) = ef {
+                    query = query.ef(ef);
+                }
+                let results = collect_hybrid(query).await;
+                assert_eq!(results.num_rows(), limit);
+                assert_eq!(
+                    results["id"].as_primitive::<Int32Type>().value(0),
+                    1,
+                    "top result changed with limit({limit}), explicit RRF: {explicit_rrf}, ef: {ef:?}"
+                );
+            }
+        }
+    }
+
+    /// A custom reranker scores every candidate it is given, so it keeps the
+    /// caller's `limit + offset` budget per side, and `limit(0)` is unchanged.
+    #[tokio::test]
+    async fn test_hybrid_search_custom_reranker_keeps_limit_plus_offset_per_side() {
+        #[derive(Debug, Default)]
+        struct Recording(std::sync::Mutex<Vec<(usize, usize)>>);
+
+        #[async_trait::async_trait]
+        impl Reranker for Recording {
+            async fn rerank_hybrid(
+                &self,
+                query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((vector_results.num_rows(), fts_results.num_rows()));
+                RRFReranker::default()
+                    .rerank_hybrid(query, vector_results, fts_results)
+                    .await
+            }
+        }
+
+        let rows = (0..60)
+            .map(|id| (id, "apple", [id as f32, 0.0]))
+            .collect::<Vec<_>>();
+        let table = rank_window_table(&rows).await;
+
+        for (limit, offset) in [(5, 0), (3, 2)] {
+            let recording = Arc::new(Recording::default());
+            let results = collect_hybrid(
+                rank_window_query(&table)
+                    .rerank(recording.clone())
+                    .limit(limit)
+                    .offset(offset),
+            )
+            .await;
+            assert_eq!(results.num_rows(), limit);
+            let per_side = limit + offset;
+            assert_eq!(
+                *recording.0.lock().unwrap(),
+                vec![(per_side, per_side)],
+                "limit({limit}).offset({offset})"
+            );
+        }
+
+        // `limit(0)` gets no floor and keeps its existing Embedded behavior,
+        // with or without a reranker: an error with no offset, and no rows
+        // with an offset.
+        for custom in [false, true] {
+            let query = |offset| {
+                let query = rank_window_query(&table).limit(0).offset(offset);
+                if custom {
+                    query.rerank(Arc::new(Recording::default()))
+                } else {
+                    query
+                }
+            };
+            let err = match query(0).execute().await {
+                Ok(stream) => stream.try_collect::<Vec<_>>().await.err(),
+                Err(err) => Some(err),
+            }
+            .expect("limit(0) without an offset must fail on Embedded");
+            assert!(err.to_string().contains("k must be positive"), "{err}");
+            assert_eq!(collect_hybrid(query(2)).await.num_rows(), 0);
+        }
+    }
+
+    /// The default RRF window must not make an HNSW query fail on an explicit
+    /// `ef` that suited the caller's own `limit + offset`.
+    #[tokio::test]
+    async fn test_hybrid_search_rank_window_respects_explicit_ef() {
+        let rows = (0..60)
+            .map(|id| (id, "apple", [id as f32, (id % 7) as f32]))
+            .collect::<Vec<_>>();
+        let table = rank_window_table(&rows).await;
+        table
+            .create_index(
+                &["vector"],
+                Index::IvfHnswFlat(
+                    crate::index::vector::IvfHnswFlatIndexBuilder::default().num_partitions(1),
+                ),
+            )
+            .execute()
+            .await
+            .unwrap();
+
+        for (limit, ef, refine_factor) in [(5, 10, None), (10, 10, None), (5, 10, Some(2))] {
+            let mut query = rank_window_query(&table).limit(limit).ef(ef);
+            if let Some(refine_factor) = refine_factor {
+                query = query.refine_factor(refine_factor);
+            }
+            let results = collect_hybrid(query).await;
+            assert_eq!(
+                results.num_rows(),
+                limit,
+                "limit({limit}).ef({ef}), refine_factor {refine_factor:?}"
+            );
+        }
+
+        // A caller's own window above `ef` still fails, as it does without
+        // the floor.
+        let err = match rank_window_query(&table).limit(20).ef(10).execute().await {
+            Ok(stream) => stream.try_collect::<Vec<_>>().await.err(),
+            Err(err) => Some(err),
+        }
+        .expect("limit above ef must fail");
+        assert!(
+            err.to_string()
+                .contains("ef must be greater than or equal to k"),
+            "{err}"
+        );
+    }
+
     #[tokio::test]
     async fn test_hybrid_search_restores_distances_per_query_vector() {
         #[derive(Debug)]
@@ -6402,7 +6676,8 @@ mod tests {
             .unwrap();
 
         // Same-window oracle: `.limit(2).offset(2)` must match rows `[2..4]` of
-        // `.limit(4).offset(0)` (same candidate window `limit + offset = 4`).
+        // `.limit(4).offset(0)`. Both fetch the same default RRF window,
+        // `max(limit + offset, 50)`, from each search.
         let full_window = table
             .query()
             .full_text_search(FullTextSearchQuery::new("alpha".to_string()))

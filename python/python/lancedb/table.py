@@ -14,7 +14,7 @@ from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from functools import cached_property
+from functools import cached_property, lru_cache
 from itertools import chain
 from os import PathLike
 from typing import (
@@ -150,6 +150,7 @@ from .query import (
     LanceTakeQueryBuilder,
     Query,
     _filter_to_sql,
+    _validate_u32_query_option,
 )
 from .util import (
     _unwrap_rank1_tensor_type,
@@ -5803,6 +5804,19 @@ class Table(ABC):
             gpu_count=gpu_count,
         )
 
+    def refresh_columns(self, columns: Sequence[str]) -> Job[None]:
+        """Start one Enterprise job to fill missing or stale Function results.
+
+        The job refreshes selected prerequisites before the columns that depend
+        on them. Call `wait()` on the returned handle to wait for publication.
+
+        Examples
+        --------
+        >>> job = table.refresh_columns(["embedding", "category"])  # doctest: +SKIP
+        >>> job.wait()  # doctest: +SKIP
+        """
+        raise NotImplementedError("Batch Function refresh requires LanceDB Enterprise")
+
     @abstractmethod
     def refresh_column(
         self,
@@ -7591,8 +7605,25 @@ class LanceTable(Table):
     def __str__(self) -> str:
         return self.__repr__()
 
+    def _can_scan_directly(self) -> bool:
+        """Whether a plain scan can run on the direct sync Embedded path.
+
+        A closed table keeps its original error from the async path.
+        """
+        return (
+            self._table.is_open()
+            and self._table._inner._is_native()
+            and self._namespace_client is None
+            and not self._route_pushdown_to_rust
+        )
+
     def head(self, n=5) -> pa.Table:
         """Return the first n rows of the table."""
+        if self._can_scan_directly():
+            # Validate like AsyncTable.head: the sync limit accepts values that
+            # the async limit rejects.
+            n = _validate_u32_query_option(n, "limit")
+            return self.search().limit(n).to_arrow()
         return LOOP.run(self._table.head(n))
 
     def to_pandas(
@@ -7684,6 +7715,8 @@ class LanceTable(Table):
         ):
             return self._execute_query(Query()).read_all()
 
+        if self._can_scan_directly():
+            return self.search().to_arrow()
         return LOOP.run(self._table.to_arrow())
 
     def to_polars(self, batch_size=None) -> "pl.LazyFrame":
@@ -9799,7 +9832,7 @@ def _handle_bad_list_vector_column(
         and pa.types.is_fixed_size_list(vec_arr.type)
         and vec_arr.type.list_size != expected_dim
     ):
-        vec_arr = pa.array(vec_arr.to_pylist(), type=pa.list_(vec_arr.type.value_type))
+        vec_arr = _rebuild_as_list_vectors(vec_arr, vec_arr.type.value_type)
         data = data.set_column(position, vector_column_name, vec_arr)
 
     if (
@@ -9810,7 +9843,7 @@ def _handle_bad_list_vector_column(
             or pa.types.is_integer(vec_arr.type.value_type)
         )
     ):
-        vec_arr = pa.array(vec_arr.to_pylist(), type=pa.list_(expected_value_type))
+        vec_arr = _rebuild_as_list_vectors(vec_arr, expected_value_type)
         data = data.set_column(position, vector_column_name, vec_arr)
 
     if pa.types.is_floating(vec_arr.type.value_type) or pa.types.is_integer(
@@ -9882,6 +9915,36 @@ def _handle_bad_list_vector_column(
     return data.set_column(position, vector_column_name, vec_arr)
 
 
+@lru_cache(maxsize=None)
+def _python_numbers_build_float16() -> bool:
+    try:
+        pa.array([0], type=pa.float16())
+    except (pa.ArrowTypeError, pa.ArrowNotImplementedError):
+        return False
+    return True
+
+
+def _rebuild_as_list_vectors(vectors: pa.Array, value_type: pa.DataType) -> pa.Array:
+    """Return ``vectors`` as ``list<value_type>``, rows and nulls unchanged.
+
+    The result equals ``pa.array(vectors.to_pylist(), type=pa.list_(value_type))``
+    without turning every element into a Python object. When Arrow has no cast
+    kernel (PyArrow 16 lacks some), or its safe cast rejects a value, the Python
+    rebuild runs instead so results and errors stay the same.
+    """
+    list_type = pa.list_(value_type)
+    # PyArrow 16 cannot build float16 from Python numbers and raises, where the
+    # cast would succeed. Keep the Python rebuild there so that error stays.
+    if not pa.types.is_float16(value_type) or _python_numbers_build_float16():
+        try:
+            return _cast_vector_array(vectors, list_type)
+        except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError):
+            # Only a missing kernel or a rejected value. Memory, capacity
+            # and cancellation errors propagate.
+            pass
+    return pa.array(vectors.to_pylist(), type=list_type)
+
+
 def _fill_bad_vector_values(
     arr: Union[pa.Array, pa.ChunkedArray],
     dim: int,
@@ -9925,16 +9988,20 @@ def has_nan_values(arr: Union[pa.ListArray, pa.ChunkedArray]) -> pa.BooleanArray
         values_has_nan = pc.is_null(values)
     # Pandas represents NaN components as Arrow nulls. is_nan returns null
     # for these values, so count them as invalid before filtering parent indices.
-    values_has_nan = pc.fill_null(values_has_nan, True)
-    values_indices = pc.list_parent_indices(arr)
-    if arr.null_count:
-        # Match flatten(), which excludes child spans under null parent lists.
-        values_indices = pc.filter(
-            values_indices, pc.take(pc.is_valid(arr), values_indices)
-        )
-    has_nan_indices = pc.unique(pc.filter(values_indices, values_has_nan))
-    indices = pa.array(range(len(arr)), type=pa.uint32())
-    return pc.is_in(indices, has_nan_indices)
+    if values.null_count:
+        values_has_nan = pc.fill_null(values_has_nan, True)
+    mask = np.zeros(len(arr), dtype=bool)
+    # The parent indices hold one integer per element, so only build them when
+    # there is an invalid element to locate.
+    if pc.any(values_has_nan).as_py():
+        values_indices = pc.list_parent_indices(arr)
+        if arr.null_count:
+            # Match flatten(), which excludes child spans under null parent lists.
+            values_indices = pc.filter(
+                values_indices, pc.take(pc.is_valid(arr), values_indices)
+            )
+        mask[np.asarray(pc.filter(values_indices, values_has_nan))] = True
+    return pa.array(mask)
 
 
 def _is_list_like(data_type: pa.DataType) -> bool:
@@ -11922,10 +11989,6 @@ class AsyncTable:
         async_query = self._sync_query_to_async(query)
         async_query._blob_row_id_prepared = query._blob_row_id_prepared
 
-        if query._stream_fts_batches and isinstance(async_query, AsyncFTSQuery):
-            return await async_query._stream_batches(
-                max_batch_length=batch_size, timeout=timeout
-            )
         return await async_query.to_batches(
             max_batch_length=batch_size, timeout=timeout
         )
@@ -12969,6 +13032,12 @@ class AsyncTable:
             ),
             RefreshColumnJobResult.from_json,
         )
+
+    async def refresh_columns(self, columns: Sequence[str]) -> AsyncJob[None]:
+        """Submit [Table.refresh_columns][lancedb.table.Table.refresh_columns]."""
+        if isinstance(columns, (str, bytes, bytearray)):
+            raise TypeError("columns must be a sequence of column names")
+        return AsyncJob(await self._inner.refresh_columns(list(columns)))
 
     async def alter_columns(
         self, *alterations: Iterable[dict[str, Any]]

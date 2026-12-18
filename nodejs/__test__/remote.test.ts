@@ -15,6 +15,7 @@ import {
   LanceError,
   MetadataCancelledError,
   MetadataPendingError,
+  NotSupportedError,
   OAuthConfig,
   OAuthFlowType,
   type Query,
@@ -287,8 +288,10 @@ describe("remote connection", () => {
           configure?.(hybridFromVector);
           // biome-ignore lint/style/useNamingConvention: server wire format
           const rowId = { with_row_id: true };
-          const hybridFts = { ...fts, ...rowId };
-          const hybridVector = { ...vector, ...rowId };
+          // With the default RRF reranker each hybrid side asks for at
+          // least 50 rows before fusion, whatever the limit.
+          const hybridFts = { ...fts, ...rowId, k: 50 };
+          const hybridVector = { ...vector, ...rowId, k: 50 };
           await verifyQuery(hybridFromVector, hybridFts, hybridVector);
 
           await verifyQuery(
@@ -585,6 +588,12 @@ describe("remote connection", () => {
         await expect(table.delta(1)).rejects.toThrow(
           "table.delta is only supported on LanceDB Embedded tables",
         );
+        const unsupported = table.versionTransaction(1);
+        await expect(unsupported).rejects.toThrow(NotSupportedError);
+        await expect(unsupported).rejects.toThrow(
+          "table.version_transaction is only supported on LanceDB Embedded tables",
+        );
+        expect(requests).toBe(requestsAfterOpen);
         const cases: [() => Promise<unknown>, string][] = [
           [() => table.usesV2ManifestPaths(), "uses_v2_manifest_paths"],
           [() => table.migrateManifestPathsV2(), "migrate_manifest_paths_v2"],
@@ -2424,6 +2433,78 @@ describe("remote connection", () => {
     expect(createIndexBody?.["block_size"]).toBe(256);
     expect(createIndexBody?.["custom_stop_words"]).toEqual(["the"]);
   });
+
+  it.each(["createIndex", "createIndexAsync"] as const)(
+    "sends existOk as a query parameter (%s)",
+    async (method) => {
+      const requests: { query: string; body: Record<string, unknown> }[] = [];
+
+      await withMockDatabase(
+        (req, res) => {
+          const url = new URL(req.url ?? "", "http://localhost");
+          if (url.pathname.endsWith("/describe/")) {
+            res.writeHead(200, { "Content-Type": "application/json" }).end(
+              JSON.stringify({
+                name: "t",
+                version: 1,
+                schema: {
+                  fields: [
+                    { name: "id", type: { type: "int64" }, nullable: false },
+                  ],
+                },
+              }),
+            );
+            return;
+          }
+
+          if (url.pathname.endsWith("/create_index/")) {
+            let raw = "";
+            req.on("data", (chunk) => {
+              raw += chunk;
+            });
+            req.on("end", () => {
+              requests.push({ query: url.search, body: JSON.parse(raw) });
+              res
+                .writeHead(200, { "Content-Type": "application/json" })
+                .end("{}");
+            });
+            return;
+          }
+
+          res.writeHead(404).end();
+        },
+        async (db) => {
+          const table = await db.openTable("t");
+          for (const existOk of [undefined, false, true]) {
+            const options = {
+              config: Index.btree(),
+              replace: true,
+              existOk,
+            };
+            if (method === "createIndex") {
+              await table.createIndex("id", options);
+            } else {
+              await (await table.createIndexAsync("id", options)).wait();
+            }
+          }
+        },
+      );
+
+      expect(requests.map((request) => request.query)).toEqual([
+        "",
+        "",
+        "?exist_ok=true",
+      ]);
+      expect(requests.map((request) => request.body.replace)).toEqual([
+        undefined,
+        undefined,
+        false,
+      ]);
+      for (const { body } of requests) {
+        expect(body).not.toHaveProperty("exist_ok");
+      }
+    },
+  );
 
   it("sends RTree options to remote tables", async () => {
     const createIndexBodies: Record<string, unknown>[] = [];
@@ -4393,6 +4474,42 @@ describe("table overrides", () => {
       expect(methods).toEqual(["GET"]);
     },
   );
+
+  it("checks out by timestamp with millisecond precision", async () => {
+    const versions = [
+      { version: 1, timestamp: "2026-01-02T03:04:05.122Z" },
+      // The last nanosecond of the .123 millisecond, then the next millisecond
+      { version: 2, timestamp: "2026-01-02T03:04:05.123999999Z" },
+      { version: 3, timestamp: "2026-01-02T03:04:05.124Z" },
+    ];
+    await withMockDatabase(
+      (req, res) => {
+        let body = "";
+        req.on("data", (chunk) => {
+          body += chunk;
+        });
+        req.on("end", () => {
+          const payload = req.url?.includes("/version/list/")
+            ? { versions }
+            : {
+                version: JSON.parse(body || "{}").version ?? 3,
+                schema: { fields: [] },
+              };
+          res.writeHead(200).end(JSON.stringify(payload));
+        });
+      },
+      async (db) => {
+        const table = await db.openTable("test");
+        await table.checkout(new Date("2026-01-02T03:04:05.123Z"));
+        expect(await table.version()).toBe(2);
+        await table.checkout(new Date("2026-01-02T03:04:05.122Z"));
+        expect(await table.version()).toBe(1);
+        await expect(
+          table.checkout(new Date("2026-01-02T03:04:05.121Z")),
+        ).rejects.toThrow("No table version is available at or before");
+      },
+    );
+  });
 
   it("rejects writes on historical and closed handles before HTTP", async () => {
     const requests: string[] = [];

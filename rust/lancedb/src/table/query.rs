@@ -275,8 +275,12 @@ pub(crate) fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
         return true;
     }
 
-    // QueryTable rejects dynamic projections and always auto-projects search scores.
+    // QueryTable rejects dynamic projections, treats empty projections as all
+    // columns, serializes Select::Expr into an unordered HashMap of aliases,
+    // and always auto-projects search scores.
     if matches!(&base.select, Select::Dynamic(_))
+        || matches!(&base.select, Select::Columns(cols) if cols.is_empty())
+        || matches!(&base.select, Select::Expr(pairs) if pairs.is_empty() || pairs.len() > 1)
         || (base.disable_scoring_autoprojection
             && (base.full_text_search.is_some() || matches!(query, AnyQuery::VectorQuery(_))))
     {
@@ -364,10 +368,6 @@ pub(crate) fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
                 || (vector_query.base.fast_search
                     && vector_query.use_index
                     && vector_query.distance_type.is_some())
-                // DirectoryNamespace treats empty projections as all columns and
-                // serializes Select::Expr into an unordered HashMap of aliases.
-                || matches!(&vector_query.base.select, Select::Columns(cols) if cols.is_empty())
-                || matches!(&vector_query.base.select, Select::Expr(pairs) if pairs.is_empty() || pairs.len() > 1)
                 || (!vector_query.query_vector.is_empty()
                     && vector_query
                         .query_vector
@@ -511,7 +511,7 @@ async fn execute_generic_query(
     query: &AnyQuery,
     options: QueryExecutionOptions,
 ) -> Result<DatasetRecordBatchStream> {
-    let plan = create_plan_canonical(table, query, options.clone()).await?;
+    let plan = create_plan_canonical(table, query, options.clone(), None).await?;
     let inner = execute_plan(plan, Default::default())?;
     let inner = MaxBatchLengthStream::new_boxed(inner, options.max_batch_length as usize);
     let inner = if let Some(timeout) = options.timeout {
@@ -582,7 +582,7 @@ pub async fn create_plan(
     options: QueryExecutionOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let query = query.canonicalized()?;
-    create_plan_canonical(table, query.as_ref(), options).await
+    create_plan_canonical(table, query.as_ref(), options, None).await
 }
 
 fn selects_top_level(selected: &[String], matches_column: impl Fn(&str) -> bool) -> bool {
@@ -666,6 +666,7 @@ async fn create_plan_canonical(
     table: &NativeTable,
     query: &AnyQuery,
     options: QueryExecutionOptions,
+    parent_dataset: Option<&Arc<lance::Dataset>>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     options.validate_scan_memory_bounds()?;
     validate_scan_in_order(query)?;
@@ -693,9 +694,10 @@ async fn create_plan_canonical(
         vq.validate_query_parallelism()?;
     }
 
-    let ds_ref = match &base.prepared_subquery {
-        Some(prepared) => prepared.dataset.clone(),
-        None => table.dataset.get().await?,
+    let ds_ref = match (parent_dataset, &base.prepared_subquery) {
+        (Some(dataset), _) => Arc::clone(dataset),
+        (None, Some(prepared)) => prepared.dataset.clone(),
+        (None, None) => table.dataset.get().await?,
     };
     if let Some(fts) = &query.base().full_text_search {
         tokenizer_models::prepare(&ds_ref, &fts.query).await?;
@@ -812,6 +814,8 @@ async fn create_plan_canonical(
             // requires primitive UInt8 queries rather than a fixed-size list.
             // Keep the prior plan shape for these cases so offsets are applied
             // per query and binary query vectors retain their primitive shape.
+            // All children must use the dataset already selected by this plan.
+            let parent_dataset = &ds_ref;
             let plan_futures = vq
                 .query_vector
                 .iter()
@@ -820,8 +824,13 @@ async fn create_plan_canonical(
                     let sub_query = vq.with_single_query_vector(query_vector);
                     let options_ref = options.clone();
                     async move {
-                        create_plan_canonical(table, &AnyQuery::VectorQuery(sub_query), options_ref)
-                            .await
+                        create_plan_canonical(
+                            table,
+                            &AnyQuery::VectorQuery(sub_query),
+                            options_ref,
+                            Some(parent_dataset),
+                        )
+                        .await
                     }
                 })
                 .collect::<Vec<_>>();
@@ -2733,9 +2742,9 @@ mod tests {
     #[tokio::test]
     async fn test_namespace_fts_preserves_match_query_options_with_or_operator() {
         use crate::connect_namespace;
+        use crate::connection::NamespaceClientPushdownOperation;
         use crate::index::Index;
         use crate::index::scalar::FtsIndexBuilder;
-        use crate::table::NamespaceClientPushdownOperation;
 
         // 1. Unit check: non-default MatchQuery options with Operator::Or must serialize
         //    as StructuredFtsQuery instead of degrading to StringFtsQuery.
@@ -3523,6 +3532,77 @@ mod tests {
             .map(|f| f.name().as_str())
             .collect();
         assert_eq!(actual_names, expected_names);
+
+        // Plain queries with empty or multi-alias Select::Expr projections also fall
+        // back locally so they match output_schema() instead of hitting DirectoryNamespace's
+        // empty-projection or unordered HashMap alias limitations.
+        let empty_plain = AnyQuery::Query(QueryRequest {
+            select: Select::columns(&[] as &[&str]),
+            limit: Some(2),
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&empty_plain));
+
+        let empty_expr_plain = AnyQuery::Query(QueryRequest {
+            select: Select::Expr(vec![]),
+            limit: Some(2),
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&empty_expr_plain));
+
+        let single_expr_plain = AnyQuery::Query(QueryRequest {
+            select: Select::expr_projection(&[("only_col", col("id"))]),
+            limit: Some(2),
+            ..Default::default()
+        });
+        assert!(!requires_local_namespace_execution(&single_expr_plain));
+
+        let plain_empty_query = push_tbl
+            .query()
+            .select(Select::columns(&[] as &[&str]))
+            .limit(2);
+        let plain_empty_expected = plain_empty_query.output_schema().await.unwrap();
+        let plain_empty_batches = plain_empty_query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            plain_empty_batches[0].schema_ref().fields().len(),
+            plain_empty_expected.fields().len()
+        );
+        assert!(plain_empty_batches[0].schema_ref().fields().is_empty());
+
+        let plain_expr_query = push_tbl
+            .query()
+            .select(Select::expr_projection(&[
+                ("z_col", col("id")),
+                ("a_col", col("id")),
+                ("m_col", col("id")),
+            ]))
+            .limit(2);
+        let plain_expr_expected = plain_expr_query.output_schema().await.unwrap();
+        let plain_expr_expected_names: Vec<&str> = plain_expr_expected
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        let plain_expr_batches = plain_expr_query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let plain_expr_actual_names: Vec<&str> = plain_expr_batches[0]
+            .schema_ref()
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(plain_expr_actual_names, plain_expr_expected_names);
 
         // fast_search metric mismatch preserves Embedded error diagnostic (#5169)
         emb_tbl
@@ -5853,6 +5933,91 @@ mod tests {
         let stats = two_frag_store.io_tracker().incremental_stats();
         assert_io_eq!(stats, read_iops, 0);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_vector_batch_offset_uses_selected_dataset() -> Result<()> {
+        use arrow_array::types::Int32Type;
+
+        let conn = crate::connect("memory://vector_batch_snapshot")
+            .execute()
+            .await?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                false,
+            ),
+        ]));
+        let batch = |ids: Vec<i32>, values: Vec<f32>| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(fixed_size_list_array(values, 2)),
+                ],
+            )
+        };
+        let table = conn
+            .create_table("vectors", batch(vec![10, 11], vec![0.0, 0.0, 10.0, 0.0])?)
+            .execute()
+            .await?;
+        let native = table.as_native().unwrap();
+        let selected_dataset = native.dataset.get().await?;
+
+        // Make the held snapshot visibly different from a fresh table read.
+        table
+            .add(batch(vec![12], vec![4.0, 0.0])?)
+            .execute()
+            .await?;
+
+        let query = AnyQuery::VectorQuery(VectorQueryRequest {
+            base: QueryRequest {
+                limit: Some(1),
+                offset: Some(1),
+                ..Default::default()
+            },
+            column: Some("vector".to_string()),
+            query_vector: vec![
+                Arc::new(Float32Array::from(vec![0.0, 0.0])),
+                Arc::new(Float32Array::from(vec![10.0, 0.0])),
+            ],
+            ..Default::default()
+        });
+        let query = query.canonicalized()?;
+        let rows = |plan: Arc<dyn ExecutionPlan>| async move {
+            let batches = execute_plan(plan, Default::default())?
+                .try_collect::<Vec<_>>()
+                .await?;
+            let mut pairs = Vec::new();
+            for batch in batches {
+                let indices = batch["query_index"].as_primitive::<Int32Type>().values();
+                let ids = batch["id"].as_primitive::<Int32Type>().values();
+                pairs.extend(indices.iter().copied().zip(ids.iter().copied()));
+            }
+            pairs.sort_unstable();
+            Ok::<_, Error>(pairs)
+        };
+
+        let pinned = create_plan_canonical(
+            native,
+            query.as_ref(),
+            QueryExecutionOptions::default(),
+            Some(&selected_dataset),
+        )
+        .await?;
+        assert_eq!(rows(pinned).await?, vec![(0, 11), (1, 10)]);
+
+        let latest = create_plan_canonical(
+            native,
+            query.as_ref(),
+            QueryExecutionOptions::default(),
+            None,
+        )
+        .await?;
+        assert_eq!(rows(latest).await?, vec![(0, 12), (1, 12)]);
         Ok(())
     }
 

@@ -145,8 +145,10 @@ impl Completer for LanceDBCompleter {
         // For \di commands, only complete index names (including qualified table.index)
         if trimmed.starts_with("\\di+ ") || trimmed.starts_with("\\di ") {
             let word_start = line[..pos]
-                .rfind(|c: char| c.is_whitespace())
-                .map(|i| i + 1)
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| c.is_whitespace())
+                .map(|(i, c)| i + c.len_utf8())
                 .unwrap_or(0);
             let partial = &line[word_start..pos];
             let partial_lower = partial.to_lowercase();
@@ -186,8 +188,10 @@ impl Completer for LanceDBCompleter {
 
         // Find the word being completed
         let word_start = line[..pos]
-            .rfind(|c: char| c.is_whitespace() || "(),;".contains(c))
-            .map(|i| i + 1)
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| c.is_whitespace() || "(),;".contains(c))
+            .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
 
         let partial = &line[word_start..pos];
@@ -314,9 +318,121 @@ async fn check_rest_reply(
 }
 
 fn connection_failure_message(endpoint: &str, protocol: &str, error: &anyhow::Error) -> String {
+    let what = match refusal(error) {
+        Some(Refusal::Authentication) => "authentication failed",
+        Some(Refusal::Permission) => "permission denied",
+        None => "connection failed",
+    };
     // Include the source chain: transport errors often hide the useful cause
     // (connection refused, DNS, TLS, etc.) behind a generic outer message.
-    format!("lancedb: connection failed: {endpoint} ({protocol}): {error:#}")
+    format!(
+        "lancedb: {what}: {endpoint} ({protocol}): {}",
+        error_chain_text(error)
+    )
+}
+
+/// The messages in an error's chain, joined with `: `. A cause whose text an
+/// earlier message already contains is left out: SDK errors often repeat
+/// their source, which printed the server's message twice.
+fn error_chain_text(error: &anyhow::Error) -> String {
+    let mut text = String::new();
+    for cause in error.chain() {
+        let part = cause.to_string();
+        if part.is_empty() || text.contains(&part) {
+            continue;
+        }
+        if !text.is_empty() {
+            text.push_str(": ");
+        }
+        text.push_str(&part);
+    }
+    collapse_repeated_segments(&text)
+}
+
+/// `a: b: b` as `a: b`. Transport errors sometimes repeat their cause
+/// inside one message, where the chain can't tell the copies apart.
+fn collapse_repeated_segments(text: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in text.split(": ") {
+        if segments.last() != Some(&segment) {
+            segments.push(segment);
+        }
+    }
+    segments.join(": ")
+}
+
+/// A server's refusal of the request, as opposed to a failure to reach it.
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    /// 401 or gRPC `UNAUTHENTICATED`: the credential was missing, wrong or expired.
+    Authentication,
+    /// 403 or gRPC `PERMISSION_DENIED`: the credential is valid but lacks a grant.
+    Permission,
+}
+
+/// gRPC status codes, fixed by the gRPC specification.
+const GRPC_PERMISSION_DENIED: i32 = 7;
+const GRPC_UNAUTHENTICATED: i32 = 16;
+
+fn refusal(error: &anyhow::Error) -> Option<Refusal> {
+    error.chain().find_map(|cause| {
+        let error = cause.downcast_ref::<lancedb::Error>()?;
+        if let lancedb::Error::Sql { grpc_code, .. } = error {
+            if *grpc_code == GRPC_UNAUTHENTICATED {
+                return Some(Refusal::Authentication);
+            }
+            if *grpc_code == GRPC_PERMISSION_DENIED {
+                return Some(Refusal::Permission);
+            }
+        }
+        match error.status_code()?.as_u16() {
+            401 => Some(Refusal::Authentication),
+            403 => Some(Refusal::Permission),
+            _ => None,
+        }
+    })
+}
+
+/// A likely cause for a Flight SQL transport error that names neither the
+/// URL nor the problem.
+fn sql_protocol_hint(text: &str, conn: &ResolvedConnection) -> Option<String> {
+    let url = &conn.sql_server_url;
+    let cause = if text.contains("InvalidContentType") || text.contains("corrupt message") {
+        format!(
+            "lancedb: {url} did not answer TLS; if the server serves plaintext, \
+             use grpc:// or http://, or leave out the scheme"
+        )
+    } else if text.contains("invalid compression flag")
+        || text.contains("h2 protocol error")
+        || text.contains("http2 error")
+    {
+        format!(
+            "lancedb: {url} did not answer Flight SQL; it may be the REST port. \
+             Flight SQL listens on port {DEFAULT_SQL_PORT} and REST on {DEFAULT_HTTP_PORT} by default"
+        )
+    } else {
+        return None;
+    };
+    Some(format!("{cause}\n{}", conn.url_source_hint("sql")))
+}
+
+/// `error` reworded for the user: a refused credential says so and names
+/// where the credential came from, a permission denial says so, and a
+/// Flight SQL transport error gets its likely cause. Other errors are
+/// returned unchanged.
+pub(crate) fn explain_error(error: anyhow::Error, conn: &ResolvedConnection) -> anyhow::Error {
+    let text = error_chain_text(&error);
+    match refusal(&error) {
+        Some(Refusal::Authentication) => anyhow!(
+            "authentication failed: {text}\nlancedb: the server rejected {}",
+            conn.credential_source
+        ),
+        Some(Refusal::Permission) => anyhow!("permission denied: {text}"),
+        None => match sql_protocol_hint(&text, conn) {
+            Some(hint) => anyhow!("{text}\n{hint}"),
+            None => error,
+        },
+    }
 }
 
 // Helper function to run async operations with Ctrl+C cancellation
@@ -815,11 +931,24 @@ where
             .map_err(|e| anyhow!("Failed to connect to LanceDB: {}", e))?;
 
         if let Some(error) = &sql_err {
-            let message = format!(
-                "{}\n{}",
-                connection_failure_message(&flight_server, "sql", error),
-                conn.url_source_hint("sql")
-            );
+            let message = match sql_protocol_hint(&error_chain_text(error), conn) {
+                Some(hint) => format!(
+                    "{}\n{hint}",
+                    connection_failure_message(&flight_server, "sql", error)
+                ),
+                None => format!(
+                    "{}\n{}",
+                    connection_failure_message(&flight_server, "sql", error),
+                    conn.url_source_hint("sql")
+                ),
+            };
+            let message = match refusal(error) {
+                Some(Refusal::Authentication) => format!(
+                    "{message}\nlancedb: the server rejected {}",
+                    conn.credential_source
+                ),
+                _ => message,
+            };
             // With SQL down, verify that the CLI can still serve metadata commands.
             check_rest_reply(&connection, conn.connect_timeout)
                 .await
@@ -944,7 +1073,7 @@ where
                     if !in_multiline && trimmed.starts_with('\\') {
                         match run_with_cancellation(self.handle_metacommand(trimmed)).await {
                             Err(e) => {
-                                eprintln!("ERROR: {}", e);
+                                eprintln!("ERROR: {}", self.explain(e));
                                 continue;
                             }
                             Ok(None) => {
@@ -1009,7 +1138,7 @@ where
                             Ok(Some(())) => {}
                             Ok(None) => {}
                             Err(e) => {
-                                eprintln!("ERROR: {}", e);
+                                eprintln!("ERROR: {}", self.explain(e));
                             }
                         }
 
@@ -1129,6 +1258,14 @@ where
             }
         }
         Ok(())
+    }
+
+    /// An error as the shell reports it, through [`explain_error`].
+    fn explain(&self, error: anyhow::Error) -> anyhow::Error {
+        match &self.connection_info {
+            Some(conn) => explain_error(error, conn),
+            None => error,
+        }
     }
 
     async fn handle_metacommand(&mut self, command: &str) -> Result<MetaCommandResult> {
@@ -1299,7 +1436,7 @@ where
                 Box::pin(self.execute_query(&command)).await
             };
             if let Err(e) = result {
-                eprintln!("ERROR: {}", e);
+                eprintln!("ERROR: {}", self.explain(e));
             }
             let _ = io::stdout().flush();
 
@@ -1983,6 +2120,98 @@ mod tests {
         assert_eq!(tables.unwrap(), ["apple", "zebra"]);
     }
 
+    fn resolved(
+        args: crate::server_config::ConnectionArgs,
+    ) -> crate::server_config::ResolvedConnection {
+        args.resolve_with_config(&crate::server_config::Config::default(), None)
+            .unwrap()
+    }
+
+    fn sql_error(grpc_code: i32, message: &str) -> anyhow::Error {
+        lancedb::Error::Sql {
+            message: message.to_string(),
+            request_id: "r1".to_string(),
+            grpc_code,
+            metadata: Default::default(),
+        }
+        .into()
+    }
+
+    #[test]
+    fn a_refused_credential_names_its_source() {
+        let conn = resolved(crate::server_config::ConnectionArgs {
+            sql_server_url: Some("127.0.0.1:18411".into()),
+            api_key: Some("wrong".into()),
+            ..Default::default()
+        });
+        let message = super::explain_error(
+            sql_error(super::GRPC_UNAUTHENTICATED, "Invalid credentials"),
+            &conn,
+        )
+        .to_string();
+        assert!(message.starts_with("authentication failed: "), "{message}");
+        assert!(
+            message.contains("rejected the API key from --api-key"),
+            "{message}"
+        );
+        assert_eq!(
+            message.matches("Invalid credentials").count(),
+            1,
+            "{message}"
+        );
+
+        let message = super::explain_error(
+            sql_error(
+                super::GRPC_PERMISSION_DENIED,
+                "USAGE on DATABASE lab is required",
+            ),
+            &conn,
+        )
+        .to_string();
+        assert!(message.starts_with("permission denied: "), "{message}");
+        assert!(!message.contains("--api-key"), "{message}");
+
+        let other = super::explain_error(anyhow::anyhow!("table not found"), &conn);
+        assert_eq!(other.to_string(), "table not found");
+    }
+
+    #[test]
+    fn sql_transport_errors_get_a_likely_cause() {
+        let conn = resolved(crate::server_config::ConnectionArgs {
+            sql_server_url: Some("grpcs://127.0.0.1:18411".into()),
+            ..Default::default()
+        });
+        for (error, cause) in [
+            (
+                "transport error: received corrupt message of type InvalidContentType",
+                "did not answer TLS",
+            ),
+            (
+                "protocol error: received message with invalid compression flag: 123",
+                "it may be the REST port",
+            ),
+            ("h2 protocol error: http2 error", "it may be the REST port"),
+        ] {
+            let message = super::explain_error(anyhow::anyhow!(error), &conn).to_string();
+            assert!(message.contains(cause), "{error}: {message}");
+            assert!(message.contains("grpcs://127.0.0.1:18411"), "{message}");
+            assert!(message.contains("set by --sql-server-url"), "{message}");
+        }
+    }
+
+    #[test]
+    fn repeated_causes_print_once() {
+        let error = anyhow::anyhow!("corrupt message").context("transport error: corrupt message");
+        assert_eq!(
+            super::error_chain_text(&error),
+            "transport error: corrupt message"
+        );
+        assert_eq!(
+            super::collapse_repeated_segments("SQL error: transport error: x: x"),
+            "SQL error: transport error: x"
+        );
+    }
+
     #[tokio::test]
     async fn http_connection_failure_preserves_status() {
         for status in [
@@ -2010,6 +2239,12 @@ mod tests {
                 .unwrap_err();
             server.abort();
             let message = super::connection_failure_message(&endpoint, "http", &error.into());
+            let label = if status == axum::http::StatusCode::UNAUTHORIZED {
+                "lancedb: authentication failed: "
+            } else {
+                "lancedb: permission denied: "
+            };
+            assert!(message.starts_with(label), "{message}");
             assert!(message.contains(status.as_str()), "{message}");
             assert!(message.contains(&format!("{endpoint} (http)")), "{message}");
             assert!(!message.contains("connection refused"), "{message}");
@@ -2319,5 +2554,25 @@ mod watch_tests {
         ] {
             assert!(parse_watch_args(bad).is_err(), "{bad:?} should be rejected");
         }
+    }
+
+    #[test]
+    fn completer_handles_multibyte_utf8_whitespace() {
+        let mut completer = LanceDBCompleter::new();
+        completer.update_index_names(vec!["idx_vec".to_string()], vec!["t.idx_vec".to_string()]);
+        let history = rustyline::history::DefaultHistory::new();
+        let ctx = rustyline::Context::new(&history);
+
+        // Non-breaking space (U+00A0, 2 bytes) before SQL keyword fragment
+        let sql_line = "SELECT\u{00a0}fr";
+        let (start, pairs) = completer.complete(sql_line, sql_line.len(), &ctx).unwrap();
+        assert_eq!(&sql_line[start..], "fr");
+        assert!(pairs.iter().any(|p| p.replacement == "FROM"));
+
+        // Ideographic space (U+3000, 3 bytes) before \di index fragment
+        let di_line = "\\di \u{3000}idx";
+        let (start, pairs) = completer.complete(di_line, di_line.len(), &ctx).unwrap();
+        assert_eq!(&di_line[start..], "idx");
+        assert!(pairs.iter().any(|p| p.replacement == "idx_vec"));
     }
 }

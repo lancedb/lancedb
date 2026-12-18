@@ -230,7 +230,8 @@ export function isBlobDescriptorField(field: Field): boolean {
 }
 
 /**
- * A lazy handle to blob bytes. Create one with {@link Table.fetchBlobFiles}.
+ * A lazy handle to blob bytes. Create one with {@link Table.fetchBlobFiles} or
+ * {@link Table.takeBlobFiles}.
  *
  * @hideconstructor
  */

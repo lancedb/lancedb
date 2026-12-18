@@ -1596,6 +1596,80 @@ def test_rank_gives_tied_scores_the_same_rank():
     assert ranked["_score"].to_pylist() == [2.5, 1.0, 2.5, 4.0]
 
 
+def _reference_rank(results: pa.Table, column: str, ascending: bool = True):
+    """The argsort plus unique implementation that `_rank` replaced."""
+    if len(results) == 0:
+        return results
+    values = results.column(column)
+    scores = values.drop_null().to_numpy() if values.null_count else values.to_numpy()
+    sort_indices = np.argsort(scores)
+    if not ascending:
+        sort_indices = sort_indices[::-1]
+    ranks = np.empty(len(scores))
+    ranks[sort_indices] = np.arange(len(scores)) + 1
+    _, groups, counts = np.unique(scores, return_inverse=True, return_counts=True)
+    ranks = (np.bincount(groups, weights=ranks) / counts)[groups]
+    ranked = pa.array(ranks, type=pa.float32())
+    if values.null_count:
+        ranked = pc.replace_with_mask(
+            pa.nulls(len(values), pa.float32()),
+            values.is_valid().combine_chunks(),
+            ranked,
+        )
+    return results.set_column(results.column_names.index(column), column, ranked)
+
+
+def _rank_parity_inputs():
+    rng = np.random.default_rng(7)
+    nan = float("nan")
+    yield "unique", pa.array([0.3, 0.1, 0.9, 0.5], pa.float32())
+    yield "single", pa.array([0.4], pa.float32())
+    yield "tied", pa.array([0.5, 0.9, 0.5, 0.1, 0.5, 0.9], pa.float32())
+    yield "all_equal", pa.array([1.0] * 5, pa.float32())
+    yield "nulls", pa.array([None, 2.0, 1.0, None, 2.0], pa.float32())
+    yield "all_null", pa.nulls(3, pa.float32())
+    yield "nan", pa.array([0.2, nan, 0.1, nan, 0.2], pa.float32())
+    yield "nan_and_null", pa.array([nan, None, 0.5, nan, 0.5], pa.float32())
+    yield "negative_zero", pa.array([0.0, -0.0, 1.0, -1.0], pa.float32())
+    yield "float64", pa.array([0.25, 0.75, 0.25, 0.5], pa.float64())
+    yield "chunked", pa.chunked_array([[None, 2.0], [1.0, None, 2.0]], pa.float32())
+    yield "random_unique", pa.array(rng.random(500), pa.float32())
+    yield "random_ties", pa.array(np.round(rng.random(500), 1), pa.float32())
+    # Many ties across a large input.
+    yield "large", pa.array(rng.integers(0, 3, 20_000).astype(np.float32))
+
+
+@pytest.mark.parametrize("ascending", [True, False])
+@pytest.mark.parametrize(
+    "values", [pytest.param(v, id=name) for name, v in _rank_parity_inputs()]
+)
+def test_rank_matches_reference_implementation(values, ascending):
+    table = pa.table({"_score": values})
+    ranked = LanceHybridQueryBuilder._rank(table, "_score", ascending=ascending)
+    expected = _reference_rank(table, "_score", ascending=ascending)
+    assert ranked["_score"].type == pa.float32()
+    assert ranked["_score"].to_pylist() == expected["_score"].to_pylist()
+
+
+@pytest.mark.parametrize("ascending", [True, False])
+def test_rank_leaves_empty_results_untouched(ascending):
+    table = pa.table({"_score": pa.array([], pa.float32())})
+    ranked = LanceHybridQueryBuilder._rank(table, "_score", ascending=ascending)
+    assert ranked is table
+
+
+@pytest.mark.parametrize("ascending", [True, False])
+def test_rank_sorts_scores_once(ascending):
+    table = pa.table({"_score": pa.array([0.5, 0.9, 0.5, 0.1], pa.float32())})
+    with (
+        mock.patch.object(np, "argsort", wraps=np.argsort) as argsort,
+        mock.patch.object(np, "unique", wraps=np.unique) as unique,
+    ):
+        LanceHybridQueryBuilder._rank(table, "_score", ascending=ascending)
+    assert argsort.call_count == 0
+    assert unique.call_count == 1
+
+
 def test_hybrid_query_rejects_query_with_vector(sync_table: Table):
     # Pins the full message: the space between "hybrid search." and "But" is
     # load-bearing (see the _validate_query literal concatenation).

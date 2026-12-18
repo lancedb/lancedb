@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 
 use lancedb::ipc::{ipc_file_to_batches, ipc_file_to_schema};
 use lancedb::table::OptimizeOptions as IndexOptimizeOptions;
@@ -14,6 +14,7 @@ use lancedb::table::{
     FunctionRefreshPlanningConfig as LanceFunctionRefreshPlanningConfig,
     FunctionRefreshPodResources as LanceFunctionRefreshPodResources, NewColumnTransform, Ref,
     StagedWrite as LanceDbStagedWrite, Table as LanceDbTable, TableDelta as LanceDbTableDelta,
+    Transaction as LanceDbTransaction,
 };
 use napi::Env;
 use napi::bindgen_prelude::*;
@@ -31,6 +32,17 @@ use crate::job::JobFailureInfo;
 use crate::merge::NativeMergeInsertBuilder;
 use crate::query::{Query, TakeQuery, VectorQuery};
 use crate::util::schema_to_buffer;
+
+fn parse_offsets(offsets: Vec<i64>) -> napi::Result<Vec<u64>> {
+    offsets
+        .into_iter()
+        .map(|o| {
+            u64::try_from(o).map_err(|e| {
+                napi::Error::from_reason(format!("Failed to convert offset to u64: {}", e))
+            })
+        })
+        .collect()
+}
 
 /// Settings for durable data-cache prewarm submission.
 #[napi(object)]
@@ -180,6 +192,30 @@ pub struct TableDeltaTransaction {
     pub operation: String,
     pub tag: Option<String>,
     pub transaction_properties: Option<HashMap<String, String>>,
+}
+
+impl From<LanceDbTransaction> for TableDeltaTransaction {
+    fn from(transaction: LanceDbTransaction) -> Self {
+        Self {
+            read_version: BigInt::from(transaction.read_version),
+            uuid: transaction.uuid,
+            operation: transaction.operation.name().to_string(),
+            tag: transaction.tag,
+            transaction_properties: transaction
+                .transaction_properties
+                .as_ref()
+                .map(|properties| (**properties).clone()),
+        }
+    }
+}
+
+/// The transaction behind one table version.
+#[napi(object)]
+pub struct VersionTransaction {
+    pub version: i64,
+    /// The commit time in microseconds, as `list_versions` reports it.
+    pub timestamp: i64,
+    pub transaction: Option<TableDeltaTransaction>,
 }
 
 fn parse_add_mode(mode: &str) -> napi::Result<AddDataMode> {
@@ -377,6 +413,7 @@ impl Table {
         Ok(res.into())
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[napi(catch_unwind)]
     pub async fn create_index(
         &self,
@@ -386,6 +423,7 @@ impl Table {
         wait_timeout_s: Option<i64>,
         name: Option<String>,
         train: Option<bool>,
+        exist_ok: Option<bool>,
     ) -> napi::Result<()> {
         let lancedb_index = if let Some(index) = index {
             index.consume()?
@@ -410,9 +448,13 @@ impl Table {
         if let Some(train) = train {
             builder = builder.train(train);
         }
+        if let Some(exist_ok) = exist_ok {
+            builder = builder.exist_ok(exist_ok);
+        }
         builder.execute().await.default_error()
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[napi(catch_unwind)]
     pub async fn create_index_async(
         &self,
@@ -422,6 +464,7 @@ impl Table {
         wait_timeout_s: Option<i64>,
         name: Option<String>,
         train: Option<bool>,
+        exist_ok: Option<bool>,
     ) -> napi::Result<crate::job::Job> {
         let lancedb_index = if let Some(index) = index {
             index.consume()?
@@ -445,6 +488,9 @@ impl Table {
         }
         if let Some(train) = train {
             builder = builder.train(train);
+        }
+        if let Some(exist_ok) = exist_ok {
+            builder = builder.exist_ok(exist_ok);
         }
         let job = builder.execute_async().await.default_error()?;
         Ok(crate::job::Job::new(job))
@@ -602,19 +648,7 @@ impl Table {
     #[napi(catch_unwind)]
     pub fn take_offsets(&self, offsets: Vec<i64>) -> napi::Result<TakeQuery> {
         Ok(TakeQuery::new(
-            self.inner_ref()?.take_offsets(
-                offsets
-                    .into_iter()
-                    .map(|o| {
-                        u64::try_from(o).map_err(|e| {
-                            napi::Error::from_reason(format!(
-                                "Failed to convert offset to u64: {}",
-                                e
-                            ))
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?,
-            ),
+            self.inner_ref()?.take_offsets(parse_offsets(offsets)?),
         ))
     }
 
@@ -741,6 +775,28 @@ impl Table {
         spawn_abortable(env, signal, async move {
             let files = table
                 .fetch_blob_files(column.as_str(), &row_ids)
+                .await
+                .default_error()?;
+            Ok(files
+                .into_iter()
+                .map(|file| file.map(BlobFile::new))
+                .collect())
+        })
+    }
+
+    #[napi(catch_unwind)]
+    pub fn take_blob_files<'env>(
+        &self,
+        env: &'env Env,
+        column: String,
+        offsets: Vec<i64>,
+        signal: Option<AbortSignal>,
+    ) -> napi::Result<PromiseRaw<'env, Vec<Option<BlobFile>>>> {
+        let offsets = parse_offsets(offsets)?;
+        let table = self.inner_ref()?.clone();
+        spawn_abortable(env, signal, async move {
+            let files = table
+                .take_blob_files(column.as_str(), &offsets)
                 .await
                 .default_error()?;
             Ok(files
@@ -1225,6 +1281,25 @@ impl Table {
             .default_error()
     }
 
+    /// Check out the table as of a JavaScript `Date`, given in milliseconds.
+    #[napi(catch_unwind)]
+    pub async fn checkout_as_of(&self, timestamp_ms: i64) -> napi::Result<()> {
+        // Version timestamps are finer than milliseconds and a `Date` drops the
+        // rest, so include the whole millisecond. Without this, a version's own
+        // reported timestamp would select the version before it.
+        let cutoff = DateTime::from_timestamp_millis(timestamp_ms)
+            .and_then(|start| start.checked_add_signed(TimeDelta::nanoseconds(999_999)))
+            .ok_or_else(|| {
+                napi::Error::from_reason(format!(
+                    "checkout timestamp is out of range: {timestamp_ms}"
+                ))
+            })?;
+        self.inner_ref()?
+            .checkout_as_of(cutoff)
+            .await
+            .default_error()
+    }
+
     #[napi(catch_unwind)]
     pub async fn checkout_tag(&self, tag: String) -> napi::Result<()> {
         self.inner_ref()?
@@ -1249,6 +1324,27 @@ impl Table {
         let to = to_version.map(DeltaRef::into_delta_ref).transpose()?;
         let delta = self.inner_ref()?.delta(from, to).await.default_error()?;
         Ok(TableDelta::new(delta))
+    }
+
+    /// Read the transaction that produced one persisted version.
+    #[napi(catch_unwind)]
+    pub async fn version_transaction(&self, version: BigInt) -> napi::Result<VersionTransaction> {
+        let (negative, version, lossless) = version.get_u64();
+        if negative || !lossless {
+            return Err(napi::Error::from_reason(
+                "version must be a non-negative lossless u64",
+            ));
+        }
+        let record = self
+            .inner_ref()?
+            .version_transaction(version)
+            .await
+            .default_error()?;
+        Ok(VersionTransaction {
+            version: record.version as i64,
+            timestamp: record.timestamp.timestamp_micros(),
+            transaction: record.transaction.map(TableDeltaTransaction::from),
+        })
     }
 
     #[napi(catch_unwind)]
@@ -3075,16 +3171,7 @@ impl TableDelta {
         let transactions = self.inner.list_transactions().await.default_error()?;
         Ok(transactions
             .into_iter()
-            .map(|transaction| TableDeltaTransaction {
-                read_version: BigInt::from(transaction.read_version),
-                uuid: transaction.uuid,
-                operation: transaction.operation.name().to_string(),
-                tag: transaction.tag,
-                transaction_properties: transaction
-                    .transaction_properties
-                    .as_ref()
-                    .map(|properties| (**properties).clone()),
-            })
+            .map(TableDeltaTransaction::from)
             .collect())
     }
 }

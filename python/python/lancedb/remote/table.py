@@ -1195,6 +1195,11 @@ class RemoteTable(Table):
             )
         )
 
+    def refresh_columns(self, columns: Sequence[str]) -> Job[None]:
+        if isinstance(columns, (str, bytes, bytearray)):
+            raise TypeError("columns must be a sequence of column names")
+        return Job(LOOP.run(self._table.refresh_columns(list(columns))))
+
     def refresh_column(
         self,
         column: str,

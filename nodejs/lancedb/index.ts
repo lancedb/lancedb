@@ -205,6 +205,7 @@ export {
   TableDelta,
   TableDeltaReader,
   TableDeltaTransaction,
+  VersionTransaction,
   DeltaVersion,
   FunctionColumnAutoRefreshStatus,
   FunctionColumnLastRefreshJob,
