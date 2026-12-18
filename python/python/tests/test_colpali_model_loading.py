@@ -107,3 +107,49 @@ def test_colpali_forwards_offload_folder(model_loading):
         model_class.from_pretrained.call_args.kwargs["offload_folder"]
         == "/tmp/colpali-offload"
     )
+
+
+@pytest.mark.parametrize("count", [0, 2])
+@pytest.mark.parametrize(
+    "method",
+    [
+        "compute_source_embeddings",
+        "compute_source_embeddings_with_retry",
+        "compute_query_embeddings",
+    ],
+)
+def test_colpali_rejects_incorrect_embedding_count(monkeypatch, method, count):
+    from lancedb.embeddings.colpali import ColPaliEmbeddings
+
+    provider = ColPaliEmbeddings.model_construct(max_retries=0)
+    monkeypatch.setattr(
+        ColPaliEmbeddings,
+        "generate_image_embeddings",
+        lambda self, images: [[[1.0]]] * count,
+    )
+    monkeypatch.setattr(
+        ColPaliEmbeddings,
+        "generate_text_embeddings",
+        lambda self, texts: [[[1.0]]] * count,
+    )
+    inputs = "hello" if method == "compute_query_embeddings" else [None, b"image", None]
+    with pytest.raises(ValueError, match=f"returned {count} embeddings for 1 inputs"):
+        getattr(provider, method)(inputs)
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_source_embeddings_with_retry"]
+)
+def test_colpali_does_not_encode_null_only_batches(monkeypatch, method):
+    from lancedb.embeddings.colpali import ColPaliEmbeddings
+
+    provider = ColPaliEmbeddings.model_construct(max_retries=0)
+
+    def unexpected_encode(self, images):
+        pytest.fail("no image should be encoded")
+
+    monkeypatch.setattr(
+        ColPaliEmbeddings, "generate_image_embeddings", unexpected_encode
+    )
+    assert getattr(provider, method)([None, None]) == [None, None]
+    assert getattr(provider, method)([]) == []
