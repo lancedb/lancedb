@@ -2372,6 +2372,50 @@ Retrieve the version of the table
 
 ***
 
+### versionTransaction()
+
+```ts
+versionTransaction(version): Promise<VersionTransaction>
+```
+
+Read the transaction that produced one version on the current branch.
+
+Only that version is read. Unlike [Table.delta](Table.md#delta), no earlier version
+has to exist, so this works for version 1 and after cleanup has removed
+the versions before `version`. The lookup does not depend on, or change,
+the checked-out version.
+
+LanceDB Enterprise tables reject this operation.
+
+#### Parameters
+
+* **version**: `number` \| `bigint`
+    The version to read, starting at 1. A
+    `bigint` is also accepted, to interoperate with [TableDelta](TableDelta.md) and
+    [TableDeltaTransaction.readVersion](../interfaces/TableDeltaTransaction.md#readversion). The result reports `version` as
+    a `number`, like [Table.version](Table.md#version), so it is not exact above
+    `Number.MAX_SAFE_INTEGER`.
+
+#### Returns
+
+`Promise`&lt;[`VersionTransaction`](../interfaces/VersionTransaction.md)&gt;
+
+#### Throws
+
+If `version` is not a valid integer input (a fraction, a negative
+value, an unsafe `number`, or a `bigint` too large for a u64), if it is 0 or
+does not exist on the current branch (including versions removed by
+cleanup), or if this is a LanceDB Enterprise table.
+
+#### Example
+
+```ts
+const record = await table.versionTransaction(await table.version());
+console.log(record.timestamp, record.transaction?.operation);
+```
+
+***
+
 ### waitForIndex()
 
 ```ts

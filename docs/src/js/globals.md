@@ -236,6 +236,7 @@
 - [UpdateResult](interfaces/UpdateResult.md)
 - [UpgradeColumnOptions](interfaces/UpgradeColumnOptions.md)
 - [Version](interfaces/Version.md)
+- [VersionTransaction](interfaces/VersionTransaction.md)
 - [ViewDescription](interfaces/ViewDescription.md)
 - [WriteExecutionOptions](interfaces/WriteExecutionOptions.md)
 - [WriteProgress](interfaces/WriteProgress.md)
