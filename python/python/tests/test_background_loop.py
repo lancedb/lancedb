@@ -245,3 +245,30 @@ def test_forked_child_starts_background_loop_lazily():
         timeout=40,
     )
     _assert_subprocess_ok(result)
+
+
+def test_failed_run_does_not_pin_caller_frames():
+    import gc
+    import weakref
+
+    from lancedb.background_loop import LOOP
+
+    class Payload:
+        pass
+
+    async def stop():
+        raise StopAsyncIteration
+
+    def caller():
+        payload = Payload()
+        try:
+            LOOP.run(stop())
+        except StopAsyncIteration:
+            pass
+        return weakref.ref(payload)
+
+    gc.disable()
+    try:
+        assert caller()() is None
+    finally:
+        gc.enable()

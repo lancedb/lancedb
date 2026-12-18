@@ -48,7 +48,7 @@ def _sdk_batches_embed(client) -> bool:
     )
 
 
-@register("cohere")
+@register("cohere", safe_to_restore=True)
 class CohereEmbeddingFunction(TextEmbeddingFunction):
     """
     An embedding function for Cohere text models, including Cohere Embed v4
@@ -97,6 +97,13 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
         To restore a table in a new process, set the variable again and trust
         the endpoint with
         [allow_endpoint][lancedb.embeddings.EmbeddingFunctionRegistry.allow_endpoint].
+
+    batch_size : int, optional
+        The most texts sent in one request. Cohere accepts at most 96, which is
+        also the default.
+
+    max_concurrency : int, default 1
+        The number of requests sent at the same time.
 
     Notes
     -----
@@ -265,10 +272,15 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
 
         embeddings = []
         for i in range(0, len(texts), batch_size):
-            rs = client.embed(
-                texts=texts[i : i + batch_size], model=self.name, **kwargs
-            )
-            embeddings.extend(rs.embeddings)
+            batch = texts[i : i + batch_size]
+            rs = client.embed(texts=batch, model=self.name, **kwargs)
+            # A wrong count would silently shift vectors onto the wrong rows.
+            vectors = getattr(rs, "embeddings", None)
+            if not isinstance(vectors, list) or len(vectors) != len(batch):
+                raise ValueError(
+                    "Cohere API v1 returned an unexpected number of vectors"
+                )
+            embeddings.extend(vectors)
 
         return embeddings
 
@@ -311,9 +323,15 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
             request = retry_with_exponential_backoff(
                 request, max_retries=max_retries, do_not_retry=_is_redirect_error
             )
-        embeddings = []
-        for start in range(0, len(texts), _COHERE_V2_MAX_TEXTS):
-            batch = list(texts[start : start + _COHERE_V2_MAX_TEXTS])
+        # Honor a smaller batch_size, never above the API limit per request.
+        batch_size = min(self.batch_size or _COHERE_V2_MAX_TEXTS, _COHERE_V2_MAX_TEXTS)
+        bounds = [
+            (start, min(start + batch_size, len(texts)))
+            for start in range(0, len(texts), batch_size)
+        ]
+
+        def embed_slice(start: int, stop: int) -> List[List[float]]:
+            batch = list(texts[start:stop])
             response = request(
                 texts=batch,
                 model=self.name,
@@ -332,8 +350,9 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
                     f"Cohere API v2 returned a vector with an unexpected dimension "
                     f"(expected {self.ndims()})"
                 )
-            embeddings.extend(vectors)
-        return embeddings
+            return vectors
+
+        return self._run_slices(bounds, embed_slice)
 
     @cached_property
     def _v2_client(self):

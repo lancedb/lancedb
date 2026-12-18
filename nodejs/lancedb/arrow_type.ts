@@ -13,6 +13,18 @@ import {
   Uint32,
 } from "apache-arrow";
 
+const TYPED_ARRAY_PROTOTYPE: object = Object.getPrototypeOf(
+  Int8Array.prototype,
+);
+const TYPED_ARRAY_TAG = Object.getOwnPropertyDescriptor(
+  TYPED_ARRAY_PROTOTYPE,
+  Symbol.toStringTag,
+)!.get!;
+const TYPED_ARRAY_LENGTH = Object.getOwnPropertyDescriptor(
+  TYPED_ARRAY_PROTOTYPE,
+  "length",
+)!.get!;
+
 /** Arrow 15–20 do not expose the LargeList predicate. */
 export function isLargeList(type: DataType): boolean {
   return (
@@ -22,6 +34,29 @@ export function isLargeList(type: DataType): boolean {
   );
 }
 
+function elementTypeForTag(tag: string): DataType | undefined {
+  switch (tag) {
+    case "Float32Array":
+      return new Float32();
+    case "Float64Array":
+      return new Float64();
+    case "Uint8Array":
+      return new Uint8();
+    case "Uint16Array":
+      return new Uint16();
+    case "Uint32Array":
+      return new Uint32();
+    case "Int8Array":
+      return new Int8();
+    case "Int16Array":
+      return new Int16();
+    case "Int32Array":
+      return new Int32();
+    default:
+      return undefined;
+  }
+}
+
 /**
  * Map a JS TypedArray instance to the corresponding Arrow element type and
  * length. Returns undefined when the view is not a supported TypedArray.
@@ -29,21 +64,19 @@ export function isLargeList(type: DataType): boolean {
 export function typedArrayToArrowType(
   value: ArrayBufferView,
 ): { elementType: DataType; length: number } | undefined {
-  if (value instanceof Float32Array)
-    return { elementType: new Float32(), length: value.length };
-  if (value instanceof Float64Array)
-    return { elementType: new Float64(), length: value.length };
-  if (value instanceof Uint8Array)
-    return { elementType: new Uint8(), length: value.length };
-  if (value instanceof Uint16Array)
-    return { elementType: new Uint16(), length: value.length };
-  if (value instanceof Uint32Array)
-    return { elementType: new Uint32(), length: value.length };
-  if (value instanceof Int8Array)
-    return { elementType: new Int8(), length: value.length };
-  if (value instanceof Int16Array)
-    return { elementType: new Int16(), length: value.length };
-  if (value instanceof Int32Array)
-    return { elementType: new Int32(), length: value.length };
-  return undefined;
+  if (!ArrayBuffer.isView(value) || Buffer.isBuffer(value)) {
+    return undefined;
+  }
+  const tag = TYPED_ARRAY_TAG.call(value) as string | undefined;
+  if (tag === undefined) {
+    return undefined;
+  }
+  const elementType = elementTypeForTag(tag);
+  if (elementType === undefined) {
+    return undefined;
+  }
+  return {
+    elementType,
+    length: TYPED_ARRAY_LENGTH.call(value) as number,
+  };
 }

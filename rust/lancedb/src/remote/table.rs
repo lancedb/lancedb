@@ -292,8 +292,14 @@ impl FreshnessHeaders {
         if let Some(v) = self.min_version {
             request = request.header(MIN_VERSION_HEADER, v.to_string());
         }
-        if let Some(ts) = self.min_timestamp {
-            let dt: chrono::DateTime<chrono::Utc> = ts.into();
+        // SystemTime can be pre-epoch or exceed Chrono's range. Omit an unrepresentable floor.
+        if let Some(dt) = self
+            .min_timestamp
+            .and_then(|ts| ts.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .and_then(|d| {
+                chrono::DateTime::from_timestamp(d.as_secs().try_into().ok()?, d.subsec_nanos())
+            })
+        {
             request = request.header(MIN_TIMESTAMP_HEADER, dt.to_rfc3339());
         }
         if let Some(v) = self.min_read_version {
@@ -383,6 +389,7 @@ struct FreshnessJob<S: HttpSend> {
 enum TrackedJobResult {
     None,
     RefreshColumn,
+    RefreshColumns,
 }
 
 #[async_trait]
@@ -493,6 +500,10 @@ impl<S: HttpSend> FreshnessJob<S> {
                                 })
                         })
                 }),
+                TrackedJobResult::RefreshColumns => result
+                    .value()
+                    .and_then(|value| value.get("published_version"))
+                    .and_then(serde_json::Value::as_u64),
             }
             .filter(|version| *version != 0);
             if let Some(version) = result_version {
@@ -621,7 +632,7 @@ fn compute_min_timestamp(
     let interval_based = match interval {
         None => None,
         Some(d) if d.is_zero() => Some(now),
-        Some(d) => Some(now.checked_sub(d).unwrap_or(now)),
+        Some(d) => now.checked_sub(d).filter(|t| *t >= SystemTime::UNIX_EPOCH),
     };
     match (interval_based, state.checkout_baseline) {
         (None, None) => None,
@@ -1048,14 +1059,29 @@ impl<S: HttpSend> RemoteTable<S> {
     async fn submit_refresh(
         &self,
         operation: &str,
-        mut body: serde_json::Value,
+        body: serde_json::Value,
     ) -> Result<Job<crate::function::RefreshColumnResult>> {
+        let handle = self
+            .submit_refresh_handle(operation, body, TrackedJobResult::RefreshColumn)
+            .await?;
+        Ok(Job::new_typed(Box::new(handle)))
+    }
+
+    async fn submit_refresh_handle(
+        &self,
+        operation: &str,
+        mut body: serde_json::Value,
+        tracked_result: TrackedJobResult,
+    ) -> Result<FreshnessJob<S>> {
         self.apply_branch_body(&mut body);
         let request = self
             .client
             .post(&format!("/v1/table/{}/{operation}", self.identifier))
             .json(&body);
-        let (request_id, response) = self.send(request, true).await?;
+        // A lost batch submission response can hide an accepted job. Sending
+        // the request again could create another job after the first finishes.
+        let retry = !matches!(tracked_result, TrackedJobResult::RefreshColumns);
+        let (request_id, response) = self.send(request, retry).await?;
         // Preserve dependency errors: a deleted bound Function also returns 404.
         let response = self
             .client
@@ -1075,14 +1101,14 @@ impl<S: HttpSend> RemoteTable<S> {
                 status_code: None,
             })?;
 
-        Ok(Job::new_typed(Box::new(FreshnessJob {
+        Ok(FreshnessJob {
             inner: RemoteJob::new(self.client.clone(), response.job_id)
                 .with_function_refresh_wait(),
             freshness: self.freshness.clone(),
             version: self.version.clone(),
-            tracked_result: TrackedJobResult::RefreshColumn,
+            tracked_result,
             freshness_request: self.snapshot_freshness_headers(),
-        })))
+        })
     }
 
     fn index_job(&self, job_id: String) -> Job {
@@ -1459,6 +1485,10 @@ impl<S: HttpSend> RemoteTable<S> {
             .headers()
             .get("x-lancedb-batch-function-declaration")
             .is_some_and(|value| value == "1");
+        let batch_function_refresh = response
+            .headers()
+            .get("x-lancedb-batch-function-refresh")
+            .is_some_and(|value| value == "1");
 
         match response.text().await {
             Ok(body) => {
@@ -1472,6 +1502,7 @@ impl<S: HttpSend> RemoteTable<S> {
                     freshness_request.observe_version(&self.freshness, description.version);
                 }
                 description.batch_function_declaration = batch_function_declaration;
+                description.batch_function_refresh = batch_function_refresh;
                 Ok(description)
             }
             Err(err) => {
@@ -2664,6 +2695,8 @@ struct TableDescription {
     location: Option<String>,
     #[serde(skip)]
     batch_function_declaration: bool,
+    #[serde(skip)]
+    batch_function_refresh: bool,
 }
 
 /// Keep server-owned Function assignment columns out of client schemas.
@@ -5468,6 +5501,24 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         self.submit_refresh("backfill_column", body).await
     }
 
+    async fn refresh_columns(&self, columns: &[String]) -> Result<Job> {
+        self.check_mutable().await?;
+        if !self.describe().await?.batch_function_refresh {
+            return Err(Error::NotSupported {
+                message: crate::docs::DocLink::Functions
+                    .append_to("Batch Function refresh requires a compatible Enterprise server"),
+            });
+        }
+        let handle = self
+            .submit_refresh_handle(
+                "refresh_columns",
+                serde_json::json!({ "columns": columns }),
+                TrackedJobResult::RefreshColumns,
+            )
+            .await?;
+        Ok(Job::new(Box::new(handle)))
+    }
+
     async fn resume_refresh(
         &self,
         job_id: &str,
@@ -5565,8 +5616,11 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         options: &crate::function::FunctionProvenanceOptions,
     ) -> Result<crate::function::FunctionProvenance> {
         self.require_function_failure_workflow().await?;
-        let mut body = serde_json::json!({"column": column, "limit": options.limit,
-            "version": match options.version { Some(version) => version, None => self.version().await? }});
+        let mut body = serde_json::json!(options);
+        body["column"] = column.into();
+        if options.version.is_none() {
+            body["version"] = self.version().await?.into();
+        }
         self.apply_branch_body(&mut body);
         let request = self
             .client
@@ -5578,11 +5632,24 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let (request_id, response) = self.send(request, true).await?;
         let response = self.check_table_response(&request_id, response).await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
-        serde_json::from_str(&body).map_err(|error| Error::Http {
-            source: error.into(),
-            request_id,
-            status_code: None,
-        })
+        let result: crate::function::FunctionProvenance =
+            serde_json::from_str(&body).map_err(|error| Error::Http {
+                source: error.into(),
+                request_id,
+                status_code: None,
+            })?;
+        if let Some(ids) = &options.row_ids
+            && !result
+                .records
+                .iter()
+                .map(|record| record.row_id)
+                .eq(ids.iter().copied())
+        {
+            return Err(Error::Runtime {
+                message: "Function provenance response does not match the requested row IDs".into(),
+            });
+        }
+        Ok(result)
     }
 
     async fn function_column_statuses(
@@ -6359,6 +6426,20 @@ mod tests {
         let count = table
             .base_table()
             .count_rows(Some(Filter::Sql(r#""A" > 10"#.into())))
+            .await
+            .unwrap();
+        assert_eq!(count, 42);
+
+        let table = Table::new_with_handler("my_table", |request| {
+            let body: serde_json::Value =
+                serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+            assert_eq!(body["predicate"], "(`\\````` = 'v')");
+            http::Response::builder().status(200).body("42").unwrap()
+        });
+        let expr = crate::expr::col("\\``").eq(crate::expr::lit("v"));
+        let count = table
+            .base_table()
+            .count_rows(Some(Filter::Datafusion(expr)))
             .await
             .unwrap();
         assert_eq!(count, 42);
@@ -8223,12 +8304,12 @@ mod tests {
                 actual,
                 [
                     json!({
-                        "k": 3, "prefilter": true, "vector": [], "version": null,
+                        "k": 50, "prefilter": true, "vector": [], "version": null,
                         "fast_search": enabled, "with_row_id": true,
                         "full_text_query": {"columns": [], "query": "puppy"},
                     }),
                     json!({
-                        "k": 3, "prefilter": true, "vector": [1.0, 2.0], "version": null,
+                        "k": 50, "prefilter": true, "vector": [1.0, 2.0], "version": null,
                         "fast_search": enabled, "with_row_id": true, "bypass_vector_index": true,
                         "lower_bound": null, "upper_bound": null, "ef": null, "refine_factor": null,
                     }),
@@ -10045,6 +10126,167 @@ mod tests {
         );
     }
 
+    /// With RRF, the default or an explicit `RRFReranker`, each side asks for
+    /// at least 50 rows, so a small limit does not change the fused ranking
+    /// (#4758). A custom reranker keeps `k = limit + offset`.
+    #[tokio::test]
+    async fn test_remote_hybrid_default_rrf_sends_rank_window_per_side() {
+        #[derive(Debug)]
+        struct Custom;
+
+        #[async_trait::async_trait]
+        impl crate::rerankers::Reranker for Custom {
+            async fn rerank_hybrid(
+                &self,
+                query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                crate::rerankers::rrf::RRFReranker::default()
+                    .rerank_hybrid(query, vector_results, fts_results)
+                    .await
+            }
+        }
+
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = bodies.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            let body = request_body_json(&request);
+            let is_fts = body.get("full_text_query").is_some_and(|v| !v.is_null());
+            recorded.lock().unwrap().push(body);
+            let batch = leg(
+                if is_fts { "_score" } else { "_distance" },
+                vec!["a", "b"],
+                true,
+            );
+            http::Response::builder()
+                .status(200)
+                .body(write_ipc_file(&batch))
+                .unwrap()
+        });
+
+        let rrf = || -> Arc<dyn crate::rerankers::Reranker> {
+            Arc::new(crate::rerankers::rrf::RRFReranker::default())
+        };
+        let custom = || -> Arc<dyn crate::rerankers::Reranker> { Arc::new(Custom) };
+        for (reranker, limit, offset, k) in [
+            (None, 1, 0, 50),
+            (None, 2, 1, 50),
+            (None, 60, 0, 60),
+            (None, 0, 0, 0),
+            (Some(rrf()), 1, 0, 50),
+            (Some(rrf()), 2, 1, 50),
+            (Some(custom()), 1, 0, 1),
+            (Some(custom()), 2, 1, 3),
+        ] {
+            bodies.lock().unwrap().clear();
+            let label = format!("{reranker:?}");
+            let mut query = hybrid(&table).limit(limit).offset(offset);
+            if let Some(reranker) = reranker {
+                query = query.rerank(reranker);
+            }
+            query
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let recorded = bodies.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            for body in recorded.iter() {
+                assert_eq!(
+                    body["k"],
+                    serde_json::json!(k),
+                    "reranker={label} limit({limit}).offset({offset}): {body}"
+                );
+            }
+        }
+    }
+
+    /// Both sides keep the 50-row window whatever `ef` is. When the window,
+    /// not the caller's own `limit + offset`, needs more than an explicit
+    /// `ef`, the vector request carries `ef = k * refine_factor`, so an HNSW
+    /// index accepts it. The full-text request never carries `ef`.
+    #[tokio::test]
+    async fn test_remote_hybrid_raises_vector_ef_only_for_the_window() {
+        #[derive(Debug)]
+        struct Custom;
+
+        #[async_trait::async_trait]
+        impl crate::rerankers::Reranker for Custom {
+            async fn rerank_hybrid(
+                &self,
+                query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                crate::rerankers::rrf::RRFReranker::default()
+                    .rerank_hybrid(query, vector_results, fts_results)
+                    .await
+            }
+        }
+
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = bodies.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            let body = request_body_json(&request);
+            let is_fts = body.get("full_text_query").is_some_and(|v| !v.is_null());
+            recorded.lock().unwrap().push(body);
+            let batch = leg(
+                if is_fts { "_score" } else { "_distance" },
+                vec!["a", "b"],
+                true,
+            );
+            http::Response::builder()
+                .status(200)
+                .body(write_ipc_file(&batch))
+                .unwrap()
+        });
+
+        // (custom reranker, limit, ef, refine_factor, k, vector ef sent)
+        for (custom, limit, ef, refine_factor, k, sent_ef) in [
+            (false, 5, 10, None, 50, 50),
+            (false, 10, 10, None, 50, 50),
+            (false, 5, 10, Some(2), 50, 100),
+            (false, 5, 100, None, 50, 100),
+            // The caller's own window is above `ef`: left alone.
+            (false, 20, 10, None, 50, 10),
+            // No window for a custom reranker, so no reason to touch `ef`.
+            (true, 5, 1, None, 5, 1),
+        ] {
+            bodies.lock().unwrap().clear();
+            let mut query = hybrid(&table).limit(limit).ef(ef);
+            if let Some(refine_factor) = refine_factor {
+                query = query.refine_factor(refine_factor);
+            }
+            if custom {
+                query = query.rerank(Arc::new(Custom));
+            }
+            query
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let label = format!("custom={custom} limit({limit}).ef({ef}) refine {refine_factor:?}");
+            let recorded = bodies.lock().unwrap();
+            assert_eq!(recorded.len(), 2, "{label}");
+            for body in recorded.iter() {
+                assert_eq!(body["k"], serde_json::json!(k), "{label}: {body}");
+                if body.get("full_text_query").is_some_and(|v| !v.is_null()) {
+                    assert!(
+                        body.get("ef").is_none_or(|v| v.is_null()),
+                        "{label}: {body}"
+                    );
+                } else {
+                    assert_eq!(body["ef"], serde_json::json!(sent_ef), "{label}: {body}");
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_remote_disable_scoring_autoprojection_describe_obeys_timeout() {
         use crate::query::HasQuery;
@@ -10760,6 +11002,61 @@ mod tests {
             hybrid_err,
             Error::NotSupported { message } if message.contains("FullTextSearchQuery.limit")
         ));
+    }
+
+    #[tokio::test]
+    async fn test_vector_query_preserves_server_batch_length_by_default() {
+        let total_rows = 2500_i32;
+        let table = Table::new_with_handler("my_table", move |_request| {
+            let ids = Int32Array::from_iter_values(0..total_rows);
+            let dists =
+                arrow_array::Float32Array::from_iter_values((0..total_rows).map(|i| i as f32));
+            let batch = RecordBatch::try_from_iter([
+                ("id", Arc::new(ids) as arrow_array::ArrayRef),
+                ("_distance", Arc::new(dists) as arrow_array::ArrayRef),
+            ])
+            .unwrap();
+            let response_body = write_ipc_file(&batch);
+            http::Response::builder()
+                .status(200)
+                .header(CONTENT_TYPE, ARROW_FILE_CONTENT_TYPE)
+                .body(response_body)
+                .unwrap()
+        });
+
+        // Default execute() uses use_server_batch_length=true and must not re-slice at 1024.
+        let batches: Vec<RecordBatch> = table
+            .vector_search(&[1.0_f32, 2.0])
+            .unwrap()
+            .limit(total_rows as usize)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), total_rows as usize);
+
+        // Explicit positive max_batch_length must still cap returned batch sizes.
+        let capped: Vec<RecordBatch> = table
+            .vector_search(&[1.0_f32, 2.0])
+            .unwrap()
+            .limit(total_rows as usize)
+            .execute_with_options(QueryExecutionOptions {
+                max_batch_length: 1000,
+                use_server_batch_length: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            capped.iter().map(|b| b.num_rows()).collect::<Vec<_>>(),
+            vec![1000, 1000, 500]
+        );
     }
 
     #[tokio::test]
@@ -14469,6 +14766,83 @@ mod tests {
     }
 
     #[rstest]
+    #[case(true)]
+    #[case(false)]
+    #[tokio::test]
+    async fn batch_refresh_checks_support_before_sending_one_request(#[case] supported: bool) {
+        let table =
+            Table::new_with_handler("my_table", move |request| match request.url().path() {
+                "/v1/table/my_table/describe/" => {
+                    let mut response = http::Response::builder().status(200);
+                    if supported {
+                        response = response.header("x-lancedb-batch-function-refresh", "1");
+                    }
+                    response
+                        .body(r#"{"version":1,"schema":{"fields":[],"metadata":{}}}"#)
+                        .unwrap()
+                }
+                "/v1/table/my_table/refresh_columns" if supported => {
+                    assert_eq!(request.method(), "POST");
+                    let body: serde_json::Value =
+                        serde_json::from_slice(request.body().unwrap().as_bytes().unwrap())
+                            .unwrap();
+                    assert_eq!(
+                        body,
+                        serde_json::json!({"columns": ["embedding", "category"]})
+                    );
+                    http::Response::builder()
+                        .status(202)
+                        .body(r#"{"job_id":"batch-job"}"#)
+                        .unwrap()
+                }
+                path => panic!("unexpected batch refresh request: {path}"),
+            });
+        let result = table.refresh_columns(["embedding", "category"]).await;
+        if supported {
+            assert_eq!(result.unwrap().id(), Some("batch-job"));
+        } else {
+            assert!(matches!(result, Err(Error::NotSupported { .. })));
+        }
+    }
+
+    #[rstest]
+    #[case(StatusCode::BAD_GATEWAY)]
+    #[case(StatusCode::GATEWAY_TIMEOUT)]
+    #[tokio::test]
+    async fn batch_refresh_does_not_replay_a_gateway_error(#[case] status: StatusCode) {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let submissions = attempts.clone();
+        let table =
+            Table::new_with_handler("my_table", move |request| match request.url().path() {
+                "/v1/table/my_table/describe/" => http::Response::builder()
+                    .status(200)
+                    .header("x-lancedb-batch-function-refresh", "1")
+                    .body(r#"{"version":1,"schema":{"fields":[],"metadata":{}}}"#)
+                    .unwrap(),
+                "/v1/table/my_table/refresh_columns" => {
+                    assert_eq!(request.method(), "POST");
+                    let response = http::Response::builder();
+                    if submissions.fetch_add(1, Ordering::SeqCst) == 0 {
+                        response.status(status).body("gateway error").unwrap()
+                    } else {
+                        response
+                            .status(202)
+                            .body(r#"{"job_id":"duplicate-job"}"#)
+                            .unwrap()
+                    }
+                }
+                path => panic!("unexpected batch refresh request: {path}"),
+            });
+
+        let result = table.refresh_columns(["embedding", "category"]).await;
+        assert!(matches!(
+            result,
+            Err(Error::Http { status_code: Some(actual), .. }) if actual == status
+        ));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[rstest]
     #[case(false)]
     #[case(true)]
     #[tokio::test]
@@ -15895,6 +16269,70 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(statuses.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn function_provenance_requires_an_exact_response_from_the_selected_snapshot() {
+        use crate::function::{Attribution, FunctionProvenanceOptions};
+
+        let table = Table::new_with_handler("samples", |request| {
+            assert_eq!(request.method(), "POST");
+            let body: serde_json::Value =
+                serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+            let response = match request.url().path() {
+                "/v1/table/samples/errors" => r#"{"workflow_version":1}"#,
+                "/v1/table/samples/function_provenance" => {
+                    assert_eq!(body["column"], "embedding");
+                    assert_eq!(body["version"], 42);
+                    assert!(body.get("limit").is_none());
+                    match body.get("row_ids") {
+                        None => r#"{"records":[],"truncated":false}"#,
+                        Some(ids) if ids == &serde_json::json!([]) => r#"{"records":[]}"#,
+                        Some(ids) if ids == &serde_json::json!(["1"]) => r#"{"records":[]}"#,
+                        Some(ids) => {
+                            assert_eq!(ids, &serde_json::json!(["18446744073709551615", "0"]));
+                            r#"{"records":[{"row_id":"18446744073709551615","status":"row_not_found"},{"row_id":"0","status":"unknown"}]}"#
+                        }
+                    }
+                }
+                _ => panic!("unexpected endpoint"),
+            };
+            http::Response::builder()
+                .status(200)
+                .body(response)
+                .unwrap()
+        });
+        let options = |row_ids| FunctionProvenanceOptions {
+            version: Some(42),
+            row_ids,
+        };
+        let result = table
+            .function_provenance("embedding", options(Some(vec![u64::MAX, 0])))
+            .await
+            .unwrap();
+        assert_eq!(result.records[0].attribution, Attribution::RowNotFound);
+        assert_eq!(result.records[1].attribution, Attribution::Unknown);
+        assert!(
+            table
+                .function_provenance("embedding", options(Some(vec![])))
+                .await
+                .unwrap()
+                .records
+                .is_empty()
+        );
+        // A legacy server may accept and ignore new options, even for an empty list.
+        assert!(
+            table
+                .function_provenance("embedding", options(None))
+                .await
+                .is_err()
+        );
+        assert!(
+            table
+                .function_provenance("embedding", options(Some(vec![1])))
+                .await
+                .is_err()
+        );
     }
 
     /// The error listing is table-addressed with optional job and column
@@ -19472,7 +19910,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_query_with_datafusion_filter() {
-        use datafusion_expr::{col, lit};
+        use crate::expr::{col, lit};
 
         let expected_data = RecordBatch::try_new(
             Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
@@ -19491,7 +19929,7 @@ mod tests {
             // The Datafusion expression should be serialized to SQL
             let filter = body.get("filter").expect("filter should be present");
             let filter_str = filter.as_str().expect("filter should be a string");
-            // col("x") > lit(10) AND col("status") = lit("active")
+            assert!(filter_str.contains("`a````b`"));
             assert!(
                 filter_str.contains("x") && filter_str.contains("10"),
                 "Filter should contain 'x' and '10', got: {}",
@@ -19512,7 +19950,10 @@ mod tests {
         });
 
         // Use only_if_expr with a Datafusion expression
-        let expr = col("x").gt(lit(10)).and(col("status").eq(lit("active")));
+        let expr = col("x")
+            .gt(lit(10))
+            .and(col("status").eq(lit("active")))
+            .and(col("a``b").is_not_null());
         let data = table
             .query()
             .only_if_expr(expr)
@@ -20375,6 +20816,99 @@ mod tests {
             compute_min_timestamp(&state, Some(Duration::from_secs(60)), now),
             Some(recent_baseline)
         );
+    }
+
+    #[test]
+    fn test_compute_min_timestamp_stops_at_unix_epoch() {
+        let now = SystemTime::now();
+        let since_epoch = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("wall clock must be after UNIX_EPOCH");
+        let baseline = now - Duration::from_secs(60);
+
+        // Exact epoch boundary is still representable.
+        assert_eq!(
+            compute_min_timestamp(&FreshnessState::default(), Some(since_epoch), now),
+            Some(SystemTime::UNIX_EPOCH)
+        );
+
+        let state_with_baseline = FreshnessState {
+            checkout_baseline: Some(baseline),
+            ..FreshnessState::default()
+        };
+        assert_eq!(
+            compute_min_timestamp(&state_with_baseline, Some(since_epoch), now),
+            Some(baseline)
+        );
+
+        // Intervals exceeding time since UNIX_EPOCH (including Duration::MAX) must not
+        // underflow into strong consistency (`Some(now)`) or produce pre-epoch timestamps.
+        for interval in [
+            since_epoch + Duration::from_secs(1),
+            Duration::from_secs(10_000_000_000_000),
+            Duration::MAX,
+        ] {
+            assert_eq!(
+                compute_min_timestamp(&FreshnessState::default(), Some(interval), now),
+                None,
+                "interval {interval:?} should produce no floor without baseline"
+            );
+            assert_eq!(
+                compute_min_timestamp(&state_with_baseline, Some(interval), now),
+                Some(baseline),
+                "interval {interval:?} should preserve only baseline"
+            );
+        }
+    }
+
+    #[test]
+    fn test_freshness_headers_apply_omits_unrepresentable_timestamps() {
+        let client = reqwest::Client::new();
+
+        // Valid post-epoch timestamp emits header.
+        let valid = FreshnessHeaders {
+            min_timestamp: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+            ..FreshnessHeaders::default()
+        };
+        let req = valid
+            .apply(client.get("http://localhost/test"))
+            .build()
+            .unwrap();
+        assert!(req.headers().contains_key(MIN_TIMESTAMP_HEADER));
+
+        // Pre-epoch timestamps (including values outside Chrono's range on Unix) must not
+        // panic and must omit the header.
+        for delta in [
+            Duration::from_secs(1),
+            Duration::from_secs(10_000_000_000_000),
+        ] {
+            if let Some(pre_epoch) = SystemTime::UNIX_EPOCH.checked_sub(delta) {
+                let headers = FreshnessHeaders {
+                    min_timestamp: Some(pre_epoch),
+                    ..FreshnessHeaders::default()
+                };
+                let req = headers
+                    .apply(client.get("http://localhost/test"))
+                    .build()
+                    .unwrap();
+                assert!(!req.headers().contains_key(MIN_TIMESTAMP_HEADER));
+            }
+        }
+
+        // Far-future timestamps outside Chrono's DateTime range must also omit cleanly.
+        if let Some(far_future) =
+            SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(i64::MAX as u64))
+        {
+            let headers = FreshnessHeaders {
+                min_timestamp: Some(far_future),
+                ..FreshnessHeaders::default()
+            };
+            let req = headers
+                .apply(client.get("http://localhost/test"))
+                .build()
+                .unwrap();
+            assert!(!req.headers().contains_key(MIN_TIMESTAMP_HEADER));
+        }
     }
 
     /// Allowed slop when comparing a header timestamp against a locally
@@ -23297,8 +23831,8 @@ mod tests {
         });
 
         // Positive limit + positive offset: both legs must clear offset and ask for
-        // k = limit + offset, while the client slices [offset..offset+limit] and
-        // preserves snapshot metadata.
+        // the default RRF window, k = max(limit + offset, 50), while the client
+        // slices [offset..offset+limit] and preserves snapshot metadata.
         let paged = hybrid(&table)
             .limit(2)
             .offset(1)
@@ -23314,8 +23848,8 @@ mod tests {
             for body in recorded.iter() {
                 assert_eq!(
                     body["k"],
-                    serde_json::json!(3),
-                    "expected k=limit+offset: {body}"
+                    serde_json::json!(50),
+                    "expected k=max(limit+offset, 50): {body}"
                 );
                 assert!(
                     body.get("offset").is_none_or(serde_json::Value::is_null),
@@ -23392,8 +23926,9 @@ mod tests {
         let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
         let table = wal_refusing_table(bodies.clone());
 
-        // RTE fallback with positive limit + offset: retry legs expand k = limit + offset
-        // with offset cleared, and the client returns the sliced row with surrogate stripped.
+        // RTE fallback with positive limit + offset: retry legs expand to the default
+        // RRF window, k = max(limit + offset, 50), with offset cleared, and the
+        // client returns the sliced row with surrogate stripped.
         let results = hybrid(&table)
             .select(Select::columns(&["text"]))
             .limit(1)
@@ -23414,8 +23949,8 @@ mod tests {
             for body in asked_pk {
                 assert_eq!(
                     body["k"],
-                    serde_json::json!(2),
-                    "expected k=limit+offset: {body}"
+                    serde_json::json!(50),
+                    "expected k=max(limit+offset, 50): {body}"
                 );
                 assert!(
                     body.get("offset").is_none_or(serde_json::Value::is_null),

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import json
+from threading import Event
+from types import SimpleNamespace
 
 import lancedb
 import pyarrow as pa
@@ -119,6 +121,33 @@ def test_null_and_empty_inputs(assetfeed_api):
     assert [json.loads(r.content)["input"] for r in requests] == [["alpha", "beta"]]
     assert func.compute_source_embeddings([None, ""]) == [None, None]
     assert len(requests) == 1
+
+
+def test_concurrent_batches_retry_only_failed_request(monkeypatch):
+    beta_started = Event()
+    requests = []
+
+    def request(self, batch, input_type):
+        text = batch[0]
+        requests.append(text)
+        if text == "beta":
+            beta_started.set()
+        elif requests.count("alpha") == 1:
+            if not beta_started.wait(timeout=5):
+                pytest.fail("The second batch did not start concurrently")
+            raise TimeoutError("retry this batch")
+        value = 1.0 if text == "alpha" else 2.0
+        return [SimpleNamespace(index=0, embedding=[value] * self.dim)]
+
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    monkeypatch.setattr(AssetFeedEmbeddings, "_client", object())
+    monkeypatch.setattr(AssetFeedEmbeddings, "_request", request)
+    func = AssetFeedEmbeddings.create(
+        dim=256, batch_size=1, max_concurrency=2, max_retries=1
+    )
+    result = func.compute_source_embeddings_with_retry(["alpha", None, "", "beta"])
+    assert result == [[1.0] * 256, None, None, [2.0] * 256]
+    assert sorted(requests) == ["alpha", "alpha", "beta"]
 
 
 def test_table_ingest_and_search(assetfeed_api, tmp_path):

@@ -527,6 +527,15 @@ public class LanceDbTableRTETest {
   public void testCheckpointRejectsMalformedStats() {
     Map<String, String> malformed = new LinkedHashMap<String, String>();
     malformed.put("no response body at all", "");
+    malformed.put("array response envelope", "[]");
+    malformed.put("string response envelope", "\"not an object\"");
+    malformed.put("number response envelope", "42");
+    malformed.put("boolean response envelope", "true");
+    malformed.put("top-level null response envelope", "null");
+    malformed.put("array rte_stats field", "{\"rte_stats\":[]}");
+    malformed.put("string rte_stats field", "{\"rte_stats\":\"not an object\"}");
+    malformed.put("number rte_stats field", "{\"rte_stats\":42}");
+    malformed.put("boolean rte_stats field", "{\"rte_stats\":true}");
     malformed.put("stats object with no table shards", "{\"rte_stats\":{}}");
     malformed.put(
         "table shard missing its required fields", "{\"rte_stats\":{\"table_shards\":[{}]}}");
@@ -556,15 +565,56 @@ public class LanceDbTableRTETest {
     }
   }
 
-  /** The one shape that legitimately means "this table has no RTE write path". */
+  /**
+   * A non-object envelope during drain polling must also throw rather than reporting checkpoint
+   * completion.
+   */
+  @Test
+  public void testCheckpointRejectsMalformedStatsDuringDrain() {
+    for (String envelope : Arrays.asList("[]", "\"not an object\"", "42", "true", "null")) {
+      setUpFresh();
+      enqueue("flush_rte", 200, "");
+      enqueue("get_rte_stats", 200, stats(tableShard("shard-0", false, 7L)));
+      enqueue("get_rte_stats", 200, envelope);
+
+      assertThrows(
+          IllegalStateException.class,
+          () -> rte.checkpointRTE(),
+          "drain envelope " + envelope + " must not report convergence");
+      assertEquals(0, countCalls("compact_rte"));
+    }
+  }
+
+  /** Object envelopes with null or absent {@code rte_stats} mean RTE is not enabled. */
   @Test
   public void testCheckpointTreatsNullStatsAsNotWalBacked() {
-    enqueue("flush_rte", 200, "");
-    enqueue("get_rte_stats", 200, "{\"rte_stats\":null}");
+    for (String body : Arrays.asList("{\"rte_stats\":null}", "{}")) {
+      setUpFresh();
+      enqueue("flush_rte", 200, "");
+      enqueue("get_rte_stats", 200, body);
 
-    rte.checkpointRTE();
+      rte.checkpointRTE();
 
-    assertEquals(1, countCalls("get_rte_stats"));
+      assertEquals(1, countCalls("get_rte_stats"));
+      assertEquals(0, countCalls("compact_rte"));
+    }
+  }
+
+  @Test
+  public void testGetRTEStatsRejectsNonObjectEnvelopesAndAcceptsAbsentStats() {
+    for (String envelope : Arrays.asList("[]", "\"not an object\"", "42", "true", "null")) {
+      setUpFresh();
+      enqueue("get_rte_stats", 200, envelope);
+
+      assertThrows(
+          IllegalStateException.class,
+          () -> rte.getRTEStats(),
+          "envelope " + envelope + " must throw");
+    }
+
+    setUpFresh();
+    enqueue("get_rte_stats", 200, "{}");
+    assertFalse(rte.getRTEStats().isPresent());
   }
 
   // ===========================================================================
@@ -586,6 +636,83 @@ public class LanceDbTableRTETest {
 
     assertEquals(429, e.statusCode(), "the exhausted budget propagates the last error as itself");
     assertEquals(9, countCalls("flush_rte"), "the initial request plus MAX_RETRIES, and no more");
+  }
+
+  // ===========================================================================
+  // table identifier validation
+  // ===========================================================================
+
+  @Test
+  public void testConstructorAcceptsValidTableIdentifiersAndPreservesRouting() {
+    String maxLengthIdentifier =
+        String.join("", Collections.nCopies(64, "a"))
+            + "$"
+            + String.join("", Collections.nCopies(128, "b"));
+    String maxDepthIdentifier = String.join("$", Collections.nCopies(10, "ns")) + "$events";
+    for (String identifier :
+        Arrays.asList(
+            "my_table",
+            "analytics$events",
+            "public$events",
+            "a.b-c_1$d_2",
+            maxLengthIdentifier,
+            maxDepthIdentifier)) {
+      setUpFresh();
+      enqueue("get_rte_spec", 200, "{}");
+
+      LanceDbTableRTE tableRte = new LanceDbTableRTE(client, identifier);
+      assertFalse(tableRte.getRTESpec().isPresent());
+      assertEquals("/v1/table/" + identifier + "/get_rte_spec/", requestPaths.get(0));
+    }
+  }
+
+  @Test
+  public void testConstructorRejectsInvalidTableIdentifiers() {
+    List<String> invalidIdentifiers =
+        Arrays.asList(
+            null,
+            "",
+            "   ",
+            "../other",
+            "a/b",
+            "tbl?x=1",
+            "tbl#frag",
+            " my_table ",
+            "my_table\n",
+            "events_\u00e9",
+            "$events",
+            "analytics$",
+            "a$$b",
+            ".",
+            "..",
+            "ns$..",
+            "ns$.",
+            "..$events",
+            "public$child$events");
+    for (String identifier : invalidIdentifiers) {
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> new LanceDbTableRTE(client, identifier),
+          "identifier " + identifier + " must throw");
+    }
+
+    String tooLongNamespace = String.join("", Collections.nCopies(65, "a")) + "$events";
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new LanceDbTableRTE(client, tooLongNamespace),
+        "namespace component over 64 chars must throw");
+
+    String tooLongTable = String.join("", Collections.nCopies(129, "a"));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new LanceDbTableRTE(client, tooLongTable),
+        "table name over 128 chars must throw");
+
+    String tooManyNamespaces = String.join("$", Collections.nCopies(11, "ns")) + "$events";
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new LanceDbTableRTE(client, tooManyNamespaces),
+        "more than 10 namespace components must throw");
   }
 
   // ===========================================================================

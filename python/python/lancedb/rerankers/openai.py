@@ -4,6 +4,7 @@
 
 import json
 import os
+from collections.abc import Sequence
 from functools import cached_property
 from typing import Optional
 
@@ -28,7 +29,8 @@ class OpenaiReranker(Reranker):
     return_score : str, default "relevance"
         options are "relevance" or "all".
     api_key : str, default None
-        The API key to use. If None, will use the OPENAI_API_KEY environment variable.
+        The API key to use. If omitted or blank, uses the OPENAI_API_KEY environment
+        variable.
     """
 
     def __init__(
@@ -76,7 +78,32 @@ class OpenaiReranker(Reranker):
                 },
             ],
         )
-        results = json.loads(response.choices[0].message.content)["documents"]
+        choices = getattr(response, "choices", None)
+        if (
+            not isinstance(choices, Sequence)
+            or isinstance(choices, (str, bytes, bytearray))
+            or not choices
+        ):
+            raise ValueError(
+                "The model response must contain a non-empty sequence of choices"
+            )
+        message = getattr(choices[0], "message", None)
+        content = getattr(message, "content", None)
+        if not isinstance(content, str):
+            raise ValueError("The model response must contain text content")
+        try:
+            payload = json.loads(content)
+        except ValueError as exc:
+            raise ValueError("The model response contains invalid JSON") from exc
+        if not isinstance(payload, dict):
+            raise ValueError("The model response must be a JSON object")
+        results = payload.get("documents")
+        if not isinstance(results, list) or any(
+            not isinstance(result, dict) for result in results
+        ):
+            raise ValueError(
+                "The model response must contain a 'documents' array of objects"
+            )
         scores_by_index = {}
         for result in results:
             index = result.get("index")
@@ -123,27 +150,29 @@ class OpenaiReranker(Reranker):
         return combined_results
 
     def rerank_vector(self, query: str, vector_results: pa.Table):
-        vector_results = self._rerank(vector_results, query)
-        if self.score == "relevance":
-            vector_results = vector_results.drop_columns(["_distance"])
-        vector_results = self._sort_by_relevance_score(vector_results)
-        return vector_results
+        vector_results = self._keep_relevance_score(self._rerank(vector_results, query))
+        return self._sort_by_relevance_score(vector_results)
 
     def rerank_fts(self, query: str, fts_results: pa.Table):
-        fts_results = self._rerank(fts_results, query)
-        if self.score == "relevance":
-            fts_results = fts_results.drop_columns(["_score"])
-        fts_results = self._sort_by_relevance_score(fts_results)
-        return fts_results
+        fts_results = self._keep_relevance_score(self._rerank(fts_results, query))
+        return self._sort_by_relevance_score(fts_results)
 
     @cached_property
     def _client(self):
         openai = attempt_import_or_raise(
             "openai"
         )  # TODO: force version or handle versions < 1.0
-        if os.environ.get("OPENAI_API_KEY") is None and self.api_key is None:
+        api_key = next(
+            (
+                key
+                for key in (self.api_key, os.environ.get("OPENAI_API_KEY"))
+                if isinstance(key, str) and key.strip()
+            ),
+            None,
+        )
+        if api_key is None:
             raise ValueError(
                 "OPENAI_API_KEY not set. Either set it in your environment or "
                 "pass it as `api_key` argument to the OpenaiReranker."
             )
-        return openai.OpenAI(api_key=self.api_key or os.environ.get("OPENAI_API_KEY"))
+        return openai.OpenAI(api_key=api_key)

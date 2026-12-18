@@ -9,7 +9,7 @@ from typing import List, Literal, Optional
 from pydantic import Field
 
 from ..util import attempt_import_or_raise
-from .base import TextEmbeddingFunction
+from .base import TextEmbeddingFunction, _slice_bounds
 from .registry import register
 from .utils import TEXT, MissingApiKeyError, retry_with_exponential_backoff
 
@@ -37,6 +37,8 @@ class AssetFeedEmbeddings(TextEmbeddingFunction):
         the ``ASSETFEED_API_KEY`` environment variable is used.
     batch_size : int
         Maximum inputs per request (default 64, which is also the API limit).
+    max_concurrency : int
+        Maximum number of simultaneous requests per call (default 1).
     max_retries : int
         Inherited LanceDB retry limit, applied to each request. The OpenAI
         client's own retries are disabled.
@@ -100,8 +102,11 @@ class AssetFeedEmbeddings(TextEmbeddingFunction):
             request = retry_with_exponential_backoff(request, max_retries=max_retries)
         embeddings = [None] * len(texts)
         valid = [index for index, text in enumerate(texts) if text]
-        for start in range(0, len(valid), self.batch_size):
-            rows = valid[start : start + self.batch_size]
+        if not valid:
+            return embeddings
+
+        def embed_slice(start: int, stop: int) -> list:
+            rows = valid[start:stop]
             data = request([texts[row] for row in rows], input_type)
             if not isinstance(data, list) or len(data) != len(rows):
                 raise ValueError("AssetFeed returned an unexpected number of vectors")
@@ -110,7 +115,8 @@ class AssetFeedEmbeddings(TextEmbeddingFunction):
                 indices
             ) != list(range(len(rows))):
                 raise ValueError("AssetFeed returned invalid embedding indices")
-            for row, item in zip(rows, sorted(data, key=lambda item: item.index)):
+            vectors = []
+            for item in sorted(data, key=lambda item: item.index):
                 vector = getattr(item, "embedding", None)
                 if (
                     not isinstance(vector, list)
@@ -124,7 +130,15 @@ class AssetFeedEmbeddings(TextEmbeddingFunction):
                         "AssetFeed returned an invalid embedding: expected "
                         f"{self.dim} finite numeric values"
                     )
-                embeddings[row] = vector
+                vectors.append(vector)
+            return vectors
+
+        bounds = _slice_bounds(valid, self.batch_size) or [(0, len(valid))]
+        if self.max_concurrency > 1 and len(bounds) > 1:
+            # Initialize the cached client once before starting worker threads.
+            _ = self._client
+        for row, vector in zip(valid, self._run_slices(bounds, embed_slice)):
+            embeddings[row] = vector
         return embeddings
 
     def _request(self, batch: List[str], input_type: str):

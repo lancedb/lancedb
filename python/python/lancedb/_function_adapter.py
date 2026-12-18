@@ -965,12 +965,18 @@ def _validate_arrow_nullability(array, field, path):
         _validate_arrow_nullability(array.flatten(), data_type.value_field, f"{path}[]")
     elif pa.types.is_map(data_type):
         active = array.filter(array.is_valid()) if array.null_count else array
-        _validate_arrow_nullability(active.keys, data_type.key_field, f"{path}.key")
-        _validate_arrow_nullability(active.items, data_type.item_field, f"{path}.value")
+        offsets = active.offsets
+        span = slice(offsets[0].as_py(), offsets[-1].as_py())
+        _validate_arrow_nullability(
+            active.keys[span], data_type.key_field, f"{path}.key"
+        )
+        _validate_arrow_nullability(
+            active.items[span], data_type.item_field, f"{path}.value"
+        )
 
 
 def _same_arrow_value_type(actual, expected):
-    if actual == expected:
+    if actual.equals(expected, check_metadata=True):
         return True
     if actual.id != expected.id:
         return False
@@ -992,7 +998,15 @@ def _same_arrow_value_type(actual, expected):
         return len(actual) == len(expected) and all(
             _same_arrow_field(a, e) for a, e in zip(actual, expected, strict=True)
         )
-    return False
+    return (
+        pa.types.is_map(expected)
+        and actual.keys_sorted == expected.keys_sorted
+        and actual.field(0).metadata == expected.field(0).metadata
+        and actual.key_field.metadata == expected.key_field.metadata
+        and actual.item_field.metadata == expected.item_field.metadata
+        and _same_arrow_value_type(actual.key_type, expected.key_type)
+        and _same_arrow_value_type(actual.item_type, expected.item_type)
+    )
 
 
 def _same_arrow_field(actual, expected):
@@ -1002,15 +1016,13 @@ def _same_arrow_field(actual, expected):
 
 
 def _normalize_arrow_output(array, field):
-    if array.type == field.type:
+    if array.type.equals(field.type, check_metadata=True):
         return array
     if not _same_arrow_value_type(array.type, field.type):
         raise InvalidOutputError(
             f"returned Arrow type {array.type} does not match declared "
             f"type {field.type}"
         )
-    # List constructors default to nullable elements. Check the actual values
-    # against the declaration before adopting its field representation.
     _validate_arrow_nullability(array, field, field.name)
     return array.cast(field.type)
 

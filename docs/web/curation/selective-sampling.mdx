@@ -106,12 +106,14 @@ that column from the output unless you explicitly `select` it. Add
 with the input offsets.
 
 <Note>
-Ordered takes by row ID, and ordered offset takes with `preserve_order=True`,
-collect all matching batches, combine them into one batch and reorder the rows
-before returning output batches. Even `to_batches(max_batch_length=1)` only
-limits the returned batch size; it does not bound working memory. For large
-requests or rows with large column values, split the input IDs or offsets into
-smaller requests and use `.select(...)` to fetch only the columns you need.
+Ordered takes by row ID and ordered offset takes with `preserve_order=True`
+buffer the distinct matching rows and the positions needed to restore input
+order and duplicates. A positive batch limit, such as
+`to_batches(max_batch_length=1)`, limits how many rows are gathered into each
+batch, including repeated rows. It does not cap total working memory. For
+large requests or rows with large column values, split the input IDs or
+offsets into smaller requests and use `.select(...)` to fetch only the columns
+you need.
 </Note>
 
 Offsets are mostly useful for sampling: the valid range is always

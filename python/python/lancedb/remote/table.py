@@ -541,6 +541,7 @@ class RemoteTable(Table):
             }
         else:
             tokenizer_configs = self.infer_tokenizer_configs(tokenizer_name)
+            tokenizer_configs["with_position"] = with_position
             tokenizer_configs["custom_stop_words"] = custom_stop_words
 
         config = FTS(
@@ -1153,7 +1154,7 @@ class RemoteTable(Table):
             )
         )
 
-    def count_rows(self, filter: Optional[str] = None) -> int:
+    def count_rows(self, filter: Optional[Union[str, Expr]] = None) -> int:
         return LOOP.run(self._table.count_rows(filter))
 
     def add_columns(
@@ -1193,6 +1194,11 @@ class RemoteTable(Table):
                 output_group=output_group,
             )
         )
+
+    def refresh_columns(self, columns: Sequence[str]) -> Job[None]:
+        if isinstance(columns, (str, bytes, bytearray)):
+            raise TypeError("columns must be a sequence of column names")
+        return Job(LOOP.run(self._table.refresh_columns(list(columns))))
 
     def refresh_column(
         self,
@@ -1366,11 +1372,11 @@ class RemoteTable(Table):
         self,
         column: str,
         *,
-        limit: Optional[int] = None,
         version: Optional[int] = None,
+        row_ids: Optional[Sequence[int]] = None,
     ) -> FunctionProvenance:
         return LOOP.run(
-            self._table.function_provenance(column, limit=limit, version=version)
+            self._table.function_provenance(column, version=version, row_ids=row_ids)
         )
 
     def column_statuses(
@@ -1397,6 +1403,8 @@ class RemoteTable(Table):
         return LOOP.run(self._table.update_field_metadata(*updates))
 
     def drop_columns(self, columns: Iterable[str]) -> DropColumnsResult:
+        if not isinstance(columns, str):
+            columns = list(columns)
         return LOOP.run(self._table.drop_columns(columns))
 
     def set_unenforced_primary_key(self, columns: Union[str, Iterable[str]]) -> None:

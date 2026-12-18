@@ -10,6 +10,8 @@ import re
 from datetime import timedelta
 from importlib import resources
 import os
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import lancedb
@@ -56,6 +58,123 @@ def test_plain_path_keeps_literal_percent_encoding(tmp_path):
     assert (path / "items.lance").is_dir()
     assert not (tmp_path / "data literal").exists()
     assert lancedb.connect(path).open_table("items").count_rows() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "directory", ["data with spaces", "data%20literal", "café#data"]
+)
+@pytest.mark.parametrize("create_with_uri", [False, True])
+@pytest.mark.parametrize(
+    "uri_prefix", ["file://", "file:", "FILE://", "File:", "file://localhost"]
+)
+async def test_connect_async_file_uri_and_path_open_the_same_database(
+    tmp_path, directory, create_with_uri, uri_prefix
+):
+    path = tmp_path / directory
+    uri = uri_prefix + path.as_uri()[len("file://") :]
+    db = await lancedb.connect_async(uri if create_with_uri else path)
+    await db.create_table("items", data=[{"id": 1}])
+
+    assert (path / "items.lance").is_dir()
+    assert [p.name for p in tmp_path.iterdir()] == [directory]
+    reopened = await lancedb.connect_async(path if create_with_uri else uri)
+    assert reopened.uri == str(path)
+    tbl = await reopened.open_table("items")
+    assert (await tbl.to_arrow()).to_pylist() == [{"id": 1}]
+
+
+@pytest.mark.asyncio
+async def test_connect_file_uri_preserves_query_string(tmp_path):
+    path = tmp_path / "query_db"
+    uri = f"{path.as_uri()}?foo=bar"
+
+    db_async = await lancedb.connect_async(uri)
+    tbl_async = await db_async.create_table("items", data=[{"id": 1}])
+    assert (path / "items.lance").is_dir()
+    assert [p.name for p in tmp_path.iterdir()] == ["query_db"]
+    assert (await tbl_async.uri()).endswith("/items.lance?foo=bar")
+
+    reopened_async = await lancedb.connect_async(uri)
+    assert (
+        await (await reopened_async.open_table("items")).to_arrow()
+    ).to_pylist() == [{"id": 1}]
+
+    reopened_sync = lancedb.connect(uri)
+    assert reopened_sync.open_table("items").to_arrow().to_pylist() == [{"id": 1}]
+    assert [p.name for p in tmp_path.iterdir()] == ["query_db"]
+
+
+@pytest.mark.asyncio
+async def test_connect_async_plain_path_keeps_literal_percent_encoding(tmp_path):
+    path = tmp_path / "data%20literal"
+    db = await lancedb.connect_async(str(path))
+    await db.create_table("items", data=[{"id": 1}])
+
+    assert (path / "items.lance").is_dir()
+    assert not (tmp_path / "data literal").exists()
+    reopened = await lancedb.connect_async(path)
+    assert await (await reopened.open_table("items")).count_rows() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_path", [False, True])
+async def test_connect_async_expands_tilde_home(tmp_path, monkeypatch, as_path):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.chdir(work_dir)
+
+    raw_uri = Path("~/async_db") if as_path else "~/async_db"
+    db = await lancedb.connect_async(raw_uri)
+    await db.create_table("items", data=[{"id": 1}])
+
+    expected = (fake_home / "async_db").resolve()
+    assert Path(db.uri).resolve() == expected
+    assert (expected / "items.lance").is_dir()
+    assert not (work_dir / "~").exists()
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Non-local file URI authorities represent UNC paths on Windows",
+)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scheme", ["file", "FILE"])
+async def test_connect_rejects_non_local_file_uri_authority_on_unix(
+    tmp_path, monkeypatch, scheme
+):
+    existing = tmp_path / "existing"
+    db = lancedb.connect(existing)
+    db.create_table("items", data=[{"id": 1}])
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    monkeypatch.chdir(work_dir)
+
+    uri = f"{scheme}://server{existing.as_posix()}"
+    with pytest.raises(ValueError, match="Unsupported non-local authority"):
+        lancedb.connect(uri)
+    with pytest.raises(ValueError, match="Unsupported non-local authority"):
+        await lancedb.connect_async(uri)
+    assert not (work_dir / "server").exists()
+
+
+def test_normalize_local_uri_non_local_authority_platform_handling(monkeypatch):
+    from lancedb.db import _normalize_local_uri
+
+    monkeypatch.setattr(lancedb.db.sys, "platform", "win32")
+    assert _normalize_local_uri("file://server/share/db") == (
+        "file://server/share/db",
+        None,
+    )
+
+    monkeypatch.setattr(lancedb.db.sys, "platform", "linux")
+    with pytest.raises(ValueError, match="Unsupported non-local authority"):
+        _normalize_local_uri("file://server/tmp/db")
 
 
 def test_basic(tmp_path):
@@ -312,6 +431,7 @@ async def test_table_listing_defaults_and_zero_limit(tmp_path):
         (tmp_path / f"{name}.lance").mkdir()
 
     db = lancedb.connect(tmp_path)
+    assert list(db) == names
     assert db.table_names() == names
     assert db.table_names(limit=None) == names
     assert db.table_names(limit=0) == []
@@ -354,6 +474,25 @@ def test_db_len_includes_all_table_pages(tmp_db: lancedb.DBConnection, monkeypat
 
     assert len(tmp_db) == 3
     assert calls == [None, "next"]
+
+
+@pytest.mark.parametrize("count", [False, True])
+def test_db_rejects_repeated_table_page_token(tmp_db, monkeypatch, count):
+    pages = iter(
+        [
+            SimpleNamespace(tables=["table_0"], page_token="first"),
+            SimpleNamespace(tables=["table_1"], page_token="second"),
+            SimpleNamespace(tables=["table_2"], page_token="first"),
+        ]
+    )
+    monkeypatch.setattr(tmp_db, "list_tables", lambda **kwargs: next(pages))
+
+    with pytest.raises(RuntimeError, match="table listing repeated its page token"):
+        if count:
+            len(tmp_db)
+        else:
+            for _ in tmp_db:
+                pass
 
 
 @pytest.mark.asyncio
@@ -767,6 +906,25 @@ def test_create_table_deprecated_v2_manifest_paths(
     assert table.uses_v2_manifest_paths() == enable_v2_manifest_paths
     assert table.to_arrow().to_pylist() == ([] if empty else data)
     assert db.open_table("test").uses_v2_manifest_paths() == enable_v2_manifest_paths
+
+
+def test_create_table_does_not_modify_storage_options(tmp_path):
+    db = lancedb.connect(tmp_path)
+    storage_options = {"timeout": "60s"}
+
+    with pytest.warns(DeprecationWarning):
+        db.create_table(
+            "first",
+            data=[{"id": 1}],
+            storage_options=storage_options,
+            data_storage_version="stable",
+            enable_v2_manifest_paths=False,
+        )
+    assert storage_options == {"timeout": "60s"}
+
+    # The options of the first table must not carry over to the next one.
+    second = db.create_table("second", [{"id": 1}], storage_options=storage_options)
+    assert second.uses_v2_manifest_paths()
 
 
 @pytest.mark.asyncio

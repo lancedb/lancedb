@@ -7,6 +7,7 @@ import {
   Data as ArrowData,
   Table as ArrowTable,
   Binary,
+  Bool,
   BufferType,
   DataType,
   DateUnit,
@@ -21,7 +22,9 @@ import {
   Float32,
   Float64,
   Int,
+  Interval,
   LargeBinary,
+  LargeUtf8,
   List,
   Null,
   Precision,
@@ -31,9 +34,11 @@ import {
   RecordBatchStreamWriter,
   Schema,
   Struct,
+  Time,
   TimeUnit,
   Timestamp,
   Type,
+  Union,
   Utf8,
   Vector,
   makeVector as arrowMakeVector,
@@ -164,19 +169,17 @@ export function isMultiVector(value: unknown): value is MultiVector {
   return Array.isArray(value) && isIntoVector(value[0]);
 }
 
-// Float16Array is not in TypeScript's standard lib yet; access dynamically
-type Float16ArrayCtor = new (
-  ...args: unknown[]
-) => { buffer: ArrayBuffer; byteOffset: number; byteLength: number };
-const float16ArrayCtor = (globalThis as unknown as Record<string, unknown>)
-  .Float16Array as Float16ArrayCtor | undefined;
+function typedArrayTag(value: unknown): string | undefined {
+  return TYPED_ARRAY_TAG.call(value) as string | undefined;
+}
 
 export function isIntoVector(value: unknown): value is IntoVector {
+  const tag = typedArrayTag(value);
   return (
-    value instanceof Float32Array ||
-    value instanceof Float64Array ||
-    value instanceof Uint8Array ||
-    (float16ArrayCtor !== undefined && value instanceof float16ArrayCtor) ||
+    tag === "Float32Array" ||
+    tag === "Float64Array" ||
+    tag === "Uint8Array" ||
+    tag === "Float16Array" ||
     utilTypes.isPromise(value) ||
     (Array.isArray(value) &&
       (value.length === 0 || typeof value[0] === "number"))
@@ -190,20 +193,27 @@ export function isIntoVector(value: unknown): value is IntoVector {
 export function extractVectorBuffer(
   vector: Float32Array | Float64Array | Uint8Array,
 ): { data: Uint8Array; dtype: string } | null {
-  if (float16ArrayCtor !== undefined && vector instanceof float16ArrayCtor) {
+  const tag = typedArrayTag(vector);
+  if (tag === "Float16Array") {
     return {
       data: new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength),
       dtype: "float16",
     };
   }
-  if (vector instanceof Float64Array) {
+  if (tag === "Float64Array") {
     return {
       data: new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength),
       dtype: "float64",
     };
   }
-  if (vector instanceof Uint8Array && !(vector instanceof Float32Array)) {
-    return { data: vector, dtype: "uint8" };
+  if (tag === "Uint8Array") {
+    return {
+      data:
+        vector instanceof Uint8Array
+          ? vector
+          : new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength),
+      dtype: "uint8",
+    };
   }
   return null;
 }
@@ -231,29 +241,29 @@ export function isLargeBinary(value: unknown): value is LargeBinary {
 export function isUtf8(value: unknown): value is Utf8 {
   return value instanceof Utf8 || DataType.isUtf8(value);
 }
-export function isLargeUtf8(value: unknown): value is Utf8 {
-  return value instanceof Utf8 || DataType.isLargeUtf8(value);
+export function isLargeUtf8(value: unknown): value is LargeUtf8 {
+  return value instanceof LargeUtf8 || DataType.isLargeUtf8(value);
 }
-export function isBool(value: unknown): value is Utf8 {
-  return value instanceof Utf8 || DataType.isBool(value);
+export function isBool(value: unknown): value is Bool {
+  return value instanceof Bool || DataType.isBool(value);
 }
-export function isDecimal(value: unknown): value is Utf8 {
-  return value instanceof Utf8 || DataType.isDecimal(value);
+export function isDecimal(value: unknown): value is Decimal {
+  return value instanceof Decimal || DataType.isDecimal(value);
 }
-export function isDate(value: unknown): value is Utf8 {
-  return value instanceof Utf8 || DataType.isDate(value);
+export function isDate(value: unknown): value is Date_ {
+  return value instanceof Date_ || DataType.isDate(value);
 }
-export function isTime(value: unknown): value is Utf8 {
-  return value instanceof Utf8 || DataType.isTime(value);
+export function isTime(value: unknown): value is Time {
+  return value instanceof Time || DataType.isTime(value);
 }
-export function isTimestamp(value: unknown): value is Utf8 {
-  return value instanceof Utf8 || DataType.isTimestamp(value);
+export function isTimestamp(value: unknown): value is Timestamp {
+  return value instanceof Timestamp || DataType.isTimestamp(value);
 }
-export function isInterval(value: unknown): value is Utf8 {
-  return value instanceof Utf8 || DataType.isInterval(value);
+export function isInterval(value: unknown): value is Interval {
+  return value instanceof Interval || DataType.isInterval(value);
 }
-export function isDuration(value: unknown): value is Utf8 {
-  return value instanceof Utf8 || DataType.isDuration(value);
+export function isDuration(value: unknown): value is Duration {
+  return value instanceof Duration || DataType.isDuration(value);
 }
 export function isList(value: unknown): value is List {
   return value instanceof List || DataType.isList(value);
@@ -261,8 +271,8 @@ export function isList(value: unknown): value is List {
 export function isStruct(value: unknown): value is Struct {
   return value instanceof Struct || DataType.isStruct(value);
 }
-export function isUnion(value: unknown): value is Struct {
-  return value instanceof Struct || DataType.isUnion(value);
+export function isUnion(value: unknown): value is Union {
+  return value instanceof Union || DataType.isUnion(value);
 }
 export function isFixedSizeBinary(value: unknown): value is FixedSizeBinary {
   return value instanceof FixedSizeBinary || DataType.isFixedSizeBinary(value);
@@ -1312,13 +1322,26 @@ function isObject(value: unknown): value is Record<string, unknown> {
   );
 }
 
+/**
+ * Whether a record sets `key`.  Inherited keys count, except those that come
+ * from `Object.prototype`, which every plain record would otherwise appear to
+ * set: a record without a `constructor` field would get the `Object` function.
+ */
+function hasField(record: object, key: string): boolean {
+  let owner: object | null = record;
+  while (owner !== null && !Object.hasOwn(owner, key)) {
+    owner = Object.getPrototypeOf(owner);
+  }
+  return owner !== null && owner !== Object.prototype;
+}
+
 function valueAtPath(datum: Record<string, unknown>, path: string[]): unknown {
   let current: unknown = datum;
   for (const key of path) {
     if (current == null) {
       return null;
     }
-    if (isObject(current) && (Object.hasOwn(current, key) || key in current)) {
+    if (isObject(current) && hasField(current, key)) {
       current = current[key];
     } else {
       return undefined;
@@ -2108,7 +2131,8 @@ async function applyEmbeddings<T>(
     return table;
   }
 
-  let schemaMetadata = schema?.metadata || new Map<string, string>();
+  let schemaMetadata =
+    schema?.metadata ?? table.schema.metadata ?? new Map<string, string>();
 
   if (!(embeddings == null || embeddings === undefined)) {
     const registry = getRegistry();
@@ -2140,7 +2164,14 @@ async function applyEmbeddings<T>(
       // We have an empty table and it already has the embedding column so no work needs to be done
       // Note: we don't return an error like we did below because this is a common occurrence.  For example,
       // if we call convertToTable with 0 records and a schema that includes the embedding
-      return table;
+      let newTable = table;
+      if (schema != null) {
+        newTable = alignTable(newTable, schema as Schema);
+      }
+      return new ArrowTable(
+        new Schema(newTable.schema.fields, schemaMetadata),
+        newTable.batches,
+      );
     }
     const dimensions = embeddings.function.ndims();
     if (dimensions !== undefined) {
@@ -2365,7 +2396,8 @@ function materializeViewData(child: ArrowData, type: DataType): ArrowData {
  *
  * Tables without view columns are returned as-is.
  */
-function materializeViewColumns(table: ArrowTable): ArrowTable {
+/** @internal */
+export function materializeViewColumns(table: ArrowTable): ArrowTable {
   const replacements = new Map<number, DataType>();
   table.schema.fields.forEach((field, i) => {
     if (field.type.typeId === UTF8_VIEW_TYPE_ID) {
@@ -2416,8 +2448,9 @@ export async function fromTableToBuffer(
   if (schema !== undefined && schema !== null) {
     schema = sanitizeSchema(schema);
   }
+  const sanitized = sanitizeTable(table);
   return serializeTableToBuffer(
-    await applyEmbeddings(table, embeddings, schema),
+    await applyEmbeddings(sanitized, embeddings, schema),
   );
 }
 
@@ -2499,7 +2532,9 @@ export async function fromRecordBatchToBuffer(
   batch: RecordBatch,
 ): Promise<Buffer> {
   // Arrow writers require data types from their own library instance.
-  const table = sanitizeTable({ schema: batch.schema, batches: [batch] });
+  const table = materializeViewColumns(
+    sanitizeTable({ schema: batch.schema, batches: [batch] }),
+  );
   const writer = new RecordBatchFileWriter().writeAll(table);
   return bufferView(await writer.toUint8Array());
 }
@@ -2512,7 +2547,10 @@ export async function fromRecordBatchToBuffer(
 export async function fromRecordBatchToStreamBuffer(
   batch: RecordBatch,
 ): Promise<Buffer> {
-  const table = materializeViewColumns(new ArrowTable([batch]));
+  // Arrow writers require data types from their own library instance.
+  const table = materializeViewColumns(
+    sanitizeTable({ schema: batch.schema, batches: [batch] }),
+  );
   const writer = RecordBatchStreamWriter.writeAll(table);
   return bufferView(await writer.toUint8Array());
 }
@@ -2530,8 +2568,12 @@ export async function fromTableToStreamBuffer(
   embeddings?: EmbeddingFunctionConfig,
   schema?: SchemaLike,
 ): Promise<Buffer> {
+  if (schema !== undefined && schema !== null) {
+    schema = sanitizeSchema(schema);
+  }
+  const sanitized = sanitizeTable(table);
   const tableWithEmbeddings = materializeViewColumns(
-    await applyEmbeddings(table, embeddings, schema),
+    await applyEmbeddings(sanitized, embeddings, schema),
   );
   const writer = RecordBatchStreamWriter.writeAll(tableWithEmbeddings);
   return bufferView(await writer.toUint8Array());
@@ -2699,20 +2741,13 @@ export function ensureNestedFieldsExist(
     const completeRow: Record<string, unknown> = { ...row };
 
     for (const field of schema.fields) {
-      if (field.name in row) {
-        if (
-          isPlainStructField(field) &&
-          row[field.name] !== null &&
-          row[field.name] !== undefined
-        ) {
+      if (hasField(row, field.name)) {
+        const value = row[field.name];
+        if (isPlainStructField(field) && isStructValue(value)) {
           // Handle nested struct
-          const nestedValue = row[field.name] as Record<string, unknown>;
-          completeRow[field.name] = ensureStructFieldsExist(
-            nestedValue,
-            field.type,
-          );
+          completeRow[field.name] = ensureStructFieldsExist(value, field.type);
         } else {
-          // Non-struct field or null struct value
+          // Non-struct field, or a struct value that is not a record
           completeRow[field.name] = row[field.name];
         }
       } else {
@@ -2738,6 +2773,18 @@ function isPlainStructField(field: Field): boolean {
 }
 
 /**
+ * Only plain records are filled in. Any other value is left for schema
+ * inference to reject, rather than being turned into a struct of nulls.
+ */
+function isStructValue(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+/**
  * Recursively ensures that all fields in a struct type exist in the data,
  * filling missing fields with null values.
  */
@@ -2748,19 +2795,16 @@ function ensureStructFieldsExist(
   const completeStruct: Record<string, unknown> = { ...data };
 
   for (const childField of structType.children) {
-    if (childField.name in data) {
-      if (
-        isPlainStructField(childField) &&
-        data[childField.name] !== null &&
-        data[childField.name] !== undefined
-      ) {
+    if (hasField(data, childField.name)) {
+      const value = data[childField.name];
+      if (isPlainStructField(childField) && isStructValue(value)) {
         // Recursively handle nested struct
         completeStruct[childField.name] = ensureStructFieldsExist(
-          data[childField.name] as Record<string, unknown>,
+          value,
           childField.type,
         );
       } else {
-        // Non-struct field or null struct value
+        // Non-struct field, or a struct value that is not a record
         completeStruct[childField.name] = data[childField.name];
       }
     } else {

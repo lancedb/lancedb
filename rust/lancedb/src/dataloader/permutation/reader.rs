@@ -340,11 +340,98 @@ impl PermutationReader {
         }
     }
 
+    // Identity reads already have the row IDs in storage order. For plain
+    // Embedded columns, gather them without planning an IN filter per batch.
+    // Keep the two stages: a checkout between batches changes payload lookup.
+    async fn load_identity_batch(
+        base: &Arc<dyn BaseTable>,
+        ids: RecordBatch,
+        selection: Select,
+    ) -> Result<RecordBatch> {
+        use lance::dataset::{ProjectionRequest, mem_wal::DatasetMemWalExt};
+        let Some(native) = base.as_native() else {
+            return Self::load_batch(base, ids, selection, false).await;
+        };
+        if !native.pushdown_operations.is_empty() {
+            return Self::load_batch(base, ids, selection, false).await;
+        }
+        let columns: Vec<&str> = match &selection {
+            Select::Columns(names) => names.iter().map(String::as_str).collect(),
+            Select::Dynamic(pairs) if pairs.iter().all(|(n, e)| n == e) => {
+                pairs.iter().map(|p| p.0.as_str()).collect()
+            }
+            _ => return Self::load_batch(base, ids, selection, false).await,
+        };
+        if columns.is_empty()
+            || columns.iter().copied().collect::<HashSet<_>>().len() != columns.len()
+            || columns.iter().any(|n| {
+                n.starts_with('_')
+                    || !n
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c == b'_' || c.is_ascii_digit())
+            })
+        {
+            return Self::load_batch(base, ids, selection, false).await;
+        }
+        // Capture one coherent *payload batch*, not the lifetime of the reader.
+        let snapshot = base.query_snapshot().await?;
+        let Some(native) = snapshot.as_native() else {
+            return Self::load_batch(&snapshot, ids, selection, false).await;
+        };
+        let ds = native.dataset.get().await?;
+        let schema = ds.schema();
+        // Keep blobs, extension metadata and nontrivial selections on the
+        // existing query path, as well as tables with a live WAL overlay.
+        if !schema.metadata.is_empty()
+            || columns.iter().any(|name| {
+                schema.field(name).is_none_or(|f| {
+                    !f.metadata.is_empty()
+                        || f.is_blob()
+                        || f.children.iter().any(|c| {
+                            !c.metadata.is_empty() || c.is_blob() || !c.children.is_empty()
+                        })
+                        || !matches!(
+                            f.data_type(),
+                            arrow_schema::DataType::Int64
+                                | arrow_schema::DataType::Int32
+                                | arrow_schema::DataType::UInt64
+                                | arrow_schema::DataType::Float32
+                                | arrow_schema::DataType::Utf8
+                                | arrow_schema::DataType::FixedSizeList(_, _)
+                        )
+                })
+            })
+            || ds.mem_wal_index_details().await?.is_some()
+        {
+            return Self::load_batch(&snapshot, ids, selection, false).await;
+        }
+        let rowids = ids.column(0).as_primitive::<UInt64Type>();
+        let projection = match &selection {
+            Select::Dynamic(pairs) => Ok(ProjectionRequest::from_sql(pairs.clone())),
+            _ => ProjectionRequest::try_from_columns(&columns, schema),
+        };
+        if let Ok(proj) = projection
+            && let Ok(batch) = ds.take_rows(rowids.values(), proj).await
+            && batch.num_rows() == ids.num_rows()
+            && batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().as_str())
+                .eq(columns.iter().copied())
+        {
+            return Ok(batch);
+        }
+        // Preserve legacy errors for missing/deleted IDs, and unusual schemas.
+        Self::load_batch(&snapshot, ids, selection, false).await
+    }
+
     async fn row_ids_to_batches(
         base_table: Arc<dyn BaseTable>,
         row_ids: DatasetRecordBatchStream,
         selection: Select,
         base_only: bool,
+        identity: bool,
     ) -> Result<SendableRecordBatchStream> {
         let mut stream = row_ids
             .map_err(Error::from)
@@ -352,9 +439,15 @@ impl PermutationReader {
                 let selection = selection.clone();
                 let base_table = base_table.clone();
                 async move {
-                    Self::load_batch(&base_table, batch, selection, base_only)
-                        .await
-                        .map(Some)
+                    if identity {
+                        Self::load_identity_batch(&base_table, batch, selection)
+                            .await
+                            .map(Some)
+                    } else {
+                        Self::load_batch(&base_table, batch, selection, base_only)
+                            .await
+                            .map(Some)
+                    }
                 }
             })
             .boxed();
@@ -463,7 +556,14 @@ impl PermutationReader {
                 )
                 .await?
         };
-        Self::row_ids_to_batches(self.base_table.clone(), row_ids, selection, self.base_only).await
+        Self::row_ids_to_batches(
+            self.base_table.clone(),
+            row_ids,
+            selection,
+            self.base_only,
+            self.permutation_table.is_none(),
+        )
+        .await
     }
 
     /// If we are going to use `take` then we load the offset -> row id map once for the split and cache it

@@ -7,12 +7,12 @@ import io
 import os
 import urllib.parse as urlparse
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, List, Optional, Union
+from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 from urllib.request import url2pathname
 
 import numpy as np
 import pyarrow as pa
-from pydantic import PrivateAttr
+from pydantic import Field, PrivateAttr
 from tqdm import tqdm
 
 from ..util import attempt_import_or_raise
@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     import torch
 
 
-@register("open-clip")
+@register("open-clip", safe_to_restore=True)
 class OpenClipEmbeddings(ImageEmbeddingFunction):
     """
     An embedding function that uses the OpenClip API
@@ -37,7 +37,7 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
     name: str = "ViT-B-32"
     pretrained: str = "laion2b_s34b_b79k"
     device: str = "cpu"
-    batch_size: int = 64
+    batch_size: int = Field(default=64, gt=0)
     normalize: bool = True
     _model = PrivateAttr()
     _preprocess = PrivateAttr()
@@ -56,6 +56,13 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
         self._model, self._preprocess = model, preprocess
         self._tokenizer = open_clip.get_tokenizer(self.name)
         self._ndims = None
+
+    def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
+        # `pretrained` picks the checkpoint, which may be any URL, so it stands
+        # in for the revision.
+        if self._uses_default("name", "pretrained"):
+            return []
+        return [(self.name, self.pretrained)]
 
     def ndims(self):
         if self._ndims is None:

@@ -453,7 +453,11 @@ For the supported metric, how scoring works and a complete example, see the
 
 ### Search With Distance Range
 
-Use `distance_range` search when you need vectors within particular similarity bounds rather than just the closest neighbors. The system filters results to only include vectors that fall within your specified distance thresholds from the query.
+Use `distance_range` (`distanceRange` in TypeScript) to return results with distances
+in `[lower, upper)`. For [XTR multivector search](#advanced-example-xtr-embeddings),
+those bounds apply to the combined document distance returned in `_distance`.
+Choose cutoffs from unbounded query results so the cutoffs reflect the document
+scores for your embeddings and index.
 
 <CodeGroup>
 <CodeBlock filename="Python" language="python" icon="python">

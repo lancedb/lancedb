@@ -69,12 +69,23 @@ table.create_index(&["title"], Index::BTree(Default::default()))
     .await?;
 ```
 
-The SDK option is available in Python and Rust. TypeScript support is a separate
-follow-up. Remote use requires a server that supports the option.
+```typescript
+import { Index } from "@lancedb/lancedb";
+
+await table.createIndex("title", {
+  config: Index.btree(),
+  name: "title_idx",
+  existOk: true,
+});
+```
+
+The SDK option is available in Python, Rust and TypeScript (`existOk` on
+`createIndex` and `createIndexAsync`). Enterprise use requires a server that
+supports the option.
 
 An existing background build continues running. A completed submission handle
-for a skipped creation does not wait for that build; use `wait_for_index` when
-its completion is required.
+for a skipped creation does not wait for that build; use `wait_for_index`
+(`waitForIndex` in TypeScript) when its completion is required.
 
 */}
 

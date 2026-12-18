@@ -196,3 +196,16 @@ def test_ollama_source_embeddings_preserves_api_error(ollama_embeddings):
 
     assert error.value.status_code == 404
     assert len(requests) == 1
+
+
+@pytest.mark.parametrize("payload", [None, [[0.1], None], [[0.1], []]])
+def test_ollama_rejects_missing_embedding_values(monkeypatch, payload):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    func = get_registry().get("ollama").create()
+    client = Mock()
+    client.embed.return_value = SimpleNamespace(embeddings=payload)
+    monkeypatch.setattr(type(func), "_ollama_client", property(lambda self: client))
+    with pytest.raises(ValueError, match="Ollama returned .*embedding"):
+        func.generate_embeddings(["first", None, "last"])

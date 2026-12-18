@@ -39,6 +39,7 @@ import {
   tableToIPC,
 } from "../lancedb/arrow";
 import { EmbeddingFunction, LanceSchema } from "../lancedb/embedding";
+import { embedNonNullTexts } from "../lancedb/embedding/embedding_function";
 import { getRegistry, register } from "../lancedb/embedding/registry";
 import type { VectorQuery } from "../lancedb/query";
 import type { Table as LanceTable } from "../lancedb/table";
@@ -1064,6 +1065,72 @@ describe("embedding functions", () => {
     const vector0 = JSON.parse(JSON.stringify(arr[0].vector));
     expect(vector0).toEqual([1, 2, 3]);
   });
+
+  it("preserves embedding_functions metadata on empty createTable when vector column exists", async () => {
+    @register("empty-create-table-mock")
+    class EmptyCreateTableMockEmbedding extends EmbeddingFunction<string> {
+      ndims() {
+        return 3;
+      }
+      embeddingDataType(): Float {
+        return new Float32();
+      }
+      async computeQueryEmbeddings(_data: string) {
+        return [1, 2, 3];
+      }
+      async computeSourceEmbeddings(data: string[]) {
+        return Array.from({ length: data.length }).fill([
+          1, 2, 3,
+        ]) as number[][];
+      }
+    }
+
+    const schema = new Schema([
+      new Field("text", new Utf8(), true),
+      new Field(
+        "vector",
+        new FixedSizeList(3, new Field("item", new Float32(), true)),
+        true,
+      ),
+    ]);
+    const func = new EmptyCreateTableMockEmbedding();
+    const db = await connect(tmpDir.name);
+
+    const fromRecords = await db.createTable("empty_records", [], {
+      schema,
+      embeddingFunction: {
+        function: func,
+        sourceColumn: "text",
+      },
+    });
+    expect(
+      (await fromRecords.schema()).metadata.get("embedding_functions"),
+    ).toBeDefined();
+    await fromRecords.add([{ text: "hello world" }]);
+    // biome-ignore lint/suspicious/noExplicitAny: test
+    const rowsFromRecords = (await fromRecords.query().toArray()) as any[];
+    expect(Array.from(rowsFromRecords[0].vector)).toEqual([1, 2, 3]);
+
+    const customSchema = new Schema(
+      schema.fields,
+      new Map([["custom", "keep-me"]]),
+    );
+    const emptyArrow = new Table(customSchema);
+    const fromArrow = await db.createTable("empty_arrow", emptyArrow, {
+      embeddingFunction: {
+        function: func,
+        sourceColumn: "text",
+      },
+    });
+    const fromArrowSchema = await fromArrow.schema();
+    expect(fromArrowSchema.metadata.get("embedding_functions")).toBeDefined();
+    expect(fromArrowSchema.metadata.get("custom")).toBe("keep-me");
+    await fromArrow.add([{ text: "hello arrow" }]);
+    // biome-ignore lint/suspicious/noExplicitAny: test
+    const rowsFromArrow = (await fromArrow.query().toArray()) as any[];
+    expect(Array.from(rowsFromArrow[0].vector)).toEqual([1, 2, 3]);
+  });
+
   it("should append multiple Python embeddings with the same alias", async () => {
     @register("python-mock", { safeToRestore: true })
     // biome-ignore lint/correctness/noUnusedVariables: the decorator registers this class
@@ -2331,6 +2398,17 @@ describe("embedding functions", () => {
 
       table.close();
       db.close();
+    });
+  });
+
+  describe("empty input embedding", () => {
+    it("embedNonNullTexts returns [] without invoking embed for empty input", async () => {
+      const spy = jest.fn(async () => {
+        throw new Error("embed should not be called for empty input");
+      });
+
+      await expect(embedNonNullTexts([], spy)).resolves.toEqual([]);
+      expect(spy).not.toHaveBeenCalled();
     });
   });
 });

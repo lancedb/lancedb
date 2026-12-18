@@ -92,7 +92,12 @@ describe('nested blobs with blobMode "bytes"', () => {
       expect(result.schema.fields.map((field) => field.name)).toEqual(
         selectParent ? ["info"] : ["id", "info", "cover"],
       );
-      expect(result.schema.metadata).toEqual(schema.metadata);
+      expect(result.schema.metadata).toEqual(
+        new Map([
+          ["source", "nested-blobs"],
+          ["lance.blob.managed", "true"],
+        ]),
+      );
       const infoField = result.schema.fields.find(
         (field) => field.name === "info",
       )!;

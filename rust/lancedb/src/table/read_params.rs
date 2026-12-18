@@ -108,6 +108,25 @@ impl CacheSizeOverrides {
     }
 }
 
+/// Resolves [`ReadParams`] for opening a table, applying the deprecated
+/// `index_cache_size` entry count unless `lance_read_params` already specifies
+/// an explicit `session` or non-default `index_cache_size_bytes`.
+pub fn resolve_open_table_read_params(
+    lance_read_params: Option<ReadParams>,
+    index_cache_size: Option<u32>,
+) -> ReadParams {
+    let defaults = ReadParams::default();
+    let mut read_params = lance_read_params.unwrap_or_default();
+    if let Some(index_cache_size) = index_cache_size
+        && read_params.session.is_none()
+        && read_params.index_cache_size_bytes == defaults.index_cache_size_bytes
+    {
+        #[allow(deprecated)]
+        read_params.index_cache_size(index_cache_size as usize);
+    }
+    read_params
+}
+
 /// Applies a connection [`lance::session::Session`] to `read_params`, deriving
 /// an isolated table-scoped session when custom cache sizes are requested while
 /// retaining the connection session's resource limits and runtime configuration.

@@ -14,11 +14,13 @@
 //!  * Tables may be managed by a database system (e.g. Postgres)
 //!  * A custom table implementation (e.g. remote table, etc.) may be used
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
+use arrow_schema::Schema;
 use lance::dataset::ReadParams;
 use lance_io::object_store::ObjectStoreParams;
 use lance_namespace::LanceNamespace;
@@ -27,6 +29,7 @@ use lance_namespace::models::{
     DescribeNamespaceResponse, DropNamespaceRequest, DropNamespaceResponse, ListNamespacesRequest,
     ListNamespacesResponse, ListTablesRequest, ListTablesResponse,
 };
+use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 
 use crate::data::scannable::Scannable;
 use crate::docs::DocLink;
@@ -1021,6 +1024,22 @@ pub trait Database:
     /// This is useful for Python bindings where we want to return a Python
     /// namespace object rather than a Rust trait object.
     async fn namespace_client_config(&self) -> Result<(String, HashMap<String, String>)>;
+}
+
+/// Inherit the committed Managed Blob policy when an exist-ok request omits it.
+fn inherit_managed_blob_policy<'a>(requested: &'a Schema, existing: &Schema) -> Cow<'a, Schema> {
+    if let (None, Some(policy)) = (
+        requested.metadata().get(MANAGED_BLOBS_META_KEY),
+        existing.metadata().get(MANAGED_BLOBS_META_KEY),
+    ) {
+        let mut schema = requested.clone();
+        schema
+            .metadata
+            .insert(MANAGED_BLOBS_META_KEY.to_owned(), policy.clone());
+        Cow::Owned(schema)
+    } else {
+        Cow::Borrowed(requested)
+    }
 }
 
 /// Build base-store grants for idempotent `create_table(..., exist_ok=True)` retries.

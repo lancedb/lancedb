@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-import { isAnyArrayBuffer, isFloat32Array } from "node:util/types";
+import {
+  isAnyArrayBuffer,
+  isDate,
+  isFloat32Array,
+  isUint8Array,
+} from "node:util/types";
 
 export type IntoSql =
   | string
@@ -11,6 +16,7 @@ export type IntoSql =
   | Date
   | ArrayBufferLike
   | Buffer
+  | Uint8Array
   | IntoSql[];
 
 const INT64_MIN = -(1n << 63n);
@@ -61,8 +67,8 @@ function toSqlLiteral(value: IntoSql): string {
     return value ? "TRUE" : "FALSE";
   } else if (value === null) {
     return "NULL";
-  } else if (value instanceof Date) {
-    return `'${value.toISOString()}'`;
+  } else if (isDate(value)) {
+    return `'${Date.prototype.toISOString.call(value)}'`;
   } else if (Array.isArray(value)) {
     const elements = value.map(toSqlLiteral).join(", ");
     // Lance only accepts literals inside brackets. Nested arrays and casts
@@ -75,6 +81,12 @@ function toSqlLiteral(value: IntoSql): string {
     return hasExpression ? `make_array(${elements})` : `[${elements}]`;
   } else if (Buffer.isBuffer(value)) {
     return `X'${value.toString("hex")}'`;
+  } else if (isUint8Array(value)) {
+    return `X'${Buffer.from(
+      value.buffer,
+      value.byteOffset,
+      value.byteLength,
+    ).toString("hex")}'`;
   } else if (isAnyArrayBuffer(value)) {
     return `X'${Buffer.from(value).toString("hex")}'`;
   } else {

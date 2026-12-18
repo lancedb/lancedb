@@ -62,6 +62,17 @@ table names. `db.list_tables().tables` is a list of the first page; `limit`
 controls its page size and `page_token` resumes at a saved token. The same
 patterns apply to `list_namespaces()`. Other resource listings use `page_limit`.
 
+A synchronous connection can also be iterated directly. It yields the table
+names in the root namespace, across all pages:
+
+```python
+for name in db:
+    print(name)
+```
+
+`list(db)` works too, but Python calls `len(db)` first to size the list, so it
+lists every page twice. `list(db.list_tables())` lists each page once.
+
 For existence checks, use `db.table_exists(["events"])` or `"events" in db`.
 These look up the table directly and work even when the database has more than
 100 tables. For a table in a namespace, include the namespace segments:
@@ -763,6 +774,8 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.functions.FunctionOutput
 
+::: lancedb.functions.FixedInitialization
+
 ::: lancedb.functions.FunctionSignature
 
 ::: lancedb.functions.PythonEnvironmentSpec
@@ -774,6 +787,27 @@ with BlobReader(read_range, len(payload)) as reader:
 ::: lancedb.functions.function
 
 ::: lancedb.functions.FunctionDefinition
+
+### Worker types in Python module Functions
+
+Use `@lancedb.function(source="module")` to declare a Function in the Python
+module the worker imports. To register a plain callable from a module that
+uses worker types, use `FunctionDefinition.from_module(..., worker_api=True)`.
+Import `BlobReader` for streaming Blob v2 inputs, `BlobWriter` for streaming
+Blob v2 outputs during computed-column refresh, and `Table` to annotate a
+generator that yields rows for a SQL table-returning Function. All three are
+available from `lancedb.worker`.
+
+This mode requires an Enterprise deployment with module Function support.
+The worker provides these imports when its environment has no LanceDB SDK.
+If the environment installs LanceDB, use a version with module Function
+worker support. The worker imports the authored module when it initializes.
+An incompatible SDK, a missing dependency, or another import error can fail
+initialization after the Function version has been published.
+
+::: lancedb.worker
+    options:
+      members: false
 
 ::: lancedb.functions.FunctionDryRunResult
 

@@ -88,7 +88,12 @@ def test_gemini_multimodal_image_table_and_text_query(gemini, mem_db):
 
 @pytest.mark.parametrize(
     ("embeddings", "message"),
-    [([], "0 embeddings for 1 inputs"), ([SimpleNamespace(values=[1])], "shape")],
+    [
+        ([], "0 embeddings for 1 inputs"),
+        ([None], "missing embedding values"),
+        ([SimpleNamespace(values=None)], "missing embedding values"),
+        ([SimpleNamespace(values=[1])], "shape"),
+    ],
 )
 def test_gemini_multimodal_rejects_bad_response(gemini, embeddings, message):
     model, embed_content = gemini
@@ -102,6 +107,10 @@ def test_gemini_multimodal_skips_empty_sources(gemini):
     model, embed_content = gemini
 
     assert model.compute_source_embeddings(pa.array([None, ""])) == [None, None]
+    assert model.compute_source_embeddings(pa.array([None, b""])) == [None, None]
+    assert model.compute_source_embeddings(b"") == [None]
     with pytest.raises(ValueError, match="non-empty query"):
         model.compute_query_embeddings(" ")
+    with pytest.raises(ValueError, match="non-empty query"):
+        model.compute_query_embeddings(b"")
     embed_content.assert_not_called()

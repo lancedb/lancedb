@@ -99,7 +99,10 @@ export interface CreateTableOptions {
    *
    * If the data is an Arrow table, its columns keep the types they have there,
    * also if this schema declares others.  Build the Arrow columns with the types
-   * you want to store.  Arrays of records are converted to this schema.
+   * you want to store.  Arrays of records are converted to this schema: a
+   * field that no record sets is null, and a struct that a record leaves out
+   * gets null children.  Pass `null` for an optional struct whose children
+   * are not nullable.
    */
   schema?: SchemaLike;
   embeddingFunction?: EmbeddingFunctionConfig;
@@ -783,10 +786,8 @@ export class LocalConnection extends Connection {
   }
 
   listMaterializedViews(options: ListingOptions = {}): Listing<string> {
-    validateListingOptions(options);
-    return new Listing(
-      this.inner.listMaterializedViews(options.pageToken, options.pageLimit),
-    );
+    const { pageToken, pageLimit } = validateListingOptions(options);
+    return new Listing(this.inner.listMaterializedViews(pageToken, pageLimit));
   }
 
   async dropMaterializedView(
@@ -836,13 +837,9 @@ export class LocalConnection extends Connection {
     namespacePath?: string[],
     options: ListingOptions = {},
   ): Listing<string> {
-    validateListingOptions(options);
+    const { pageToken, pageLimit } = validateListingOptions(options);
     return new Listing(
-      this.inner.listViews(
-        namespacePath ?? [],
-        options.pageToken,
-        options.pageLimit,
-      ),
+      this.inner.listViews(namespacePath ?? [], pageToken, pageLimit),
     );
   }
 
@@ -850,13 +847,9 @@ export class LocalConnection extends Connection {
     namespacePath?: string[],
     options: ListingOptions = {},
   ): Listing<string> {
-    validateListingOptions(options);
+    const { pageToken, pageLimit } = validateListingOptions(options);
     return new Listing(
-      this.inner.listTables(
-        namespacePath ?? [],
-        options.pageToken,
-        options.pageLimit,
-      ),
+      this.inner.listTables(namespacePath ?? [], pageToken, pageLimit),
     );
   }
 
@@ -900,13 +893,20 @@ export class LocalConnection extends Connection {
       isShallow?: boolean;
     },
   ): Promise<Table> {
+    const targetNamespacePath = options?.targetNamespacePath ?? [];
+    const sourceVersion = options?.sourceVersion;
+    if (sourceVersion !== undefined && sourceVersion !== null) {
+      validateNonNegativeInteger(sourceVersion, "sourceVersion");
+    }
+    const sourceTag = options?.sourceTag ?? null;
+    const isShallow = options?.isShallow ?? true;
     const innerTable = await this.inner.cloneTable(
       targetTableName,
       sourceUri,
-      options?.targetNamespacePath ?? [],
-      options?.sourceVersion ?? null,
-      options?.sourceTag ?? null,
-      options?.isShallow ?? true,
+      targetNamespacePath,
+      sourceVersion ?? null,
+      sourceTag,
+      isShallow,
     );
 
     return new LocalTable(innerTable);
@@ -1072,13 +1072,9 @@ export class LocalConnection extends Connection {
     namespacePath?: string[],
     options: ListingOptions = {},
   ): Listing<string> {
-    validateListingOptions(options);
+    const { pageToken, pageLimit } = validateListingOptions(options);
     return new Listing(
-      this.inner.listNamespaces(
-        namespacePath ?? [],
-        options.pageToken,
-        options.pageLimit,
-      ),
+      this.inner.listNamespaces(namespacePath ?? [], pageToken, pageLimit),
     );
   }
 
@@ -1122,10 +1118,8 @@ export class LocalConnection extends Connection {
   }
 
   listJobs(options: ListingOptions = {}): Listing<JobInfo> {
-    validateListingOptions(options);
-    return new Listing(
-      this.inner.listJobs(options.pageToken, options.pageLimit),
-    );
+    const { pageToken, pageLimit } = validateListingOptions(options);
+    return new Listing(this.inner.listJobs(pageToken, pageLimit));
   }
 
   async cancelJob(jobId: string): Promise<boolean> {
@@ -1228,7 +1222,7 @@ async function parseTableData(
     }
   } else {
     let records = data as Record<string, unknown>[];
-    if (schema?.metadata?.has("embedding_functions")) {
+    if (schema !== undefined) {
       records = ensureNestedFieldsExist(records, schema);
     }
     records = await resolveBlobInputs(records, schema);

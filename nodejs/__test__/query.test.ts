@@ -10,17 +10,96 @@ import {
   type Table,
   UnsupportedMetadataError,
   connect,
+  makeJsonField,
 } from "../lancedb";
 import {
   Field,
   FixedSizeList,
   Float32,
+  Int32,
   Int64,
   Schema,
+  Struct,
   Utf8,
   makeArrowTable,
 } from "../lancedb/arrow";
 import { Index } from "../lancedb/indices";
+
+describe("Query column array snapshots", () => {
+  let table: Table;
+
+  beforeAll(async () => {
+    const db = await connect("memory://");
+    table = await db.createTable("documents", [
+      { id: 1, title: "match", body: "other", vector: [1, 0] },
+      { id: 2, title: "other", body: "match", vector: [0, 1] },
+    ]);
+    for (const column of ["title", "body"]) {
+      await table.createIndex(column, { config: Index.fts() });
+    }
+  });
+
+  it.each(["auto", "fts"])(
+    "%s search uses its original full-text columns",
+    async (queryType) => {
+      const columns = ["title"];
+      const search = () =>
+        table.search("match", queryType, columns).select(["id", "_score"]);
+      const title = search().toArray();
+      columns[0] = "body";
+      const body = search().toArray();
+
+      const [titleRows, bodyRows] = await Promise.all([title, body]);
+      expect(titleRows.map((row) => row.id)).toEqual([1]);
+      expect(bodyRows.map((row) => row.id)).toEqual([2]);
+    },
+  );
+
+  it.each(["auto", "fts"])(
+    "%s search keeps the selected schema even when no rows match",
+    async (queryType) => {
+      const projection = ["id", "_score"];
+      const results = table
+        .search("nohits", queryType, "title")
+        .select(projection)
+        .toArrow();
+      projection[0] = "body";
+
+      const result = await results;
+      expect(result.numRows).toBe(0);
+      expect(result.schema.fields.map((field) => field.name)).toEqual([
+        "id",
+        "_score",
+      ]);
+    },
+  );
+
+  it("keeps the projection when a promised vector delays preparation", async () => {
+    const projection = ["id", "_distance"];
+    const result = table
+      .vectorSearch(Promise.resolve([1, 0]))
+      .limit(1)
+      .select(projection)
+      .toArray();
+    projection[0] = "body";
+
+    const [row] = await result;
+    expect(Object.keys(row)).toEqual(["id", "_distance"]);
+    expect(row.id).toBe(1);
+  });
+
+  it("keeps full-text columns passed to a deferred search builder", async () => {
+    const columns = ["title"];
+    const result = table
+      .search("match", "auto", "title")
+      .fullTextSearch("match", { columns })
+      .select(["id", "_score"])
+      .toArray();
+    columns[0] = "body";
+
+    expect((await result).map((row) => row.id)).toEqual([1]);
+  });
+});
 
 describe("Search subquery filters", () => {
   const documentIdColumn = "document_id";
@@ -992,5 +1071,108 @@ describe("useScalarIndex", () => {
     expect(ids(await vectorSearch().useScalarIndex(false).toArray())).toEqual(
       ids(await vectorSearch().toArray()),
     );
+  });
+});
+
+describe("Query parseJson with wide schemas", () => {
+  const rowCount = 30;
+  const columnPairs = 20;
+  const json = (row: number, col: number) =>
+    JSON.stringify({ row, col, nested: { value: row * col } });
+  let table: Table;
+
+  beforeAll(async () => {
+    const db = await connect("memory://");
+    const fields: Field[] = [new Field("id", new Int32(), false)];
+    for (let col = 0; col < columnPairs; col++) {
+      fields.push(makeJsonField(`json_${col}`));
+      fields.push(new Field(`text_${col}`, new Utf8(), true));
+    }
+    fields.push(
+      new Field(
+        "nested",
+        new Struct([makeJsonField("payload"), new Field("label", new Utf8())]),
+        true,
+      ),
+    );
+    table = await db.createEmptyTable("wide_json", new Schema(fields));
+    await table.add(
+      Array.from({ length: rowCount }, (_, row) => {
+        const record: Record<string, unknown> = { id: row };
+        for (let col = 0; col < columnPairs; col++) {
+          // Every third JSON value and every fifth text value is null.
+          record[`json_${col}`] = (row + col) % 3 === 0 ? null : json(row, col);
+          record[`text_${col}`] = (row + col) % 5 === 0 ? null : json(row, col);
+        }
+        record.nested =
+          row % 4 === 0 ? null : { payload: json(row, 0), label: json(row, 1) };
+        return record;
+      }),
+    );
+  });
+
+  it("looks up each field once per result, not once per row value", async () => {
+    const originalFind = Array.prototype.find;
+    let fieldScans = 0;
+    const spy = jest
+      .spyOn(Array.prototype, "find")
+      .mockImplementation(function (this: unknown[], ...args: unknown[]) {
+        if (this[0] instanceof Field) {
+          fieldScans += 1;
+        }
+        return (originalFind as (...a: unknown[]) => unknown).apply(this, args);
+      } as typeof Array.prototype.find);
+    try {
+      const rows = await table.query().toArray({ parseJson: true });
+      expect(rows).toHaveLength(rowCount);
+    } finally {
+      spy.mockRestore();
+    }
+    // Rows times columns is 1,260 scans if each value looks its field up.
+    expect(fieldScans).toBeLessThan(rowCount);
+  });
+
+  it("parses JSON columns and leaves other values unchanged", async () => {
+    const raw = await table.query().toArray();
+    const rows = await table
+      .query()
+      .where("id >= 0")
+      .toArray({ parseJson: true });
+    const rawById = new Map(raw.map((row) => [row.id, row]));
+    expect(rows).toHaveLength(rowCount);
+    for (const row of rows) {
+      const source = rawById.get(row.id);
+      expect(Object.keys(row)).toEqual(Object.keys(source));
+      for (let col = 0; col < columnPairs; col++) {
+        const jsonValue = source[`json_${col}`];
+        expect(row[`json_${col}`]).toEqual(
+          jsonValue === null ? null : JSON.parse(jsonValue),
+        );
+        expect(row[`text_${col}`]).toBe(source[`text_${col}`]);
+      }
+      if (row.id % 4 === 0) {
+        expect(row.nested).toBeNull();
+      } else {
+        expect(row.nested.payload).toEqual(JSON.parse(json(row.id, 0)));
+        expect(row.nested.label).toBe(json(row.id, 1));
+      }
+    }
+  });
+
+  it("parses only the projected JSON columns", async () => {
+    const rows = await table
+      .query()
+      .select(["id", "json_3", "text_3", "json_17"])
+      .toArray({ parseJson: true });
+    expect(rows).toHaveLength(rowCount);
+    for (const row of rows) {
+      expect(Object.keys(row).sort()).toEqual(
+        ["id", "json_17", "json_3", "text_3"].sort(),
+      );
+      expect(row.json_3).toEqual(
+        (row.id + 3) % 3 === 0 ? null : JSON.parse(json(row.id, 3)),
+      );
+      expect(row.text_3).toBe((row.id + 3) % 5 === 0 ? null : json(row.id, 3));
+    }
   });
 });

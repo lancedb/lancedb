@@ -5,9 +5,17 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vm from "node:vm";
 import {
+  Bool as PinnedBool,
+  DateDay as PinnedDateDay,
+  Decimal as PinnedDecimal,
   Field as PinnedField,
   FixedSizeList as PinnedFixedSizeList,
   Float32 as PinnedFloat32,
+  IntervalYearMonth as PinnedIntervalYearMonth,
+  LargeUtf8 as PinnedLargeUtf8,
+  TimeSecond as PinnedTimeSecond,
+  Union as PinnedUnion,
+  UnionMode as PinnedUnionMode,
   vectorFromArray as pinnedVectorFromArray,
 } from "apache-arrow";
 
@@ -24,17 +32,32 @@ import {
   Struct as CurrentStruct,
   TimeUnit as CurrentTimeUnit,
   Timestamp as CurrentTimestamp,
+  Type as CurrentType,
   Utf8 as CurrentUtf8,
   Vector as CurrentVector,
   convertToTable,
   tableFromIPC as currentTableFromIPC,
   dataTypeToJson,
+  extractVectorBuffer,
   fromBufferToRecordBatch,
   fromDataToBuffer,
   fromRecordBatchToBuffer,
+  fromRecordBatchToStreamBuffer,
   fromTableToBuffer,
+  fromTableToStreamBuffer,
+  isBool,
+  isDate,
+  isDecimal,
+  isDuration,
+  isInterval,
   isIntoVector,
+  isLargeUtf8,
   isMultiVector,
+  isStruct,
+  isTime,
+  isTimestamp,
+  isUnion,
+  isUtf8,
   makeArrowTable,
   makeArrowTableInternal,
   makeEmptyTable,
@@ -224,6 +247,95 @@ it("classifies single and multi-vector inputs including promised vectors", () =>
   expect(isIntoVector(foreignPromise)).toBe(true);
   expect(isMultiVector([foreignPromise, [3, 4]])).toBe(true);
   expect(isIntoVector([foreignPromise, [3, 4]])).toBe(false);
+
+  const foreignF32 = vm.runInNewContext("new Float32Array([1, 2])");
+  const foreignF64 = vm.runInNewContext("new Float64Array([1.5, 2.5])");
+  const foreignU8 = vm.runInNewContext("new Uint8Array([1, 2])");
+  expect(isIntoVector(foreignF32)).toBe(true);
+  expect(isIntoVector(foreignF64)).toBe(true);
+  expect(isIntoVector(foreignU8)).toBe(true);
+  expect(isMultiVector([foreignF32, foreignF32])).toBe(true);
+  expect(isIntoVector([foreignF32, foreignF32])).toBe(false);
+  expect(isIntoVector({ [Symbol.toStringTag]: "Float32Array" })).toBe(false);
+
+  expect(extractVectorBuffer(foreignF32)).toBeNull();
+  const extractedF64 = extractVectorBuffer(foreignF64);
+  expect(extractedF64?.dtype).toBe("float64");
+  expect(extractedF64?.data).toBeInstanceOf(Uint8Array);
+  expect(
+    new Float64Array(
+      extractedF64!.data.buffer,
+      extractedF64!.data.byteOffset,
+      extractedF64!.data.byteLength / 8,
+    ),
+  ).toEqual(new Float64Array([1.5, 2.5]));
+
+  const extractedU8 = extractVectorBuffer(foreignU8);
+  expect(extractedU8?.dtype).toBe("uint8");
+  expect(extractedU8?.data).toBeInstanceOf(Uint8Array);
+  expect(Array.from(extractedU8!.data)).toEqual([1, 2]);
+
+  if (
+    typeof (globalThis as Record<string, unknown>).Float16Array === "function"
+  ) {
+    const foreignF16 = vm.runInNewContext("new Float16Array([1.0, 2.0])");
+    expect(isIntoVector(foreignF16)).toBe(true);
+    expect(isMultiVector([foreignF16, foreignF16])).toBe(true);
+    const extractedF16 = extractVectorBuffer(foreignF16);
+    expect(extractedF16?.dtype).toBe("float16");
+    expect(extractedF16?.data).toBeInstanceOf(Uint8Array);
+    expect(extractedF16?.data.byteLength).toBe(4);
+  }
+});
+
+it("matches only the intended Arrow DataType in exported type guards", () => {
+  const utf8 = new CurrentUtf8();
+  const structType = new CurrentStruct([]);
+
+  expect(isUtf8(utf8)).toBe(true);
+  expect(isStruct(structType)).toBe(true);
+
+  const guards: Array<[string, (v: unknown) => boolean, unknown]> = [
+    ["isLargeUtf8", isLargeUtf8, new PinnedLargeUtf8()],
+    ["isBool", isBool, new PinnedBool()],
+    ["isDecimal", isDecimal, new PinnedDecimal(2, 10)],
+    ["isDate", isDate, new PinnedDateDay()],
+    ["isTime", isTime, new PinnedTimeSecond()],
+    ["isTimestamp", isTimestamp, new CurrentTimestamp(CurrentTimeUnit.SECOND)],
+    ["isInterval", isInterval, new PinnedIntervalYearMonth()],
+    ["isDuration", isDuration, new CurrentDuration(CurrentTimeUnit.SECOND)],
+    [
+      "isUnion",
+      isUnion,
+      new PinnedUnion(
+        PinnedUnionMode.Dense,
+        [0],
+        [new PinnedField("a", utf8, true)],
+      ),
+    ],
+  ];
+
+  for (const [, guard, sample] of guards) {
+    expect(guard(sample)).toBe(true);
+    expect(guard(utf8)).toBe(false);
+    expect(guard(structType)).toBe(false);
+  }
+
+  // Trailing-null FixedSizeList<Utf8> exercises fillerValue(new Utf8()), which
+  // previously misclassified Utf8 as Bool and filled with `false` instead of `null`.
+  const schema = new CurrentSchema([
+    new CurrentField(
+      "tags",
+      new CurrentFixedSizeList(2, new CurrentField("item", utf8, true)),
+      true,
+    ),
+  ]);
+  const table = makeArrowTable([{ tags: ["a", "b"] }, { tags: null }], {
+    schema,
+  });
+  expect(table.numRows).toBe(2);
+  expect(Array.from(table.getChild("tags")!.get(0)!)).toEqual(["a", "b"]);
+  expect(table.getChild("tags")!.get(1)).toBeNull();
 });
 
 // biome-ignore lint/suspicious/noExplicitAny: skip
@@ -1553,6 +1665,50 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       expect(table2.schema).toEqual(schema);
     });
 
+    it("will store null for missing fields named like Object.prototype members", function () {
+      const table = makeArrowTable([
+        { id: 1, constructor: "a", valueOf: 2 },
+        { id: 2 },
+      ]);
+      expect(table.getChild("constructor")?.toArray()).toEqual(["a", null]);
+      expect(table.getChild("valueOf")?.get(1)).toBeNull();
+
+      class Row {
+        [key: string]: unknown;
+        id = 3;
+        get valueOf() {
+          return 4;
+        }
+      }
+      const withGetter = makeArrowTable([{ id: 1, valueOf: 2 }, new Row()]);
+      expect(withGetter.getChild("valueOf")?.get(1)).toBe(4);
+
+      const schema = new Schema([
+        new Field("id", new Int32(), false),
+        new Field("constructor", new Utf8(), true),
+        new Field(
+          "meta",
+          new Struct([
+            new Field("a", new Int32(), true),
+            new Field("toString", new Utf8(), true),
+          ]),
+          true,
+        ),
+      ]);
+      const table2 = makeArrowTable(
+        [
+          { id: 1, constructor: "a", meta: { a: 1, toString: "b" } },
+          { id: 2, meta: { a: 2 } },
+        ],
+        { schema },
+      );
+      expect(table2.getChild("constructor")?.toArray()).toEqual(["a", null]);
+      expect(table2.getChild("meta")?.getChild("toString")?.toArray()).toEqual([
+        "b",
+        null,
+      ]);
+    });
+
     it("will handle missing columns in schema alignment when using embeddings", async function () {
       const schema = new Schema(
         [
@@ -1664,6 +1820,40 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       expect(metadataColumn?.type.toString()).toBe(
         "Struct<{version:Int32, author:Utf8, created_at:Utf8}>",
       );
+    });
+
+    it("will fill missing fields named like Object.prototype members with null when using embeddings", async function () {
+      const schema = new Schema(
+        [
+          new Field("id", new Utf8(), true),
+          new Field("constructor", new Utf8(), true),
+          new Field(
+            "metadata",
+            new Struct([
+              new Field("version", new Int32(), true),
+              new Field("toString", new Utf8(), true),
+            ]),
+            true,
+          ),
+        ],
+        new Map([["embedding_functions", JSON.stringify([])]]),
+      );
+
+      const data: Array<Record<string, unknown>> = [
+        {
+          id: "doc1",
+          constructor: "a",
+          metadata: { version: 1, toString: "b" },
+        },
+        { id: "doc2", metadata: { version: 2 } },
+      ];
+
+      const table = await convertToTable(data, undefined, { schema });
+
+      expect(table.getChild("constructor")?.toArray()).toEqual(["a", null]);
+      expect(
+        table.getChild("metadata")?.getChild("toString")?.toArray(),
+      ).toEqual(["b", null]);
     });
 
     it("will handle multiple levels of nested structures", async function () {
@@ -2408,6 +2598,82 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       const result = await fromBufferToRecordBatch(Buffer.from([0x01, 0x02])); // bad data
       expect(result).toEqual(null);
     });
+
+    it("sanitizes cross-copy tables and batches for stream and file buffers", async function () {
+      const table = arrow.tableFromArrays({
+        id: [1, 2],
+        text: ["alpha", "beta"],
+      });
+      const batch = table.batches[0];
+
+      const batchStream = await fromRecordBatchToStreamBuffer(
+        batch as Parameters<typeof fromRecordBatchToStreamBuffer>[0],
+      );
+      expect(
+        currentTableFromIPC(batchStream)
+          .toArray()
+          .map((row) => row.toJSON()),
+      ).toEqual([
+        { id: 1, text: "alpha" },
+        { id: 2, text: "beta" },
+      ]);
+
+      const tableStream = await fromTableToStreamBuffer(
+        table as Parameters<typeof fromTableToStreamBuffer>[0],
+      );
+      expect(
+        currentTableFromIPC(tableStream)
+          .toArray()
+          .map((row) => row.toJSON()),
+      ).toEqual([
+        { id: 1, text: "alpha" },
+        { id: 2, text: "beta" },
+      ]);
+
+      const tableBuf = await fromTableToBuffer(
+        table as Parameters<typeof fromTableToBuffer>[0],
+      );
+      expect(
+        currentTableFromIPC(tableBuf)
+          .toArray()
+          .map((row) => row.toJSON()),
+      ).toEqual([
+        { id: 1, text: "alpha" },
+        { id: 2, text: "beta" },
+      ]);
+    });
+
+    // View types were introduced in Arrow JS 21; older host Arrow rejects Utf8View in sanitizeTable.
+    ("Utf8View" in CurrentType ? it : it.skip)(
+      "materializes sliced Utf8View batches in fromRecordBatchToBuffer",
+      async function () {
+        const arrowWithViews = arrow as unknown as {
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Utf8View?: new () => unknown;
+          vectorFromArray: (values: unknown[], type: unknown) => unknown;
+          tableFromArrays: (cols: Record<string, unknown>) => {
+            slice: (begin: number) => {
+              batches: Parameters<typeof fromRecordBatchToBuffer>[0][];
+            };
+          };
+        };
+        if (typeof arrowWithViews.Utf8View !== "function") {
+          return;
+        }
+        const longText = "a string longer than twelve inline bytes";
+        const table = arrowWithViews.tableFromArrays({
+          text: arrowWithViews.vectorFromArray(
+            ["prefix", longText, "tail"],
+            new arrowWithViews.Utf8View(),
+          ),
+        });
+        const slicedBatch = table.slice(1).batches[0];
+        const buffer = await fromRecordBatchToBuffer(slicedBatch);
+        const decoded = currentTableFromIPC(buffer);
+        expect(decoded.schema.fields[0].type.toString()).toBe("Utf8");
+        expect(decoded.getChild("text")?.toArray()).toEqual([longText, "tail"]);
+      },
+    );
   });
 
   describe("boolean null handling", function () {

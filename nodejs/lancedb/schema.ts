@@ -258,21 +258,27 @@ class SchemaInferrer {
 
     const configuredVector =
       path.length === 1 ? this.options.vectorColumns[path[0]] : undefined;
-    if (configuredVector !== undefined) {
+    const itemType = this.inferArrayItemType(value, path);
+    if (
+      configuredVector !== undefined &&
+      (itemType === undefined
+        ? value.every((item) => item == null)
+        : DataType.isFloat(itemType))
+    ) {
       return new FixedSizeList(
         value.length,
         new Field("item", sanitizeType(configuredVector.type), true),
       );
     }
 
-    const itemType = this.inferArrayItemType(value, path);
     if (itemType === undefined) {
       return undefined;
     }
 
-    // A list of dates is never a vector, whatever the column is called.
+    // Only 1D lists of floats infer as fixed-size vectors; non-float lists
+    // (strings, booleans, dates, nested multivectors) stay List<itemType>.
     return nameSuggestsVectorColumn(path[path.length - 1]) &&
-      !holdsTimestamps(itemType)
+      DataType.isFloat(itemType)
       ? new FixedSizeList(value.length, new Field("item", new Float32(), true))
       : new List(new Field("item", itemType, true));
   }
@@ -806,13 +812,6 @@ function schemaInferenceError(
     `Failed to infer schema for data. Previously inferred type ${currentType} ` +
       `but found ${newType} for field ${path.join(".")} at row ${row}. ` +
       "Consider providing an explicit schema.",
-  );
-}
-
-function holdsTimestamps(type: DataType): boolean {
-  return (
-    DataType.isTimestamp(type) ||
-    (DataType.isList(type) && holdsTimestamps(type.children[0].type))
   );
 }
 

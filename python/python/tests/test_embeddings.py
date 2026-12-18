@@ -1134,8 +1134,14 @@ def test_embedding_function_variables():
     func = registry.get("variable-testing").create(key1="$var:test:some_value")
     assert func.key1 == "some_value"
 
-    # Should set a variable that the embedding function understands
+    # Secret variables only go into sensitive fields
     registry.set_var("test", "some_value")
+    with pytest.raises(ValueError, match="Variable 'test' is secret") as exc_info:
+        registry.get("variable-testing").create(key1="$var:test")
+    assert "some_value" not in str(exc_info.value)
+
+    # Should set a variable that the embedding function understands
+    registry.set_var("test", "some_value", secret=False)
     func = registry.get("variable-testing").create(key1="$var:test")
     assert func.key1 == "some_value"
 
@@ -1929,6 +1935,26 @@ def _run_with_retry(side_effect, **kwargs):
     return mock_func, sleeps, error
 
 
+@pytest.mark.parametrize("max_retries", [0, 1, 3])
+@pytest.mark.parametrize("error_type", [TimeoutError, _HttpStatusError])
+def test_retry_preserves_original_error_when_exhausted(max_retries, error_type):
+    original = (
+        error_type(503, "provider unavailable")
+        if error_type is _HttpStatusError
+        else error_type("provider unavailable")
+    )
+    mock_func, sleeps, error = _run_with_retry(original, max_retries=max_retries)
+    assert error is original
+    assert mock_func.call_count == max_retries + 1
+    assert len(sleeps) == max_retries
+
+
+@pytest.mark.parametrize("max_retries", [-1, -10])
+def test_embedding_rejects_negative_max_retries(max_retries):
+    with pytest.raises(ValueError, match="max_retries"):
+        MockTextEmbeddingFunction(max_retries=max_retries)
+
+
 @pytest.mark.parametrize("status", [400, 401, 403, 404, 405, 410, 413, 422])
 @pytest.mark.parametrize("make_error", [_HttpStatusError, _ResponseStatusError])
 def test_retry_does_not_retry_permanent_http_errors(status, make_error):
@@ -2020,17 +2046,6 @@ def test_retry_authentication_error_by_name_not_retried():
     assert sleeps == []
 
 
-def test_retry_gives_up_after_max_retries_with_original_error_attached():
-    original = _HttpStatusError(503, "overloaded")
-    mock_func, sleeps, error = _run_with_retry(original, max_retries=3)
-
-    assert mock_func.call_count == 4
-    assert len(sleeps) == 3
-    assert "Maximum number of retries (3) exceeded" in str(error)
-    assert error.args[1] is original
-    assert error.__cause__ is original
-
-
 def test_retry_delay_is_capped_by_max_delay():
     # Default settings (7 retries, 60s cap): the old implementation could sleep for
     # up to ~47 minutes in a single retry and hours in total.
@@ -2110,6 +2125,24 @@ def _register_failing_embedding(name, error):
     return FailingEmbeddingFunction, calls
 
 
+@pytest.mark.parametrize("max_retries", [0, 2])
+@pytest.mark.parametrize("kind", ["query", "source"])
+def test_embedding_retry_preserves_provider_error(max_retries, kind):
+    original = TimeoutError("embedding provider timed out")
+    cls, calls = _register_failing_embedding(
+        f"preserve-error-{kind}-{max_retries}", original
+    )
+    func = cls.create(max_retries=max_retries)
+    compute = getattr(func, f"compute_{kind}_embeddings_with_retry")
+    inputs = "hello" if kind == "query" else ["hello"]
+    with patch("time.sleep") as sleep:
+        with pytest.raises(TimeoutError) as exc:
+            compute(inputs)
+    assert exc.value is original
+    assert len(calls) == max_retries + 1
+    assert sleep.call_count == max_retries
+
+
 @pytest.mark.parametrize("status", [400, 404, 422])
 def test_permanent_embedding_error_is_not_retried(tmp_path, status):
     """A permanent provider error (e.g. a misspelled model name) must surface
@@ -2140,7 +2173,7 @@ def test_permanent_embedding_error_is_not_retried(tmp_path, status):
 
 def test_transient_embedding_error_is_retried_in_table_add(tmp_path):
     cls, calls = _register_failing_embedding(
-        "failing-embedding-503", _HttpStatusError(503)
+        "failing-embedding-503", _HttpStatusError(503, "provider unavailable")
     )
     func = cls.create(max_retries=2)
 
@@ -2152,7 +2185,7 @@ def test_transient_embedding_error_is_retried_in_table_add(tmp_path):
     table = db.create_table("t", schema=Schema)
 
     with patch("time.sleep") as mock_sleep:
-        with pytest.raises(Exception, match="Maximum number of retries"):
+        with pytest.raises(Exception, match="provider unavailable"):
             table.add([{"text": "hello"}])
 
     assert len(calls) == 3
@@ -2471,9 +2504,8 @@ def test_open_clip_image_path_search(tmp_path, open_clip_image_table):
         (tmp_path / "missing.png", FileNotFoundError),
         (corrupt_path, Image.UnidentifiedImageError),
     ):
-        with pytest.raises(Exception, match=r"Maximum number of retries") as exc:
+        with pytest.raises(error):
             table.search(path, query_type="vector")
-        assert isinstance(exc.value.__cause__, error)
     text_encoder.assert_called_once_with(str(image_path))
 
 

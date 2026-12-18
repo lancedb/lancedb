@@ -1560,6 +1560,41 @@ def test_iter_single_row(mem_db):
     assert len(batches_skip) == 0
 
 
+def test_identity_iter_keeps_checked_out_rows_after_compaction(tmp_path):
+    db = connect(tmp_path)
+    writer = db.create_table("train", pa.table({"id": range(11)}))
+    writer.add(pa.table({"id": range(11, 23)}))
+    source = db.open_table("train")
+    source.checkout(writer.version)
+    reader = Permutation.identity(source).with_format("arrow")
+
+    writer.delete("id % 3 = 0")
+    writer.add(pa.table({"id": [23, 24]}))
+    writer.optimize()
+
+    batches = list(reader.iter(batch_size=5))
+    assert [batch.num_rows for batch in batches] == [5, 5, 5, 5, 3]
+    assert pa.Table.from_batches(batches)["id"].to_pylist() == list(range(23))
+    with pytest.raises(ValueError, match="Permutation was empty"):
+        list(reader.with_take(0).iter(batch_size=5))
+
+
+def test_identity_iter_resolves_payload_after_shared_checkout(tmp_path):
+    db = connect(tmp_path)
+    writer = db.create_table("train", pa.table({"id": range(40)}))
+    source = db.open_table("train")
+    source.checkout(writer.version)
+    batches = Permutation.identity(source).with_format("arrow").iter(batch_size=4)
+    assert next(batches)["id"].to_pylist() == [0, 1, 2, 3]
+
+    # The ID stream has started on the old version. Each payload batch still
+    # comes from the source handle's visible version, not the opening scan.
+    writer.delete("id >= 4")
+    source.checkout_latest()
+    with pytest.raises(ValueError, match="Base table returned no batches"):
+        next(batches)
+
+
 def test_identity_permutation(mem_db):
     tbl = mem_db.create_table(
         "test_table", pa.table({"id": range(10), "value": range(10)})
@@ -2649,3 +2684,39 @@ def test_permutation_builder_forwards_use_scalar_index_to_scan():
 
         permutation_builder(table).filter("id >= 2").execute()
         assert len(server.scans) == 1
+
+
+def test_with_format_polars_is_picklable(tmp_path):
+    import pickle
+
+    pl = pytest.importorskip("polars")
+
+    db = connect(tmp_path)
+    tbl = db.create_table("items", pa.table({"id": [1, 2, 3]}))
+    perm = Permutation.identity(tbl).with_format("polars")
+
+    restored = pickle.loads(pickle.dumps(perm))
+    batches = list(restored.iter(2))
+    assert len(batches) == 2
+    assert all(isinstance(batch, pl.DataFrame) for batch in batches)
+    assert [v for batch in batches for v in batch["id"].to_list()] == [1, 2, 3]
+
+    # Direct callers of the zero-argument Transforms.arrow2polars() factory
+    # also receive a picklable converter.
+    converter = pickle.loads(pickle.dumps(Transforms.arrow2polars()))
+    df = converter(pa.record_batch([pa.array([10, 20])], names=["id"]))
+    assert isinstance(df, pl.DataFrame)
+    assert df["id"].to_list() == [10, 20]
+
+
+def test_with_format_polars_missing_dependency_raises_eagerly(tmp_path, monkeypatch):
+    import sys
+
+    db = connect(tmp_path)
+    tbl = db.create_table("items", pa.table({"id": [1]}))
+    monkeypatch.setitem(sys.modules, "polars", None)
+
+    with pytest.raises(ModuleNotFoundError):
+        Transforms.arrow2polars()
+    with pytest.raises(ModuleNotFoundError):
+        Permutation.identity(tbl).with_format("polars")

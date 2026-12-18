@@ -156,6 +156,14 @@ export class EmbeddingFunctionRegistry {
   reset(this: EmbeddingFunctionRegistry) {
     this.#functions.clear();
     this.#safeToRestore.clear();
+    this.#variables.clear();
+    this.#secretVariables.clear();
+    this.#allowedModels.clear();
+    this.#allowedModelsAnyRevision.clear();
+    this.#allowedEndpoints.clear();
+    this.#allowedFunctions.clear();
+    this.#trustedConfigs.clear();
+    // Keep #restored so retained metadata-derived instances cannot grant trust after reset.
     getBuiltInFunctions(this).clear();
   }
 

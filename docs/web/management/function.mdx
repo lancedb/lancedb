@@ -625,23 +625,30 @@ Register it the same way as a plain function:
 {FunctionClassRegister}
 </CodeBlock>
 
-The annotated parameters of `__init__` are the function's initialization
-fields. Their values come from each binding rather than from the function, so
-one registered version can run with different settings on different columns:
+The annotated parameters of `__init__` are initialization fields. By default,
+each column binding supplies its own values. For example, you can choose a
+model for each column that uses the same Function version.
 
 <CodeBlock filename="Python" language="Python" icon="python">
 {FunctionClassApply}
 </CodeBlock>
 
-Pass the application to `add_columns` as [above](#apply). Initialization values
-are fixed for every row of a binding and take booleans, integers, floats,
-strings, and lists or structs of them. A parameter with a default may be
-omitted. Initialization values are stored with the binding, so keep
-credentials out of them: pass `secrets=[EnvVarSecret(...)]` to
-`create_function` and read the variable in `__init__`.
+Pass the application to `add_columns` as [above](#apply). Each binding uses the
+same initialization values for every row. You can omit parameters that have
+defaults.
 
-Calling the decorated class in your own process constructs it, the same as an
-undecorated class, so local tests can create an instance and call it directly.
+To use one model for every column bound to a version, add
+`init={"model": "all-mpnet-base-v2"}` to the `@function` decorator before
+registration. Then call `embedder(text=col("text"))` without `model`. You can
+[fix some or all constructor arguments](/curation/create-function#fixed-initialization)
+when defining a Function. Only the remaining arguments are available for
+column binding, dry runs, or constructing an instance in your own process.
+
+Initialization values can be booleans, integers, floats, strings, or lists or
+structs of these types. Fixed values appear in version metadata. Values
+supplied by a binding are stored with that binding. Keep credentials out of
+both. Pass `secrets=[EnvVarSecret(...)]` to `create_function` and read the
+variable in `__init__`.
 
 ## Blob v2 columns {#blobs}
 

@@ -400,6 +400,8 @@ def _pydantic_type_to_arrow_type(tp: Any, field: FieldInfo) -> pa.DataType:
 
     tp = _resolve_named_type(tp)
     if inspect.isclass(tp):
+        if _safe_issubclass(tp, pydantic.RootModel):
+            return _pydantic_to_arrow_type(tp.model_fields["root"])
         if _safe_issubclass(tp, pydantic.BaseModel):
             # Struct
             fields = _pydantic_model_to_fields(tp)
@@ -575,6 +577,8 @@ def is_nullable(field: FieldInfo) -> bool:
     if _is_embedding_vector_annotation(field):
         return True
     annotation = _resolve_named_type(field.annotation)
+    if inspect.isclass(annotation) and issubclass(annotation, pydantic.RootModel):
+        return is_nullable(annotation.model_fields["root"])
     if _unwrap_optional_annotation(annotation) is not None:
         return True
     if isinstance(annotation, (_GenericAlias, GenericAlias)):
@@ -774,7 +778,42 @@ def model_to_dict(
     dumped = (
         model.model_dump() if by_alias is None else model.model_dump(by_alias=by_alias)
     )
+    # Most rows need no conversion, so avoid copying them.
+    if _is_arrow_ready((dumped,)):
+        return dumped
     return _model_value_to_arrow_compatible(dumped)
+
+
+# Values of exactly these types are left unchanged by
+# _model_value_to_arrow_compatible.
+_ARROW_READY_TYPES = frozenset(
+    {str, int, float, bool, bytes, type(None), date, datetime, timedelta}
+)
+
+
+def _is_arrow_ready(values: Any) -> bool:
+    """Whether _model_value_to_arrow_compatible would leave all values unchanged.
+
+    This looks at the values rather than the field annotations, because assignment,
+    model_construct(), validators and serializers can all put an Enum, set or time
+    in a field that is annotated with a plain type.
+    """
+    for value in values:
+        cls = type(value)
+        if cls in _ARROW_READY_TYPES:
+            continue
+        if cls is dict:
+            if _is_arrow_ready(value) and _is_arrow_ready(value.values()):
+                continue
+        elif cls is list:
+            # The conversion keeps a list that starts with a scalar, such as a
+            # vector, without looking at the rest of it.
+            if value and isinstance(value[0], (int, float, str, bytes)):
+                continue
+            if _is_arrow_ready(value):
+                continue
+        return False
+    return True
 
 
 def _model_value_to_arrow_compatible(value: Any) -> Any:

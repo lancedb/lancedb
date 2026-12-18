@@ -140,12 +140,20 @@ class AsyncQueryResult:
                 next_page_token=next_page_token,
             )
         except asyncio.CancelledError:
-            await self.close()
+            if self._failure is None:
+                self._failure = MetadataCancelled("Query result was closed before EOF")
+            try:
+                await self.close()
+            except Exception:
+                pass
             raise
         except Exception as error:
             if self._failure is None:
                 self._failure = error
-            await self.close()
+            try:
+                await self.close()
+            except Exception:
+                pass
             raise self._failure
         finally:
             self._reading = False
@@ -220,7 +228,10 @@ class QueryResult:
             raise
         except BaseException as error:
             self._failure = error
-            self._result.close()
+            try:
+                self._result.close()
+            except Exception:
+                pass
             raise
 
     def _schema(self) -> pa.Schema:

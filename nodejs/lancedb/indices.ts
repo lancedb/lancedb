@@ -1275,8 +1275,30 @@ export interface IndexOptions {
    * that index is out of date.
    *
    * The default is true
+   *
+   * {@link IndexOptions.existOk} takes precedence over this option.
    */
   replace?: boolean;
+
+  /**
+   * Preserve an existing index with the requested or derived name.
+   *
+   * If an index with the same name already exists, `createIndex` succeeds
+   * without changing it, even when the new request has a different
+   * configuration. This takes precedence over `replace` and keeps the existing
+   * definition and build. A skipped creation does not rebuild the index or add
+   * a table version, so it is safe to call repeatedly.
+   *
+   * The name is {@link IndexOptions.name} when set, and otherwise derived from
+   * the column, as in `${column}_idx`. An index on the same column under a
+   * different name is not matched.
+   *
+   * LanceDB Enterprise needs a server that supports this option. Without
+   * `existOk` the behavior is unchanged.
+   *
+   * The default is false
+   */
+  existOk?: boolean;
 
   /**
    * Timeout in seconds to wait for index creation to complete.

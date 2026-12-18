@@ -4,9 +4,11 @@
 import asyncio
 import ctypes
 import io
+import operator
 import subprocess
 import sys
 import textwrap
+import types
 from contextlib import suppress
 
 import pyarrow as pa
@@ -14,8 +16,10 @@ import pyarrow.compute as pc
 import pytest
 
 import lancedb
+from lancedb import _blob as blob_module
 from lancedb import schema as schema_module
 from lancedb._blob import (
+    _normalize_blob_row_ids,
     _set_blob_column,
     blob_v2_projection_sources,
     read_row_ids_from_hits,
@@ -289,7 +293,10 @@ def test_local_schema_restores_blob_extensions(tmp_path, use_async, with_pylance
             b"lance-encoding:blob-inline-size-threshold": b"8192"
         }
         assert schema.field("id") == pa.field("id", pa.int64())
-        assert schema.metadata == {b"schema-key": b"schema-value"}
+        assert schema.metadata == {
+            b"schema-key": b"schema-value",
+            b"lance.blob.managed": b"true",
+        }
         """
     )
     result = subprocess.run(
@@ -803,6 +810,100 @@ def test_auto_row_id_stash_round_trip():
     assert "_rowid" not in stashed.column_names
     assert stashed.schema.field("image").metadata == hits.schema.field("image").metadata
     assert read_row_ids_from_hits(stashed, "image") == row_ids
+
+
+def _chunked(array, chunks):
+    step = len(array) // chunks
+    return pa.chunked_array(
+        [array.slice(i * step, step) for i in range(chunks)], type=array.type
+    )
+
+
+def _with_row_ids(descriptor, row_ids):
+    names = [field.name for field in descriptor.type]
+    children = [
+        pa.array(row_ids, pa.uint64())
+        if name == "_lance_row_id"
+        else descriptor.field(name)
+        for name in names
+    ]
+    return pa.StructArray.from_arrays(children, names=names)
+
+
+def test_aliased_blob_row_id_lookup_skips_unrelated_columns():
+    rows = 1024
+    chunks = 8
+    table = _blob_table(
+        "alias_row_id_lookup",
+        [{"id": i, "image": b"blob-%d" % i} for i in range(rows)],
+    )
+    hits = table.search().select({"id": "id", "pic": "image"}).limit(rows).to_arrow()
+    descriptor = hits["pic"].combine_chunks()
+    ids = hits["id"].to_pylist()
+    wide = pa.table(
+        {
+            "text": _chunked(pa.array(["x" * 1024] * rows), chunks),
+            "vec": _chunked(
+                pa.FixedSizeListArray.from_arrays(
+                    pa.array([0.5] * (rows * 128), pa.float32()), 128
+                ),
+                chunks,
+            ),
+            "plain": _chunked(
+                pa.StructArray.from_arrays([pa.array(range(rows))], names=["k"]),
+                chunks,
+            ),
+            "pic": _chunked(descriptor, chunks),
+        }
+    )
+
+    pool = pa.proxy_memory_pool(pa.default_memory_pool())
+    previous = pa.default_memory_pool()
+    pa.set_memory_pool(pool)
+    try:
+        blobs = table.fetch_blobs("image", wide).to_pylist()
+        peak = pool.max_memory()
+    finally:
+        pa.set_memory_pool(previous)
+
+    assert blobs == [b"blob-%d" % i for i in ids]
+    # Combining the text and vector columns first allocated about 1 MiB here.
+    assert peak < 256 * 1024
+
+
+def test_aliased_blob_row_id_lookup_keeps_first_match_order():
+    table = _blob_table(
+        "alias_row_id_order",
+        [{"id": i, "image": b"blob-%d" % i} for i in range(4)],
+    )
+    hits = table.search().select({"id": "id", "pic": "image"}).limit(4).to_arrow()
+    descriptor = hits["pic"].combine_chunks()
+    forward = hits["id"].to_pylist()
+    reverse = forward[::-1]
+    first = _with_row_ids(descriptor, forward)
+    second = _with_row_ids(descriptor, reverse)
+    no_row_id = pa.StructArray.from_arrays([pa.array(range(4))], names=["k"])
+    wrapper = pa.StructArray.from_arrays([first], names=["inner"])
+
+    def lookup(columns):
+        tbl = pa.table({name: _chunked(col, 2) for name, col in columns})
+        return table.fetch_blobs("image", tbl).to_pylist()
+
+    expected = [b"blob-%d" % i for i in forward]
+    flipped = [b"blob-%d" % i for i in reverse]
+    assert lookup([("a", no_row_id), ("b", first), ("c", second)]) == expected
+    assert lookup([("a", second), ("b", first)]) == flipped
+    assert lookup([("a", no_row_id), ("w", wrapper), ("c", second)]) == expected
+    assert (
+        lookup(
+            [
+                ("a", no_row_id),
+                ("w", pa.StructArray.from_arrays([no_row_id], names=["inner"])),
+                ("c", second),
+            ]
+        )
+        == flipped
+    )
 
 
 def test_blob_query_omits_auto_row_id():
@@ -1867,6 +1968,77 @@ def test_fetch_blob_apis_validate_arrow_and_negative_row_ids():
             fetch("image", hits["image"])
 
 
+def _count_row_id_validation(monkeypatch, row_ids):
+    """Normalize ``row_ids`` and count how many values hit ``operator.index``."""
+    calls = []
+    real_index = operator.index
+
+    def counting_index(value):
+        calls.append(value)
+        return real_index(value)
+
+    monkeypatch.setattr(
+        blob_module, "operator", types.SimpleNamespace(index=counting_index)
+    )
+    selection = _normalize_blob_row_ids(row_ids, "image")
+    return selection.row_ids, len(calls)
+
+
+@pytest.mark.parametrize(
+    "arrow_type", [pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64()]
+)
+def test_normalize_blob_row_ids_skips_validation_for_unsigned_arrow(
+    monkeypatch, arrow_type
+):
+    ids = [0, 7, 7, 3, 2**8 - 1]
+    cases = [
+        pa.array(ids, type=arrow_type),
+        pa.chunked_array([ids[:2], ids[2:]], type=arrow_type),
+        pa.array([], type=arrow_type),
+        pa.chunked_array([], type=arrow_type),
+    ]
+    expected = [ids, ids, [], []]
+    for row_ids, want in zip(cases, expected):
+        got, validated = _count_row_id_validation(monkeypatch, row_ids)
+        assert got == want
+        assert all(type(value) is int for value in got)
+        assert validated == 0
+
+
+def test_normalize_blob_row_ids_keeps_uint64_maximum(monkeypatch):
+    top = 2**64 - 1
+    chunked = pa.chunked_array(
+        [pa.array([top, 0], pa.uint64()), pa.array([top], pa.uint64())]
+    )
+    got, validated = _count_row_id_validation(monkeypatch, chunked)
+    assert got == [top, 0, top]
+    assert validated == 0
+
+
+def test_normalize_blob_row_ids_still_validates_other_inputs(monkeypatch):
+    # Signed arrays and Python sequences keep the per-value checks. Results
+    # match the unsigned fast path for the same ids.
+    ids = [5, 1, 1, 9]
+    for row_ids in (
+        pa.array(ids, pa.int64()),
+        pa.chunked_array([ids[:2], ids[2:]], pa.int32()),
+        ids,
+        tuple(ids),
+    ):
+        got, validated = _count_row_id_validation(monkeypatch, row_ids)
+        assert got == ids
+        assert validated == len(ids)
+
+
+def test_normalize_blob_row_ids_rejects_nulls_in_unsigned_arrays():
+    for row_ids in (
+        pa.array([1, None], type=pa.uint64()),
+        pa.chunked_array([[1], [None]], type=pa.uint32()),
+    ):
+        with pytest.raises(ValueError, match="without nulls"):
+            _normalize_blob_row_ids(row_ids, "image")
+
+
 def test_fetch_blobs_after_compact_with_stable_row_ids(tmp_path):
     db = lancedb.connect(
         tmp_path, storage_options={"new_table_enable_stable_row_ids": "true"}
@@ -2854,6 +3026,22 @@ def test_blob_file_seek_read_and_read_range():
 
     with pytest.raises(ValueError, match="whence"):
         handle.seek(0, 99)
+
+
+@pytest.mark.parametrize("target", [b"xx", memoryview(b"xx")])
+def test_blob_file_readinto_rejects_readonly_buffer_without_advancing(target):
+    table = _blob_table("readinto_readonly", [{"id": 1, "image": b"abcdef"}])
+    row_id = _row_ids_by_id(table)[1]
+    with table.fetch_blob_files("image", [row_id])[0] as handle:
+        handle.seek(1)
+        with pytest.raises(TypeError):
+            handle.readinto(target)
+        assert handle.tell() == 1
+
+        writable = bytearray(2)
+        assert handle.readinto(writable) == 2
+        assert writable == b"bc"
+        assert handle.read() == b"def"
 
 
 def test_blob_file_matches_file_error_and_range_contract():
@@ -4096,7 +4284,10 @@ def test_namespace_refresh_layers_caller_scoped_options(tmp_path):
 @pytest.mark.parametrize("use_namespace", [False, True])
 def test_create_table_initial_bases_exist_ok_reuses_authority(tmp_path, use_namespace):
     base_dir, clip, payload = _initial_base_payloads(tmp_path)
-    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("video")])
+    schema = pa.schema(
+        [pa.field("id", pa.int64()), lancedb.blob("video")],
+        metadata={"owner": "media"},
+    )
     videos = lancedb.blob_uri_array([clip.as_uri()], positions=[0], sizes=[6])
     rows = pa.RecordBatch.from_arrays(
         [pa.array([1], pa.int64()), videos], schema=schema
@@ -4124,6 +4315,22 @@ def test_create_table_initial_bases_exist_ok_reuses_authority(tmp_path, use_name
     hits = retried.search().with_row_id(True).to_arrow()
     assert hits["id"].to_pylist() == [1]
     assert retried.fetch_blobs("video", hits).to_pylist() == [payload[:6]]
+    assert retried.schema.metadata == {
+        b"owner": b"media",
+        b"lance.blob.managed": b"true",
+    }
+
+    for metadata in [
+        {b"owner": b"other"},
+        {b"owner": b"media", b"lance.blob.managed": b"false"},
+    ]:
+        with pytest.raises(ValueError, match="schema"):
+            db.create_table(
+                "videos",
+                schema=schema.with_metadata(metadata),
+                initial_bases=bases,
+                exist_ok=True,
+            )
 
     bad_schema = pa.schema([pa.field("different", pa.int64())])
     with pytest.raises(ValueError, match="schema"):

@@ -86,8 +86,8 @@ has both sync and async methods.
 Rust core changes:
 
 1. Add method on `Table` struct in `rust/lancedb/src/table.rs` (calls `BaseTable` trait).
-2. Add method to `BaseTable` trait in `rust/lancedb/src/table.rs`.
-3. Implement new trait method on `NativeTable` in `rust/lancedb/src/table.rs`.
+2. Add method to `BaseTable` trait in `rust/lancedb/src/table/base.rs`.
+3. Implement new trait method on `NativeTable` in `rust/lancedb/src/table/native.rs`.
     * Test with unit test in `rust/lancedb/src/table.rs`.
 4. Implement new trait method on `RemoteTable` in `rust/lancedb/src/remote/table.rs`.
     * Test with unit test in `rust/lancedb/src/remote/table.rs` against mocked endpoint.

@@ -28,9 +28,11 @@ use datafusion_physical_plan::{
 use futures::{TryFutureExt, TryStreamExt};
 use lance::dataset::{WriteMode, WriteParams};
 use lance_core::{
-    ROW_ADDR, ROW_ADDR_FIELD, ROW_ID, ROW_ID_FIELD,
+    ROW_ADDR, ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION, ROW_CREATED_AT_VERSION_FIELD, ROW_ID,
+    ROW_ID_FIELD, ROW_LAST_UPDATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION_FIELD,
     datatypes::{Projection, Schema as LanceSchema},
 };
+use lance_file::version::ConcreteFileVersion;
 
 use super::{AnyQuery, BaseTable, NativeTableExt};
 use crate::{
@@ -245,6 +247,7 @@ pub enum BlobSchema {
 #[derive(Debug)]
 pub struct BaseTableAdapter {
     table: Arc<dyn BaseTable>,
+    supports_row_versions: bool,
     // Only the read schema includes opted-in system/FTS columns.
     schema: Arc<ArrowSchema>,
     write_schema: Arc<ArrowSchema>,
@@ -260,7 +263,16 @@ impl BaseTableAdapter {
     ///
     /// Deriving the descriptor schema does not execute a query or read blob payloads.
     pub async fn try_new(table: Arc<dyn BaseTable>) -> Result<Self> {
-        let write_schema = table.schema().await?;
+        let (write_schema, supports_row_versions) = match table.as_native() {
+            Some(native) => {
+                let dataset = native.dataset.get().await?;
+                (
+                    Arc::new(ArrowSchema::from(dataset.schema())),
+                    supports_row_version_columns(&dataset),
+                )
+            }
+            None => (table.schema().await?, false),
+        };
         let schema = Projection::full(Arc::new(LanceSchema::try_from(write_schema.as_ref())?))
             .to_arrow_schema();
         let schema = blob_nulls::read_schema(&schema).with_metadata(HashMap::default());
@@ -273,6 +285,7 @@ impl BaseTableAdapter {
 
         Ok(Self {
             table,
+            supports_row_versions,
             schema: Arc::new(schema),
             write_schema,
             blob_schema: BlobSchema::Read,
@@ -302,8 +315,8 @@ impl BaseTableAdapter {
     /// Register a separate read adapter for blob descriptor queries and scalar
     /// queries rejected in write mode. A self-insert whose SELECT accesses blobs
     /// also fails before writing any rows.
-    /// Other adapter builders preserve the selected mode. Generated `_rowid`,
-    /// `_rowaddr`, and `_score` columns are exposed only in read mode.
+    /// Other adapter builders preserve the selected mode. Generated row metadata
+    /// and `_score` are exposed only in read mode.
     ///
     /// ```
     /// use lancedb::table::datafusion::{BaseTableAdapter, BlobSchema};
@@ -321,31 +334,71 @@ impl BaseTableAdapter {
 
     /// Expose the requested Lance system columns to DataFusion.
     ///
-    /// Supports [`ROW_ID`] (`_rowid`) and [`ROW_ADDR`] (`_rowaddr`), both nullable
-    /// `UInt64` fields. Columns are appended in the requested order, skipping any
-    /// already exposed by this adapter. Other names return [`Error::InvalidInput`].
+    /// Supports [`ROW_ID`], [`ROW_ADDR`], [`ROW_CREATED_AT_VERSION`], and
+    /// [`ROW_LAST_UPDATED_AT_VERSION`], all nullable `UInt64` fields. Row versions
+    /// require an Embedded table with stable row IDs, Lance V2 storage, and a
+    /// base-table scan. Construct a new adapter after changing the table's
+    /// stable row IDs or storage format.
+    /// Columns are appended in request order, skipping duplicates. Other names
+    /// return [`Error::InvalidInput`].
     ///
     /// System columns are hidden by default so existing `SELECT *` queries keep
     /// their data-only schema. After opting in, `SELECT *` includes these columns
     /// in [`BlobSchema::Read`] mode. The write schema remains data-only for INSERT.
     ///
+    /// Embedded SDK queries that request either row version column by name in
+    /// the projection column list return an invalid-input error on Lance V1.
+    /// For V1 snapshots, omit the two version columns and continue using
+    /// ordinary data and identity columns. Use a stable-ID Lance V2 snapshot
+    /// when the application needs row versions.
+    ///
+    /// On tables migrated to stable row IDs, a Lance writer without
+    /// [the partial merge fix](https://github.com/lance-format/lance/pull/12729)
+    /// can stamp unchanged rows as updated. Use a writer containing the fix for
+    /// change tracking on migrated tables. This adapter reads the recorded
+    /// values, including stamps from older writers.
+    ///
     /// ```
-    /// use lance_core::{ROW_ADDR, ROW_ID};
+    /// use std::sync::Arc;
+    ///
+    /// use arrow_schema::{DataType, Field, Schema};
+    /// use lance_core::{ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION};
+    /// use lancedb::connect;
     /// use lancedb::table::datafusion::BaseTableAdapter;
     ///
-    /// # async fn adapter(table: &lancedb::Table) -> lancedb::Result<BaseTableAdapter> {
-    /// BaseTableAdapter::try_new(table.base_table().clone())
+    /// # #[tokio::main]
+    /// # async fn main() -> lancedb::Result<()> {
+    /// let db = connect("memory://").execute().await?;
+    /// let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    /// let table = db
+    ///     .create_empty_table("events", schema)
+    ///     .storage_option("new_table_enable_stable_row_ids", "true")
+    ///     .storage_option("new_table_data_storage_version", "2.0")
+    ///     .execute()
+    ///     .await?;
+    ///
+    /// let _adapter = BaseTableAdapter::try_new(table.base_table().clone())
     ///     .await?
-    ///     .with_system_columns(&[ROW_ID, ROW_ADDR])
+    ///     .with_system_columns(&[ROW_ID, ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION])?;
+    /// # Ok(())
     /// # }
     /// ```
     pub fn with_system_columns(mut self, columns: &[impl AsRef<str>]) -> Result<Self> {
         let mut fields = self.schema.fields().to_vec();
         for column in columns {
             let column = column.as_ref();
+            if is_row_version_column(column) && !self.supports_row_versions {
+                return Err(Error::InvalidInput {
+                    message: format!(
+                        "{column} requires an Embedded table with stable row IDs and Lance V2 storage"
+                    ),
+                });
+            }
             let field = match column {
                 ROW_ID => &*ROW_ID_FIELD,
                 ROW_ADDR => &*ROW_ADDR_FIELD,
+                ROW_CREATED_AT_VERSION => &*ROW_CREATED_AT_VERSION_FIELD,
+                ROW_LAST_UPDATED_AT_VERSION => &*ROW_LAST_UPDATED_AT_VERSION_FIELD,
                 _ => {
                     return Err(Error::InvalidInput {
                         message: format!("Unsupported system column: {column}"),
@@ -389,6 +442,7 @@ impl BaseTableAdapter {
 
         Self {
             table: self.table.clone(),
+            supports_row_versions: self.supports_row_versions,
             schema,
             write_schema: self.write_schema.clone(),
             blob_schema: self.blob_schema,
@@ -405,6 +459,23 @@ fn blob_scan_error() -> DataFusionError {
         "Blob v2 scans require BlobSchema::Read; use a separate read adapter for blob fields"
             .into(),
     )
+}
+
+pub(super) fn is_row_version_column(name: &str) -> bool {
+    matches!(name, ROW_CREATED_AT_VERSION | ROW_LAST_UPDATED_AT_VERSION)
+}
+
+pub(super) fn supports_row_version_columns(dataset: &lance::Dataset) -> bool {
+    let manifest = dataset.manifest();
+    // Legacy indexed reads and search can use a take that drops lineage.
+    manifest.uses_stable_row_ids()
+        && manifest.data_storage_format.lance_file_format() != ConcreteFileVersion::V1
+}
+
+pub(super) fn references_row_version(expr: &Expr) -> bool {
+    expr.column_refs()
+        .iter()
+        .any(|column| is_row_version_column(&column.name))
 }
 
 #[async_trait]
@@ -577,6 +648,10 @@ impl TableProvider for BaseTableAdapter {
                             return Err(blob_scan_error());
                         }
                         TableProviderFilterPushDown::Unsupported
+                    } else if references_row_version(filter) {
+                        // Keep the version predicate above the storage plan, whose
+                        // distributed filter schema contains only stored columns.
+                        TableProviderFilterPushDown::Unsupported
                     } else {
                         TableProviderFilterPushDown::Exact
                     },
@@ -661,7 +736,10 @@ pub mod tests {
     use datafusion_execution::SendableRecordBatchStream;
     use datafusion_expr::{LogicalPlan, LogicalPlanBuilder, col, lit};
     use futures::{StreamExt, TryStreamExt};
-    use lance_core::{ROW_ADDR, ROW_ADDR_FIELD, ROW_ID, ROW_ID_FIELD};
+    use lance_core::{
+        ROW_ADDR, ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION, ROW_CREATED_AT_VERSION_FIELD, ROW_ID,
+        ROW_ID_FIELD, ROW_LAST_UPDATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION_FIELD,
+    };
     use tempfile::tempdir;
 
     use crate::{
@@ -1353,6 +1431,269 @@ pub mod tests {
                     .as_primitive::<arrow_array::types::UInt64Type>()
                     .values()
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_row_version_columns_sql() {
+        use crate::query::{MetadataRequest, TrackTotalHits};
+
+        let dir = tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = db
+            .create_table("tracked", make_test_batches())
+            .storage_option("new_table_enable_stable_row_ids", "true")
+            .execute()
+            .await
+            .unwrap();
+        let created_at = table.version().await.unwrap();
+        table
+            .update()
+            .only_if("i = 3")
+            .column("indexed", "100")
+            .execute()
+            .await
+            .unwrap();
+        let updated_at = table.version().await.unwrap();
+        table
+            .create_index(&["indexed"], Index::BTree(BTreeIndexBuilder::default()))
+            .execute()
+            .await
+            .unwrap();
+        let adapter = BaseTableAdapter::try_new(table.base_table().clone())
+            .await
+            .unwrap();
+        let ctx = SessionContext::new();
+        assert!(adapter.schema().index_of(ROW_CREATED_AT_VERSION).is_err());
+        let adapter = adapter
+            .with_system_columns(&[ROW_LAST_UPDATED_AT_VERSION, ROW_CREATED_AT_VERSION])
+            .unwrap();
+        assert_eq!(
+            adapter.schema().field(2),
+            &*ROW_LAST_UPDATED_AT_VERSION_FIELD
+        );
+        assert_eq!(adapter.schema().field(3), &*ROW_CREATED_AT_VERSION_FIELD);
+        ctx.register_table("tracked", Arc::new(adapter)).unwrap();
+
+        let batches = ctx
+            .sql(&format!(
+                "SELECT {ROW_CREATED_AT_VERSION}, i, {ROW_LAST_UPDATED_AT_VERSION} \
+                 FROM tracked WHERE i IN (3, 4) ORDER BY i"
+            ))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
+        let versions = |index: usize| {
+            batch
+                .column(index)
+                .as_primitive::<arrow_array::types::UInt64Type>()
+        };
+        assert_eq!(versions(0).values().as_ref(), &[created_at, created_at]);
+        assert_eq!(versions(2).values().as_ref(), &[updated_at, created_at]);
+        let batches = ctx
+            .sql(&format!(
+                "SELECT i FROM tracked WHERE indexed >= 0 AND \
+                 {ROW_LAST_UPDATED_AT_VERSION} > {created_at} ORDER BY i LIMIT 1"
+            ))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            batches[0]
+                .column(0)
+                .as_primitive::<arrow_array::types::Int32Type>()
+                .values()
+                .as_ref(),
+            &[3],
+        );
+
+        let exact = MetadataRequest::new().track_total_hits(TrackTotalHits::Exact);
+        let mut result = table
+            .query()
+            .only_if("indexed = 100")
+            .select(Select::dynamic(&[("updated", ROW_LAST_UPDATED_AT_VERSION)]))
+            .execute_with_metadata(Default::default(), exact)
+            .await
+            .unwrap();
+        let batch = result.try_next().await.unwrap().unwrap();
+        assert_eq!(
+            batch["updated"]
+                .as_primitive::<arrow_array::types::UInt64Type>()
+                .values()
+                .as_ref(),
+            &[updated_at]
+        );
+        assert_eq!(result.finish().await.unwrap().total_hits.unwrap().value, 1);
+    }
+
+    #[tokio::test]
+    async fn test_row_version_opt_in_requires_stable_row_ids() {
+        let fixture = TestFixture::new().await;
+        let adapter = BaseTableAdapter::try_new(fixture.adapter.table.clone())
+            .await
+            .unwrap();
+        let error = adapter
+            .with_system_columns(&[ROW_CREATED_AT_VERSION])
+            .unwrap_err();
+        assert!(error.to_string().contains("stable row IDs"));
+    }
+
+    #[tokio::test]
+    async fn test_row_version_columns_reject_legacy_storage() {
+        use crate::connection::LanceFileVersion;
+        use crate::query::{MetadataRequest, TrackTotalHits};
+        use lance_index::scalar::FullTextSearchQuery;
+
+        let dir = tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let batch = arrow_array::record_batch!(
+            ("i", Int32, [0, 1]),
+            ("category", Int32, [0, 1]),
+            ("text", Utf8, ["alpha", "beta"])
+        )
+        .unwrap();
+        let table = db
+            .create_table("legacy", batch)
+            .storage_option("new_table_data_storage_version", "legacy")
+            .execute()
+            .await
+            .unwrap();
+        let wrapper = table.dataset().unwrap();
+        let mut dataset = (*wrapper.get().await.unwrap()).clone();
+        dataset.migrate_to_stable_row_ids().await.unwrap();
+        assert!(dataset.manifest().uses_stable_row_ids());
+        assert_eq!(
+            dataset
+                .manifest()
+                .data_storage_format
+                .lance_file_format()
+                .to_selector(),
+            LanceFileVersion::Legacy
+        );
+        wrapper.update(dataset);
+        table
+            .create_index(&["category"], Index::BTree(BTreeIndexBuilder::default()))
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["text"], Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let adapter = BaseTableAdapter::try_new(table.base_table().clone())
+            .await
+            .unwrap();
+        let fts = FullTextSearchQuery::new("beta".into());
+        for column in [ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION] {
+            let error = adapter
+                .with_fts_query(fts.clone())
+                .with_system_columns(&[column])
+                .unwrap_err();
+            assert!(error.to_string().contains("Lance V2 storage"), "{error}");
+        }
+        let metadata = MetadataRequest::new().track_total_hits(TrackTotalHits::Exact);
+        for query in [
+            table
+                .query()
+                .select(Select::columns(&[ROW_CREATED_AT_VERSION])),
+            table.query().select(Select::columns(&[
+                "`_row_created_at_version`",
+                "`_row_last_updated_at_version`",
+            ])),
+            table.query().select(Select::dynamic(&[(
+                "created",
+                "CAST(`_row_created_at_version` AS BIGINT)",
+            )])),
+            table
+                .query()
+                .only_if("_row_last_updated_at_version == 1")
+                .select(Select::columns(&["i"])),
+            table
+                .query()
+                .only_if_expr(col(ROW_CREATED_AT_VERSION).eq(lit(1_u64)))
+                .select(Select::columns(&["i"])),
+            table
+                .query()
+                .only_if("category = 1")
+                .select(Select::columns(&[
+                    "i",
+                    ROW_CREATED_AT_VERSION,
+                    ROW_LAST_UPDATED_AT_VERSION,
+                ])),
+            table
+                .query()
+                .full_text_search(fts)
+                .select(Select::columns(&[ROW_LAST_UPDATED_AT_VERSION])),
+        ] {
+            let error = query
+                .execute()
+                .await
+                .err()
+                .expect("legacy lineage scan must fail");
+            assert!(error.to_string().contains("Lance V2 storage"), "{error}");
+            let error = query
+                .execute_with_metadata(Default::default(), metadata)
+                .await
+                .err()
+                .expect("legacy lineage scan with exact hit count must fail");
+            assert!(error.to_string().contains("Lance V2 storage"), "{error}");
+        }
+        let page = table
+            .query()
+            .select(Select::columns(&["`_row_last_updated_at_version`"]))
+            .paginate(1);
+        for error in [
+            page.output_schema().await.unwrap_err(),
+            page.execute_page().await.unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("Lance V2 storage"), "{error}");
+        }
+
+        let ordinary = table
+            .query()
+            .only_if("text <> '_row_last_updated_at_version'")
+            .select(Select::dynamic(&[
+                ("i", "i"),
+                (ROW_LAST_UPDATED_AT_VERSION, "'_row_created_at_version'"),
+            ]))
+            .execute_with_metadata(Default::default(), metadata)
+            .await
+            .unwrap();
+        assert_eq!(
+            ordinary.finish().await.unwrap().total_hits.unwrap().value,
+            2
+        );
+
+        let ctx = SessionContext::new();
+        let adapter = adapter.with_system_columns(&[ROW_ID, ROW_ADDR]).unwrap();
+        ctx.register_table("legacy", Arc::new(adapter)).unwrap();
+        let batches = ctx
+            .sql("SELECT _rowid, _rowaddr FROM legacy WHERE category = 1")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        for sql in [
+            "SELECT i, _row_created_at_version FROM legacy WHERE category = 1",
+            "SELECT i FROM legacy WHERE category = 1 AND _row_last_updated_at_version > 0",
+        ] {
+            let error = ctx.sql(sql).await.unwrap_err();
+            assert!(error.to_string().contains("No field named"), "{error}");
         }
     }
 

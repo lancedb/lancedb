@@ -123,8 +123,10 @@ async function namespaceTableOpsExample() {
   // Verify
   console.log(await collectNames(db.listNamespaces())); // ["prod"]
   console.log(await collectNames(db.listNamespaces(["prod"]))); // ["recommendations", "search"]
-  console.log(await db.tableNames(["prod", "search"])); // ["user"]
-  console.log(await db.tableNames(["prod", "recommendations"])); // ["user"]
+  console.log(await collectNames(db.listTables(["prod", "search"]))); // ["user"]
+  console.log(
+    await collectNames(db.listTables(["prod", "recommendations"])),
+  ); // ["user"]
   // --8<-- [end:namespace_table_ops]
 }
 
