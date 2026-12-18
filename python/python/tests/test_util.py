@@ -8,7 +8,7 @@ import pathlib
 import sys
 from datetime import time, timedelta, timezone
 from decimal import Decimal, localcontext
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from lancedb.conftest import MockTextEmbeddingFunction
 from lancedb.embeddings.base import EmbeddingFunctionConfig
@@ -27,8 +27,10 @@ from lancedb.table import (
     sanitize_create_table,
 )
 import numpy as np
+from packaging.version import Version
 import pyarrow as pa
 import polars as pl
+import pydantic
 import pytest
 import lancedb
 from lancedb.util import (
@@ -39,6 +41,7 @@ from lancedb.util import (
     infer_vector_column_dim,
     infer_vector_column_name,
     join_uri,
+    mark_maps_by_type,
     value_to_sql,
 )
 from utils import exception_output
@@ -473,6 +476,125 @@ def test_value_to_sql_dict():
 
     # Empty dict
     assert value_to_sql({}) == "named_struct()"
+
+
+def test_value_to_sql_dict_fields_of_a_model_are_maps():
+    from pydantic import BaseModel
+
+    class Inner(BaseModel):
+        tags: Dict[str, int]
+
+    class Outer(BaseModel):
+        labels: Optional[Dict[str, str]] = None
+        inner: Inner
+        history: List[Dict[str, int]] = []
+        plain: int = 3
+
+    value = Outer(inner=Inner(tags={"a": 1}), history=[{"z": 9}, {}])
+
+    assert value_to_sql(value) == (
+        "named_struct('labels', NULL, 'inner', named_struct('tags', map(['a'], [1])), "
+        "'history', make_array(map(['z'], [9]), map([], [])), 'plain', 3)"
+    )
+
+
+def test_value_to_sql_map_of_a_column_type():
+    labels = pa.map_(pa.string(), pa.string())
+    column_type = pa.struct([("labels", labels), ("n", pa.int64())])
+
+    marked = mark_maps_by_type({"labels": {"k": "v"}, "n": 2}, column_type)
+
+    assert value_to_sql(marked) == "named_struct('labels', map(['k'], ['v']), 'n', 2)"
+    # Without the column type a dict is a struct.
+    assert value_to_sql({"labels": {"k": "v"}}) == (
+        "named_struct('labels', named_struct('k', 'v'))"
+    )
+    # Columns without a map are left as they are.
+    values = [0.1, 0.2]
+    assert mark_maps_by_type(values, pa.list_(pa.float32())) is values
+
+
+@pytest.mark.skipif(
+    Version(pydantic.VERSION) < Version("2.11"),
+    reason="serialize_by_alias requires pydantic>=2.11",
+)
+def test_value_to_sql_model_field_names_come_from_the_dump():
+    from pydantic import BaseModel, ConfigDict, Field
+
+    class Info(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+
+        tags: Dict[str, int]
+        source_id: int = Field(serialization_alias="sourceId")
+
+    assert value_to_sql(Info(tags={"a": 1}, source_id=7)) == (
+        "named_struct('tags', map(['a'], [1]), 'sourceId', 7)"
+    )
+
+
+def test_value_to_sql_model_alias_does_not_replace_a_field():
+    from pydantic import BaseModel, Field
+
+    class SourceFirst(BaseModel):
+        source_id: int = Field(serialization_alias="id")
+        id: int
+
+    class IdFirst(BaseModel):
+        id: int
+        source_id: int = Field(serialization_alias="id")
+
+    assert value_to_sql(SourceFirst(id=42, source_id=99)) == (
+        "named_struct('source_id', 99, 'id', 42)"
+    )
+    assert value_to_sql(IdFirst(id=42, source_id=99)) == (
+        "named_struct('id', 42, 'source_id', 99)"
+    )
+
+
+def test_value_to_sql_model_keeps_extra_fields():
+    from pydantic import BaseModel, ConfigDict
+
+    class Info(BaseModel):
+        model_config = ConfigDict(extra="allow")
+
+        tags: Optional[Dict[str, int]] = None
+
+    assert value_to_sql(Info(tags={"a": 1}, score=42)) == (
+        "named_struct('tags', map(['a'], [1]), 'score', 42)"
+    )
+
+
+def test_mark_maps_by_type_leaves_models_alone():
+    from pydantic import BaseModel
+
+    class Info(BaseModel):
+        tags: Dict[str, int]
+
+    column_type = pa.struct([("tags", pa.map_(pa.string(), pa.int64()))])
+    model = Info(tags={"a": 1})
+
+    assert mark_maps_by_type(model, column_type) is model
+    marked = mark_maps_by_type({"inner": model}, pa.struct([("inner", column_type)]))
+    assert marked["inner"] is model
+
+
+def test_mark_maps_by_type_follows_lists_and_map_values():
+    labels = pa.map_(pa.string(), pa.string())
+    column_type = pa.struct(
+        [
+            ("history", pa.list_(labels)),
+            ("groups", pa.map_(pa.string(), pa.struct([("labels", labels)]))),
+        ]
+    )
+    value = {
+        "history": [{"a": "b"}],
+        "groups": {"g": {"labels": {"k": "v"}}},
+    }
+
+    assert value_to_sql(mark_maps_by_type(value, column_type)) == (
+        "named_struct('history', make_array(map(['a'], ['b'])), "
+        "'groups', map(['g'], make_array(named_struct('labels', map(['k'], ['v'])))))"
+    )
 
 
 def test_value_to_sql_dict_key_escaping():
