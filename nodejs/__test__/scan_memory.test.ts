@@ -363,6 +363,24 @@ describe("scan memory options on Enterprise", () => {
         await expect(after[option](4096).toArray()).rejects.toThrow(
           NotSupportedError,
         );
+        // A bound set on the source after addQueryVector(promise) is checked
+        // too, because the new query prepares from the source.
+        const source = embedding();
+        const batch = source.addQueryVector(Promise.resolve([1, 1]));
+        source[option](4096);
+        await expect(batch.toArray()).rejects.toThrow(NotSupportedError);
+        const root = embedding();
+        const chained = root
+          .addQueryVector(Promise.resolve([1, 1]))
+          .addQueryVector(Promise.resolve([1, 1]));
+        root[option](4096);
+        await expect(chained.toArray()).rejects.toThrow(NotSupportedError);
+        const childBoundSource = embedding();
+        const childBound = childBoundSource
+          .addQueryVector(Promise.resolve([1, 1]))
+          [option](4096);
+        childBoundSource[option](null);
+        await expect(childBound.toArray()).rejects.toThrow(NotSupportedError);
         expect(requests.slice(opened)).toEqual([]);
       }
 
@@ -374,6 +392,25 @@ describe("scan memory options on Enterprise", () => {
         .ioBufferSize(null);
       await expect(reset.toArray()).rejects.not.toThrow(NotSupportedError);
       expect(requests.length).toBeGreaterThan(opened);
+
+      // The same holds when the source resets the bound after the call.
+      const resetSource = embedding().ioBufferSize(4096);
+      const resetBatch = resetSource.addQueryVector(Promise.resolve([1, 1]));
+      resetSource.ioBufferSize(null);
+      const beforeResetBatch = requests.length;
+      await expect(resetBatch.toArray()).rejects.not.toThrow(NotSupportedError);
+      expect(requests.length).toBeGreaterThan(beforeResetBatch);
+
+      // The new query replays its own calls last, so its reset wins over a
+      // bound the source sets later.
+      const laterSource = embedding();
+      const laterBatch = laterSource
+        .addQueryVector(Promise.resolve([1, 1]))
+        .ioBufferSize(null);
+      laterSource.ioBufferSize(4096);
+      const beforeLaterBatch = requests.length;
+      await expect(laterBatch.toArray()).rejects.not.toThrow(NotSupportedError);
+      expect(requests.length).toBeGreaterThan(beforeLaterBatch);
     } finally {
       await new Promise<void>((resolve) => {
         server.closeAllConnections();

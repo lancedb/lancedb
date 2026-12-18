@@ -679,10 +679,16 @@ export class QueryBase<
   protected blobContext?: QueryBlobContext;
 
   /**
-   * Names of the scan memory bounds set on this builder.
+   * Scan memory bounds this builder set (`true`) or reset (`false`).
    * @hidden
    */
-  protected scanMemoryBounds = new Set<string>();
+  protected scanMemoryBounds = new Map<string, boolean>();
+
+  /**
+   * The bounds of the builder this one prepares from, read at execution.
+   * @hidden
+   */
+  protected sourceScanMemoryBounds?: () => Set<string>;
 
   /**
    * @hidden
@@ -753,7 +759,7 @@ export class QueryBase<
       // deferred query reads the table schema first. Reject before that request.
       if (
         checkScanMemoryBounds &&
-        this.scanMemoryBounds.size > 0 &&
+        this.activeScanMemoryBounds().size > 0 &&
         this.blobContext?.table.isNative() === false
       ) {
         throw new NotSupportedError(
@@ -965,11 +971,24 @@ export class QueryBase<
   }
 
   private noteScanMemoryBound(name: string, value: bigint | undefined): void {
-    if (value === undefined) {
-      this.scanMemoryBounds.delete(name);
-    } else {
-      this.scanMemoryBounds.add(name);
+    this.scanMemoryBounds.set(name, value !== undefined);
+  }
+
+  /**
+   * The bounds the native query will have: the source's current bounds, then
+   * this builder's own calls, in the order the native query replays them.
+   * @hidden
+   */
+  protected activeScanMemoryBounds(): Set<string> {
+    const active = new Set(this.sourceScanMemoryBounds?.());
+    for (const [name, set] of this.scanMemoryBounds) {
+      if (set) {
+        active.add(name);
+      } else {
+        active.delete(name);
+      }
     }
+    return active;
   }
 
   /**
@@ -1891,7 +1910,8 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
         (reason) => ({ status: "rejected" as const, reason }),
       );
       const prepare = async () => {
-        // The new query checks the bounds, including ones changed after this call.
+        // The new query already checked the bounds, including ones set on
+        // this builder after this call, before it calls prepare.
         const inner = await this.getInner(false, undefined, false);
         const outcome = await settledVector;
         if (outcome.status === "rejected") {
@@ -1906,7 +1926,9 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
         this.deferred ? prepare : prepare(),
         this.blobContext,
       );
-      query.scanMemoryBounds = new Set(this.scanMemoryBounds);
+      if (this.deferred) {
+        query.sourceScanMemoryBounds = () => this.activeScanMemoryBounds();
+      }
       return query;
     } else {
       this.doVectorCall((inner) => addQueryVectorToNative(inner, vector));
