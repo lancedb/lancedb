@@ -201,6 +201,7 @@ class RemoteDBConnection(DBConnection):
         self.host_override = host_override
         self.sql_host_override = sql_host_override
         self.storage_options = storage_options
+        self._read_consistency_interval = read_consistency_interval
         self.db_name = parsed.netloc
 
         self.client_config = client_config
@@ -232,6 +233,7 @@ class RemoteDBConnection(DBConnection):
         oauth_config,
         sql_host_override,
         storage_options,
+        read_consistency_interval: Optional[timedelta] = None,
     ):
         config = (
             ClientConfig(**client_config)
@@ -252,6 +254,7 @@ class RemoteDBConnection(DBConnection):
         result.host_override = endpoint
         result.sql_host_override = sql_host_override
         result.storage_options = storage_options
+        result._read_consistency_interval = read_consistency_interval
         result.client_config = replace(config, extra_headers=headers)
         result._catalog_oauth = oauth_config is not None
         result._conn = inner
@@ -287,18 +290,21 @@ class RemoteDBConnection(DBConnection):
                 "Cannot serialize a catalog connection using OAuth; "
                 "provide a worker-side connection factory"
             )
-        return json.dumps(
-            {
-                "connection_type": "remote",
-                "db_url": self.db_url,
-                "api_key": self.api_key,
-                "region": self.region,
-                "host_override": self.host_override,
-                "sql_host_override": self.sql_host_override,
-                "client_config": _client_config_to_dict(self.client_config),
-                "storage_options": self.storage_options,
-            }
-        )
+        payload = {
+            "connection_type": "remote",
+            "db_url": self.db_url,
+            "api_key": self.api_key,
+            "region": self.region,
+            "host_override": self.host_override,
+            "sql_host_override": self.sql_host_override,
+            "client_config": _client_config_to_dict(self.client_config),
+            "storage_options": self.storage_options,
+        }
+        if self._read_consistency_interval is not None:
+            payload["read_consistency_interval_seconds"] = (
+                self._read_consistency_interval.total_seconds()
+            )
+        return json.dumps(payload)
 
     @override
     def list_namespaces(

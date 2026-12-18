@@ -169,6 +169,7 @@ class Catalog:
         sql_host_override: Optional[str] = None,
         oauth_config: Optional[OAuthConfig] = None,
         storage_options: Optional[dict[str, str]] = None,
+        read_consistency_interval: Optional[timedelta] = None,
     ):
         self._inner = inner
         self._api_key = api_key
@@ -176,6 +177,7 @@ class Catalog:
         self._sql_host_override = sql_host_override
         self._oauth_config = oauth_config
         self._storage_options = storage_options
+        self._read_consistency_interval = read_consistency_interval
 
     @cached_property
     def authz(self) -> Authorization:
@@ -206,6 +208,7 @@ class Catalog:
             self._oauth_config,
             self._sql_host_override,
             self._storage_options,
+            read_consistency_interval=self._read_consistency_interval,
         )
 
     def list_databases(
@@ -436,4 +439,5 @@ def connect_catalog(
         sql_host_override=sql_host_override,
         oauth_config=oauth_config,
         storage_options=storage_options,
+        read_consistency_interval=read_consistency_interval,
     )
