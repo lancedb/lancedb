@@ -511,7 +511,7 @@ async fn execute_generic_query(
     query: &AnyQuery,
     options: QueryExecutionOptions,
 ) -> Result<DatasetRecordBatchStream> {
-    let plan = create_plan_canonical(table, query, options.clone()).await?;
+    let plan = create_plan_canonical(table, query, options.clone(), None).await?;
     let inner = execute_plan(plan, Default::default())?;
     let inner = MaxBatchLengthStream::new_boxed(inner, options.max_batch_length as usize);
     let inner = if let Some(timeout) = options.timeout {
@@ -582,7 +582,7 @@ pub async fn create_plan(
     options: QueryExecutionOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let query = query.canonicalized()?;
-    create_plan_canonical(table, query.as_ref(), options).await
+    create_plan_canonical(table, query.as_ref(), options, None).await
 }
 
 fn selects_top_level(selected: &[String], matches_column: impl Fn(&str) -> bool) -> bool {
@@ -666,6 +666,7 @@ async fn create_plan_canonical(
     table: &NativeTable,
     query: &AnyQuery,
     options: QueryExecutionOptions,
+    parent_dataset: Option<&Arc<lance::Dataset>>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     options.validate_scan_memory_bounds()?;
     validate_scan_in_order(query)?;
@@ -693,9 +694,10 @@ async fn create_plan_canonical(
         vq.validate_query_parallelism()?;
     }
 
-    let ds_ref = match &base.prepared_subquery {
-        Some(prepared) => prepared.dataset.clone(),
-        None => table.dataset.get().await?,
+    let ds_ref = match (parent_dataset, &base.prepared_subquery) {
+        (Some(dataset), _) => Arc::clone(dataset),
+        (None, Some(prepared)) => prepared.dataset.clone(),
+        (None, None) => table.dataset.get().await?,
     };
     if let Some(fts) = &query.base().full_text_search {
         tokenizer_models::prepare(&ds_ref, &fts.query).await?;
@@ -812,6 +814,8 @@ async fn create_plan_canonical(
             // requires primitive UInt8 queries rather than a fixed-size list.
             // Keep the prior plan shape for these cases so offsets are applied
             // per query and binary query vectors retain their primitive shape.
+            // All children must use the dataset already selected by this plan.
+            let parent_dataset = &ds_ref;
             let plan_futures = vq
                 .query_vector
                 .iter()
@@ -820,8 +824,13 @@ async fn create_plan_canonical(
                     let sub_query = vq.with_single_query_vector(query_vector);
                     let options_ref = options.clone();
                     async move {
-                        create_plan_canonical(table, &AnyQuery::VectorQuery(sub_query), options_ref)
-                            .await
+                        create_plan_canonical(
+                            table,
+                            &AnyQuery::VectorQuery(sub_query),
+                            options_ref,
+                            Some(parent_dataset),
+                        )
+                        .await
                     }
                 })
                 .collect::<Vec<_>>();
@@ -5924,6 +5933,91 @@ mod tests {
         let stats = two_frag_store.io_tracker().incremental_stats();
         assert_io_eq!(stats, read_iops, 0);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_vector_batch_offset_uses_selected_dataset() -> Result<()> {
+        use arrow_array::types::Int32Type;
+
+        let conn = crate::connect("memory://vector_batch_snapshot")
+            .execute()
+            .await?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                false,
+            ),
+        ]));
+        let batch = |ids: Vec<i32>, values: Vec<f32>| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(fixed_size_list_array(values, 2)),
+                ],
+            )
+        };
+        let table = conn
+            .create_table("vectors", batch(vec![10, 11], vec![0.0, 0.0, 10.0, 0.0])?)
+            .execute()
+            .await?;
+        let native = table.as_native().unwrap();
+        let selected_dataset = native.dataset.get().await?;
+
+        // Make the held snapshot visibly different from a fresh table read.
+        table
+            .add(batch(vec![12], vec![4.0, 0.0])?)
+            .execute()
+            .await?;
+
+        let query = AnyQuery::VectorQuery(VectorQueryRequest {
+            base: QueryRequest {
+                limit: Some(1),
+                offset: Some(1),
+                ..Default::default()
+            },
+            column: Some("vector".to_string()),
+            query_vector: vec![
+                Arc::new(Float32Array::from(vec![0.0, 0.0])),
+                Arc::new(Float32Array::from(vec![10.0, 0.0])),
+            ],
+            ..Default::default()
+        });
+        let query = query.canonicalized()?;
+        let rows = |plan: Arc<dyn ExecutionPlan>| async move {
+            let batches = execute_plan(plan, Default::default())?
+                .try_collect::<Vec<_>>()
+                .await?;
+            let mut pairs = Vec::new();
+            for batch in batches {
+                let indices = batch["query_index"].as_primitive::<Int32Type>().values();
+                let ids = batch["id"].as_primitive::<Int32Type>().values();
+                pairs.extend(indices.iter().copied().zip(ids.iter().copied()));
+            }
+            pairs.sort_unstable();
+            Ok::<_, Error>(pairs)
+        };
+
+        let pinned = create_plan_canonical(
+            native,
+            query.as_ref(),
+            QueryExecutionOptions::default(),
+            Some(&selected_dataset),
+        )
+        .await?;
+        assert_eq!(rows(pinned).await?, vec![(0, 11), (1, 10)]);
+
+        let latest = create_plan_canonical(
+            native,
+            query.as_ref(),
+            QueryExecutionOptions::default(),
+            None,
+        )
+        .await?;
+        assert_eq!(rows(latest).await?, vec![(0, 12), (1, 12)]);
         Ok(())
     }
 
