@@ -41,6 +41,7 @@ from urllib.parse import urlparse
 from lancedb.scannable import (
     Scannable,
     _checked_batches,
+    _dataset_scanner_kwargs,
     _duckdb_relation_to_arrow,
     _hf_batches,
     _is_duckdb_relation,
@@ -1285,10 +1286,10 @@ def _into_pyarrow_reader(
         return data.to_reader()
     elif isinstance(data, pa.RecordBatch):
         return pa.RecordBatchReader.from_batches(data.schema, [data])
-    elif _check_for_lance(data) and isinstance(data, lance.LanceDataset):
-        return data.scanner().to_reader()
-    elif isinstance(data, pa.dataset.Dataset):
-        return data.scanner().to_reader()
+    elif isinstance(data, pa.dataset.Dataset) or (
+        _check_for_lance(data) and isinstance(data, lance.LanceDataset)
+    ):
+        return data.scanner(**_dataset_scanner_kwargs(data)).to_reader()
     elif isinstance(data, pa.dataset.Scanner):
         return data.to_reader()
     elif isinstance(data, pa.RecordBatchReader):
@@ -1776,9 +1777,23 @@ async def _prepare_add_data(
             data = typed_table
         elif isinstance(data, Iterator) and not isinstance(data, pa.RecordBatchReader):
             data = _typed_batches(data, schema)
-        if on_bad_vectors != "error" or (
+        has_embeddings = (
             schema.metadata is not None and b"embedding_functions" in schema.metadata
+        )
+        if (
+            on_bad_vectors == "error"
+            and not has_embeddings
+            and any(_is_named_binary_vector(field) for field in schema)
         ):
+            if isinstance(data, pa.RecordBatchReader):
+                data = _into_pyarrow_reader(data, schema)
+            elif (
+                isinstance(data, list) and data and isinstance(data[0], pa.RecordBatch)
+            ):
+                data = _table_from_batches(data, schema)
+            source = await asyncio.to_thread(_to_scannable_for_append, data, schema)
+            return await asyncio.to_thread(_validate_binary_append, source, schema)
+        if on_bad_vectors != "error" or has_embeddings:
             data = await asyncio.to_thread(
                 _sanitize_data,
                 data,
@@ -1799,6 +1814,20 @@ async def _prepare_add_data(
     if mode != "overwrite":
         return await asyncio.to_thread(_to_scannable_for_append, data, schema)
     return await asyncio.to_thread(to_scannable, data)
+
+
+def _validate_binary_append(source: Scannable, schema: pa.Schema) -> Scannable:
+    def reader():
+        return _sanitize_data(
+            source.reader(), schema, metadata=schema.metadata, allow_subschema=True
+        )
+
+    first = reader()
+    if not source.rescannable:
+        return to_scannable(first)
+    output_schema = first.schema
+    first.close()
+    return Scannable(schema=output_schema, num_rows=source.num_rows, reader=reader)
 
 
 def _overwrite_embedding_schema(
@@ -9546,6 +9575,14 @@ def _handle_bad_vectors(
     return pa.RecordBatchReader.from_batches(output_schema, gen())
 
 
+def _is_named_binary_vector(field: pa.Field) -> bool:
+    return (
+        pa.types.is_fixed_size_list(field.type)
+        and field.type.value_type == pa.uint8()
+        and _name_suggests_vector_column(field.name)
+    )
+
+
 def _find_vector_columns(
     reader_schema: pa.Schema,
     target_schema: Optional[pa.Schema],
@@ -9571,7 +9608,16 @@ def _find_vector_columns(
         for field in reader_schema:
             # Rank-1 fixed-shape tensors are stored as fixed-size lists.
             field_type = _unwrap_rank1_tensor_type(field.type)
-            if not _is_floating_list_type(field_type):
+            inferred_integer_vector = (
+                (pa.types.is_list(field_type) or pa.types.is_large_list(field_type))
+                and pa.types.is_integer(field_type.value_type)
+                and _name_suggests_vector_column(field.name)
+            )
+            if (
+                not _is_floating_list_type(field_type)
+                and not inferred_integer_vector
+                and not _is_named_binary_vector(field)
+            ):
                 continue
 
             fixed_size = pa.types.is_fixed_size_list(field_type)
@@ -9599,7 +9645,10 @@ def _find_vector_columns(
                             declared_field is not None
                             and declared_field.nullable
                             and pa.types.is_fixed_size_list(declared_type)
-                            and pa.types.is_floating(declared_type.value_type)
+                            and (
+                                pa.types.is_floating(declared_type.value_type)
+                                or _is_named_binary_vector(declared_field)
+                            )
                         ),
                     }
                 )
@@ -9612,7 +9661,8 @@ def _find_vector_columns(
             continue
         # Rank-1 fixed-shape tensors are stored as fixed-size lists.
         field_type = _unwrap_rank1_tensor_type(field.type)
-        if not _is_floating_list_type(field_type):
+        binary_vector = _is_named_binary_vector(field)
+        if not _is_floating_list_type(field_type) and not binary_vector:
             continue
 
         reader_type = _unwrap_rank1_tensor_type(reader_schema.field(field.name).type)
@@ -9630,7 +9680,7 @@ def _find_vector_columns(
             and reader_type.list_size >= 10
         )
 
-        if named_vector_col or typed_fixed_vector_col:
+        if named_vector_col or typed_fixed_vector_col or binary_vector:
             vector_columns.append(
                 {
                     "name": field.name,
@@ -9673,12 +9723,16 @@ def _vector_output_type(field: pa.Field, vector_column: dict) -> pa.DataType:
     if not _is_list_like(field.type):
         return field.type
 
-    if vector_column["expected_value_type"] is not None and (
-        pa.types.is_null(field.type.value_type)
-        or pa.types.is_integer(field.type.value_type)
-        or pa.types.is_unsigned_integer(field.type.value_type)
+    value_type = vector_column["expected_value_type"]
+    if (
+        value_type is not None
+        and value_type != field.type.value_type
+        and (
+            pa.types.is_null(field.type.value_type)
+            or pa.types.is_integer(field.type.value_type)
+        )
     ):
-        return pa.list_(vector_column["expected_value_type"])
+        return pa.list_(value_type)
 
     if (
         vector_column["expected_dim"] is not None
@@ -9781,15 +9835,20 @@ def _handle_bad_list_vector_column(
         vec_arr = _rebuild_as_list_vectors(vec_arr, vec_arr.type.value_type)
         data = data.set_column(position, vector_column_name, vec_arr)
 
-    if expected_value_type is not None and (
-        pa.types.is_null(vec_arr.type.value_type)
-        or pa.types.is_integer(vec_arr.type.value_type)
-        or pa.types.is_unsigned_integer(vec_arr.type.value_type)
+    if (
+        expected_value_type is not None
+        and expected_value_type != vec_arr.type.value_type
+        and (
+            pa.types.is_null(vec_arr.type.value_type)
+            or pa.types.is_integer(vec_arr.type.value_type)
+        )
     ):
         vec_arr = _rebuild_as_list_vectors(vec_arr, expected_value_type)
         data = data.set_column(position, vector_column_name, vec_arr)
 
-    if pa.types.is_floating(vec_arr.type.value_type):
+    if pa.types.is_floating(vec_arr.type.value_type) or pa.types.is_integer(
+        vec_arr.type.value_type
+    ):
         has_nan = has_nan_values(vec_arr)
     else:
         has_nan = pa.array([False] * len(vec_arr))
@@ -9923,8 +9982,10 @@ def has_nan_values(arr: Union[pa.ListArray, pa.ChunkedArray]) -> pa.BooleanArray
         # is_nan isn't yet implemented for f16, so we cast to f32
         # https://github.com/apache/arrow/issues/45083
         values_has_nan = pc.is_nan(values.cast(pa.float32()))
-    else:
+    elif pa.types.is_floating(values.type):
         values_has_nan = pc.is_nan(values)
+    else:
+        values_has_nan = pc.is_null(values)
     # Pandas represents NaN components as Arrow nulls. is_nan returns null
     # for these values, so count them as invalid before filtering parent indices.
     if values.null_count:
