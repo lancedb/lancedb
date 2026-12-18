@@ -119,7 +119,20 @@ await async_table.create_index("payload.text", config=FTS(with_position=True))
 - `jieba/*` is for Chinese word segmentation with Jieba.
 - `lindera/*` loads a compiled Lindera dictionary, such as `lindera/ipadic` for Japanese or `lindera/ko-dic` for Korean.
 
-Model-backed tokenizers such as `jieba/default`, `lindera/ipadic`, and `lindera/ko-dic` require tokenizer model files in Lance's language model home. Lance looks under the default platform data directory for `lance/language_models`, or you can set `LANCE_LANGUAGE_MODEL_HOME` to point to another model root. For example, `jieba/default` is resolved under `<model-home>/jieba/default/...`. For a table in LanceDB Enterprise, the files must be present where the deployment builds and queries the index, so ask its administrator whether they are installed.
+When building or querying an Embedded index, LanceDB downloads a missing default dictionary on first use. This also works when opening an existing index on another machine or calling `tokenize()` directly. Subsequent calls reuse the installed files offline.
+
+| Tokenizer | Dictionary download | Approximate size |
+| --- | --- | ---: |
+| `jieba/default` | Chinese [word list from jieba-rs](https://github.com/messense/jieba-rs/blob/c62e0df1f9dcc2cc1e014711c5aa4561ae260538/jieba/src/data/dict.txt) | 5 MB |
+| `lindera/ipadic` | Compiled Japanese IPADIC dictionary | 16 MB |
+| `lindera/ko-dic` | Compiled Korean dictionary | 36 MB |
+| `lindera/unidic` | Compiled Japanese UniDic dictionary | 52 MB |
+
+The compiled dictionaries are available in the [Lindera 3.0.7 release](https://github.com/lindera/lindera/releases/tag/v3.0.7). Downloads are cached under `lancedb/language-models` in the platform cache directory (typically `~/.cache/lancedb/language-models` on Linux). LanceDB installs the dictionaries under `lance/language_models` in the platform data directory.
+
+To supply custom dictionaries or provision an offline installation, set `LANCE_LANGUAGE_MODEL_HOME` to a directory containing the models. This disables automatic downloads. For example, place the Jieba word list at `<model-home>/jieba/default/dict.txt`.
+
+Enterprise builds and queries indexes on the server. Ask the administrator which dictionary the deployment uses. When calling `table.tokenize()` against an Enterprise index, use the same dictionary on the client so the tokens match the indexed terms.
 
 `language` is used by token filters, not by the base tokenizer. Stemming and language-specific stop-word removal support Arabic, Danish, Dutch, English, Finnish, French, German, Greek, Hungarian, Italian, Norwegian, Portuguese, Romanian, Russian, Spanish, Swedish, Tamil, and Turkish. The ICU tokenizer uses a combined multilingual stop-word list. An explicit `custom_stop_words` list replaces the built-in list for either tokenizer.
 

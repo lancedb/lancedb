@@ -17,11 +17,14 @@ import json
 import os
 import random
 import shutil
+import sys
 from unittest import mock
 from pathlib import Path
 import zipfile
 
 import lancedb as ldb
+from lancedb._lancedb import RecordBatchStream
+from lancedb.arrow import AsyncRecordBatchReader
 from lancedb.db import DBConnection
 from lancedb.index import FTS
 from lancedb.query import (
@@ -29,6 +32,7 @@ from lancedb.query import (
     CombinedFieldsQuery,
     DocumentGranularity,
     FullTextOperator,
+    FullTextSearchQuery,
     MatchQuery,
     MultiMatchQuery,
     PhraseQuery,
@@ -530,11 +534,9 @@ async def test_fts_select_async(async_table):
 
 def test_search_fts_phrase_query(table):
     table.create_fts_index("text", with_position=False)
-    try:
-        phrase_results = table.search('"puppy runs"').limit(100).to_list()
-        assert False
-    except Exception:
-        pass
+    with pytest.raises(Exception) as error:
+        table.search('"puppy runs"').limit(100).to_list()
+    assert "FTS(with_position=True)" in exception_output(error)
     table.create_fts_index("text", with_position=True, replace=True)
     results = table.search("puppy").limit(100).to_list()
 
@@ -559,13 +561,13 @@ def test_search_fts_phrase_query(table):
 @pytest.mark.asyncio
 async def test_search_fts_phrase_query_async(async_table):
     await async_table.create_index("text", config=FTS(with_position=False))
-    try:
-        phrase_results = (
-            await async_table.query().nearest_to_text("puppy runs").limit(100).to_list()
-        )
-        assert False
-    except Exception:
-        pass
+    with pytest.raises(Exception) as error:
+        await async_table.query().nearest_to_text('"puppy runs"').to_list()
+    assert "FTS(with_position=True)" in exception_output(error)
+    with pytest.raises(Exception) as error:
+        query = async_table.query().nearest_to_text('"puppy runs"')
+        await (await query.to_batches()).read_all()
+    assert "FTS(with_position=True)" in exception_output(error)
     await async_table.create_index("text", config=FTS(with_position=True))
     results = await async_table.query().nearest_to_text("puppy").limit(100).to_list()
     phrase_results = (
@@ -789,6 +791,15 @@ def test_create_index_multiple_columns(tmp_path, table):
         table.create_fts_index(["text", "text2"])
 
 
+def test_create_index_single_column_list(tmp_path, table):
+    table.create_fts_index(["text"])
+
+    indices = table.list_indices()
+    assert len(indices) == 1
+    assert indices[0].index_type == "FTS"
+    assert indices[0].columns == ["text"]
+
+
 def test_nested_schema(tmp_path, table):
     table.create_fts_index("nested.text", with_position=True)
     indices = table.list_indices()
@@ -1010,6 +1021,50 @@ def test_language(mem_db: DBConnection):
     # Stop words -> no results
     results = table.search("la", query_type="fts").limit(5).to_list()
     assert len(results) == 0
+
+
+@pytest.mark.parametrize(
+    ("language_code", "language", "text"),
+    [("nl", "Dutch", "huizen"), ("el", "Greek", "άνθρωποι")],
+)
+def test_tokenizer_name_accepts_standard_language_codes(
+    tmp_path, language_code, language, text
+):
+    configs = ldb.table.LanceTable.infer_tokenizer_configs(f"{language_code}_stem")
+    assert configs["language"] == language
+    assert configs["stem"] is True
+
+    table = ldb.connect(tmp_path).create_table("documents", [{"id": 1, "text": text}])
+
+    table.create_fts_index("text", tokenizer_name=f"{language_code}_stem", replace=True)
+
+    assert table.search(text, query_type="fts").to_list()[0]["id"] == 1
+
+
+def test_create_fts_index_preserves_with_position_with_tokenizer_name(tmp_path):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from lancedb.remote.table import RemoteTable
+
+    table = ldb.connect(tmp_path).create_table(
+        "phrase_docs", [{"id": 1, "text": "quick brown fox"}]
+    )
+    table.create_fts_index(
+        "text", tokenizer_name="en_stem", with_position=True, replace=True
+    )
+    results = table.search(PhraseQuery("quick brown", "text")).to_list()
+    assert [row["id"] for row in results] == [1]
+
+    # Verify RemoteTable.create_fts_index also forwards with_position=True.
+    remote = object.__new__(RemoteTable)
+    remote._table = MagicMock()
+    remote._table.create_index = AsyncMock(return_value=None)
+    remote.create_fts_index(
+        "text", tokenizer_name="en_stem", with_position=True, replace=True
+    )
+    remote._table.create_index.assert_awaited_once()
+    config = remote._table.create_index.call_args.kwargs["config"]
+    assert config.with_position is True
 
 
 def test_tokenize_uses_simple_index_tokenizer(mem_db: DBConnection):
@@ -1269,6 +1324,37 @@ def test_fts_jieba_tokenizer(mem_db: DBConnection, language_model_home):
 
     results = table.search("我们", query_type="fts").limit(10).to_list()
     assert [row["text"] for row in results] == ["我们都有光明的前途"]
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="isolates platform directories using XDG"
+)
+def test_reopened_fts_index_prepares_only_its_own_dictionary(
+    tmp_path, language_model_home, monkeypatch
+):
+    db_path = tmp_path / "db"
+    table = ldb.connect(db_path).create_table(
+        "docs", pa.table({"en": ["airport"], "zh": ["我们都有光明的前途"]})
+    )
+    table.create_index("en", config=FTS())
+    table.create_index("zh", config=FTS(base_tokenizer="jieba/default"))
+
+    data_home = tmp_path / "reader-data"
+    cache_home = tmp_path / "reader-cache"
+    cache_home.touch()  # A cache miss will fail before any HTTP request.
+    monkeypatch.delenv("LANCE_LANGUAGE_MODEL_HOME")
+    monkeypatch.setenv("XDG_DATA_HOME", str(data_home))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
+    reopened = ldb.connect(db_path, session=ldb.Session()).open_table("docs")
+    assert reopened.search("airport", fts_columns="en").to_list()[0]["en"] == "airport"
+    with pytest.raises(
+        RuntimeError, match="Could not install the jieba/default dictionary"
+    ):
+        reopened.search("我们", fts_columns="zh").to_list()
+
+    # A manually installed model is usable even with the cache unavailable.
+    shutil.copytree(language_model_home, data_home / "lance" / "language_models")
+    assert reopened.search("我们", fts_columns="zh").to_list()[0]["en"] == "airport"
 
 
 def test_fts_jieba_missing_language_model_note(
@@ -1660,7 +1746,9 @@ def test_fts_phrase_query_is_preserved_in_query_object():
 def test_fts_phrase_query_execution_preserves_user_text():
     table = mock.Mock()
     table.schema = pa.schema([])
-    table._execute_query.return_value = pa.table({"text": ["result"]}).to_reader()
+    # to_arrow() collects through the eager path; keep a real Table so the
+    # reranker still receives and returns the real result contract.
+    table._execute_arrow.return_value = pa.table({"text": ["result"]})
 
     class CapturingReranker:
         score = "relevance"
@@ -1682,7 +1770,7 @@ def test_fts_phrase_query_execution_preserves_user_text():
 
     query.to_arrow()
 
-    backend_query = table._execute_query.call_args.args[0]
+    backend_query = table._execute_arrow.call_args.args[0]
     assert (
         backend_query.full_text_query.query,
         reranker.queries,
@@ -1948,3 +2036,547 @@ async def test_async_fts_code_analyzer(mem_db_async):
 
     rows = await table.query().nearest_to_text("http").to_list()
     assert len(rows) == 1
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("operator,expected", [(None, 25), ("OR", 25), ("AND", 15)])
+def test_simple_fts_operator_and_count(tmp_path, indexed, operator, expected):
+    db = ldb.connect(tmp_path)
+    table = db.create_table(
+        "matches",
+        pa.table(
+            {
+                "id": list(range(30)),
+                "text": ["gripper closed"] * 15
+                + ["gripper open"] * 10
+                + ["camera ready"] * 5,
+            }
+        ),
+    )
+    if indexed:
+        table.create_index("text", config=FTS())
+    kwargs = {"fts_columns": "text"}
+    if operator is not None:
+        kwargs["operator"] = operator
+    query = table.search("gripper closed", query_type="fts", **kwargs)
+    assert query.count_rows() == expected
+    assert len(query.limit(100).to_list()) == expected
+    assert (
+        table.search("gripper closed", query_type="fts", fts_columns="text")
+        .operator("AND")
+        .count_rows()
+        == 15
+    )
+    if operator is not None:
+        assert query.to_query_object().full_text_query.operator == operator
+    query.where("id >= 5", prefilter=False).select(["id"]).limit(2).offset(1)
+    before = query.to_query_object()
+    assert query.count_rows() == expected - 5
+    assert query.to_query_object() == before
+    assert len(query.to_list()) <= 2
+    assert (
+        table.search("absent", query_type="fts", fts_columns="text").count_rows() == 0
+    )
+    assert (
+        table.search(MatchQuery("gripper closed", "text", operator="AND")).count_rows()
+        == 15
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("operator,expected", [(None, 25), ("OR", 25), ("AND", 15)])
+async def test_simple_fts_operator_and_count_async(
+    tmp_path, indexed, operator, expected
+):
+    db = await ldb.connect_async(tmp_path)
+    table = await db.create_table(
+        "matches",
+        pa.table(
+            {
+                "id": list(range(30)),
+                "text": ["gripper closed"] * 15
+                + ["gripper open"] * 10
+                + ["camera ready"] * 5,
+            }
+        ),
+    )
+    if indexed:
+        await table.create_index("text", config=FTS())
+    query = await table.search(
+        "gripper closed", query_type="fts", fts_columns="text", operator=operator
+    )
+    assert await query.count_rows() == expected
+    assert len(await query.limit(100).to_list()) == expected
+    query.where("id >= 5").postfilter().select(["id"]).limit(2).offset(1)
+    before = query.to_query_object()
+    assert await query.count_rows() == expected - 5
+    assert query.to_query_object() == before
+    direct = table.query().nearest_to_text(
+        "gripper closed", columns="text", operator="AND"
+    )
+    assert await direct.count_rows() == 15
+    assert direct.to_query_object().full_text_query.query.operator == "AND"
+    assert (
+        await table.query().nearest_to_text("absent", columns="text").count_rows() == 0
+    )
+
+
+def test_fts_count_rows_ignores_pagination(tmp_path):
+    db = ldb.connect(tmp_path)
+    table = db.create_table(
+        "matches",
+        pa.table(
+            {
+                "id": list(range(10)),
+                "text": ["alpha beta"] * 6 + ["gamma delta"] * 4,
+            }
+        ),
+    )
+    table.create_index("text", config=FTS())
+
+    query = (
+        table.search("alpha", query_type="fts", fts_columns="text")
+        .where("id >= 2")
+        .paginate(2, page_token="tok", max_results=3)
+    )
+    before = query.to_query_object()
+    assert query.count_rows() == 4
+    assert query.to_query_object() == before
+
+    assert (
+        table.search("alpha", query_type="fts", fts_columns="text")
+        .page_token("tok")
+        .count_rows()
+        == 6
+    )
+    assert (
+        table.search("alpha", query_type="fts", fts_columns="text")
+        .max_results(2)
+        .count_rows()
+        == 6
+    )
+
+
+@pytest.mark.asyncio
+async def test_fts_count_rows_ignores_pagination_async(tmp_path):
+    db = await ldb.connect_async(tmp_path)
+    table = await db.create_table(
+        "matches",
+        pa.table(
+            {
+                "id": list(range(10)),
+                "text": ["alpha beta"] * 6 + ["gamma delta"] * 4,
+            }
+        ),
+    )
+    await table.create_index("text", config=FTS())
+
+    query = (
+        table.query()
+        .nearest_to_text("alpha", columns="text")
+        .where("id >= 2")
+        .paginate(2, page_token="tok", max_results=3)
+    )
+    before = query.to_query_object()
+    assert await query.count_rows() == 4
+    assert query.to_query_object() == before
+
+    prefixed = (
+        table.query()
+        .paginate(2, page_token="tok", max_results=3)
+        .nearest_to_text("alpha", columns="text")
+    )
+    before_prefixed = prefixed.to_query_object()
+    assert await prefixed.count_rows() == 6
+    assert prefixed.to_query_object() == before_prefixed
+
+    assert (
+        await table.query()
+        .nearest_to_text("alpha", columns="text")
+        .page_token("tok")
+        .count_rows()
+        == 6
+    )
+    assert (
+        await table.query()
+        .nearest_to_text("alpha", columns="text")
+        .max_results(2)
+        .count_rows()
+        == 6
+    )
+
+
+@pytest.mark.parametrize("with_position", [False, True])
+@pytest.mark.parametrize(
+    "query", ['"gripper closed"', PhraseQuery("gripper closed", "text")]
+)
+def test_fts_phrase_count_positions(tmp_path, with_position, query):
+    table = ldb.connect(tmp_path).create_table(
+        "phrases", pa.table({"text": ["gripper closed", "gripper often closed"]})
+    )
+    table.create_index("text", config=FTS(with_position=with_position))
+    search = table.search(query, query_type="fts")
+    if with_position:
+        assert search.count_rows() == 1
+        assert len(search.to_list()) == 1
+        assert (
+            table.search("gripper closed", query_type="fts", operator="AND")
+            .phrase_query()
+            .count_rows()
+            == 1
+        )
+    else:
+        with pytest.raises(Exception) as error:
+            search.count_rows()
+        assert "FTS(with_position=True)" in exception_output(error)
+
+
+@pytest.mark.asyncio
+async def test_fts_to_batches_reads_on_demand_async(tmp_path, monkeypatch):
+    db = await ldb.connect_async(tmp_path)
+    table = await db.create_table(
+        "docs",
+        pa.table({"id": range(100), "text": ["puppy" + " x" * i for i in range(100)]}),
+    )
+    await table.create_index("text", config=FTS(with_position=False))
+    query = table.query().nearest_to_text("puppy").limit(100)
+    expected = await query.to_arrow()
+
+    native_reads = []
+    read = AsyncRecordBatchReader.__anext__
+
+    async def counting_read(reader):
+        batch = await read(reader)
+        if isinstance(reader._inner, RecordBatchStream):
+            native_reads.append(batch.num_rows)
+        return batch
+
+    monkeypatch.setattr(AsyncRecordBatchReader, "__anext__", counting_read)
+    reader = await query.to_batches(max_batch_length=10)
+    assert native_reads == []
+    batches = [await reader.__anext__()]
+    assert native_reads == [10]
+    batches += await reader.read_all()
+
+    assert [batch.num_rows for batch in batches] == [10] * 10
+    assert pa.Table.from_batches(batches, schema=reader.schema).equals(expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_position", [False, True])
+@pytest.mark.parametrize(
+    "query", ['"gripper closed"', PhraseQuery("gripper closed", "text")]
+)
+async def test_fts_phrase_count_positions_async(tmp_path, with_position, query):
+    db = await ldb.connect_async(tmp_path)
+    table = await db.create_table(
+        "phrases", pa.table({"text": ["gripper closed", "gripper often closed"]})
+    )
+    await table.create_index("text", config=FTS(with_position=with_position))
+    search = table.query().nearest_to_text(query)
+    if with_position:
+        assert await search.count_rows() == 1
+        assert len(await search.to_list()) == 1
+    else:
+        with pytest.raises(Exception) as error:
+            await search.count_rows()
+        assert "FTS(with_position=True)" in exception_output(error)
+
+
+def test_fts_operator_rejects_invalid_queries(table):
+    with pytest.raises(ValueError):
+        table.search("gripper", query_type="fts", operator="XOR")
+    for query in [None, [1.0, 2.0], MatchQuery("gripper", "text")]:
+        with pytest.raises(
+            ValueError, match="operator requires a string full-text query"
+        ):
+            table.search(query, operator="AND")
+    with pytest.raises(ValueError, match="operator requires a string full-text query"):
+        FullTextSearchQuery(query=MatchQuery("gripper"), operator="AND")
+
+
+@pytest.mark.asyncio
+async def test_fts_operator_rejects_invalid_queries_async(async_table):
+    with pytest.raises(ValueError):
+        await async_table.search("gripper", query_type="fts", operator="XOR")
+    for query in [None, [1.0, 2.0], MatchQuery("gripper", "text")]:
+        with pytest.raises(
+            ValueError, match="operator requires a string full-text query"
+        ):
+            await async_table.search(query, operator="AND")
+        with pytest.raises(ValueError):
+            async_table.query().nearest_to_text(query, operator="AND")
+
+
+def test_fts_count_fast_search(tmp_path):
+    table = ldb.connect(tmp_path).create_table(
+        "matches", pa.table({"text": ["gripper closed"] * 15})
+    )
+    table.create_index("text", config=FTS())
+    table.add(pa.table({"text": ["gripper closed"] * 5}))
+    assert table.search("gripper", query_type="fts").count_rows() == 20
+    assert table.search("gripper", query_type="fts").fast_search().count_rows() == 15
+
+
+def test_structured_fts_query_respects_columns_single_index(tmp_path):
+    db = ldb.connect(tmp_path)
+    table = db.create_table(
+        "single_idx",
+        [{"id": 1, "title": "apple pie", "body": "banana split"}],
+    )
+    table.create_index("title", config=FTS(with_position=True))
+
+    mq = MatchQuery("apple")
+    assert table.search(mq, fts_columns="body").to_list() == []
+    assert mq.column is None
+    assert [r["id"] for r in table.search(mq, fts_columns="title").to_list()] == [1]
+
+    pq = PhraseQuery("apple pie")
+    assert table.search(pq, fts_columns="body").to_list() == []
+    assert pq.column is None
+    assert [r["id"] for r in table.search(pq, fts_columns="title").to_list()] == [1]
+
+
+@pytest.mark.asyncio
+async def test_structured_fts_query_respects_columns_async_and_hybrid(tmp_path):
+    db = await ldb.connect_async(tmp_path)
+    table = await db.create_table(
+        "multi_idx",
+        [
+            {
+                "id": 1,
+                "vector": [0.0, 0.0],
+                "title": "apple pie",
+                "body": "banana split",
+            },
+            {
+                "id": 2,
+                "vector": [0.0, 0.0],
+                "title": "banana split",
+                "body": "apple pie",
+            },
+        ],
+    )
+    await table.create_index("title", config=FTS(with_position=True))
+    await table.create_index("body", config=FTS(with_position=True))
+
+    # MatchQuery binds single column without mutating caller object
+    mq = MatchQuery("apple")
+    title_hits = await table.query().nearest_to_text(mq, columns="title").to_list()
+    body_hits = await table.query().nearest_to_text(mq, columns="body").to_list()
+    assert [r["id"] for r in title_hits] == [1]
+    assert [r["id"] for r in body_hits] == [2]
+    assert mq.column is None
+
+    # MatchQuery binds multiple columns (both default and fuzzy variants)
+    both_hits = (
+        await table.query().nearest_to_text(mq, columns=["title", "body"]).to_list()
+    )
+    assert sorted(r["id"] for r in both_hits) == [1, 2]
+
+    fuzzy_mq = MatchQuery("aple", fuzziness=2)
+    fuzzy_hits = (
+        await table.query()
+        .nearest_to_text(fuzzy_mq, columns=["title", "body"])
+        .to_list()
+    )
+    assert sorted(r["id"] for r in fuzzy_hits) == [1, 2]
+    assert (
+        await table.query()
+        .nearest_to_text(MatchQuery("aple", fuzziness=0), columns=["title", "body"])
+        .to_list()
+        == []
+    )
+    assert fuzzy_mq.column is None
+
+    # PhraseQuery binds single column and rejects multiple columns
+    pq = PhraseQuery("apple pie")
+    pq_title = await table.query().nearest_to_text(pq, columns="title").to_list()
+    pq_body = await table.query().nearest_to_text(pq, columns="body").to_list()
+    assert [r["id"] for r in pq_title] == [1]
+    assert [r["id"] for r in pq_body] == [2]
+    assert pq.column is None
+    with pytest.raises(ValueError, match="multiple columns"):
+        table.query().nearest_to_text(pq, columns=["title", "body"])
+
+    # BooleanQuery and BoostQuery bind unbound leaf clauses recursively
+    bool_q = BooleanQuery(
+        [(Occur.MUST, MatchQuery("apple")), (Occur.MUST_NOT, MatchQuery("split"))]
+    )
+    bool_hits = await table.query().nearest_to_text(bool_q, columns="title").to_list()
+    assert [r["id"] for r in bool_hits] == [1]
+    assert bool_q.queries[0][1].column is None
+
+    boost_q = BoostQuery(MatchQuery("apple"), MatchQuery("split"))
+    boost_hits = await table.query().nearest_to_text(boost_q, columns="body").to_list()
+    assert [r["id"] for r in boost_hits] == [2]
+    assert boost_q.positive.column is None
+
+    # AsyncVectorQuery.nearest_to_text (hybrid) applies columns to structured FTS query
+    hybrid_title = (
+        await table.query()
+        .nearest_to([0.0, 0.0])
+        .nearest_to_text(MatchQuery("apple"), columns="title")
+        .to_list()
+    )
+    assert hybrid_title[0]["id"] == 1
+    hybrid_body = (
+        await table.query()
+        .nearest_to([0.0, 0.0])
+        .nearest_to_text(MatchQuery("apple"), columns="body")
+        .to_list()
+    )
+    assert hybrid_body[0]["id"] == 2
+
+    # Matching explicit columns are accepted; conflicting columns raise ValueError
+    same_col = (
+        await table.query()
+        .nearest_to_text(MatchQuery("apple", column="title"), columns="title")
+        .to_list()
+    )
+    assert [r["id"] for r in same_col] == [1]
+    same_multi = (
+        await table.query()
+        .nearest_to_text(
+            MultiMatchQuery("apple", ["title", "body"]), columns=["title", "body"]
+        )
+        .to_list()
+    )
+    assert sorted(r["id"] for r in same_multi) == [1, 2]
+
+    for query, bad_cols in [
+        (MatchQuery("apple", column="title"), "body"),
+        (MatchQuery("apple", column="title"), ["title", "body"]),
+        (PhraseQuery("apple pie", column="title"), "body"),
+        (MultiMatchQuery("apple", ["title", "body"]), "title"),
+        (CombinedFieldsQuery("apple", ["title", "body"]), "title"),
+        (BooleanQuery([(Occur.MUST, MatchQuery("apple", column="title"))]), "body"),
+    ]:
+        with pytest.raises(ValueError, match="Conflicting columns"):
+            table.query().nearest_to_text(query, columns=bad_cols)
+        with pytest.raises(ValueError, match="Conflicting columns"):
+            table.query().nearest_to([0.0, 0.0]).nearest_to_text(
+                query, columns=bad_cols
+            )
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        MatchQuery("apple", max_expansions=51),
+        MatchQuery("apple", fuzziness=1),
+        MatchQuery("apple", document_granularity=DocumentGranularity.ROW),
+    ],
+)
+def test_explicit_fts_columns_preserve_match_ranking(tmp_path, query):
+    table = ldb.connect(tmp_path).create_table(
+        "docs",
+        [
+            {
+                "id": 1,
+                "vector": [0.0, 0.0],
+                "title": "apple filler filler filler filler",
+                "body": "apple filler filler filler filler",
+            },
+            {
+                "id": 2,
+                "vector": [0.0, 0.0],
+                "title": "apple apple filler filler filler",
+                "body": "banana filler filler filler filler",
+            },
+            {
+                "id": 3,
+                "vector": [0.0, 0.0],
+                "title": "banana filler filler filler filler",
+                "body": "apple apple filler filler filler",
+            },
+            {
+                "id": 4,
+                "vector": [0.0, 0.0],
+                "title": "banana filler filler filler filler",
+                "body": "banana filler filler filler filler",
+            },
+        ],
+    )
+    for col in ("title", "body"):
+        table.create_index(col, config=FTS())
+
+    implicit = table.search(query).select(["id", "_score"]).limit(1).to_list()
+    explicit = (
+        table.search(query, fts_columns=["title", "body"])
+        .select(["id", "_score"])
+        .limit(1)
+        .to_list()
+    )
+    assert explicit == implicit
+    assert explicit[0]["id"] != 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query",
+    [
+        MatchQuery("aple", fuzziness=2),
+        BooleanQuery(
+            [
+                (Occur.MUST, MatchQuery("aple", fuzziness=2)),
+                (Occur.MUST_NOT, MatchQuery("missing")),
+            ]
+        ),
+        BoostQuery(MatchQuery("aple", fuzziness=2), MatchQuery("missing")),
+    ],
+)
+async def test_bound_match_query_survives_python_round_trip(tmp_path, query):
+    db = await ldb.connect_async(str(tmp_path))
+    table = await db.create_table(
+        "docs",
+        [
+            {
+                "id": 1,
+                "vector": [0.0, 0.0],
+                "title": "apple pie",
+                "body": "banana split",
+            },
+            {
+                "id": 2,
+                "vector": [0.0, 0.0],
+                "title": "banana split",
+                "body": "apple pie",
+            },
+        ],
+    )
+    for column in ("title", "body"):
+        await table.create_index(column, config=FTS())
+
+    builder = table.query().nearest_to_text(query, columns=["title", "body"])
+    direct = await builder.to_list()
+    exported = builder.to_query_object().full_text_query
+    assert exported.columns == ["title", "body"]
+    replayed = (
+        await table.query()
+        .nearest_to_text(exported.query, columns=exported.columns)
+        .to_list()
+    )
+    assert {row["id"] for row in direct} == {1, 2}
+    assert {row["id"] for row in replayed} == {row["id"] for row in direct}
+
+    # Hybrid query export also preserves structured query options and columns.
+    hybrid_builder = (
+        table.query()
+        .nearest_to([0.0, 0.0])
+        .nearest_to_text(query, columns=["title", "body"])
+    )
+    hybrid_direct = await hybrid_builder.to_list()
+    hybrid_exported = hybrid_builder.to_query_object().full_text_query
+    assert hybrid_exported.columns == ["title", "body"]
+    hybrid_replayed = (
+        await table.query()
+        .nearest_to([0.0, 0.0])
+        .nearest_to_text(hybrid_exported.query, columns=hybrid_exported.columns)
+        .to_list()
+    )
+    assert {row["id"] for row in hybrid_direct} == {1, 2}
+    assert {row["id"] for row in hybrid_replayed} == {
+        row["id"] for row in hybrid_direct
+    }

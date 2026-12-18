@@ -37,6 +37,28 @@ T = TypeVar("T")
 _PK_MARKER = b"lance-schema:unenforced-primary-key"
 _PK_POSITION_MARKER = b"lance-schema:unenforced-primary-key:position"
 _TRUTHY = {"1", "true", "on", "yes", "y"}
+_U32_MAX = 0xFFFF_FFFF
+
+
+def _parse_pk_position(raw: Optional[bytes]) -> Optional[int]:
+    """Parse a 1-based primary-key position like Rust `str::parse::<u32>()`."""
+    if raw is None:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if text.startswith("+"):
+        text = text[1:]
+    if not (text and text.isascii() and text.isdigit()):
+        return None
+    stripped = text.lstrip("0")
+    if not stripped:
+        return 0
+    if len(stripped) > 10:
+        return None
+    pos = int(stripped)
+    return pos if pos <= _U32_MAX else None
 
 
 def _pk_columns(schema: pa.Schema) -> List[str]:
@@ -49,15 +71,16 @@ def _pk_columns(schema: pa.Schema) -> List[str]:
     keyed = []
     for index, field in enumerate(schema):
         metadata = field.metadata or {}
-        position = metadata.get(_PK_POSITION_MARKER)
-        if position is not None:
-            try:
-                position = int(position)
-            except ValueError:
-                position = None
+        position = _parse_pk_position(metadata.get(_PK_POSITION_MARKER))
         if position is None:
             legacy = metadata.get(_PK_MARKER)
-            if legacy is None or legacy.decode().lower() not in _TRUTHY:
+            if legacy is None:
+                continue
+            try:
+                legacy_text = legacy.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if legacy_text.lower() not in _TRUTHY:
                 continue
             position = 0
         keyed.append((position == 0, position, index, field.name))

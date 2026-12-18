@@ -3,8 +3,7 @@
 
 // --8<-- [start:frameworks_genkit_usage]
 import { lancedbIndexerRef, lancedb, lancedbRetrieverRef, WriteMode } from "genkitx-lancedb";
-import { textEmbedding004, vertexAI } from "@genkit-ai/vertexai";
-import { gemini } from "@genkit-ai/vertexai";
+import { vertexAI } from "@genkit-ai/google-genai";
 import { z, genkit } from "genkit";
 import { Document } from "genkit/retriever";
 import { chunk } from "llm-chunk";
@@ -14,7 +13,7 @@ import pdf from "pdf-parse/lib/pdf-parse";
 
 const ai = genkit({
   plugins: [
-    // vertexAI provides the textEmbedding004 embedder
+    // vertexAI provides the text-embedding-004 embedder and the Gemini model
     vertexAI(),
 
     // the local vector store requires an embedder to translate from text to vector
@@ -22,7 +21,7 @@ const ai = genkit({
       {
         dbUri: ".db", // optional lancedb uri, default to .db
         tableName: "table", // optional table name, default to table
-        embedder: textEmbedding004,
+        embedder: vertexAI.embedder("text-embedding-004"),
       },
     ]),
   ],
@@ -111,7 +110,7 @@ export const menuQAFlow = ai.defineFlow(
     console.log("Extracted content:", extractedContent);
 
     const { text } = await ai.generate({
-      model: gemini("gemini-2.0-flash"),
+      model: vertexAI.model("gemini-3.5-flash-lite", { location: "global" }),
       prompt: `
 You are acting as a helpful AI assistant that can answer 
 questions about the food available on the menu at Genkit Grub Pub.
@@ -132,3 +131,37 @@ Question: ${input}`,
 );
 // --8<-- [end:frameworks_genkit_custom_retriever]
 
+// --8<-- [start:frameworks_mastra_quickstart]
+import { LanceVectorStore } from "@mastra/lance";
+
+const store = await LanceVectorStore.create("./lancedb-data");
+const indexName = "documents";
+
+await store.createIndex({ indexName, dimension: 3 });
+
+await store.upsert({
+  indexName,
+  ids: ["mastra", "lancedb"],
+  vectors: [
+    [0, 1, 0],
+    [1, 0, 0],
+  ],
+});
+
+const results = await store.query({
+  indexName,
+  queryVector: [1, 0, 0],
+  topK: 1,
+});
+
+console.log(results[0].id, results[0].score);
+store.close();
+// --8<-- [end:frameworks_mastra_quickstart]
+
+// --8<-- [start:frameworks_mastra_native_index]
+await store.createIndex({
+  indexName,
+  dimension: 3,
+  indexConfig: { type: "ivfflat", numPartitions: 1 },
+});
+// --8<-- [end:frameworks_mastra_native_index]

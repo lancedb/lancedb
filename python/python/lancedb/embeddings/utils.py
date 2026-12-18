@@ -4,12 +4,15 @@
 
 import functools
 import math
+import os
 import random
 import socket
+import ssl
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import weakref
 import logging
@@ -82,35 +85,41 @@ AUDIO = Union[str, bytes, List[str], List[bytes], pa.Array, pa.ChunkedArray, np.
 
 class RateLimiter:
     def __init__(self, max_calls: int = 1, period: float = 1.0):
+        if math.isnan(period):
+            raise ValueError("period must not be NaN")
         self.period = period
         self.max_calls = max(1, min(sys.maxsize, math.floor(max_calls)))
 
-        self._last_reset = time.time()
+        self._last_reset = time.monotonic()
         self._num_calls = 0
         self._lock = threading.RLock()
 
     def _check_sleep(self) -> float:
-        current_time = time.time()
-        elapsed = current_time - self._last_reset
-        period_remaining = self.period - elapsed
+        if math.isnan(self.period):
+            raise ValueError("period must not be NaN")
+        current_time = time.monotonic()
+        period_remaining = (self._last_reset + self.period) - current_time
 
         # If the time window has elapsed then reset.
         if period_remaining <= 0:
             self._num_calls = 0
             self._last_reset = current_time
 
-        self._num_calls += 1
-
-        if self._num_calls > self.max_calls:
+        if self._num_calls >= self.max_calls:
             return period_remaining
 
+        self._num_calls += 1
         return 0.0
 
     def __call__(self, func):
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
             with self._lock:
-                time.sleep(self._check_sleep())
+                while True:
+                    sleep_time = self._check_sleep()
+                    if sleep_time <= 0:
+                        break
+                    time.sleep(sleep_time)
             return func(*args, **kwargs)
 
         return wrapper
@@ -242,6 +251,8 @@ def retry_with_exponential_backoff(
     jitter: bool = True,
     max_retries: int = 7,
     max_delay: float = 60,
+    *,
+    do_not_retry: Callable[[Exception], bool] | None = None,
 ):
     """Retry a function with exponential backoff.
 
@@ -265,6 +276,7 @@ def retry_with_exponential_backoff(
         max_retries (int): Maximum number of retries (default is 7).
         max_delay (float): Maximum delay between two attempts, in seconds
             (default is 60).
+        do_not_retry: Optional predicate for additional permanent failures.
 
     Returns:
         function: The decorated function.
@@ -286,15 +298,15 @@ def retry_with_exponential_backoff(
             except Exception as e:  # noqa: PERF203
                 # Don't retry permanent failures (e.g., OpenAI 401 or 404). They
                 # won't be fixed by retrying and would only delay the real error.
-                if _is_non_retryable_error(e):
+                if _is_non_retryable_error(e) or (
+                    do_not_retry is not None and do_not_retry(e)
+                ):
                     raise
 
                 num_retries += 1
 
                 if num_retries > max_retries:
-                    raise Exception(
-                        f"Maximum number of retries ({max_retries}) exceeded.", e
-                    ) from e
+                    raise
 
                 delay = min(delay * exponential_base, max_delay)
                 sleep_for = delay
@@ -356,9 +368,9 @@ def _get_http_status(error: Exception):
 def _is_non_retryable_error(error: Exception) -> bool:
     """Check if an error should not be retried.
 
-    An error is non-retryable if it is an authentication error or if it carries an
-    HTTP client-error status (4xx) other than 408, 409 and 429. Errors without a
-    recognisable status are treated as retryable.
+    Authentication errors, missing dependencies, invalid embedding configuration,
+    image download policy failures, and HTTP client errors other than 408, 409 and
+    429 are generally permanent. Unknown errors are treated as retryable.
 
     Args:
         error: The exception to check
@@ -376,9 +388,11 @@ def _is_non_retryable_error(error: Exception) -> bool:
     if error_type == "AuthenticationError":
         return True
 
-    # A missing API key or a missing optional dependency fails the same way on
-    # every attempt
-    if isinstance(error, (MissingApiKeyError, ImportError)):
+    # Missing configuration/dependencies and image download policy failures will
+    # fail the same way on every attempt.
+    if isinstance(
+        error, (MissingEmbeddingConfigError, ImportError, _ImageDownloadError)
+    ):
         return True
 
     status = _get_http_status(error)
@@ -397,21 +411,125 @@ def _is_non_retryable_error(error: Exception) -> bool:
     return True
 
 
-def url_retrieve(url: str):
+_DEFAULT_IMAGE_DOWNLOAD_TIMEOUT = 10.0
+_DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES = 50 * 1024 * 1024
+
+
+class _ImageDownloadError(ValueError):
+    """A permanent failure to fetch an image under the configured policy."""
+
+
+def _validate_image_url(url: str):
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+        raise _ImageDownloadError("Image downloads only support http and https URLs")
+
+
+class _HTTPOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        # urllib normally drains redirect bodies before following them. Close
+        # the response before processing the location so its read returns no data.
+        fp.close()
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_image_url(newurl)
+        redirect = super().redirect_request(req, fp, code, msg, headers, newurl)
+        # The next hop selects its own proxy and credentials.
+        redirect.remove_header("Proxy-authorization")
+        return redirect
+
+
+def url_retrieve(
+    url: str,
+    *,
+    timeout: float = _DEFAULT_IMAGE_DOWNLOAD_TIMEOUT,
+    max_bytes: int = _DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES,
+) -> bytes:
     """
+    Download an HTTP(S) image with bounded reads, including after redirects.
+
+    HTTPS verification honors ``REQUESTS_CA_BUNDLE``, falling back to
+    ``CURL_CA_BUNDLE``, for a CA file or directory. Without either variable,
+    Python's default certificate trust settings apply. Redirect cookies follow
+    the cookie jar's domain, path, and secure rules and are discarded after
+    each download.
+
     Parameters
     ----------
     url: str
         URL to download from
+    timeout: float, default 10
+        Positive, finite connect and read inactivity timeout in seconds.
+    max_bytes: int, default 52428800
+        Maximum response size in bytes (50 MiB). The response is read in chunks
+        and rejected with ValueError if it exceeds this limit, even when its
+        Content-Length header is missing or incorrect.
+
+    Returns
+    -------
+    bytes
+        The downloaded response body.
     """
+    _validate_image_url(url)
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise _ImageDownloadError("Image download timeout must be positive and finite")
+    if not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise _ImageDownloadError("Image download max_bytes must be a positive integer")
+
+    # Match ColPali's requests.get transport settings without requiring Requests
+    # for the other image providers. Each call gets its own redirect cookie jar.
+    handlers: List[urllib.request.BaseHandler] = [
+        _HTTPOnlyRedirectHandler(),
+        urllib.request.HTTPCookieProcessor(),
+    ]
+    ca_bundle = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
+    if ca_bundle:
+        ca_directory = os.path.isdir(ca_bundle)
+        context = ssl.create_default_context(
+            cafile=None if ca_directory else ca_bundle,
+            capath=ca_bundle if ca_directory else None,
+        )
+        handlers.append(urllib.request.HTTPSHandler(context=context))
+    opener = urllib.request.build_opener(*handlers)
     try:
-        with urllib.request.urlopen(url) as conn:
-            return conn.read()
-    except (socket.gaierror, urllib.error.URLError) as err:
-        raise ConnectionError("could not download {} due to {}".format(url, err))
+        with opener.open(url, timeout=timeout) as conn:
+            try:
+                content_length = int(conn.headers.get("Content-Length", ""))
+            except ValueError:
+                content_length = None
+            if content_length is not None and content_length > max_bytes:
+                raise _ImageDownloadError(
+                    f"Image download exceeds maximum size of {max_bytes} bytes"
+                )
+            data = bytearray()
+            while True:
+                chunk = conn.read(min(64 * 1024, max_bytes + 1 - len(data)))
+                if not chunk:
+                    return bytes(data)
+                data.extend(chunk)
+                if len(data) > max_bytes:
+                    raise _ImageDownloadError(
+                        f"Image download exceeds maximum size of {max_bytes} bytes"
+                    )
+    except urllib.error.HTTPError as err:
+        err.close()
+        if 300 <= err.code < 400:
+            raise _ImageDownloadError(
+                "Could not follow image download redirect"
+            ) from err
+        # Preserve the HTTP status for the embedding retry policy.
+        raise
+    except (socket.gaierror, urllib.error.URLError, TimeoutError) as err:
+        raise ConnectionError("Could not download image") from err
 
 
-class MissingApiKeyError(ValueError):
+class MissingEmbeddingConfigError(ValueError):
+    """Raised when a required embedding provider setting is missing."""
+
+
+class MissingApiKeyError(MissingEmbeddingConfigError):
     """Raised when an embedding provider's API key is not set."""
 
 

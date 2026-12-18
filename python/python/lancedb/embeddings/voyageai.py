@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 import base64
-import os
-from typing import ClassVar, TYPE_CHECKING, List, Union, Any, Generator, Optional
-
-from pathlib import Path
-from urllib.parse import urlparse
+from contextlib import closing
 from io import BytesIO
+import os
+from pathlib import Path
+from typing import ClassVar, TYPE_CHECKING, List, Union, Any, Generator, Optional, cast
+from urllib.parse import urlparse
 
 import numpy as np
 import pyarrow as pa
@@ -17,7 +17,7 @@ from .registry import register
 from .utils import api_key_not_found_help, IMAGES, TEXT
 
 if TYPE_CHECKING:
-    import PIL
+    import PIL.Image
 
 # Token limits for different VoyageAI models
 VOYAGE_TOTAL_TOKEN_LIMITS = {
@@ -38,6 +38,14 @@ VOYAGE_TOTAL_TOKEN_LIMITS = {
 
 # Batch size for embedding requests (max number of items per batch)
 BATCH_SIZE = 1000
+
+# Limits of one multimodal embedding request
+# https://docs.voyageai.com/reference/multimodal-embeddings-api
+MULTIMODAL_TOKEN_LIMIT = 320_000
+MULTIMODAL_INPUT_TOKEN_LIMIT = 32_000
+MIN_IMAGE_PIXELS = 50_000
+MAX_IMAGE_PIXELS = 2_000_000
+PIXELS_PER_TOKEN = 560
 
 
 def is_valid_url(text):
@@ -63,7 +71,23 @@ def is_video_path(path: Path) -> bool:
     return path.suffix.lower() in VIDEO_EXTENSIONS
 
 
-def transform_input(input_data: Union[str, bytes, Path]):
+def _encode_pil_image(image: "PIL.Image.Image") -> dict[str, str]:
+    """Encode a PIL image as a base64 RGB JPEG payload without closing the input."""
+    converted = image.convert("RGB")
+    try:
+        with BytesIO() as buffered:
+            converted.save(buffered, format="JPEG")
+            img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
+    finally:
+        if converted is not image:
+            converted.close()
+    return {
+        "type": "image_base64",
+        "image_base64": "data:image/jpeg;base64," + img_str,
+    }
+
+
+def transform_input(input_data: Union[str, bytes, Path, "PIL.Image.Image"]):
     PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
     if isinstance(input_data, str):
         if is_valid_url(input_data):
@@ -74,22 +98,10 @@ def transform_input(input_data: Union[str, bytes, Path]):
         else:
             content = {"type": "text", "text": input_data}
     elif isinstance(input_data, PIL_Image.Image):
-        buffered = BytesIO()
-        input_data.convert("RGB").save(buffered, format="JPEG")
-        img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
-        content = {
-            "type": "image_base64",
-            "image_base64": "data:image/jpeg;base64," + img_str,
-        }
+        content = _encode_pil_image(cast("PIL.Image.Image", input_data))
     elif isinstance(input_data, bytes):
-        img = PIL_Image.open(BytesIO(input_data))
-        buffered = BytesIO()
-        img.convert("RGB").save(buffered, format="JPEG")
-        img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
-        content = {
-            "type": "image_base64",
-            "image_base64": "data:image/jpeg;base64," + img_str,
-        }
+        with BytesIO(input_data) as stream, PIL_Image.open(stream) as img, closing(img):
+            content = _encode_pil_image(img)
     elif isinstance(input_data, Path):
         if is_video_path(input_data):
             # Read video file and encode as base64
@@ -101,14 +113,8 @@ def transform_input(input_data: Union[str, bytes, Path]):
                 "video_base64": video_str,
             }
         else:
-            img = PIL_Image.open(input_data)
-            buffered = BytesIO()
-            img.convert("RGB").save(buffered, format="JPEG")
-            img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
-            content = {
-                "type": "image_base64",
-                "image_base64": "data:image/jpeg;base64," + img_str,
-            }
+            with PIL_Image.open(input_data) as img, closing(img):
+                content = _encode_pil_image(img)
     else:
         raise ValueError("Each input should be either str, bytes, Path or Image.")
 
@@ -124,6 +130,10 @@ def sanitize_multimodal_input(inputs: Union[TEXT, IMAGES]) -> List[Any]:
         inputs = [inputs]
     elif isinstance(inputs, list):
         pass  # Already a list, use as-is
+    elif isinstance(inputs, np.ndarray):
+        if inputs.ndim != 1:
+            raise ValueError("Each input should be either str, bytes, Path or Image.")
+        inputs = inputs.tolist()
     elif isinstance(inputs, pa.Array):
         inputs = inputs.to_pylist()
     elif isinstance(inputs, pa.ChunkedArray):
@@ -137,6 +147,56 @@ def sanitize_multimodal_input(inputs: Union[TEXT, IMAGES]) -> List[Any]:
         raise ValueError("Each input should be either str, bytes, Path or Image.")
 
     return [transform_input(i) for i in inputs]
+
+
+def _estimate_multimodal_tokens(multimodal_input: dict) -> int:
+    """
+    Upper estimate of the tokens one input of a multimodal request costs.
+    """
+    PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
+    tokens = 0
+    for segment in multimodal_input["content"]:
+        if segment["type"] == "text":
+            # Counting characters errs on the high side
+            tokens += len(segment["text"])
+        elif segment["type"] == "image_base64":
+            data = base64.b64decode(segment["image_base64"].split(",", 1)[1])
+            with (
+                BytesIO(data) as stream,
+                PIL_Image.open(stream) as image,
+                closing(image),
+            ):
+                pixels = image.width * image.height
+            pixels = min(max(pixels, MIN_IMAGE_PIXELS), MAX_IMAGE_PIXELS)
+            tokens += pixels // PIXELS_PER_TOKEN
+        elif segment["type"] == "image_url":
+            # The size is unknown without downloading the image
+            tokens += MAX_IMAGE_PIXELS // PIXELS_PER_TOKEN
+        else:
+            # Videos: assume the most one input can cost
+            tokens += MULTIMODAL_INPUT_TOKEN_LIMIT
+    # Longer inputs are truncated by the API
+    return min(tokens, MULTIMODAL_INPUT_TOKEN_LIMIT)
+
+
+def _build_multimodal_batches(inputs: List[dict]) -> Generator[List[dict], None, None]:
+    """
+    Split inputs, in order, into batches within the limits of one request.
+    """
+    batch: List[dict] = []
+    batch_tokens = 0
+    for multimodal_input in inputs:
+        tokens = _estimate_multimodal_tokens(multimodal_input)
+        if batch and (
+            len(batch) >= BATCH_SIZE or batch_tokens + tokens > MULTIMODAL_TOKEN_LIMIT
+        ):
+            yield batch
+            batch = []
+            batch_tokens = 0
+        batch.append(multimodal_input)
+        batch_tokens += tokens
+    if batch:
+        yield batch
 
 
 def sanitize_text_input(inputs: TEXT) -> List[str]:
@@ -160,7 +220,7 @@ def sanitize_text_input(inputs: TEXT) -> List[str]:
     return inputs
 
 
-@register("voyageai")
+@register("voyageai", safe_to_restore=True)
 class VoyageAIEmbeddingFunction(EmbeddingFunction):
     """
     An embedding function that uses the VoyageAI API
@@ -320,7 +380,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
 
     def compute_source_embeddings(
         self, inputs: Union[TEXT, IMAGES], *args, **kwargs
-    ) -> List[np.array]:
+    ) -> List[Union[np.array, None]]:
         """
         Compute the embeddings for the inputs
 
@@ -332,8 +392,35 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
 
         Returns
         -------
-            List[np.array]: the list of embeddings
+            List[np.array]: the list of embeddings, with None for each null input
         """
+        if isinstance(inputs, pa.ChunkedArray):
+            inputs = inputs.combine_chunks()
+        if isinstance(inputs, pa.Array):
+            inputs = inputs.to_pylist()
+        if not isinstance(inputs, (list, np.ndarray)) or all(
+            value is not None for value in inputs
+        ):
+            return self._compute_source_embeddings(inputs, *args, **kwargs)
+
+        present = [i for i, value in enumerate(inputs) if value is not None]
+        embeddings: List[Union[np.array, None]] = [None] * len(inputs)
+        if present:
+            computed = self._compute_source_embeddings(
+                [inputs[i] for i in present], *args, **kwargs
+            )
+            if len(computed) != len(present):
+                raise ValueError(
+                    f"{type(self).__name__} returned {len(computed)} embeddings "
+                    f"for {len(present)} inputs"
+                )
+            for i, embedding in zip(present, computed):
+                embeddings[i] = embedding
+        return embeddings
+
+    def _compute_source_embeddings(
+        self, inputs: Union[TEXT, IMAGES], *args, **kwargs
+    ) -> List[np.array]:
         client = VoyageAIEmbeddingFunction._get_client()
 
         # For multimodal models, check if inputs contain images
@@ -343,12 +430,20 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
                 inp["content"][0].get("type") != "text" for inp in sanitized
             )
             if has_images:
-                # Use non-batched API for images
+                # Images can't be tokenized like text, so batch them on an
+                # estimate of their token cost
                 kwargs = self._get_multimodal_kwargs(**kwargs)
-                result = client.multimodal_embed(
-                    inputs=sanitized, model=self.name, input_type="document", **kwargs
-                )
-                return result.embeddings
+                embeddings = []
+                for batch in _build_multimodal_batches(sanitized):
+                    result = client.multimodal_embed(
+                        inputs=batch,
+                        model=self.name,
+                        input_type="document",
+                        **kwargs,
+                    )
+                    self._check_batch_size(batch, result.embeddings)
+                    embeddings.extend(result.embeddings)
+                return embeddings
             # Extract texts for batching
             inputs = [inp["content"][0]["text"] for inp in sanitized]
         else:
@@ -444,10 +539,15 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         elif self._is_contextual_model(self.name):
 
             def embed_batch(batch: List[str]) -> List[np.array]:
+                # Texts in one inner list are embedded as chunks of the same document.
+                # Rows can come from any document, so each gets its own list.
                 result = client.contextualized_embed(
-                    inputs=[batch], model=self.name, input_type=input_type, **kwargs
+                    inputs=[[text] for text in batch],
+                    model=self.name,
+                    input_type=input_type,
+                    **kwargs,
                 )
-                return result.results[0].embeddings
+                return [document.embeddings[0] for document in result.results]
 
             return embed_batch
 
@@ -460,6 +560,14 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
                 return result.embeddings
 
             return embed_batch
+
+    @staticmethod
+    def _check_batch_size(batch, embeddings):
+        if len(embeddings) != len(batch):
+            raise ValueError(
+                f"VoyageAI returned {len(embeddings)} embeddings "
+                f"for {len(batch)} inputs"
+            )
 
     def _embed_with_batching(
         self, client, texts: List[str], input_type: str = "document", **kwargs
@@ -492,6 +600,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         all_embeddings = []
         for batch in self._build_batches(client, texts):
             batch_embeddings = embed_fn(batch)
+            self._check_batch_size(batch, batch_embeddings)
             all_embeddings.extend(batch_embeddings)
 
         return all_embeddings

@@ -10,8 +10,11 @@ use arrow_schema::{DataType, Field, FieldRef, Fields, Schema};
 use datafusion::functions::core::{get_field, named_struct};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::metadata::FieldMetadata;
+use datafusion_common::nested_struct::requires_nested_struct_cast;
 use datafusion_common::{DataFusionError, Result as DFResult, ScalarValue};
-use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion_expr::{
+    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+};
 use datafusion_physical_expr::ScalarFunctionExpr;
 use datafusion_physical_expr::expressions::{CastExpr, Literal};
 use datafusion_physical_plan::expressions::Column;
@@ -19,8 +22,10 @@ use datafusion_physical_plan::projection::ProjectionExec;
 use datafusion_physical_plan::{ExecutionPlan, PhysicalExpr};
 use lance_arrow::json::{ARROW_JSON_EXT_NAME, has_json_fields, is_arrow_json_field, is_json_field};
 use lance_arrow::{ARROW_EXT_NAME_KEY, FieldExt};
+use lance_core::datatypes::{LANCE_UNENFORCED_PRIMARY_KEY, LANCE_UNENFORCED_PRIMARY_KEY_POSITION};
 
 use super::blob_coerce::{coerce_blob_expr, coerce_blob_list_expr};
+use crate::data::list_cast::AlignListCast;
 use crate::{Error, Result};
 
 pub fn cast_to_table_schema(
@@ -76,6 +81,7 @@ pub(super) fn build_field_exprs(
 
         let input_field = &input_fields[input_idx];
         let input_expr = get_input_expr(input_idx);
+        let table_field = &write_projection_field(input_field, table_field);
 
         // PyArrow's pa.json_() is already labelled arrow.json, which is what lance-core wants
         // to see, so pass it straight through once its extension metadata matches the table's
@@ -88,19 +94,24 @@ pub(super) fn build_field_exprs(
             continue;
         }
 
-        // Anything else destined for a json column needs its JSON leaves labelled; see
-        // `json_write_target`. Structs are excluded because the recursion below rebuilds them
-        // field by field, which also handles reordered and partial input.
-        if !matches!(table_field.data_type(), DataType::Struct(_))
-            && let Some(target) = json_write_target(input_field, table_field)
+        validate_field_extension(input_field, table_field, table_field.name())?;
+
+        // Keep JSON text labelled until the writer encodes it. Structs use the
+        // field-by-field projection below, which also handles partial input.
+        let json_target = match (input_field.data_type(), table_field.data_type()) {
+            (DataType::Struct(_), DataType::Struct(_)) => None,
+            _ => json_write_target(input_field, table_field)?,
+        };
+        if let Some(target) = json_target
             && can_cast_types(input_field.data_type(), target.data_type())
         {
             // The label goes on the cast's target field rather than the field returned
             // alongside it, because DataFusion derives the projection's output schema from
             // `PhysicalExpr::return_field`.
+            validate_cast_extensions(input_field, &target, table_field.name())?;
             let target: FieldRef = Arc::new(target);
             let expr = Arc::new(CastExpr::new_with_target_field(
-                input_expr,
+                align_list_cast_input(input_expr, input_field, target.data_type(), &config),
                 target.clone(),
                 None,
             ));
@@ -207,14 +218,44 @@ pub(super) fn build_field_exprs(
                 ));
                 continue;
             }
-            // Types match: pass through.
-            (inp, tbl) if inp == tbl => input_expr,
+            (inp, tbl) if inp == tbl => {
+                // A direct projection keeps the input field's metadata.
+                if input_field.metadata() == table_field.metadata() {
+                    input_expr
+                } else {
+                    Arc::new(CastExpr::new_with_target_field(
+                        input_expr,
+                        table_field.clone(),
+                        None,
+                    ))
+                }
+            }
             // Types differ: cast.
             // safe: false (the default) means overflow/truncation errors surface at execution time.
-            (_, _) if can_cast_types(input_field.data_type(), table_field.data_type()) => Arc::new(
-                CastExpr::new(input_expr, table_field.data_type().clone(), None),
-            )
-                as Arc<dyn PhysicalExpr>,
+            (_, tbl) if can_cast_types(input_field.data_type(), tbl) => {
+                // DataFusion refuses at planning time to cast a nullable struct child to a
+                // non-nullable one, which rejects every list<struct> write whose input was
+                // inferred as nullable (e.g. from Python dicts). Cast to the table type with
+                // nested fields relaxed instead, then restore the declared nullability, which
+                // Arrow checks against the actual values.
+                let relaxed = relax_nested_nullability(tbl);
+                let target = Arc::new(table_field.as_ref().clone().with_data_type(relaxed.clone()));
+                validate_cast_extensions(input_field, &target, table_field.name())?;
+                let input_expr = align_list_cast_input(input_expr, input_field, &relaxed, &config);
+                let cast: Arc<dyn PhysicalExpr> =
+                    Arc::new(CastExpr::new_with_target_field(input_expr, target, None));
+                if &relaxed == tbl {
+                    cast
+                } else {
+                    Arc::new(ScalarFunctionExpr::new(
+                        &format!("restore_nullability({})", table_field.name()),
+                        RESTORE_NULLABILITY_UDF.clone(),
+                        vec![cast],
+                        table_field.clone(),
+                        config.clone(),
+                    ))
+                }
+            }
             (inp, tbl) => {
                 return Err(Error::InvalidInput {
                     message: format!(
@@ -227,15 +268,79 @@ pub(super) fn build_field_exprs(
             }
         };
 
-        let output_field = Arc::new(Field::new(
-            table_field.name(),
-            table_field.data_type().clone(),
-            table_field.is_nullable(),
-        ));
-        result.push((expr, output_field));
+        result.push((expr, table_field.clone()));
     }
 
     Ok(result)
+}
+
+fn write_projection_field(input: &Field, target: &FieldRef) -> FieldRef {
+    let primary_key_keys = [
+        LANCE_UNENFORCED_PRIMARY_KEY,
+        LANCE_UNENFORCED_PRIMARY_KEY_POSITION,
+    ];
+    // CastExpr can expose a nullable input as nullable even with an explicit
+    // non-nullable target. Lance validates primary-key declarations on incoming
+    // schemas before it can check the actual values against the stored schema.
+    if input.is_nullable()
+        && primary_key_keys
+            .iter()
+            .any(|key| target.metadata().contains_key(*key))
+    {
+        let mut metadata = target.metadata().clone();
+        for key in primary_key_keys {
+            metadata.remove(key);
+        }
+        Arc::new(target.as_ref().clone().with_metadata(metadata))
+    } else {
+        target.clone()
+    }
+}
+
+fn align_list_cast_input(
+    input: Arc<dyn PhysicalExpr>,
+    field: &FieldRef,
+    target: &DataType,
+    config: &Arc<ConfigOptions>,
+) -> Arc<dyn PhysicalExpr> {
+    let Some(alignment) = AlignListCast::new(field.data_type(), target) else {
+        return input;
+    };
+    Arc::new(ScalarFunctionExpr::new(
+        "align_list_cast_input",
+        Arc::new(ScalarUDF::from(AlignListCastUdf {
+            signature: Signature::any(1, Volatility::Immutable),
+            alignment,
+        })),
+        vec![input],
+        field.clone(),
+        config.clone(),
+    ))
+}
+
+#[derive(Debug, Hash, PartialEq, Eq)]
+struct AlignListCastUdf {
+    signature: Signature,
+    alignment: AlignListCast,
+}
+
+impl ScalarUDFImpl for AlignListCastUdf {
+    fn name(&self) -> &str {
+        "align_list_cast_input"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(arg_types[0].clone())
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let array = args.args[0].to_array(args.number_rows)?;
+        Ok(ColumnarValue::Array(self.alignment.prepare(array)?))
+    }
 }
 
 // `named_struct` returns a struct with no null bitmap, and the `get_field` calls feeding it
@@ -315,6 +420,321 @@ impl ScalarUDFImpl for RestoreValidityUdf {
     }
 }
 
+fn list_item_field(data_type: &DataType) -> Option<&FieldRef> {
+    match data_type {
+        DataType::List(item)
+        | DataType::LargeList(item)
+        | DataType::FixedSizeList(item, _)
+        | DataType::ListView(item)
+        | DataType::LargeListView(item) => Some(item),
+        _ => None,
+    }
+}
+
+fn has_field_extension(field: &Field) -> bool {
+    field.extension_type_name().is_some() || field.extension_type_metadata().is_some()
+}
+
+fn has_nested_extension(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(_, values) => has_nested_extension(values),
+        DataType::RunEndEncoded(ends, values) => {
+            has_explicit_extension(ends) || has_explicit_extension(values)
+        }
+        DataType::Map(entries, _) => has_explicit_extension(entries),
+        DataType::Struct(fields) => fields.iter().any(|field| has_explicit_extension(field)),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| has_explicit_extension(field)),
+        other => list_item_field(other).is_some_and(|item| has_explicit_extension(item)),
+    }
+}
+
+pub(super) fn has_explicit_extension(field: &Field) -> bool {
+    has_field_extension(field) || has_nested_extension(field.data_type())
+}
+
+fn validate_field_extension(input: &Field, target: &Field, path: &str) -> Result<()> {
+    let input_name = input.extension_type_name();
+    let input_metadata = input.extension_type_metadata();
+    let target_name = target.extension_type_name();
+    let target_metadata = target.extension_type_metadata();
+    // Arrow JSON text encodes to Lance JSONB at write time.
+    let json_text = is_arrow_json_field(input);
+    let json_conversion = json_text && is_json_field(target);
+    // PyArrow exports an empty metadata value for parameterless JSON and blob
+    // declarations that Rust represents with an absent metadata key.
+    let empty_extension_metadata = ((json_text
+        && (json_conversion || is_arrow_json_field(target)))
+        || (input.is_blob_v2() && target.is_blob_v2()))
+        && input_metadata == Some("")
+        && target_metadata.is_none();
+    if (input_name.is_some() && input_name != target_name && !json_conversion)
+        || (input_metadata.is_some()
+            && input_metadata != target_metadata
+            && !empty_extension_metadata)
+    {
+        return Err(Error::InvalidInput {
+            message: format!(
+                "conflicting Arrow extension for field '{path}': input declares {input_name:?} ({input_metadata:?}), destination declares {target_name:?} ({target_metadata:?})"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn unmapped_extension(path: &str) -> Error {
+    Error::InvalidInput {
+        message: format!(
+            "conflicting Arrow extension for field '{path}': the cast would discard a declared extension"
+        ),
+    }
+}
+
+pub(super) fn validate_cast_extensions(input: &Field, target: &Field, path: &str) -> Result<()> {
+    validate_mapped_field(
+        input,
+        target,
+        path,
+        requires_nested_struct_cast(input.data_type(), target.data_type()),
+    )
+}
+
+/// Check extension declarations before an SDK normalizes a write schema.
+#[doc(hidden)]
+pub fn validate_schema_cast_extensions(input: &Schema, target: &Schema) -> Result<()> {
+    for field in input.fields() {
+        if let Ok(destination) = target.field_with_name(field.name()) {
+            validate_cast_extensions(field, destination, field.name())?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_mapped_field(
+    input: &Field,
+    target: &Field,
+    path: &str,
+    datafusion_nested: bool,
+) -> Result<()> {
+    validate_field_extension(input, target, path)?;
+    validate_cast_types(
+        input.data_type(),
+        target.data_type(),
+        target,
+        path,
+        datafusion_nested,
+    )
+}
+
+/// Follow the same child mapping as the physical cast. DataFusion's nested
+/// kernel recurses by name, whereas Arrow can fall back to struct positions.
+fn validate_cast_types(
+    input: &DataType,
+    output: &DataType,
+    target: &Field,
+    path: &str,
+    datafusion_nested: bool,
+) -> Result<()> {
+    use DataType::*;
+    if input == output || input == &Null {
+        return Ok(());
+    }
+
+    let check_child = |source: &Field, destination: &Field, nested| {
+        validate_mapped_field(
+            source,
+            destination,
+            &format!("{path}.{}", destination.name()),
+            nested,
+        )
+    };
+
+    match (input, output) {
+        (RunEndEncoded(in_ends, in_values), RunEndEncoded(out_ends, out_values)) => {
+            check_child(in_ends, out_ends, false)?;
+            return check_child(in_values, out_values, false);
+        }
+        (RunEndEncoded(ends, values), _) => {
+            if has_explicit_extension(ends) {
+                return Err(unmapped_extension(&format!("{path}.{}", ends.name())));
+            }
+            let path = format!("{path}.{}", values.name());
+            validate_field_extension(values, target, &path)?;
+            return validate_cast_types(values.data_type(), output, target, &path, false);
+        }
+        (_, RunEndEncoded(_, values)) => {
+            return validate_cast_types(input, values.data_type(), values, path, false);
+        }
+        (Union(fields, _), _) if !matches!(output, Union(..)) => {
+            // Arrow prefers an exact type match. A single arm is unambiguous
+            // even if it needs a cast. For other selections only accept arms
+            // whose discarded metadata cannot affect the write.
+            let selected = if fields.len() == 1 {
+                fields.iter().next()
+            } else {
+                fields.iter().find(|(_, field)| field.data_type() == output)
+            };
+            for (id, field) in fields.iter() {
+                let arm_path = format!("{path}.{}", field.name());
+                if selected.is_some_and(|(selected_id, _)| id == selected_id) {
+                    validate_field_extension(field, target, &arm_path)?;
+                    validate_cast_types(field.data_type(), output, target, &arm_path, false)?;
+                } else if has_explicit_extension(field) {
+                    return Err(unmapped_extension(&arm_path));
+                }
+            }
+            return Ok(());
+        }
+        (Dictionary(_, source), Dictionary(_, destination)) => {
+            return validate_cast_types(source, destination, target, path, datafusion_nested);
+        }
+        (Dictionary(_, source), _) => {
+            return validate_cast_types(source, output, target, path, false);
+        }
+        (_, Dictionary(_, destination)) => {
+            return validate_cast_types(input, destination, target, path, false);
+        }
+        (Map(source, _), Map(destination, _)) => {
+            let path = format!("{path}.{}", destination.name());
+            validate_field_extension(source, destination, &path)?;
+            if let (Struct(source), Struct(destination)) =
+                (source.data_type(), destination.data_type())
+            {
+                // Unlike ordinary structs, Arrow maps entries' key and value
+                // fields by position irrespective of their names.
+                for (src, dst) in source.iter().zip(destination) {
+                    validate_mapped_field(src, dst, &format!("{path}.{}", dst.name()), false)?;
+                }
+                return Ok(());
+            }
+        }
+        (Struct(source), Struct(destination)) => {
+            let same_order = source.len() == destination.len()
+                && source
+                    .iter()
+                    .zip(destination)
+                    .all(|(src, dst)| src.name() == dst.name());
+            if !datafusion_nested && same_order {
+                for (src, dst) in source.iter().zip(destination) {
+                    check_child(src, dst, false)?;
+                }
+                return Ok(());
+            }
+            if datafusion_nested
+                || destination
+                    .iter()
+                    .all(|dst| source.find(dst.name()).is_some())
+            {
+                for dst in destination {
+                    if let Some((_, src)) = source.find(dst.name()) {
+                        check_child(src, dst, datafusion_nested)?;
+                    }
+                }
+                for src in source {
+                    if destination.find(src.name()).is_none() && has_explicit_extension(src) {
+                        return Err(unmapped_extension(&format!("{path}.{}", src.name())));
+                    }
+                }
+                return Ok(());
+            }
+            if source.len() == destination.len() {
+                for (src, dst) in source.iter().zip(destination) {
+                    check_child(src, dst, false)?;
+                }
+                return Ok(());
+            }
+        }
+        _ => {}
+    }
+
+    match (list_item_field(input), list_item_field(output)) {
+        (Some(src), Some(dst)) => {
+            let same_representation =
+                std::mem::discriminant(input) == std::mem::discriminant(output);
+            check_child(src, dst, datafusion_nested && same_representation)
+        }
+        (Some(src), None) if matches!(input, FixedSizeList(_, 1)) => {
+            let item_path = format!("{path}.{}", src.name());
+            validate_field_extension(src, target, &item_path)?;
+            validate_cast_types(src.data_type(), output, target, &item_path, false)
+        }
+        (None, Some(dst)) if !matches!(output, FixedSizeList(_, size) if *size != 1) => {
+            validate_cast_types(
+                input,
+                dst.data_type(),
+                dst,
+                &format!("{path}.{}", dst.name()),
+                false,
+            )
+        }
+        _ if has_nested_extension(input) => Err(unmapped_extension(path)),
+        _ => Ok(()),
+    }
+}
+
+/// `data_type` with every field nested inside it marked nullable.
+fn relax_nested_nullability(data_type: &DataType) -> DataType {
+    fn relax_field(field: &FieldRef) -> FieldRef {
+        Arc::new(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(relax_nested_nullability(field.data_type()))
+                .with_nullable(true),
+        )
+    }
+    match data_type {
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(relax_field).collect()),
+        DataType::List(item) => DataType::List(relax_field(item)),
+        DataType::LargeList(item) => DataType::LargeList(relax_field(item)),
+        DataType::FixedSizeList(item, size) => DataType::FixedSizeList(relax_field(item), *size),
+        other => other.clone(),
+    }
+}
+
+static RESTORE_NULLABILITY_UDF: LazyLock<Arc<datafusion_expr::ScalarUDF>> = LazyLock::new(|| {
+    Arc::new(datafusion_expr::ScalarUDF::from(
+        RestoreNullabilityUdf::new(),
+    ))
+});
+
+/// Casts its argument to the expression's declared return type, which differs from the
+/// argument only in the nullability of nested fields. Arrow validates the result, so a null
+/// in a non-nullable child (not masked by a null parent) fails at execution time.
+#[derive(Debug, Hash, PartialEq, Eq)]
+struct RestoreNullabilityUdf {
+    signature: Signature,
+}
+
+impl RestoreNullabilityUdf {
+    fn new() -> Self {
+        Self {
+            signature: Signature::any(1, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for RestoreNullabilityUdf {
+    fn name(&self) -> &str {
+        "restore_nullability"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(arg_types[0].clone())
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let array = args.args[0].to_array(args.number_rows)?;
+        let restored = arrow_cast::cast(&array, args.return_field.data_type())?;
+        Ok(ColumnarValue::Array(restored))
+    }
+}
+
 // The storage type arrow.json would use for `input`, or None if it cannot hold JSON text.
 fn arrow_json_storage_type(input: &DataType) -> Option<DataType> {
     match input {
@@ -346,76 +766,135 @@ fn arrow_json_field(table_field: &Field, storage: &DataType) -> Field {
     .with_metadata(metadata)
 }
 
-/// Rewrite `table_field` so that every lance.json leaf the input supplies as text becomes an
-/// arrow.json leaf, leaving the rest of the shape untouched.
+/// Choose the field to write for a JSON column or a container of JSON columns.
 ///
-/// Lance-core encodes JSON text into JSONB on write, but only for leaves labelled arrow.json.
-/// Casting to the lance.json storage type instead relabels raw text as JSONB, which appends
-/// successfully but leaves the column unreadable, so the label has to reach every leaf however
-/// deeply it is nested. Returns `None` when there is nothing to relabel.
-fn json_write_target(input_field: &Field, table_field: &Field) -> Option<Field> {
-    if is_json_field(table_field) {
-        let storage = if is_arrow_json_field(input_field) {
-            input_field.data_type().clone()
-        } else {
-            arrow_json_storage_type(input_field.data_type())?
-        };
-        return Some(arrow_json_field(table_field, &storage));
+/// Check the original fields before attaching the destination metadata. A cast to
+/// LargeBinary can attach the `lance.json` marker without encoding the bytes.
+fn json_write_target(input: &Field, target: &Field) -> Result<Option<Field>> {
+    if input.data_type() == &DataType::Null || !has_json_fields(target) {
+        return Ok(None);
+    }
+    if is_json_field(target) {
+        if is_json_field(input) {
+            return Ok(None);
+        }
+        let storage =
+            arrow_json_storage_type(input.data_type()).ok_or_else(|| Error::InvalidInput {
+                message: format!(
+                    "field '{}' requires JSON text or a JSONB column marked as lance.json, got {}",
+                    input.name(),
+                    input.data_type(),
+                ),
+            })?;
+        return Ok(Some(arrow_json_field(target, &storage)));
     }
 
-    if !has_json_fields(table_field) {
-        return None;
-    }
-
-    let relabelled = match (input_field.data_type(), table_field.data_type()) {
+    let data_type = match (input.data_type(), target.data_type()) {
         (
             DataType::List(input_item)
             | DataType::LargeList(input_item)
-            | DataType::FixedSizeList(input_item, _),
-            DataType::List(table_item)
-            | DataType::LargeList(table_item)
-            | DataType::FixedSizeList(table_item, _),
+            | DataType::FixedSizeList(input_item, _)
+            | DataType::ListView(input_item)
+            | DataType::LargeListView(input_item),
+            DataType::List(target_item)
+            | DataType::LargeList(target_item)
+            | DataType::FixedSizeList(target_item, _),
         ) => {
-            let item: FieldRef = Arc::new(json_write_target(input_item, table_item)?);
-            match table_field.data_type() {
+            let Some(item) = json_write_target(input_item, target_item)? else {
+                return Ok(None);
+            };
+            let item = Arc::new(item);
+            match target.data_type() {
                 DataType::List(_) => DataType::List(item),
                 DataType::LargeList(_) => DataType::LargeList(item),
                 DataType::FixedSizeList(_, len) => DataType::FixedSizeList(item, *len),
                 _ => unreachable!("matched a list type above"),
             }
         }
-        (DataType::Map(input_entries, _), DataType::Map(table_entries, sorted)) => {
-            let entries = json_write_target(input_entries, table_entries)?;
+        (DataType::Map(input_entries, _), DataType::Map(target_entries, sorted))
+            if let (DataType::Struct(input_fields), DataType::Struct(target_fields)) =
+                (input_entries.data_type(), target_entries.data_type()) =>
+        {
+            // Arrow casts map keys and values by position.
+            let Some(fields) = json_struct_write_fields(input_fields, target_fields, false)? else {
+                return Ok(None);
+            };
+            let entries = target_entries
+                .as_ref()
+                .clone()
+                .with_data_type(DataType::Struct(fields));
             DataType::Map(Arc::new(entries), *sorted)
         }
-        (DataType::Struct(input_children), DataType::Struct(table_children)) => {
-            let mut children = Vec::with_capacity(table_children.len());
-            let mut relabelled_any = false;
-            for table_child in table_children {
-                let relabelled_child = input_children
+        (DataType::Struct(input_fields), DataType::Struct(target_fields)) => {
+            // Arrow may fall back to position while DataFusion matches by name.
+            // Require unambiguous names before assigning JSON types to a struct.
+            if input_fields.len() == target_fields.len()
+                && !target_fields
                     .iter()
-                    .find(|f| f.name() == table_child.name())
-                    .and_then(|input_child| json_write_target(input_child, table_child));
-                match relabelled_child {
-                    Some(child) => {
-                        relabelled_any = true;
-                        children.push(Arc::new(child));
-                    }
-                    None => children.push(table_child.clone()),
-                }
+                    .all(|field| input_fields.find(field.name()).is_some())
+            {
+                return Err(Error::InvalidInput {
+                    message: format!(
+                        "cannot match JSON struct fields by name in '{}'",
+                        input.name()
+                    ),
+                });
             }
-            if !relabelled_any {
-                return None;
-            }
-            DataType::Struct(children.into())
+            let Some(fields) = json_struct_write_fields(input_fields, target_fields, true)? else {
+                return Ok(None);
+            };
+            DataType::Struct(fields)
         }
-        _ => return None,
+        (DataType::Dictionary(_, values), _) => {
+            return json_write_target(
+                &input.clone().with_data_type(values.as_ref().clone()),
+                target,
+            );
+        }
+        (DataType::RunEndEncoded(_, values), _) => {
+            return json_write_target(
+                &input.clone().with_data_type(values.data_type().clone()),
+                target,
+            );
+        }
+        _ => {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "cannot cast field '{}' from {} to {} containing JSON",
+                    input.name(),
+                    input.data_type(),
+                    target.data_type(),
+                ),
+            });
+        }
     };
 
-    Some(
-        Field::new(table_field.name(), relabelled, table_field.is_nullable())
-            .with_metadata(table_field.metadata().clone()),
-    )
+    Ok(Some(target.clone().with_data_type(data_type)))
+}
+
+fn json_struct_write_fields(
+    input: &Fields,
+    target: &Fields,
+    match_by_name: bool,
+) -> Result<Option<Fields>> {
+    let mut fields = Vec::with_capacity(target.len());
+    let mut converted = false;
+    for (index, target_field) in target.iter().enumerate() {
+        let input_field = if match_by_name {
+            input.find(target_field.name()).map(|(_, field)| field)
+        } else {
+            input.get(index)
+        };
+        if let Some(input_field) = input_field
+            && let Some(field) = json_write_target(input_field, target_field)?
+        {
+            converted = true;
+            fields.push(Arc::new(field));
+        } else {
+            fields.push(target_field.clone());
+        }
+    }
+    Ok(converted.then(|| fields.into()))
 }
 
 // The field's metadata is attached to the literal itself, because DataFusion derives the
@@ -441,9 +920,10 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::buffer::OffsetBuffer;
+    use arrow_array::cast::AsArray;
     use arrow_array::{
-        Array, Float32Array, Float64Array, Int32Array, Int64Array, ListArray, RecordBatch,
-        StringArray, StructArray, UInt32Array, UInt64Array,
+        Array, ArrayRef, Float32Array, Float64Array, Int32Array, Int64Array, ListArray,
+        RecordBatch, StringArray, StructArray, UInt32Array, UInt64Array,
     };
     use arrow_schema::{DataType, Field, FieldRef, Fields, Schema};
     use datafusion::prelude::SessionContext;
@@ -910,6 +1390,82 @@ mod tests {
         assert_eq!(a.values(), &[1, 3]);
     }
 
+    fn list_of_struct_a(a: Int64Array, a_nullable: bool) -> ListArray {
+        let inner: Fields = vec![Field::new("a", DataType::Int64, a_nullable)].into();
+        let len = a.len();
+        let values = StructArray::try_new(inner.clone(), vec![Arc::new(a) as _], None).unwrap();
+        ListArray::try_new(
+            Arc::new(Field::new("item", DataType::Struct(inner), true)),
+            OffsetBuffer::from_lengths(vec![len]),
+            Arc::new(values),
+            None,
+        )
+        .unwrap()
+    }
+
+    fn non_nullable_list_struct_schema() -> Schema {
+        let inner: Fields = vec![Field::new("a", DataType::Int64, false)].into();
+        Schema::new(vec![Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new("item", DataType::Struct(inner), true))),
+            true,
+        )])
+    }
+
+    #[tokio::test]
+    async fn test_list_struct_nullable_child_into_non_nullable() {
+        // Input inferred with a nullable child (as from Python dicts) but holding no nulls.
+        let list = list_of_struct_a(Int64Array::from(vec![1, 2]), true);
+        let input_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "items",
+                list.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(list)],
+        )
+        .unwrap();
+        let table_schema = non_nullable_list_struct_schema();
+
+        let plan = plan_from_batch(input_batch).await;
+        let casted = cast_to_table_schema(plan, &table_schema).unwrap();
+        let result = collect(casted).await;
+
+        assert_eq!(result.schema().field(0), table_schema.field(0));
+        let values = result
+            .column(0)
+            .as_list::<i32>()
+            .values()
+            .as_struct()
+            .clone();
+        let a: &Int64Array = values.column(0).as_any().downcast_ref().unwrap();
+        assert_eq!(a.values(), &[1, 2]);
+    }
+
+    #[tokio::test]
+    async fn test_list_struct_null_into_non_nullable_child_errors() {
+        let list = list_of_struct_a(Int64Array::from(vec![Some(1), None]), true);
+        let input_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "items",
+                list.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(list)],
+        )
+        .unwrap();
+
+        let plan = plan_from_batch(input_batch).await;
+        let casted = cast_to_table_schema(plan, &non_nullable_list_struct_schema()).unwrap();
+        let ctx = SessionContext::new();
+        let stream = casted.execute(0, ctx.task_ctx()).unwrap();
+        let result: Result<Vec<RecordBatch>, _> = stream.try_collect().await;
+        assert!(
+            result.is_err(),
+            "expected a null in a non-nullable child to fail"
+        );
+    }
+
     /// `arrow.json` input (PyArrow `pa.json_()`, Utf8/LargeUtf8 + extension metadata) against a
     /// `lance.json` table field (LargeBinary + extension metadata) must be passed through
     /// without a cast so that lance-core can perform its own arrow.json → JSONB conversion.
@@ -1079,6 +1635,114 @@ mod tests {
 
         let result = collect(projected).await;
         assert_eq!(result.num_rows(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_sliced_list_cast_preserves_json_values_and_metadata() {
+        use lance_arrow::json::{is_arrow_json_field, json_field};
+
+        let input = RecordBatch::try_from_iter([(
+            "docs",
+            Arc::new(
+                ListArray::new(
+                    Arc::new(Field::new_list_field(DataType::Utf8, true)),
+                    OffsetBuffer::new(vec![0, 1, 2].into()),
+                    Arc::new(StringArray::from(vec![r#"{"k": 1}"#, r#"{"k": 2}"#])),
+                    None,
+                )
+                .slice(1, 1),
+            ) as ArrayRef,
+        )])
+        .unwrap();
+        let schema = Schema::new(vec![Field::new_fixed_size_list(
+            "docs",
+            json_field("item", true),
+            1,
+            true,
+        )]);
+        let projected = cast_to_table_schema(plan_from_batch(input).await, &schema).unwrap();
+        let result = collect(projected).await;
+        let schema = result.schema();
+        let DataType::FixedSizeList(item, 1) = schema.field(0).data_type() else {
+            panic!("expected FixedSizeList of JSON");
+        };
+        assert!(is_arrow_json_field(item));
+        let docs = result.column(0).as_fixed_size_list();
+        assert_eq!(docs.values().as_string::<i32>().value(0), r#"{"k": 2}"#);
+    }
+
+    #[rstest::rstest]
+    #[case::struct_field("struct", "field 'b' requires JSON text")]
+    #[case::large_list("large_list", "field 'b' requires JSON text")]
+    #[case::fixed_size_list("fixed_size_list", "field 'b' requires JSON text")]
+    #[case::list_view("list_view", "field 'b' requires JSON text")]
+    #[case::large_list_view("large_list_view", "field 'b' requires JSON text")]
+    #[case::map("map", "field 'b' requires JSON text")]
+    #[case::ambiguous_names("ambiguous", "cannot match JSON struct fields by name")]
+    fn test_nested_json_projection_rejects_unmarked_bytes(
+        #[case] container: &str,
+        #[case] diagnostic: &str,
+    ) {
+        use datafusion_physical_plan::empty::EmptyExec;
+        use lance_arrow::json::json_field;
+
+        let wrap = |children: Vec<Field>, is_input: bool| {
+            let structure = DataType::Struct(children.into());
+            let item = Arc::new(Field::new_list_field(structure.clone(), true));
+            let data_type = match container {
+                "struct" => structure,
+                "large_list" => DataType::LargeList(item),
+                "fixed_size_list" => DataType::FixedSizeList(item, 1),
+                "list_view" if is_input => DataType::ListView(item),
+                "large_list_view" if is_input => DataType::LargeListView(item),
+                "list_view" | "large_list_view" | "ambiguous" => DataType::List(item),
+                "map" => DataType::Map(
+                    Arc::new(Field::new(
+                        "entries",
+                        DataType::Struct(
+                            vec![
+                                Field::new("key", DataType::Utf8, false),
+                                Field::new("value", structure, true),
+                            ]
+                            .into(),
+                        ),
+                        false,
+                    )),
+                    false,
+                ),
+                _ => unreachable!(),
+            };
+            Schema::new(vec![Field::new("docs", data_type, true)])
+        };
+        let input_fields = if container == "ambiguous" {
+            // A positional match would validate the marked first field as b.
+            // DataFusion's name-based cast would use the unmarked field instead.
+            vec![
+                json_field("extra", true),
+                Field::new("b", DataType::LargeBinary, true),
+            ]
+        } else {
+            vec![
+                Field::new("a", DataType::Utf8, true),
+                Field::new("b", DataType::LargeBinary, true),
+            ]
+        };
+        let target_fields = if container == "ambiguous" {
+            vec![
+                json_field("b", true),
+                Field::new("a", DataType::LargeBinary, true),
+            ]
+        } else {
+            vec![json_field("a", true), json_field("b", true)]
+        };
+        let input = wrap(input_fields, true);
+        let target = wrap(target_fields, false);
+        let error = cast_to_table_schema(Arc::new(EmptyExec::new(Arc::new(input))), &target)
+            .expect_err("a cast must not mark raw bytes as JSONB");
+        assert!(
+            matches!(&error, crate::Error::InvalidInput { message } if message.contains(diagnostic)),
+            "{error}"
+        );
     }
 
     /// The same, for a json column nested inside a struct: the struct is rebuilt from its
@@ -1500,5 +2164,518 @@ mod tests {
             ])
         );
         assert_eq!(collect(projected).await.num_rows(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_struct_reconstruction_preserves_child_field_metadata() {
+        let meta = HashMap::from([("custom:ext".to_string(), "v1".to_string())]);
+        let input_child_a = Field::new("a", DataType::Utf8, false).with_metadata(meta.clone());
+        let input_child_b = Field::new("b", DataType::Int32, false);
+        let input_struct_fields = vec![input_child_a.clone(), input_child_b.clone()];
+        let struct_array = StructArray::from(vec![
+            (
+                Arc::new(input_child_a),
+                Arc::new(StringArray::from(vec!["hello"])) as _,
+            ),
+            (
+                Arc::new(input_child_b),
+                Arc::new(Int32Array::from(vec![42])) as _,
+            ),
+        ]);
+        let input_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "s",
+                DataType::Struct(input_struct_fields.into()),
+                false,
+            )])),
+            vec![Arc::new(struct_array)],
+        )
+        .unwrap();
+
+        let table_child_a = Field::new("a", DataType::Utf8, false).with_metadata(meta.clone());
+        let table_child_b = Field::new("b", DataType::Int64, false);
+        let table_schema = Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(vec![table_child_a, table_child_b].into()),
+            false,
+        )]);
+
+        let plan = plan_from_batch(input_batch).await;
+        let projected = cast_to_table_schema(plan, &table_schema).unwrap();
+
+        let out_field = projected.schema().field_with_name("s").unwrap().clone();
+        let DataType::Struct(out_children) = out_field.data_type() else {
+            panic!("expected struct, got {}", out_field.data_type());
+        };
+        assert_eq!(out_children.find("a").unwrap().1.metadata(), &meta);
+
+        let batch = collect(projected).await;
+        let out_struct = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        let DataType::Struct(batch_children) = out_struct.data_type() else {
+            panic!("expected struct");
+        };
+        assert_eq!(batch_children.find("a").unwrap().1.metadata(), &meta);
+    }
+
+    #[tokio::test]
+    async fn test_table_add_struct_with_extension_child_and_cast_sibling() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let ext_meta = HashMap::from([("ARROW:extension:name".to_string(), "my.ext".to_string())]);
+        let int_ext_meta =
+            HashMap::from([("ARROW:extension:name".to_string(), "my.int_ext".to_string())]);
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "s",
+                DataType::Struct(
+                    vec![
+                        Field::new("a", DataType::Utf8, false).with_metadata(ext_meta.clone()),
+                        Field::new("b", DataType::Int64, false),
+                    ]
+                    .into(),
+                ),
+                false,
+            ),
+            Field::new("c", DataType::Int64, false).with_metadata(int_ext_meta.clone()),
+        ]));
+
+        let table = db
+            .create_empty_table("ext_struct_table", table_schema)
+            .execute()
+            .await
+            .unwrap();
+
+        let input_a = Field::new("a", DataType::Utf8, false).with_metadata(ext_meta);
+        let input_b = Field::new("b", DataType::Int32, false);
+        let input_c = Field::new("c", DataType::Int32, false).with_metadata(int_ext_meta);
+        let struct_array = StructArray::from(vec![
+            (
+                Arc::new(input_a.clone()),
+                Arc::new(StringArray::from(vec!["hello"])) as _,
+            ),
+            (
+                Arc::new(input_b.clone()),
+                Arc::new(Int32Array::from(vec![42])) as _,
+            ),
+        ]);
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("s", DataType::Struct(vec![input_a, input_b].into()), false),
+                input_c,
+            ])),
+            vec![Arc::new(struct_array), Arc::new(Int32Array::from(vec![7]))],
+        )
+        .unwrap();
+
+        table.add(batch).execute().await.unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), 1);
+
+        // Also verify nested-nullability restoration (`&relaxed != tbl`) preserves field metadata.
+        let list_meta = HashMap::from([("custom:list_ext".to_string(), "v1".to_string())]);
+        let list_item = Arc::new(Field::new(
+            "item",
+            DataType::Struct(vec![Field::new("x", DataType::Int64, false)].into()),
+            true,
+        ));
+        let input_list_item = Arc::new(Field::new(
+            "item",
+            DataType::Struct(vec![Field::new("x", DataType::Int32, true)].into()),
+            true,
+        ));
+        let list_array = ListArray::new(
+            input_list_item.clone(),
+            OffsetBuffer::new(vec![0, 1].into()),
+            Arc::new(StructArray::from(vec![(
+                Arc::new(Field::new("x", DataType::Int32, true)),
+                Arc::new(Int32Array::from(vec![Some(9)])) as _,
+            )])),
+            None,
+        );
+        let list_input_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "l",
+                DataType::List(input_list_item),
+                true,
+            )])),
+            vec![Arc::new(list_array)],
+        )
+        .unwrap();
+        let list_table_schema = Schema::new(vec![
+            Field::new("l", DataType::List(list_item), true).with_metadata(list_meta.clone()),
+        ]);
+        let list_projected =
+            cast_to_table_schema(plan_from_batch(list_input_batch).await, &list_table_schema)
+                .unwrap();
+        assert_eq!(
+            list_projected
+                .schema()
+                .field_with_name("l")
+                .unwrap()
+                .metadata(),
+            &list_meta
+        );
+        assert_eq!(collect(list_projected).await.num_rows(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_table_add_rejects_conflicting_extension_metadata_on_cast() {
+        use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
+
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let table_meta = HashMap::from([
+            (
+                EXTENSION_TYPE_NAME_KEY.to_string(),
+                "geoarrow.wkb".to_string(),
+            ),
+            (
+                EXTENSION_TYPE_METADATA_KEY.to_string(),
+                r#"{"crs":"EPSG:4326"}"#.to_string(),
+            ),
+        ]);
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("geom", DataType::LargeBinary, false).with_metadata(table_meta),
+        ]));
+
+        let table = db
+            .create_empty_table("geo_table", table_schema)
+            .execute()
+            .await
+            .unwrap();
+
+        let input_meta = HashMap::from([
+            (
+                EXTENSION_TYPE_NAME_KEY.to_string(),
+                "geoarrow.wkb".to_string(),
+            ),
+            (
+                EXTENSION_TYPE_METADATA_KEY.to_string(),
+                r#"{"crs":"EPSG:3857"}"#.to_string(),
+            ),
+        ]);
+        let input_field = Field::new("geom", DataType::Binary, false).with_metadata(input_meta);
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![input_field])),
+            vec![Arc::new(arrow_array::BinaryArray::from_vec(vec![
+                b"\x01\x01\x00\x00\x00",
+            ]))],
+        )
+        .unwrap();
+
+        let err = table.add(batch).execute().await.unwrap_err();
+        assert!(
+            matches!(&err, crate::Error::InvalidInput { message } if
+                message.contains("conflicting Arrow extension for field 'geom'")),
+            "expected InvalidInput for conflicting extension metadata, got: {err}"
+        );
+        assert_eq!(table.count_rows(None).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_table_add_rejects_nested_conflicting_extension_metadata_on_cast() {
+        use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
+
+        let ext = |name: &str, meta: Option<&str>| {
+            let mut m = HashMap::from([(EXTENSION_TYPE_NAME_KEY.to_string(), name.to_string())]);
+            if let Some(meta) = meta {
+                m.insert(EXTENSION_TYPE_METADATA_KEY.to_string(), meta.to_string());
+            }
+            m
+        };
+
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let outer_meta = ext("my.geometry_list", None);
+        let table_item = Arc::new(
+            Field::new("item", DataType::LargeBinary, true)
+                .with_metadata(ext("geoarrow.wkb", Some(r#"{"crs":"EPSG:4326"}"#))),
+        );
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("geoms", DataType::List(table_item), true).with_metadata(outer_meta.clone()),
+        ]));
+        let table = db
+            .create_empty_table("nested_geo_table", table_schema)
+            .execute()
+            .await
+            .unwrap();
+
+        let input_item = Arc::new(
+            Field::new("item", DataType::Binary, true)
+                .with_metadata(ext("geoarrow.wkb", Some(r#"{"crs":"EPSG:3857"}"#))),
+        );
+        let values = Arc::new(arrow_array::BinaryArray::from(vec![Some(
+            b"\x01\x01\x00\x00\x00".as_slice(),
+        )]));
+        let list = ListArray::new(
+            input_item.clone(),
+            OffsetBuffer::new(vec![0, 1].into()),
+            values,
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("geoms", DataType::List(input_item), true).with_metadata(outer_meta),
+            ])),
+            vec![Arc::new(list)],
+        )
+        .unwrap();
+
+        let err = table.add(batch).execute().await.unwrap_err();
+        assert!(
+            matches!(&err, crate::Error::InvalidInput { message } if
+                message.contains("conflicting Arrow extension for field 'geoms.item'")),
+            "expected InvalidInput for conflicting nested extension metadata, got: {err}"
+        );
+        assert_eq!(table.count_rows(None).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_table_add_rejects_cross_list_conflicting_extension_metadata_on_cast() {
+        use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
+
+        let ext = |name: &str, meta: Option<&str>| {
+            let mut m = HashMap::from([(EXTENSION_TYPE_NAME_KEY.to_string(), name.to_string())]);
+            if let Some(meta) = meta {
+                m.insert(EXTENSION_TYPE_METADATA_KEY.to_string(), meta.to_string());
+            }
+            m
+        };
+
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let outer_meta = ext("my.geometry_list", None);
+        let table_item = Arc::new(
+            Field::new("item", DataType::LargeBinary, true)
+                .with_metadata(ext("geoarrow.wkb", Some(r#"{"crs":"EPSG:4326"}"#))),
+        );
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("geoms", DataType::List(table_item), true).with_metadata(outer_meta.clone()),
+        ]));
+        let table = db
+            .create_empty_table("cross_list_geo_table", table_schema)
+            .execute()
+            .await
+            .unwrap();
+
+        let input_item = Arc::new(
+            Field::new("item", DataType::Binary, true)
+                .with_metadata(ext("geoarrow.wkb", Some(r#"{"crs":"EPSG:3857"}"#))),
+        );
+        let values = Arc::new(arrow_array::BinaryArray::from(vec![Some(
+            b"\x01\x01\x00\x00\x00".as_slice(),
+        )]));
+        let list = arrow_array::LargeListArray::new(
+            input_item.clone(),
+            OffsetBuffer::new(vec![0, 1].into()),
+            values,
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("geoms", DataType::LargeList(input_item), true)
+                    .with_metadata(outer_meta),
+            ])),
+            vec![Arc::new(list)],
+        )
+        .unwrap();
+
+        let err = table.add(batch).execute().await.unwrap_err();
+        assert!(
+            matches!(&err, crate::Error::InvalidInput { message } if
+                message.contains("conflicting Arrow extension for field 'geoms.item'")),
+            "expected InvalidInput for conflicting cross-list extension metadata, got: {err}"
+        );
+        assert_eq!(table.count_rows(None).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_table_add_rejects_map_with_renamed_value_conflicting_extension_metadata() {
+        use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
+
+        let ext = |name: &str, crs: &str| {
+            HashMap::from([
+                (EXTENSION_TYPE_NAME_KEY.to_string(), name.to_string()),
+                (EXTENSION_TYPE_METADATA_KEY.to_string(), crs.to_string()),
+            ])
+        };
+
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let table_entries = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(
+                vec![
+                    Field::new("key", DataType::Utf8, false),
+                    Field::new("value", DataType::LargeBinary, true)
+                        .with_metadata(ext("geoarrow.wkb", r#"{"crs":"EPSG:4326"}"#)),
+                ]
+                .into(),
+            ),
+            false,
+        ));
+        let table_schema = Arc::new(Schema::new(vec![Field::new(
+            "m",
+            DataType::Map(table_entries, false),
+            true,
+        )]));
+        let table = db
+            .create_empty_table("map_geo_table", table_schema)
+            .execute()
+            .await
+            .unwrap();
+
+        let input_key = Field::new("k", DataType::Utf8, false);
+        let input_val = Field::new("v", DataType::Binary, true)
+            .with_metadata(ext("geoarrow.wkb", r#"{"crs":"EPSG:3857"}"#));
+        let input_entries = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(vec![input_key.clone(), input_val.clone()].into()),
+            false,
+        ));
+        let entries_struct = StructArray::from(vec![
+            (
+                Arc::new(input_key),
+                Arc::new(StringArray::from(vec!["p1"])) as _,
+            ),
+            (
+                Arc::new(input_val),
+                Arc::new(arrow_array::BinaryArray::from(vec![Some(
+                    b"\x01\x01\x00\x00\x00".as_slice(),
+                )])) as _,
+            ),
+        ]);
+        let map_array = arrow_array::MapArray::new(
+            input_entries.clone(),
+            OffsetBuffer::new(vec![0, 1].into()),
+            entries_struct,
+            None,
+            false,
+        );
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "m",
+                DataType::Map(input_entries, false),
+                true,
+            )])),
+            vec![Arc::new(map_array)],
+        )
+        .unwrap();
+
+        let err = table.add(batch).execute().await.unwrap_err();
+        assert!(
+            matches!(&err, crate::Error::InvalidInput { message } if
+                message.contains("conflicting Arrow extension for field 'm.entries.value'")),
+            "expected InvalidInput for conflicting map value extension metadata, got: {err}"
+        );
+        assert_eq!(table.count_rows(None).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_table_add_rejects_list_struct_json_sibling_conflicting_extension_metadata() {
+        use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
+
+        let ext = |name: &str, crs: &str| {
+            HashMap::from([
+                (EXTENSION_TYPE_NAME_KEY.to_string(), name.to_string()),
+                (EXTENSION_TYPE_METADATA_KEY.to_string(), crs.to_string()),
+            ])
+        };
+
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let table_doc =
+            Field::new("doc", DataType::LargeBinary, true).with_metadata(HashMap::from([(
+                EXTENSION_TYPE_NAME_KEY.to_string(),
+                "lance.json".to_string(),
+            )]));
+        let table_geom = Field::new("geom", DataType::LargeBinary, true)
+            .with_metadata(ext("geoarrow.wkb", r#"{"crs":"EPSG:4326"}"#));
+        let table_item = Arc::new(Field::new(
+            "item",
+            DataType::Struct(vec![table_doc, table_geom].into()),
+            true,
+        ));
+        let table_schema = Arc::new(Schema::new(vec![Field::new(
+            "items",
+            DataType::List(table_item),
+            true,
+        )]));
+        let table = db
+            .create_empty_table("list_json_geo_table", table_schema)
+            .execute()
+            .await
+            .unwrap();
+
+        let input_doc = Field::new("doc", DataType::Utf8, true);
+        let input_geom = Field::new("geom", DataType::Binary, true)
+            .with_metadata(ext("geoarrow.wkb", r#"{"crs":"EPSG:3857"}"#));
+        let input_item = Arc::new(Field::new(
+            "item",
+            DataType::Struct(vec![input_doc.clone(), input_geom.clone()].into()),
+            true,
+        ));
+        let struct_arr = StructArray::from(vec![
+            (
+                Arc::new(input_doc),
+                Arc::new(StringArray::from(vec![Some(r#"{"a":1}"#)])) as _,
+            ),
+            (
+                Arc::new(input_geom),
+                Arc::new(arrow_array::BinaryArray::from(vec![Some(
+                    b"\x01\x01\x00\x00\x00".as_slice(),
+                )])) as _,
+            ),
+        ]);
+        let list_arr = ListArray::new(
+            input_item.clone(),
+            OffsetBuffer::new(vec![0, 1].into()),
+            Arc::new(struct_arr),
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "items",
+                DataType::List(input_item),
+                true,
+            )])),
+            vec![Arc::new(list_arr)],
+        )
+        .unwrap();
+
+        let err = table.add(batch).execute().await.unwrap_err();
+        assert!(
+            matches!(&err, crate::Error::InvalidInput { message } if
+                message.contains("conflicting Arrow extension for field 'items.item.geom'")),
+            "expected InvalidInput for conflicting json-sibling extension metadata, got: {err}"
+        );
+        assert_eq!(table.count_rows(None).await.unwrap(), 0);
     }
 }

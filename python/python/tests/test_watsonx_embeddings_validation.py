@@ -1,0 +1,196 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright The LanceDB Authors
+
+"""Validation tests for WatsonxEmbeddings."""
+
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+import pytest
+
+from lancedb.embeddings.utils import MissingApiKeyError
+from lancedb.embeddings.watsonx import WatsonxEmbeddings
+
+
+def _mock_watsonx_sdk():
+    mock_ibm = MagicMock()
+    mock_foundation = MagicMock()
+    mock_client = MagicMock()
+    mock_foundation.Embeddings.return_value = mock_client
+
+    def _fake_import(name):
+        if name == "ibm_watsonx_ai":
+            return mock_ibm
+        if name == "ibm_watsonx_ai.foundation_models":
+            return mock_foundation
+        raise ImportError(name)
+
+    return mock_ibm, mock_foundation, mock_client, _fake_import
+
+
+def _make_embeddings(env=None, **kwargs):
+    mock_ibm, mock_foundation, mock_client, fake_import = _mock_watsonx_sdk()
+    func = WatsonxEmbeddings(**kwargs)
+    with patch.dict("os.environ", env or {}, clear=True):
+        with patch(
+            "lancedb.embeddings.watsonx.attempt_import_or_raise",
+            side_effect=fake_import,
+        ):
+            _ = func._watsonx_client
+    return func, mock_ibm, mock_foundation, mock_client
+
+
+@pytest.mark.parametrize(
+    "method_name", ["generate_embeddings", "compute_source_embeddings"]
+)
+@pytest.mark.parametrize(
+    "bad_response",
+    [
+        [],
+        [[0.1, 0.2]],
+        [[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]],
+        None,
+        {"embeddings": [[0.1, 0.2], [0.3, 0.4]]},
+        ((0.1, 0.2), (0.3, 0.4)),
+        [[0.1, 0.2], None],
+        [[0.1, 0.2], []],
+        [[0.1, 0.2], (0.3, 0.4)],
+        [[0.1, 0.2], [0.3, "0.4"]],
+        [[0.1, 0.2], [0.3, True]],
+        [[0.1, 0.2], [0.3, np.timedelta64(1, "s")]],
+        [[0.1, 0.2], [0.3, np.nan]],
+        [[0.1, 0.2], [0.3, np.inf]],
+    ],
+)
+def test_invalid_embed_documents_response_raises(method_name, bad_response):
+    func, _, _, mock_client = _make_embeddings(
+        env={"WATSONX_API_KEY": "key", "WATSONX_PROJECT_ID": "proj"}
+    )
+    mock_client.embed_documents.return_value = bad_response
+
+    with pytest.raises(ValueError, match="watsonx"):
+        getattr(func, method_name)(["first", "second"])
+
+
+def test_generate_embeddings_forwards_positional_args_without_type_error():
+    func, _, _, mock_client = _make_embeddings(
+        env={"WATSONX_API_KEY": "key", "WATSONX_PROJECT_ID": "proj"}
+    )
+    recorded_calls = []
+
+    def fake_embed_documents(texts, params=None, **kwargs):
+        recorded_calls.append((texts, params, kwargs))
+        return [[0.1, 0.2] for _ in texts]
+
+    mock_client.embed_documents.side_effect = fake_embed_documents
+
+    result = func.generate_embeddings(["hello"], {"truncate_input_tokens": 64})
+
+    assert result == [[0.1, 0.2]]
+    assert recorded_calls == [(["hello"], {"truncate_input_tokens": 64}, {})]
+
+
+def test_compute_source_embeddings_passes_texts_by_keyword():
+    func, _, _, mock_client = _make_embeddings(
+        env={"WATSONX_API_KEY": "key", "WATSONX_PROJECT_ID": "proj"}
+    )
+    mock_client.embed_documents.return_value = [[np.float32(0.5), np.int64(1)]]
+
+    result = func.compute_source_embeddings(["hello"])
+
+    assert result == [[0.5, 1]]
+    mock_client.embed_documents.assert_called_once_with(texts=["hello"])
+
+
+@pytest.mark.parametrize(
+    "env,error,match",
+    [
+        ({"WATSONX_PROJECT_ID": "proj"}, MissingApiKeyError, "WATSONX_API_KEY"),
+        (
+            {"WATSONX_API_KEY": "key"},
+            ValueError,
+            "WATSONX_PROJECT_ID or WATSONX_SPACE_ID",
+        ),
+    ],
+)
+def test_missing_credentials_are_not_retried(env, error, match):
+    _, _, _, fake_import = _mock_watsonx_sdk()
+    func = WatsonxEmbeddings.create()
+    with (
+        patch.dict("os.environ", env, clear=True),
+        patch(
+            "lancedb.embeddings.watsonx.attempt_import_or_raise",
+            side_effect=fake_import,
+        ),
+        patch("time.sleep") as sleep,
+        pytest.raises(error, match=match),
+    ):
+        func.compute_source_embeddings_with_retry(["hello"])
+    sleep.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "env,init_kwargs,match",
+    [
+        (
+            {},
+            {"api_key": "   ", "project_id": "proj"},
+            "WATSONX_API_KEY",
+        ),
+        (
+            {"WATSONX_API_KEY": "env-key"},
+            {"api_key": "   ", "project_id": "proj"},
+            "WATSONX_API_KEY",
+        ),
+        (
+            {"WATSONX_API_KEY": "   ", "WATSONX_PROJECT_ID": "proj"},
+            {},
+            "WATSONX_API_KEY",
+        ),
+        (
+            {"WATSONX_API_KEY": "key"},
+            {"project_id": "   "},
+            "WATSONX_PROJECT_ID or WATSONX_SPACE_ID",
+        ),
+        (
+            {"WATSONX_API_KEY": "key", "WATSONX_PROJECT_ID": "env-proj"},
+            {"project_id": "   "},
+            "WATSONX_PROJECT_ID or WATSONX_SPACE_ID",
+        ),
+        (
+            {"WATSONX_API_KEY": "key"},
+            {"space_id": "   "},
+            "WATSONX_PROJECT_ID or WATSONX_SPACE_ID",
+        ),
+        (
+            {"WATSONX_API_KEY": "key", "WATSONX_SPACE_ID": "env-space"},
+            {"space_id": "   "},
+            "WATSONX_PROJECT_ID or WATSONX_SPACE_ID",
+        ),
+        (
+            {"WATSONX_API_KEY": "key", "WATSONX_PROJECT_ID": "   "},
+            {},
+            "WATSONX_PROJECT_ID or WATSONX_SPACE_ID",
+        ),
+        (
+            {"WATSONX_API_KEY": "key", "WATSONX_SPACE_ID": "   "},
+            {},
+            "WATSONX_PROJECT_ID or WATSONX_SPACE_ID",
+        ),
+    ],
+)
+def test_whitespace_only_credentials_or_scope_raises(env, init_kwargs, match):
+    mock_ibm, mock_foundation, _, fake_import = _mock_watsonx_sdk()
+    func = WatsonxEmbeddings(**init_kwargs)
+
+    with patch.dict("os.environ", env, clear=True):
+        with patch(
+            "lancedb.embeddings.watsonx.attempt_import_or_raise",
+            side_effect=fake_import,
+        ):
+            with pytest.raises(ValueError, match=match):
+                _ = func._watsonx_client
+
+    if match == "WATSONX_API_KEY":
+        mock_ibm.Credentials.assert_not_called()
+    mock_foundation.Embeddings.assert_not_called()

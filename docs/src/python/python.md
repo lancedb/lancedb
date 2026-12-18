@@ -37,10 +37,53 @@ embedding_functions`. Prefer keyword arguments for optional parameters.
 
 ::: lancedb.db.DBConnection
 
+Embedded connections support `location=` on `open_table` to open a table from an
+explicit dataset URI instead of the derived `<database>/<name>.lance` path:
+
+```python
+db = lancedb.connect("./data")
+table = db.open_table("events", location="./datasets/events.lance")
+```
+
+Use `db.server_info()` (or `await db.server_info()` on an asynchronous connection)
+to include the responding server's release, Git revision, build date and Function
+runtime information in a bug report. It returns a JSON-compatible dictionary and
+does not submit a query or job. Configured images are distinct from the version
+of an already running job. During a rolling upgrade, successive requests can
+reach different query-node builds. Embedded connections and older servers without
+the endpoint raise `NotImplementedError`.
+
+::: lancedb.server_info.ServerBuildInfo
+
+::: lancedb.server_info.ServerInfo
+
 Resource listings return iterators. Use `list(db.list_tables())` to collect all
 table names. `db.list_tables().tables` is a list of the first page; `limit`
 controls its page size and `page_token` resumes at a saved token. The same
 patterns apply to `list_namespaces()`. Other resource listings use `page_limit`.
+
+A synchronous connection can also be iterated directly. It yields the table
+names in the root namespace, across all pages:
+
+```python
+for name in db:
+    print(name)
+```
+
+`list(db)` works too, but Python calls `len(db)` first to size the list, so it
+lists every page twice. `list(db.list_tables())` lists each page once.
+
+For existence checks, use `db.table_exists(["events"])` or `"events" in db`.
+These look up the table directly and work even when the database has more than
+100 tables. For a table in a namespace, include the namespace segments:
+
+```python
+exists = db.table_exists(["analytics", "events"])
+```
+
+When migrating from `name in db.table_names()`, use `name in db` or
+`db.table_exists([name])`. Checking `name in db.list_tables().tables` only
+searches the first page and can miss an existing table.
 
 Resource listings (`list_storage_integrations`, `list_secrets`, `list_views`, `list_jobs`, `list_functions`, and
 `list_materialized_views`) return lazy iterators. Use `list(db.list_views())` to
@@ -55,6 +98,10 @@ resumes a listing. Drain the iterator's cached results before saving its token.
 ::: lancedb.listing.NamespaceListing
 
 ::: lancedb.Session
+
+::: lancedb.ObjectStoreRegistry
+
+::: lancedb.ObjectStoreProvider
 
 ## Catalogs (Synchronous)
 
@@ -274,7 +321,8 @@ call or return a polling continuation that the SDK follows automatically.
 This behavior is the same with and without parameters. Open the reader directly;
 a directly streamed query needs its reader to make progress. Dropping an unread
 handle or its reader stops direct streaming. Deferred execution continues until
-explicitly cancelled.
+explicitly cancelled by default; use `cancel_on_drop=True` to attempt cancellation
+when its unread handle or reader is dropped.
 
 For example:
 
@@ -328,6 +376,26 @@ reader = db.execute_query(
 # await query.cancel()
 ```
 
+Set `timeout` to bound submission and result consumption together, including
+any time before opening a reader. Set `read_timeout` to limit each server read.
+Both accept `datetime.timedelta` and apply to one execution. An expired timeout
+or failed result read stops reading and attempts to cancel Flight execution.
+Cancellation on drop requires the submitting runtime to remain alive. Durable
+server-side jobs require explicit `db.cancel_job(query.job_id)`.
+
+```python
+from datetime import timedelta
+
+query = db.execute_query_async(
+    "SELECT * FROM events",
+    timeout=timedelta(seconds=30),
+    read_timeout=timedelta(seconds=5),
+    cancel_on_drop=True,
+)
+# To stop this execution explicitly:
+query.cancel()
+```
+
 ## Namespaces (Synchronous)
 
 A namespace-backed connection resolves tables through a
@@ -352,9 +420,27 @@ accept the LanceDB Embedded options: cleanup and compaction warn that they are n
 `optimize` submits a durable compaction job and returns once that submission is
 accepted, not once compaction itself finishes. Pruning and index optimization
 are not yet supported remotely, so it silently skips them and returns with
-zeroed pruning statistics rather than attempting and failing. A non-default
-`compaction_options` raises `NotImplementedError` before anything is
-submitted, since there is no way yet to forward those settings to the server.
+zeroed pruning statistics. Remote `compaction_options` support per-job
+`target_rows_per_fragment`, `max_source_rows`, `io_buffer_size`, and `batch_size`
+on compatible servers. Other non-default settings raise `NotImplementedError`
+before submission; older-server errors are returned without dropping options.
+The source-row budget selects whole tasks and can produce no work if the first
+task exceeds it. An I/O buffer size of zero disables byte-based I/O backpressure.
+Use a positive size to limit I/O read-ahead; this is not a total-memory limit.
+Each field resolves as invocation option → table tuning → deployment/built-in
+default. These options apply only to the submitted job and leave table policy
+unchanged. Table `enabled` controls automatic scheduling; explicit manual runs
+remain allowed.
+
+```python
+table.optimize(compaction_options={
+    "target_rows_per_fragment": 100_000,
+    "max_source_rows": 1_000_000,
+    "io_buffer_size": 64 * 1024 * 1024,
+    "batch_size": 1024,
+})
+```
+
 Removed Tantivy options produce the same explanatory errors on both backends.
 
 The old LanceDB Enterprise keyword names `predicate` for `delete`, `index_name` for
@@ -365,6 +451,8 @@ documented by `Table` below; specify index options by keyword when migrating
 code that used the former LanceDB Enterprise-only argument order.
 
 ::: lancedb.table.Table
+
+::: lancedb.table.StagedWrite
 
 ::: lancedb.table.CompactionOptions
 
@@ -378,9 +466,148 @@ code that used the former LanceDB Enterprise-only argument order.
 
 ::: lancedb.table.Branches
 
+::: lancedb.table.TableDelta
+
 ::: lancedb.RTEWriteSpec
 
+### Stage writes across processes
+
+A staged write groups the output of multiple workers into one table version.
+Create the table with a schema first if it is new. Pass the opaque write ID to
+workers that can open the same writable table and branch. Wait for workers to
+finish before committing or aborting from the coordinator.
+
+```python
+# Coordinator
+write = table.begin_write(mode="append")
+write_id = write.id
+
+# Worker with its own connection, using a retry key unique to the task
+worker = worker_db.open_table("items").open_write(write_id)
+worker.add(batch, idempotency_key="partition-7")
+
+# Coordinator, possibly in a new process with its own connection
+result = table.open_write(write_id).commit()
+print(result.version)
+```
+
+Use `mode="overwrite"` to replace the table with the staged rows. Every
+worker must use the same output schema. An intervening table version causes
+an overwrite to fail. An append can rebase over concurrent appends. Calls to
+`table.add()` continue to publish immediately.
+
+An empty worker input stages zero rows. An empty session fails to commit.
+Call `abort()` to discard the staged write if the coordinator decides to
+stop. Dropping a coordinator or worker handle leaves the write open. If
+completion reports an unknown outcome, inspect the table before any retry
+or cleanup.
+
+- **Embedded.** The write uses the base version captured at `begin_write()`.
+  Keep that version and its staged files available until finalization. Schedule
+  cleanup of unverified files after staged writes finish. A backend must
+  support atomic object creation and consistent metadata reads and listings.
+  Retrying a worker with the same key replaces its previous staged part.
+  After a confirmed commit, calling `commit()` again returns the same version
+  and retries cleanup. Retain the committed version until cleanup finishes.
+  The table keeps one terminal record per finalized write to protect against
+  delayed worker and coordinator requests. A submission with no durable
+  outcome stays fenced until Lance history can confirm publication. This
+  includes a rejection whose receipt could not be written during a storage
+  outage.
+- **Enterprise.** Requires a server with multipart write support. A worker
+  retry needs the same data, ordering, batching, and request byte limit.
+  If changed input produces fewer chunks, the original trailing chunks remain
+  staged. Current servers discard an aborted overwrite session and leave its
+  unreferenced data files for storage cleanup.
+
+### Registering a table with DataFusion
+
+With DataFusion Python 55.x installed, register a LanceDB Embedded `Table` or
+`AsyncTable` directly with a DataFusion `SessionContext` for SQL reads.
+Each new query follows the LanceDB handle's version and
+`read_consistency_interval`. The registration uses the table's schema when
+registered. Deregister and re-register it after changing its schema.
+
+```python
+from datetime import timedelta
+
+import lancedb
+from datafusion import SessionContext
+
+db = lancedb.connect("./data", read_consistency_interval=timedelta(0))
+table = db.open_table("items")
+ctx = SessionContext()
+ctx.register_table("items", table)
+rows = ctx.sql("SELECT * FROM items").to_arrow_table()
+```
+
 ## Functions and Jobs
+
+Use `progress=True` when waiting for Function registration in a notebook or
+terminal. A callback receives structured snapshots instead:
+
+```python
+fn = db.create_function(my_function, progress=True)
+registration = db.create_function_async(other_function)
+fn = registration.wait(progress=lambda snapshot: print(snapshot))
+print(fn.image.describe())
+```
+
+Registration uses the existing SQL query handle. The current handle reports
+lifecycle state and `client_elapsed_time_millis` since the handle was created;
+detailed build phases and build logs are unavailable. Keep the same handle after
+a wait timeout to resume waiting. Failures retain the server error and request
+identifiers. `fn.image` has a concise representation; `describe()` exposes Python
+and CUDA requirements without inspecting Pydantic internals. Platforms, base image
+and size are `None` until the service reports them. The full image descriptor and
+canonical JSON remain available.
+Jobs retain an attempt identity through `job_id()`, and explicit server retries
+report `operation_id()`, `attempt()`, and `retry_of()` when the server supports
+them.
+`lifecycle_state()` and `status_typed()` expose detailed `JobState` values while
+the existing string `status()` remains available. Unknown future states retain
+their value and never imply success. `source_table_version()` identifies the
+attempt's pinned input snapshot when reported.
+
+```python
+from datetime import timedelta
+from lancedb import JobState
+
+job = db.open_job(job_id)
+state = job.status_typed()
+if state is JobState.SUCCEEDED:
+    print(job.operation_id(), job.attempt(), job.source_table_version())
+job.wait(timeout=timedelta(seconds=5))
+for page in job.history(limit=1000):
+    print(page)
+```
+
+A wait timeout leaves execution running and the handle reusable. Cancellation
+can be refused when publication has already acquired its commit claim; inspect
+the job again to learn that attempt's outcome. LanceDB Embedded handles have a
+stable identity for their lifetime and share typed lifecycle and wait semantics;
+their IDs cannot be reopened after a process restart. Event history, durable
+retries, and per-row Function errors require a backend that records them.
+
+Explicit retries name the exact failed attempt and preserve its resolved
+Function version and source snapshot. Repeating `job.retry()` selects the same
+successor; call `retry()` on that successor to request another attempt. Safely
+retryable states and publication outcomes are validated by the backend.
+
+```python
+retry = failed_job.retry()
+retry.refresh()
+attempt_job_id = retry.job_id()
+token = ""
+while token is not None:
+    errors = table.function_errors(job_id=attempt_job_id, limit=1000, page_token=token)
+    print(errors.records, errors.fragments)
+    token = errors.page_token
+```
+
+An empty error page can still carry a continuation. Keep the table, branch,
+job, and column filters unchanged while paging. Diagnose a terminal attempt for
+its complete retained row errors; an executing attempt is a partial observation.
 
 A `@function` definition is also a local callable. Call a decorated function
 directly with row inputs, or call a decorated class with its initialization fields
@@ -388,7 +615,9 @@ and then call the returned instance; call `close()` if the class defines it. Thi
 path uses the current Python environment and does not create a registered
 `FunctionVersion`, build the declared remote runtime, resolve Secrets, or execute
 the remote Arrow adapter. A registered `FunctionVersion` call instead binds
-`col(...)` inputs and returns a remote `FunctionApplication`.
+`col(...)` inputs and returns a remote `FunctionApplication`. Passing an `Expr`
+such as `col("value")` to a definition raises `TypeError` before the callable
+runs; bind it on the registered `FunctionVersion` instead.
 
 ```python
 from lancedb import function
@@ -417,6 +646,98 @@ assert scaler(3.0) == 6.0
 scaler.close()
 ```
 
+### Function packaging restrictions
+
+The decorator snapshots the Function's source and referenced globals into a new
+module. It supports three statically recognizable diagnostic operations:
+`sys.stderr`, `sys.version_info`, and `importlib.metadata.version`. Direct
+imports, `from` imports, and aliases are treated the same way, whether the
+import appears inside a function or class body or at module level.
+
+Other imports of `sys`, `builtins`, `importlib`, `inspect`, `gc`, `ctypes`, and
+`types`, including submodules such as `ctypes.util` and `importlib.resources`,
+remain blocked. This applies to imports inside function or class bodies and
+references to module-level aliases. Even ordinary uses such as `sys.version`
+and `ctypes.util.find_library` are blocked: these modules can reach names
+outside the reconstructed Function namespace. References to `globals`, `locals`,
+`vars`, `eval`, `exec`, `compile`, and `__import__` are rejected as dynamic
+namespace access. These restrictions also apply to the deprecated `@udf` alias.
+
+For example, a diagnostic Function can report its Python version and NumPy
+version without a helper module:
+
+```python
+import importlib.metadata
+import sys
+
+from lancedb import function
+
+
+@function(pip=["numpy"])
+def report(value: int) -> str:
+    print("diagnostic", file=sys.stderr)
+    return f"numpy {importlib.metadata.version('numpy')} on {sys.version_info}"
+```
+
+For other restricted uses, move the code into an importable helper module and
+ship it with `code=`, or install its package with `pip=` or `conda=`. Imported
+helpers keep their own namespace; the packager does not scan their bodies.
+Helpers defined in `__main__` are copied by source and have the same
+restrictions as the Function.
+
+For example, put this helper in `native_diagnostics/__init__.py`:
+
+```python
+import ctypes.util
+
+
+def find_library(name: str) -> str:
+    return ctypes.util.find_library(name) or ""
+```
+
+Then import the helper and include its source in the Function's artifact:
+
+```python
+import native_diagnostics
+from lancedb import function
+
+
+@function(code=[native_diagnostics])
+def probe_library(name: str) -> str:
+    return native_diagnostics.find_library(name)
+```
+
+Captured globals are copied into the Function's source. They can be `None`,
+booleans, integers, strings, bytes, and finite floats; tuples, lists, dicts,
+sets, and frozensets of supported values; PyArrow data types, fields, and
+schemas; and NumPy arrays and scalars of bool, integer, `float16`, `float32`,
+and `float64` dtypes. The copy is taken when the decorator runs and rebuilt in
+each worker process, so later changes on either side are not shared. NumPy
+values need `numpy` in the remote environment; declare it with `pip=` or
+`conda=`. Each value is limited to 1 MiB of source and 32 levels of nesting;
+load larger data inside the Function, for example from a table or a package
+resource shipped with `code=`. Construct other objects inside the Function or
+helper module instead. Values used only in the decorator's `input_schema` or
+`output_schema` are not captured globals and can be defined outside the
+Function.
+
+```python
+import pyarrow as pa
+from lancedb import function
+
+LABELS = {"pick": 0, "place": 1}
+RESULT = pa.struct([pa.field("label", pa.string()), pa.field("id", pa.int32())])
+
+
+@function(
+    input_schema=pa.schema([pa.field("action", pa.string(), nullable=False)]),
+    output_schema=pa.field("result", RESULT, nullable=False),
+)
+def label(action: pa.Array) -> pa.Array:
+    rows = [{"label": name, "id": LABELS[name]} for name in action.to_pylist()]
+    return pa.array(rows, type=RESULT)
+```
+
 Annotate a blob input with `lancedb.BlobReader` for lazy, seekable access, or
 with `bytes` to materialize its contents before the Function runs. Reader
 inputs infer the Blob V2 type without an explicit input schema. Readers are
@@ -443,6 +764,8 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.BlobReader
 
+::: lancedb.functions.BlobWriter
+
 ::: lancedb.functions.FunctionArtifact
 
 ::: lancedb.functions.FunctionParameter
@@ -451,13 +774,48 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.functions.FunctionOutput
 
+::: lancedb.functions.FixedInitialization
+
 ::: lancedb.functions.FunctionSignature
 
 ::: lancedb.functions.PythonEnvironmentSpec
 
+::: lancedb.functions.RequestedPythonEnvironment
+
+::: lancedb.functions.PythonEnvironmentBuild
+
 ::: lancedb.functions.function
 
 ::: lancedb.functions.FunctionDefinition
+
+### Worker types in Python module Functions
+
+Use `@lancedb.function(source="module")` to declare a Function in the Python
+module the worker imports. To register a plain callable from a module that
+uses worker types, use `FunctionDefinition.from_module(..., worker_api=True)`.
+Import `BlobReader` for streaming Blob v2 inputs, `BlobWriter` for streaming
+Blob v2 outputs during computed-column refresh, and `Table` to annotate a
+generator that yields rows for a SQL table-returning Function. All three are
+available from `lancedb.worker`.
+
+This mode requires an Enterprise deployment with module Function support.
+The worker provides these imports when its environment has no LanceDB SDK.
+If the environment installs LanceDB, use a version with module Function
+worker support. The worker imports the authored module when it initializes.
+An incompatible SDK, a missing dependency, or another import error can fail
+initialization after the Function version has been published.
+
+::: lancedb.worker
+    options:
+      members: false
+
+::: lancedb.functions.FunctionDryRunResult
+
+::: lancedb.functions.FunctionDryRunRowError
+
+::: lancedb.functions.FunctionDryRunError
+
+::: lancedb.functions.FunctionDryRunEnvironment
 
 ::: lancedb.secrets.EnvVarSecret
 
@@ -477,9 +835,19 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.functions.FunctionVersion
 
+::: lancedb.functions.FunctionEnvironment
+
+::: lancedb.functions.ResolvedEnvironment
+
+::: lancedb.functions.ResolvedPackage
+
+::: lancedb.functions.ResolvedEnvironmentProvenance
+
 ::: lancedb.functions.HuggingFaceModel
 
 ::: lancedb.functions.PythonRuntimeSpec
+
+::: lancedb.functions.RequestedPythonRuntime
 
 ::: lancedb.GpuClass
 
@@ -491,6 +859,10 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.functions.InputBinding
 
+::: lancedb.functions.LiteralInputBinding
+
+::: lancedb.functions.ExpressionInputBinding
+
 ::: lancedb.functions.OutputMapping
 
 ::: lancedb.functions.AssignmentMapping
@@ -499,13 +871,33 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.functions.RefreshColumnResult
 
-::: lancedb.FunctionErrors
+::: lancedb.functions.Table
+
+::: lancedb.functions.FunctionErrorGroup
+
+::: lancedb.functions.FunctionProvenance
+
+::: lancedb.functions.FunctionValueProvenance
+
+::: lancedb.functions.AsyncFunctionErrors
+
+::: lancedb.functions.FunctionErrors
 
 ::: lancedb.FunctionErrorRecord
 
 ::: lancedb.FunctionErrorFragment
 
+::: lancedb.FunctionColumnStatus
+
+::: lancedb.FunctionColumnVersionStatus
+
+::: lancedb.FunctionColumnLastRefreshJob
+
+::: lancedb.FunctionColumnAutoRefreshStatus
+
 ::: lancedb.job.Job
+
+::: lancedb.job.JobState
 
 ::: lancedb.job.AsyncJob
 
@@ -514,6 +906,12 @@ with BlobReader(read_range, len(payload)) as reader:
 ::: lancedb.job.JobDescription
 
 ::: lancedb.job.JobFailureInfo
+
+::: lancedb.profiling.FunctionProfile
+
+::: lancedb.profiling.FunctionProfileKind
+
+::: lancedb.profiling.FunctionProfileStatus
 
 ::: lancedb.sql.Query
 
@@ -531,6 +929,20 @@ packages leave it disabled. Opening, reading, listing and dropping existing view
 remain available, as do LanceDB Enterprise operations. The same feature
 requirement applies to LanceDB Embedded SQL computed-column declaration and refresh; ordinary
 eager `add_columns` transforms remain available.
+
+Pass a complete defining SQL query with `query=` to use grouping, Functions
+in `FROM`, or `UNNEST`:
+
+```python
+view = db.create_materialized_view(
+    "events_by_kind",
+    query="SELECT kind, count(*) AS n FROM events GROUP BY kind",
+)
+```
+
+`query` is mutually exclusive with `source`, `select`, `where`, and `limit`.
+It is also accepted by asynchronous connections and `create_materialized_view_async`.
+The backend SQL parser determines which query shapes are supported.
 
 In LanceDB Enterprise, creation accepts `auto_refresh_enabled` and
 `auto_refresh_interval_seconds`:
@@ -600,6 +1012,41 @@ of raw SQL strings with [where][lancedb.query.LanceQueryBuilder.where] and
 
 ::: lancedb.query.Query
 
+Use `query.to_result(track_total_hits=True)` to stream a page and read its exact
+pre-pagination count after EOF. A positive integer up to `2**64 - 1` requests a
+capped count. At the cap, `relation` is `"gte"`. Call `result.close()` or use a
+context manager to cancel an unfinished read.
+
+Embedded scalar queries and supported row-level lexical queries can request counts.
+A requested count on an unsupported plan raises
+`lancedb.exceptions.UnsupportedMetadata` before yielding batches. The rich terminal
+supports `with_row_address()` on plain Embedded scans. Each returned row's
+`_rowaddr` identifies its physical fragment and offset in the query snapshot.
+`with_fragments()` and `fragment_ids()` raise `UnsupportedMetadata`.
+Before EOF, `metadata()` raises `MetadataPending`.
+An early close raises `MetadataCancelled` on subsequent access. Stream failures
+retain the underlying exception, including its request ID when supplied. An
+explicit count can still take time or fail after the final data batch. For
+example, a full-text query may scan visible text to establish the count.
+
+```python
+with table.search().where("year >= 2020").limit(10).to_result(track_total_hits=100) as result:
+    for batch in result.batches:
+        print(batch.num_rows)
+    hits = result.metadata().total_hits
+    print(hits.relation, hits.value)  # "gte", 100 if at least 100 rows match
+```
+
+::: lancedb.query_result.QueryResult
+
+::: lancedb.query_result.QueryPage
+
+::: lancedb.query_result.QueryMetadata
+
+::: lancedb.query_result.TotalHits
+
+::: lancedb.query.ColumnOrdering
+
 ::: lancedb.query.LanceQueryBuilder
 
 ::: lancedb.query.LanceVectorQueryBuilder
@@ -640,6 +1087,26 @@ and combined with [BooleanQuery][lancedb.query.BooleanQuery].
 ::: lancedb.query.Occur
 
 ## Embeddings
+
+The `open-clip`, `siglip`, `jina`, and `colpali` functions share the image download
+settings documented on [ImageEmbeddingFunction][lancedb.embeddings.ImageEmbeddingFunction].
+HTTP(S) image downloads default to a 10-second connect/read inactivity timeout and
+a 50 MiB response limit. Configure these when creating the function:
+
+```python
+from lancedb.embeddings import get_registry
+
+func = get_registry().get("jina").create(
+    image_download_timeout=5.0,
+    image_download_max_bytes=10 * 1024 * 1024,
+)
+```
+
+Set `allow_image_downloads=False` to reject image URLs while continuing to accept
+local paths, bytes, and PIL images. Applications must still validate untrusted
+image references, including hosts and redirect destinations. The timeout applies
+to socket inactivity rather than the total download duration; the size limit
+applies to each response rather than the decoded image or a batch of images.
 
 ::: lancedb.embeddings
     options:
@@ -710,6 +1177,33 @@ with `search().with_row_id(True).to_arrow()` and pass the result to the fetch AP
 One missing or deleted row ID rejects the entire blob-read batch; the APIs do
 not return partial results.
 
+Use [`Table.take_blob_files`][lancedb.table.Table.take_blob_files] or
+[`AsyncTable.take_blob_files`][lancedb.table.AsyncTable.take_blob_files] to open
+files by zero-based row position in the table's visible snapshot. The result
+follows the requested order and gives every duplicate its own file cursor.
+Negative or out-of-range positions fail the entire call. Enterprise supports
+Blob V2 columns on native tables with a gateway that verifies query snapshots.
+
+For row-ID based fetches, get `_rowid` from a query. A query result table that
+carries snapshot metadata keeps the snapshot that produced it on LanceDB
+Enterprise, so the fetched bytes or files stay pinned if the table changes. Metadata-free
+inputs, including legacy query responses and plain row-ID lists, are read from
+the table handle's current snapshot; keep the source unchanged between selection
+and fetching. Partial snapshot metadata fails explicitly. For `fetch_blob_files`,
+a snapshot-bound read also fails explicitly when the serving node cannot echo
+the immutable identity. The basic remote Blob API floor (server 0.5.0) does not
+by itself provide that echo capability.
+
+Embedded and Enterprise `BlobFile` handles prefetch 512 KiB for sequential reads
+by default. Pass `buffer_size=0` to `take_blob_files`, `fetch_blob_files`,
+`open_blob_file`, or `open_blob_files` for sparse reads, or choose another window
+size in bytes.
+Call `file.set_buffer_size(size)` to change it without moving the cursor;
+changing the size discards unused prefetched bytes. Explicit `read_range` and
+`read_ranges` calls always read exactly the requested intervals and leave the
+cursor unchanged. Remote prefetch consumes the HTTP response completely before
+returning, so idle handles do not hold request concurrency slots or connections.
+
 To construct inline Blob V2 arrays for ingestion in record batches, use
 [blob_array][lancedb.schema.blob_array]. It accepts bytes and `None`, preserving
 the distinction between an empty blob (`b""`) and a null blob:
@@ -734,9 +1228,74 @@ PyArrow's `RecordBatch.from_pylist(..., schema=...)` cannot convert raw bytes
 into the blob extension type; use `blob_array` and `RecordBatch.from_arrays`
 when constructing batches explicitly.
 
-For external blob references, construct the descriptor struct described by
-[blob][lancedb.schema.blob], then wrap it with `pa.ExtensionArray.from_storage`.
-Inline `data` and external `uri` representations are mutually exclusive.
+For external blob references, use [blob_uri_array][lancedb.blob_uri_array]. It builds the
+same extension type from URI strings and optional `(position, size)` byte
+ranges without requiring pylance. Inline `data` and external `uri` representations
+are mutually exclusive.
+
+Register the object prefix with [BasePath][lancedb.BasePath] on
+`create_table(..., initial_bases=[...])` to store a matched absolute blob URI
+relative to a base and to scope credentials with `base_<id>.<option>` storage
+options. A create with data stays a single atomic request; without a matching
+base, pass `allow_external_blob_outside_bases=True` to keep the absolute URI
+instead. That opt-in still expects a valid absolute URI and applies to one
+write; a later `add()` needs its own opt-in. When registering several bases,
+supply distinct explicit non-zero IDs: the pinned Lance release can collide
+when automatic and explicit IDs are mixed, leaving a listed but unopenable name
+after a failed create; retrying with distinct explicit IDs succeeds.
+
+```python
+from lancedb import BasePath, blob, blob_uri_array
+
+schema = pa.schema(
+    [
+        pa.field("id", pa.int64()),
+        blob("video").with_metadata({"lancedb:logical_type": "mp4"}),
+    ]
+)
+videos = blob_uri_array(
+    ["s3://bucket/clip-0.mp4", "s3://bucket/clip-1.mp4"],
+    positions=[0, 0],
+    sizes=[1 << 20, 1 << 20],
+)
+db.create_table(
+    "videos",
+    data=pa.RecordBatch.from_arrays([pa.array([0, 1]), videos], schema=schema),
+    initial_bases=[BasePath("s3://bucket")],
+)
+```
+
+Cross-store base reads are **default-deny**: registered bases within the same
+storage authority reuse the primary store configuration by default, while
+registered bases in a different storage authority (such as another bucket or
+scheme) require explicit authorization with independent storage options (primary
+table credentials never inherit across storage authorities, and tables in object
+storage cannot read the local filesystem):
+
+- **Python**: `db.open_table("videos", base_store_params={"s3://bucket": {...}})`
+- **TypeScript**: `await db.openTable("videos", undefined, { baseStoreParams: { "s3://bucket": { ... } } })`
+- **Rust**: `db.open_table("videos").with_base_storage_options("s3://bucket", opts).execute().await?`
+
+The legacy `allow_external_blob_outside_bases` opt-in has two separate,
+independent surfaces — enabling one does not enable the other:
+
+- **Write opt-in** (`create_table(..., allow_external_blob_outside_bases=True)` /
+  `table.add(..., allow_external_blob_outside_bases=True)` /
+  `table.merge_insert(...).execute(..., allow_external_blob_outside_bases=True)`
+  in Python,
+  `allowExternalBlobOutsideBases: true` on `createTable`/`add`/`mergeInsert` in
+  TypeScript,
+  and `WriteParams { allow_external_blob_outside_bases: true, .. }` or the
+  `allow_external_blob_outside_bases` setter on the add and merge-insert
+  builders in Rust):
+  allows writing an unregistered external blob URI (`base_id = 0`) for that
+  single write only.
+- **Read opt-in** (`db.open_table(..., allow_external_blob_outside_bases=True)`
+  in Python, `db.openTable(..., { allowExternalBlobOutsideBases: true })` in
+  TypeScript, and `db.open_table(...).allow_external_blob_outside_bases(true)`
+  in Rust): allows opening and reading trusted legacy tables that contain
+  unregistered `base_id = 0` external blobs or ungranted storage bases. Prefer
+  `base_store_params` whenever bases are registered.
 
 LanceDB Enterprise SQL returns blob bytes by default. Select `blob_descriptor(video)` to
 return an openable reference instead, then use
@@ -798,6 +1357,10 @@ so the fetch APIs cannot read their bytes yet.
 
 ::: lancedb.schema.blob_array
 
+::: lancedb.blob_uri_array
+
+::: lancedb.BasePath
+
 ::: lancedb._blob.BlobFile
     options:
       show_root_full_path: false
@@ -809,6 +1372,8 @@ so the fetch APIs cannot read their bytes yet.
 ::: lancedb.merge.LanceMergeInsertBuilder
 
 ::: lancedb.otel.instrument_lancedb_metrics
+
+::: lancedb.background_loop.reset_background_loop
 
 ## Exceptions
 
@@ -840,6 +1405,13 @@ HTTP 409, it raises `ConflictError` with the server's reason, including when an
 older server omits structured resource details. A structured `already_exists`
 response keeps its more specific `AlreadyExistsError` type. Both are subclasses
 of `HttpError`.
+
+A remote query whose streamed response stops partway raises
+`ResponseInterruptedError`, also a subclass of `HttpError`. It carries the number
+of batches and rows already returned and, when the server reports it, the table
+version the response reflected, so the query can be run again against that
+version. It is never retried automatically, because the batches already returned
+would be returned again.
 
 SQL response failures raise `SqlError`, retaining the numeric `grpc_code` and
 `request_id`. Servers that report a recognized `x-lancedb-error-code` select a
@@ -908,6 +1480,8 @@ generic HTTP/SQL exceptions with their transport status and current request ID.
 
 ::: lancedb.remote.errors.ConflictError
 
+::: lancedb.remote.errors.ResponseInterruptedError
+
 ::: lancedb.exceptions.MissingValueError
 
 ::: lancedb.exceptions.MissingColumnError
@@ -918,7 +1492,29 @@ generic HTTP/SQL exceptions with their transport status and current request ID.
 
 ::: lancedb.exceptions.JobCancelledError
 
+::: lancedb.exceptions.PaginationError
+
+::: lancedb.exceptions.InvalidPageTokenError
+
+::: lancedb.exceptions.SnapshotExpiredError
+
+::: lancedb.exceptions.SnapshotMismatchError
+
+::: lancedb.exceptions.QueryMismatchError
+
+::: lancedb.exceptions.PaginationUnsupportedError
+
 ## Integrations
+
+::: lancedb.integrations.TableRef
+
+### Weights & Biases
+
+Install the integration with `pip install "lancedb[wandb]"`.
+
+::: lancedb.integrations.wandb.log_input
+
+::: lancedb.integrations.wandb.open_input
 
 ## Pydantic
 
@@ -959,11 +1555,23 @@ and sample positions.
 
 ::: lancedb.streaming.StreamingDataLoader
 
+::: lancedb.streaming.BatchLatencyObservation
+
+::: lancedb.streaming.LatencyDistribution
+
+::: lancedb.streaming.StageLatencySummary
+
+::: lancedb.streaming.LatencySummary
+
+::: lancedb.streaming.summarize_latency_observations
+
 ::: lancedb.permutation.permutation_builder
 
 ::: lancedb.permutation.PermutationBuilder
 
 ::: lancedb.permutation.Permutation
+    options:
+      filters: ["!^_", "^__getitem__$", "^__getitems__$"]
 
 ::: lancedb.permutation.Transforms
 
@@ -1020,6 +1628,11 @@ the page list does not consume the iterator. `page.page_token` is the token for
 the next request; drain cached results before using it to resume in a new
 listing. The same behavior applies to namespaces.
 
+Use `await db.table_exists(["events"])` to check for a table in the root
+namespace, or `await db.table_exists(["analytics", "events"])` for a table in
+a namespace. Checking membership in an awaited listing's `.tables` attribute
+only searches one page.
+
 ::: lancedb.listing.AsyncTableListing
 
 ::: lancedb.listing.AsyncNamespaceListing
@@ -1036,9 +1649,23 @@ Table hold your actual data as a collection of records / rows.
 
 ::: lancedb.table.AsyncTable
 
+::: lancedb.table.AsyncStagedWrite
+
+Staging works with separate async table handles as well:
+
+```python
+write = await table.begin_write(mode="overwrite")
+worker_table = await worker_db.open_table("items")
+worker = await worker_table.open_write(write.id)
+await worker.add(batch, idempotency_key="partition-7")
+result = await write.commit()
+```
+
 ::: lancedb.table.AsyncTags
 
 ::: lancedb.table.AsyncBranches
+
+::: lancedb.table.AsyncTableDelta
 
 ## Materialized Views (Asynchronous)
 
@@ -1075,6 +1702,17 @@ to return the entire (typically filtered) table. Vector searches return the
 rows nearest to a query vector and can be created with the
 [AsyncTable.vector_search][lancedb.table.AsyncTable.vector_search] method.
 
+Use an async context manager to release an unfinished query when leaving the
+loop early. Read the count after the iterator reaches EOF.
+
+```python
+async with await table.query().limit(10).to_result(track_total_hits=True) as result:
+    async for batch in result.batches:
+        print(batch.num_rows)
+    print(result.metadata().total_hits.value)
+```
+
+::: lancedb.query_result.AsyncQueryResult
 
 ::: lancedb.query.AsyncQuery
     options:
@@ -1163,7 +1801,7 @@ integration = db.create_storage_integration(
 print(integration.configuration_instructions)
 ```
 
-Use `SecretReference` to qualify another database or namespace. Sync and async connections use the same options. Secret values are never part of integration metadata. Azure supports service principal client credentials; managed identity, account key and SAS authentication are not integration modes.
+Use `SecretReference` to qualify another database or namespace. Sync and async connections use the same options. Secret values are never part of integration metadata. Azure supports service principal credentials and storage account access keys.
 
 The equivalent SQL is:
 
@@ -1179,6 +1817,23 @@ DESCRIBE STORAGE INTEGRATION customer_blobs;
 SHOW STORAGE INTEGRATIONS;
 DROP STORAGE INTEGRATION customer_blobs;
 ```
+
+For Shared Key authorization, store the storage account access key in one
+Secret and pass its reference as the only credential option:
+
+```python
+integration = db.create_storage_integration(
+    "customer_blobs_key",
+    "az://customer-data/raw/",
+    storage_provider="AZURE",
+    azure_storage_account="customeraccount",
+    azure_storage_account_access_key_secret="azure_key",
+)
+```
+
+The equivalent SQL credential option is
+`STORAGE_AZURE_STORAGE_ACCOUNT_ACCESS_KEY_SECRET = public.azure_key`. Shared
+Key authorization must be enabled on the Azure storage account.
 
 Registration returns setup instructions and leaves `access_verified` false. It stores an account-qualified prefix such as `az://customer-data@customeraccount.blob.core.windows.net/raw/`.
 
@@ -1288,3 +1943,27 @@ name; omitting it allows matching reads of any revision. Prefixes must be concre
 paths without wildcards or traversal. This integration does not make Hugging Face
 a writable database location for `ATTACH DATABASE`. Dataset SQL sources select a
 matching integration automatically, with no integration argument in the query.
+
+
+### Function package resources
+
+`@function(code=[my_package])` includes the package’s Python modules and data
+files, including vendored subpackages. Resource paths and bytes are preserved,
+so `importlib.resources` and package integrity checks work after deployment.
+Changing a resource changes the Function artifact digest. This requires a server
+that accepts `python_bundle.resources`.
+
+Caches, hidden paths, symlinks and unsafe paths are excluded. Use `pip=` or
+`conda=` for platform-specific dependencies and `models=` for large model snapshots.
+
+::: lancedb.compaction.CompactionResult
+
+::: lancedb.cleanup.CleanupPlan
+
+::: lancedb.cleanup.CleanupResult
+
+::: lancedb.prewarm.PrewarmDataResult
+
+::: lancedb.prewarm.PrewarmDataPlan
+
+::: lancedb.prewarm.PrewarmPruningSummary

@@ -3,12 +3,16 @@ name: build-linux-wheel
 description: "Build a manylinux wheel for lance"
 inputs:
   python-minor-version:
-    description: "10, 11, 12, 13"
+    description: "Python minor version for the requested interpreter (e.g. 10, 13, 15)"
     required: true
   args:
     description: "--release"
     required: false
     default: ""
+  maturin-version:
+    description: "Version of maturin to use for this wheel build"
+    required: false
+    default: "1.12.4"
   arm-build:
     description: "Build for arm64 instead of x86_64"
     # Note: this does *not* mean the host is arm64, since we might be cross-compiling.
@@ -54,9 +58,9 @@ runs:
         grep '^name = ' python/pyproject.toml
     - name: Build x86_64 Manylinux wheel
       if: ${{ inputs.arm-build == 'false' }}
-      uses: PyO3/maturin-action@v1
+      uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
       with:
-        maturin-version: "1.12.4"
+        maturin-version: ${{ inputs.maturin-version }}
         command: build
         working-directory: python
         docker-options: "-e PIP_EXTRA_INDEX_URL='https://pypi.fury.io/lance-format/ https://pypi.fury.io/lancedb/' -e PROTOC=/usr/local/bin/protoc -e PROTOC_VERSION=${{ steps.protoc.outputs.version }} -e PROTOC_SHA256=${{ steps.protoc.outputs.linux-x86_64-sha256 }} ${{ inputs.rustflags != '' && format('-e RUSTFLAGS={0}', inputs.rustflags) || '' }}"
@@ -70,11 +74,22 @@ runs:
           unzip /tmp/protoc.zip -d /usr/local
           rm /tmp/protoc.zip
           /usr/local/bin/protoc --version
+    - name: Add swap for native Arm wheel builds
+      if: ${{ inputs.arm-build == 'true' && runner.arch == 'ARM64' }}
+      shell: bash
+      run: |
+        # Give the final fat-LTO rustc process room to spill beyond host RAM.
+        swap_file="$RUNNER_TEMP/lancedb-swap"
+        sudo fallocate --length 32G "$swap_file"
+        sudo chmod 600 "$swap_file"
+        sudo mkswap "$swap_file"
+        sudo swapon "$swap_file"
+        free -h
     - name: Build Arm Manylinux Wheel
       if: ${{ inputs.arm-build == 'true' }}
-      uses: PyO3/maturin-action@v1
+      uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
       with:
-        maturin-version: "1.12.4"
+        maturin-version: ${{ inputs.maturin-version }}
         command: build
         working-directory: python
         docker-options: "-e PIP_EXTRA_INDEX_URL='https://pypi.fury.io/lance-format/ https://pypi.fury.io/lancedb/' -e PROTOC=/usr/local/bin/protoc -e PROTOC_VERSION=${{ steps.protoc.outputs.version }} -e PROTOC_SHA256=${{ steps.protoc.outputs.linux-aarch_64-sha256 }} ${{ inputs.rustflags != '' && format('-e RUSTFLAGS={0}', inputs.rustflags) || '' }}"
@@ -83,9 +98,17 @@ runs:
         args: ${{ inputs.args }}
         before-script-linux: |
           set -e
+          # Report peak usage and OOM counters before Docker removes the container.
+          trap 'grep -H . /sys/fs/cgroup/memory.{max,peak,swap.max,swap.peak,events} 2>/dev/null || true' EXIT
           yum install -y clang
           curl -fsSL https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-aarch_64.zip -o /tmp/protoc.zip
           echo "${PROTOC_SHA256}  /tmp/protoc.zip" | sha256sum -c -
           unzip /tmp/protoc.zip -d /usr/local
           rm /tmp/protoc.zip
           /usr/local/bin/protoc --version
+    - name: Report host memory failures
+      if: ${{ failure() && inputs.arm-build == 'true' && runner.arch == 'ARM64' }}
+      shell: bash
+      run: |
+        sudo journalctl -k -b --no-pager --grep='oom-kill|Out of memory|Killed process' || true
+        sudo journalctl -u systemd-oomd -b --no-pager --grep='Killed' || true

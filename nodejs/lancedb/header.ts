@@ -182,8 +182,8 @@ export class OAuthHeaderProvider extends HeaderProvider {
   /**
    * Refresh the token if it's expired or close to expiring.
    */
-  private async _refreshTokenIfNeeded(): Promise<void> {
-    if (!this._needsRefresh()) {
+  private async _refreshTokenIfNeeded(force = false): Promise<void> {
+    if (!force && !this._needsRefresh()) {
       return;
     }
 
@@ -193,13 +193,18 @@ export class OAuthHeaderProvider extends HeaderProvider {
       return;
     }
 
-    // Start refresh
-    this._refreshPromise = (async () => {
+    // Start refresh. Clear _refreshPromise inside the IIFE finally so no
+    // microtask window remains after settlement, and guard assignment with
+    // `settled` so synchronous throws in _tokenFetcher() never cache a
+    // rejected promise.
+    let refreshPromise: Promise<void> | null = null;
+    let settled = false;
+    refreshPromise = (async () => {
       try {
         const tokenData = await this._tokenFetcher();
 
-        this._currentToken = tokenData.accessToken;
-        if (!this._currentToken) {
+        const accessToken = tokenData?.accessToken;
+        if (typeof accessToken !== "string" || accessToken.length === 0) {
           throw new Error("Token fetcher did not return 'accessToken'");
         }
 
@@ -210,12 +215,19 @@ export class OAuthHeaderProvider extends HeaderProvider {
           // Token doesn't expire or expiration unknown
           this._tokenExpiresAt = null;
         }
+        this._currentToken = accessToken;
       } finally {
-        this._refreshPromise = null;
+        settled = true;
+        if (this._refreshPromise === refreshPromise) {
+          this._refreshPromise = null;
+        }
       }
     })();
 
-    await this._refreshPromise;
+    if (!settled) {
+      this._refreshPromise = refreshPromise;
+    }
+    await refreshPromise;
   }
 
   /**
@@ -247,7 +259,6 @@ export class OAuthHeaderProvider extends HeaderProvider {
    * Call this before using getHeaders() to ensure token is available.
    */
   async refreshToken(): Promise<void> {
-    this._currentToken = null; // Force refresh
-    await this._refreshTokenIfNeeded();
+    await this._refreshTokenIfNeeded(true);
   }
 }

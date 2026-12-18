@@ -4,10 +4,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import timedelta
+from datetime import datetime, timedelta
 import deprecation
 import logging
-from functools import cached_property, wraps
+from functools import wraps
 import os
 from typing import (
     TYPE_CHECKING,
@@ -17,6 +17,7 @@ from typing import (
     Iterable,
     List,
     Optional,
+    Sequence,
     Union,
     Literal,
     overload,
@@ -24,6 +25,7 @@ from typing import (
 import warnings
 
 from lancedb import __version__
+from lancedb.sql import QueryParameters
 from lancedb._blob import BlobFile
 
 from lancedb._lancedb import (
@@ -34,6 +36,7 @@ from lancedb._lancedb import (
     DeleteResult,
     DropColumnsResult,
     FtsToken,
+    FunctionColumnStatus,
     IndexConfig,
     RTEWriteSpec,
     MergeResult,
@@ -47,27 +50,32 @@ from lancedb.index import (
     Bitmap,
     LabelList,
 )
+from lancedb.prewarm import PrewarmDataPlan, PrewarmDataResult
+from lancedb.cleanup import CleanupPlan, CleanupResult
 from lancedb.job import Job
 from lancedb.functions import (
+    FunctionProvenance,
     FunctionApplication,
     FunctionRetryPolicy,
     RefreshColumnResult,
 )
 from lancedb.remote.db import LOOP
-from lancedb.table import IndexConfigType, _maybe_add_fts_error_note
+from lancedb.table import (
+    IndexConfigType,
+    _legacy_create_index_params,
+    _maybe_add_fts_error_note,
+    _normalize_index_names,
+)
 import pyarrow as pa
 
-from lancedb.common import DATA, VEC, VECTOR_COLUMN_NAME
+from lancedb.common import DATA, VECTOR_COLUMN_NAME
 from lancedb._blob import validate_blob_mode
 from lancedb.merge import LanceMergeInsertBuilder
-from lancedb.embeddings import EmbeddingFunctionRegistry
 from lancedb.table import _normalize_progress
 
 from ..query import (
     AnalyzePlanDistributedMetrics,
     DocumentGranularity,
-    FullTextQuery,
-    LanceQueryBuilder,
     LanceTakeQueryBuilder,
 )
 from ..table import (
@@ -75,17 +83,20 @@ from ..table import (
     BlobMode,
     Branches,
     CompactionOptions,
+    CompactionResult,
     IndexStatistics,
     Query,
+    StagedWrite,
     Table,
+    TableDelta,
     Tags,
 )
-from ..types import BaseTokenizerType, ScalarIndexType
-from ..util import infer_vector_column_name
+from ..types import AddMode, BaseTokenizerType, ScalarIndexType
 
 if TYPE_CHECKING:
     import lance
     import polars as pl
+    from .._lancedb import OptimizeStats
 
 
 def _deprecated_keyword(old_name: str, new_name: str):
@@ -261,7 +272,7 @@ class RemoteTable(Table):
         handle._checkout_version = version
         return handle
 
-    @cached_property
+    @property
     def embedding_functions(self) -> Dict[str, EmbeddingFunctionConfig]:
         """
         Get the embedding functions for the table
@@ -272,23 +283,56 @@ class RemoteTable(Table):
             A mapping of the vector column to the embedding function
             or empty dict if not configured.
         """
-        return EmbeddingFunctionRegistry.get_instance().parse_functions(
-            self.schema.metadata
-        )
+        return self._get_embedding_functions()
 
     def list_versions(self):
         """List all versions of the table"""
         return LOOP.run(self._table.list_versions())
 
-    def to_arrow(self, *, blob_mode: BlobMode = "lazy") -> pa.Table:
+    def delta(
+        self,
+        from_version: int | str,
+        to_version: Optional[int | str] = None,
+    ) -> TableDelta:
+        """Compare two versions or tags.
+
+        Streamed version deltas are not supported by LanceDB Enterprise tables;
+        this raises ``NotImplementedError``.
+        """
+        async_delta = LOOP.run(self._table.delta(from_version, to_version))
+        return TableDelta(async_delta._inner)
+
+    def version_transaction(self, version: int) -> Dict[str, Any]:
+        """Read the transaction that produced one version.
+
+        Reading version transactions is not supported by LanceDB Enterprise
+        tables; this raises ``NotImplementedError``.
+        """
+        return LOOP.run(self._table.version_transaction(version))
+
+    def to_arrow(
+        self,
+        *,
+        blob_mode: BlobMode = "lazy",
+        filter: str | Expr | None = None,
+        columns: list[str] | None = None,
+    ) -> pa.Table:
         """to_arrow() is not supported in LanceDB Enterprise."""
         validate_blob_mode(blob_mode)
         raise NotImplementedError(
             "to_arrow() is not supported in LanceDB Enterprise. "
-            "Use table.search().to_arrow() instead."
+            "Use table.search().to_batches() to stream results or "
+            "table.search().to_arrow() to materialize them."
         )
 
-    def to_pandas(self, blob_mode: BlobMode = "lazy", **kwargs):
+    def to_pandas(
+        self,
+        blob_mode: BlobMode = "lazy",
+        *,
+        filter: str | Expr | None = None,
+        columns: list[str] | None = None,
+        **kwargs,
+    ):
         """to_pandas() is not supported in LanceDB Enterprise."""
         validate_blob_mode(blob_mode)
         raise NotImplementedError(
@@ -310,7 +354,20 @@ class RemoteTable(Table):
             "Use table.search().to_polars() instead."
         )
 
-    def checkout(self, version: Union[int, str]):
+    def checkout(self, version: Union[int, str, datetime]):
+        """Check out a version number, tag, or timestamp as a read-only view in place.
+
+        A timestamp selects the highest retained version on this branch whose
+        reported commit time is at or before the cutoff.
+
+        A tag must belong to this handle's current branch. To read a tag on
+        another branch, first obtain that branch's handle with
+        `table.branches.checkout("branch_name")`, then call `checkout(tag)` on
+        that handle. A tag on another branch raises an error without changing
+        the current selection.
+
+        Call `checkout_latest()` to return to the latest version of this branch.
+        """
         result = LOOP.run(self._table.checkout(version))
         self._checkout_version = self.version
         return result
@@ -338,13 +395,10 @@ class RemoteTable(Table):
     ) -> Iterable[FtsToken]:
         """Tokenize a query using the tokenizer configured on an FTS index.
 
-        Model-backed tokenizers such as ``jieba/*`` and ``lindera/*`` are
-        rebuilt in the client process from index metadata. In LanceDB Enterprise,
-        this means the same tokenizer model files must also exist locally
-        (under ``LANCE_LANGUAGE_MODEL_HOME``) and must match the files the
-        server uses. A mismatch cannot be detected: the returned tokens may
-        differ from what the server's index produces. If the model files are
-        missing, an error naming the tokenizer is raised.
+        Tokenization runs on the client. Supported Jieba and Lindera dictionaries
+        are downloaded on first use and reused offline. For an Enterprise index,
+        the client dictionary must match the server's dictionary. To use a
+        preinstalled dictionary, set ``LANCE_LANGUAGE_MODEL_HOME``.
         """
         return LOOP.run(
             self._table.tokenize(query, column=column, index_name=index_name)
@@ -368,6 +422,7 @@ class RemoteTable(Table):
         index_type: ScalarIndexType = "BTREE",
         wait_timeout: Optional[timedelta] = None,
         name: Optional[str] = None,
+        exist_ok: bool = False,
     ):
         """Create a scalar index on a column.
 
@@ -394,6 +449,7 @@ class RemoteTable(Table):
             self._table.create_index(
                 column,
                 replace=replace,
+                exist_ok=exist_ok,
                 config=config,
                 wait_timeout=wait_timeout,
                 name=name,
@@ -432,6 +488,7 @@ class RemoteTable(Table):
         document_granularity: DocumentGranularity = DocumentGranularity.ROW,
         wait_timeout: Optional[timedelta] = None,
         name: Optional[str] = None,
+        exist_ok: bool = False,
     ):
         """Create a full-text search index on a column.
 
@@ -454,7 +511,13 @@ class RemoteTable(Table):
                 "writer_heap_size was only supported by the removed "
                 "Tantivy-based FTS implementation."
             )
-        if not isinstance(field_names, str):
+        if (
+            isinstance(field_names, list)
+            and len(field_names) == 1
+            and isinstance(field_names[0], str)
+        ):
+            field_names = field_names[0]
+        elif not isinstance(field_names, str):
             raise ValueError(
                 "Native FTS indexes can only be created on a single field "
                 "at a time. To search over multiple text fields, create a "
@@ -478,6 +541,7 @@ class RemoteTable(Table):
             }
         else:
             tokenizer_configs = self.infer_tokenizer_configs(tokenizer_name)
+            tokenizer_configs["with_position"] = with_position
             tokenizer_configs["custom_stop_words"] = custom_stop_words
 
         config = FTS(
@@ -491,6 +555,7 @@ class RemoteTable(Table):
                 self._table.create_index(
                     field_names,
                     replace=replace,
+                    exist_ok=exist_ok,
                     config=config,
                     name=name,
                     wait_timeout=wait_timeout,
@@ -515,7 +580,9 @@ class RemoteTable(Table):
         replace: bool = ...,
         wait_timeout: Optional[timedelta] = ...,
         name: Optional[str] = ...,
+        exist_ok: bool = ...,
         train: bool = ...,
+        progress: Optional[Callable[[dict[str, Any]], None]] = ...,
     ) -> None: ...
 
     # Legacy API overload (deprecated)
@@ -540,8 +607,10 @@ class RemoteTable(Table):
         *,
         wait_timeout: Optional[timedelta] = ...,
         name: Optional[str] = ...,
+        exist_ok: bool = ...,
         train: bool = ...,
         target_partition_size: Optional[int] = ...,
+        progress: Optional[Callable[[dict[str, Any]], None]] = ...,
     ) -> None: ...
 
     def create_index(
@@ -571,8 +640,10 @@ class RemoteTable(Table):
         config: Optional[IndexConfigType] = None,
         wait_timeout: Optional[timedelta] = None,
         name: Optional[str] = None,
+        exist_ok: bool = False,
         train: bool = True,
         target_partition_size: Optional[int] = None,
+        progress: Optional[Callable[[dict[str, Any]], None]] = None,
     ):
         """Create an index on a column.
 
@@ -591,7 +662,7 @@ class RemoteTable(Table):
         config : IndexConfigType, optional
             The index configuration object. If provided, uses the new unified API.
             Can be one of: IvfFlat, IvfPq, IvfSq, IvfRq, HnswPq, HnswSq,
-            BTree, Bitmap, LabelList, Fm, FTS.
+            BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree, ScalarPlugin, FTS.
         replace : bool, default True
             Whether to replace an existing index on this column.
         wait_timeout : timedelta, optional
@@ -600,6 +671,9 @@ class RemoteTable(Table):
             Custom name for the index.
         train : bool, default True
             Whether to train the index with existing data.
+        progress : callable, optional
+            For LanceDB Embedded tables. On Enterprise, track a build through
+            ``create_index_async()`` and ``job.wait(progress=...)``.
 
         Examples
         --------
@@ -618,15 +692,21 @@ class RemoteTable(Table):
         ... )
         """
         # Detect whether this is a legacy API call
-        is_legacy = self._is_legacy_create_index_call(
-            metric,
-            config,
-            num_partitions,
-            num_sub_vectors,
-            vector_column_name,
-            accelerator,
-            index_cache_size,
+        legacy_params = _legacy_create_index_params(
+            num_partitions=num_partitions,
+            num_sub_vectors=num_sub_vectors,
+            vector_column_name=vector_column_name,
+            accelerator=accelerator,
+            index_cache_size=index_cache_size,
+            num_bits=num_bits,
+            index_type=index_type,
+            max_iterations=max_iterations,
+            sample_rate=sample_rate,
+            m=m,
+            ef_construction=ef_construction,
+            target_partition_size=target_partition_size,
         )
+        is_legacy = self._is_legacy_create_index_call(metric, config, legacy_params)
 
         if is_legacy:
             warnings.warn(
@@ -641,8 +721,10 @@ class RemoteTable(Table):
                 stacklevel=2,
             )
 
-            # Legacy API: first arg is the distance metric
-            column = vector_column_name
+            # Legacy API: first arg is usually the distance metric
+            column, metric = self._legacy_create_index_column(
+                metric, vector_column_name
+            )
 
             if accelerator is not None:
                 logging.warning(
@@ -674,10 +756,12 @@ class RemoteTable(Table):
             self._table.create_index(
                 column,
                 replace=replace,
+                exist_ok=exist_ok,
                 config=config,
                 wait_timeout=wait_timeout,
                 name=name,
                 train=train,
+                progress=progress,
             )
         )
 
@@ -689,6 +773,7 @@ class RemoteTable(Table):
         replace: Optional[bool] = None,
         wait_timeout: Optional[timedelta] = None,
         name: Optional[str] = None,
+        exist_ok: bool = False,
         train: bool = True,
     ) -> Job:
         """Create an index, returning a handle to the indexing job.
@@ -701,6 +786,7 @@ class RemoteTable(Table):
                 self._table.create_index_async(
                     column,
                     replace=replace,
+                    exist_ok=exist_ok,
                     config=config,
                     wait_timeout=wait_timeout,
                     name=name,
@@ -718,6 +804,7 @@ class RemoteTable(Table):
         progress: Optional[Union[bool, Callable, Any]] = None,
         write_parallelism: Optional[int] = None,
         allow_external_blob_outside_bases: bool = False,
+        retries: Optional[int] = None,
     ) -> AddResult:
         """Add more data to the [Table][lancedb.table.Table].
 
@@ -732,7 +819,7 @@ class RemoteTable(Table):
 
             - pandas.DataFrame
 
-            - pyarrow.Table or pyarrow.RecordBatch
+            - pyarrow.Table, pyarrow.RecordBatch, or pyarrow.RecordBatchReader
         mode: str
             The mode to use when writing the data. Valid values are
             "append" and "overwrite".
@@ -752,6 +839,9 @@ class RemoteTable(Table):
             using too much memory.
         allow_external_blob_outside_bases: bool, default False
             Not supported in LanceDB Enterprise. Setting this raises.
+        retries: int, optional
+            Override the retry budget for this call (0 to 255). Zero disables
+            retries, including multipart parts. Ambiguous commits are never replayed.
 
         Returns
         -------
@@ -769,115 +859,18 @@ class RemoteTable(Table):
                     progress=progress,
                     write_parallelism=write_parallelism,
                     allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+                    retries=retries,
                 )
             )
         finally:
             if owns:
                 progress.close()
 
-    def search(
-        self,
-        query: Union[VEC, str] = None,
-        vector_column_name: Optional[str] = None,
-        query_type="auto",
-        ordering_field_name: Optional[str] = None,
-        fts_columns: Optional[Union[str, List[str]]] = None,
-        fast_search: Optional[bool] = None,
-    ) -> LanceQueryBuilder:
-        """Create a search query to find the nearest neighbors
-        of the given query vector. We currently support
-        [vector search](https://lancedb.com/docs/search/vector-search/)
+    def begin_write(self, mode: AddMode = "append") -> StagedWrite:
+        return StagedWrite(LOOP.run(self._table.begin_write(mode)))
 
-        All query options are defined in
-        [LanceVectorQueryBuilder][lancedb.query.LanceVectorQueryBuilder].
-
-        Examples
-        --------
-        >>> import lancedb
-        >>> db = lancedb.connect("db://...", api_key="...", # doctest: +SKIP
-        ...                      region="...") # doctest: +SKIP
-        >>> data = [
-        ...    {"original_width": 100, "caption": "bar", "vector": [0.1, 2.3, 4.5]},
-        ...    {"original_width": 2000, "caption": "foo",  "vector": [0.5, 3.4, 1.3]},
-        ...    {"original_width": 3000, "caption": "test", "vector": [0.3, 6.2, 2.6]}
-        ... ]
-        >>> table = db.create_table("my_table", data) # doctest: +SKIP
-        >>> query = [0.4, 1.4, 2.4]
-        >>> (table.search(query) # doctest: +SKIP
-        ...     .where("original_width > 1000", prefilter=True) # doctest: +SKIP
-        ...     .select(["caption", "original_width"]) # doctest: +SKIP
-        ...     .limit(2) # doctest: +SKIP
-        ...     .to_pandas()) # doctest: +SKIP
-          caption  original_width           vector  _distance # doctest: +SKIP
-        0     foo            2000  [0.5, 3.4, 1.3]   5.220000 # doctest: +SKIP
-        1    test            3000  [0.3, 6.2, 2.6]  23.089996 # doctest: +SKIP
-
-        Parameters
-        ----------
-        query: list/np.ndarray/str/PIL.Image.Image, default None
-            The targeted vector to search for.
-
-            - *default None*.
-            Acceptable types are: list, np.ndarray, PIL.Image.Image
-
-        vector_column_name: str, optional
-            The name of the vector column to search.
-
-            - If not specified then the vector column is inferred from
-            the table schema
-
-            - If the table has multiple vector columns then the *vector_column_name*
-            needs to be specified. Otherwise, an error is raised.
-
-        query_type: str, default "auto"
-            The type of search: "auto", "vector", "fts", or "hybrid".
-            With "auto", a string query uses the embedding function for the
-            inferred or specified vector column if available, otherwise it uses
-            full-text search.
-
-        fast_search: bool, optional
-            Skip a flat search of unindexed data. This may improve
-            search performance but search results will not include unindexed data.
-
-            - *default None*, which leaves fast search disabled.
-
-        Returns
-        -------
-        LanceQueryBuilder
-            A query builder object representing the query.
-            Once executed, the query returns
-
-            - selected columns
-
-            - the vector
-
-            - and also the "_distance" column which is the distance between the query
-            vector and the returned vector.
-        """
-        if isinstance(query, FullTextQuery):
-            query_type = "fts"
-        elif (
-            query_type == "auto"
-            and isinstance(query, str)
-            and not self.embedding_functions
-        ):
-            query_type = "fts"
-        vector_column_name = infer_vector_column_name(
-            schema=self.schema,
-            query_type=query_type,
-            query=query,
-            vector_column_name=vector_column_name,
-        )
-
-        return LanceQueryBuilder.create(
-            self,
-            query,
-            query_type,
-            vector_column_name=vector_column_name,
-            ordering_field_name=ordering_field_name,
-            fts_columns=fts_columns or [],
-            fast_search=fast_search,
-        )
+    def open_write(self, write_id: str) -> StagedWrite:
+        return StagedWrite(LOOP.run(self._table.open_write(write_id)))
 
     def _execute_query(
         self,
@@ -898,6 +891,14 @@ class RemoteTable(Table):
                 return
 
         return pa.RecordBatchReader.from_batches(async_iter.schema, iter_sync())
+
+    def _execute_arrow(
+        self,
+        query: Query,
+        *,
+        timeout: Optional[timedelta] = None,
+    ) -> pa.Table:
+        return LOOP.run(self._table._execute_arrow(query, timeout=timeout))
 
     def _explain_plan(self, query: Query, verbose: Optional[bool] = False) -> str:
         return LOOP.run(self._table._explain_plan(query, verbose))
@@ -929,9 +930,10 @@ class RemoteTable(Table):
         new_data: DATA,
         on_bad_vectors: str,
         fill_value: float,
+        retries: Optional[int] = None,
     ) -> MergeResult:
         return LOOP.run(
-            self._table._do_merge(merge, new_data, on_bad_vectors, fill_value)
+            self._table._do_merge(merge, new_data, on_bad_vectors, fill_value, retries)
         )
 
     @_deprecated_keyword("predicate", "where")
@@ -1064,7 +1066,8 @@ class RemoteTable(Table):
         cleanup_old_versions() is a no-op in LanceDB Enterprise.
         """
         warnings.warn(
-            "cleanup_old_versions() is a no-op in LanceDB Enterprise.",
+            "cleanup_old_versions() is a no-op in LanceDB Enterprise. "
+            "Use cleanup_async() to submit durable cleanup explicitly.",
             stacklevel=2,
         )
         pass
@@ -1079,6 +1082,26 @@ class RemoteTable(Table):
         )
         pass
 
+    def explain_cleanup(self, *, min_age_seconds: Optional[int] = None) -> CleanupPlan:
+        """Preview cleanup without submitting a job or deleting files."""
+        return LOOP.run(self._table.explain_cleanup(min_age_seconds=min_age_seconds))
+
+    def cleanup_async(
+        self, *, min_age_seconds: Optional[int] = None
+    ) -> Job[CleanupResult]:
+        """Submit cleanup. See
+
+        [Table.cleanup_async][lancedb.table.Table.cleanup_async].
+        """
+        return Job(LOOP.run(self._table.cleanup_async(min_age_seconds=min_age_seconds)))
+
+    def compact_async(
+        self, *, compaction_options: Optional[CompactionOptions] = None
+    ) -> Job[CompactionResult]:
+        return Job(
+            LOOP.run(self._table.compact_async(compaction_options=compaction_options))
+        )
+
     def optimize(
         self,
         *,
@@ -1086,15 +1109,18 @@ class RemoteTable(Table):
         delete_unverified: bool = False,
         retrain: bool = False,
         compaction_options: Optional[CompactionOptions] = None,
-    ):
+    ) -> OptimizeStats:
         """Compact the table's data files via a durable, asynchronous
         Enterprise job. Pruning old versions and index optimization are not
         yet supported remotely, so this call skips them and returns
         successfully with zeroed pruning statistics once the compaction job
-        has been submitted; it does not wait for that job to finish. Passing
-        a non-default ``compaction_options`` raises ``NotImplementedError``
-        before anything is submitted, since there is no way yet to forward
-        those settings to the server.
+        has been submitted; it does not wait for that job to finish. The
+        per-job options ``target_rows_per_fragment``, ``max_source_rows``,
+        ``io_buffer_size``, and ``batch_size`` are supported on compatible
+        servers. Omitted fields inherit table tuning, then deployment/built-in
+        defaults. Other non-default settings raise ``NotImplementedError``
+        before submission. Errors from older servers are propagated without
+        retrying with the settings removed.
         """
         return LOOP.run(
             self._table.optimize(
@@ -1105,7 +1131,30 @@ class RemoteTable(Table):
             )
         )
 
-    def count_rows(self, filter: Optional[str] = None) -> int:
+    def optimize_indices(
+        self,
+        *,
+        num_indices_to_merge: Optional[int] = None,
+        enable_partition_rebalancing: bool = False,
+        index_names: Optional[List[str]] = None,
+        retrain: bool = False,
+        max_rows_per_task: Optional[int] = None,
+        max_rows_per_segment: Optional[int] = None,
+        max_rows_to_consolidate: Optional[int] = None,
+    ) -> None:
+        LOOP.run(
+            self._table.optimize_indices(
+                num_indices_to_merge=num_indices_to_merge,
+                enable_partition_rebalancing=enable_partition_rebalancing,
+                index_names=index_names,
+                retrain=retrain,
+                max_rows_per_task=max_rows_per_task,
+                max_rows_per_segment=max_rows_per_segment,
+                max_rows_to_consolidate=max_rows_to_consolidate,
+            )
+        )
+
+    def count_rows(self, filter: Optional[Union[str, Expr]] = None) -> int:
         return LOOP.run(self._table.count_rows(filter))
 
     def add_columns(
@@ -1124,6 +1173,12 @@ class RemoteTable(Table):
         computed: Dict[str, str] | None = None,
         auto_refresh_enabled: bool | None = None,
         auto_refresh_interval_seconds: int | None = None,
+        total_cpu_millis: Optional[int] = None,
+        total_memory_bytes: Optional[int] = None,
+        total_gpu_count: Optional[int] = None,
+        gpu_class: Optional[str] = None,
+        gpu_count: Optional[int] = None,
+        output_group: bool = False,
     ) -> AddColumnsResult:
         return LOOP.run(
             self._table.add_columns(
@@ -1131,8 +1186,19 @@ class RemoteTable(Table):
                 computed=computed,
                 auto_refresh_enabled=auto_refresh_enabled,
                 auto_refresh_interval_seconds=auto_refresh_interval_seconds,
+                total_cpu_millis=total_cpu_millis,
+                total_memory_bytes=total_memory_bytes,
+                total_gpu_count=total_gpu_count,
+                gpu_class=gpu_class,
+                gpu_count=gpu_count,
+                output_group=output_group,
             )
         )
+
+    def refresh_columns(self, columns: Sequence[str]) -> Job[None]:
+        if isinstance(columns, (str, bytes, bytearray)):
+            raise TypeError("columns must be a sequence of column names")
+        return Job(LOOP.run(self._table.refresh_columns(list(columns))))
 
     def refresh_column(
         self,
@@ -1140,8 +1206,15 @@ class RemoteTable(Table):
         *,
         where: Optional[str] = None,
         batch_size: Optional[int] = None,
+        max_concurrency: Optional[int] = None,
+        publication_interval_rows: Optional[int] = None,
+        total_cpu_millis: Optional[int] = None,
+        total_memory_bytes: Optional[int] = None,
+        supervisor_resources: Optional[Dict[str, int]] = None,
+        planning_workers: Optional[Dict[str, Any]] = None,
         gpu_class: Optional[str] = None,
         gpu_count: Optional[int] = None,
+        total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
@@ -1149,15 +1222,29 @@ class RemoteTable(Table):
         row_timeout_seconds: Optional[float] = None,
         init_timeout_seconds: Optional[float] = None,
         num_workers: Optional[int] = None,
+        max_job_attempts: Optional[int] = None,
         max_executor_processes_per_worker: Optional[int] = None,
+        retry_errors: bool = False,
+        retry_job_id: Optional[str] = None,
+        retry_error_type: Optional[str] = None,
+        include_quarantined: bool = False,
+        function_version: Optional[str] = None,
+        recompute: Optional[Literal["failed", "all", "none"]] = None,
     ):
         return LOOP.run(
             self._table.refresh_column(
                 column,
                 where=where,
                 batch_size=batch_size,
+                max_concurrency=max_concurrency,
+                publication_interval_rows=publication_interval_rows,
+                total_cpu_millis=total_cpu_millis,
+                total_memory_bytes=total_memory_bytes,
+                supervisor_resources=supervisor_resources,
+                planning_workers=planning_workers,
                 gpu_class=gpu_class,
                 gpu_count=gpu_count,
+                total_gpu_count=total_gpu_count,
                 retry_policy=retry_policy,
                 error_policy=error_policy,
                 max_failed_fraction=max_failed_fraction,
@@ -1165,7 +1252,14 @@ class RemoteTable(Table):
                 row_timeout_seconds=row_timeout_seconds,
                 init_timeout_seconds=init_timeout_seconds,
                 num_workers=num_workers,
+                max_job_attempts=max_job_attempts,
                 max_executor_processes_per_worker=max_executor_processes_per_worker,
+                retry_errors=retry_errors,
+                retry_job_id=retry_job_id,
+                retry_error_type=retry_error_type,
+                include_quarantined=include_quarantined,
+                function_version=function_version,
+                recompute=recompute,
             )
         )
 
@@ -1175,8 +1269,15 @@ class RemoteTable(Table):
         *,
         where: Optional[str] = None,
         batch_size: Optional[int] = None,
+        max_concurrency: Optional[int] = None,
+        publication_interval_rows: Optional[int] = None,
+        total_cpu_millis: Optional[int] = None,
+        total_memory_bytes: Optional[int] = None,
+        supervisor_resources: Optional[Dict[str, int]] = None,
+        planning_workers: Optional[Dict[str, Any]] = None,
         gpu_class: Optional[str] = None,
         gpu_count: Optional[int] = None,
+        total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
@@ -1184,7 +1285,14 @@ class RemoteTable(Table):
         row_timeout_seconds: Optional[float] = None,
         init_timeout_seconds: Optional[float] = None,
         num_workers: Optional[int] = None,
+        max_job_attempts: Optional[int] = None,
         max_executor_processes_per_worker: Optional[int] = None,
+        retry_errors: bool = False,
+        retry_job_id: Optional[str] = None,
+        retry_error_type: Optional[str] = None,
+        include_quarantined: bool = False,
+        function_version: Optional[str] = None,
+        recompute: Optional[Literal["failed", "all", "none"]] = None,
     ) -> Job[RefreshColumnResult]:
         return Job(
             LOOP.run(
@@ -1192,8 +1300,15 @@ class RemoteTable(Table):
                     column,
                     where=where,
                     batch_size=batch_size,
+                    max_concurrency=max_concurrency,
+                    publication_interval_rows=publication_interval_rows,
+                    total_cpu_millis=total_cpu_millis,
+                    total_memory_bytes=total_memory_bytes,
+                    supervisor_resources=supervisor_resources,
+                    planning_workers=planning_workers,
                     gpu_class=gpu_class,
                     gpu_count=gpu_count,
+                    total_gpu_count=total_gpu_count,
                     retry_policy=retry_policy,
                     error_policy=error_policy,
                     max_failed_fraction=max_failed_fraction,
@@ -1201,20 +1316,81 @@ class RemoteTable(Table):
                     row_timeout_seconds=row_timeout_seconds,
                     init_timeout_seconds=init_timeout_seconds,
                     num_workers=num_workers,
+                    max_job_attempts=max_job_attempts,
                     max_executor_processes_per_worker=max_executor_processes_per_worker,
+                    retry_errors=retry_errors,
+                    retry_job_id=retry_job_id,
+                    retry_error_type=retry_error_type,
+                    include_quarantined=include_quarantined,
+                    function_version=function_version,
+                    recompute=recompute,
                 )
             )
         )
+
+    def resume_refresh(self, job_id: str) -> Job[RefreshColumnResult]:
+        return Job(LOOP.run(self._table.resume_refresh(job_id)))
 
     def function_errors(
         self,
         job_id: Optional[str] = None,
         column: Optional[str] = None,
         limit: Optional[int] = None,
+        history: bool = False,
+        page_token: Optional[str] = None,
     ):
         return LOOP.run(
-            self._table.function_errors(job_id=job_id, column=column, limit=limit)
+            self._table.function_errors(
+                job_id=job_id,
+                column=column,
+                limit=limit,
+                history=history,
+                page_token=page_token,
+            )
+        ).as_sync(self)
+
+    def quarantine_failed(
+        self,
+        column: str,
+        *,
+        error_type: Optional[str] = None,
+        job_id: Optional[str] = None,
+        after_attempts: Optional[int] = None,
+        quarantined: bool = True,
+    ) -> int:
+        return LOOP.run(
+            self._table.quarantine_failed(
+                column,
+                error_type=error_type,
+                job_id=job_id,
+                after_attempts=after_attempts,
+                quarantined=quarantined,
+            )
         )
+
+    def function_provenance(
+        self,
+        column: str,
+        *,
+        version: Optional[int] = None,
+        row_ids: Optional[Sequence[int]] = None,
+    ) -> FunctionProvenance:
+        return LOOP.run(
+            self._table.function_provenance(column, version=version, row_ids=row_ids)
+        )
+
+    def column_statuses(
+        self, column: Optional[str] = None
+    ) -> list[FunctionColumnStatus]:
+        return LOOP.run(self._table.column_statuses(column=column))
+
+    def column_status(self, column: str) -> FunctionColumnStatus:
+        return LOOP.run(self._table.column_status(column))
+
+    def wait_fresh(
+        self, column: str, timeout: Optional[timedelta] = None
+    ) -> FunctionColumnStatus:
+        return LOOP.run(self._table.wait_fresh(column, timeout))
 
     def alter_columns(
         self, *alterations: Iterable[Dict[str, str]]
@@ -1227,6 +1403,8 @@ class RemoteTable(Table):
         return LOOP.run(self._table.update_field_metadata(*updates))
 
     def drop_columns(self, columns: Iterable[str]) -> DropColumnsResult:
+        if not isinstance(columns, str):
+            columns = list(columns)
         return LOOP.run(self._table.drop_columns(columns))
 
     def set_unenforced_primary_key(self, columns: Union[str, Iterable[str]]) -> None:
@@ -1250,7 +1428,11 @@ class RemoteTable(Table):
         return LOOP.run(self._table.get_table_overrides())
 
     def update_table_overrides(self, **overrides: Any) -> dict[str, Any]:
-        """Merge Enterprise table overrides into the current table overrides."""
+        """Merge Enterprise table overrides using a non-atomic read-modify-write.
+
+        See [the async method][lancedb.AsyncTable.update_table_overrides]
+        for merge behavior and concurrency limitations.
+        """
         return LOOP.run(self._table.update_table_overrides(**overrides))
 
     def reset_table_overrides(self) -> dict[str, Any]:
@@ -1312,7 +1494,14 @@ class RemoteTable(Table):
         """
         return LOOP.run(self._table.prewarm_index(name))
 
-    def prewarm_data(self, columns: Optional[List[str]] = None) -> None:
+    def prewarm_data(
+        self,
+        columns: Optional[List[str]] = None,
+        *,
+        filter: Optional[str] = None,
+        concurrency: Optional[int] = None,
+        parameters: Optional[QueryParameters] = None,
+    ) -> None:
         """Prewarm data for the table.
 
         This is a hint to the database that the given columns will be accessed
@@ -1320,7 +1509,8 @@ class RemoteTable(Table):
         Currently only supported in LanceDB Enterprise.
 
         This call initiates prewarming and returns once the request is accepted.
-        It is idempotent and safe to call from multiple clients concurrently.
+        Uses SQL PREWARM and requires Flight SQL connectivity. To track the
+        durable warming job, use ``prewarm_data_async()``.
 
         This operation has a large upfront cost but can speed up future queries
         that need to fetch the given columns.  Large columns such as embeddings
@@ -1331,12 +1521,69 @@ class RemoteTable(Table):
         ----------
         columns: list of str, optional
             The columns to prewarm. If None, all columns are prewarmed.
+        filter: str, optional
+            A single SQL predicate for conservative metadata pruning.
+        parameters: sequence, mapping, or one-row Arrow batch/table, optional
+            Scalar values for ``$1``/``$name`` placeholders in ``filter``.
+            Values are sent separately from SQL; requires server support.
+        concurrency: int, optional
+            Positive per-executor warming concurrency; omitted uses the server default.
+
+        Examples
+        --------
+        >>> table.prewarm_data(  # doctest: +SKIP
+        ...     ["payload"], filter="quality > 0.7", concurrency=4)
         """
-        return LOOP.run(self._table.prewarm_data(columns))
+        return LOOP.run(
+            self._table.prewarm_data(
+                columns, filter=filter, concurrency=concurrency, parameters=parameters
+            )
+        )
+
+    def explain_prewarm_data(
+        self,
+        columns: Optional[List[str]] = None,
+        *,
+        filter: Optional[str] = None,
+        concurrency: Optional[int] = None,
+        parameters: Optional[QueryParameters] = None,
+    ) -> PrewarmDataPlan:
+        """Preview prewarm without submitting a warming job.
+
+        See [Table.explain_prewarm_data][lancedb.table.Table.explain_prewarm_data]
+        for options, permissions, snapshot semantics, and limitations.
+        """
+        return LOOP.run(
+            self._table.explain_prewarm_data(
+                columns, filter=filter, concurrency=concurrency, parameters=parameters
+            )
+        )
+
+    def prewarm_data_async(
+        self,
+        columns: Optional[List[str]] = None,
+        *,
+        filter: Optional[str] = None,
+        concurrency: Optional[int] = None,
+        parameters: Optional[QueryParameters] = None,
+    ) -> Job[PrewarmDataResult]:
+        return Job(
+            LOOP.run(
+                self._table.prewarm_data_async(
+                    columns,
+                    filter=filter,
+                    concurrency=concurrency,
+                    parameters=parameters,
+                )
+            )
+        )
 
     def wait_for_index(
-        self, index_names: Iterable[str], timeout: timedelta = timedelta(seconds=300)
+        self,
+        index_names: Union[str, Iterable[str]],
+        timeout: timedelta = timedelta(seconds=300),
     ):
+        index_names = _normalize_index_names(index_names)
         return LOOP.run(self._table.wait_for_index(index_names, timeout))
 
     def stats(self):
@@ -1351,9 +1598,15 @@ class RemoteTable(Table):
         return LOOP.run(self._table.uri())
 
     def take_offsets(
-        self, offsets: list[int], *, with_row_id: bool = False
+        self,
+        offsets: list[int],
+        *,
+        with_row_id: bool = False,
+        preserve_order: bool = False,
     ) -> LanceTakeQueryBuilder:
-        builder = LanceTakeQueryBuilder(self._table.take_offsets(offsets))
+        builder = LanceTakeQueryBuilder(
+            self._table.take_offsets(offsets, preserve_order=preserve_order)
+        )
         if with_row_id:
             builder.with_row_id()
         return builder
@@ -1389,13 +1642,31 @@ class RemoteTable(Table):
         self,
         column: str,
         row_ids: Union[list[int], pa.Array, pa.ChunkedArray, pa.Table],
+        *,
+        buffer_size: Optional[int] = None,
     ) -> "list[Optional[BlobFile]]":
-        return LOOP.run(self._table.fetch_blob_files(column, row_ids))
+        return LOOP.run(
+            self._table.fetch_blob_files(column, row_ids, buffer_size=buffer_size)
+        )
+
+    def take_blob_files(
+        self,
+        column: str,
+        offsets: Sequence[int],
+        *,
+        buffer_size: Optional[int] = None,
+    ) -> "list[Optional[BlobFile]]":
+        return LOOP.run(
+            self._table.take_blob_files(column, offsets, buffer_size=buffer_size)
+        )
 
     def open_blob_file(
-        self, descriptor: Union[dict, pa.StructScalar, None]
+        self,
+        descriptor: Union[dict, pa.StructScalar, None],
+        *,
+        buffer_size: Optional[int] = None,
     ) -> Optional[BlobFile]:
-        return LOOP.run(self._table.open_blob_file(descriptor))
+        return LOOP.run(self._table.open_blob_file(descriptor, buffer_size=buffer_size))
 
     def head(self, n=5) -> pa.Table:
         """

@@ -14,7 +14,7 @@ Add the following dependency to your `pom.xml`:
 <dependency>
     <groupId>com.lancedb</groupId>
     <artifactId>lancedb-core</artifactId>
-    <version>0.42.0-beta.7</version>
+    <version>0.43.0-beta.15</version>
 </dependency>
 ```
 
@@ -54,6 +54,19 @@ LanceNamespace namespaceClient = LanceDbNamespaceClientBuilder.newBuilder()
 | `endpoint(String)` | Custom endpoint URL for LanceDB Enterprise deployments | No |
 | `region(String)` | LanceDB Cloud (legacy) region (default: "us-east-1") | No |
 | `config(String, String)` | Additional configuration parameters | No |
+
+The namespace client returned by `build()` retries typed namespace throttling
+(error code 21) on reads and writes. Reads also retry typed service unavailable
+(error code 17, including HTTP 503, connection failures, and timeouts) and
+internal errors whose messages report an unparsed HTTP 429. All other errors
+return after the first attempt. In particular, the message alone cannot establish
+whether the server applied a write.
+
+A call can make up to four attempts, with base waits of 250 ms, 500 ms, and
+1000 ms plus up to 250 ms of jitter per wait. JNI passes the exception message
+without `Retry-After`, so namespace calls use these delays. Credential refresh
+and namespace commits through the native `Dataset.open` handle bypass this
+policy. The separate RTE client keeps its own 429/503 retry budget.
 
 ### Opening a Table with Vended Credentials
 
@@ -594,62 +607,27 @@ for (IndexContent index : response.getIndexes()) {
 
 ## Reading Query Results
 
-Query results are returned as bytes in Apache Arrow IPC file format. Put the byte-channel
-adapter behind a small helper so query code can work with `ArrowFileReader` directly:
+LanceDB Enterprise returns query results as bytes in Apache Arrow IPC format. Use `ArrowIpc` to
+read batches from the returned `byte[]`:
 
 ```java
-import org.apache.arrow.vector.ipc.ArrowFileReader;
-import org.apache.arrow.vector.VectorSchemaRoot;
+import com.lancedb.ArrowIpc;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.VarCharVector;
+import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.ipc.ArrowReader;
 
-import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.channels.SeekableByteChannel;
-
-final class ArrowIpc {
-    static ArrowFileReader openFileReader(byte[] data, BufferAllocator allocator) throws IOException {
-        return new ArrowFileReader(new ByteArraySeekableByteChannel(data), allocator);
-    }
-
-    private static final class ByteArraySeekableByteChannel implements SeekableByteChannel {
-        private final byte[] data;
-        private long position = 0;
-        private boolean isOpen = true;
-
-        private ByteArraySeekableByteChannel(byte[] data) {
-            this.data = data;
-        }
-
-        @Override
-        public int read(ByteBuffer dst) {
-            int remaining = dst.remaining();
-            int available = (int) (data.length - position);
-            if (available <= 0) return -1;
-            int toRead = Math.min(remaining, available);
-            dst.put(data, (int) position, toRead);
-            position += toRead;
-            return toRead;
-        }
-
-        @Override public long position() { return position; }
-        @Override public SeekableByteChannel position(long newPosition) { position = newPosition; return this; }
-        @Override public long size() { return data.length; }
-        @Override public boolean isOpen() { return isOpen; }
-        @Override public void close() { isOpen = false; }
-        @Override public int write(ByteBuffer src) { throw new UnsupportedOperationException(); }
-        @Override public SeekableByteChannel truncate(long size) { throw new UnsupportedOperationException(); }
-    }
-}
+import java.nio.charset.StandardCharsets;
 
 // Read query results
-byte[] queryResult = namespaceClient.queryTable(query);
+byte[] queryResult = namespaceClient.queryTable(query).getData();
 
 try (BufferAllocator allocator = new RootAllocator();
-     ArrowFileReader reader = ArrowIpc.openFileReader(queryResult, allocator)) {
+     ArrowReader reader = ArrowIpc.openReader(queryResult, allocator)) {
 
-    for (int i = 0; i < reader.getRecordBlocks().size(); i++) {
-        reader.loadRecordBatch(reader.getRecordBlocks().get(i));
+    while (reader.loadNextBatch()) {
         VectorSchemaRoot root = reader.getVectorSchemaRoot();
 
         // Access data
@@ -658,9 +636,14 @@ try (BufferAllocator allocator = new RootAllocator();
 
         for (int row = 0; row < root.getRowCount(); row++) {
             int id = idVector.get(row);
-            String name = new String(nameVector.get(row));
+            String name = new String(nameVector.get(row), StandardCharsets.UTF_8);
             System.out.println("Row " + row + ": id=" + id + ", name=" + name);
         }
     }
 }
 ```
+
+If you need random-access record block metadata (such as `getRecordBlocks()`, or `getMetaData()`
+after calling `getVectorSchemaRoot()` or `getRecordBlocks()`), use
+`ArrowIpc.openFileReader(queryResult, allocator)` for Arrow IPC file payloads, or
+`ArrowIpc.openStreamReader(queryResult, allocator)` for Arrow IPC stream payloads.

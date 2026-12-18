@@ -4,10 +4,49 @@
 """Unit tests for WatsonxEmbeddings — no live API calls required."""
 
 import pytest
+import numpy as np
+import pyarrow as pa
 from unittest.mock import MagicMock, patch
 
 from lancedb.embeddings import get_registry
 from lancedb.embeddings.watsonx import CURRENT_MODELS, MODELS_DIMS, WatsonxEmbeddings
+
+
+@pytest.mark.parametrize(
+    "texts",
+    [
+        [],
+        np.array([], dtype=str),
+        pa.array([], type=pa.string()),
+        pa.chunked_array([pa.array([], type=pa.string())]),
+    ],
+)
+def test_empty_embedding_input_does_not_load_client(texts):
+    func = WatsonxEmbeddings.create()
+    with patch(
+        "lancedb.embeddings.watsonx.attempt_import_or_raise",
+        autospec=True,
+        side_effect=AssertionError("An empty batch must not load the watsonx SDK"),
+    ) as import_sdk:
+        assert func.compute_source_embeddings(texts) == []
+    import_sdk.assert_not_called()
+
+
+def test_empty_batch_between_nonempty_requests(monkeypatch):
+    func, foundation = _make_func(
+        monkeypatch,
+        env={"WATSONX_API_KEY": "key", "WATSONX_PROJECT_ID": "proj"},
+    )
+    embed = foundation.Embeddings.return_value.embed_documents
+    embed.side_effect = [[[1.0, 2.0]], [[3.0, 4.0]]]
+
+    assert func.compute_source_embeddings(["first"]) == [[1.0, 2.0]]
+    assert func.compute_source_embeddings([]) == []
+    assert func.compute_source_embeddings(["last"]) == [[3.0, 4.0]]
+    assert [call.kwargs["texts"] for call in embed.call_args_list] == [
+        ["first"],
+        ["last"],
+    ]
 
 
 # ---------------------------------------------------------------------------

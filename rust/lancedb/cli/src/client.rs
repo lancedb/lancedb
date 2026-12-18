@@ -20,7 +20,7 @@ use rustyline::hint::Hinter;
 use rustyline::validate::Validator;
 use rustyline::{Editor, Helper};
 use sqlparser::dialect::{Dialect, GenericDialect};
-use sqlparser::tokenizer::{Location, Token, Tokenizer};
+use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -70,6 +70,8 @@ enum MetaCommandResult {
     Handled,
     /// Replace the current input line with new content (for \e)
     ReplaceInput(String),
+    /// Stop reading input (for \q)
+    Quit,
 }
 
 /// The main client structure using the new architecture
@@ -90,6 +92,10 @@ pub struct LanceDBClient<S: SqlQueryExecutor> {
     /// recurse, and one-shot commands like `\c`/`\e`/`\q`.
     last_command: Option<String>,
     profile_name: String,
+    /// How long a server may take to send its first reply.
+    connect_timeout: Duration,
+    /// The REST URL, for error messages.
+    rest_url: String,
 }
 
 #[derive(Clone)]
@@ -272,32 +278,157 @@ async fn connect_sql_endpoint<S: SqlQueryExecutor + ?Sized>(
     Ok((url, err))
 }
 
-fn connection_failure_message(endpoint: &str, protocol: &str, error: &anyhow::Error) -> String {
-    // Include the source chain: transport errors often hide the useful cause
-    // (connection refused, DNS, TLS, etc.) behind a generic outer message.
-    format!("lancedb: connection failed: {endpoint} ({protocol}): {error:#}")
+/// The connection check got no reply within the connect timeout. That covers
+/// a TCP connect that never completes as well as a server that accepts the
+/// connection and stays silent, so the message does not say which.
+#[derive(Debug)]
+pub(crate) struct ConnectCheckTimeout {
+    pub timeout: Duration,
 }
 
-/// HTTP failures are fatal; SQL-only failures allow metadata commands.
-fn report_connection_failures(
-    sql: Option<(&str, &anyhow::Error)>,
-    http: Option<(&str, &anyhow::Error)>,
-) {
-    for (protocol, failure) in [("sql", sql), ("http", http)] {
-        if let Some((endpoint, error)) = failure {
-            eprintln!("{}", connection_failure_message(endpoint, protocol, error));
+impl std::fmt::Display for ConnectCheckTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "connection check timed out after {}s; \
+             pass --connect-timeout <SECONDS> or set connect_timeout in the profile to wait longer",
+            self.timeout.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for ConnectCheckTimeout {}
+
+/// Wait up to `timeout` for the REST server's reply to a one-row table
+/// listing. Any reply, including an error status, shows the server is alive;
+/// the error is returned for the caller to report. Only silence is a timeout.
+async fn check_rest_reply(
+    connection: &lancedb::Connection,
+    timeout: Duration,
+) -> Result<std::result::Result<(), lancedb::Error>> {
+    let mut listing = connection.list_tables(&[], ListingOptions::default().page_limit(1));
+    match tokio::time::timeout(timeout, listing.next_page()).await {
+        Ok(result) => Ok(result.map(|_| ())),
+        Err(_) => Err(ConnectCheckTimeout { timeout }.into()),
+    }
+}
+
+fn connection_failure_message(endpoint: &str, protocol: &str, error: &anyhow::Error) -> String {
+    let what = match refusal(error) {
+        Some(Refusal::Authentication) => "authentication failed",
+        Some(Refusal::Permission) => "permission denied",
+        None => "connection failed",
+    };
+    // Include the source chain: transport errors often hide the useful cause
+    // (connection refused, DNS, TLS, etc.) behind a generic outer message.
+    format!(
+        "lancedb: {what}: {endpoint} ({protocol}): {}",
+        error_chain_text(error)
+    )
+}
+
+/// The messages in an error's chain, joined with `: `. A cause whose text an
+/// earlier message already contains is left out: SDK errors often repeat
+/// their source, which printed the server's message twice.
+fn error_chain_text(error: &anyhow::Error) -> String {
+    let mut text = String::new();
+    for cause in error.chain() {
+        let part = cause.to_string();
+        if part.is_empty() || text.contains(&part) {
+            continue;
+        }
+        if !text.is_empty() {
+            text.push_str(": ");
+        }
+        text.push_str(&part);
+    }
+    collapse_repeated_segments(&text)
+}
+
+/// `a: b: b` as `a: b`. Transport errors sometimes repeat their cause
+/// inside one message, where the chain can't tell the copies apart.
+fn collapse_repeated_segments(text: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in text.split(": ") {
+        if segments.last() != Some(&segment) {
+            segments.push(segment);
         }
     }
+    segments.join(": ")
+}
 
-    if sql.is_none() && http.is_none() {
-        return;
+/// A server's refusal of the request, as opposed to a failure to reach it.
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    /// 401 or gRPC `UNAUTHENTICATED`: the credential was missing, wrong or expired.
+    Authentication,
+    /// 403 or gRPC `PERMISSION_DENIED`: the credential is valid but lacks a grant.
+    Permission,
+}
+
+/// gRPC status codes, fixed by the gRPC specification.
+const GRPC_PERMISSION_DENIED: i32 = 7;
+const GRPC_UNAUTHENTICATED: i32 = 16;
+
+fn refusal(error: &anyhow::Error) -> Option<Refusal> {
+    error.chain().find_map(|cause| {
+        let error = cause.downcast_ref::<lancedb::Error>()?;
+        if let lancedb::Error::Sql { grpc_code, .. } = error {
+            if *grpc_code == GRPC_UNAUTHENTICATED {
+                return Some(Refusal::Authentication);
+            }
+            if *grpc_code == GRPC_PERMISSION_DENIED {
+                return Some(Refusal::Permission);
+            }
+        }
+        match error.status_code()?.as_u16() {
+            401 => Some(Refusal::Authentication),
+            403 => Some(Refusal::Permission),
+            _ => None,
+        }
+    })
+}
+
+/// A likely cause for a Flight SQL transport error that names neither the
+/// URL nor the problem.
+fn sql_protocol_hint(text: &str, conn: &ResolvedConnection) -> Option<String> {
+    let url = &conn.sql_server_url;
+    let cause = if text.contains("InvalidContentType") || text.contains("corrupt message") {
+        format!(
+            "lancedb: {url} did not answer TLS; if the server serves plaintext, \
+             use grpc:// or http://, or leave out the scheme"
+        )
+    } else if text.contains("invalid compression flag")
+        || text.contains("h2 protocol error")
+        || text.contains("http2 error")
+    {
+        format!(
+            "lancedb: {url} did not answer Flight SQL; it may be the REST port. \
+             Flight SQL listens on port {DEFAULT_SQL_PORT} and REST on {DEFAULT_HTTP_PORT} by default"
+        )
+    } else {
+        return None;
+    };
+    Some(format!("{cause}\n{}", conn.url_source_hint("sql")))
+}
+
+/// `error` reworded for the user: a refused credential says so and names
+/// where the credential came from, a permission denial says so, and a
+/// Flight SQL transport error gets its likely cause. Other errors are
+/// returned unchanged.
+pub(crate) fn explain_error(error: anyhow::Error, conn: &ResolvedConnection) -> anyhow::Error {
+    let text = error_chain_text(&error);
+    match refusal(&error) {
+        Some(Refusal::Authentication) => anyhow!(
+            "authentication failed: {text}\nlancedb: the server rejected {}",
+            conn.credential_source
+        ),
+        Some(Refusal::Permission) => anyhow!("permission denied: {text}"),
+        None => match sql_protocol_hint(&text, conn) {
+            Some(hint) => anyhow!("{text}\n{hint}"),
+            None => error,
+        },
     }
-
-    if http.is_some() {
-        std::process::exit(1);
-    }
-
-    eprintln!("lancedb: SQL queries will not work, but metadata commands are available");
 }
 
 // Helper function to run async operations with Ctrl+C cancellation
@@ -742,6 +873,10 @@ where
             last_query: None,
             last_command: None,
             profile_name,
+            connect_timeout: Duration::from_secs(
+                crate::server_config::DEFAULT_CONNECT_TIMEOUT_SECS,
+            ),
+            rest_url: String::new(),
         })
     }
 
@@ -764,17 +899,18 @@ where
         // Build the database URI
         let db_name = self.current_database.as_deref().unwrap_or("test");
 
-        // Try both connections and report failures together
         let (flight_server, sql_err) =
             connect_sql_endpoint(&mut self.sql_executor, sql_addr, db_name).await?;
 
         let db_uri = format!("db://{}", db_name);
 
-        // lancedb::connect() is lazy, so we create the connection then probe it
-        // with a table_names call to verify the HTTP endpoint is reachable.
+        // Metadata commands use this lazy HTTP connection when invoked.
         let mut builder = lancedb::connect(&db_uri)
             .region("self-hosted")
             .host_override(&lancedb_uri);
+        if let Some(account) = &conn.azure_storage_account_name {
+            builder = builder.storage_option("azure_storage_account_name", account);
+        }
         if let Authentication::ApiKey(api_key) = &self.authentication {
             builder = builder.api_key(api_key);
         } else {
@@ -790,29 +926,51 @@ where
             .await
             .map_err(|e| anyhow!("Failed to connect to LanceDB: {}", e))?;
 
-        let http_err = connection
-            .list_tables(&[], ListingOptions::default().page_limit(1))
-            .next_page()
-            .await
-            .err()
-            .map(anyhow::Error::from);
+        if let Some(error) = &sql_err {
+            let message = match sql_protocol_hint(&error_chain_text(error), conn) {
+                Some(hint) => format!(
+                    "{}\n{hint}",
+                    connection_failure_message(&flight_server, "sql", error)
+                ),
+                None => format!(
+                    "{}\n{}",
+                    connection_failure_message(&flight_server, "sql", error),
+                    conn.url_source_hint("sql")
+                ),
+            };
+            let message = match refusal(error) {
+                Some(Refusal::Authentication) => format!(
+                    "{message}\nlancedb: the server rejected {}",
+                    conn.credential_source
+                ),
+                _ => message,
+            };
+            // With SQL down, verify that the CLI can still serve metadata commands.
+            check_rest_reply(&connection, conn.connect_timeout)
+                .await
+                .and_then(|reply| reply.map_err(Into::into))
+                .map_err(|error| {
+                    anyhow!(
+                        "{message}\n{}\n{}",
+                        connection_failure_message(&lancedb_uri, "http", &error),
+                        conn.url_source_hint("http")
+                    )
+                })?;
+            eprintln!("{message}\nlancedb: SQL queries will not work, but metadata commands are available");
+        }
 
-        report_connection_failures(
-            sql_err.as_ref().map(|err| (flight_server.as_str(), err)),
-            http_err.as_ref().map(|err| (lancedb_uri.as_str(), err)),
-        );
-
+        self.rest_url = lancedb_uri;
+        self.connect_timeout = conn.connect_timeout;
         self.connection = Some(Arc::new(connection));
         self.sql_connected = sql_err.is_none();
         self.connection_info = Some(conn.clone());
 
-        // Only print connection message in interactive mode and when requested
-        if self.interactive_mode && show_message {
-            println!("Connected to SQL: {}, HTTP: {}", sql_addr, http_addr);
+        if self.interactive_mode {
+            if show_message && self.sql_connected {
+                println!("Connected to SQL: {sql_addr}");
+            }
+            self.update_completions().await;
         }
-
-        // Update table name completions
-        self.update_completions().await;
 
         Ok(())
     }
@@ -833,8 +991,30 @@ where
         Ok(all_tables)
     }
 
+    /// The REST connection, once the server has answered a cheap request
+    /// within the connect timeout. Checking before every metadata command also
+    /// catches a server that goes silent partway through a session. The
+    /// command's own requests use the SDK's timeouts, so a slow metadata
+    /// command is not cut short.
+    async fn rest_connection(&self) -> Result<Arc<lancedb::Connection>> {
+        let connection = self
+            .connection
+            .clone()
+            .ok_or_else(|| anyhow!("Not connected to LanceDB"))?;
+        // An error reply still shows the server is alive; the command itself
+        // reports it.
+        if let Err(error) = check_rest_reply(&connection, self.connect_timeout).await {
+            return Err(anyhow!(
+                "{}",
+                connection_failure_message(&self.rest_url, "http", &error)
+            ));
+        }
+        Ok(connection)
+    }
+
     async fn update_completions(&mut self) {
-        if let Some(connection) = &self.connection {
+        if let Ok(connection) = self.rest_connection().await {
+            let connection = connection.as_ref();
             if let Ok(table_names) = Self::table_names(connection).await {
                 if let Some(helper) = self.editor.helper_mut() {
                     helper.update_table_names(table_names.clone());
@@ -889,7 +1069,7 @@ where
                     if !in_multiline && trimmed.starts_with('\\') {
                         match run_with_cancellation(self.handle_metacommand(trimmed)).await {
                             Err(e) => {
-                                eprintln!("ERROR: {}", e);
+                                eprintln!("ERROR: {}", self.explain(e));
                                 continue;
                             }
                             Ok(None) => {
@@ -912,6 +1092,10 @@ where
                                         line = new_input;
                                         self.display_query_lines(&line);
                                         // Fall through to process the new input
+                                    }
+                                    MetaCommandResult::Quit => {
+                                        self.editor.add_history_entry(&line)?;
+                                        break;
                                     }
                                 }
                             }
@@ -950,7 +1134,7 @@ where
                             Ok(Some(())) => {}
                             Ok(None) => {}
                             Err(e) => {
-                                eprintln!("ERROR: {}", e);
+                                eprintln!("ERROR: {}", self.explain(e));
                             }
                         }
 
@@ -1058,6 +1242,28 @@ where
         Ok(())
     }
 
+    /// Run a script's statements in order. `\\q` stops the script.
+    async fn run_script_commands(&mut self, commands: Vec<&str>) -> Result<()> {
+        for command in commands {
+            if command.starts_with('\\') {
+                if let MetaCommandResult::Quit = self.handle_metacommand(command).await? {
+                    break;
+                }
+            } else {
+                self.execute_query(command).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// An error as the shell reports it, through [`explain_error`].
+    fn explain(&self, error: anyhow::Error) -> anyhow::Error {
+        match &self.connection_info {
+            Some(conn) => explain_error(error, conn),
+            None => error,
+        }
+    }
+
     async fn handle_metacommand(&mut self, command: &str) -> Result<MetaCommandResult> {
         let parts: Vec<&str> = command.split_whitespace().collect();
         if parts.is_empty() {
@@ -1161,9 +1367,13 @@ where
                                 println!("You are now connected to database \"{}\".", new_db);
                             }
                             Err(e) => {
-                                eprintln!("connection to database \"{}\" failed: {}", new_db, e);
                                 // Restore the previous database on failure
                                 self.current_database = old_db;
+                                let message = format!("connection to database \"{new_db}\" failed");
+                                if !self.interactive_mode {
+                                    return Err(e.context(message));
+                                }
+                                eprintln!("{message}: {e}");
                             }
                         }
                     } else {
@@ -1186,9 +1396,7 @@ where
                     }
                 }
             }
-            "\\q" | "\\quit" => {
-                println!("Use Ctrl+D to exit");
-            }
+            "\\q" | "\\quit" => return Ok(MetaCommandResult::Quit),
             _ => {
                 eprintln!("Invalid command \\{}. Try \\? for help.", &cmd[1..]);
             }
@@ -1224,7 +1432,7 @@ where
                 Box::pin(self.execute_query(&command)).await
             };
             if let Err(e) = result {
-                eprintln!("ERROR: {}", e);
+                eprintln!("ERROR: {}", self.explain(e));
             }
             let _ = io::stdout().flush();
 
@@ -1268,10 +1476,8 @@ where
     }
 
     async fn list_tables(&mut self, detailed: bool) -> Result<()> {
-        let connection = self
-            .connection
-            .as_ref()
-            .ok_or_else(|| anyhow!("Not connected to LanceDB"))?;
+        let connection = self.rest_connection().await?;
+        let connection = connection.as_ref();
 
         let tables = Self::table_names(connection).await?;
 
@@ -1344,10 +1550,8 @@ where
     }
 
     async fn describe_table(&mut self, table_name: &str) -> Result<()> {
-        let connection = self
-            .connection
-            .as_ref()
-            .ok_or_else(|| anyhow!("Not connected to LanceDB"))?;
+        let connection = self.rest_connection().await?;
+        let connection = connection.as_ref();
 
         let table = connection
             .open_table(table_name)
@@ -1408,11 +1612,25 @@ where
         Ok(())
     }
 
+    fn index_listing_result<T>(
+        &self,
+        result: lancedb::Result<T>,
+        subject: &str,
+    ) -> Result<Option<T>> {
+        match result {
+            Err(error)
+                if !self.interactive_mode
+                    && error.status_code() == Some(http::StatusCode::FORBIDDEN) =>
+            {
+                Err(anyhow::Error::new(error).context(format!("{subject} failed")))
+            }
+            result => Ok(or_warn(result, subject)),
+        }
+    }
+
     async fn list_all_indexes(&mut self, detailed: bool) -> Result<()> {
-        let connection = self
-            .connection
-            .as_ref()
-            .ok_or_else(|| anyhow!("Not connected to LanceDB"))?;
+        let connection = self.rest_connection().await?;
+        let connection = connection.as_ref();
 
         let tables = Self::table_names(connection).await?;
 
@@ -1424,16 +1642,18 @@ where
             // A failure here drops the table from the listing entirely, so it
             // has to be reported: an incomplete index list is indistinguishable
             // from a table that genuinely has no indexes.
-            let Some(table) = or_warn(
+            let Some(table) = self.index_listing_result(
                 connection.open_table(&table_name).execute().await,
                 &format!("opening table '{table_name}'"),
-            ) else {
+            )?
+            else {
                 continue;
             };
-            let Some(indices) = or_warn(
+            let Some(indices) = self.index_listing_result(
                 table.list_indices().await,
                 &format!("listing indexes for table '{table_name}'"),
-            ) else {
+            )?
+            else {
                 continue;
             };
             let infos: Vec<IndexInfo> = indices
@@ -1456,19 +1676,20 @@ where
                     // `Ok(None)` is an index that legitimately has no stats;
                     // only `Err` is a failed request. Collapsing the two is what
                     // makes a failure read as an index without statistics.
-                    let stats = or_warn(
-                        table.index_stats(&index.name).await,
-                        &format!(
-                            "reading stats for index '{}' on table '{}'",
-                            index.name, table_name
-                        ),
-                    )
-                    .flatten()
-                    .map(|s| IndexStats {
-                        num_indexed_rows: s.num_indexed_rows as u64,
-                        num_unindexed_rows: s.num_unindexed_rows as u64,
-                        distance_type: s.distance_type.map(|dt| dt.to_string()),
-                    });
+                    let stats = self
+                        .index_listing_result(
+                            table.index_stats(&index.name).await,
+                            &format!(
+                                "reading stats for index '{}' on table '{}'",
+                                index.name, table_name
+                            ),
+                        )?
+                        .flatten()
+                        .map(|s| IndexStats {
+                            num_indexed_rows: s.num_indexed_rows as u64,
+                            num_unindexed_rows: s.num_unindexed_rows as u64,
+                            distance_type: s.distance_type.map(|dt| dt.to_string()),
+                        });
                     indices_with_stats.push((index, stats));
                 }
             }
@@ -1488,10 +1709,8 @@ where
     }
 
     async fn describe_index(&mut self, index_name: &str, detailed: bool) -> Result<()> {
-        let connection = self
-            .connection
-            .as_ref()
-            .ok_or_else(|| anyhow!("Not connected to LanceDB"))?;
+        let connection = self.rest_connection().await?;
+        let connection = connection.as_ref();
 
         // Support qualified table.index_name syntax
         if let Some((table_name, idx_name)) = index_name.split_once('.') {
@@ -1570,24 +1789,33 @@ where
     }
 }
 
-// Compatibility functions for tests that use writer
+/// The interactive shell with table output.
+#[deprecated(note = "use run_client_with_format, which takes the output format")]
 pub async fn run_client_with_writer(
     conn: &ResolvedConnection,
+    writer: Option<Box<dyn std::io::Write + Send + 'static>>,
+) -> anyhow::Result<()> {
+    run_client_with_format(conn, "table".to_string(), writer).await
+}
+
+/// The interactive shell, printing results in `format`.
+pub async fn run_client_with_format(
+    conn: &ResolvedConnection,
+    format: String,
     writer: Option<Box<dyn std::io::Write + Send + 'static>>,
 ) -> anyhow::Result<()> {
     // If writer is provided, we need different behavior for tests
     // For now, just ignore the writer and use the new implementation
     let _ = writer;
+    let output_format = format.parse::<OutputFormat>()?;
 
     // Create concrete implementations
-    let sql_executor =
-        SdkSqlExecutor::new_with_authentication(String::new(), conn.authentication.clone())
-            .with_tls(conn.tls.clone());
+    let sql_executor = SdkSqlExecutor::from_connection(conn);
 
     let mut client = LanceDBClient::new(
         Some(conn.database.clone()),
         true,
-        OutputFormat::Table,
+        output_format,
         conn.authentication.clone(),
         conn.profile_name.clone(),
         sql_executor,
@@ -1613,9 +1841,7 @@ pub async fn run_client_command_with_writer(
     let output_format = format.parse::<OutputFormat>()?;
 
     // Create concrete implementations
-    let sql_executor =
-        SdkSqlExecutor::new_with_authentication(String::new(), conn.authentication.clone())
-            .with_tls(conn.tls.clone());
+    let sql_executor = SdkSqlExecutor::from_connection(conn);
     let mut client = LanceDBClient::new(
         Some(conn.database.clone()),
         false,
@@ -1681,6 +1907,12 @@ impl Dialect for ScriptDialect {
 
 /// Split only on SQL delimiter tokens, retaining the original spelling of each
 /// statement. Tokenize the whole script before executing any of its statements.
+///
+/// A backslash command (`\dt`, `\d table`) that starts where a statement could
+/// start ends at the end of its line or at a `;` on that line, as in the
+/// interactive shell and in psql scripts. Otherwise `\dt` and the SQL on the
+/// next line would be one command, and the metacommand would take the SQL as
+/// its arguments.
 fn split_sql_script(script: &str) -> Result<Vec<&str>> {
     let tokens = Tokenizer::new(&ScriptDialect::default(), script)
         .tokenize_with_location()
@@ -1702,8 +1934,50 @@ fn split_sql_script(script: &str) -> Result<Vec<&str>> {
     let mut commands = Vec::new();
     let mut start = 0;
     let mut has_statement = false;
+    // The byte offset and line of the backslash command being read, if any.
+    let mut metacommand: Option<(usize, u64)> = None;
     for token in tokens {
+        if let Some((meta_start, line)) = metacommand {
+            if token.span.start.line == line {
+                // A block comment or string that starts on the command's line
+                // and continues past it would put the rest of its text back in
+                // play as SQL, so reject the whole script before running any
+                // of it. Newlines and `--` comments end on the next line too.
+                let ends_on_the_line = matches!(
+                    token.token,
+                    Token::Whitespace(Whitespace::Newline | Whitespace::SingleLineComment { .. })
+                ) || token.span.end.line == line;
+                if !ends_on_the_line {
+                    anyhow::bail!(
+                        "A comment or string that starts on the backslash command on line \
+                         {line} must end on that line"
+                    );
+                }
+                if token.token == Token::SemiColon {
+                    let (_, end) = offsets
+                        .find(|(location, _)| *location == token.span.start)
+                        .context("SQL delimiter location is outside the script")?;
+                    commands.push(script[meta_start..end].trim());
+                    start = end + 1;
+                    metacommand = None;
+                }
+                continue;
+            }
+            // The first token on a later line ends the command at its newline.
+            let line_end = script[meta_start..]
+                .find('\n')
+                .map_or(script.len(), |newline| meta_start + newline);
+            commands.push(script[meta_start..line_end].trim());
+            start = (line_end + 1).min(script.len());
+            metacommand = None;
+        }
         match token.token {
+            Token::Backslash if !has_statement => {
+                let (_, offset) = offsets
+                    .find(|(location, _)| *location == token.span.start)
+                    .context("SQL metacommand location is outside the script")?;
+                metacommand = Some((offset, token.span.start.line));
+            }
             Token::SemiColon => {
                 let (_, end) = offsets
                     .find(|(location, _)| *location == token.span.start)
@@ -1718,7 +1992,9 @@ fn split_sql_script(script: &str) -> Result<Vec<&str>> {
             _ => has_statement = true,
         }
     }
-    if has_statement {
+    if let Some((meta_start, _)) = metacommand {
+        commands.push(script[meta_start..].trim());
+    } else if has_statement {
         commands.push(script[start..].trim());
     }
     Ok(commands)
@@ -1736,9 +2012,7 @@ pub async fn run_client_script_with_writer(
     let output_format = format.parse::<OutputFormat>()?;
 
     // Create concrete implementations
-    let sql_executor =
-        SdkSqlExecutor::new_with_authentication(String::new(), conn.authentication.clone())
-            .with_tls(conn.tls.clone());
+    let sql_executor = SdkSqlExecutor::from_connection(conn);
     let mut client = LanceDBClient::new(
         Some(conn.database.clone()),
         false,
@@ -1753,23 +2027,59 @@ pub async fn run_client_script_with_writer(
         client.connect(conn).await?;
     }
 
-    for command in commands {
-        if command.starts_with('\\') {
-            client.handle_metacommand(command).await?;
-        } else {
-            client.execute_query(command).await?;
-        }
-    }
-
-    Ok(())
+    client.run_script_commands(commands).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         connect_sql_endpoint, copyable_columns, is_show_jobs, prepare_show_jobs_result,
-        MAX_DISPLAYED_JOB_ROWS,
+        split_sql_script, MAX_DISPLAYED_JOB_ROWS,
     };
+
+    #[test]
+    fn script_backslash_commands_end_at_their_line_or_semicolon() {
+        for (script, expected) in [
+            ("\\dt\nSELECT 1", vec!["\\dt", "SELECT 1"]),
+            (
+                "\\d people\nSELECT 1;\n\\di\n",
+                vec!["\\d people", "SELECT 1", "\\di"],
+            ),
+            ("\\dt; SELECT 1;", vec!["\\dt", "SELECT 1"]),
+            (
+                "SELECT 1; \\dt\nSELECT 2",
+                vec!["SELECT 1", "\\dt", "SELECT 2"],
+            ),
+            ("-- list first\n\\dt\n", vec!["\\dt"]),
+            ("\\dt\n\\di", vec!["\\dt", "\\di"]),
+            // Statements without backslash commands split as before.
+            ("SELECT 1;\nSELECT 2", vec!["SELECT 1", "SELECT 2"]),
+            (
+                "SELECT 'a;b';\nSELECT\n  2",
+                vec!["SELECT 'a;b'", "SELECT\n  2"],
+            ),
+            ("SELECT '\\dt'", vec!["SELECT '\\dt'"]),
+            ("\\dt -- note\nSELECT 1", vec!["\\dt -- note", "SELECT 1"]),
+            (
+                "\\dt /* note */\nSELECT 1",
+                vec!["\\dt /* note */", "SELECT 1"],
+            ),
+        ] {
+            assert_eq!(split_sql_script(script).unwrap(), expected, "{script:?}");
+        }
+        // Text inside a comment or string that crosses the command's line must
+        // never be submitted as SQL.
+        for script in [
+            "\\dt /* note\nDROP TABLE people; -- */ SELECT 1;",
+            "\\d 'people\nDROP TABLE people; --'",
+        ] {
+            let error = split_sql_script(script).unwrap_err().to_string();
+            assert!(
+                error.contains("must end on that line"),
+                "{script:?}: {error}"
+            );
+        }
+    }
     use crate::formatter::{row_count, OutputFormat, QueryResult, ResultFormatter};
     use crate::mocks::test_mocks::MockSqlExecutor;
     use crate::sql_executor::SqlResult;
@@ -1806,6 +2116,98 @@ mod tests {
         assert_eq!(tables.unwrap(), ["apple", "zebra"]);
     }
 
+    fn resolved(
+        args: crate::server_config::ConnectionArgs,
+    ) -> crate::server_config::ResolvedConnection {
+        args.resolve_with_config(&crate::server_config::Config::default(), None)
+            .unwrap()
+    }
+
+    fn sql_error(grpc_code: i32, message: &str) -> anyhow::Error {
+        lancedb::Error::Sql {
+            message: message.to_string(),
+            request_id: "r1".to_string(),
+            grpc_code,
+            metadata: Default::default(),
+        }
+        .into()
+    }
+
+    #[test]
+    fn a_refused_credential_names_its_source() {
+        let conn = resolved(crate::server_config::ConnectionArgs {
+            sql_server_url: Some("127.0.0.1:18411".into()),
+            api_key: Some("wrong".into()),
+            ..Default::default()
+        });
+        let message = super::explain_error(
+            sql_error(super::GRPC_UNAUTHENTICATED, "Invalid credentials"),
+            &conn,
+        )
+        .to_string();
+        assert!(message.starts_with("authentication failed: "), "{message}");
+        assert!(
+            message.contains("rejected the API key from --api-key"),
+            "{message}"
+        );
+        assert_eq!(
+            message.matches("Invalid credentials").count(),
+            1,
+            "{message}"
+        );
+
+        let message = super::explain_error(
+            sql_error(
+                super::GRPC_PERMISSION_DENIED,
+                "USAGE on DATABASE lab is required",
+            ),
+            &conn,
+        )
+        .to_string();
+        assert!(message.starts_with("permission denied: "), "{message}");
+        assert!(!message.contains("--api-key"), "{message}");
+
+        let other = super::explain_error(anyhow::anyhow!("table not found"), &conn);
+        assert_eq!(other.to_string(), "table not found");
+    }
+
+    #[test]
+    fn sql_transport_errors_get_a_likely_cause() {
+        let conn = resolved(crate::server_config::ConnectionArgs {
+            sql_server_url: Some("grpcs://127.0.0.1:18411".into()),
+            ..Default::default()
+        });
+        for (error, cause) in [
+            (
+                "transport error: received corrupt message of type InvalidContentType",
+                "did not answer TLS",
+            ),
+            (
+                "protocol error: received message with invalid compression flag: 123",
+                "it may be the REST port",
+            ),
+            ("h2 protocol error: http2 error", "it may be the REST port"),
+        ] {
+            let message = super::explain_error(anyhow::anyhow!(error), &conn).to_string();
+            assert!(message.contains(cause), "{error}: {message}");
+            assert!(message.contains("grpcs://127.0.0.1:18411"), "{message}");
+            assert!(message.contains("set by --sql-server-url"), "{message}");
+        }
+    }
+
+    #[test]
+    fn repeated_causes_print_once() {
+        let error = anyhow::anyhow!("corrupt message").context("transport error: corrupt message");
+        assert_eq!(
+            super::error_chain_text(&error),
+            "transport error: corrupt message"
+        );
+        assert_eq!(
+            super::collapse_repeated_segments("SQL error: transport error: x: x"),
+            "SQL error: transport error: x"
+        );
+    }
+
     #[tokio::test]
     async fn http_connection_failure_preserves_status() {
         for status in [
@@ -1833,6 +2235,12 @@ mod tests {
                 .unwrap_err();
             server.abort();
             let message = super::connection_failure_message(&endpoint, "http", &error.into());
+            let label = if status == axum::http::StatusCode::UNAUTHORIZED {
+                "lancedb: authentication failed: "
+            } else {
+                "lancedb: permission denied: "
+            };
+            assert!(message.starts_with(label), "{message}");
             assert!(message.contains(status.as_str()), "{message}");
             assert!(message.contains(&format!("{endpoint} (http)")), "{message}");
             assert!(!message.contains("connection refused"), "{message}");
@@ -1982,6 +2390,42 @@ mod tests {
 #[cfg(test)]
 mod watch_tests {
     use super::*;
+
+    /// The old two-argument shell entry point still compiles for callers.
+    #[test]
+    #[allow(deprecated)]
+    fn the_old_shell_entry_point_still_exists() {
+        fn _old(
+            conn: &ResolvedConnection,
+        ) -> impl std::future::Future<Output = anyhow::Result<()>> + '_ {
+            super::run_client_with_writer(conn, None)
+        }
+    }
+
+    #[tokio::test]
+    async fn quit_stops_the_script() {
+        for quit in ["\\q", "\\quit"] {
+            let executor = crate::mocks::test_mocks::MockSqlExecutor::new();
+            let queries = executor.queries.clone();
+            let mut client = LanceDBClient::new(
+                Some("analytics".into()),
+                false,
+                OutputFormat::Table,
+                Authentication::ApiKey("test".into()),
+                "test".into(),
+                executor,
+            )
+            .await
+            .unwrap();
+            client.sql_connected = true;
+
+            let script = format!("SELECT 1;\n{quit}\nSELECT 2;");
+            let commands = split_sql_script(&script).unwrap();
+            client.run_script_commands(commands).await.unwrap();
+
+            assert_eq!(*queries.lock().unwrap(), ["SELECT 1"], "{quit}");
+        }
+    }
 
     #[test]
     fn d_family_is_watchable() {

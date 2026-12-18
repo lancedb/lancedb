@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-//! [LanceDB](https://github.com/lancedb/lancedb) is an open-source database for vector-search built with persistent storage,
-//! which greatly simplifies retrieval, filtering and management of embeddings.
+//! [LanceDB](https://github.com/lancedb/lancedb) is the multimodal lakehouse for AI, where teams store,
+//! generate features, search, and curate the data that trains their models. Built on the open
+//! [Lance format](https://lance.org).
 //!
 //! The key features of LanceDB include:
-//! - Production-scale vector search with no servers to manage.
-//! - Store, query and filter vectors, metadata and multi-modal data (text, images, videos, point clouds, and more).
-//! - Support for vector similarity search, full-text search and SQL.
+//! - Transform: add feature columns without rewriting the table.
+//! - Search: vector, full-text and hybrid search with SQL filters, with no servers to manage.
+//! - Curate: filter, sample, merge and delete rows; tag and time-travel versions.
+//! - Train: stream shuffled, split batches with the [`dataloader`] module.
+//! - Store, query and filter vectors, metadata and multimodal data (text, images, videos, point clouds, and more).
 //! - Native Rust, Python, Javascript/Typescript support.
 //! - Zero-copy, automatic versioning, manage versions of your data without needing extra infrastructure.
 //! - GPU support in building vector indices[^note].
@@ -48,6 +51,10 @@
 //!   Install any `metrics`-compatible recorder to collect them.
 //! - `metrics-otel` - Add a pull-based adapter (the `metrics_otel` module) over
 //!   the `metrics` facade for bridging metrics into OpenTelemetry or similar.
+//! - `test-fixtures` - Expose shared golden data through `test_fixtures` for
+//!   downstream compatibility tests. Disabled by default.
+//! - `serde` - Convert between Rust structs and Arrow data with `from_structs`,
+//!   `from_structs_with_schema` and `IntoStructs` in the [`arrow`] module.
 //!
 //! ### Quick Start
 //!
@@ -216,9 +223,12 @@ pub mod query;
 pub mod remote;
 pub mod rerankers;
 pub mod secrets;
+pub mod server_info;
 pub mod sql;
 pub mod storage_integration;
 pub mod table;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod test_fixtures;
 #[cfg(test)]
 pub mod test_utils;
 pub mod utils;
@@ -232,7 +242,8 @@ pub use blob::{BlobRangeRequest, blob, is_blob};
 pub use connection::{ConnectNamespaceBuilder, Connection};
 pub use error::{Error, JobFailure, Result};
 pub use function::FunctionVersion;
-pub use job::Job;
+pub use job::{Job, JobState};
+pub use lance::table::format::BasePath;
 use lance_index::vector::ApproxMode as LanceApproxMode;
 use lance_linalg::distance::DistanceType as LanceDistanceType;
 pub use materialized_view::{
@@ -244,7 +255,7 @@ pub use materialized_view::{
 /// a built-in pull-based adapter.
 #[cfg(feature = "metrics")]
 pub use metrics;
-pub use table::{FtsToken, Table};
+pub use table::{FtsToken, StagedAddBuilder, StagedWrite, Table};
 
 /// Gate local execution without hiding client types or metadata protections.
 pub(crate) fn require_experimental_functions() -> Result<()> {

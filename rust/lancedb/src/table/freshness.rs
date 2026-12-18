@@ -21,32 +21,41 @@
 //! removed by [`prune_sidecars`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::future::Future;
 use std::io::{Cursor, Read};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
-use arrow_array::{Array, UInt64Array};
-use futures::TryStreamExt;
+use arrow_schema::{DataType, Schema as ArrowSchema};
+use futures::{Stream, StreamExt, TryStreamExt, stream};
 use lance::Dataset;
 use lance::dataset::refs::Ref;
-use lance::dataset::transaction::Operation;
-use lance_core::ROW_ADDR;
+use lance::dataset::transaction::{Operation, UpdateMode};
+use lance::index::DatasetIndexExt;
+use lance::index::frag_reuse::load_frag_reuse_index_details;
 use lance_core::datatypes::{Field as LanceField, Schema as LanceSchema};
 use lance_io::object_store::{ObjectStore, uri_to_url};
 use lance_table::format::{DataFile, Fragment};
+use lance_table::system_index::frag_reuse::{
+    FRAG_REUSE_INDEX_NAME,
+    ledger::{FragReuseLedger, Mapping},
+};
 use object_store::path::Path;
-use roaring::RoaringBitmap;
+use roaring::{RoaringBitmap, RoaringTreemap};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::table::computed_columns::{
-    DEFINITION_VERSION_META_KEY, RECORDED_AT_VERSION_META_KEY, SOURCE_SIGNATURE_META_KEY,
+    DEFINITION_VERSION_META_KEY, FUNCTION_BINDINGS_META_KEY, PENDING_FILL_SIGNATURE_META_KEY,
+    RECORDED_AT_VERSION_META_KEY, SOURCE_SIGNATURE_META_KEY, field_root, function_bindings,
 };
 use crate::{Error, Result};
 
 /// A map recorded further back than this carries nothing through the
 /// compactions since: the fragments they produced are recomputed instead.
 const MAX_CARRY_FORWARD_VERSIONS: u64 = 1024;
+const CARRY_FORWARD_READ_CONCURRENCY: usize = 16;
 
 /// `{fragment id -> input signature}`.
 pub type SignatureMap = BTreeMap<u32, String>;
@@ -96,6 +105,57 @@ impl DirtyRows {
 /// `{fragment id -> row-level dirty state}`. A missing fragment is clean.
 pub type RowStateMap = BTreeMap<u32, DirtyRows>;
 
+/// Physical rows whose latest Function outcome is an unresolved failure.
+pub type FailureRows = BTreeMap<u32, RoaringBitmap>;
+
+/// Evidence for rows whose latest Function outcome is known.
+///
+/// `known_rows` includes observed outcomes and rows known to have no failure
+/// under the current signature, such as rows whose prior input basis changed.
+/// `failed_rows` is the failure subset. A missing row has no failure evidence.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FailureEvidence {
+    pub known_rows: FailureRows,
+    pub failed_rows: FailureRows,
+}
+
+impl FailureEvidence {
+    fn is_empty(&self) -> bool {
+        self.known_rows.is_empty() && self.failed_rows.is_empty()
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.failed_rows.iter().any(|(fragment_id, failed)| {
+            !self
+                .known_rows
+                .get(fragment_id)
+                .is_some_and(|known| failed.is_subset(known))
+        }) {
+            return Err(invalid(
+                "failed rows are not covered by the failure evidence update".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn for_fragments(&self, fragments: &HashSet<u32>) -> Self {
+        Self {
+            known_rows: self
+                .known_rows
+                .iter()
+                .filter(|(fragment_id, _)| fragments.contains(fragment_id))
+                .map(|(fragment_id, rows)| (*fragment_id, rows.clone()))
+                .collect(),
+            failed_rows: self
+                .failed_rows
+                .iter()
+                .filter(|(fragment_id, _)| fragments.contains(fragment_id))
+                .map(|(fragment_id, rows)| (*fragment_id, rows.clone()))
+                .collect(),
+        }
+    }
+}
+
 /// The single owning value of the freshness sidecar.
 ///
 /// `SignatureMap` remains the public facade for callers that only need input
@@ -105,14 +165,45 @@ pub type RowStateMap = BTreeMap<u32, DirtyRows>;
 struct FreshnessState {
     signatures: SignatureMap,
     row_state: RowStateMap,
+    /// Physical offsets with a known current-generation failure status.
+    failure_coverage: FailureRows,
+    /// The failed subset of `failure_coverage`.
+    failed_rows: FailureRows,
+    /// Whether the decoded source used the v3 sidecar format that carries
+    /// failure evidence. Older formats leave failure rows unclassified.
+    failure_evidence_recorded: bool,
     basis: String,
     // A fresh identity for each begin, even when the basis and dirty rows repeat.
     intent_id: Uuid,
 }
 
 impl FreshnessState {
+    fn inherit(
+        &mut self,
+        signatures: SignatureMap,
+        mut row_state: RowStateMap,
+        mut failures: FailureEvidence,
+    ) {
+        for (id, signature) in signatures {
+            if let std::collections::btree_map::Entry::Vacant(entry) = self.signatures.entry(id) {
+                entry.insert(signature);
+                if let Some(rows) = row_state.remove(&id) {
+                    self.row_state.insert(id, rows);
+                }
+                if let Some(rows) = failures.known_rows.remove(&id) {
+                    self.failure_coverage.insert(id, rows);
+                }
+                if let Some(rows) = failures.failed_rows.remove(&id) {
+                    self.failed_rows.insert(id, rows);
+                }
+            }
+        }
+    }
+
     fn normalize(mut self) -> Result<Self> {
         self.row_state.retain(|_, rows| !rows.is_explicitly_empty());
+        self.failure_coverage.retain(|_, rows| !rows.is_empty());
+        self.failed_rows.retain(|_, rows| !rows.is_empty());
         if self
             .row_state
             .keys()
@@ -120,6 +211,26 @@ impl FreshnessState {
         {
             return Err(invalid(
                 "row state names a fragment without a signature".to_string(),
+            ));
+        }
+        if self
+            .failure_coverage
+            .keys()
+            .chain(self.failed_rows.keys())
+            .any(|fragment_id| !self.signatures.contains_key(fragment_id))
+        {
+            return Err(invalid(
+                "failure evidence names a fragment without a signature".to_string(),
+            ));
+        }
+        if self.failed_rows.iter().any(|(fragment_id, failed)| {
+            !self
+                .failure_coverage
+                .get(fragment_id)
+                .is_some_and(|covered| failed.is_subset(covered))
+        }) {
+            return Err(invalid(
+                "failed rows are not covered by failure evidence".to_string(),
             ));
         }
         if self
@@ -135,6 +246,38 @@ impl FreshnessState {
             return Err(invalid("freshness basis exceeds u16 bytes".to_string()));
         }
         Ok(self)
+    }
+
+    fn invalidate_failure_evidence(&mut self, fragments: impl IntoIterator<Item = u32>) {
+        for fragment_id in fragments {
+            self.failure_coverage.remove(&fragment_id);
+            self.failed_rows.remove(&fragment_id);
+        }
+    }
+
+    fn invalidate_failure_rows(&mut self, rows: &BTreeMap<u32, RoaringBitmap>) {
+        for (fragment_id, rows) in rows {
+            if let Some(covered) = self.failure_coverage.get_mut(fragment_id) {
+                *covered -= rows;
+            }
+            if self
+                .failure_coverage
+                .get(fragment_id)
+                .is_some_and(RoaringBitmap::is_empty)
+            {
+                self.failure_coverage.remove(fragment_id);
+            }
+            if let Some(failed) = self.failed_rows.get_mut(fragment_id) {
+                *failed -= rows;
+            }
+            if self
+                .failed_rows
+                .get(fragment_id)
+                .is_some_and(RoaringBitmap::is_empty)
+            {
+                self.failed_rows.remove(fragment_id);
+            }
+        }
     }
 }
 
@@ -396,7 +539,8 @@ const SIDECAR_DIR: &str = "_computed";
 const SIDECAR_REF: &str = "sidecar:";
 const SIDECAR_MAGIC: &[u8; 4] = b"CSIG";
 const SIDECAR_FORMAT_V1: u8 = 1;
-const SIDECAR_FORMAT: u8 = 2;
+const SIDECAR_FORMAT_V2: u8 = 2;
+const SIDECAR_FORMAT: u8 = 3;
 /// How long an unreferenced sidecar is presumed to be a stamp in flight:
 /// lance's own threshold for unverified files, independent of how much
 /// version history a cleanup keeps.
@@ -408,13 +552,16 @@ fn dataset_root(dataset: &Dataset) -> Result<Path> {
     Ok(dataset.branch_location().find_main()?.path)
 }
 
+#[cfg(test)]
 fn sidecar_path(dataset: &Dataset, digest: &str) -> Result<Path> {
-    Ok(dataset_root(dataset)?
-        .join(SIDECAR_DIR)
-        .join(format!("{digest}.sig")))
+    computed_path(dataset, &format!("{digest}.sig"))
 }
 
-fn is_sha256_hex(value: &str) -> bool {
+fn computed_path(dataset: &Dataset, filename: &str) -> Result<Path> {
+    Ok(dataset_root(dataset)?.join(SIDECAR_DIR).join(filename))
+}
+
+pub(super) fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
@@ -444,9 +591,85 @@ fn encode_legacy_sidecar(map: &SignatureMap) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(test)]
+fn encode_v2_sidecar(state: &FreshnessState) -> Result<Vec<u8>> {
+    let state = state.clone().normalize()?;
+    let basis_len = u16::try_from(state.basis.len())
+        .map_err(|_| invalid("freshness basis exceeds u16 bytes".to_string()))?;
+    let fragment_count = u32::try_from(state.signatures.len())
+        .map_err(|_| invalid("too many fragments for a freshness sidecar".to_string()))?;
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(SIDECAR_MAGIC);
+    bytes.push(SIDECAR_FORMAT_V2);
+    bytes.extend_from_slice(state.intent_id.as_bytes());
+    bytes.extend_from_slice(&basis_len.to_le_bytes());
+    bytes.extend_from_slice(state.basis.as_bytes());
+    bytes.extend_from_slice(&fragment_count.to_le_bytes());
+    for (fragment_id, signature) in &state.signatures {
+        let hash = u64::from_str_radix(signature, 16).map_err(|_| {
+            invalid(format!(
+                "signature '{signature}' is not a 64-bit hex digest"
+            ))
+        })?;
+        let rows = state
+            .row_state
+            .get(fragment_id)
+            .cloned()
+            .unwrap_or_else(|| DirtyRows::Rows(RoaringBitmap::new()));
+        let (kind, bitmap) = match rows {
+            DirtyRows::Rows(bitmap) => (0u8, bitmap),
+            DirtyRows::AllExcept(clean) => (1u8, clean),
+        };
+        bytes.extend_from_slice(&fragment_id.to_le_bytes());
+        bytes.extend_from_slice(&hash.to_le_bytes());
+        bytes.push(kind);
+        encode_bitmap(&mut bytes, Some(&bitmap))?;
+    }
+    Ok(bytes)
+}
+
+fn encode_bitmap(bytes: &mut Vec<u8>, bitmap: Option<&RoaringBitmap>) -> Result<()> {
+    let Some(bitmap) = bitmap.filter(|bitmap| !bitmap.is_empty()) else {
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        return Ok(());
+    };
+    let mut encoded = Vec::with_capacity(bitmap.serialized_size());
+    bitmap
+        .serialize_into(&mut encoded)
+        .map_err(|error| invalid(format!("encoding freshness bitmap: {error}")))?;
+    let bitmap_len = u32::try_from(encoded.len())
+        .map_err(|_| invalid("freshness bitmap exceeds u32 bytes".to_string()))?;
+    bytes.extend_from_slice(&bitmap_len.to_le_bytes());
+    bytes.extend_from_slice(&encoded);
+    Ok(())
+}
+
+fn decode_bitmap(
+    cursor: &mut Cursor<&[u8]>,
+    malformed: &impl Fn() -> Error,
+) -> Result<Option<RoaringBitmap>> {
+    let mut bitmap_len = [0u8; 4];
+    cursor
+        .read_exact(&mut bitmap_len)
+        .map_err(|_| malformed())?;
+    let bitmap_len = u32::from_le_bytes(bitmap_len) as usize;
+    if bitmap_len == 0 {
+        return Ok(None);
+    }
+    let mut encoded = vec![0u8; bitmap_len];
+    cursor.read_exact(&mut encoded).map_err(|_| malformed())?;
+    let mut bitmap_reader = Cursor::new(encoded.as_slice());
+    let bitmap = RoaringBitmap::deserialize_from(&mut bitmap_reader).map_err(|_| malformed())?;
+    if bitmap_reader.position() != bitmap_len as u64 {
+        return Err(malformed());
+    }
+    Ok(Some(bitmap))
+}
+
 /// `CSIG`, format byte, 16-byte intent UUID, basis, entry count, then for each fragment its id,
-/// 8-byte signature, dirty-row mode and serialized bitmap. All integers are
-/// little-endian. Format 1 remains readable as clean row state.
+/// 8-byte signature, dirty-row mode and serialized bitmap. Format 3 appends
+/// failure-coverage and failed-row bitmaps. All integers are little-endian.
+/// Format 1 remains readable as clean row state.
 fn encode_sidecar(state: &FreshnessState) -> Result<Vec<u8>> {
     let state = state.clone().normalize()?;
     let basis_len = u16::try_from(state.basis.len())
@@ -475,17 +698,12 @@ fn encode_sidecar(state: &FreshnessState) -> Result<Vec<u8>> {
             DirtyRows::Rows(bitmap) => (0u8, bitmap),
             DirtyRows::AllExcept(clean) => (1u8, clean),
         };
-        let mut encoded = Vec::with_capacity(bitmap.serialized_size());
-        bitmap
-            .serialize_into(&mut encoded)
-            .map_err(|error| invalid(format!("encoding freshness bitmap: {error}")))?;
-        let bitmap_len = u32::try_from(encoded.len())
-            .map_err(|_| invalid("freshness bitmap exceeds u32 bytes".to_string()))?;
         bytes.extend_from_slice(&fragment_id.to_le_bytes());
         bytes.extend_from_slice(&hash.to_le_bytes());
         bytes.push(kind);
-        bytes.extend_from_slice(&bitmap_len.to_le_bytes());
-        bytes.extend_from_slice(&encoded);
+        encode_bitmap(&mut bytes, Some(&bitmap))?;
+        encode_bitmap(&mut bytes, state.failure_coverage.get(fragment_id))?;
+        encode_bitmap(&mut bytes, state.failed_rows.get(fragment_id))?;
     }
     Ok(bytes)
 }
@@ -501,7 +719,9 @@ fn decode_legacy_sidecar(bytes: &[u8]) -> Result<FreshnessState> {
         return Err(malformed());
     }
     let signatures = body
-        .chunks_exact(12)
+        .as_chunks::<12>()
+        .0
+        .iter()
         .map(|entry| {
             let fragment_id = u32::from_le_bytes(entry[..4].try_into().unwrap());
             let hash = u64::from_le_bytes(entry[4..].try_into().unwrap());
@@ -524,7 +744,7 @@ fn decode_sidecar(bytes: &[u8]) -> Result<FreshnessState> {
     cursor.read_exact(&mut magic).map_err(|_| malformed())?;
     let mut format = [0u8; 1];
     cursor.read_exact(&mut format).map_err(|_| malformed())?;
-    if &magic != SIDECAR_MAGIC || format[0] != SIDECAR_FORMAT {
+    if &magic != SIDECAR_MAGIC || !matches!(format[0], SIDECAR_FORMAT_V2 | SIDECAR_FORMAT) {
         return Err(malformed());
     }
     let mut intent_id = [0u8; 16];
@@ -540,6 +760,7 @@ fn decode_sidecar(bytes: &[u8]) -> Result<FreshnessState> {
     let mut state = FreshnessState {
         basis,
         intent_id: Uuid::from_bytes(intent_id),
+        failure_evidence_recorded: format[0] == SIDECAR_FORMAT,
         ..Default::default()
     };
     for _ in 0..count {
@@ -552,19 +773,7 @@ fn decode_sidecar(bytes: &[u8]) -> Result<FreshnessState> {
         cursor.read_exact(&mut signature).map_err(|_| malformed())?;
         let mut kind = [0u8; 1];
         cursor.read_exact(&mut kind).map_err(|_| malformed())?;
-        let mut bitmap_len = [0u8; 4];
-        cursor
-            .read_exact(&mut bitmap_len)
-            .map_err(|_| malformed())?;
-        let bitmap_len = u32::from_le_bytes(bitmap_len) as usize;
-        let mut encoded = vec![0u8; bitmap_len];
-        cursor.read_exact(&mut encoded).map_err(|_| malformed())?;
-        let mut bitmap_reader = Cursor::new(encoded.as_slice());
-        let bitmap =
-            RoaringBitmap::deserialize_from(&mut bitmap_reader).map_err(|_| malformed())?;
-        if bitmap_reader.position() != bitmap_len as u64 {
-            return Err(malformed());
-        }
+        let bitmap = decode_bitmap(&mut cursor, &malformed)?.unwrap_or_default();
         let dirty = match kind[0] {
             0 => DirtyRows::Rows(bitmap),
             1 => DirtyRows::AllExcept(bitmap),
@@ -579,6 +788,14 @@ fn decode_sidecar(bytes: &[u8]) -> Result<FreshnessState> {
         );
         if !dirty.is_explicitly_empty() {
             state.row_state.insert(fragment_id, dirty);
+        }
+        if format[0] == SIDECAR_FORMAT {
+            if let Some(covered) = decode_bitmap(&mut cursor, &malformed)? {
+                state.failure_coverage.insert(fragment_id, covered);
+            }
+            if let Some(failed) = decode_bitmap(&mut cursor, &malformed)? {
+                state.failed_rows.insert(fragment_id, failed);
+            }
         }
     }
     if cursor.position() != bytes.len() as u64 {
@@ -606,28 +823,43 @@ async fn write_sidecar(dataset: &Dataset, state: &FreshnessState) -> Result<Stri
 }
 
 async fn write_sidecar_bytes(dataset: &Dataset, bytes: Vec<u8>) -> Result<String> {
-    let digest = digest_of(&bytes);
-    store(dataset)
-        .await?
-        .put(&sidecar_path(dataset, &digest)?, &bytes)
-        .await?;
+    let digest = write_computed_object(dataset, &bytes, "sig").await?;
     Ok(format!("{SIDECAR_REF}{digest}"))
+}
+
+pub(super) async fn write_computed_object(
+    dataset: &Dataset,
+    bytes: &[u8],
+    extension: &str,
+) -> Result<String> {
+    let digest = digest_of(bytes);
+    let path = computed_path(dataset, &format!("{digest}.{extension}"))?;
+    store(dataset).await?.put(&path, bytes).await?;
+    Ok(digest)
 }
 
 /// A sidecar is read from the table's own directory, then through the bases a
 /// shallow clone reads its data from, where the source stamped it. A copy
 /// found through a base is put in the table's own directory so it outlives
 /// the source's pruning; a failed copy only costs the next lookup.
-async fn read_sidecar_bytes(dataset: &Dataset, digest: &str) -> Result<bytes::Bytes> {
-    let own = sidecar_path(dataset, digest)?;
+pub(super) async fn read_computed_object(
+    dataset: &Dataset,
+    digest: &str,
+    extension: &str,
+) -> Result<bytes::Bytes> {
+    if !is_sha256_hex(digest) {
+        return Err(invalid("invalid computed sidecar digest".into()));
+    }
+    let filename = format!("{digest}.{extension}");
+    let own = computed_path(dataset, &filename)?;
     let store = store(dataset).await?;
     let bytes = match store.read_one_all(&own).await {
         Ok(bytes) => bytes,
         Err(error) if error.is_not_found() => {
-            let bytes = read_sidecar_through_bases(dataset, digest).await?;
+            let bytes = read_sidecar_through_bases(dataset, &filename).await?;
             if let Err(error) = store.put(&own, &bytes).await {
                 log::warn!(
-                    "computed column freshness sidecar {digest} could not be copied to {own}: {error}"
+                    "computed column sidecar {filename} could not be copied to {own}: {error}"
                 );
             }
             bytes
@@ -636,17 +868,17 @@ async fn read_sidecar_bytes(dataset: &Dataset, digest: &str) -> Result<bytes::By
     };
     if digest_of(&bytes) != digest {
         return Err(invalid(format!(
-            "freshness sidecar {digest} does not match its digest"
+            "computed sidecar {filename} does not match its digest"
         )));
     }
     Ok(bytes)
 }
 
 async fn read_sidecar(dataset: &Dataset, digest: &str) -> Result<FreshnessState> {
-    decode_sidecar(&read_sidecar_bytes(dataset, digest).await?)
+    decode_sidecar(&read_computed_object(dataset, digest, "sig").await?)
 }
 
-async fn read_sidecar_through_bases(dataset: &Dataset, digest: &str) -> Result<bytes::Bytes> {
+async fn read_sidecar_through_bases(dataset: &Dataset, filename: &str) -> Result<bytes::Bytes> {
     let registry = dataset.session().store_registry();
     for base in dataset.manifest().base_paths.values() {
         if !base.is_dataset_root {
@@ -661,7 +893,7 @@ async fn read_sidecar_through_bases(dataset: &Dataset, digest: &str) -> Result<b
             .map_or(0, |branch| 1 + branch.split('/').count());
         let count = path.parts().count();
         let root = Path::from_iter(path.parts().take(count.saturating_sub(below_root)));
-        let location = root.join(SIDECAR_DIR).join(format!("{digest}.sig"));
+        let location = root.join(SIDECAR_DIR).join(filename);
         match dataset
             .object_store(Some(base.id))
             .await?
@@ -674,11 +906,11 @@ async fn read_sidecar_through_bases(dataset: &Dataset, digest: &str) -> Result<b
         }
     }
     Err(invalid(format!(
-        "freshness sidecar {digest} is in neither the table's directory nor a base's"
+        "computed sidecar {filename} is in neither the table's directory nor a base's"
     )))
 }
 
-/// Remove freshness sidecars that no version still present references,
+/// Remove freshness and provenance sidecars that no retained version references,
 /// the counterpart of lance's version cleanup for `_computed/`, with the
 /// same protection for objects still being published: a sidecar is put
 /// before the commit that references it, so one younger than
@@ -709,7 +941,7 @@ pub async fn prune_sidecars(dataset: &Dataset, delete_unverified: bool) -> Resul
                 object
                     .location
                     .filename()
-                    .and_then(|name| name.strip_suffix(".sig"))
+                    .filter(|name| name.ends_with(".sig") || name.ends_with(".prov"))
                     .map(str::to_string)
             })
             .collect(),
@@ -719,14 +951,14 @@ pub async fn prune_sidecars(dataset: &Dataset, delete_unverified: bool) -> Resul
         return Ok(0);
     }
     let mut referenced = HashSet::new();
-    referenced_digests(dataset, &mut referenced).await?;
+    referenced_objects(dataset, &mut referenced).await?;
     for branch in dataset.list_branches().await?.keys() {
-        referenced_digests(&dataset.checkout_branch(branch).await?, &mut referenced).await?;
+        referenced_objects(&dataset.checkout_branch(branch).await?, &mut referenced).await?;
     }
     let mut removed = 0;
-    for digest in present {
-        if !referenced.contains(&digest) {
-            store.delete(&sidecar_path(dataset, &digest)?).await?;
+    for filename in present {
+        if !referenced.contains(&filename) {
+            store.delete(&computed_path(dataset, &filename)?).await?;
             removed += 1;
         }
     }
@@ -734,16 +966,21 @@ pub async fn prune_sidecars(dataset: &Dataset, delete_unverified: bool) -> Resul
 }
 
 /// The sidecars every retained version of `dataset` references.
-async fn referenced_digests(dataset: &Dataset, into: &mut HashSet<String>) -> Result<()> {
+async fn referenced_objects(dataset: &Dataset, into: &mut HashSet<String>) -> Result<()> {
     for version in dataset.versions().await? {
         let at = dataset.checkout_version(version.version).await?;
         for field in at.schema().fields_pre_order() {
-            if let Some(digest) = field
-                .metadata
-                .get(SOURCE_SIGNATURE_META_KEY)
-                .and_then(|value| value.strip_prefix(SIDECAR_REF))
-            {
-                into.insert(digest.to_string());
+            for key in [SOURCE_SIGNATURE_META_KEY, PENDING_FILL_SIGNATURE_META_KEY] {
+                if let Some(digest) = field
+                    .metadata
+                    .get(key)
+                    .and_then(|value| value.strip_prefix(SIDECAR_REF))
+                {
+                    into.insert(format!("{digest}.sig"));
+                }
+            }
+            if let Some(reference) = field.metadata.get(super::function_provenance::METADATA_KEY) {
+                super::function_provenance::mark_referenced(&at, reference, into).await?;
             }
         }
     }
@@ -759,12 +996,15 @@ enum StoredFreshnessState {
     Unreadable,
 }
 
-async fn stored_freshness_state(dataset: &Dataset, column: &str) -> StoredFreshnessState {
+async fn load_freshness_state(
+    dataset: &Dataset,
+    column: &str,
+) -> Result<Option<(FreshnessState, Option<String>)>> {
     let Some(encoded) = field_meta(dataset, column, SOURCE_SIGNATURE_META_KEY) else {
-        return StoredFreshnessState::Absent;
+        return Ok(None);
     };
     // Inline JSON is the declaration's empty seed and the pre-sidecar form.
-    let (read, digest) = match encoded.strip_prefix(SIDECAR_REF) {
+    let read = match encoded.strip_prefix(SIDECAR_REF) {
         Some(digest) => (
             read_sidecar(dataset, digest).await,
             Some(digest.to_string()),
@@ -779,8 +1019,14 @@ async fn stored_freshness_state(dataset: &Dataset, column: &str) -> StoredFreshn
             None,
         ),
     };
-    match read {
-        Ok(state) => StoredFreshnessState::Present { state, digest },
+    let (state, digest) = read;
+    Ok(Some((state?, digest)))
+}
+
+async fn stored_freshness_state(dataset: &Dataset, column: &str) -> StoredFreshnessState {
+    match load_freshness_state(dataset, column).await {
+        Ok(Some((state, digest))) => StoredFreshnessState::Present { state, digest },
+        Ok(None) => StoredFreshnessState::Absent,
         Err(error) => {
             log::warn!(
                 "computed column '{column}' freshness state is unreadable ({error}); every fragment will be recomputed"
@@ -820,8 +1066,12 @@ pub struct StalenessPlan {
     pub dirty: HashSet<u32>,
     /// Current-signature fragments with only some rows dirty.
     pub row_dirty: RowStateMap,
-    /// Fragments a compaction produced from fresh ones, at their current
-    /// signature: not dirty, and for the seal to record.
+    /// Retained values are current, but unassigned inserted rows need filling.
+    /// These signatures become completed stamps only after a full null-fill.
+    #[serde(default)]
+    pub pending_fill: SignatureMap,
+    /// Output fragments whose current signature was established by a rewrite.
+    /// The seal records these signatures together with any entries in `row_dirty`.
     pub inherited: SignatureMap,
 }
 
@@ -845,174 +1095,310 @@ impl StalenessPlan {
     }
 }
 
-/// A version of the log since the stamp that bears on carrying freshness
-/// forward: an append, whose fragments hold no computed value yet, or a
-/// compaction's rewrite groups, consumed and produced fragment ids.
-enum Step {
-    Append,
-    Compaction(Vec<(Vec<u32>, Vec<u32>)>),
+/// Strict, internally consistent evidence for a Function-column status read.
+///
+/// Unlike [`staleness_against`], this value never converts an unreadable
+/// sidecar into a conservative recompute plan. Failure coverage may be
+/// partial: the caller combines it with live-row freshness and value evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StrictFreshness {
+    /// No freshness certificate is recorded on this dataset version.
+    ///
+    /// This does not prove that no refresh was ever attempted; older failed
+    /// attempts may be untracked. Assignment and value evidence still decide
+    /// stale versus never computed.
+    Absent,
+    /// The sidecar predates failure evidence. Its staleness plan is still
+    /// usable; row classification may use freshness, values, and assignment
+    /// evidence outside this sidecar.
+    Uncertified { staleness: StalenessPlan },
+    /// Exact staleness and current-generation failed rows.
+    Certified {
+        staleness: StalenessPlan,
+        failures: FailureEvidence,
+    },
 }
 
-/// The step committed at `version`. A compaction's transaction records a
-/// new fragment before its id is assigned, so produced ids come from the
-/// version's manifest, matched by data file. Every other operation is
-/// skipped: a row-moving update rewrites the rows it moves, so it does not
-/// carry their inputs unchanged.
+fn incomplete_certificate(column: &str, reason: impl fmt::Display) -> Error {
+    Error::Runtime {
+        message: format!(
+            "computed column '{column}' has no complete freshness certificate: {reason}"
+        ),
+    }
+}
+
+/// Changes that can carry freshness through the retained history.
+enum Step {
+    Append,
+    Compaction {
+        after: Box<Dataset>,
+        groups: Vec<Rewrite>,
+    },
+}
+
+struct Rewrite {
+    consumed: Vec<u32>,
+    produced: Vec<u32>,
+    ordered: bool,
+}
+
+impl Rewrite {
+    fn matches(
+        &self,
+        consumed: impl Iterator<Item = u64>,
+        produced: impl Iterator<Item = u64>,
+    ) -> bool {
+        consumed.eq(self.consumed.iter().copied().map(u64::from))
+            && produced.eq(self.produced.iter().copied().map(u64::from))
+    }
+}
+
+/// Only ordered mappings belonging to this rewrite can establish row order.
+/// The transaction does not serialize its FRI entry, so read the entry from
+/// the rewrite's own manifest, before any later trim.
+async fn read_rewrite_order(after: &Dataset, rewrites: &mut [Rewrite]) -> Result<()> {
+    let Some(index) = after.load_index_by_name(FRAG_REUSE_INDEX_NAME).await? else {
+        return Ok(());
+    };
+    match index.index_version {
+        0 => {
+            let details = load_frag_reuse_index_details(after, &index).await?;
+            for rewrite in rewrites {
+                rewrite.ordered = details
+                    .versions
+                    .iter()
+                    .flat_map(|version| &version.groups)
+                    .any(|group| {
+                        rewrite.matches(
+                            group.old_frags.iter().map(|frag| frag.id),
+                            group.new_frags.iter().map(|frag| frag.id),
+                        )
+                    });
+            }
+        }
+        1 => {
+            let Some(details) = index.index_details.as_ref() else {
+                return Ok(());
+            };
+            let ledger = if index.base_id.is_none() {
+                let base = after.indices_dir().join(index.uuid.to_string());
+                FragReuseLedger::decode(index.index_version, details, |file| async move {
+                    let end = file.offset.checked_add(file.size).ok_or_else(|| {
+                        lance_core::Error::corrupt_file_named(
+                            "FRI details",
+                            "external FRI range overflow",
+                        )
+                    })?;
+                    let path = base.join(file.path.as_str());
+                    Ok(after
+                        .object_store(None)
+                        .await?
+                        .open(&path)
+                        .await?
+                        .get_range_u64(file.offset..end)
+                        .await?)
+                })
+                .await?
+            } else if let Some(ledger) =
+                FragReuseLedger::decode_inline(index.index_version, details)?
+            {
+                ledger
+            } else {
+                // An external ledger at another base is not evidence here.
+                return Ok(());
+            };
+            for rewrite in rewrites {
+                let transition = rewrite
+                    .produced
+                    .first()
+                    .and_then(|id| ledger.producer(*id))
+                    .map(|position| &ledger.transitions()[position]);
+                rewrite.ordered = transition.is_some_and(|transition| {
+                    matches!(transition.mapping(), Mapping::OrderedCompaction(_))
+                        && rewrite.matches(
+                            transition.sources().iter().map(|frag| frag.id),
+                            transition.destinations().iter().map(|frag| frag.id),
+                        )
+                });
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// A compaction transaction can name new fragments before their IDs are
+/// assigned. Resolve the committed IDs by the identity of their data files.
 async fn step_at(dataset: &Dataset, version: u64) -> Result<Option<Step>> {
-    let transaction = match dataset.read_transaction_by_version(version).await {
-        Ok(Some(transaction)) => transaction,
-        // A branch or clone holds no manifest before the version it was
-        // taken from; what happened there is unknown, and unknown is stale.
-        Ok(None) | Err(lance_core::Error::DatasetNotFound { .. }) => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let Some(transaction) = retained(dataset.read_transaction_by_version(version).await)?.flatten()
+    else {
+        return Ok(None);
     };
     let groups = match &transaction.operation {
         Operation::Append { .. } => return Ok(Some(Step::Append)),
         Operation::Rewrite { groups, .. } => groups,
         _ => return Ok(None),
     };
-    let at = dataset.checkout_version(version).await?;
-    let bases = Bases::of(&at)?;
+    let Some(after) = retained(dataset.checkout_version(version).await)? else {
+        return Ok(None);
+    };
+    let bases = Bases::of(&after)?;
     let identity = |file: &DataFile| -> Result<(String, String)> {
         Ok((bases.location(file.base_id)?.to_string(), file.path.clone()))
     };
     let mut by_file = BTreeMap::new();
-    for fragment in at.get_fragments() {
+    for fragment in after.get_fragments() {
         for file in &fragment.metadata().files {
             by_file.insert(identity(file)?, fragment.id() as u32);
         }
     }
-    let compactions = groups
-        .iter()
-        .map(|group| {
-            let consumed = group.old_fragments.iter().map(|f| f.id as u32).collect();
-            let produced = group
-                .new_fragments
+    let mut rewrites = Vec::with_capacity(groups.len());
+    for group in groups {
+        let mut produced = Vec::with_capacity(group.new_fragments.len());
+        for fragment in &group.new_fragments {
+            let mut found = None;
+            for file in &fragment.files {
+                if let Some(id) = by_file.get(&identity(file)?) {
+                    found = Some(*id);
+                    break;
+                }
+            }
+            produced.push(found.ok_or_else(|| {
+                invalid(format!(
+                    "a fragment added in version {version} is not in that version's manifest"
+                ))
+            })?);
+        }
+        rewrites.push(Rewrite {
+            consumed: group
+                .old_fragments
                 .iter()
-                .map(|fragment| {
-                    let mut found = None;
-                    for file in &fragment.files {
-                        if let Some(id) = by_file.get(&identity(file)?) {
-                            found = Some(*id);
-                            break;
-                        }
-                    }
-                    found.ok_or_else(|| {
-                            invalid(format!(
-                                "a fragment added in version {version} is not in that version's manifest"
-                            ))
-                        })
-                })
-                .collect::<Result<Vec<u32>>>()?;
-            Ok((consumed, produced))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Some(Step::Compaction(compactions)))
+                .map(|fragment| fragment.id as u32)
+                .collect(),
+            produced,
+            ordered: false,
+        });
+    }
+    read_rewrite_order(&after, &mut rewrites).await?;
+    Ok(Some(Step::Compaction {
+        after: Box::new(after),
+        groups: rewrites,
+    }))
 }
 
-/// Manifests since the stamp, each loaded once.
+fn retained<T>(read: lance_core::Result<T>) -> Result<Option<T>> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(lance_core::Error::DatasetNotFound { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The window can prefetch while replay still applies steps in version order.
+fn buffered_history<T, F: Future<Output = T>>(
+    versions: RangeInclusive<u64>,
+    read: impl FnMut(u64) -> F,
+) -> impl Stream<Item = T> {
+    stream::iter(versions)
+        .map(read)
+        .buffered(CARRY_FORWARD_READ_CONCURRENCY)
+}
+
+/// Historical manifests loaded during replay, including snapshots that cleanup
+/// removed before this read.
 struct Manifests<'a> {
     dataset: &'a Dataset,
-    loaded: BTreeMap<u64, Dataset>,
+    loaded: BTreeMap<u64, Option<Dataset>>,
 }
 
 impl Manifests<'_> {
-    async fn at(&mut self, version: u64) -> Result<&Dataset> {
-        if !self.loaded.contains_key(&version) {
-            let manifest = self.dataset.checkout_version(version).await?;
-            self.loaded.insert(version, manifest);
+    async fn at(&mut self, version: u64) -> Result<Option<&Dataset>> {
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.loaded.entry(version) {
+            entry.insert(retained(self.dataset.checkout_version(version).await)?);
         }
-        Ok(&self.loaded[&version])
+        Ok(self.loaded[&version].as_ref())
     }
 }
 
-/// Whether a fragment consumed by a compaction was created by an append
-/// since the stamp and its inputs never moved after: `current` is its
-/// signature just before the compaction. LanceDB's writes leave a computed
-/// column null (see `ensure_not_written`), but a raw append need not, so
-/// the rows it contributed to the product are checked to hold no value
-/// (`holds_values_in`) before the product inherits freshness.
-async fn appended_untouched(
+/// Appended rows with no published value still need the normal fill scan.
+/// Check the source directly, before its offsets disappear in a compaction.
+async fn appended_unfilled(
     manifests: &mut Manifests<'_>,
     appends: &[u64],
     fragment_id: u32,
-    current: Option<&String>,
+    current: &str,
+    before: &Dataset,
+    column: &str,
     inputs: &InputFields,
 ) -> Result<bool> {
-    let Some(current) = current else {
-        return Ok(false);
-    };
     for &version in appends.iter().rev() {
-        let Some(born) = signature_of(manifests.at(version).await?, fragment_id, inputs)? else {
+        let Some(at) = manifests.at(version).await? else {
+            return Ok(false);
+        };
+        let Some(born) = signature_of(at, fragment_id, inputs)? else {
             continue;
         };
-        if signature_of(manifests.at(version - 1).await?, fragment_id, inputs)?.is_some() {
-            // Live before this append: born earlier.
+        let Some(previous) = manifests.at(version - 1).await? else {
+            return Ok(false);
+        };
+        if previous.get_fragment(fragment_id as usize).is_some() {
             continue;
         }
-        return Ok(&born == current);
-    }
-    Ok(false)
-}
-
-/// Whether `column` holds a value in any of `ranges`, offsets within the
-/// fragment. Compaction scans its sources in order, so the rows an appended
-/// source contributed sit at known offsets of the product.
-async fn holds_values_in(
-    dataset: &Dataset,
-    fragment_id: u32,
-    column: &str,
-    ranges: &[Range<u64>],
-) -> Result<bool> {
-    let Some(fragment) = dataset.get_fragment(fragment_id as usize) else {
-        return Ok(false);
-    };
-    let mut scanner = dataset.scan();
-    scanner
-        .with_fragments(vec![fragment.metadata().clone()])
-        .with_row_address()
-        .project(&[column])?
-        .filter(&format!(
-            "{} IS NOT NULL",
-            super::refresh::quote_identifier(column)
-        ))?;
-    let mut batches = scanner.try_into_stream().await?;
-    while let Some(batch) = batches.try_next().await? {
-        let addresses = batch
-            .column_by_name(ROW_ADDR)
-            .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
-            .ok_or_else(|| invalid("row addresses missing from a freshness scan".to_string()))?;
-        if addresses
-            .iter()
-            .flatten()
-            .map(|address| address & 0xFFFF_FFFF)
-            .any(|offset| ranges.iter().any(|range| range.contains(&offset)))
-        {
-            return Ok(true);
+        if born != current {
+            return Ok(false);
         }
+        let Some(fragment) = before.get_fragment(fragment_id as usize) else {
+            return Ok(false);
+        };
+        let schema = ArrowSchema::from(before.schema());
+        let bindings = function_bindings(&schema)?;
+        let assignment = bindings.iter().find_map(|binding| {
+            binding
+                .outputs()
+                .iter()
+                .any(|output| output.output_name == column)
+                .then(|| binding.assignment())
+                .flatten()
+        });
+        let populated =
+            |name: &str| format!("{} IS NOT NULL", super::refresh::quote_identifier(name));
+        let mut filter = populated(column);
+        if let Some(assignment) = assignment {
+            filter.push_str(" OR ");
+            filter.push_str(&populated(&assignment.output_name));
+        }
+        return Ok(fragment.count_rows(Some(filter)).await? == 0);
     }
     Ok(false)
 }
 
-/// Compaction copies inputs verbatim, so a fragment it produced from
-/// recorded fragments whose inputs had not moved is as fresh as they were,
-/// and a fragment an append created since the stamp, untouched after and
-/// unfilled in the product, changes nothing (`appended_untouched`).
-/// Followed from the version the map was recorded at through every
-/// compaction since, so a chain of them carries too. Returns the produced
-/// fragments' signatures at production; the caller compares each with the
-/// current manifest, which catches anything written to them afterwards.
 #[derive(Default)]
 struct CarriedForward {
     inherited: SignatureMap,
-    dirty_products: HashSet<u32>,
+    row_state: RowStateMap,
+    failures: FailureEvidence,
 }
 
+fn offsets_in_destination(ranks: &RoaringTreemap, range: Range<u64>) -> RoaringBitmap {
+    if ranks.range_cardinality(range.clone()) == range.end - range.start {
+        let mut offsets = RoaringBitmap::new();
+        offsets.insert_range(0..(range.end - range.start) as u32);
+        return offsets;
+    }
+    let mut offsets = ranks.iter();
+    offsets.advance_to(range.start);
+    offsets
+        .take_while(|offset| *offset < range.end)
+        .map(|offset| (offset - range.start) as u32)
+        .collect()
+}
+
+/// Replay retained ordered compactions. Every unproven source is dirty, but
+/// its neighbors can still carry their freshness when the row layout is known.
 async fn carried_forward(
     dataset: &Dataset,
     column: &str,
-    stored: &SignatureMap,
-    row_state: &RowStateMap,
+    stored: &FreshnessState,
     inputs: &InputFields,
 ) -> Result<CarriedForward> {
     let Some(recorded_at) = field_meta(dataset, column, RECORDED_AT_VERSION_META_KEY)
@@ -1024,108 +1410,188 @@ async fn carried_forward(
     if to <= recorded_at || to - recorded_at > MAX_CARRY_FORWARD_VERSIONS {
         return Ok(CarriedForward::default());
     }
-    let mut fresh = stored.clone();
-    let mut inherited = SignatureMap::new();
-    let mut dirty_products = HashSet::new();
-    let mut known_dirty: HashSet<u32> = row_state.keys().copied().collect();
+    let mut carried = CarriedForward::default();
     let mut appends = Vec::new();
     let mut manifests = Manifests {
         dataset,
         loaded: BTreeMap::new(),
     };
-    for version in (recorded_at + 1)..=to {
-        let compactions = match step_at(dataset, version).await? {
+    let steps = buffered_history((recorded_at + 1)..=to, |version| async move {
+        step_at(dataset, version).await.map(|step| (version, step))
+    });
+    futures::pin_mut!(steps);
+    while let Some((version, step)) = steps.try_next().await? {
+        let (after, groups) = match step {
             None => continue,
             Some(Step::Append) => {
                 appends.push(version);
                 continue;
             }
-            Some(Step::Compaction(compactions)) => compactions,
+            Some(Step::Compaction { after, groups }) => (after, groups),
         };
-        for (consumed, produced) in compactions {
-            let source_dirty = consumed.iter().any(|id| known_dirty.contains(id));
-            // Each source's signature and live rows just before the
-            // compaction; live rows place its contribution in the product.
-            let mut sources = Vec::with_capacity(consumed.len());
-            {
-                let before = manifests.at(version - 1).await?;
-                for id in &consumed {
-                    let live = match before.get_fragment(*id as usize) {
-                        Some(fragment) => fragment.count_rows(None).await? as u64,
-                        None => 0,
-                    };
-                    sources.push((*id, signature_of(before, *id, inputs)?, live));
-                }
-            }
-            let mut all_fresh = !consumed.is_empty();
-            let mut appended = Vec::new();
-            let mut offset = 0u64;
-            for (id, current, live) in sources {
-                let recorded = matches!(
-                    (fresh.get(&id), current.as_ref()),
-                    (Some(recorded), Some(current)) if recorded == current
-                );
-                if !recorded {
-                    if appended_untouched(&mut manifests, &appends, id, current.as_ref(), inputs)
-                        .await?
-                    {
-                        appended.push(offset..offset + live);
-                    } else {
-                        all_fresh = false;
-                        break;
-                    }
-                }
-                offset += live;
-            }
-            if !all_fresh {
+        let Some(before) = manifests.at(version - 1).await?.cloned() else {
+            continue;
+        };
+        let before_bases = Bases::of(&before)?;
+        let after_bases = Bases::of(&after)?;
+        'group: for group in groups {
+            if group.consumed.is_empty() {
                 continue;
             }
-            let after = manifests.at(version).await?;
-            // The products in order, each with its share of the appended
-            // rows; a value there was supplied by the append, not computed.
-            let mut base = 0u64;
-            let mut unfilled = true;
-            for id in &produced {
-                let rows = match after.get_fragment(*id as usize) {
-                    Some(fragment) => fragment.count_rows(None).await? as u64,
-                    None => 0,
+            let mut dirty = RoaringTreemap::new();
+            let mut known = RoaringTreemap::new();
+            let mut failed = RoaringTreemap::new();
+            let mut source_end = 0;
+            for id in group.consumed {
+                let fragment = before.get_fragment(id as usize).ok_or_else(|| {
+                    invalid(format!(
+                        "compaction source fragment {id} is missing before version {version}"
+                    ))
+                })?;
+                let signature =
+                    fragment_input_signature(&before_bases, fragment.metadata(), inputs)?;
+                let recorded = stored
+                    .signatures
+                    .get(&id)
+                    .or_else(|| carried.inherited.get(&id));
+                let current = recorded == Some(&signature);
+                let unfilled = !current
+                    && appended_unfilled(
+                        &mut manifests,
+                        &appends,
+                        id,
+                        &signature,
+                        &before,
+                        column,
+                        inputs,
+                    )
+                    .await?;
+                let state = stored
+                    .row_state
+                    .get(&id)
+                    .or_else(|| carried.row_state.get(&id));
+                if !group.ordered {
+                    // A permutation keeps an entirely fresh group fresh. Any
+                    // mixture requires positive evidence of destination order.
+                    if !(unfilled || current && state.is_none()) {
+                        continue 'group;
+                    }
+                    continue;
+                }
+                let start = source_end;
+                source_end += fragment.count_rows(None).await? as u64;
+                if !current {
+                    // Previous failures describe another input generation.
+                    // These rows start with no failure in the current one.
+                    known.insert_range(start..source_end);
+                    if !unfilled {
+                        dirty.insert_range(start..source_end);
+                    }
+                    continue;
+                }
+                let covered = stored
+                    .failure_coverage
+                    .get(&id)
+                    .or_else(|| carried.failures.known_rows.get(&id));
+                let failures = stored
+                    .failed_rows
+                    .get(&id)
+                    .or_else(|| carried.failures.failed_rows.get(&id));
+                if state.is_none() && covered.is_none() {
+                    continue;
+                }
+                let physical_rows = fragment.physical_rows().await? as u64;
+                let covered_all = covered.is_some_and(|covered| {
+                    covered.len() == physical_rows
+                        && covered
+                            .max()
+                            .is_some_and(|offset| u64::from(offset) < physical_rows)
+                });
+                if covered_all {
+                    known.insert_range(start..source_end);
+                    if state.is_none() && failures.is_none() {
+                        continue;
+                    }
+                }
+                let deleted = fragment
+                    .get_deletion_vector()
+                    .await?
+                    .map(|deleted| RoaringBitmap::from(deleted.as_ref()))
+                    .unwrap_or_default();
+                let live_rank = |offset: u32| {
+                    let offset_u64 = u64::from(offset);
+                    (offset_u64 < physical_rows && !deleted.contains(offset))
+                        .then(|| start + offset_u64 - deleted.rank(offset))
                 };
-                let local: Vec<Range<u64>> = appended
-                    .iter()
-                    .filter(|range| range.start < base + rows && range.end > base)
-                    .map(|range| range.start.max(base) - base..range.end.min(base + rows) - base)
-                    .collect();
-                if !local.is_empty() && holds_values_in(after, *id, column, &local).await? {
-                    unfilled = false;
-                    break;
+                if let Some(state) = state {
+                    match state {
+                        DirtyRows::Rows(offsets) => {
+                            dirty.extend(offsets.iter().filter_map(live_rank))
+                        }
+                        DirtyRows::AllExcept(clean) => {
+                            dirty.insert_range(start..source_end);
+                            for rank in clean.iter().filter_map(live_rank) {
+                                dirty.remove(rank);
+                            }
+                        }
+                    }
                 }
-                base += rows;
+                if !covered_all && let Some(covered) = covered {
+                    known.extend(covered.iter().filter_map(live_rank));
+                }
+                if let Some(failures) = failures {
+                    failed.extend(failures.iter().filter_map(live_rank));
+                }
             }
-            if !unfilled {
+            if !group.ordered {
+                carried
+                    .inherited
+                    .extend(signatures_for(&after, &group.produced, inputs)?);
                 continue;
             }
-            for id in &produced {
-                if let Some(signature) = signature_of(after, *id, inputs)? {
-                    fresh.insert(*id, signature.clone());
-                    inherited.insert(*id, signature);
-                    if source_dirty {
-                        inherited.remove(id);
-                        dirty_products.insert(*id);
-                        known_dirty.insert(*id);
-                    } else {
-                        known_dirty.remove(id);
-                    }
+            let mut destination_end = 0;
+            let mut inherited = Vec::with_capacity(group.produced.len());
+            for id in group.produced {
+                let fragment = after
+                    .get_fragment(id as usize)
+                    .expect("resolved by step_at");
+                let start = destination_end;
+                let rows = fragment.physical_rows().await? as u64;
+                destination_end += rows;
+                if fragment.metadata().deletion_file.is_some()
+                    || rows > u64::from(u32::MAX)
+                    || destination_end > source_end
+                {
+                    continue 'group;
+                }
+                let signature =
+                    fragment_input_signature(&after_bases, fragment.metadata(), inputs)?;
+                inherited.push((id, signature, start..destination_end));
+            }
+            if destination_end != source_end {
+                continue;
+            }
+            for (id, signature, range) in inherited {
+                carried.inherited.insert(id, signature);
+                let dirty_rows = offsets_in_destination(&dirty, range.clone());
+                if !dirty_rows.is_empty() {
+                    carried.row_state.insert(id, DirtyRows::Rows(dirty_rows));
+                }
+                let known_rows = offsets_in_destination(&known, range.clone());
+                if !known_rows.is_empty() {
+                    carried.failures.known_rows.insert(id, known_rows);
+                }
+                let failed_rows = offsets_in_destination(&failed, range);
+                if !failed_rows.is_empty() {
+                    carried.failures.failed_rows.insert(id, failed_rows);
                 }
             }
         }
     }
-    Ok(CarriedForward {
-        inherited,
-        dirty_products,
-    })
+    Ok(carried)
 }
 
-/// Decide what is stale, from the manifest alone.
+/// Decide what is stale based on input signatures and retained rewrite history.
 ///
 /// A column with no map at all was declared before signatures existed. It
 /// keeps its null-fill behavior until its first stamp enrolls it (see
@@ -1150,49 +1616,166 @@ pub async fn staleness_against(
         }
         StoredFreshnessState::Present { state: stored, .. } => stored,
     };
+    Ok(
+        staleness_from_state(dataset, column, definition_version, inputs, &stored)
+            .await?
+            .0,
+    )
+}
+
+/// Evaluate freshness with the outcome evidence translated to inherited fragments.
+async fn staleness_from_state(
+    dataset: &Dataset,
+    column: &str,
+    definition_version: &str,
+    inputs: &InputFields,
+    stored: &FreshnessState,
+) -> Result<(StalenessPlan, FailureEvidence)> {
     let stored_version = field_meta(dataset, column, DEFINITION_VERSION_META_KEY);
     if stored_version.is_some_and(|version| version != definition_version) {
-        return Ok(StalenessPlan {
-            recompute_all: true,
-            ..Default::default()
-        });
+        return Ok((
+            StalenessPlan {
+                recompute_all: true,
+                ..Default::default()
+            },
+            FailureEvidence::default(),
+        ));
     }
+    let unrecorded = dataset
+        .get_fragments()
+        .iter()
+        .any(|fragment| !stored.signatures.contains_key(&(fragment.id() as u32)));
+    let carried = if unrecorded {
+        carried_forward(dataset, column, stored, inputs).await?
+    } else {
+        CarriedForward::default()
+    };
+    let CarriedForward {
+        mut inherited,
+        row_state: carried_rows,
+        mut failures,
+    } = carried;
     let FreshnessState {
         signatures: stored,
         row_state,
         ..
     } = stored;
-    let unrecorded = dataset
-        .get_fragments()
-        .iter()
-        .any(|fragment| !stored.contains_key(&(fragment.id() as u32)));
-    let carried = if unrecorded {
-        carried_forward(dataset, column, &stored, &row_state, inputs).await?
-    } else {
-        CarriedForward::default()
-    };
-    let mut inherited = carried.inherited;
-    let mut dirty = carried.dirty_products;
+    let mut dirty = HashSet::new();
     let mut row_dirty = RowStateMap::new();
+    let pending = match field_meta(dataset, column, PENDING_FILL_SIGNATURE_META_KEY) {
+        Some(reference) if unrecorded => {
+            let state = match reference.strip_prefix(SIDECAR_REF) {
+                Some(digest) => read_sidecar(dataset, digest).await.ok(),
+                None => None,
+            };
+            state
+                .filter(|state| state.row_state.is_empty() && state.basis.is_empty())
+                .map(|state| state.signatures)
+                .unwrap_or_default()
+        }
+        _ => SignatureMap::new(),
+    };
+    let mut pending_fill = SignatureMap::new();
     let mut live = HashSet::new();
     let bases = Bases::of(dataset)?;
     for fragment in dataset.get_fragments() {
         let id = fragment.id() as u32;
         live.insert(id);
         let current = fragment_input_signature(&bases, fragment.metadata(), inputs)?;
-        if stored.get(&id).or_else(|| inherited.get(&id)) != Some(&current) {
+        if !stored.contains_key(&id) && pending.get(&id) == Some(&current) {
+            pending_fill.insert(id, current);
+        } else if stored.get(&id).or_else(|| inherited.get(&id)) != Some(&current) {
             dirty.insert(id);
-        } else if let Some(rows) = row_state.get(&id) {
+        } else if let Some(rows) = row_state.get(&id).or_else(|| carried_rows.get(&id)) {
             row_dirty.insert(id, rows.clone());
         }
     }
-    inherited.retain(|id, _| live.contains(id) && !dirty.contains(id));
+    inherited.retain(|id, _| {
+        live.contains(id)
+            && !stored.contains_key(id)
+            && !dirty.contains(id)
+            && !pending_fill.contains_key(id)
+    });
     row_dirty.retain(|id, _| live.contains(id) && !dirty.contains(id));
-    Ok(StalenessPlan {
-        recompute_all: false,
-        dirty,
-        row_dirty,
-        inherited,
+    failures
+        .known_rows
+        .retain(|id, _| inherited.contains_key(id));
+    failures
+        .failed_rows
+        .retain(|id, _| inherited.contains_key(id));
+    Ok((
+        StalenessPlan {
+            recompute_all: false,
+            dirty,
+            row_dirty,
+            pending_fill,
+            inherited,
+        },
+        failures,
+    ))
+}
+
+/// Read exact status evidence without the planner's conservative fallback.
+///
+/// A missing metadata key returns [`StrictFreshness::Absent`]. A referenced
+/// sidecar that cannot be read or decoded propagates the existing error. The
+/// returned plan is certified when the sidecar records a definition and can be
+/// decoded. Failure coverage is returned only for live fragments whose stored
+/// input signature still matches; stale evidence is omitted. The status
+/// provider remains responsible for classifying uncovered live rows as fresh,
+/// stale, or never computed, and for reporting an error only when a row is
+/// genuinely ambiguous.
+pub async fn strict_freshness_against(
+    dataset: &Dataset,
+    column: &str,
+    definition_version: &str,
+    inputs: &InputFields,
+) -> Result<StrictFreshness> {
+    let Some((stored, _)) = load_freshness_state(dataset, column).await? else {
+        return Ok(StrictFreshness::Absent);
+    };
+    let Some(stored_definition) = field_meta(dataset, column, DEFINITION_VERSION_META_KEY) else {
+        return Err(incomplete_certificate(
+            column,
+            "the recorded definition is missing",
+        ));
+    };
+    let (staleness, mut failures) =
+        staleness_from_state(dataset, column, definition_version, inputs, &stored).await?;
+    if !stored.failure_evidence_recorded {
+        return Ok(StrictFreshness::Uncertified { staleness });
+    }
+    if stored_definition != definition_version {
+        return Ok(StrictFreshness::Certified {
+            staleness,
+            failures: FailureEvidence::default(),
+        });
+    }
+    for fragment in dataset.get_fragments() {
+        let fragment_id = fragment.id() as u32;
+        let current = signature_of(dataset, fragment_id, inputs)?.ok_or_else(|| {
+            incomplete_certificate(column, format!("fragment {fragment_id} is not live"))
+        })?;
+        if stored.signatures.get(&fragment_id) != Some(&current) {
+            // The old generation's failure evidence no longer describes this
+            // fragment. Its live rows are stale or never computed, not
+            // ambiguously failed.
+            continue;
+        }
+        if let Some(covered) = stored.failure_coverage.get(&fragment_id)
+            && !covered.is_empty()
+        {
+            failures.known_rows.insert(fragment_id, covered.clone());
+        }
+        if let Some(failed) = stored.failed_rows.get(&fragment_id)
+            && !failed.is_empty()
+        {
+            failures.failed_rows.insert(fragment_id, failed.clone());
+        }
+    }
+    Ok(StrictFreshness::Certified {
+        staleness,
+        failures,
     })
 }
 
@@ -1227,11 +1810,61 @@ pub async fn record_freshness(
     inputs: &InputFields,
     computed: SignatureMap,
 ) -> Result<FreshnessRecord> {
+    record_freshness_impl(
+        latest,
+        pinned,
+        column,
+        definition_version,
+        inputs,
+        computed,
+        None,
+    )
+    .await
+}
+
+/// Record signatures and an explicit current-generation failure outcome in one
+/// immutable sidecar transition.
+///
+/// `failures.known_rows` must include only physical offsets whose final
+/// outcome is known. `failures.failed_rows` is the failed subset. Rows omitted
+/// from coverage remain unknown to failure classification; freshness, values,
+/// and assignment evidence may still classify them.
+pub async fn record_freshness_with_failures(
+    latest: &mut Dataset,
+    pinned: Option<(&Dataset, &StalenessPlan)>,
+    column: &str,
+    definition_version: &str,
+    inputs: &InputFields,
+    computed: SignatureMap,
+    failures: &FailureEvidence,
+) -> Result<FreshnessRecord> {
+    record_freshness_impl(
+        latest,
+        pinned,
+        column,
+        definition_version,
+        inputs,
+        computed,
+        Some(failures),
+    )
+    .await
+}
+
+async fn record_freshness_impl(
+    latest: &mut Dataset,
+    pinned: Option<(&Dataset, &StalenessPlan)>,
+    column: &str,
+    definition_version: &str,
+    inputs: &InputFields,
+    computed: SignatureMap,
+    failures: Option<&FailureEvidence>,
+) -> Result<FreshnessRecord> {
     let absent = matches!(
         stored_signatures(latest, column).await,
         StoredSignatures::Absent
     );
     let mut entries = SignatureMap::new();
+    let mut inherited = None;
     if let Some((pinned, staleness)) = pinned {
         if absent {
             let all: Vec<u32> = pinned
@@ -1241,11 +1874,15 @@ pub async fn record_freshness(
                 .collect();
             entries = signatures_for(pinned, &all, inputs)?;
         } else {
-            entries = staleness.inherited.clone();
+            inherited = Some(&staleness.inherited);
         }
     }
     entries.extend(computed);
-    if entries.is_empty() && !absent {
+    if entries.is_empty()
+        && inherited.is_none_or(SignatureMap::is_empty)
+        && !absent
+        && failures.is_none_or(FailureEvidence::is_empty)
+    {
         return Ok(FreshnessRecord::default());
     }
     let fragments: Vec<u32> = entries.keys().copied().collect();
@@ -1255,12 +1892,319 @@ pub async fn record_freshness(
         .filter(|(fragment_id, signature)| current.get(fragment_id) == Some(signature))
         .collect();
     let recorded = verified.len();
-    let version = write_signatures(latest, column, definition_version, verified).await?;
+    let verified_fragments: HashSet<u32> = verified.keys().copied().collect();
+    let scoped_failures = failures
+        .map(|failures| failures.for_fragments(&verified_fragments))
+        .filter(|failures| !failures.is_empty());
+    let state = merge_signatures(
+        latest,
+        column,
+        definition_version,
+        Some(inputs),
+        verified,
+        scoped_failures.as_ref(),
+    )
+    .await?;
+    let mut carried_count = 0;
+    let mut carried_moved = 0;
+    for (id, signature) in inherited.into_iter().flatten() {
+        if fragments.binary_search(id).is_err() {
+            if state.signatures.get(id) == Some(signature) {
+                carried_count += 1;
+            } else {
+                carried_moved += 1;
+            }
+        }
+    }
+    let write =
+        write_freshness_state(latest, column, definition_version, state, false, None).await?;
     Ok(FreshnessRecord {
-        version: Some(version),
-        recorded,
-        moved: fragments.len() - recorded,
+        version: Some(write.version),
+        recorded: recorded + carried_count,
+        moved: fragments.len() - recorded + carried_moved,
     })
+}
+
+/// The source of a just-committed write whose retained Function values may
+/// still be fresh. The fields must describe the actual write, including its
+/// join keys; they must not be inferred from a later table snapshot.
+pub enum FunctionWrite<'a> {
+    /// Assignments executed by Lance's update builder.
+    Update { columns: &'a [String] },
+    /// The source schema and join columns executed by Lance's merge builder.
+    Merge {
+        source_schema: &'a ArrowSchema,
+        on: &'a [String],
+        /// The insertion count from the same committed merge result.
+        num_inserted_rows: u64,
+    },
+}
+
+impl FunctionWrite<'_> {
+    fn writes_root(&self, root: &str) -> Result<bool> {
+        match self {
+            Self::Update { columns } => columns.iter().try_fold(false, |found, column| {
+                Ok(found || field_root(column)? == root)
+            }),
+            Self::Merge { source_schema, .. } => Ok(source_schema.field_with_name(root).is_ok()),
+        }
+    }
+
+    fn preserves_input(&self, path: &str, schema: &ArrowSchema) -> Result<bool> {
+        let parts = lance_core::datatypes::parse_field_path(path)?;
+        let root = field_root(path)?;
+        if !self.writes_root(&root)? {
+            return Ok(true);
+        }
+        let Self::Merge {
+            source_schema, on, ..
+        } = self
+        else {
+            return Ok(false);
+        };
+        if parts.len() != 1 || !on.contains(&root) {
+            return Ok(false);
+        }
+        let target = schema.field_with_name(&root)?;
+        let source = source_schema.field_with_name(&root)?;
+        // Join equality must preserve the Function's exact input. In particular,
+        // floating-point joins can equate different signed zeros or NaN payloads.
+        // Extension types can also define equality over a decoded representation.
+        Ok(source.data_type() == target.data_type()
+            && !source
+                .metadata()
+                .contains_key(lance_arrow::ARROW_EXT_NAME_KEY)
+            && !target
+                .metadata()
+                .contains_key(lance_arrow::ARROW_EXT_NAME_KEY)
+            && matches!(
+                target.data_type(),
+                DataType::Boolean
+                    | DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Utf8
+                    | DataType::LargeUtf8
+                    | DataType::Binary
+                    | DataType::LargeBinary
+                    | DataType::FixedSizeBinary(_)
+            ))
+    }
+}
+
+/// Preserve Function freshness after an input-preserving update or merge.
+///
+/// Call this on the exact dataset returned by the write, before any subsequent
+/// operation. `write` must describe that write's real assignments or source.
+/// The successful transaction's read version supplies the source freshness,
+/// including when the write retried. Only fresh source fragments are carried;
+/// partial repairs and unknown input equality remain stale. Inserted rows keep
+/// NULL outputs and carry a pending-fill signature instead of a completed stamp.
+///
+/// All siblings are stamped in one version-fenced metadata commit. Failure is
+/// an optimization miss: callers must retain the successful data-write result,
+/// rather than report a failed write that a client might repeat.
+///
+/// ```
+/// use lance::Dataset;
+/// use lancedb::table::freshness::{FunctionWrite, preserve_function_freshness};
+/// # async fn after_label_update(dataset: &mut Dataset) {
+/// let columns = vec!["label".to_string()];
+/// if let Err(error) = preserve_function_freshness(
+///     dataset, FunctionWrite::Update { columns: &columns },
+/// ).await {
+///     log::warn!("freshness preservation skipped: {error}");
+/// }
+/// # }
+/// ```
+pub async fn preserve_function_freshness(
+    dataset: &mut Dataset,
+    write: FunctionWrite<'_>,
+) -> Result<()> {
+    let schema = ArrowSchema::from(dataset.schema());
+    let bindings = function_bindings(&schema)?;
+    if bindings.is_empty() {
+        return Ok(());
+    }
+    let committed_version = dataset.version().version;
+    let Some(transaction) = dataset
+        .read_transaction_by_version(committed_version)
+        .await?
+    else {
+        return Ok(());
+    };
+    let Operation::Update {
+        removed_fragment_ids,
+        updated_fragments,
+        new_fragments,
+        update_mode: Some(UpdateMode::RewriteRows),
+        ..
+    } = &transaction.operation
+    else {
+        return Ok(());
+    };
+    if new_fragments.is_empty() {
+        return Ok(());
+    }
+    let before = dataset.checkout_version(transaction.read_version).await?;
+    if before.schema().metadata.get(FUNCTION_BINDINGS_META_KEY)
+        != dataset.schema().metadata.get(FUNCTION_BINDINGS_META_KEY)
+    {
+        return Ok(());
+    }
+    let before_schema = ArrowSchema::from(before.schema());
+    let sources = removed_fragment_ids
+        .iter()
+        .copied()
+        .chain(updated_fragments.iter().map(|fragment| fragment.id))
+        .collect::<HashSet<_>>();
+    // Commit assigns fragment IDs. Match only this transaction's files, not
+    // unrelated appends that may have committed while it was being written.
+    let live_fragments = dataset.get_fragments();
+    let produced = new_fragments
+        .iter()
+        .map(|fragment| {
+            live_fragments
+                .iter()
+                .find(|live| live.metadata().files == fragment.files)
+                .map(|live| live.id() as u32)
+                .ok_or_else(|| {
+                    invalid("written Function fragment is missing from its commit".into())
+                })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let live = live_fragments
+        .iter()
+        .map(|fragment| fragment.id() as u32)
+        .collect::<HashSet<_>>();
+    let mut pending = Vec::new();
+    for binding in bindings {
+        let paths = binding.input_columns();
+        let mut preserved = true;
+        for path in &paths {
+            preserved &= write.preserves_input(path, &before_schema)?;
+        }
+        // Even a join-key output can supply a non-NULL value to an insert.
+        // Those values were not computed under this binding.
+        for name in binding
+            .outputs()
+            .iter()
+            .map(|output| output.output_name.as_str())
+            .chain(
+                binding
+                    .assignment()
+                    .map(|assignment| assignment.output_name.as_str()),
+            )
+        {
+            preserved &= !write.writes_root(name)?;
+        }
+        if !preserved {
+            continue;
+        }
+        let old_inputs = fields_for_paths(before.schema(), &paths)?;
+        let new_inputs = fields_for_paths(dataset.schema(), &paths)?;
+        for output in binding.outputs() {
+            let column = &output.output_name;
+            let (Some(old_field), Some(new_field)) = (
+                before.schema().field(column),
+                dataset.schema().field(column),
+            ) else {
+                continue;
+            };
+            if old_field.metadata != new_field.metadata {
+                continue;
+            }
+            let StoredFreshnessState::Present { mut state, .. } =
+                stored_freshness_state(&before, column).await
+            else {
+                continue;
+            };
+            let (stale, failures) =
+                staleness_from_state(&before, column, binding.binding_id(), &old_inputs, &state)
+                    .await?;
+            if stale.recompute_all
+                || sources.iter().any(|id| {
+                    before.get_fragment(*id as usize).is_none() || stale.needs_recompute(*id as u32)
+                })
+            {
+                continue;
+            }
+            // Advance recorded_at with the untouched rewrite products' exact
+            // row state. An input-preserving write can leave those groups alone.
+            let mut inherited = SignatureMap::new();
+            for (id, signature) in stale.inherited {
+                if signature_of(dataset, id, &new_inputs)?.as_ref() == Some(&signature) {
+                    inherited.insert(id, signature);
+                }
+            }
+            state.inherit(inherited, stale.row_dirty, failures);
+            let needs_fill = matches!(write, FunctionWrite::Merge { num_inserted_rows, .. } if num_inserted_rows > 0)
+                || sources
+                    .iter()
+                    .any(|id| stale.pending_fill.contains_key(&(*id as u32)));
+            let mut pending_fill = stale.pending_fill;
+            let produced_signatures = signatures_for(dataset, &produced, &new_inputs)?;
+            if needs_fill {
+                pending_fill.extend(produced_signatures);
+            } else {
+                state.signatures.extend(produced_signatures);
+            }
+            pending_fill.retain(|id, _| live.contains(id));
+            state.signatures.retain(|id, _| live.contains(id));
+            state.row_state.retain(|id, _| live.contains(id));
+            state.failure_coverage.retain(|id, _| live.contains(id));
+            state.failed_rows.retain(|id, _| live.contains(id));
+            state.basis.clear();
+            let reference = write_sidecar(dataset, &state.normalize()?).await?;
+            let fill_reference = if pending_fill.is_empty() {
+                None
+            } else {
+                Some(
+                    write_sidecar(
+                        dataset,
+                        &FreshnessState {
+                            signatures: pending_fill,
+                            ..Default::default()
+                        },
+                    )
+                    .await?,
+                )
+            };
+            pending.push((
+                column.clone(),
+                binding.binding_id().to_string(),
+                reference,
+                fill_reference,
+            ));
+        }
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut metadata = dataset.update_field_metadata();
+    for (column, definition, reference, fill_reference) in pending {
+        metadata = metadata.update(
+            &column,
+            [
+                (SOURCE_SIGNATURE_META_KEY.to_string(), Some(reference)),
+                (PENDING_FILL_SIGNATURE_META_KEY.to_string(), fill_reference),
+                (DEFINITION_VERSION_META_KEY.to_string(), Some(definition)),
+                (
+                    RECORDED_AT_VERSION_META_KEY.to_string(),
+                    Some(committed_version.to_string()),
+                ),
+            ],
+        )?;
+    }
+    metadata
+        .with_expected_latest_version(committed_version)
+        .await?;
+    Ok(())
 }
 
 /// Merge `entries` into the column's stored map and stamp the definition and
@@ -1268,13 +2212,40 @@ pub async fn record_freshness(
 /// entries cover only the fragments this refresh wrote, and every fragment it
 /// skipped keeps the entry an earlier one left. Entries for fragments no
 /// longer in the manifest are dropped, so compaction cannot grow the map
-/// without bound. Returns the version the stamp landed at.
+/// without bound. When the definition changes, only the newly computed entries
+/// are trusted. Returns the version the stamp landed at.
 pub async fn write_signatures(
     dataset: &mut Dataset,
     column: &str,
     definition_version: &str,
     entries: SignatureMap,
 ) -> Result<u64> {
+    let state = merge_signatures(dataset, column, definition_version, None, entries, None).await?;
+    Ok(
+        write_freshness_state(dataset, column, definition_version, state, false, None)
+            .await?
+            .version,
+    )
+}
+
+async fn merge_signatures(
+    dataset: &Dataset,
+    column: &str,
+    definition_version: &str,
+    inputs: Option<&InputFields>,
+    entries: SignatureMap,
+    failures: Option<&FailureEvidence>,
+) -> Result<FreshnessState> {
+    if let Some(failures) = failures {
+        failures.validate()?;
+        if inputs.is_none() {
+            return Err(invalid(
+                "failure evidence requires input fields for signature validation".to_string(),
+            ));
+        }
+    }
+    let definition_changed = field_meta(dataset, column, DEFINITION_VERSION_META_KEY)
+        .is_some_and(|version| version != definition_version);
     let live: HashSet<u32> = dataset
         .get_fragments()
         .iter()
@@ -1291,6 +2262,13 @@ pub async fn write_signatures(
             FreshnessState::default()
         }
     };
+    if definition_changed {
+        state = FreshnessState::default();
+    } else if !state_unreadable && let Some(inputs) = inputs {
+        let (plan, inherited_failures) =
+            staleness_from_state(dataset, column, definition_version, inputs, &state).await?;
+        state.inherit(plan.inherited, plan.row_dirty, inherited_failures);
+    }
     let recomputed: HashSet<u32> = entries.keys().copied().collect();
     let signatures_changed = entries
         .iter()
@@ -1307,30 +2285,113 @@ pub async fn write_signatures(
     }
     // A signature entry written through this API means the fragment was
     // recomputed in full. Whole callers keep their old semantics while
-    // clearing any partial retry state left by a previous publication.
+    // clearing any partial retry state left by a previous publication. The
+    // old failure outcome is also unknown unless the failure-aware wrapper
+    // supplies it below.
     for fragment_id in &recomputed {
         state.row_state.remove(fragment_id);
     }
-    state.signatures.extend(entries);
+    state.invalidate_failure_evidence(recomputed.iter().copied());
+    state.signatures.extend(
+        entries
+            .iter()
+            .map(|(fragment_id, signature)| (*fragment_id, signature.clone())),
+    );
     state
         .signatures
         .retain(|fragment_id, _| live.contains(fragment_id));
     state
         .row_state
         .retain(|fragment_id, _| live.contains(fragment_id));
+    state
+        .failure_coverage
+        .retain(|fragment_id, _| live.contains(fragment_id));
+    state
+        .failed_rows
+        .retain(|fragment_id, _| live.contains(fragment_id));
+    if let Some(failures) = failures {
+        apply_failure_evidence(
+            dataset,
+            inputs.expect("failure evidence requires input fields"),
+            &entries,
+            &mut state,
+            failures,
+        )
+        .await?;
+    }
     if state.row_state.is_empty() || state_unreadable || signatures_changed {
         state.basis.clear();
     }
-    Ok(
-        write_freshness_state(dataset, column, definition_version, state, false, None)
-            .await?
-            .version,
-    )
+    Ok(state)
 }
 
 struct FreshnessWrite {
     version: u64,
     intent_digest: Option<String>,
+}
+
+async fn apply_failure_evidence(
+    dataset: &Dataset,
+    inputs: &InputFields,
+    accepted: &SignatureMap,
+    state: &mut FreshnessState,
+    update: &FailureEvidence,
+) -> Result<()> {
+    update.validate()?;
+    let physical_rows: BTreeMap<u32, u64> = {
+        let mut rows = BTreeMap::new();
+        for fragment in dataset.get_fragments() {
+            rows.insert(fragment.id() as u32, fragment.physical_rows().await? as u64);
+        }
+        rows
+    };
+    let mut applied = HashSet::new();
+    for (fragment_id, covered) in &update.known_rows {
+        let Some(rows) = physical_rows.get(fragment_id) else {
+            continue;
+        };
+        let Some(current) = signature_of(dataset, *fragment_id, inputs)? else {
+            continue;
+        };
+        // Evidence belongs to the attempt that produced this accepted
+        // signature. A concurrent attempt may have stamped a newer signature
+        // into `state`; that does not make this attempt's rows valid for it.
+        if accepted.get(fragment_id) != Some(&current) {
+            continue;
+        }
+        if state.signatures.get(fragment_id) != Some(&current) {
+            continue;
+        }
+        if covered
+            .max()
+            .is_some_and(|offset| u64::from(offset) >= *rows)
+        {
+            return Err(invalid(format!(
+                "failure evidence for fragment {fragment_id} exceeds its {rows} physical rows"
+            )));
+        }
+        if let Some(failed) = state.failed_rows.get_mut(fragment_id) {
+            *failed -= covered;
+        }
+        let coverage = state.failure_coverage.entry(*fragment_id).or_default();
+        *coverage |= covered;
+        applied.insert(*fragment_id);
+    }
+    for (fragment_id, failed) in &update.failed_rows {
+        if !applied.contains(fragment_id) {
+            continue;
+        }
+        if !update.known_rows.contains_key(fragment_id) {
+            return Err(invalid(format!(
+                "failed rows for fragment {fragment_id} have no coverage update"
+            )));
+        }
+        let current = state.failed_rows.entry(*fragment_id).or_default();
+        *current |= failed;
+    }
+    state.failed_rows.retain(|_, rows| !rows.is_empty());
+    state.failure_coverage.retain(|_, rows| !rows.is_empty());
+    Ok(())
 }
 
 async fn write_freshness_state(
@@ -1341,9 +2402,40 @@ async fn write_freshness_state(
     retain_empty_sidecar: bool,
     expected_latest_version: Option<u64>,
 ) -> Result<FreshnessWrite> {
+    let describes = dataset.version().version;
+    let (updates, intent_digest) = prepare_freshness_metadata(
+        dataset,
+        column,
+        definition_version,
+        state,
+        retain_empty_sidecar,
+        describes,
+    )
+    .await?;
+    let builder = dataset.update_field_metadata().update(column, updates)?;
+    match expected_latest_version {
+        Some(expected) => builder.with_expected_latest_version(expected).await?,
+        None => builder.await?,
+    };
+    Ok(FreshnessWrite {
+        version: dataset.version().version,
+        intent_digest,
+    })
+}
+
+async fn prepare_freshness_metadata(
+    dataset: &Dataset,
+    column: &str,
+    definition_version: &str,
+    state: FreshnessState,
+    retain_empty_sidecar: bool,
+    describes: u64,
+) -> Result<(Vec<(String, Option<String>)>, Option<String>)> {
     let state = state.normalize()?;
     let inline_empty = state.signatures.is_empty()
         && state.row_state.is_empty()
+        && state.failure_coverage.is_empty()
+        && state.failed_rows.is_empty()
         && state.basis.is_empty()
         && !retain_empty_sidecar;
     // The sidecar is durable before the metadata commit references it.
@@ -1358,8 +2450,7 @@ async fn write_freshness_state(
             .to_string();
         (reference, Some(digest))
     };
-    let describes = dataset.version().version;
-    let updates = vec![
+    let mut updates = vec![
         (SOURCE_SIGNATURE_META_KEY.to_string(), Some(signature_ref)),
         (
             DEFINITION_VERSION_META_KEY.to_string(),
@@ -1370,14 +2461,85 @@ async fn write_freshness_state(
             Some(describes.to_string()),
         ),
     ];
-    let builder = dataset.update_field_metadata().update(column, updates)?;
-    match expected_latest_version {
-        Some(expected) => builder.with_expected_latest_version(expected).await?,
-        None => builder.await?,
-    };
-    Ok(FreshnessWrite {
-        version: dataset.version().version,
-        intent_digest,
+    // Pending-fill proofs vouch for retained outputs under the old definition.
+    // A partial publication must not make them valid under its new stamp.
+    if field_meta(dataset, column, DEFINITION_VERSION_META_KEY)
+        .is_some_and(|version| version != definition_version)
+    {
+        updates.push((PENDING_FILL_SIGNATURE_META_KEY.to_string(), None));
+    }
+    Ok((updates, intent_digest))
+}
+
+/// Field metadata for a refresh whose data and freshness share a commit.
+/// The sidecar is durable when preparation returns. Install these updates
+/// in the data transaction, conditional on the exact dataset snapshot given
+/// to the preparation API.
+#[doc(hidden)]
+pub struct PreparedFreshness {
+    pub updates: Vec<(String, Option<String>)>,
+    /// Refreshed fragments with the accepted signature and no dirty rows.
+    pub clean_fragments: HashSet<u32>,
+}
+
+/// Prepare whole-fragment signatures for an in-place refresh. `computed` is
+/// signed at the original input snapshot and checked against `dataset`.
+/// The metadata describes the next version of that same snapshot.
+#[doc(hidden)]
+pub async fn prepare_fragment_freshness(
+    dataset: &Dataset,
+    column: &str,
+    definition_version: &str,
+    inputs: &InputFields,
+    computed: SignatureMap,
+) -> Result<PreparedFreshness> {
+    for (fragment, signature) in &computed {
+        if signature_of(dataset, *fragment, inputs)?.as_ref() != Some(signature) {
+            return Err(invalid(format!(
+                "refresh fragment {fragment} input basis changed before publication"
+            )));
+        }
+    }
+    let computed_fragments = computed.keys().copied().collect();
+    let state = merge_signatures(
+        dataset,
+        column,
+        definition_version,
+        Some(inputs),
+        computed,
+        None,
+    )
+    .await?;
+    prepare_refresh_metadata(
+        dataset,
+        column,
+        definition_version,
+        state,
+        computed_fragments,
+    )
+    .await
+}
+
+async fn prepare_refresh_metadata(
+    dataset: &Dataset,
+    column: &str,
+    definition_version: &str,
+    state: FreshnessState,
+    mut clean_fragments: HashSet<u32>,
+) -> Result<PreparedFreshness> {
+    clean_fragments.retain(|id| !state.row_state.contains_key(id));
+    let (updates, _) = prepare_freshness_metadata(
+        dataset,
+        column,
+        definition_version,
+        state,
+        false,
+        dataset.version().version + 1,
+    )
+    .await?;
+    Ok(PreparedFreshness {
+        updates,
+        clean_fragments,
     })
 }
 
@@ -1460,6 +2622,34 @@ pub async fn begin_row_repair(
     if basis.is_empty() {
         return Err(invalid("row repair basis must not be empty".to_string()));
     }
+    dataset.checkout_latest().await?;
+    let mut freshness =
+        row_repair_state(dataset, column, definition_version, inputs, repairs).await?;
+    freshness.basis.clone_from(&basis);
+    freshness.intent_id = Uuid::new_v4();
+
+    let write =
+        write_freshness_state(dataset, column, definition_version, freshness, true, None).await?;
+    let intent_digest = write
+        .intent_digest
+        .ok_or_else(|| invalid("row repair dirty intent produced no sidecar".to_string()))?;
+    Ok(RowStateToken {
+        basis,
+        intent_digest,
+        selected_rows: repairs
+            .iter()
+            .map(|(fragment_id, repair)| (*fragment_id, repair.rows.clone()))
+            .collect(),
+    })
+}
+
+async fn row_repair_state(
+    dataset: &Dataset,
+    column: &str,
+    definition_version: &str,
+    inputs: &InputFields,
+    repairs: &BTreeMap<u32, RowRepair>,
+) -> Result<FreshnessState> {
     if repairs.is_empty() {
         return Err(invalid("row repair has no fragments".to_string()));
     }
@@ -1470,7 +2660,6 @@ pub async fn begin_row_repair(
             ));
         }
     }
-    dataset.checkout_latest().await?;
     let live: HashSet<u32> = dataset
         .get_fragments()
         .iter()
@@ -1498,6 +2687,8 @@ pub async fn begin_row_repair(
         freshness.signatures =
             signatures_for(dataset, &live.iter().copied().collect::<Vec<_>>(), inputs)?;
         freshness.row_state.clear();
+        freshness.failure_coverage.clear();
+        freshness.failed_rows.clear();
         freshness.basis.clear();
     }
     if state_unreadable || definition_changed {
@@ -1507,6 +2698,14 @@ pub async fn begin_row_repair(
             .iter()
             .map(|id| (*id, DirtyRows::AllExcept(RoaringBitmap::new())))
             .collect();
+        freshness.failure_coverage.clear();
+        freshness.failed_rows.clear();
+    } else if !was_absent {
+        // The next stamp becomes the start of history replay. Record all
+        // verified rewrite products, including groups outside this wave.
+        let (plan, failures) =
+            staleness_from_state(dataset, column, definition_version, inputs, &freshness).await?;
+        freshness.inherit(plan.inherited, plan.row_dirty, failures);
     }
 
     for (fragment_id, repair) in repairs {
@@ -1523,6 +2722,9 @@ pub async fn begin_row_repair(
         let preserve = !state_unreadable
             && !definition_changed
             && freshness.signatures.get(fragment_id) == Some(&current);
+        if !preserve {
+            freshness.invalidate_failure_evidence([*fragment_id]);
+        }
         let dirty = if preserve {
             freshness
                 .row_state
@@ -1546,22 +2748,13 @@ pub async fn begin_row_repair(
     freshness
         .row_state
         .retain(|fragment_id, _| live.contains(fragment_id));
-    freshness.basis = basis.clone();
-    freshness.intent_id = Uuid::new_v4();
-
-    let write =
-        write_freshness_state(dataset, column, definition_version, freshness, true, None).await?;
-    let intent_digest = write
-        .intent_digest
-        .ok_or_else(|| invalid("row repair dirty intent produced no sidecar".to_string()))?;
-    Ok(RowStateToken {
-        basis,
-        intent_digest,
-        selected_rows: repairs
-            .iter()
-            .map(|(fragment_id, repair)| (*fragment_id, repair.rows.clone()))
-            .collect(),
-    })
+    freshness
+        .failure_coverage
+        .retain(|fragment_id, _| live.contains(fragment_id));
+    freshness
+        .failed_rows
+        .retain(|fragment_id, _| live.contains(fragment_id));
+    Ok(freshness)
 }
 
 fn apply_row_repair(
@@ -1614,6 +2807,83 @@ fn apply_row_repair(
     Ok(())
 }
 
+/// Selection and final row outcomes from a single publication.
+#[doc(hidden)]
+pub struct RowRepairPublication<'a> {
+    pub repairs: &'a BTreeMap<u32, RowRepair>,
+    pub filled: &'a BTreeMap<u32, RoaringBitmap>,
+    pub skipped: &'a BTreeMap<u32, RoaringBitmap>,
+    pub failures: &'a FailureEvidence,
+}
+
+/// Prepare the final row freshness without committing a separate dirty intent.
+/// Install the result with the data at exactly `dataset.version() + 1`.
+#[doc(hidden)]
+pub async fn prepare_row_repair_publication(
+    dataset: &Dataset,
+    column: &str,
+    definition_version: &str,
+    inputs: &InputFields,
+    publication: &RowRepairPublication<'_>,
+) -> Result<PreparedFreshness> {
+    let RowRepairPublication {
+        repairs,
+        filled,
+        skipped,
+        failures,
+    } = *publication;
+    let selected = repairs
+        .iter()
+        .map(|(id, repair)| (*id, repair.rows.clone()))
+        .collect();
+    validate_row_repair_outcomes(&selected, filled, skipped, Some(failures))?;
+    let mut state = row_repair_state(dataset, column, definition_version, inputs, repairs).await?;
+    let mut outcomes = filled.clone();
+    for (id, rows) in skipped {
+        *outcomes.entry(*id).or_default() |= rows;
+    }
+    state.invalidate_failure_rows(&outcomes);
+    apply_row_repair(&mut state.row_state, &selected, filled, skipped)?;
+    for id in outcomes.keys() {
+        let Some(dirty) = state.row_state.get(id) else {
+            continue;
+        };
+        let fragment = dataset
+            .get_fragment(*id as usize)
+            .ok_or_else(|| invalid(format!("row repair fragment {id} disappeared")))?;
+        let physical_rows = u32::try_from(fragment.physical_rows().await?)
+            .map_err(|_| invalid(format!("row repair fragment {id} has too many rows")))?;
+        let mut live = RoaringBitmap::new();
+        live.insert_range(0..physical_rows);
+        if let Some(deleted) = fragment.get_deletion_vector().await? {
+            live -= RoaringBitmap::from(deleted.as_ref());
+        }
+        // AllExcept remains symbolic after marking its last live row clean.
+        // Remove that state so a fully repaired fragment can be certified.
+        if dirty.live_dirty_rows(&live).is_empty() {
+            state.row_state.remove(id);
+        }
+    }
+    let signatures = repairs
+        .iter()
+        .map(|(id, repair)| (*id, repair.signature.clone()))
+        .collect();
+    apply_failure_evidence(dataset, inputs, &signatures, &mut state, failures).await?;
+    // There is no dirty intent to resume. An older completion token must not
+    // apply to the new sidecar.
+    state.basis.clear();
+    state.intent_id = Uuid::nil();
+    let published_fragments = outcomes.keys().copied().collect();
+    prepare_refresh_metadata(
+        dataset,
+        column,
+        definition_version,
+        state,
+        published_fragments,
+    )
+    .await
+}
+
 /// Clear rows whose publication was accepted and keep every skipped row dirty.
 ///
 /// The token names the accepted input basis and the exact rows it may change.
@@ -1640,18 +2910,70 @@ pub async fn finish_row_repair(
     skipped_rows: &BTreeMap<u32, RoaringBitmap>,
     verified_version: Option<u64>,
 ) -> Result<u64> {
+    finish_row_repair_impl(
+        dataset,
+        column,
+        definition_version,
+        inputs,
+        token,
+        filled_rows,
+        skipped_rows,
+        None,
+        verified_version,
+    )
+    .await
+}
+
+/// Finalize a row repair together with the exact failure evidence observed for
+/// those rows.
+///
+/// `failures.known_rows` must be a subset of the rows assigned either a
+/// value or an explicit skipped outcome. This permits a deferral to become
+/// known non-failed without turning it into a failure. `failed_rows` must be a
+/// subset of `known_rows`. The same token, input-signature and version
+/// fences as [`finish_row_repair`] apply.
+#[allow(clippy::too_many_arguments)]
+pub async fn finish_row_repair_with_failures(
+    dataset: &mut Dataset,
+    column: &str,
+    definition_version: &str,
+    inputs: &InputFields,
+    token: &RowStateToken,
+    filled_rows: &BTreeMap<u32, RoaringBitmap>,
+    skipped_rows: &BTreeMap<u32, RoaringBitmap>,
+    failures: &FailureEvidence,
+    verified_version: Option<u64>,
+) -> Result<u64> {
+    finish_row_repair_impl(
+        dataset,
+        column,
+        definition_version,
+        inputs,
+        token,
+        filled_rows,
+        skipped_rows,
+        Some(failures),
+        verified_version,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_row_repair_impl(
+    dataset: &mut Dataset,
+    column: &str,
+    definition_version: &str,
+    inputs: &InputFields,
+    token: &RowStateToken,
+    filled_rows: &BTreeMap<u32, RoaringBitmap>,
+    skipped_rows: &BTreeMap<u32, RoaringBitmap>,
+    failures: Option<&FailureEvidence>,
+    verified_version: Option<u64>,
+) -> Result<u64> {
     if !is_sha256_hex(&token.intent_digest) {
         return Err(invalid("row repair token is malformed".to_string()));
     }
-    if filled_rows
-        .keys()
-        .chain(skipped_rows.keys())
-        .any(|fragment_id| !token.selected_rows.contains_key(fragment_id))
-    {
-        return Err(invalid(
-            "row repair result names a fragment outside its token".to_string(),
-        ));
-    }
+    validate_row_repair_outcomes(&token.selected_rows, filled_rows, skipped_rows, failures)?;
     dataset.checkout_latest().await?;
     if verified_version.is_some_and(|version| dataset.version().version != version) {
         return Err(invalid(
@@ -1696,14 +3018,32 @@ pub async fn finish_row_repair(
             )));
         }
     }
-    let before = state.row_state.clone();
+    let before = state.clone();
+    state.invalidate_failure_rows(&token.selected_rows);
     apply_row_repair(
         &mut state.row_state,
         &token.selected_rows,
         filled_rows,
         skipped_rows,
     )?;
-    if state.row_state == before {
+    if let Some(failures) = failures {
+        let accepted = token
+            .selected_rows
+            .keys()
+            .map(|fragment_id| {
+                state
+                    .signatures
+                    .get(fragment_id)
+                    .cloned()
+                    .map(|signature| (*fragment_id, signature))
+            })
+            .collect::<Option<SignatureMap>>()
+            .ok_or_else(|| {
+                invalid("row repair failure evidence lost an accepted signature".to_string())
+            })?;
+        apply_failure_evidence(dataset, inputs, &accepted, &mut state, failures).await?;
+    }
+    if state == before {
         return Ok(dataset.version().version);
     }
     if current_digest != token.intent_digest.as_str() {
@@ -1711,6 +3051,9 @@ pub async fn finish_row_repair(
             "row repair dirty intent changed before finalization".to_string(),
         ));
     }
+    let (plan, failures) =
+        staleness_from_state(dataset, column, definition_version, inputs, &state).await?;
+    state.inherit(plan.inherited, plan.row_dirty, failures);
     state.basis = token.basis.clone();
     let write = write_freshness_state(
         dataset,
@@ -1724,22 +3067,1163 @@ pub async fn finish_row_repair(
     Ok(write.version)
 }
 
+fn validate_row_repair_outcomes(
+    selection: &BTreeMap<u32, RoaringBitmap>,
+    filled_rows: &BTreeMap<u32, RoaringBitmap>,
+    skipped_rows: &BTreeMap<u32, RoaringBitmap>,
+    failures: Option<&FailureEvidence>,
+) -> Result<()> {
+    if filled_rows
+        .keys()
+        .chain(skipped_rows.keys())
+        .any(|fragment_id| !selection.contains_key(fragment_id))
+    {
+        return Err(invalid(
+            "row repair result names a fragment outside its token".to_string(),
+        ));
+    }
+    if let Some(failures) = failures {
+        failures.validate()?;
+        for (fragment_id, covered) in &failures.known_rows {
+            let selected = selection.get(fragment_id).ok_or_else(|| {
+                invalid(format!(
+                    "failure evidence names fragment {fragment_id} outside its token"
+                ))
+            })?;
+            let mut known = filled_rows.get(fragment_id).cloned().unwrap_or_default();
+            if let Some(skipped) = skipped_rows.get(fragment_id) {
+                known |= skipped;
+            }
+            if !covered.is_subset(selected) || !covered.is_subset(&known) {
+                return Err(invalid(format!(
+                    "failure evidence for fragment {fragment_id} covers rows without a final outcome"
+                )));
+            }
+        }
+        for (fragment_id, failed) in &failures.failed_rows {
+            if !failures.known_rows.contains_key(fragment_id)
+                || skipped_rows
+                    .get(fragment_id)
+                    .is_none_or(|skipped| !failed.is_subset(skipped))
+            {
+                return Err(invalid(format!(
+                    "failed rows for fragment {fragment_id} must be an explicit skipped subset"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use arrow_array::RecordBatchIterator;
+    use arrow_array::{Array, RecordBatchIterator, UInt64Array};
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use lance::dataset::{
         MergeInsertBuilder, MergeInsertWriteMode, NewColumnTransform, WhenMatched, WhenNotMatched,
         WriteMode, WriteParams,
     };
+    use lance_core::ROW_ADDR;
     use lance_file::version::ConcreteFileVersion;
     use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 
+    use crate::table::computed_columns::test_support::{stamp_bindings, text_features_binding};
+
     const COLUMN: &str = "doubled";
     const EXPRESSION: &str = "value * 2";
+
+    async fn fresh_function_table() -> crate::Table {
+        use crate::table::computed_columns::test_support::{stamp_bindings, text_features_binding};
+
+        let batch = arrow_array::record_batch!(
+            ("title", Utf8, ["a", "b", "c", "d"]),
+            ("body", Utf8, [Some("x"), None, Some("z"), Some("w")]),
+            ("search_text", Utf8, ["a x", "b", "c z", "d w"]),
+            ("search_token_count", Int64, [2, 1, 2, 2]),
+            ("spare", Int32, [0, 0, 0, 0])
+        )
+        .unwrap();
+        let table = crate::connect("memory://")
+            .execute()
+            .await
+            .unwrap()
+            .create_table("fresh_functions", batch)
+            .write_options(crate::table::WriteOptions {
+                lance_write_params: Some(WriteParams {
+                    max_rows_per_file: 2,
+                    ..Default::default()
+                }),
+            })
+            .execute()
+            .await
+            .unwrap();
+        let binding = text_features_binding("");
+        stamp_bindings(&table, std::slice::from_ref(&binding)).await;
+        let native = table.as_native().unwrap();
+        let mut dataset = native.dataset.get().await.unwrap().as_ref().clone();
+        let inputs = fields_for_paths(dataset.schema(), &["title".into(), "body".into()]).unwrap();
+        let signatures = signatures_for(&dataset, &[0, 1], &inputs).unwrap();
+        for output in binding.outputs() {
+            write_signatures(
+                &mut dataset,
+                &output.output_name,
+                binding.binding_id(),
+                signatures.clone(),
+            )
+            .await
+            .unwrap();
+        }
+        native.dataset.update(dataset);
+        table
+    }
+
+    async fn function_plan(dataset: &Dataset, column: &str) -> StalenessPlan {
+        staleness_against(
+            dataset,
+            column,
+            "fb_01K3TEXT",
+            &fields_for_paths(dataset.schema(), &["title".into(), "body".into()]).unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::nullable_text("text")]
+    #[case::nested_text("nested")]
+    #[case::blob("blob")]
+    #[tokio::test]
+    async fn function_write_preserves_complex_omitted_inputs(
+        #[case] kind: &str,
+        #[values(false, true)] merge: bool,
+    ) {
+        use arrow_array::{
+            ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray, StructArray,
+        };
+
+        use crate::table::computed_columns::test_support::{stamp_bindings, text_features_binding};
+
+        let texts = Arc::new(StringArray::from(vec![
+            Some("alpha"),
+            None,
+            Some(""),
+            Some("delta"),
+        ]));
+        let (body_field, body): (ArrowField, ArrayRef) = match kind {
+            "text" => (ArrowField::new("body", DataType::Utf8, true), texts),
+            "nested" => {
+                let fields = vec![ArrowField::new("text", DataType::Utf8, true)].into();
+                let body = StructArray::new(
+                    fields,
+                    vec![texts],
+                    Some(arrow_buffer::NullBuffer::from(vec![
+                        true, false, true, true,
+                    ])),
+                );
+                (
+                    ArrowField::new("body", body.data_type().clone(), true),
+                    Arc::new(body),
+                )
+            }
+            "blob" => {
+                let mut builder = lance::blob::BlobArrayBuilder::new(4);
+                builder.push_bytes(b"alpha").unwrap();
+                builder.push_null().unwrap();
+                builder.push_bytes(b"").unwrap();
+                builder.push_bytes(b"delta").unwrap();
+                (
+                    lance::blob::blob_field("body", true),
+                    builder.finish().unwrap(),
+                )
+            }
+            _ => unreachable!(),
+        };
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                ArrowField::new("title", DataType::Utf8, false),
+                body_field.clone(),
+                ArrowField::new("search_text", DataType::Utf8, true),
+                ArrowField::new("search_token_count", DataType::Int64, true),
+                ArrowField::new("spare", DataType::Int32, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b", "c", "d"])),
+                body,
+                Arc::new(StringArray::from(vec!["alpha", "null", "empty", "delta"])),
+                Arc::new(Int64Array::from(vec![5, 0, 0, 5])),
+                Arc::new(Int32Array::from(vec![0; 4])),
+            ],
+        )
+        .unwrap();
+        let table = crate::connect("memory://")
+            .execute()
+            .await
+            .unwrap()
+            .create_table("complex_function_inputs", batch)
+            .write_options(crate::table::WriteOptions {
+                lance_write_params: Some(WriteParams {
+                    max_rows_per_file: 2,
+                    data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
+                    ..Default::default()
+                }),
+            })
+            .execute()
+            .await
+            .unwrap();
+        let mut raw = serde_json::to_value(text_features_binding("")).unwrap();
+        let json_field =
+            lance_namespace::schema::arrow_schema_to_json(&ArrowSchema::new(vec![body_field]))
+                .unwrap()
+                .fields
+                .remove(0);
+        raw["input_schema"]["fields"][1] = serde_json::to_value(&json_field).unwrap();
+        raw["inputs"][1]["arrow_type"] = serde_json::Value::String(match kind {
+            "text" => "utf8".into(),
+            "blob" => crate::function::FUNCTION_BLOB_V2_TYPE.into(),
+            _ => serde_json::to_string(&json_field.r#type).unwrap(),
+        });
+        let binding = serde_json::from_value(raw).unwrap();
+        stamp_bindings(&table, std::slice::from_ref(&binding)).await;
+        let native = table.as_native().unwrap();
+        let mut dataset = native.dataset.get().await.unwrap().as_ref().clone();
+        let inputs = fields_for_paths(dataset.schema(), &["title".into(), "body".into()]).unwrap();
+        let signatures = signatures_for(&dataset, &[0, 1], &inputs).unwrap();
+        for output in binding.outputs() {
+            write_signatures(
+                &mut dataset,
+                &output.output_name,
+                binding.binding_id(),
+                signatures.clone(),
+            )
+            .await
+            .unwrap();
+        }
+        native.dataset.update(dataset);
+        if merge {
+            let source = arrow_array::record_batch!(
+                ("title", Utf8, ["a", "b", "c", "d"]),
+                ("spare", Int32, [1, 1, 1, 1])
+            )
+            .unwrap();
+            let mut merge = table.merge_insert(&["title"]);
+            merge.when_matched_update_all(None);
+            merge
+                .execute(Box::new(RecordBatchIterator::new(
+                    [Ok(source.clone())],
+                    source.schema(),
+                )))
+                .await
+                .unwrap();
+        } else {
+            table.update().column("spare", "1").execute().await.unwrap();
+        }
+        let dataset = native.dataset.get().await.unwrap();
+        for column in ["search_text", "search_token_count"] {
+            let plan = function_plan(&dataset, column).await;
+            assert!(
+                !plan.recompute_all && plan.dirty.is_empty() && plan.pending_fill.is_empty(),
+                "{plan:?}"
+            );
+        }
+        let mut scan = dataset.scan();
+        scan.with_row_address();
+        scan.project(&["title", "search_text", "search_token_count", "body"])
+            .unwrap();
+        let mut actual = BTreeMap::new();
+        for batch in scan
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+        {
+            let titles = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let text = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let lengths = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                assert!(!text.is_null(row) && !lengths.is_null(row));
+                let body = batch.column_by_name("body").unwrap();
+                let input = if kind == "blob" {
+                    let addresses = batch
+                        .column_by_name(ROW_ADDR)
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<UInt64Array>()
+                        .unwrap();
+                    match dataset
+                        .take_blobs_by_addresses(&[addresses.value(row)], "body")
+                        .await
+                        .unwrap()
+                        .pop()
+                        .unwrap()
+                    {
+                        Some(file) => Some(file.read().await.unwrap().to_vec()),
+                        None => None,
+                    }
+                } else {
+                    let leaf = if kind == "nested" {
+                        body.as_any()
+                            .downcast_ref::<StructArray>()
+                            .unwrap()
+                            .column(0)
+                    } else {
+                        body
+                    };
+                    let leaf = leaf.as_any().downcast_ref::<StringArray>().unwrap();
+                    (!body.is_null(row) && !leaf.is_null(row))
+                        .then(|| leaf.value(row).as_bytes().to_vec())
+                };
+                let expected_input = match titles.value(row) {
+                    "a" => Some(b"alpha".to_vec()),
+                    "b" => None,
+                    "c" => Some(vec![]),
+                    "d" => Some(b"delta".to_vec()),
+                    _ => unreachable!(),
+                };
+                assert_eq!(input, expected_input);
+                actual.insert(
+                    titles.value(row).to_string(),
+                    (text.value(row).to_string(), lengths.value(row)),
+                );
+            }
+        }
+        assert_eq!(
+            actual,
+            BTreeMap::from([
+                ("a".into(), ("alpha".into(), 5)),
+                ("b".into(), ("null".into(), 0)),
+                ("c".into(), ("empty".into(), 0)),
+                ("d".into(), ("delta".into(), 5)),
+            ])
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::label_update(false, 1, false)]
+    #[case::label_merge(true, 1, false)]
+    #[case::identical_merge(true, 0, false)]
+    #[case::mixed_update_insert(true, 1, true)]
+    #[tokio::test]
+    async fn function_write_preserves_unchanged_inputs(
+        #[case] merge: bool,
+        #[case] spare: i32,
+        #[case] insert: bool,
+    ) {
+        use crate::query::ExecutableQuery;
+
+        let table = fresh_function_table().await;
+        let version = if merge {
+            let titles = if insert {
+                vec!["a", "c", "e"]
+            } else {
+                vec!["a", "c"]
+            };
+            let batch = arrow_array::record_batch!(
+                ("title", Utf8, titles.clone()),
+                ("spare", Int32, vec![spare; titles.len()])
+            )
+            .unwrap();
+            let mut merge = table.merge_insert(&["title"]);
+            merge.when_matched_update_all(None);
+            if insert {
+                merge.when_not_matched_insert_all();
+            }
+            merge
+                .execute(Box::new(RecordBatchIterator::new(
+                    [Ok(batch.clone())],
+                    batch.schema(),
+                )))
+                .await
+                .unwrap()
+                .version
+        } else {
+            table
+                .update()
+                .only_if("title IN ('a', 'c')")
+                .column("spare", spare.to_string())
+                .execute()
+                .await
+                .unwrap()
+                .version
+        };
+        assert_eq!(version, table.version().await.unwrap());
+        let dataset = table.as_native().unwrap().dataset.get().await.unwrap();
+        for column in ["search_text", "search_token_count"] {
+            let stale = function_plan(&dataset, column).await;
+            assert!(
+                !stale.recompute_all && stale.dirty.is_empty() && stale.row_dirty.is_empty(),
+                "{stale:?}"
+            );
+            assert_eq!(stale.pending_fill.is_empty(), !insert, "{stale:?}");
+        }
+        let batches = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let mut values = BTreeMap::new();
+        for batch in batches {
+            let titles = batch
+                .column_by_name("title")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .unwrap();
+            let outputs = batch
+                .column_by_name("search_text")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                values.insert(
+                    titles.value(i).to_string(),
+                    (!outputs.is_null(i)).then(|| outputs.value(i).to_string()),
+                );
+            }
+        }
+        for (title, output) in [("a", "a x"), ("b", "b"), ("c", "c z"), ("d", "d w")] {
+            assert_eq!(values[title].as_deref(), Some(output));
+        }
+        assert_eq!(values.len(), if insert { 5 } else { 4 });
+        if insert {
+            assert_eq!(values["e"], None, "new rows still need Function evaluation");
+            prune_sidecars(&dataset, true).await.unwrap();
+            assert!(
+                !function_plan(&dataset, "search_text")
+                    .await
+                    .pending_fill
+                    .is_empty()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn function_write_prunes_outcomes_for_replaced_fragments() {
+        let table = fresh_function_table().await;
+        let mut dataset = table
+            .as_native()
+            .unwrap()
+            .dataset
+            .get()
+            .await
+            .unwrap()
+            .as_ref()
+            .clone();
+        let inputs = fields_for_paths(dataset.schema(), &["title".into(), "body".into()]).unwrap();
+        let signatures = signatures_for(&dataset, &[0, 1], &inputs).unwrap();
+        let failures = FailureEvidence {
+            known_rows: BTreeMap::from([
+                (0, RoaringBitmap::from_iter([0, 1])),
+                (1, RoaringBitmap::from_iter([0, 1])),
+            ]),
+            failed_rows: BTreeMap::from([(1, RoaringBitmap::from_iter([1]))]),
+        };
+        for column in ["search_text", "search_token_count"] {
+            record_freshness_with_failures(
+                &mut dataset,
+                None,
+                column,
+                "fb_01K3TEXT",
+                &inputs,
+                signatures.clone(),
+                &failures,
+            )
+            .await
+            .unwrap();
+        }
+
+        // Replace all of fragment 0, insert one uncomputed row, and leave
+        // fragment 1 (including its retained failure evidence) untouched.
+        let source = arrow_array::record_batch!(
+            ("title", Utf8, ["a", "b", "e"]),
+            ("spare", Int32, [1, 1, 1])
+        )
+        .unwrap();
+        let mut merge =
+            MergeInsertBuilder::try_new(Arc::new(dataset), vec!["title".into()]).unwrap();
+        merge.when_matched(WhenMatched::UpdateAll);
+        merge.when_not_matched(WhenNotMatched::InsertAll);
+        let (merged, stats) = merge
+            .try_build()
+            .unwrap()
+            .execute_reader(Box::new(RecordBatchIterator::new(
+                [Ok(source.clone())],
+                source.schema(),
+            )))
+            .await
+            .unwrap();
+        let mut dataset = merged.as_ref().clone();
+        assert!(!dataset.get_fragments().iter().any(|f| f.id() == 0));
+        assert!(dataset.get_fragments().iter().any(|f| f.id() == 1));
+        preserve_function_freshness(
+            &mut dataset,
+            FunctionWrite::Merge {
+                source_schema: &source.schema(),
+                on: &["title".into()],
+                num_inserted_rows: stats.num_inserted_rows,
+            },
+        )
+        .await
+        .unwrap();
+
+        let reopened = dataset
+            .checkout_version(dataset.version().version)
+            .await
+            .unwrap();
+        for column in ["search_text", "search_token_count"] {
+            let StrictFreshness::Certified {
+                staleness,
+                failures,
+            } = strict_freshness_against(&reopened, column, "fb_01K3TEXT", &inputs)
+                .await
+                .unwrap()
+            else {
+                panic!("the preserved sidecar should retain failure evidence");
+            };
+            assert_eq!(
+                failures.known_rows,
+                BTreeMap::from([(1, RoaringBitmap::from_iter([0, 1]))])
+            );
+            assert_eq!(
+                failures.failed_rows,
+                BTreeMap::from([(1, RoaringBitmap::from_iter([1]))])
+            );
+            assert_eq!(staleness.pending_fill.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn input_update_dirties_only_the_updated_rows_and_retains_outputs() {
+        let table = fresh_function_table().await;
+        let result = table
+            .update()
+            .only_if("title = 'a'")
+            .column("body", "'changed'")
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(result.rows_updated, 1);
+        let dataset = table.as_native().unwrap().dataset.get().await.unwrap();
+        for output in ["search_text", "search_token_count"] {
+            let stale = function_plan(&dataset, output).await;
+            let mut dirty_rows = 0;
+            for fragment in dataset.get_fragments() {
+                if stale.needs_recompute(fragment.id() as u32) {
+                    let batch = fragment
+                        .scan()
+                        .project(&["title"])
+                        .unwrap()
+                        .try_into_batch()
+                        .await
+                        .unwrap();
+                    let titles = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<arrow_array::StringArray>()
+                        .unwrap();
+                    assert!(titles.iter().all(|title| title == Some("a")), "{stale:?}");
+                    dirty_rows += batch.num_rows();
+                }
+            }
+            assert_eq!(dirty_rows, 1, "{stale:?}");
+        }
+        assert_eq!(table.count_rows(Some("title = 'a' AND body = 'changed' AND search_text = 'a x' AND search_token_count = 2".into())).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn input_update_keeps_an_independent_function_binding_fresh() {
+        let batch = arrow_array::record_batch!(
+            ("title", Utf8, ["a", "b", "c", "d"]),
+            ("body", Utf8, ["x", "y", "z", "w"]),
+            ("search_text", Utf8, ["a x", "b y", "c z", "d w"]),
+            ("search_token_count", Int64, [2, 2, 2, 2]),
+            ("search_text_other", Utf8, ["a a", "b b", "c c", "d d"]),
+            ("search_token_count_other", Int64, [2, 2, 2, 2])
+        )
+        .unwrap();
+        let table = crate::connect("memory://")
+            .execute()
+            .await
+            .unwrap()
+            .create_table("independent_functions", batch)
+            .write_options(crate::table::WriteOptions {
+                lance_write_params: Some(WriteParams {
+                    max_rows_per_file: 2,
+                    ..Default::default()
+                }),
+            })
+            .execute()
+            .await
+            .unwrap();
+        let mut other = serde_json::to_value(text_features_binding("_other")).unwrap();
+        other["inputs"][1]["field_path"] = serde_json::json!("title");
+        other["inputs"][1]["field_id"] = other["inputs"][0]["field_id"].clone();
+        let bindings = [
+            text_features_binding(""),
+            serde_json::from_value(other).unwrap(),
+        ];
+        stamp_bindings(&table, &bindings).await;
+        let native = table.as_native().unwrap();
+        let mut dataset = native.dataset.get().await.unwrap().as_ref().clone();
+        for binding in &bindings {
+            let paths = binding
+                .inputs()
+                .iter()
+                .map(|input| input.field_path.clone())
+                .collect::<Vec<_>>();
+            let inputs = fields_for_paths(dataset.schema(), &paths).unwrap();
+            let signatures = signatures_for(&dataset, &[0, 1], &inputs).unwrap();
+            for output in binding.outputs() {
+                write_signatures(
+                    &mut dataset,
+                    &output.output_name,
+                    binding.binding_id(),
+                    signatures.clone(),
+                )
+                .await
+                .unwrap();
+            }
+        }
+        native.dataset.update(dataset);
+        table
+            .update()
+            .only_if("title = 'a'")
+            .column("body", "'changed'")
+            .execute()
+            .await
+            .unwrap();
+        let dataset = native.dataset.get().await.unwrap();
+        assert!(
+            function_plan(&dataset, "search_text")
+                .await
+                .needs_recompute(2)
+        );
+        let other = &bindings[1];
+        let inputs = fields_for_paths(dataset.schema(), &["title".into()]).unwrap();
+        for output in other.outputs() {
+            let stale =
+                staleness_against(&dataset, &output.output_name, other.binding_id(), &inputs)
+                    .await
+                    .unwrap();
+            assert!(
+                !stale.recompute_all && stale.dirty.is_empty() && stale.row_dirty.is_empty(),
+                "{stale:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn input_merge_dirties_only_the_updated_rows_and_retains_outputs() {
+        let table = fresh_function_table().await;
+        let source =
+            arrow_array::record_batch!(("title", Utf8, ["a"]), ("body", Utf8, ["changed"]))
+                .unwrap();
+        let mut merge = table.merge_insert(&["title"]);
+        merge.when_matched_update_all(None);
+        let result = merge
+            .execute(Box::new(RecordBatchIterator::new(
+                [Ok(source.clone())],
+                source.schema(),
+            )))
+            .await
+            .unwrap();
+        assert_eq!(result.num_updated_rows, 1);
+        let dataset = table.as_native().unwrap().dataset.get().await.unwrap();
+        for output in ["search_text", "search_token_count"] {
+            let stale = function_plan(&dataset, output).await;
+            let mut dirty_rows = 0;
+            for fragment in dataset.get_fragments() {
+                if stale.needs_recompute(fragment.id() as u32) {
+                    let batch = fragment
+                        .scan()
+                        .project(&["title"])
+                        .unwrap()
+                        .try_into_batch()
+                        .await
+                        .unwrap();
+                    let titles = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<arrow_array::StringArray>()
+                        .unwrap();
+                    assert!(titles.iter().all(|title| title == Some("a")), "{stale:?}");
+                    dirty_rows += batch.num_rows();
+                }
+            }
+            assert_eq!(dirty_rows, 1, "{stale:?}");
+        }
+        assert_eq!(table.count_rows(Some("title = 'a' AND body = 'changed' AND search_text = 'a x' AND search_token_count = 2".into())).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn input_merge_keeps_an_independent_function_binding_fresh() {
+        let batch = arrow_array::record_batch!(
+            ("title", Utf8, ["a", "b", "c", "d"]),
+            ("body", Utf8, ["x", "y", "z", "w"]),
+            ("search_text", Utf8, ["a x", "b y", "c z", "d w"]),
+            ("search_token_count", Int64, [2, 2, 2, 2]),
+            ("search_text_other", Utf8, ["a a", "b b", "c c", "d d"]),
+            ("search_token_count_other", Int64, [2, 2, 2, 2])
+        )
+        .unwrap();
+        let table = crate::connect("memory://")
+            .execute()
+            .await
+            .unwrap()
+            .create_table("independent_merge", batch)
+            .write_options(crate::table::WriteOptions {
+                lance_write_params: Some(WriteParams {
+                    max_rows_per_file: 2,
+                    ..Default::default()
+                }),
+            })
+            .execute()
+            .await
+            .unwrap();
+        let mut other = serde_json::to_value(text_features_binding("_other")).unwrap();
+        other["inputs"][1]["field_path"] = serde_json::json!("title");
+        other["inputs"][1]["field_id"] = other["inputs"][0]["field_id"].clone();
+        let bindings = [
+            text_features_binding(""),
+            serde_json::from_value(other).unwrap(),
+        ];
+        stamp_bindings(&table, &bindings).await;
+        let native = table.as_native().unwrap();
+        let mut dataset = native.dataset.get().await.unwrap().as_ref().clone();
+        for binding in &bindings {
+            let paths = binding
+                .inputs()
+                .iter()
+                .map(|input| input.field_path.clone())
+                .collect::<Vec<_>>();
+            let inputs = fields_for_paths(dataset.schema(), &paths).unwrap();
+            let signatures = signatures_for(&dataset, &[0, 1], &inputs).unwrap();
+            for output in binding.outputs() {
+                write_signatures(
+                    &mut dataset,
+                    &output.output_name,
+                    binding.binding_id(),
+                    signatures.clone(),
+                )
+                .await
+                .unwrap();
+            }
+        }
+        native.dataset.update(dataset);
+        let source =
+            arrow_array::record_batch!(("title", Utf8, ["a"]), ("body", Utf8, ["changed"]))
+                .unwrap();
+        let mut merge = table.merge_insert(&["title"]);
+        merge.when_matched_update_all(None);
+        merge
+            .execute(Box::new(RecordBatchIterator::new(
+                [Ok(source.clone())],
+                source.schema(),
+            )))
+            .await
+            .unwrap();
+        let dataset = native.dataset.get().await.unwrap();
+        assert!(
+            function_plan(&dataset, "search_text")
+                .await
+                .needs_recompute(2)
+        );
+        let other = &bindings[1];
+        let inputs = fields_for_paths(dataset.schema(), &["title".into()]).unwrap();
+        for output in other.outputs() {
+            let stale =
+                staleness_against(&dataset, &output.output_name, other.binding_id(), &inputs)
+                    .await
+                    .unwrap();
+            assert!(
+                !stale.recompute_all && stale.dirty.is_empty() && stale.row_dirty.is_empty(),
+                "{stale:?}"
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::same_definition(false)]
+    #[case::changed_definition(true)]
+    #[tokio::test]
+    async fn partial_refresh_preserves_only_current_definition(#[case] changed: bool) {
+        let table = fresh_function_table().await;
+        let batch =
+            arrow_array::record_batch!(("title", Utf8, ["a", "e"]), ("spare", Int32, [1, 1]))
+                .unwrap();
+        let mut merge = table.merge_insert(&["title"]);
+        merge.when_matched_update_all(None);
+        merge.when_not_matched_insert_all();
+        merge
+            .execute(Box::new(RecordBatchIterator::new(
+                [Ok(batch.clone())],
+                batch.schema(),
+            )))
+            .await
+            .unwrap();
+        let mut dataset = table
+            .as_native()
+            .unwrap()
+            .dataset
+            .get()
+            .await
+            .unwrap()
+            .as_ref()
+            .clone();
+        let inputs = fields_for_paths(dataset.schema(), &["title".into(), "body".into()]).unwrap();
+        let before = function_plan(&dataset, "search_text").await;
+        assert!(!before.pending_fill.is_empty());
+        assert!(before.dirty.is_empty());
+        // Refresh only the untouched fragment. Retained values elsewhere
+        // still belong to the old definition, even though their inputs match.
+        let definition = if changed {
+            "new-function-version"
+        } else {
+            "fb_01K3TEXT"
+        };
+        let pinned = dataset.clone();
+        let stale = staleness_against(&pinned, "search_text", definition, &inputs)
+            .await
+            .unwrap();
+        let computed = signatures_for(&dataset, &[1], &inputs).unwrap();
+        assert_eq!(computed.len(), 1);
+        record_freshness(
+            &mut dataset,
+            Some((&pinned, &stale)),
+            "search_text",
+            definition,
+            &inputs,
+            computed,
+        )
+        .await
+        .unwrap();
+        let after = staleness_against(&dataset, "search_text", definition, &inputs)
+            .await
+            .unwrap();
+        assert!(!after.is_dirty(1), "{after:?}");
+        if changed {
+            for fragment in dataset.get_fragments().iter().filter(|f| f.id() != 1) {
+                assert!(after.is_dirty(fragment.id() as u32), "{after:?}");
+            }
+            assert!(after.pending_fill.is_empty(), "{after:?}");
+        } else {
+            assert_eq!(after.pending_fill, before.pending_fill);
+            assert!(after.dirty.is_empty(), "{after:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn function_write_retains_pending_fill_across_another_update() {
+        let table = fresh_function_table().await;
+        let batch =
+            arrow_array::record_batch!(("title", Utf8, ["e"]), ("spare", Int32, [1])).unwrap();
+        let mut merge = table.merge_insert(&["title"]);
+        merge.when_not_matched_insert_all();
+        merge
+            .execute(Box::new(RecordBatchIterator::new(
+                [Ok(batch.clone())],
+                batch.schema(),
+            )))
+            .await
+            .unwrap();
+        table
+            .update()
+            .only_if("title = 'e'")
+            .column("spare", "2")
+            .execute()
+            .await
+            .unwrap();
+        let native = table.as_native().unwrap();
+        let mut dataset = native.dataset.get().await.unwrap().as_ref().clone();
+        let stale = function_plan(&dataset, "search_text").await;
+        assert!(stale.dirty.is_empty(), "{stale:?}");
+        assert_eq!(
+            stale.pending_fill.keys().copied().collect::<Vec<_>>(),
+            vec![3]
+        );
+
+        write_signatures(
+            &mut dataset,
+            "search_text",
+            "fb_01K3TEXT",
+            stale.pending_fill,
+        )
+        .await
+        .unwrap();
+        assert!(
+            function_plan(&dataset, "search_text")
+                .await
+                .pending_fill
+                .is_empty()
+        );
+        // An older pending-fill reference must not override a later completed
+        // stamp or make a genuinely changed input fresh.
+        let changed = lance::dataset::UpdateBuilder::new(Arc::new(dataset))
+            .update_where("title = 'e'")
+            .unwrap()
+            .set("body", "'changed'")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert!(
+            function_plan(&changed.new_dataset, "search_text")
+                .await
+                .is_dirty(4)
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::dirty_source("a", true)]
+    #[case::unrelated_dirty_fragment("c", false)]
+    #[tokio::test]
+    async fn function_write_preserves_pending_repairs(
+        #[case] title: &str,
+        #[case] dirty_product: bool,
+    ) {
+        let table = fresh_function_table().await;
+        let native = table.as_native().unwrap();
+        let mut dataset = native.dataset.get().await.unwrap().as_ref().clone();
+        let inputs = fields_for_paths(dataset.schema(), &["title".into(), "body".into()]).unwrap();
+        let signature = signatures_for(&dataset, &[0], &inputs).unwrap()[&0].clone();
+        begin_row_repair(
+            &mut dataset,
+            "search_text",
+            "fb_01K3TEXT",
+            &inputs,
+            "pending-refresh",
+            &BTreeMap::from([(
+                0,
+                RowRepair {
+                    signature,
+                    rows: RoaringBitmap::from_iter([0]),
+                },
+            )]),
+        )
+        .await
+        .unwrap();
+        let prior = stored_row_states(&dataset, "search_text").await;
+        native.dataset.update(dataset);
+        table
+            .update()
+            .only_if(format!("title = '{title}'"))
+            .column("spare", "1")
+            .execute()
+            .await
+            .unwrap();
+        let dataset = native.dataset.get().await.unwrap();
+        let stale = function_plan(&dataset, "search_text").await;
+        assert_eq!(stale.is_dirty(2), dirty_product, "{stale:?}");
+        assert_eq!(stored_row_states(&dataset, "search_text").await, prior);
+    }
+
+    #[rstest::rstest]
+    #[case::input("body", "'changed'")]
+    #[case::output("search_text", "'uncomputed'")]
+    #[tokio::test]
+    async fn function_write_does_not_certify_changed_values(
+        #[case] column: &str,
+        #[case] value: &str,
+    ) {
+        let table = fresh_function_table().await;
+        let dataset = table.as_native().unwrap().dataset.get().await.unwrap();
+        let result = lance::dataset::UpdateBuilder::new(dataset)
+            .update_where("title = 'a'")
+            .unwrap()
+            .set(column, value)
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        let mut after = result.new_dataset.as_ref().clone();
+        let version = after.version().version;
+        preserve_function_freshness(
+            &mut after,
+            FunctionWrite::Update {
+                columns: &[column.into()],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(after.version().version, version);
+        assert!(function_plan(&after, "search_text").await.is_dirty(2));
+    }
+
+    #[rstest::rstest]
+    #[case::input_same_rows("body", "a", true, 1)]
+    #[case::input_other_rows("body", "c", false, 1)]
+    #[case::input_no_rows("body", "missing", false, 0)]
+    #[case::output_same_rows("search_text", "a", true, 1)]
+    #[case::output_other_rows("search_text", "c", false, 1)]
+    #[case::output_no_rows("search_text", "missing", false, 0)]
+    #[tokio::test]
+    async fn function_write_preserves_prior_invalidation(
+        #[case] changed_column: &str,
+        #[case] title: &str,
+        #[case] dirty_product: bool,
+        #[case] expected_updated_rows: u64,
+    ) {
+        let table = fresh_function_table().await;
+        let native = table.as_native().unwrap();
+        let result = lance::dataset::UpdateBuilder::new(native.dataset.get().await.unwrap())
+            .update_where("title = 'a'")
+            .unwrap()
+            .set(changed_column, "'changed'")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert!(
+            function_plan(&result.new_dataset, "search_text")
+                .await
+                .is_dirty(2)
+        );
+        native.dataset.update(result.new_dataset.as_ref().clone());
+
+        let before_version = table.version().await.unwrap();
+        let update = table
+            .update()
+            .only_if(format!("title = '{title}'"))
+            .column("spare", "1")
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(update.rows_updated, expected_updated_rows);
+        let dataset = native.dataset.get().await.unwrap();
+        if expected_updated_rows == 0 {
+            assert_eq!(update.version, before_version);
+            assert_eq!(dataset.version().version, before_version);
+        }
+        let stale = function_plan(&dataset, "search_text").await;
+        assert_eq!(stale.is_dirty(3), dirty_product, "{stale:?}");
+        if !dirty_product {
+            assert!(
+                stale.is_dirty(2),
+                "the earlier invalidation was lost: {stale:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn function_write_keeps_a_changed_definition_stale() {
+        let table = fresh_function_table().await;
+        let native = table.as_native().unwrap();
+        let mut dataset = native.dataset.get().await.unwrap().as_ref().clone();
+        dataset
+            .update_field_metadata()
+            .update(
+                "search_text",
+                [(DEFINITION_VERSION_META_KEY, Some("old-function-version"))],
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        native.dataset.update(dataset);
+        table.update().column("spare", "1").execute().await.unwrap();
+        assert!(
+            function_plan(native.dataset.get().await.unwrap().as_ref(), "search_text")
+                .await
+                .recompute_all
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::delete(false)]
+    #[case::restore(true)]
+    #[tokio::test]
+    async fn function_write_cannot_stamp_over_a_concurrent_commit(#[case] restore: bool) {
+        let table = fresh_function_table().await;
+        let dataset = table.as_native().unwrap().dataset.get().await.unwrap();
+        let before_version = dataset.version().version;
+        let result = lance::dataset::UpdateBuilder::new(dataset)
+            .update_where("title = 'a'")
+            .unwrap()
+            .set("spare", "1")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        let mut staged = result.new_dataset.as_ref().clone();
+        let mut concurrent = staged.clone();
+        if restore {
+            concurrent = concurrent.checkout_version(before_version).await.unwrap();
+            concurrent.restore().await.unwrap();
+        } else {
+            concurrent.delete("title = 'd'").await.unwrap();
+        }
+        let current_version = concurrent.version().version;
+        let before = field_meta(&concurrent, "search_text", SOURCE_SIGNATURE_META_KEY);
+        assert!(
+            preserve_function_freshness(
+                &mut staged,
+                FunctionWrite::Update {
+                    columns: &["spare".into()]
+                }
+            )
+            .await
+            .is_err()
+        );
+        concurrent.checkout_latest().await.unwrap();
+        assert_eq!(concurrent.version().version, current_version);
+        assert_eq!(
+            field_meta(&concurrent, "search_text", SOURCE_SIGNATURE_META_KEY),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn function_write_retains_inherited_compaction_freshness() {
+        let table = fresh_function_table().await;
+        let native = table.as_native().unwrap();
+        let mut dataset = native.dataset.get().await.unwrap().as_ref().clone();
+        compact(&mut dataset).await;
+        assert!(
+            !function_plan(&dataset, "search_text")
+                .await
+                .inherited
+                .is_empty()
+        );
+        native.dataset.update(dataset);
+        table
+            .update()
+            .only_if("title = 'a'")
+            .column("spare", "1")
+            .execute()
+            .await
+            .unwrap();
+        let dataset = native.dataset.get().await.unwrap();
+        let stale = function_plan(&dataset, "search_text").await;
+        assert!(stale.dirty.is_empty(), "{stale:?}");
+        assert_eq!(dataset.get_fragments().len(), 2);
+    }
 
     /// Two fragments of 50 rows, `id` and `value`, with `doubled` declared
     /// all-null against `value`, tracked from birth.
@@ -1813,6 +4297,41 @@ mod tests {
             .unwrap();
     }
 
+    async fn stamp_v2(
+        dataset: &mut Dataset,
+        column: &str,
+        definition: &str,
+        entries: SignatureMap,
+    ) {
+        let reference = write_sidecar_bytes(
+            dataset,
+            encode_v2_sidecar(&FreshnessState {
+                signatures: entries,
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let describes = dataset.version().version.to_string();
+        dataset
+            .update_field_metadata()
+            .update(
+                column,
+                [
+                    (SOURCE_SIGNATURE_META_KEY.to_string(), reference),
+                    (
+                        DEFINITION_VERSION_META_KEY.to_string(),
+                        definition.to_string(),
+                    ),
+                    (RECORDED_AT_VERSION_META_KEY.to_string(), describes),
+                ],
+            )
+            .unwrap()
+            .await
+            .unwrap();
+    }
+
     fn fragment_signature(dataset: &Dataset, fragment_id: u32) -> String {
         signature_of(dataset, fragment_id, &inputs(dataset))
             .unwrap()
@@ -1839,6 +4358,15 @@ mod tests {
                 (3, DirtyRows::Rows(RoaringBitmap::from_iter([1, 4, 9]))),
                 (7, DirtyRows::AllExcept(RoaringBitmap::from_iter([0, 2]))),
             ]),
+            failure_coverage: FailureRows::from([
+                (3, RoaringBitmap::from_iter([1, 2, 4, 9])),
+                (7, RoaringBitmap::from_iter([0, 1, 2, 3])),
+            ]),
+            failed_rows: FailureRows::from([
+                (3, RoaringBitmap::from_iter([1])),
+                (7, RoaringBitmap::from_iter([1, 3])),
+            ]),
+            failure_evidence_recorded: true,
         };
         let encoded = encode_sidecar(&state).unwrap();
         assert_eq!(encoded[4], SIDECAR_FORMAT);
@@ -1858,7 +4386,389 @@ mod tests {
         let state = decode_sidecar(&encode_legacy_sidecar(&signatures).unwrap()).unwrap();
         assert_eq!(state.signatures, signatures);
         assert!(state.row_state.is_empty());
+        assert!(state.failure_coverage.is_empty());
+        assert!(state.failed_rows.is_empty());
+        assert!(!state.failure_evidence_recorded);
         assert!(state.basis.is_empty());
+    }
+
+    #[test]
+    fn v2_sidecar_decodes_with_unknown_failure_evidence() {
+        let state = FreshnessState {
+            signatures: SignatureMap::from([(1, "0000000000000001".to_string())]),
+            row_state: RowStateMap::from([(1, DirtyRows::Rows(RoaringBitmap::from_iter([2, 3])))]),
+            basis: "legacy-intent".to_string(),
+            intent_id: Uuid::from_u128(1),
+            ..Default::default()
+        };
+        let decoded = decode_sidecar(&encode_v2_sidecar(&state).unwrap()).unwrap();
+        assert_eq!(decoded, state);
+        assert!(decoded.failure_coverage.is_empty());
+        assert!(decoded.failed_rows.is_empty());
+        assert!(!decoded.failure_evidence_recorded);
+    }
+
+    #[tokio::test]
+    async fn a_first_partial_write_keeps_untouched_legacy_rows_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(dir.path().to_str().unwrap()).await;
+        let definition = definition_version(EXPRESSION);
+        let ids = inputs(&dataset);
+        let entries = signatures_for(&dataset, &[0, 1], &ids).unwrap();
+        stamp_v2(&mut dataset, COLUMN, &definition, entries).await;
+
+        let StrictFreshness::Uncertified { staleness } =
+            strict_freshness_against(&dataset, COLUMN, &definition, &ids)
+                .await
+                .unwrap()
+        else {
+            panic!("the v2 sidecar should yield a readable uncertified plan");
+        };
+        assert_eq!(staleness, StalenessPlan::default());
+
+        let selected = RoaringBitmap::from_iter([1, 2]);
+        let repairs = BTreeMap::from([(0, repair(&dataset, 0, selected.clone()))]);
+        let token = begin_row_repair(
+            &mut dataset,
+            COLUMN,
+            &definition,
+            &ids,
+            "legacy-partial",
+            &repairs,
+        )
+        .await
+        .unwrap();
+        finish_row_repair_with_failures(
+            &mut dataset,
+            COLUMN,
+            &definition,
+            &ids,
+            &token,
+            &BTreeMap::from([(0, RoaringBitmap::from_iter([2]))]),
+            &BTreeMap::from([(0, RoaringBitmap::from_iter([1]))]),
+            &FailureEvidence {
+                known_rows: BTreeMap::from([(0, selected)]),
+                failed_rows: BTreeMap::from([(0, RoaringBitmap::from_iter([1]))]),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let StrictFreshness::Certified {
+            staleness,
+            failures,
+        } = strict_freshness_against(&dataset, COLUMN, &definition, &ids)
+            .await
+            .unwrap()
+        else {
+            panic!("partial v3 evidence is still readable");
+        };
+        assert_eq!(
+            staleness.row_dirty.get(&0),
+            Some(&DirtyRows::Rows(RoaringBitmap::from_iter([1])))
+        );
+        assert_eq!(
+            failures.known_rows.get(&0),
+            Some(&RoaringBitmap::from_iter([1, 2])),
+            "only the rows this partial publication observed are covered"
+        );
+        assert_eq!(
+            failures.failed_rows.get(&0),
+            Some(&RoaringBitmap::from_iter([1]))
+        );
+        assert!(
+            !failures.known_rows.contains_key(&1),
+            "the untouched legacy fragment remains unknown"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_successful_retry_clears_only_its_failed_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(dir.path().to_str().unwrap()).await;
+        let definition = definition_version(EXPRESSION);
+        let ids = inputs(&dataset);
+        let signatures = signatures_for(&dataset, &[0, 1], &ids).unwrap();
+        stamp_v2(&mut dataset, COLUMN, &definition, signatures).await;
+
+        let first_selected = RoaringBitmap::from_iter([1, 2]);
+        let first_repairs = BTreeMap::from([(0, repair(&dataset, 0, first_selected.clone()))]);
+        let first = begin_row_repair(
+            &mut dataset,
+            COLUMN,
+            &definition,
+            &ids,
+            "failed-wave",
+            &first_repairs,
+        )
+        .await
+        .unwrap();
+        finish_row_repair_with_failures(
+            &mut dataset,
+            COLUMN,
+            &definition,
+            &ids,
+            &first,
+            &BTreeMap::from([(0, RoaringBitmap::from_iter([2]))]),
+            &BTreeMap::from([(0, RoaringBitmap::from_iter([1]))]),
+            &FailureEvidence {
+                known_rows: BTreeMap::from([(0, first_selected)]),
+                failed_rows: BTreeMap::from([(0, RoaringBitmap::from_iter([1]))]),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let retry_selected = RoaringBitmap::from_iter([1]);
+        let retry_repairs = BTreeMap::from([(0, repair(&dataset, 0, retry_selected.clone()))]);
+        let retry = begin_row_repair(
+            &mut dataset,
+            COLUMN,
+            &definition,
+            &ids,
+            "successful-retry",
+            &retry_repairs,
+        )
+        .await
+        .unwrap();
+        finish_row_repair_with_failures(
+            &mut dataset,
+            COLUMN,
+            &definition,
+            &ids,
+            &retry,
+            &BTreeMap::from([(0, retry_selected.clone())]),
+            &BTreeMap::new(),
+            &FailureEvidence {
+                known_rows: BTreeMap::from([(0, retry_selected)]),
+                failed_rows: BTreeMap::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let StrictFreshness::Certified { failures, .. } =
+            strict_freshness_against(&dataset, COLUMN, &definition, &ids)
+                .await
+                .unwrap()
+        else {
+            panic!("status should remain readable");
+        };
+        assert!(!failures.failed_rows.contains_key(&0));
+        assert_eq!(
+            failures.known_rows.get(&0),
+            Some(&RoaringBitmap::from_iter([1, 2]))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_old_attempt_cannot_rewrite_a_newer_signature_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(dir.path().to_str().unwrap()).await;
+        let definition = definition_version(EXPRESSION);
+        let ids = inputs(&dataset);
+        let old = dataset.clone();
+        let old_inputs = ids.clone();
+        let old_signature = signature_of(&old, 0, &old_inputs).unwrap().unwrap();
+
+        rewrite_value(&mut dataset, 0).await;
+        let new_signature = signature_of(&dataset, 0, &inputs(&dataset))
+            .unwrap()
+            .unwrap();
+        assert_ne!(old_signature, new_signature);
+
+        let current_entries = signatures_for(&dataset, &[0, 1], &inputs(&dataset)).unwrap();
+        write_signatures(&mut dataset, COLUMN, &definition, current_entries.clone())
+            .await
+            .unwrap();
+        let StoredFreshnessState::Present {
+            state: mut current_state,
+            ..
+        } = stored_freshness_state(&dataset, COLUMN).await
+        else {
+            panic!("new attempt state");
+        };
+        current_state
+            .failure_coverage
+            .insert(0, RoaringBitmap::from_iter([3, 4]));
+        current_state
+            .failed_rows
+            .insert(0, RoaringBitmap::from_iter([4]));
+        let write = write_freshness_state(
+            &mut dataset,
+            COLUMN,
+            &definition,
+            current_state.clone(),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(write.version > 0);
+        let new_evidence = FailureEvidence {
+            known_rows: current_state.failure_coverage.clone(),
+            failed_rows: current_state.failed_rows.clone(),
+        };
+
+        let record = record_freshness_with_failures(
+            &mut dataset,
+            None,
+            COLUMN,
+            &definition,
+            &old_inputs,
+            SignatureMap::from([(0, old_signature)]),
+            &FailureEvidence {
+                known_rows: BTreeMap::from([(0, RoaringBitmap::from_iter([1, 2]))]),
+                failed_rows: BTreeMap::from([(0, RoaringBitmap::from_iter([1]))]),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!((record.recorded, record.moved), (0, 1));
+
+        let StrictFreshness::Certified { failures, .. } =
+            strict_freshness_against(&dataset, COLUMN, &definition, &inputs(&dataset))
+                .await
+                .unwrap()
+        else {
+            panic!("current signature evidence should remain readable");
+        };
+        assert_eq!(failures.known_rows, new_evidence.known_rows);
+        assert_eq!(failures.failed_rows, new_evidence.failed_rows);
+        assert_eq!(
+            failures.failed_rows.get(&0),
+            Some(&RoaringBitmap::from_iter([4])),
+            "old S1 failure must not replace the S2 failure"
+        );
+        assert!(!failures.known_rows.contains_key(&1));
+    }
+
+    #[test]
+    fn failure_evidence_must_be_a_subset_of_coverage() {
+        let state = FreshnessState {
+            signatures: SignatureMap::from([(3, "0000000000000003".to_string())]),
+            failure_coverage: FailureRows::from([(3, RoaringBitmap::from_iter([1]))]),
+            failed_rows: FailureRows::from([(3, RoaringBitmap::from_iter([2]))]),
+            ..Default::default()
+        };
+        let error = encode_sidecar(&state).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("failed rows are not covered by failure evidence"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_row_freshness_is_only_visible_in_its_publishing_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut dataset = table(uri).await;
+        stamp_all(&mut dataset).await;
+        let before = dataset.version().version;
+        let definition = definition_version(EXPRESSION);
+        let ids = inputs(&dataset);
+        let selected = RoaringBitmap::from_iter([1, 2]);
+        let repairs = BTreeMap::from([(0, repair(&dataset, 0, selected.clone()))]);
+        let failed = BTreeMap::from([(0, RoaringBitmap::from_iter([2]))]);
+        let prepared = prepare_row_repair_publication(
+            &dataset,
+            COLUMN,
+            &definition,
+            &ids,
+            &RowRepairPublication {
+                repairs: &repairs,
+                filled: &BTreeMap::from([(0, RoaringBitmap::from_iter([1]))]),
+                skipped: &failed,
+                failures: &FailureEvidence {
+                    known_rows: BTreeMap::from([(0, selected.clone())]),
+                    failed_rows: failed.clone(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(prepared.clean_fragments.is_empty());
+        let reader = Dataset::open(uri).await.unwrap();
+        assert_eq!(reader.version().version, before);
+        assert!(!plan(&reader).await.needs_recompute(0));
+
+        dataset
+            .update_field_metadata()
+            .update(COLUMN, prepared.updates)
+            .unwrap()
+            .with_expected_latest_version(before)
+            .await
+            .unwrap();
+        let reader = Dataset::open(uri)
+            .await
+            .unwrap()
+            .checkout_version(before + 1)
+            .await
+            .unwrap();
+        let StrictFreshness::Certified {
+            staleness,
+            failures,
+        } = strict_freshness_against(&reader, COLUMN, &definition, &ids)
+            .await
+            .unwrap()
+        else {
+            panic!("the existing reader should see a complete failure certificate");
+        };
+        assert_eq!(failures.known_rows[&0], selected);
+        assert_eq!(failures.failed_rows, failed);
+        assert_eq!(
+            staleness.row_dirty[&0].live_dirty_rows(&selected),
+            failed[&0]
+        );
+        assert_eq!(
+            field_meta(&reader, COLUMN, RECORDED_AT_VERSION_META_KEY),
+            Some((before + 1).to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_row_repair_certifies_a_fragment_when_its_last_live_rows_are_filled() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut dataset = table(uri).await;
+        dataset.delete("id = 2").await.unwrap();
+        let definition = definition_version(EXPRESSION);
+        let first = RoaringBitmap::from_iter([0, 1]);
+        let mut tail = RoaringBitmap::new();
+        tail.insert_range(3..50);
+        for (rows, complete) in [(first, false), (tail, true)] {
+            let version = dataset.version().version;
+            let prepared = prepare_row_repair_publication(
+                &dataset,
+                COLUMN,
+                &definition,
+                &inputs(&dataset),
+                &RowRepairPublication {
+                    repairs: &BTreeMap::from([(0, repair(&dataset, 0, rows.clone()))]),
+                    filled: &BTreeMap::from([(0, rows)]),
+                    skipped: &BTreeMap::new(),
+                    failures: &FailureEvidence::default(),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(prepared.clean_fragments.contains(&0), complete);
+            dataset
+                .update_field_metadata()
+                .update(COLUMN, prepared.updates)
+                .unwrap()
+                .with_expected_latest_version(version)
+                .await
+                .unwrap();
+            let reader = Dataset::open(uri).await.unwrap();
+            assert_eq!(plan(&reader).await.needs_recompute(0), !complete);
+            assert!(plan(&reader).await.needs_recompute(1));
+        }
     }
 
     #[tokio::test]
@@ -2542,6 +5452,269 @@ mod tests {
         let plan = plan(&dataset).await;
         assert!(plan.dirty.contains(&product), "{plan:?}");
         assert!(!plan.row_dirty.contains_key(&product), "{plan:?}");
+    }
+
+    #[tokio::test]
+    async fn ordered_compaction_carries_live_dirty_ranks_across_destinations_and_repair() {
+        use lance::dataset::UpdateBuilder;
+        use lance::dataset::index::DatasetIndexRemapperOptions;
+        use lance::dataset::optimize::{
+            CompactionOptions, CompactionTask, TaskData, commit_compaction,
+        };
+        use lance_core::utils::address::RowAddress;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(dir.path().to_str().unwrap()).await;
+        stamp_all(&mut dataset).await;
+        let definition = definition_version(EXPRESSION);
+        let input_fields = inputs(&dataset);
+        let initially_dirty = BTreeMap::from([
+            (0, RoaringBitmap::from_iter([0, 1, 17, 46])),
+            (1, RoaringBitmap::from_iter([2, 29])),
+        ]);
+        let repairs = initially_dirty
+            .iter()
+            .map(|(&id, rows)| (id, repair(&dataset, id, rows.clone())))
+            .collect();
+        let token = begin_row_repair(
+            &mut dataset,
+            COLUMN,
+            &definition,
+            &input_fields,
+            "initial-intent",
+            &repairs,
+        )
+        .await
+        .unwrap();
+        let prior_outcomes = FailureEvidence {
+            known_rows: initially_dirty.clone(),
+            failed_rows: BTreeMap::from([(0, RoaringBitmap::from_iter([1, 46]))]),
+        };
+        finish_row_repair_with_failures(
+            &mut dataset,
+            COLUMN,
+            &definition,
+            &input_fields,
+            &token,
+            &BTreeMap::new(),
+            &initially_dirty,
+            &prior_outcomes,
+            None,
+        )
+        .await
+        .unwrap();
+        let update = UpdateBuilder::new(Arc::new(dataset))
+            .update_where("id IN (1, 4, 78)")
+            .unwrap()
+            .set("value", "value + 100")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        dataset = update.new_dataset.as_ref().clone();
+        let options = CompactionOptions {
+            target_rows_per_fragment: 50,
+            defer_index_remap: true,
+            ..Default::default()
+        };
+        let task = CompactionTask {
+            task: TaskData::rewrite_fragments(dataset.manifest().fragments.as_ref().clone()),
+            read_version: dataset.version_id(),
+            options: options.clone(),
+        };
+        let rewrite = task.execute(&dataset).await.unwrap();
+        commit_compaction(
+            &mut dataset,
+            vec![rewrite],
+            Arc::new(DatasetIndexRemapperOptions::default()),
+            &options,
+        )
+        .await
+        .unwrap();
+        let expected = [0, 1, 4, 17, 46, 52, 78, 79];
+        let StrictFreshness::Certified {
+            staleness: carried,
+            failures,
+        } = strict_freshness_against(&dataset, COLUMN, &definition, &input_fields)
+            .await
+            .unwrap()
+        else {
+            panic!("expected current failure evidence");
+        };
+        assert!(carried.dirty.is_empty(), "{carried:?}");
+        assert!(
+            carried.row_dirty.len() > 1,
+            "expected mixed products on both sides of a boundary: {carried:?}"
+        );
+        let batch = dataset
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .with_row_address()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int32Array>()
+            .unwrap();
+        let addresses = batch
+            .column_by_name(ROW_ADDR)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        let mut actual = Vec::new();
+        let mut failed = Vec::new();
+        for (id, address) in ids.values().iter().zip(addresses.values()) {
+            let address = RowAddress::from(*address);
+            if failures
+                .failed_rows
+                .get(&address.fragment_id())
+                .is_some_and(|rows| rows.contains(address.row_offset()))
+            {
+                failed.push(*id);
+            }
+            if carried
+                .row_dirty
+                .get(&address.fragment_id())
+                .is_some_and(|rows| {
+                    rows.live_dirty_rows(&RoaringBitmap::from_iter([address.row_offset()]))
+                        .contains(address.row_offset())
+                })
+            {
+                actual.push(*id);
+            }
+        }
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            failed,
+            [46],
+            "a rewritten row loses its former failure outcome"
+        );
+
+        // A wave completes only one of the dirty rows. Its new sidecar must
+        // retain all other dirty rows and only those rows, across both products.
+        let (&id, DirtyRows::Rows(dirty)) = carried.row_dirty.first_key_value().unwrap() else {
+            panic!("expected individual dirty offsets");
+        };
+        let filled = RoaringBitmap::from_iter([dirty.min().unwrap()]);
+        let repairs = BTreeMap::from([(id, repair(&dataset, id, filled.clone()))]);
+        let mut expected_dirty = carried.row_dirty;
+        expected_dirty.get_mut(&id).unwrap().mark_clean(&filled);
+        let token = begin_row_repair(
+            &mut dataset,
+            COLUMN,
+            &definition,
+            &input_fields,
+            "partial-wave",
+            &repairs,
+        )
+        .await
+        .unwrap();
+        finish_row_repair(
+            &mut dataset,
+            COLUMN,
+            &definition,
+            &input_fields,
+            &token,
+            &BTreeMap::from([(id, filled)]),
+            &BTreeMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let StrictFreshness::Certified {
+            staleness: after,
+            failures: after_failures,
+        } = strict_freshness_against(&dataset, COLUMN, &definition, &input_fields)
+            .await
+            .unwrap()
+        else {
+            panic!("expected retained failure evidence");
+        };
+        assert!(after.dirty.is_empty(), "{after:?}");
+        assert_eq!(after.row_dirty, expected_dirty);
+        assert_eq!(after_failures.failed_rows, failures.failed_rows);
+        assert!(
+            after.inherited.is_empty(),
+            "inherited state should be persisted: {after:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rewrite_whose_predecessor_was_cleaned_up_is_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let mut dataset = table(uri).await;
+        stamp_all(&mut dataset).await;
+        let product = compact(&mut dataset).await;
+        let predecessor = dataset
+            .checkout_version(dataset.version_id() - 1)
+            .await
+            .unwrap();
+        let path = predecessor.manifest_location().path.clone();
+        let store = dataset.object_store(None).await.unwrap();
+        store.delete(&path).await.unwrap();
+        let dataset = Dataset::open(uri).await.unwrap();
+        assert!(matches!(
+            dataset.checkout_version(predecessor.version_id()).await,
+            Err(lance_core::Error::DatasetNotFound { .. })
+        ));
+        assert_eq!(plan(&dataset).await.dirty, HashSet::from([product]));
+    }
+
+    #[tokio::test]
+    async fn a_rewrite_beyond_the_history_window_is_dirty() {
+        let mut dataset = table("memory://freshness_history_window").await;
+        stamp_all(&mut dataset).await;
+        let recorded = dataset.version_id();
+        let product = compact(&mut dataset).await;
+        assert!(plan(&dataset).await.inherited.contains_key(&product));
+        for ordinal in 0..MAX_CARRY_FORWARD_VERSIONS {
+            dataset
+                .update_field_metadata()
+                .update("value", [("test_history".to_string(), ordinal.to_string())])
+                .unwrap()
+                .await
+                .unwrap();
+        }
+        assert!(dataset.version_id() - recorded > MAX_CARRY_FORWARD_VERSIONS);
+        assert_eq!(plan(&dataset).await.dirty, HashSet::from([product]));
+    }
+
+    #[tokio::test]
+    async fn history_reads_have_a_bounded_window_and_replay_in_version_order() {
+        use futures::channel::oneshot;
+        use std::cell::RefCell;
+
+        let last = CARRY_FORWARD_READ_CONCURRENCY as u64 + 2;
+        let started = RefCell::new(Vec::new());
+        let (release, first) = oneshot::channel();
+        let mut first = Some(first);
+        let reads = buffered_history(1..=last, |version| {
+            let wait = if version == 1 { first.take() } else { None };
+            let started = &started;
+            async move {
+                started.borrow_mut().push(version);
+                if let Some(wait) = wait {
+                    wait.await.unwrap();
+                }
+                version
+            }
+        });
+        futures::pin_mut!(reads);
+        assert!(futures::poll!(reads.next()).is_pending());
+        assert_eq!(started.borrow().len(), CARRY_FORWARD_READ_CONCURRENCY);
+        release.send(()).unwrap();
+        assert_eq!(
+            reads.collect::<Vec<_>>().await,
+            (1..=last).collect::<Vec<_>>()
+        );
     }
 
     /// Strip the refresh's own keys: a column from before signatures existed.

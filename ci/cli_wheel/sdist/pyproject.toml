@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68", "setuptools-rust>=1.9"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lancedb-tools"
+dynamic = ["version"]
+description = "Command-line client for LanceDB SQL, profiles, and authentication"
+requires-python = ">=3.8"
+license = {text = "Apache-2.0"}
+readme = "CLI_README.md"
+
+[project.urls]
+Source = "https://github.com/lancedb/lancedb"
+
+[tool.setuptools]
+packages = []
+license-files = ["LICENSE", "RUST_THIRD_PARTY_LICENSES.html"]
+
+[tool.setuptools.dynamic]
+version = {file = "CLI_VERSION"}
+
+[[tool.setuptools-rust.bins]]
+target = "lancedb"
+path = "rust/lancedb/cli/Cargo.toml"
+cargo-manifest-args = ["--locked"]

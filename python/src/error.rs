@@ -26,6 +26,39 @@ impl<T> PythonErrorExt<T> for std::result::Result<T, LanceError> {
         match &self {
             Ok(_) => Ok(self.unwrap()),
             Err(err) => match err {
+                err if err.unsupported_metadata().is_some() => Python::attach(|py| {
+                    let cls = py
+                        .import(intern!(py, "lancedb.exceptions"))?
+                        .getattr(intern!(py, "UnsupportedMetadata"))?;
+                    Err(PyErr::from_value(cls.call1((err.to_string(),))?))
+                }),
+                err if err.pagination_error().is_some() => Python::attach(|py| {
+                    let pagination = err.pagination_error().expect("checked is_some");
+                    let exceptions = py.import(intern!(py, "lancedb.exceptions"))?;
+                    let py_err = match pagination {
+                        lancedb::query::PaginationError::InvalidPageToken { .. } => exceptions
+                            .getattr(intern!(py, "InvalidPageTokenError"))?
+                            .call1((err.to_string(),))?,
+                        lancedb::query::PaginationError::SnapshotExpired { version, .. } => {
+                            exceptions
+                                .getattr(intern!(py, "SnapshotExpiredError"))?
+                                .call1((err.to_string(), *version))?
+                        }
+                        lancedb::query::PaginationError::SnapshotMismatch { .. } => exceptions
+                            .getattr(intern!(py, "SnapshotMismatchError"))?
+                            .call1((err.to_string(),))?,
+                        lancedb::query::PaginationError::QueryMismatch { .. } => exceptions
+                            .getattr(intern!(py, "QueryMismatchError"))?
+                            .call1((err.to_string(),))?,
+                        lancedb::query::PaginationError::Unsupported { .. } => exceptions
+                            .getattr(intern!(py, "PaginationUnsupportedError"))?
+                            .call1((err.to_string(),))?,
+                        _ => exceptions
+                            .getattr(intern!(py, "PaginationError"))?
+                            .call1((err.to_string(),))?,
+                    };
+                    Err(PyErr::from_value(py_err))
+                }),
                 LanceError::InvalidInput { .. }
                 | LanceError::InvalidTableName { .. }
                 | LanceError::NotAMaterializedView { .. }
@@ -167,6 +200,28 @@ impl<T> PythonErrorExt<T> for std::result::Result<T, LanceError> {
 
                     err.setattr(intern!(py, "__cause__"), cause_err)?;
                     Err(PyErr::from_value(err))
+                }),
+                LanceError::ResponseInterrupted {
+                    request_id,
+                    batches,
+                    rows,
+                    table_version,
+                    source,
+                } => Python::attach(|py| {
+                    let error = py
+                        .import(intern!(py, "lancedb.remote.errors"))?
+                        .getattr(intern!(py, "ResponseInterruptedError"))?
+                        .call1((
+                            err.to_string(),
+                            request_id,
+                            *batches,
+                            *rows,
+                            *table_version,
+                            is_transport_error(&**source),
+                        ))?;
+                    let cause = http_from_rust_error(py, &**source, request_id, None)?;
+                    error.setattr(intern!(py, "__cause__"), cause)?;
+                    Err(PyErr::from_value(error))
                 }),
                 LanceError::Sql {
                     message,

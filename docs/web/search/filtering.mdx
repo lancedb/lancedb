@@ -8,8 +8,8 @@ availability:
   enterprise: available
 ---
 
-import { PyFilterSearch, TsFilterSearchBody, TsFilterSearchTail } from '/snippets/search_examples.mdx';
-import { RsExampleBody as RsFilterSearchBody, RsExampleTail as RsFilterSearchTail } from '/snippets/search_filter_search.mdx';
+import { PyCompareVectorFilterModes, PyFilterSearch, TsCompareVectorFilterModes, TsFilterSearchBody, TsFilterSearchTail } from '/snippets/search_examples.mdx';
+import { RsCompareVectorFilterModes, RsExampleBody as RsFilterSearchBody, RsExampleTail as RsFilterSearchTail } from '/snippets/search_filter_search.mdx';
 
 A filter restricts results to rows that satisfy a condition. Use it on its
 own to select records, or combine it with vector, full-text or hybrid search.
@@ -58,6 +58,84 @@ vector and full-text searches.
 
 SDK filters use SQL expressions without requiring a SQL connection. For
 Enterprise SQL queries, see [SELECT](/sql/dql/select#filtering).
+
+### Search a subset of a shared table {#search-a-subset-of-a-shared-table}
+
+Use prefiltering when you need the nearest match within a group, such as one
+character's memories in a shared table. On the sample table above, the closest
+vector belongs to the gardening record. Prefiltering returns the nearest animal
+record. Postfiltering takes the gardening record first, then discards it. Both
+queries below bypass the vector index so the difference comes from filter timing.
+
+<CodeGroup>
+  <CodeBlock filename="Python" language="python" icon="python">
+    {PyCompareVectorFilterModes}
+  </CodeBlock>
+  <CodeBlock filename="TypeScript" language="typescript" icon="square-js">
+    {TsCompareVectorFilterModes}
+  </CodeBlock>
+  <CodeBlock filename="Rust" language="rust" icon="rust">
+    {RsCompareVectorFilterModes}
+  </CodeBlock>
+</CodeGroup>
+
+For a filter that matches few rows, start with an exact search over the eligible
+rows. For larger groups, compare the latency and recall of approximate search
+using a [vector index](/indexing/vector-index). A [scalar index](/indexing/scalar-index)
+on the filter column can speed up finding eligible rows. Compare a shared table
+with one table per group using your own group sizes and query patterns before
+choosing a layout.
+
+## Prefilter with keys from another table {#prefilter-with-subquery}
+
+In LanceDB Embedded, use `IN (SELECT ...)` to restrict vector or full-text
+search to keys in another table in the same namespace. Use unqualified table
+names in the subquery. LanceDB computes the matching row IDs before ranking
+candidates, so `limit(1)` returns the best eligible row. When namespace query
+pushdown is enabled, this filter requires the client to have access to the
+table storage.
+
+Use a positive `IN (SELECT ...)` predicate on its own or join it to other
+conditions with `AND`. `OR` is allowed in a separate condition, such as
+`(status = 'draft' OR status = 'published') AND document_id IN (SELECT document_id FROM team_documents)`.
+A membership subquery wrapped in `OR`, `NOT`, or `IS NULL`, a `NOT IN (SELECT ...)`
+predicate, or a nested membership subquery returns an error. Literal `IN`
+and `NOT IN` lists keep their usual behavior.
+
+<CodeGroup>
+```python Python icon="python"
+matches = (
+    chunks.search(query_vector)
+    .where(
+        "document_id IN (SELECT document_id FROM team_documents WHERE team_id = 'Team 1')"
+    )
+    .limit(1)
+    .to_arrow()
+)
+```
+
+```typescript TypeScript icon="square-js"
+const matches = await chunks
+  .vectorSearch(queryVector)
+  .where(
+    "document_id IN (SELECT document_id FROM team_documents WHERE team_id = 'Team 1')",
+  )
+  .limit(1)
+  .toArray();
+```
+
+```rust Rust icon="rust"
+use lancedb::query::{ExecutableQuery, QueryBase};
+
+let matches = chunks
+    .query()
+    .nearest_to(query_vector)?
+    .only_if("document_id IN (SELECT document_id FROM team_documents WHERE team_id = 'Team 1')")
+    .limit(1)
+    .execute()
+    .await?;
+```
+</CodeGroup>
 
 ## Filtering examples by language {#example-metadata-filtering}
 

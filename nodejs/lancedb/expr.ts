@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { bindErrorTranslator } from "./errors";
 import {
   Expr as NativeExpr,
   col as nativeCol,
@@ -43,7 +44,7 @@ export class Expr {
   inner: NativeExpr;
 
   constructor(inner: NativeExpr) {
-    this.inner = inner;
+    this.inner = bindErrorTranslator(inner);
   }
 
   /** Compare for equality. */

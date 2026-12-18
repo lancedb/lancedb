@@ -9,6 +9,7 @@ import inspect
 import sys
 import types
 from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime, time, timedelta
 from enum import Enum
 from typing import (
@@ -27,6 +28,8 @@ from typing import (
 import pyarrow as pa
 import pydantic
 from pydantic_core import CoreSchema, core_schema
+
+from .schema import _validate_nullable, _validate_vector_dimension
 
 if TYPE_CHECKING:
     from pydantic.fields import FieldInfo
@@ -75,6 +78,16 @@ def Vector(
     nullable : bool, optional
         Whether the vector is nullable, by default it is True.
 
+    Raises
+    ------
+    TypeError
+        If ``dim`` is a boolean or cannot be interpreted as an integer, or if
+        ``nullable`` is neither ``bool`` nor ``numpy.bool_``.
+    ValueError
+        If ``dim`` is not positive.
+    OverflowError
+        If ``dim`` does not fit in a 32-bit signed integer.
+
     Examples
     --------
 
@@ -102,9 +115,13 @@ def Vector(
         class MyModel(LanceModel):
             text: str = embeddings.SourceField()
             vector: list[float] = embeddings.VectorField()
+
     """
 
     # TODO: make a public parameterized type.
+    dim = _validate_vector_dimension(dim, "dim")
+    nullable = _validate_nullable(nullable)
+
     class FixedSizeList(list, FixedSizeListMixin):
         def __repr__(self):
             return f"FixedSizeList(dim={dim})"
@@ -167,6 +184,16 @@ def MultiVector(
     nullable : bool, optional
         Whether the multi-vector is nullable, by default it is True.
 
+    Raises
+    ------
+    TypeError
+        If ``dim`` is a boolean or cannot be interpreted as an integer, or if
+        ``nullable`` is neither ``bool`` nor ``numpy.bool_``.
+    ValueError
+        If ``dim`` is not positive.
+    OverflowError
+        If ``dim`` does not fit in a 32-bit signed integer.
+
     Examples
     --------
 
@@ -183,7 +210,11 @@ def MultiVector(
     ...     pa.field("text", pa.utf8(), False),
     ...     pa.field("embeddings", pa.list_(pa.list_(pa.float32(), 128)))
     ... ])
+
     """
+
+    dim = _validate_vector_dimension(dim, "dim")
+    nullable = _validate_nullable(nullable)
 
     class MultiVectorList(list, FixedSizeListMixin):
         def __repr__(self):
@@ -227,6 +258,15 @@ def MultiVector(
     return MultiVectorList
 
 
+def _raise_bare_multivector_error(*_args):
+    raise TypeError(
+        "MultiVector must be parameterized with a dimension, e.g. MultiVector(128)."
+    )
+
+
+setattr(MultiVector, "__get_pydantic_core_schema__", _raise_bare_multivector_error)
+
+
 def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
     """Convert a field with native Python type to Arrow data type.
 
@@ -245,10 +285,22 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
         return pa.bool_()
     elif py_type is bytes:
         return pa.binary()
-    elif py_type is date:
+    elif py_type in (date, pydantic.PastDate, pydantic.FutureDate):
         return pa.date32()
-    elif py_type is datetime:
+    elif py_type in (datetime, pydantic.PastDatetime, pydantic.FutureDatetime):
+        # PastDatetime/FutureDatetime only constrain the value and accept naive and
+        # aware values alike, so they are stored like a plain datetime.
         tz = get_extras(field, "tz")
+        return pa.timestamp("us", tz=tz)
+    elif py_type is pydantic.NaiveDatetime:
+        if get_extras(field, "tz") is not None:
+            raise ValueError(
+                "NaiveDatetime fields cannot specify a non-None 'tz' in "
+                "json_schema_extra. Remove the 'tz' setting or use AwareDatetime."
+            )
+        return pa.timestamp("us")
+    elif py_type is pydantic.AwareDatetime:
+        tz = get_extras(field, "tz") or "UTC"
         return pa.timestamp("us", tz=tz)
     elif py_type is time:
         return pa.time64("us")
@@ -256,14 +308,32 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
         return pa.duration("us")
     elif get_origin(py_type) is Literal:
         # Store a Literal as the type of its values, e.g. Literal["a", "b"] as utf8.
-        value_types = {type(value) for value in get_args(py_type)}
+        # A None value makes the field nullable and has no type of its own.
+        value_types = {type(value) for value in _literal_values_without_none(py_type)}
         if len(value_types) != 1:
             raise TypeError(
                 "Converting Pydantic type to Arrow Type: unsupported type "
                 f"{py_type}. All values of a Literal must have the same type."
             )
         return _pydantic_type_to_arrow_type(value_types.pop(), field)
-    elif getattr(py_type, "__origin__", None) in (list, tuple):
+    elif getattr(py_type, "__origin__", None) in (set, frozenset):
+        # Stored as a list of its elements.
+        args = getattr(py_type, "__args__", None)
+        if not args:
+            raise TypeError(
+                "Converting Pydantic type to Arrow Type: unsupported type "
+                f"{py_type}. Specify the element type, e.g. set[int] instead "
+                "of a bare set."
+            )
+        if _contains_model(args[0]):
+            # model_dump() turns each model into a dict, which cannot go in a set.
+            raise TypeError(
+                "Converting Pydantic type to Arrow Type: unsupported type "
+                f"{py_type}. Pydantic cannot dump a set of models, so it cannot "
+                "be written. Use a List of the model instead."
+            )
+        return _pydantic_list_child_to_arrow(args[0], field)
+    elif getattr(py_type, "__origin__", None) in (list, tuple, Sequence):
         # A bare, unparameterised ``typing.List`` / ``typing.Tuple`` matches this
         # branch (its ``__origin__`` is ``list`` / ``tuple``) but has no
         # ``__args__``, so we cannot infer the element type. Raise a clear
@@ -286,6 +356,28 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: FieldInfo) -> pa.DataType:
             )
         child = args[0]
         return _pydantic_list_child_to_arrow(child, field)
+    elif py_type is dict or get_origin(py_type) in (dict, Mapping):
+        args = get_args(py_type)
+        if len(args) != 2:
+            raise TypeError(
+                "Converting Pydantic type to Arrow Type: unsupported type "
+                f"{py_type}. Specify the key and value types, e.g. dict[str, int] "
+                "instead of a bare dict."
+            )
+        key_type, value_type = args
+        if _unwrap_optional_annotation(key_type) is not None:
+            raise TypeError(
+                "Converting Pydantic type to Arrow Type: unsupported type "
+                f"{py_type}. Map keys cannot be null."
+            )
+        # Map values are always nullable in Arrow, so Optional values unwrap.
+        unwrapped = _unwrap_optional_annotation(value_type)
+        return pa.map_(
+            _pydantic_type_to_arrow_type(key_type, field),
+            _pydantic_type_to_arrow_type(
+                value_type if unwrapped is None else unwrapped, field
+            ),
+        )
     raise TypeError(
         f"Converting Pydantic type to Arrow Type: unsupported type {py_type}."
     )
@@ -306,7 +398,10 @@ def _pydantic_type_to_arrow_type(tp: Any, field: FieldInfo) -> pa.DataType:
         except TypeError:
             return False
 
+    tp = _resolve_named_type(tp)
     if inspect.isclass(tp):
+        if _safe_issubclass(tp, pydantic.RootModel):
+            return _pydantic_to_arrow_type(tp.model_fields["root"])
         if _safe_issubclass(tp, pydantic.BaseModel):
             # Struct
             fields = _pydantic_model_to_fields(tp)
@@ -336,6 +431,38 @@ def _pydantic_type_to_arrow_type(tp: Any, field: FieldInfo) -> pa.DataType:
     return _py_type_to_arrow_type(tp, field)
 
 
+def _is_recursive_alias(alias: Any) -> bool:
+    """Whether a type alias refers to itself, as in ``type Tree = list[Tree]``."""
+    pending = [alias.__value__]
+    seen = []
+    while pending:
+        tp = pending.pop()
+        if tp is alias:
+            return True
+        if hasattr(tp, "__value__") and not any(tp is other for other in seen):
+            seen.append(tp)
+            pending.append(tp.__value__)
+        pending.extend(get_args(tp))
+    return False
+
+
+def _resolve_named_type(tp: Any) -> Any:
+    """Return the type that a ``NewType`` or a type alias stands for.
+
+    Both validate and store as their underlying type. A type alias is created by
+    the ``type`` statement or ``TypeAliasType``. Recursive aliases, which have no
+    Arrow equivalent, and parameterized generic aliases are returned unchanged.
+    """
+    while get_origin(tp) is None and not inspect.isclass(tp):
+        if hasattr(tp, "__supertype__"):
+            tp = tp.__supertype__
+        elif hasattr(tp, "__value__") and not _is_recursive_alias(tp):
+            tp = tp.__value__
+        else:
+            break
+    return tp
+
+
 def _pydantic_list_child_to_arrow(child: Any, field: FieldInfo) -> pa.DataType:
     unwrapped = _unwrap_optional_annotation(child)
     if unwrapped is not None:
@@ -345,7 +472,49 @@ def _pydantic_list_child_to_arrow(child: Any, field: FieldInfo) -> pa.DataType:
     return pa.list_(_pydantic_type_to_arrow_type(child, field))
 
 
+def _contains_model(tp: Any) -> bool:
+    """Whether a Pydantic model appears anywhere in a type annotation."""
+    tp = _resolve_named_type(tp)
+    if get_origin(tp) is None and inspect.isclass(tp):
+        if issubclass(tp, pydantic.BaseModel):
+            return True
+    return any(_contains_model(arg) for arg in get_args(tp))
+
+
+def _literal_values_without_none(literal: Any) -> tuple:
+    """Return the values of a Literal, dropping None, which makes it nullable.
+
+    A plain Enum member is stored as its value and does not equal it, so a
+    nullable Literal of one could not be read back. Its None is kept, and the
+    Literal is rejected for mixing value types, as it was before None counted
+    as nullability.
+    """
+    values = get_args(literal)
+    non_none = tuple(value for value in values if value is not None)
+    if any(isinstance(v, Enum) and not isinstance(v, type(v.value)) for v in non_none):
+        return values
+    return non_none
+
+
 def _unwrap_optional_annotation(annotation: Any) -> Any | None:
+    """Return the non-null type of an optional annotation, or None if not optional."""
+    unwrapped = _unwrap_optional_layer(_resolve_named_type(annotation))
+    if unwrapped is None:
+        return None
+    # Python flattens Optional[Optional[str]], but not an Optional of a type alias
+    # that is optional itself.
+    inner = _unwrap_optional_annotation(unwrapped)
+    return unwrapped if inner is None else inner
+
+
+def _unwrap_optional_layer(annotation: Any) -> Any | None:
+    if get_origin(annotation) is Literal:
+        # Literal["a", None] is the same type as Optional[Literal["a"]] (PEP 586).
+        values = get_args(annotation)
+        non_none = _literal_values_without_none(annotation)
+        if non_none and len(non_none) != len(values):
+            return Literal[non_none]
+        return None
     if isinstance(annotation, (_GenericAlias, GenericAlias)):
         origin = annotation.__origin__
         args = annotation.__args__
@@ -396,33 +565,37 @@ def _is_embedding_vector_annotation(field: FieldInfo) -> bool:
     annotation = _unwrap_optional_annotation(field.annotation)
     if annotation is None:
         annotation = field.annotation
+    annotation = _resolve_named_type(annotation)
 
     origin = getattr(annotation, "__origin__", None)
     args = getattr(annotation, "__args__", ())
-    return origin is list and args == (float,)
+    return origin in (list, Sequence) and args == (float,)
 
 
 def is_nullable(field: FieldInfo) -> bool:
     """Check if a Pydantic FieldInfo is nullable."""
     if _is_embedding_vector_annotation(field):
         return True
-    if _unwrap_optional_annotation(field.annotation) is not None:
+    annotation = _resolve_named_type(field.annotation)
+    if inspect.isclass(annotation) and issubclass(annotation, pydantic.RootModel):
+        return is_nullable(annotation.model_fields["root"])
+    if _unwrap_optional_annotation(annotation) is not None:
         return True
-    if isinstance(field.annotation, (_GenericAlias, GenericAlias)):
-        origin = field.annotation.__origin__
-        args = field.annotation.__args__
+    if isinstance(annotation, (_GenericAlias, GenericAlias)):
+        origin = annotation.__origin__
+        args = annotation.__args__
         if origin == Union:
             if any(typ is type(None) for typ in args):
                 return True
-    elif sys.version_info >= (3, 10) and isinstance(field.annotation, types.UnionType):
-        args = field.annotation.__args__
+    elif sys.version_info >= (3, 10) and isinstance(annotation, types.UnionType):
+        args = annotation.__args__
         for typ in args:
             if typ is type(None):
                 return True
-    elif inspect.isclass(field.annotation):
+    elif inspect.isclass(annotation):
         try:
-            if issubclass(field.annotation, FixedSizeListMixin):
-                return field.annotation.nullable()
+            if issubclass(annotation, FixedSizeListMixin):
+                return annotation.nullable()
         except TypeError:
             return False
     return False
@@ -437,6 +610,10 @@ def _pydantic_to_field(name: str, field: FieldInfo) -> pa.Field:
 def pydantic_to_schema(model: Type[pydantic.BaseModel]) -> pa.Schema:
     """Convert a [Pydantic Model][pydantic.BaseModel] to a
        [PyArrow Schema][pyarrow.Schema].
+
+    A ``NewType`` or a type alias (the ``type`` statement or ``TypeAliasType``) is
+    converted like the type it stands for. Recursive and parameterized generic
+    aliases are not supported.
 
     Parameters
     ----------
@@ -457,6 +634,9 @@ def pydantic_to_schema(model: Type[pydantic.BaseModel]) -> pa.Schema:
         with different types, such as ``Tuple[int, str]``, use a nested
         ``LanceModel`` (an Arrow struct) instead. Enum values must also all
         have the same type.
+    ValueError
+        If a ``NaiveDatetime`` field specifies a non-``None`` ``tz`` in
+        ``json_schema_extra``.
 
     Examples
     --------
@@ -580,14 +760,24 @@ class LanceModel(pydantic.BaseModel):
 
 
 def get_extras(field_info: FieldInfo, key: str) -> Any:
-    """
-    Get the extra metadata from a Pydantic FieldInfo.
-    """
-    return (field_info.json_schema_extra or {}).get(key)
+    """Read LanceDB metadata from the mapping form of Pydantic's JSON Schema extras."""
+    extras = field_info.json_schema_extra
+    return extras.get(key) if isinstance(extras, Mapping) else None
 
 
-def model_to_dict(model: pydantic.BaseModel) -> dict[str, Any]:
+def model_to_dict(
+    model: pydantic.BaseModel, *, by_alias: bool | None = None
+) -> dict[str, Any]:
     """Convert a Pydantic model to a dictionary.
+
+    Parameters
+    ----------
+    model : pydantic.BaseModel
+        The model instance to convert.
+    by_alias : bool, optional
+        Passed through to ``model.model_dump(by_alias=...)`` when explicitly
+        provided; defaults to ``model.model_dump()`` (respecting the model's
+        configured ``serialize_by_alias`` setting).
 
     Raises
     ------
@@ -595,7 +785,45 @@ def model_to_dict(model: pydantic.BaseModel) -> dict[str, Any]:
         If a ``datetime.time`` value has a non-null ``tzinfo``. LanceDB stores
         times as timezone-naive wall-clock values and cannot preserve the offset.
     """
-    return _model_value_to_arrow_compatible(model.model_dump())
+    dumped = (
+        model.model_dump() if by_alias is None else model.model_dump(by_alias=by_alias)
+    )
+    # Most rows need no conversion, so avoid copying them.
+    if _is_arrow_ready((dumped,)):
+        return dumped
+    return _model_value_to_arrow_compatible(dumped)
+
+
+# Values of exactly these types are left unchanged by
+# _model_value_to_arrow_compatible.
+_ARROW_READY_TYPES = frozenset(
+    {str, int, float, bool, bytes, type(None), date, datetime, timedelta}
+)
+
+
+def _is_arrow_ready(values: Any) -> bool:
+    """Whether _model_value_to_arrow_compatible would leave all values unchanged.
+
+    This looks at the values rather than the field annotations, because assignment,
+    model_construct(), validators and serializers can all put an Enum, set or time
+    in a field that is annotated with a plain type.
+    """
+    for value in values:
+        cls = type(value)
+        if cls in _ARROW_READY_TYPES:
+            continue
+        if cls is dict:
+            if _is_arrow_ready(value) and _is_arrow_ready(value.values()):
+                continue
+        elif cls is list:
+            # The conversion keeps a list that starts with a scalar, such as a
+            # vector, without looking at the rest of it.
+            if value and isinstance(value[0], (int, float, str, bytes)):
+                continue
+            if _is_arrow_ready(value):
+                continue
+        return False
+    return True
 
 
 def _model_value_to_arrow_compatible(value: Any) -> Any:
@@ -612,8 +840,19 @@ def _model_value_to_arrow_compatible(value: Any) -> Any:
                 "the timezone offset or store it in a separate field."
             )
         return value
+    if isinstance(value, (set, frozenset)):
+        # A set is written as a list. Sort it when the elements allow, so that the
+        # stored order does not depend on hashing.
+        try:
+            value = sorted(value)
+        except TypeError:
+            value = list(value)
     if isinstance(value, dict):
-        return {k: _model_value_to_arrow_compatible(v) for k, v in value.items()}
+        # Keys of dict fields, which are stored as maps, need the same conversion.
+        return {
+            _model_value_to_arrow_compatible(k): _model_value_to_arrow_compatible(v)
+            for k, v in value.items()
+        }
     if isinstance(value, (list, tuple)) and value:
         # Skip lists of plain scalars, such as vectors, without walking them.
         if isinstance(value[0], (int, float, str, bytes)):

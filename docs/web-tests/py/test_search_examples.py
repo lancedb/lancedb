@@ -181,10 +181,53 @@ def test_filter_search():
             .to_list()
         )
         print(rows)
-    # --8<-- [end:filter_search]
+        # --8<-- [end:filter_search]
+
+        # --8<-- [start:compare_vector_filter_modes]
+        query_vector = [0.0, 1.0]
+        filter_sql = "category = 'animals'"
+
+        best_eligible = (
+            table.search(query_vector)
+            .where(filter_sql)
+            .bypass_vector_index()
+            .limit(1)
+            .to_list()
+        )
+        filtered_top_hit = (
+            table.search(query_vector)
+            .where(filter_sql, prefilter=False)
+            .bypass_vector_index()
+            .limit(1)
+            .to_list()
+        )
+        # --8<-- [end:compare_vector_filter_modes]
 
     assert {row["id"] for row in rows} == {1, 2}
     assert all(row["category"] == "animals" for row in rows)
+    assert [row["id"] for row in best_eligible] == [2]
+    assert filtered_top_hit == []
+
+
+def test_scan_batches():
+    import lancedb
+
+    db = lancedb.connect("memory://")
+    table = db.create_table(
+        "documents",
+        [
+            {"text": "A puppy playing in the park", "category": "animals"},
+            {"text": "A dog resting at home", "category": "animals"},
+            {"text": "A guide to growing tomatoes", "category": "gardening"},
+        ],
+    )
+    # --8<-- [start:scan_batches]
+    query = table.search().select(["text", "category"]).with_row_id(True)
+    rows_read = 0
+    for batch in query.to_batches(batch_size=1024):
+        rows_read += batch.num_rows
+    # --8<-- [end:scan_batches]
+    assert rows_read == 3
 
 
 def test_query_plan():

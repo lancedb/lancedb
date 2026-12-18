@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+use std::{collections::HashMap, sync::Mutex};
+
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use lance_index::progress::IndexBuildProgress;
 use lancedb::index::vector::{
     IvfFlatIndexBuilder, IvfHnswFlatIndexBuilder, IvfHnswPqIndexBuilder, IvfHnswSqIndexBuilder,
     IvfPqIndexBuilder, IvfRqIndexBuilder, IvfSqIndexBuilder,
 };
 use lancedb::index::{
-    Index as LanceDbIndex,
+    Index as LanceDbIndex, IndexType,
     scalar::{
-        BTreeIndexBuilder, DocumentGranularity, FmIndexBuilder, FtsIndexBuilder, NGramIndexBuilder,
+        BTreeIndexBuilder, BloomFilterIndexBuilder, DocumentGranularity, FmIndexBuilder,
+        FtsIndexBuilder, NGramIndexBuilder, PluginIndexBuilder, RTreeIndexBuilder,
+        ZoneMapIndexBuilder,
     },
 };
 use pyo3::IntoPyObject;
@@ -18,10 +24,94 @@ use pyo3::{
     Bound, FromPyObject, Py, PyAny, PyResult, Python,
     exceptions::{PyKeyError, PyValueError},
     intern, pyclass, pymethods,
-    types::{PyAnyMethods, PyString},
+    types::{PyAnyMethods, PyDict, PyDictMethods, PyString},
 };
 
 use crate::util::parse_distance_type;
+
+#[derive(Clone, Debug, Default)]
+struct IndexStageProgress {
+    completed: Option<u64>,
+    total: Option<u64>,
+    unit: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct PyIndexBuildProgress {
+    callback: Py<PyAny>,
+    stages: Mutex<HashMap<String, IndexStageProgress>>,
+}
+
+impl PyIndexBuildProgress {
+    pub(crate) fn new(callback: Py<PyAny>) -> Self {
+        Self {
+            callback,
+            stages: Mutex::default(),
+        }
+    }
+
+    fn report(&self, event: &str, stage: &str, progress: IndexStageProgress) {
+        Python::attach(|py| {
+            let result: PyResult<()> = (|| {
+                let payload = PyDict::new(py);
+                payload.set_item("event", event)?;
+                payload.set_item("stage", stage)?;
+                payload.set_item("completed", progress.completed)?;
+                payload.set_item("total", progress.total)?;
+                payload.set_item("unit", progress.unit.as_deref())?;
+                self.callback.call1(py, (payload,))?;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                log::warn!("index progress callback error: {error}");
+            }
+        });
+    }
+}
+
+#[async_trait]
+impl IndexBuildProgress for PyIndexBuildProgress {
+    async fn stage_start(
+        &self,
+        stage: &str,
+        total: Option<u64>,
+        unit: &str,
+    ) -> lance_core::Result<()> {
+        let progress = IndexStageProgress {
+            completed: Some(0),
+            total,
+            unit: (!unit.is_empty()).then(|| unit.to_string()),
+        };
+        self.stages
+            .lock()
+            .unwrap()
+            .insert(stage.to_string(), progress.clone());
+        self.report("start", stage, progress);
+        Ok(())
+    }
+
+    async fn stage_progress(&self, stage: &str, completed: u64) -> lance_core::Result<()> {
+        let progress = {
+            let mut stages = self.stages.lock().unwrap();
+            let current = stages.entry(stage.to_string()).or_default();
+            current.completed = Some(completed);
+            current.clone()
+        };
+        self.report("progress", stage, progress);
+        Ok(())
+    }
+
+    async fn stage_complete(&self, stage: &str) -> lance_core::Result<()> {
+        let progress = self
+            .stages
+            .lock()
+            .unwrap()
+            .remove(stage)
+            .unwrap_or_default();
+        self.report("complete", stage, progress);
+        Ok(())
+    }
+}
 
 pub fn class_name(ob: &'_ Bound<'_, PyAny>) -> PyResult<String> {
     let full_name = ob
@@ -117,6 +207,41 @@ pub fn extract_index_params(source: &Option<Bound<'_, PyAny>>) -> PyResult<Lance
             "LabelList" => Ok(LanceDbIndex::LabelList(Default::default())),
             "Fm" => Ok(LanceDbIndex::Fm(FmIndexBuilder::default())),
             "NGram" => Ok(LanceDbIndex::NGram(NGramIndexBuilder::default())),
+            "ZoneMap" => Ok(LanceDbIndex::ZoneMap(ZoneMapIndexBuilder::default())),
+            "RTree" => {
+                let params = source.extract::<RTreeParams>()?;
+                let mut builder = RTreeIndexBuilder::default();
+                if let Some(page_size) = params.page_size {
+                    builder = builder
+                        .page_size(page_size)
+                        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                }
+                Ok(LanceDbIndex::RTree(builder))
+            }
+            "ScalarPlugin" => {
+                let params = source.extract::<ScalarPluginParams>()?;
+                let invalid = |err: lancedb::Error| PyValueError::new_err(err.to_string());
+                let mut builder = PluginIndexBuilder::new(params.index_type).map_err(invalid)?;
+                if let Some(json) = params.params_json {
+                    builder = builder.params_json(json).map_err(invalid)?;
+                }
+                Ok(LanceDbIndex::Plugin(builder))
+            }
+            "BloomFilter" => {
+                let params = source.extract::<BloomFilterParams>()?;
+                let mut bloom_filter_builder = BloomFilterIndexBuilder::default();
+                if let Some(number_of_items) = params.number_of_items {
+                    bloom_filter_builder = bloom_filter_builder
+                        .number_of_items(number_of_items)
+                        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                }
+                if let Some(probability) = params.probability {
+                    bloom_filter_builder = bloom_filter_builder
+                        .probability(probability)
+                        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                }
+                Ok(LanceDbIndex::BloomFilter(bloom_filter_builder))
+            }
             "FTS" => {
                 let params = source.extract::<FtsParams>()?;
                 let code_options = CodeAnalyzerOptions {
@@ -291,13 +416,20 @@ pub fn extract_index_params(source: &Option<Bound<'_, PyAny>>) -> PyResult<Lance
                 Ok(LanceDbIndex::IvfHnswFlat(hnsw_flat_builder))
             }
             not_supported => Err(PyValueError::new_err(format!(
-                "Invalid index type '{}'.  Must be one of BTree, Bitmap, LabelList, Fm, NGram, FTS, IvfPq, IvfSq, IvfHnswPq, IvfHnswSq, or IvfHnswFlat",
+                "Invalid index type '{}'.  Must be one of BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree, ScalarPlugin, BloomFilter, FTS, IvfPq, IvfSq, IvfHnswPq, IvfHnswSq, or IvfHnswFlat",
                 not_supported
             ))),
         }
     } else {
         Ok(LanceDbIndex::Auto)
     }
+}
+
+#[derive(FromPyObject)]
+struct ScalarPluginParams {
+    index_type: String,
+    #[pyo3(attribute("_params_json"))]
+    params_json: Option<String>,
 }
 
 #[derive(FromPyObject)]
@@ -323,6 +455,17 @@ struct FtsParams {
     split_on_numerics: Option<bool>,
     preserve_original: Option<bool>,
     index_operators: Option<bool>,
+}
+
+#[derive(FromPyObject)]
+struct RTreeParams {
+    page_size: Option<u32>,
+}
+
+#[derive(FromPyObject)]
+struct BloomFilterParams {
+    number_of_items: Option<u64>,
+    probability: Option<f64>,
 }
 
 #[derive(FromPyObject)]
@@ -537,7 +680,12 @@ fn parse_index_details(py: Python<'_>, s: String) -> Py<PyAny> {
 
 impl IndexConfig {
     pub fn from_lancedb(py: Python<'_>, value: lancedb::index::IndexConfig) -> Self {
-        let index_type = format!("{:?}", value.index_type);
+        // A registered plugin's type is its display name, such as "MinHashLsh",
+        // which `Debug` would render as `Custom("MinHashLsh")`.
+        let index_type = match value.index_type {
+            IndexType::Custom(name) => name,
+            index_type => format!("{index_type:?}"),
+        };
         Self {
             index_type,
             columns: value.columns,

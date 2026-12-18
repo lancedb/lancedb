@@ -41,9 +41,10 @@ deployment adds them in the background -- see [Incremental Indexing](/indexing/i
 
 ## Manual GPU indexing in LanceDB Embedded {#gpu-manual-gpu-indexing-in-lancedb-oss}
 
-You can use the Python SDK to manually create the `IVF_PQ` index on a GPU. You'll need
-[PyTorch>2.0](https://pytorch.org/). Note that GPU-based indexing is currently only
-supported by the synchronous SDK in LanceDB Embedded.
+You can use the Python SDK to manually create the `IVF_PQ` index on a GPU in LanceDB
+Embedded with either `Table.create_index(...)` or `await AsyncTable.create_index(...)`.
+You'll need [PyTorch>2.0](https://pytorch.org/). Note that `create_index_async(...)`
+does not support `accelerator` in LanceDB Embedded; use `create_index(...)` instead.
 
 Specify the values `cuda` or `mps` (on Apple Silicon) for the `accelerator` parameter
 to enable GPU training on your device.

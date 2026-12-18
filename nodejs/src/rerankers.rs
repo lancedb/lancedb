@@ -2,74 +2,131 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 use arrow_array::RecordBatch;
+use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use napi::{bindgen_prelude::*, threadsafe_function::ThreadsafeFunction};
 use napi_derive::napi;
 
-use lancedb::ipc::batches_to_ipc_file;
+use lancedb::Error;
+use lancedb::arrow::arrow_select::concat::concat_batches;
+use lancedb::ipc::{
+    batches_to_ipc_file, ipc_file_to_batches, ipc_file_to_schema, schema_to_ipc_file,
+};
 use lancedb::rerankers::Reranker as LanceDBReranker;
-use lancedb::{error::Error, ipc::ipc_file_to_batches};
 
 use crate::error::NapiErrorExt;
 
-type RerankHybridFn = ThreadsafeFunction<
-    RerankHybridCallbackArgs,
-    Promise<Buffer>,
-    RerankHybridCallbackArgs,
-    Status,
-    false,
-    true,
->;
+type RerankFn<Args> = ThreadsafeFunction<Args, Promise<Buffer>, Args, Status, false, true>;
 
 /// Reranker implementation that "wraps" a NodeJS Reranker implementation.
 /// This contains references to the callbacks that can be used to invoke the
 /// reranking methods on the NodeJS implementation and handles serializing the
 /// record batches to Arrow IPC buffers.
 pub struct Reranker {
-    rerank_hybrid: RerankHybridFn,
+    rerank_hybrid: RerankFn<RerankHybridCallbackArgs>,
+    rerank_vector: Option<RerankFn<RerankVectorCallbackArgs>>,
+    output_schema: Option<RerankFn<Buffer>>,
+    rerank_fts: Option<RerankFn<RerankFtsCallbackArgs>>,
+    restore_original_scores: bool,
 }
 
 impl Reranker {
     pub fn new(
         rerank_hybrid: Function<RerankHybridCallbackArgs, Promise<Buffer>>,
+        rerank_vector: Option<Function<RerankVectorCallbackArgs, Promise<Buffer>>>,
+        output_schema: Option<Function<Buffer, Promise<Buffer>>>,
+        rerank_fts: Option<Function<RerankFtsCallbackArgs, Promise<Buffer>>>,
+        restore_original_scores: bool,
     ) -> napi::Result<Self> {
         let rerank_hybrid = rerank_hybrid
             .build_threadsafe_function()
             .weak::<true>()
             .build()?;
-        Ok(Self { rerank_hybrid })
+        let rerank_vector = rerank_vector
+            .map(|callback| callback.build_threadsafe_function().weak::<true>().build())
+            .transpose()?;
+        let output_schema = output_schema
+            .map(|callback| callback.build_threadsafe_function().weak::<true>().build())
+            .transpose()?;
+        let rerank_fts = rerank_fts
+            .map(|callback| callback.build_threadsafe_function().weak::<true>().build())
+            .transpose()?;
+        Ok(Self {
+            rerank_hybrid,
+            rerank_vector,
+            output_schema,
+            rerank_fts,
+            restore_original_scores,
+        })
     }
 }
 
 #[async_trait]
-impl lancedb::rerankers::Reranker for Reranker {
+impl LanceDBReranker for Reranker {
+    fn restore_original_scores(&self) -> bool {
+        self.restore_original_scores
+    }
+
+    async fn output_schema(&self, input: &SchemaRef) -> lancedb::Result<Option<SchemaRef>> {
+        let Some(callback) = &self.output_schema else {
+            return Ok(None);
+        };
+        let input = Buffer::from(schema_to_ipc_file(input.as_ref())?);
+        let output = callback_buffer(callback.call_async(input).await).await?;
+        Ok(Some(ipc_file_to_schema(output.to_vec())?))
+    }
+
+    async fn rerank_vector(
+        &self,
+        query: &str,
+        vec_results: RecordBatch,
+    ) -> lancedb::Result<RecordBatch> {
+        let callback = self
+            .rerank_vector
+            .as_ref()
+            .ok_or_else(|| Error::NotSupported {
+                message: "the reranker does not implement rerankVector".into(),
+            })?;
+        let args = RerankVectorCallbackArgs {
+            query: query.to_string(),
+            vec_results: record_batch_to_buffer(vec_results)?,
+        };
+        let buffer = callback_buffer(callback.call_async(args).await).await?;
+        buffer_to_record_batch(buffer)
+    }
+
+    async fn rerank_fts(
+        &self,
+        query: &str,
+        fts_results: RecordBatch,
+    ) -> lancedb::Result<RecordBatch> {
+        let callback = self
+            .rerank_fts
+            .as_ref()
+            .ok_or_else(|| Error::NotSupported {
+                message: "the reranker does not implement rerankFts".into(),
+            })?;
+        let args = RerankFtsCallbackArgs {
+            query: query.to_string(),
+            fts_results: record_batch_to_buffer(fts_results)?,
+        };
+        let buffer = callback_buffer(callback.call_async(args).await).await?;
+        buffer_to_record_batch(buffer)
+    }
+
     async fn rerank_hybrid(
         &self,
         query: &str,
         vector_results: RecordBatch,
         fts_results: RecordBatch,
-    ) -> lancedb::error::Result<RecordBatch> {
-        let callback_args = RerankHybridCallbackArgs {
+    ) -> lancedb::Result<RecordBatch> {
+        let args = RerankHybridCallbackArgs {
             query: query.to_string(),
-            vec_results: Buffer::from(batches_to_ipc_file(&[vector_results])?.as_ref()),
-            fts_results: Buffer::from(batches_to_ipc_file(&[fts_results])?.as_ref()),
+            vec_results: record_batch_to_buffer(vector_results)?,
+            fts_results: record_batch_to_buffer(fts_results)?,
         };
-        let promised_buffer: Promise<Buffer> = self
-            .rerank_hybrid
-            .call_async(callback_args)
-            .await
-            .map_err(|e| Error::Runtime {
-            message: format!("napi error status={}, reason={}", e.status, e.reason),
-        })?;
-        let buffer = promised_buffer.await.map_err(|e| Error::Runtime {
-            message: format!("napi error status={}, reason={}", e.status, e.reason),
-        })?;
-        let mut reader = ipc_file_to_batches(buffer.to_vec())?;
-        let result = reader.next().ok_or(Error::Runtime {
-            message: "reranker result deserialization failed".to_string(),
-        })??;
-
-        return Ok(result);
+        let buffer = callback_buffer(self.rerank_hybrid.call_async(args).await).await?;
+        buffer_to_record_batch(buffer)
     }
 }
 
@@ -86,16 +143,39 @@ pub struct RerankHybridCallbackArgs {
     pub fts_results: Buffer,
 }
 
-fn buffer_to_record_batch(buffer: Buffer) -> Result<RecordBatch> {
-    let mut reader = ipc_file_to_batches(buffer.to_vec()).default_error()?;
-    reader
+#[napi(object)]
+pub struct RerankVectorCallbackArgs {
+    pub query: String,
+    pub vec_results: Buffer,
+}
+
+#[napi(object)]
+pub struct RerankFtsCallbackArgs {
+    pub query: String,
+    pub fts_results: Buffer,
+}
+
+async fn callback_buffer(result: napi::Result<Promise<Buffer>>) -> lancedb::Result<Buffer> {
+    let to_error = |error: napi::Error| Error::Runtime {
+        message: format!(
+            "napi error status={}, reason={}",
+            error.status, error.reason
+        ),
+    };
+    result.map_err(to_error)?.await.map_err(to_error)
+}
+
+fn record_batch_to_buffer(batch: RecordBatch) -> lancedb::Result<Buffer> {
+    Ok(Buffer::from(batches_to_ipc_file(&[batch])?))
+}
+
+fn buffer_to_record_batch(buffer: Buffer) -> lancedb::Result<RecordBatch> {
+    let mut reader = ipc_file_to_batches(buffer.to_vec())?;
+    // Arrow JS can write a zero-row result as an IPC file with only its schema.
+    Ok(reader
         .next()
-        .ok_or(Error::InvalidInput {
-            message: "expected buffer containing record batch".to_string(),
-        })
-        .default_error()?
-        .map_err(Error::from)
-        .default_error()
+        .transpose()?
+        .unwrap_or_else(|| RecordBatch::new_empty(reader.schema())))
 }
 
 /// Wrapper around rust RRFReranker
@@ -116,9 +196,63 @@ impl RRFReranker {
             })
             .default_error()?;
 
+        if !k.is_finite() || k <= 0.0 {
+            return Err(Error::InvalidInput {
+                message: format!("RRF Reranker k must be a finite number greater than 0, got {k}"),
+            })
+            .default_error();
+        }
+
         Ok(Self {
             inner: lancedb::rerankers::rrf::RRFReranker::new(k),
         })
+    }
+
+    #[napi]
+    pub async fn rerank_vector(&self, query: String, vec_results: Buffer) -> Result<Buffer> {
+        let vec_results = buffer_to_record_batch(vec_results).default_error()?;
+        let result = self
+            .inner
+            .rerank_vector(&query, vec_results)
+            .await
+            .default_error()?;
+        record_batch_to_buffer(result).default_error()
+    }
+
+    #[napi]
+    pub async fn rerank_multivector(
+        &self,
+        results: Vec<Buffer>,
+        deduplicate: bool,
+    ) -> Result<Buffer> {
+        // An Arrow table can span many IPC batches. Each table is one
+        // ranking, so a batch boundary must not restart its ranks.
+        let lists = results
+            .into_iter()
+            .map(|buffer| {
+                let reader = ipc_file_to_batches(buffer.to_vec())?;
+                let schema = reader.schema();
+                let batches = reader.collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(concat_batches(&schema, &batches)?)
+            })
+            .collect::<lancedb::Result<Vec<_>>>()
+            .default_error()?;
+        let result = self
+            .inner
+            .rerank_multivector(&lists, deduplicate)
+            .default_error()?;
+        record_batch_to_buffer(result).default_error()
+    }
+
+    #[napi]
+    pub async fn rerank_fts(&self, query: String, fts_results: Buffer) -> Result<Buffer> {
+        let fts_results = buffer_to_record_batch(fts_results).default_error()?;
+        let result = self
+            .inner
+            .rerank_fts(&query, fts_results)
+            .await
+            .default_error()?;
+        record_batch_to_buffer(result).default_error()
     }
 
     #[napi]
@@ -128,17 +262,13 @@ impl RRFReranker {
         vec_results: Buffer,
         fts_results: Buffer,
     ) -> Result<Buffer> {
-        let vec_results = buffer_to_record_batch(vec_results)?;
-        let fts_results = buffer_to_record_batch(fts_results)?;
-
+        let vec_results = buffer_to_record_batch(vec_results).default_error()?;
+        let fts_results = buffer_to_record_batch(fts_results).default_error()?;
         let result = self
             .inner
             .rerank_hybrid(&query, vec_results, fts_results)
             .await
-            .unwrap();
-
-        let result_buff = batches_to_ipc_file(&[result]).default_error()?;
-
-        Ok(Buffer::from(result_buff.as_ref()))
+            .default_error()?;
+        record_batch_to_buffer(result).default_error()
     }
 }

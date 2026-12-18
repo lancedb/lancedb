@@ -1,19 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-"""Blob fetch API and v2 projection helpers."""
+"""Blob fetch API and projection helpers."""
 
 from __future__ import annotations
 
 import io
 import operator
+import sys
 from collections.abc import Awaitable, Callable, Iterable, Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Union
 
 import pyarrow as pa
 
+from ._table_snapshot import (
+    QUERY_SNAPSHOT_METADATA_KEY,
+    QUERY_VERSION_METADATA_KEY,
+    _query_snapshot_metadata,
+)
 from .expr import Expr
-from .schema import blob_column_paths, row_addressable_blob_v2_paths
+from .schema import (
+    blob_column_paths,
+    row_addressable_blob_paths,
+    row_addressable_blob_v2_paths,
+)
 from .types import BlobMode, QueryProjection, QueryProjectionSpec
 
 if TYPE_CHECKING:
@@ -30,6 +41,49 @@ ROW_ID_FIELD_NAME = "_lance_row_id"
 FetchBlobsSync = Callable[[str, list[int]], pa.Array | pa.ChunkedArray]
 FetchBlobsAsync = Callable[[str, list[int]], Awaitable[pa.Array | pa.ChunkedArray]]
 
+_POSITION_HELP = (
+    "If you only have row positions, call "
+    "table.take_offsets(offsets, with_row_id=True) first and pass the resulting "
+    "'_rowid' values."
+)
+
+
+def _remote_blob_snapshot(
+    schema: pa.Schema, *, operation: str = "blob_mode='bytes'"
+) -> tuple[int, str]:
+    """Validate the snapshot metadata a remote query attaches to its result."""
+    version, identity = _query_snapshot_metadata(schema)
+    if version is None:
+        raise NotImplementedError(
+            f"{operation} requires a stable table snapshot: the query response "
+            "has a missing, invalid, or inconsistent x-lancedb-query-version header. "
+            "Upgrade the server and use a table without Realtime/MemWAL, or use "
+            "blob_mode='descriptions'."
+        )
+    if identity is None:
+        raise NotImplementedError(
+            f"{operation} requires a trustworthy query snapshot identity: "
+            "missing or unsupported x-lancedb-query-snapshot. Upgrade the server "
+            "on every serving node, or use blob_mode='descriptions'."
+        )
+    return version, identity
+
+
+@dataclass(frozen=True)
+class _BlobRowIdSelection:
+    row_ids: list[int]
+    version: Optional[int] = None
+    snapshot_identity: Optional[str] = None
+
+
+def _validate_blob_buffer_size(size: Optional[int]) -> Optional[int]:
+    if size is None:
+        return None
+    size = operator.index(size)
+    if size < 0:
+        raise ValueError("buffer_size must be non-negative")
+    return size
+
 
 def _normalize_blob_descriptor(value):
     if isinstance(value, pa.Scalar):
@@ -44,7 +98,7 @@ def _normalize_blob_descriptor(value):
 
 
 class BlobFile(io.RawIOBase):
-    """Seekable lazy handle from :meth:`~lancedb.table.Table.fetch_blob_files`.
+    """Seekable lazy handle for one blob value.
 
     Bytes load on ``read``, ``read1``, ``read_range``, or ``read_ranges``, not
     when the handle is opened. Range reads leave the cursor unchanged. Use
@@ -53,6 +107,16 @@ class BlobFile(io.RawIOBase):
 
     def __init__(self, inner) -> None:
         self._inner = inner
+
+    def set_buffer_size(self, size: int) -> None:
+        """Set sequential read-ahead bytes (default 512 KiB); 0 disables it.
+
+        Changing the size discards unused prefetched bytes without moving the
+        cursor. Explicit ``read_range`` and ``read_ranges`` bypass read-ahead.
+        """
+        if self.closed:
+            raise ValueError("set_buffer_size of closed file")
+        self._inner.set_buffer_size(_validate_blob_buffer_size(size))
 
     async def aread(self) -> bytes:
         if self.closed:
@@ -67,12 +131,17 @@ class BlobFile(io.RawIOBase):
         return self._inner.is_closed()
 
     def readable(self) -> bool:
+        self._checkClosed()
         return True
 
     def seekable(self) -> bool:
+        self._checkClosed()
         return True
 
     def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if self.closed:
+            raise ValueError("seek of closed file")
+        offset = operator.index(offset)
         if whence == io.SEEK_SET:
             position = offset
         elif whence == io.SEEK_CUR:
@@ -87,6 +156,8 @@ class BlobFile(io.RawIOBase):
         return self._inner.tell()
 
     def tell(self) -> int:
+        if self.closed:
+            raise ValueError("tell of closed file")
         return self._inner.tell()
 
     def size(self) -> int:
@@ -100,17 +171,24 @@ class BlobFile(io.RawIOBase):
     def read(self, size: Optional[int] = -1) -> bytes:
         if self.closed:
             raise ValueError("read of closed file")
-        if size is None or size < 0:
+        if size is None:
             return self._inner.read_bytes()
-        return super().read(size)
+        size = operator.index(size)
+        if size < 0:
+            return self._inner.read_bytes()
+        return self._inner.read_up_to(min(size, self._inner.size(), sys.maxsize))
 
     def read1(self, size: Optional[int] = -1) -> bytes:
         """Read up to ``size`` bytes with one underlying read."""
         if self.closed:
             raise ValueError("read of closed file")
-        if size is None or size < 0:
+        if size is None:
             size = io.DEFAULT_BUFFER_SIZE
-        return self._inner.read_up_to(size)
+        else:
+            size = operator.index(size)
+            if size < 0:
+                size = io.DEFAULT_BUFFER_SIZE
+        return self._inner.read_up_to(min(size, self._inner.size(), sys.maxsize))
 
     def read_range(self, offset: int, length: int) -> bytes:
         if self.closed:
@@ -126,10 +204,10 @@ class BlobFile(io.RawIOBase):
     def readinto(self, b: WriteableBuffer) -> int:
         if self.closed:
             raise ValueError("readinto of closed file")
-        view = memoryview(b).cast("B")
-        chunk = self._inner.read_up_to(len(view))
-        view[: len(chunk)] = chunk
-        return len(chunk)
+        with memoryview(b) as raw_view, raw_view.cast("B") as view:
+            chunk = self._inner.read_up_to(len(view))
+            view[: len(chunk)] = chunk
+            return len(chunk)
 
     def __repr__(self) -> str:
         return f"<BlobFile size={self.size()}>"
@@ -165,6 +243,25 @@ def blob_v2_projection_sources(
     return _project_blob_paths(row_addressable_blob_v2_paths(schema), projection)
 
 
+def blob_projection_sources(
+    schema: pa.Schema,
+    projection: QueryProjection,
+    *,
+    include_legacy: bool = False,
+) -> dict[str, str]:
+    """Map projected blob outputs to row-addressable source columns.
+
+    Legacy v1 columns are included only when the caller can safely fetch them
+    through the same row-id path as v2.
+    """
+    paths = (
+        row_addressable_blob_paths(schema)
+        if include_legacy
+        else row_addressable_blob_v2_paths(schema)
+    )
+    return _project_blob_paths(paths, projection)
+
+
 def reject_unfetchable_blob_columns(
     schema: pa.Schema, projection: QueryProjection, blob_sources: dict[str, str]
 ) -> None:
@@ -177,8 +274,9 @@ def reject_unfetchable_blob_columns(
     if unfetchable:
         raise ValueError(
             f"blob_mode='bytes' cannot fetch blob columns {unfetchable}. Bytes are "
-            "fetched by row id, which covers blob v2 columns with one blob per "
-            "row but not legacy blob columns or blobs inside lists. Use "
+            "fetched by row id for legacy and v2 columns in local plain scans, "
+            "but not for blobs inside lists or query shapes whose result columns "
+            "cannot be matched back to the source. Use "
             "blob_mode='descriptions' or remove these columns from the projection."
         )
 
@@ -269,7 +367,7 @@ def finalize_blob_query_table(
     return stash_auto_row_ids(tbl, blob_paths)
 
 
-async def replace_v2_blob_columns_with_bytes(
+async def replace_blob_columns_with_bytes(
     tbl: pa.Table,
     blob_sources: dict[str, str],
     fetch_blobs: FetchBlobsAsync,
@@ -289,7 +387,7 @@ async def replace_v2_blob_columns_with_bytes(
     return tbl
 
 
-def replace_v2_blob_columns_with_bytes_sync(
+def replace_blob_columns_with_bytes_sync(
     tbl: pa.Table,
     blob_sources: dict[str, str],
     fetch_blobs: FetchBlobsSync,
@@ -333,7 +431,7 @@ def _hit_row_ids(tbl: pa.Table, blob_sources: dict[str, str]) -> list[int]:
     raise ValueError(
         f"query result has no '_rowid' column and no '{ROW_ID_FIELD_NAME}' "
         f"field on blob columns {list(blob_sources)}. Call .with_row_id(True) "
-        "to fetch blob bytes for this query."
+        f"to fetch blob bytes for this query. {_POSITION_HELP}"
     )
 
 
@@ -374,19 +472,33 @@ def read_row_ids_from_hits(hits: pa.Table, blob_column: str) -> list[int]:
     raise ValueError(
         f"query result has no '_rowid' column and no '{ROW_ID_FIELD_NAME}' "
         f"field on blob column '{blob_column}'. Pass fresh blob query "
-        "results, call .with_row_id(True), or pass a list of row ids."
+        f"results, call .with_row_id(True), or pass a list of row ids. "
+        f"{_POSITION_HELP}"
     )
 
 
 def _find_row_id_in_any_column(tbl: pa.Table) -> Optional[list[int]]:
     for name in tbl.column_names:
         column = tbl.column(name)
+        # Combining chunks copies the column, so skip types that cannot carry a
+        # row id before paying for it.
+        if not _type_has_row_id(column.type):
+            continue
         if isinstance(column, pa.ChunkedArray):
             column = column.combine_chunks()
         row_ids = _find_row_id_in_struct(column)
         if row_ids is not None:
             return row_ids
     return None
+
+
+def _type_has_row_id(data_type: pa.DataType) -> bool:
+    if not pa.types.is_struct(data_type):
+        return False
+    return any(
+        field.name == ROW_ID_FIELD_NAME or _type_has_row_id(field.type)
+        for field in data_type
+    )
 
 
 def _find_row_id_in_struct(array: pa.Array) -> Optional[list[int]]:
@@ -595,11 +707,31 @@ def _walk_struct_fields(
     return data_type
 
 
+def _query_snapshot_for_blob_fetch(
+    schema: pa.Schema,
+) -> Optional[tuple[int, str]]:
+    """Use the query snapshot when a result table carries one.
+
+    A table without either metadata key came from a local table or a server
+    that cannot pin deferred reads, so row ids keep their existing
+    current-snapshot behavior.
+    """
+    metadata = schema.metadata or {}
+    if not any(
+        key in metadata
+        for key in (QUERY_VERSION_METADATA_KEY, QUERY_SNAPSHOT_METADATA_KEY)
+    ):
+        return None
+    return _remote_blob_snapshot(schema, operation="fetching blobs for a query result")
+
+
 def _normalize_blob_row_ids(
     row_ids: Union[list[int], pa.Array, pa.ChunkedArray, pa.Table], blob_column: str
-) -> list[int]:
+) -> _BlobRowIdSelection:
+    snapshot = None
     if isinstance(row_ids, pa.Table):
         values = read_row_ids_from_hits(row_ids, blob_column)
+        snapshot = _query_snapshot_for_blob_fetch(row_ids.schema)
     elif isinstance(row_ids, (pa.Array, pa.ChunkedArray)):
         if not pa.types.is_integer(row_ids.type):
             raise ValueError(
@@ -607,6 +739,10 @@ def _normalize_blob_row_ids(
                 "_rowid when using a blob descriptor column"
             )
         values = row_ids.to_pylist()
+        if row_ids.null_count == 0 and pa.types.is_unsigned_integer(row_ids.type):
+            # Unsigned values without nulls are already non-negative Python
+            # ints, so the per-value checks below cannot reject or change them.
+            return _BlobRowIdSelection(values, None, None)
     else:
         values = list(row_ids)
 
@@ -619,7 +755,8 @@ def _normalize_blob_row_ids(
         if row_id < 0:
             raise ValueError("row ids must be non-negative")
         normalized.append(row_id)
-    return normalized
+    version, snapshot_identity = snapshot if snapshot else (None, None)
+    return _BlobRowIdSelection(normalized, version, snapshot_identity)
 
 
 def _wrap_blob_files(handles: Iterable[object]) -> list[Optional[BlobFile]]:

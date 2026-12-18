@@ -42,7 +42,9 @@ theme:
 
 plugins:
   - search
-  - autorefs
+  # Use mkdocstrings' autorefs integration for API cross-references. Registering
+  # Markdown headings globally can link Python types (such as list or bytes)
+  # to unrelated TypeScript members with the same name.
   - mkdocstrings:
       handlers:
         python:
@@ -72,11 +74,11 @@ plugins:
             separate_signature: true
             filters:
               - "!^_"
-          import:
+          inventories:
             # for cross references
             - https://arrow.apache.org/docs/objects.inv
             - https://pandas.pydata.org/docs/objects.inv
-            - https://docs.pydantic.dev/latest/objects.inv
+            - https://pydantic.dev/docs/validation/latest/objects.inv
   - render_swagger:
       allow_arbitrary_locations: true
 #   - redirects:

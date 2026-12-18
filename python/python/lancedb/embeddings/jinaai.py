@@ -7,16 +7,17 @@ import io
 import base64
 from functools import cached_property
 from urllib.parse import urlparse
+from urllib.request import url2pathname
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Union, Optional, Any, Dict
+from typing import TYPE_CHECKING, ClassVar, List, Union, Optional, Any, Dict
 
 import numpy as np
 import pyarrow as pa
 
 from ..util import attempt_import_or_raise
-from .base import EmbeddingFunction
+from .base import ImageEmbeddingFunction
 from .registry import register
-from .utils import api_key_not_found_help, TEXT, IMAGES, url_retrieve
+from .utils import api_key_not_found_help, TEXT, IMAGES
 
 if TYPE_CHECKING:
     import PIL
@@ -32,8 +33,8 @@ def is_valid_url(text):
         return False
 
 
-@register("jina")
-class JinaEmbeddings(EmbeddingFunction):
+@register("jina", safe_to_restore=True)
+class JinaEmbeddings(ImageEmbeddingFunction):
     """
     An embedding function that uses the Jina API
 
@@ -48,14 +49,46 @@ class JinaEmbeddings(EmbeddingFunction):
         The api key to access Jina API. If you pass None, you can set JINA_API_KEY
         environment variable
 
+    Notes
+    -----
+    ``ndims()`` knows the default width of these models and raises
+    ``ValueError`` for any other name: jina-clip-v1, jina-clip-v2,
+    jina-embeddings-v2-small-en, jina-embeddings-v2-base-en,
+    jina-embeddings-v2-base-code, jina-embeddings-v2-base-de,
+    jina-embeddings-v2-base-zh, jina-embeddings-v2-base-es,
+    jina-embeddings-v3 and jina-embeddings-v4.
+
+    Appending to a table whose vector column is a fixed-size list does not call
+    ``ndims()``: generated vectors are checked against the stored width.
     """
 
     name: str = "jina-clip-v1"
     api_key: Optional[str] = None
 
+    # Default output dimensions of the Jina embedding models, from the model
+    # configs / model pages: https://huggingface.co/jinaai and
+    # https://jina.ai/models/
+    _MODEL_DIMS: ClassVar[Dict[str, int]] = {
+        "jina-clip-v1": 768,
+        "jina-clip-v2": 1024,
+        "jina-embeddings-v2-small-en": 512,
+        "jina-embeddings-v2-base-en": 768,
+        "jina-embeddings-v2-base-code": 768,
+        "jina-embeddings-v2-base-de": 768,
+        "jina-embeddings-v2-base-zh": 768,
+        "jina-embeddings-v2-base-es": 768,
+        "jina-embeddings-v3": 1024,
+        "jina-embeddings-v4": 2048,
+    }
+
     def ndims(self):
-        # TODO: fix hardcoding
-        return 768
+        try:
+            return self._MODEL_DIMS[self.name]
+        except KeyError:
+            raise ValueError(
+                f"Unknown Jina model {self.name!r}: cannot determine the embedding "
+                f"dimension. Supported models: {sorted(self._MODEL_DIMS)}"
+            ) from None
 
     @staticmethod
     def sensitive_keys() -> List[str]:
@@ -83,40 +116,47 @@ class JinaEmbeddings(EmbeddingFunction):
         return inputs
 
     @staticmethod
-    def _generate_image_input_dict(image: Union[str, bytes, "PIL.Image.Image"]) -> Dict:
-        if isinstance(image, bytes):
-            image_dict = {"image": base64.b64encode(image).decode("utf-8")}
-        elif isinstance(image, (str, Path)):
-            parsed = urlparse(str(image))
-            PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
-            if parsed.scheme == "file":
-                pil_image = PIL_Image.open(parsed.path)
-            elif parsed.scheme == "" or (os.name == "nt" and len(parsed.scheme) == 1):
-                # A Windows drive letter parses as a one-character scheme
-                # ("C:\\img.png" -> scheme="c"), so treat it as a local path.
-                pil_image = PIL_Image.open(image if os.name == "nt" else parsed.path)
-            elif parsed.scheme.startswith("http"):
-                pil_image = PIL_Image.open(io.BytesIO(url_retrieve(image)))
-            else:
-                raise NotImplementedError("Only local and http(s) urls are supported")
-            buffered = io.BytesIO()
+    def _encode_pil_image(pil_image: Any) -> Dict[str, str]:
+        with io.BytesIO() as buffered:
             pil_image.save(buffered, format="PNG")
             image_bytes = buffered.getvalue()
-            image_dict = {"image": base64.b64encode(image_bytes).decode("utf-8")}
-        else:
-            PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
+        return {"image": base64.b64encode(image_bytes).decode("utf-8")}
 
-            if isinstance(image, PIL_Image.Image):
-                buffered = io.BytesIO()
-                image.save(buffered, format="PNG")
-                image_bytes = buffered.getvalue()
-                image_dict = {"image": base64.b64encode(image_bytes).decode("utf-8")}
-            else:
-                raise TypeError(
-                    f"JinaEmbeddingFunction supports str, Path, bytes or PIL Image"
-                    f" as query, but {type(image)} is given"
-                )
-        return image_dict
+    def _generate_image_input_dict(
+        self, image: Union[str, bytes, "PIL.Image.Image"]
+    ) -> Dict:
+        if isinstance(image, bytes):
+            return {"image": base64.b64encode(image).decode("utf-8")}
+        if isinstance(image, (str, Path)):
+            parsed = urlparse(image) if isinstance(image, str) else None
+            PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
+            if (
+                parsed is None
+                or not parsed.scheme
+                or (os.name == "nt" and len(parsed.scheme) == 1)
+            ):
+                # A Windows drive letter parses as a one-character scheme
+                # ("C:\\img.png" -> scheme="c"), so treat it as a local path.
+                with PIL_Image.open(image) as pil_image:
+                    return self._encode_pil_image(pil_image)
+            if parsed.scheme == "file":
+                with PIL_Image.open(url2pathname(parsed.path)) as pil_image:
+                    return self._encode_pil_image(pil_image)
+            if parsed.scheme in ("http", "https"):
+                with (
+                    io.BytesIO(self._fetch_image_url(str(image))) as buf,
+                    PIL_Image.open(buf) as pil_image,
+                ):
+                    return self._encode_pil_image(pil_image)
+            raise NotImplementedError("Only local and http(s) urls are supported")
+
+        PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
+        if isinstance(image, PIL_Image.Image):
+            return self._encode_pil_image(image)
+        raise TypeError(
+            f"JinaEmbeddingFunction supports str, Path, bytes or PIL Image"
+            f" as query, but {type(image)} is given"
+        )
 
     def compute_query_embeddings(
         self, query: Union[str, bytes, "Path", "PIL.Image.Image"], *args, **kwargs
@@ -149,8 +189,24 @@ class JinaEmbeddings(EmbeddingFunction):
 
     def compute_source_embeddings(
         self, inputs: Union[TEXT, IMAGES], *args, **kwargs
-    ) -> List[np.array]:
+    ) -> List[Union[np.array, None]]:
         inputs = self.sanitize_input(inputs)
+        # A null row has no embedding. Send only the other rows to Jina, then put
+        # None back in place of each null row.
+        present = [i for i, value in enumerate(inputs) if value is not None]
+        embeddings: List[Union[np.array, None]] = [None] * len(inputs)
+        if present:
+            computed = self._compute_source_embeddings([inputs[i] for i in present])
+            if len(computed) != len(present):
+                raise ValueError(
+                    f"{type(self).__name__} returned {len(computed)} embeddings "
+                    f"for {len(present)} inputs"
+                )
+            for i, embedding in zip(present, computed):
+                embeddings[i] = embedding
+        return embeddings
+
+    def _compute_source_embeddings(self, inputs: List[Any]) -> List[np.array]:
         model_inputs = []
         image_inputs = 0
 
@@ -206,26 +262,61 @@ class JinaEmbeddings(EmbeddingFunction):
         texts: list[str] or np.ndarray (of str)
             The texts to embed
         """
-        resp = self._session.post(
+        if len(input) == 0:
+            return []
+
+        response = self._session.post(
             API_URL, json={"input": input, "model": self.name}
-        ).json()
-        if "data" not in resp:
-            raise RuntimeError(resp["detail"])
+        )
+        response.raise_for_status()
+        try:
+            resp = response.json()
+        except ValueError as exc:
+            raise RuntimeError(
+                "Jina API returned a malformed embeddings response"
+            ) from exc
+        if not isinstance(resp, dict) or not isinstance(resp.get("data"), list):
+            detail = resp.get("detail") if isinstance(resp, dict) else None
+            if isinstance(detail, str) and detail.strip():
+                raise RuntimeError(detail)
+            raise RuntimeError("Jina API returned a malformed embeddings response")
 
-        embeddings = resp["data"]
-
-        # Sort resulting embeddings by index
-        sorted_embeddings = sorted(embeddings, key=lambda e: e["index"])  # type: ignore
-
-        return [result["embedding"] for result in sorted_embeddings]
+        embeddings = {}
+        for item in resp["data"]:
+            if not isinstance(item, dict):
+                raise ValueError(
+                    "Jina API returned a malformed embedding item: expected dict"
+                )
+            index = item.get("index")
+            if type(index) is not int or not 0 <= index < len(input):
+                raise ValueError(f"Jina returned an invalid embedding index: {index!r}")
+            if index in embeddings:
+                raise ValueError(f"Jina returned a duplicate embedding index: {index}")
+            if "embedding" not in item:
+                raise ValueError(
+                    f"Jina embedding item at index {index} is missing 'embedding'"
+                )
+            embeddings[index] = item["embedding"]
+        if len(embeddings) != len(input):
+            raise ValueError(
+                f"Jina returned {len(embeddings)} embeddings for {len(input)} inputs"
+            )
+        return [embeddings[i] for i in range(len(input))]
 
     @cached_property
     def _session(self):
         import requests
 
-        if self.api_key is None and os.environ.get("JINA_API_KEY") is None:
+        api_key = next(
+            (
+                k
+                for k in (self.api_key, os.environ.get("JINA_API_KEY"))
+                if isinstance(k, str) and k.strip()
+            ),
+            None,
+        )
+        if api_key is None:
             api_key_not_found_help("jina")
-        api_key = self.api_key or os.environ.get("JINA_API_KEY")
         session = requests.Session()
         session.headers.update(
             {"Authorization": f"Bearer {api_key}", "Accept-Encoding": "identity"}

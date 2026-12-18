@@ -8,9 +8,19 @@ from unittest import mock
 import lancedb
 import pyarrow as pa
 import pytest
-from lancedb._wal_hybrid import WAL_ROW_ID_UNSUPPORTED, with_pk_fallback
-from lancedb.query import LanceHybridQueryBuilder
+from lancedb._wal_hybrid import (
+    _PK_MARKER,
+    _PK_POSITION_MARKER,
+    WAL_ROW_ID_UNSUPPORTED,
+    _pk_columns,
+    with_pk_fallback,
+)
+from lancedb.expr import col
+from lancedb.index import FTS, IvfFlat
+from lancedb.query import AsyncQueryBase, LanceHybridQueryBuilder, LanceQueryBuilder
 from lancedb.rerankers import RRFReranker
+from lancedb.table import AsyncTable
+from test_eager_collector import _CountingInnerProxy
 
 
 def _wal_table(schema: pa.Schema) -> mock.Mock:
@@ -120,7 +130,7 @@ def test_wal_hybrid_fuses_on_the_key_and_drops_it_again():
         with_row_ids=True,
     )
     results = builder._finish_hybrid_results(
-        combined, blob_mode="lazy", blob_sources={}
+        combined, blob_mode="lazy", blob_sources={}, schema=None
     )
 
     assert "_rowid" not in results.column_names, "the surrogate is internal"
@@ -219,3 +229,593 @@ def test_fallback_reraises_what_it_cannot_retry(error, fused):
     with pytest.raises(type(error)):
         with_pk_fallback(run, table, fused=lambda: fused, caller_requested_row_id=False)
     table._note_hybrid_pk_fusion.assert_not_called()
+
+
+def _pk_hybrid_data() -> pa.Table:
+    return pa.table(
+        {
+            "id": pa.array(["a", "b", "c"], type=pa.string()),
+            "text": pa.array(["alpha beta", "alpha gamma", "delta epsilon"]),
+            "vector": pa.array(
+                [[1.0, 0.0], [0.5, 0.5], [0.0, 1.0]],
+                type=pa.list_(pa.float32(), 2),
+            ),
+        },
+        schema=pa.schema(
+            [
+                pa.field(
+                    "id",
+                    pa.string(),
+                    nullable=False,
+                    metadata={b"lance-schema:unenforced-primary-key:position": b"1"},
+                ),
+                pa.field("text", pa.string()),
+                pa.field("vector", pa.list_(pa.float32(), 2)),
+            ]
+        ),
+    )
+
+
+def _install_learned_hooks(monkeypatch, table):
+    learned = [False]
+    monkeypatch.setattr(table, "_hybrid_pk_fusion_learned", lambda: learned[0])
+    monkeypatch.setattr(
+        table, "_note_hybrid_pk_fusion", lambda: learned.__setitem__(0, True)
+    )
+    return learned
+
+
+def test_sync_wal_hybrid_batches_omit_internal_ids(tmp_path, monkeypatch):
+    table = lancedb.connect(tmp_path).create_table("wal", _pk_hybrid_data())
+    table.create_index("text", config=FTS())
+    learned = _install_learned_hooks(monkeypatch, table)
+    execute_arrow = LanceQueryBuilder._execute_arrow_prepared
+
+    def refuse_row_id(self, query, *args, **kwargs):
+        if query.with_row_id:
+            raise _REFUSAL
+        return execute_arrow(self, query, *args, **kwargs)
+
+    monkeypatch.setattr(LanceQueryBuilder, "_execute_arrow_prepared", refuse_row_id)
+    query = (
+        table.search(query_type="hybrid", vector_column_name="vector")
+        .vector([1.0, 0.0])
+        .text("alpha")
+        .select(["text"])
+        .limit(2)
+    )
+
+    reader = query.to_batches(1)
+
+    assert learned[0]
+    assert reader.schema.names == ["text", "_relevance_score"]
+    assert reader.read_all().equals(query.to_arrow())
+
+
+def test_sync_native_wal_hybrid_uses_eager_path_unless_bypassed(tmp_path, monkeypatch):
+    table = lancedb.connect(tmp_path).create_table("native_wal", _pk_hybrid_data())
+    table.create_index("text", config=FTS())
+    table.enable_rte(lancedb.RTEWriteSpec.unsharded())
+    query = (
+        table.search(query_type="hybrid")
+        .vector([1.0, 0.0])
+        .text("alpha")
+        .select(["text"])
+        .limit(2)
+    )
+
+    handles = []
+    execute_arrow = LanceQueryBuilder._execute_arrow_prepared
+
+    def record_handle(builder, *args, **kwargs):
+        handles.append(builder._table)
+        return execute_arrow(builder, *args, **kwargs)
+
+    monkeypatch.setattr(LanceQueryBuilder, "_execute_arrow_prepared", record_handle)
+    with mock.patch.object(type(table), "take_row_ids") as take:
+        with pytest.raises(NotImplementedError, match="fresh tier"):
+            query.with_row_id(True).to_arrow()
+    assert handles and all(handle is table for handle in handles)
+    take.assert_not_called()
+
+    take_row_ids = type(table).take_row_ids
+    with mock.patch.object(type(table), "take_row_ids", autospec=True) as take:
+        take.side_effect = take_row_ids
+        result = query.use_rte(False).to_arrow()
+    assert take.call_args.args[0] is not table
+    assert result.num_rows > 0
+    assert result["_rowid"].to_pylist() == take.call_args.args[1]
+
+
+def _native_rte_hybrid_table(path):
+    table = lancedb.connect(path).create_table("native_wal", _pk_hybrid_data())
+    table.create_index("text", config=FTS(with_position=True), name="text_idx")
+    table.create_index("vector", config=IvfFlat(num_partitions=1), name="vector_idx")
+    table.enable_rte(
+        lancedb.RTEWriteSpec.unsharded().with_maintained_indexes(
+            ["text_idx", "vector_idx"]
+        )
+    )
+    return table
+
+
+@pytest.mark.parametrize("use_rte", [None, True, False])
+@pytest.mark.parametrize("terminal", ["explain_plan", "analyze_plan"])
+def test_sync_native_wal_hybrid_plans_keep_rte_routing(tmp_path, use_rte, terminal):
+    table = _native_rte_hybrid_table(tmp_path)
+    query = (
+        table.search(query_type="hybrid", fts_columns=["text"])
+        .vector([1.0, 0.0])
+        .text("alpha")
+        .select(["text"])
+        .limit(2)
+    )
+    if use_rte is not None:
+        query.use_rte(use_rte)
+
+    plan = getattr(query, terminal)()
+    assert ("Final ordered take" in plan) == (use_rte is False)
+
+
+@pytest.mark.asyncio
+async def test_async_wal_hybrid_to_arrow_schema_count_learned_and_retry(
+    tmp_path, monkeypatch
+):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("wal_async_arrow", _pk_hybrid_data())
+    await table.create_index("text", config=FTS(with_position=True))
+    _install_learned_hooks(monkeypatch, table)
+
+    orig_execute_eager = AsyncQueryBase._execute_eager
+
+    async def refusing_execute_eager(self, *args, **kwargs):
+        if self._with_row_id is True:
+            raise _REFUSAL
+        return await orig_execute_eager(self, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncQueryBase, "_execute_eager", refusing_execute_eager)
+
+    schema_calls = 0
+    orig_schema = AsyncTable.schema
+
+    async def counted_schema(self):
+        nonlocal schema_calls
+        schema_calls += 1
+        return await orig_schema(self)
+
+    monkeypatch.setattr(AsyncTable, "schema", counted_schema)
+
+    first = (
+        await table.vector_search([1.0, 0.0])
+        .nearest_to_text("alpha")
+        .select(["text"])
+        .limit(2)
+        .to_arrow()
+    )
+    assert first.num_rows == 2
+    assert "id" not in first.column_names
+    assert "_rowid" not in first.column_names
+    assert table._hybrid_pk_fusion_learned() is True
+    assert schema_calls == 2
+
+    schema_calls = 0
+    second = (
+        await table.vector_search([1.0, 0.0])
+        .nearest_to_text("alpha")
+        .select(["text"])
+        .limit(2)
+        .to_arrow()
+    )
+    assert second.num_rows == 2
+    assert "id" not in second.column_names
+    assert "_rowid" not in second.column_names
+    assert schema_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_wal_hybrid_to_pandas_schema_count_learned_and_retry(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("pandas")
+
+    # Sync LanceTable path
+    sync_table = _native_rte_hybrid_table(tmp_path / "sync_wal")
+    _install_learned_hooks(monkeypatch, sync_table)
+
+    orig_exec_arrow = LanceQueryBuilder._execute_arrow_prepared
+
+    def refusing_exec_arrow(self, query, *args, **kwargs):
+        if query.with_row_id is True:
+            raise _REFUSAL
+        return orig_exec_arrow(self, query, *args, **kwargs)
+
+    monkeypatch.setattr(
+        LanceQueryBuilder, "_execute_arrow_prepared", refusing_exec_arrow
+    )
+
+    sync_schema_calls = 0
+    orig_schema_sync = AsyncTable._schema_sync
+
+    def counted_schema_sync(self):
+        nonlocal sync_schema_calls
+        sync_schema_calls += 1
+        return orig_schema_sync(self)
+
+    monkeypatch.setattr(AsyncTable, "_schema_sync", counted_schema_sync)
+
+    sync_first = (
+        sync_table.search(
+            query_type="hybrid", vector_column_name="vector", fts_columns=["text"]
+        )
+        .vector([1.0, 0.0])
+        .text("alpha")
+        .select(["text"])
+        .limit(2)
+        .to_pandas()
+    )
+    assert len(sync_first) == 2
+    assert "id" not in sync_first.columns
+    assert "_rowid" not in sync_first.columns
+    assert sync_table._hybrid_pk_fusion_learned() is True
+    assert sync_schema_calls == 1
+
+    sync_schema_calls = 0
+    sync_second = (
+        sync_table.search(
+            query_type="hybrid", vector_column_name="vector", fts_columns=["text"]
+        )
+        .vector([1.0, 0.0])
+        .text("alpha")
+        .select(["text"])
+        .limit(2)
+        .to_pandas()
+    )
+    assert len(sync_second) == 2
+    assert sync_schema_calls == 1
+
+    # Async AsyncTable path
+    async_db = await lancedb.connect_async(tmp_path / "async_wal")
+    async_table = await async_db.create_table("wal_async_pandas", _pk_hybrid_data())
+    await async_table.create_index("text", config=FTS(with_position=True))
+    _install_learned_hooks(monkeypatch, async_table)
+
+    orig_execute_eager = AsyncQueryBase._execute_eager
+
+    async def refusing_execute_eager(self, *args, **kwargs):
+        if self._with_row_id is True:
+            raise _REFUSAL
+        return await orig_execute_eager(self, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncQueryBase, "_execute_eager", refusing_execute_eager)
+
+    async_schema_calls = 0
+    orig_schema = AsyncTable.schema
+
+    async def counted_schema(self):
+        nonlocal async_schema_calls
+        async_schema_calls += 1
+        return await orig_schema(self)
+
+    monkeypatch.setattr(AsyncTable, "schema", counted_schema)
+
+    async_first = (
+        await async_table.vector_search([1.0, 0.0])
+        .nearest_to_text("alpha")
+        .select(["text"])
+        .limit(2)
+        .to_pandas()
+    )
+    assert len(async_first) == 2
+    assert "id" not in async_first.columns
+    assert "_rowid" not in async_first.columns
+    assert async_table._hybrid_pk_fusion_learned() is True
+    assert async_schema_calls == 1
+
+    async_schema_calls = 0
+    async_second = (
+        await async_table.vector_search([1.0, 0.0])
+        .nearest_to_text("alpha")
+        .select(["text"])
+        .limit(2)
+        .to_pandas()
+    )
+    assert len(async_second) == 2
+    assert async_schema_calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("projection", "expected_col"),
+    [
+        (["text"], "text"),
+        ({"t": "text"}, "t"),
+        ({"t": col("text")}, "t"),
+    ],
+    ids=["columns", "dynamic", "expr"],
+)
+async def test_async_wal_hybrid_avoids_to_query_request_across_projections(
+    tmp_path, monkeypatch, projection, expected_col
+):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("wal_async_no_tqr", _pk_hybrid_data())
+    await table.create_index("text", config=FTS(with_position=True))
+    _install_learned_hooks(monkeypatch, table)
+
+    orig_execute_eager = AsyncQueryBase._execute_eager
+
+    async def refusing_execute_eager(self, *args, **kwargs):
+        if self._with_row_id is True:
+            raise _REFUSAL
+        return await orig_execute_eager(self, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncQueryBase, "_execute_eager", refusing_execute_eager)
+
+    # First call: initial refusal attempt + learned PK-fusion retry.
+    first_query = (
+        table.vector_search([1.0, 0.0])
+        .nearest_to_text("alpha")
+        .select(projection)
+        .limit(2)
+    )
+    first_proxy = _CountingInnerProxy(first_query._inner, wrap_children=True)
+    first_query._inner = first_proxy
+    first = await first_query.to_arrow()
+    assert first.num_rows == 2
+    assert expected_col in first.column_names
+    assert "id" not in first.column_names
+    assert "_rowid" not in first.column_names
+    assert table._hybrid_pk_fusion_learned() is True
+    assert first_proxy.to_query_request_calls == 0
+
+    # Second call: learned PK-fusion path directly.
+    second_query = (
+        table.vector_search([1.0, 0.0])
+        .nearest_to_text("alpha")
+        .select(projection)
+        .limit(2)
+    )
+    second_proxy = _CountingInnerProxy(second_query._inner, wrap_children=True)
+    second_query._inner = second_proxy
+    second = await second_query.to_arrow()
+    assert second.num_rows == 2
+    assert expected_col in second.column_names
+    assert "id" not in second.column_names
+    assert "_rowid" not in second.column_names
+    assert second_proxy.to_query_request_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_async_wal_hybrid_blob_table_avoids_to_query_request(
+    tmp_path, monkeypatch
+):
+    db = await lancedb.connect_async(tmp_path)
+    schema = pa.schema(
+        [
+            pa.field(
+                "id",
+                pa.string(),
+                nullable=False,
+                metadata={b"lance-schema:unenforced-primary-key:position": b"1"},
+            ),
+            pa.field("text", pa.string()),
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+            lancedb.blob("image"),
+        ]
+    )
+    table = await db.create_table("wal_async_blob", schema=schema)
+    await table.add(
+        [
+            {
+                "id": "a",
+                "text": "alpha beta",
+                "vector": [1.0, 0.0],
+                "image": b"alpha",
+            },
+            {
+                "id": "b",
+                "text": "alpha gamma",
+                "vector": [0.5, 0.5],
+                "image": b"beta",
+            },
+        ]
+    )
+    await table.create_index("text", config=FTS(with_position=True))
+    _install_learned_hooks(monkeypatch, table)
+
+    orig_execute_eager = AsyncQueryBase._execute_eager
+
+    async def refusing_execute_eager(self, *args, **kwargs):
+        if self._with_row_id is True:
+            raise _REFUSAL
+        return await orig_execute_eager(self, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncQueryBase, "_execute_eager", refusing_execute_eager)
+
+    # Projected blob column on an RTE table must still raise NotImplementedError.
+    projected_blob_query = (
+        table.vector_search([1.0, 0.0])
+        .nearest_to_text("alpha")
+        .select(["text", "image"])
+        .limit(2)
+    )
+    projected_proxy = _CountingInnerProxy(
+        projected_blob_query._inner, wrap_children=True
+    )
+    projected_blob_query._inner = projected_proxy
+    with pytest.raises(NotImplementedError, match="blob"):
+        await projected_blob_query.to_arrow()
+    assert table._hybrid_pk_fusion_learned() is True
+    assert projected_proxy.to_query_request_calls == 0
+
+    # Unprojected blob column on an RTE table must succeed with 0
+    # to_query_request calls.
+    unprojected_blob_query = (
+        table.vector_search([1.0, 0.0])
+        .nearest_to_text("alpha")
+        .select(["text"])
+        .limit(2)
+    )
+    unprojected_proxy = _CountingInnerProxy(
+        unprojected_blob_query._inner, wrap_children=True
+    )
+    unprojected_blob_query._inner = unprojected_proxy
+    result = await unprojected_blob_query.to_arrow()
+    assert result.num_rows == 2
+    assert "text" in result.column_names
+    assert "image" not in result.column_names
+    assert "id" not in result.column_names
+    assert "_rowid" not in result.column_names
+    assert unprojected_proxy.to_query_request_calls == 0
+
+
+@pytest.mark.parametrize(
+    "raw_position",
+    [
+        b"-1",
+        b"4294967296",
+        b"9" * 5000,
+        b" 1 ",
+        b"+",
+        b"++1",
+        b"1_0",
+        b"\xc2\xb2",
+        b"\xd9\xa2",
+        b"",
+        b"\xff",
+    ],
+    ids=[
+        "negative",
+        "u32_overflow",
+        "long_overflow",
+        "whitespace",
+        "bare_plus",
+        "double_plus",
+        "underscore",
+        "superscript_digit",
+        "unicode_digit",
+        "empty",
+        "invalid_utf8",
+    ],
+)
+def test_pk_columns_rejects_invalid_positions_and_falls_back(raw_position: bytes):
+    without_legacy = pa.schema(
+        [pa.field("id", pa.string(), metadata={_PK_POSITION_MARKER: raw_position})]
+    )
+    assert _pk_columns(without_legacy) == []
+
+    false_legacy = pa.schema(
+        [
+            pa.field(
+                "id",
+                pa.string(),
+                metadata={
+                    _PK_POSITION_MARKER: raw_position,
+                    _PK_MARKER: b"false",
+                },
+            )
+        ]
+    )
+    assert _pk_columns(false_legacy) == []
+
+    with_legacy = pa.schema(
+        [
+            pa.field(
+                "fallback",
+                pa.string(),
+                metadata={
+                    _PK_POSITION_MARKER: raw_position,
+                    _PK_MARKER: b"true",
+                },
+            ),
+            pa.field(
+                "second",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"2"},
+            ),
+            pa.field(
+                "first",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"1"},
+            ),
+        ]
+    )
+    assert _pk_columns(with_legacy) == ["first", "second", "fallback"]
+
+
+def test_pk_columns_accepts_u32_bounds():
+    schema = pa.schema(
+        [
+            pa.field(
+                "zero",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"0"},
+            ),
+            pa.field(
+                "max_u32",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"4294967295"},
+            ),
+        ]
+    )
+    assert _pk_columns(schema) == ["max_u32", "zero"]
+
+
+def test_pk_columns_matches_rust_u32_plus_and_long_leading_zeros():
+    schema = pa.schema(
+        [
+            pa.field(
+                "legacy",
+                pa.string(),
+                metadata={_PK_MARKER: b"true"},
+            ),
+            pa.field(
+                "plus_zero",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"+0"},
+            ),
+            pa.field(
+                "long_zero",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"0" * 5000},
+            ),
+            pa.field(
+                "second",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"2"},
+            ),
+            pa.field(
+                "plus_one",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"+1"},
+            ),
+            pa.field(
+                "long_zero_one",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"0" * 5000 + b"1"},
+            ),
+            pa.field(
+                "plus_long_zero_one",
+                pa.string(),
+                metadata={_PK_POSITION_MARKER: b"+" + b"0" * 5000 + b"1"},
+            ),
+        ]
+    )
+    assert _pk_columns(schema) == [
+        "plus_one",
+        "long_zero_one",
+        "plus_long_zero_one",
+        "second",
+        "legacy",
+        "plus_zero",
+        "long_zero",
+    ]
+
+
+def test_pk_columns_ignores_invalid_utf8_legacy_marker():
+    schema = pa.schema(
+        [
+            pa.field("bad_legacy", pa.string(), metadata={_PK_MARKER: b"\xff"}),
+            pa.field("good_legacy", pa.string(), metadata={_PK_MARKER: b"true"}),
+        ]
+    )
+    assert _pk_columns(schema) == ["good_legacy"]

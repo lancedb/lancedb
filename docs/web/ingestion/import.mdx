@@ -50,7 +50,9 @@ writes divide across plan executors, and when a small import instead runs
 as one local task.
 
 <Note>
-Importing requires a native database with `database_manifest_enabled`.
+Importing requires a native database. Before running a partitioned CTAS import,
+an Enterprise administrator must enable `database_manifest_enabled` on the
+deployment.
 Combining a HuggingFace source with a WAL-backed destination table in one
 CTAS is rejected, since the import cannot publish a base-only read that
 omits the destination's unflushed data.

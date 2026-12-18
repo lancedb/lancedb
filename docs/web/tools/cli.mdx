@@ -1,7 +1,7 @@
 ---
 title: "LanceDB CLI"
 sidebarTitle: "CLI"
-description: "Connect to LanceDB, run SQL, and manage connection profiles with the lancedb command-line client."
+description: "Install the LanceDB CLI, connect to a deployment, run SQL, and manage connection profiles."
 icon: terminal
 keywords: ["cli", "command line", "sql", "profiles", "authentication"]
 ---
@@ -10,11 +10,64 @@ Use the `lancedb` command-line client to open an interactive SQL shell, run a
 statement, or execute a SQL file. SQL requires a running deployment with an
 [Arrow Flight SQL endpoint](/basics/sql#sql-is-remote).
 
+This public client exposes `auth`, `profile`, and `sql`. Commands such as
+`lancedb admin ...` and `lancedb job ...` require the Enterprise administrative
+CLI from your deployment administrator; the public client archive and source
+installation below do not include them. Use `lancedb sql --command` for SQL
+statements supported by your deployment.
+
 ## Install
+
+On Apple Silicon macOS or Linux (x86-64 or ARM64), install the CLI with
+Homebrew, the hosted shell installer, or Python tools.
+
+### Homebrew
+
+```sh
+brew install lancedb/tap/lancedb
+lancedb --version
+```
+
+To upgrade an existing Homebrew installation, run `brew upgrade lancedb/tap/lancedb`.
+
+### Shell installer
+
+The installer downloads the latest stable CLI for your platform, verifies the archive's
+SHA-256 checksum, and installs the executable in `$HOME/.local/bin`.
+
+```sh
+curl -fsSL https://downloads.lancedb.com/cli/install.sh | sh
+"$HOME/.local/bin/lancedb" --version
+```
+
+Add `$HOME/.local/bin` to your `PATH` to run `lancedb` by name. To install a
+specific release, pass the tag to `sh`, for example
+`curl -fsSL https://downloads.lancedb.com/cli/install.sh | LANCEDB_VERSION=v0.42.0 sh`.
+If you already use the Enterprise CLI, set `LANCEDB_INSTALL_DIR` to a separate
+absolute directory and invoke the public CLI by its full path. To upgrade, move
+the existing executable first.
+
+### Python (uvx or pipx)
+
+The [`lancedb-tools` package on PyPI](https://pypi.org/project/lancedb-tools/) provides the `lancedb` command.
+To run the CLI once with uv, use:
+
+```sh
+uvx --from lancedb-tools lancedb --version
+```
+
+To keep the CLI on your `PATH`, install it with pipx:
+
+```sh
+pipx install lancedb-tools
+lancedb --version
+```
+
+### Manual download
 
 Download a CLI archive and `SHA256SUMS` from the
 [LanceDB releases page](https://github.com/lancedb/lancedb/releases). The CLI
-shares the SDK release version, including beta versions.
+shares the SDK release version.
 
 | Platform | Target | Requirements |
 | --- | --- | --- |
@@ -25,7 +78,7 @@ shares the SDK release version, including beta versions.
 Set the version and target to match your chosen release and platform:
 
 ```sh
-CLI_VERSION=X.Y.Z # Replace with the release version, for example X.Y.Z-beta.N
+CLI_VERSION=0.42.0 # Replace with the release version you want
 CLI_TARGET=aarch64-apple-darwin
 CLI_STEM="lancedb-v${CLI_VERSION}-${CLI_TARGET}"
 CLI_RELEASE_URL="https://github.com/lancedb/lancedb/releases/download/v${CLI_VERSION}"
@@ -96,9 +149,32 @@ lancedb profile create production \
 ```
 </CodeGroup>
 
-The SQL endpoint executes statements. The HTTP endpoint supports shell commands
-that inspect table and index metadata. Replace both example URLs with the
+If no database is set by `--database` or the profile, the CLI uses your login
+name (`$USER`, or `%USERNAME%` on Windows), and `default` if neither is set.
+The database name is sent to the server with each request.
+
+SQL commands and scripts require only the Flight SQL endpoint. The HTTP endpoint
+supports shell commands that inspect table and index metadata. Replace both example URLs with the
 endpoints for your deployment; they may use different hosts or ports.
+
+If you set only the Flight SQL endpoint, the CLI sends HTTP requests to the same
+host on port `10024`. A `grpcs://` or `https://` SQL URL selects `https://`, a
+`grpc://` SQL URL selects `http://`, and a bare `host:port` stays plaintext.
+A profile's saved HTTP endpoint is kept unless `--sql-server-url` points to a
+host that is neither the profile's SQL host nor its HTTP host. In that case the
+CLI uses the SQL host instead and prints a notice on stderr. Pass
+`--http-server-url` to use a separate HTTP endpoint.
+
+A bare host with no scheme and no port uses the LanceDB default port: `10025`
+for Flight SQL and `10024` for HTTP. A URL with a scheme but no port uses that
+scheme's standard port instead: `443` for `grpcs://` and `https://`, and `80`
+for `grpc://` and `http://`. If your deployment listens elsewhere, include the
+port in the URL. No environment variable sets either endpoint; use a flag or a
+profile.
+
+If the deployment requires an Azure storage account, set
+`--azure-storage-account-name ACCOUNT` on the profile or the `sql` command.
+The CLI forwards the account name on the Flight SQL connection.
 
 For API-key authentication, set the credential in your environment:
 
@@ -109,8 +185,19 @@ lancedb --profile production
 ```
 </CodeGroup>
 
+Credentials are chosen in this order: `--api-key` or
+`--oidc-access-token-file`, then the `LANCEDB_API_KEY`,
+`LANCEDB_OIDC_ACCESS_TOKEN` and `LANCEDB_OIDC_ACCESS_TOKEN_FILE` environment
+variables, then the profile. An environment variable overrides the profile's
+credentials.
+
 Use `grpcs://` or `https://` for a TLS-protected SQL connection. A bare
 `host:port` or a `grpc://` address selects a plaintext connection.
+
+The CLI waits up to 10 seconds for each endpoint to answer a connection check.
+Pass `--connect-timeout SECONDS`, or set `connect_timeout` on the profile, to
+wait longer. The HTTP endpoint is checked before each metadata command. The
+timeout does not limit how long a query or metadata command runs.
 
 ### Set the default profile
 
@@ -122,9 +209,10 @@ lancedb
 </CodeGroup>
 
 <Note>
-Running `lancedb` opens the SQL shell when the default profile has a Flight SQL
-endpoint. If no endpoint is configured, it prints usage and connection setup
-guidance. Command and file execution also require a configured endpoint.
+Running `lancedb` in a terminal opens the SQL shell when the default profile has
+a Flight SQL endpoint. If no endpoint is configured, it prints usage and
+connection setup guidance. Command, file, and piped execution also require a
+configured endpoint.
 </Note>
 
 To connect to an existing server on localhost, explicitly select the built-in
@@ -140,7 +228,8 @@ This profile uses Flight SQL on port `10025` and HTTP on port `10024`.
 
 ## Run SQL
 
-Execute a statement and exit:
+Execute a statement and exit. `--command` sends its text as one statement, so
+put several statements in a file instead:
 
 <CodeGroup>
 ```bash Bash icon="terminal"
@@ -167,7 +256,29 @@ lancedb --profile production --file queries.sql
 </CodeGroup>
 
 Quoted strings and comments in SQL files are preserved when statements are
-split. `--command` and `--file` are mutually exclusive.
+split. The last statement doesn't need a trailing semicolon. A backslash command,
+such as `\dt`, ends at the end of its line. `\q` or `\quit` stops the script,
+so the statements after it don't run. `--command` and `--file` are mutually
+exclusive.
+
+When standard input isn't a terminal, the CLI runs it the same way as a file,
+without opening the shell. Use `--file -` to read standard input explicitly:
+
+<CodeGroup>
+```bash Bash icon="terminal"
+lancedb --profile production < queries.sql
+cat queries.sql | lancedb --profile production --file -
+```
+</CodeGroup>
+
+Execution stops at the first failing statement and exits with a nonzero status.
+When listing all indexes, `\di` and `\di+` fail on HTTP 403 from a table's
+metadata request in noninteractive mode. The CLI exits without printing a partial
+index list or running later statements. In the interactive shell, these commands
+warn and display the metadata they could read.
+
+To open the shell inside a container, allocate a terminal, for example with
+`kubectl exec -it` or `docker exec -it`.
 
 ### Choose an output format
 

@@ -6,8 +6,10 @@
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
+import numpy as np
 import pyarrow as pa
 import pytest
+import pytest_asyncio
 
 import lancedb
 from lancedb.expr import Expr, col, func, lit
@@ -533,23 +535,119 @@ class TestExprFilter:
         assert result.num_rows == 3
 
 
-class TestExprProjection:
-    def test_select_with_expr(self, simple_table):
-        result = (
-            simple_table.search()
-            .select({"double_score": col("score") * lit(2)})
-            .to_arrow()
-        )
-        assert "double_score" in result.schema.names
+@pytest_asyncio.fixture(params=["sync", "async"])
+async def projection_query(request, simple_table, tmp_db_async):
+    if request.param == "sync":
+        return simple_table.search()
+    async_table = await tmp_db_async.open_table(simple_table.name)
+    return async_table.query()
 
-    def test_select_mixed_str_and_expr(self, simple_table):
-        result = (
-            simple_table.search()
-            .select({"id": "id", "double_score": col("score") * lit(2)})
-            .to_arrow()
+
+class TestExprProjection:
+    @pytest.mark.asyncio
+    async def test_select_with_expr(self, projection_query):
+        result = await self._project(
+            projection_query,
+            {"id": col("id"), "double_score": col("score") * lit(2), "null": lit(None)},
         )
-        assert "id" in result.schema.names
-        assert "double_score" in result.schema.names
+        assert result.to_pydict() == {
+            "id": [1, 2, 3, 4, 5],
+            "double_score": [3.0, 4.0, 7.0, 8.0, 1.0],
+            "null": [None] * 5,
+        }
+        assert result.schema.types == [pa.int64(), pa.float64(), pa.null()]
+
+    @pytest.mark.asyncio
+    async def test_select_mixed_str_and_expr(self, projection_query):
+        result = await self._project(
+            projection_query,
+            {
+                "id": "id",
+                "upper_name": "upper(name)",
+                "double_score": col("score") * lit(2),
+                "tag": lit("tag"),
+            },
+        )
+        assert result.to_pydict() == {
+            "id": [1, 2, 3, 4, 5],
+            "upper_name": ["ALICE", "BOB", "CHARLIE", "ALICE", "BOB"],
+            "double_score": [3.0, 4.0, 7.0, 8.0, 1.0],
+            "tag": ["tag"] * 5,
+        }
+        assert result.schema.types == [
+            pa.int64(),
+            pa.string(),
+            pa.float64(),
+            pa.string(),
+        ]
+
+    @staticmethod
+    async def _project(query, columns):
+        result = query.select(columns).to_arrow()
+        if isinstance(result, pa.Table):
+            return result
+        return await result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "columns, message",
+        [
+            pytest.param(
+                {"a": col("score"), "b": 42}, "values must be str or Expr", id="value"
+            ),
+            pytest.param({1: "id"}, "keys must be str", id="key"),
+        ],
+    )
+    async def test_select_invalid_dict(self, projection_query, columns, message):
+        with pytest.raises(TypeError, match=message):
+            projection_query.select(columns)
+
+    @pytest.mark.asyncio
+    async def test_select_empty_dict(self, simple_table, tmp_db_async):
+        result = simple_table.search().select({}).to_arrow()
+        assert result.equals(simple_table.search().to_arrow())
+
+        async_table = await tmp_db_async.open_table(simple_table.name)
+        result = await async_table.query().select({}).to_arrow()
+        assert result.schema == pa.schema([])
+        assert result.num_rows == 5
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["take_offsets", "take_row_ids"])
+    async def test_take_query_select_expr_and_mixed(
+        self, simple_table, tmp_db_async, method
+    ):
+        async_table = await tmp_db_async.open_table(simple_table.name)
+        if method == "take_row_ids":
+            row_ids = (
+                simple_table.search().with_row_id(True).to_arrow()["_rowid"].to_pylist()
+            )
+            indices = [row_ids[0], row_ids[2]]
+        else:
+            indices = [0, 2]
+
+        expr_proj = {"id": col("id"), "double_score": col("score") * lit(2)}
+        mixed_proj = {
+            "id": "id",
+            "upper_name": "upper(name)",
+            "double_score": col("score") * lit(2),
+        }
+
+        for table in (simple_table, async_table):
+            expr_res = await self._project(getattr(table, method)(indices), expr_proj)
+            assert expr_res.to_pydict() == {
+                "id": [1, 3],
+                "double_score": [3.0, 7.0],
+            }
+            assert expr_res.schema.types == [pa.int64(), pa.float64()]
+
+            mixed_res = await self._project(getattr(table, method)(indices), mixed_proj)
+            assert mixed_res.to_pydict() == {
+                "id": [1, 3],
+                "upper_name": ["ALICE", "CHARLIE"],
+                "double_score": [3.0, 7.0],
+            }
+            assert mixed_res.schema.types == [pa.int64(), pa.string(), pa.float64()]
 
     def test_select_list_of_columns(self, simple_table):
         # Plain list of str still works
@@ -695,6 +793,44 @@ class TestExtendedTypeIntegration:
         assert result.num_rows == 1
         assert result["binary"][0].as_py() == b"\x01"
 
+    @pytest.mark.parametrize(
+        "value",
+        [
+            -(2**63) - 1,
+            2**64,
+            10**400,
+            -(10**400),
+        ],
+    )
+    def test_out_of_range_int_literal_raises_overflow(self, value):
+        """Out-of-range ints must raise OverflowError instead of coercing to f64."""
+        with pytest.raises(OverflowError, match="64-bit integer range"):
+            lit(value)
+        with pytest.raises(OverflowError, match="64-bit integer range"):
+            _ = col("id") == value
+
+    def test_64bit_int_boundary_literals(self, tmp_path):
+        """Exact i64::MIN, i64::MAX, and u64::MAX boundaries remain accepted."""
+        db = lancedb.connect(str(tmp_path / "int_boundaries"))
+        signed = db.create_table(
+            "signed",
+            pa.table({"id": pa.array([-(2**63), 0, 2**63 - 1], type=pa.int64())}),
+        )
+        assert signed.search().where(col("id") == lit(-(2**63))).to_list() == [
+            {"id": -(2**63)}
+        ]
+        assert signed.search().where(col("id") == lit(2**63 - 1)).to_list() == [
+            {"id": 2**63 - 1}
+        ]
+
+        unsigned = db.create_table(
+            "unsigned",
+            pa.table({"id": pa.array([0, 2**63, 2**64 - 1], type=pa.uint64())}),
+        )
+        assert unsigned.search().where(col("id") == lit(2**64 - 1)).to_list() == [
+            {"id": 2**64 - 1}
+        ]
+
 
 # ── bytes / binary column integration tests ───────────────────────────────────
 
@@ -733,6 +869,29 @@ class TestExprIsin:
     def test_isin_filter(self, simple_table):
         result = simple_table.search().where(col("id").isin([1, 3, 5])).to_arrow()
         assert result.num_rows == 3
+
+
+@pytest.mark.parametrize(
+    "target, value, ids",
+    [
+        (col("id"), np.int64(3), [3]),
+        (col("id"), np.int32(3), [3]),
+        (col("score"), np.float32(1.5), [1]),
+        (col("id") == 3, np.bool_(True), [3]),
+    ],
+)
+def test_numpy_scalar_literal(simple_table, target, value, ids):
+    assert lit(value).to_sql() == lit(value.item()).to_sql()
+    result = simple_table.search().where(target == value).to_arrow()
+    assert result["id"].to_pylist() == ids
+
+
+def test_numpy_isin_and_unsupported_values(simple_table):
+    result = simple_table.search().where(col("id").isin(np.array([1, 3]))).to_arrow()
+    assert result["id"].to_pylist() == [1, 3]
+    for value in (np.timedelta64(3, "ns"), np.datetime64("2024-01-01"), np.array(3)):
+        with pytest.raises(TypeError, match="Unsupported literal type"):
+            lit(value)
 
 
 class TestExprBytesIntegration:

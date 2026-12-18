@@ -9,6 +9,11 @@ class ColbertReranker(AnswerdotaiRerankers):
     """
     Reranks the results using the ColBERT model.
 
+    Rows with null values in ``column`` are omitted from the reranked results.
+    Reranking raises ``ValueError`` if the underlying AnswerDotAI reranker omits
+    a submitted document id or returns a missing, non-real, boolean, non-finite,
+    or float32-overflowing score.
+
     Parameters
     ----------
     model_name : str, default "colbert" (colbert-ir/colbert-v2.0)

@@ -6,18 +6,24 @@
 import tempfile
 import shutil
 import importlib
+import asyncio
+import pickle
 import warnings
 import http.server
 import json
+from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
+from unittest.mock import Mock
 import pytest
 import builtins
 import copy
 import pyarrow as pa
 import lancedb
 from lance_namespace.errors import NamespaceNotEmptyError, TableNotFoundError
+from lance_namespace import DeclareTableResponse, DescribeTableResponse
 from utils import start_server_thread
 from lancedb.listing import AsyncListing, Listing
+from lancedb.index import FTS
 from lancedb.materialized_view import DEFINITION_FORMAT, DEFINITION_META_KEY
 from lancedb.namespace import (
     _MAX_QUERY_K,
@@ -25,13 +31,303 @@ from lancedb.namespace import (
     LanceNamespaceDBConnection,
     _query_to_namespace_request,
 )
-from lancedb.query import Query
+from lancedb.query import ColumnOrdering, FullTextSearchQuery, Query
 from lancedb.table import AsyncTable, LanceTable
 
 
 PUSHDOWN_DATA = pa.table(
     {"id": list(range(12)), "text": [f"row-{idx}" for idx in range(12)]}
 )
+
+
+class _RefreshNamespaceWithExpiringOptions(LanceNamespace):
+    def __init__(self, root):
+        self.root = root
+
+    def namespace_id(self):
+        return f"refresh-test:{self.root}"
+
+    def describe_table(self, request):
+        from pathlib import Path
+
+        return DescribeTableResponse(
+            location=str(Path(self.root) / "t.lance"),
+            storage_options={"vended": "fresh", "expires_at_millis": "1"},
+        )
+
+
+class _DeclaredNamespaceWithoutProperties(LanceNamespace):
+    root = None
+
+    def __init__(self):
+        from lance.namespace import DirectoryNamespace
+
+        self.client = DirectoryNamespace(root=self.root)
+
+    def namespace_id(self):
+        return self.client.namespace_id()
+
+    def describe_table(self, request):
+        return self.client.describe_table(request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("table_id", [["events"], ["analytics", "events"], ["missing"]])
+async def test_custom_namespace_table_exists_uses_namespace_api(table_id):
+    class ExistenceNamespace(LanceNamespace):
+        def namespace_id(self):
+            return "existence-test"
+
+        def table_exists(self, request):
+            if request.id == ["missing"]:
+                raise TableNotFoundError("Table not found")
+
+        def describe_table(self, request):
+            raise AssertionError("Custom existence checks must not open tables")
+
+    namespace = ExistenceNamespace()
+    db = LanceNamespaceDBConnection(namespace)
+    adb = lancedb.AsyncLanceNamespaceDBConnection(namespace)
+    assert db.table_exists(table_id) is (table_id != ["missing"])
+    assert await adb.table_exists(table_id) is (table_id != ["missing"])
+
+
+def test_directory_namespace_exists(tmp_path):
+    db = lancedb.connect_namespace("dir", {"root": str(tmp_path)})
+    parent = ["existing"]
+    child = ["existing", "child"]
+
+    assert db.namespace_exists([]) is True
+    assert db.namespace_exists(parent) is False
+    assert db.namespace_exists(child) is False
+
+    db.create_namespace(parent)
+    assert db.namespace_exists(parent) is True
+    assert db.namespace_exists(child) is False
+    db.create_namespace(child)
+    assert db.namespace_exists(child) is True
+
+    db.drop_namespace(child)
+    assert db.namespace_exists(child) is False
+    assert db.namespace_exists(parent) is True
+    db.drop_namespace(parent)
+    assert db.namespace_exists(parent) is False
+
+
+@pytest.mark.asyncio
+async def test_directory_namespace_exists_async(tmp_path):
+    db = lancedb.connect_namespace_async("dir", {"root": str(tmp_path)})
+    parent = ["existing"]
+    child = ["existing", "child"]
+
+    assert await db.namespace_exists([]) is True
+    assert await db.namespace_exists(parent) is False
+    assert await db.namespace_exists(child) is False
+
+    await db.create_namespace(parent)
+    assert await db.namespace_exists(parent) is True
+    assert await db.namespace_exists(child) is False
+    await db.create_namespace(child)
+    assert await db.namespace_exists(child) is True
+
+    await db.drop_namespace(child)
+    assert await db.namespace_exists(child) is False
+    assert await db.namespace_exists(parent) is True
+    await db.drop_namespace(parent)
+    assert await db.namespace_exists(parent) is False
+
+
+def test_table_pickle_rejects_custom_namespace_connection(tmp_path):
+    pytest.importorskip("lance")
+    from lance.namespace import DirectoryNamespace
+
+    lancedb.connect_namespace("dir", {"root": str(tmp_path)}).create_table(
+        "t", [{"id": 1}]
+    )
+
+    class UnserializableNamespace(LanceNamespace):
+        def __init__(self, root):
+            from threading import Lock
+
+            self.client = DirectoryNamespace(root=str(root))
+            self.lock = Lock()
+
+        def namespace_id(self):
+            return self.client.namespace_id()
+
+        def describe_table(self, request):
+            return self.client.describe_table(request)
+
+    db = LanceNamespaceDBConnection(UnserializableNamespace(tmp_path))
+    table = db.open_table("t")
+
+    with pytest.raises(TypeError, match="namespace"):
+        pickle.dumps(table)
+
+
+def test_declared_namespace_pickle_keeps_caller_options_after_refresh(tmp_path):
+    lancedb.connect(tmp_path).create_table("t", [{"id": 1}])
+    db = lancedb.connect_namespace(
+        f"{__name__}._RefreshNamespaceWithExpiringOptions", {"root": str(tmp_path)}
+    )
+    table = db.open_table("t", storage_options={"caller_only": "keep"})
+
+    restored = pickle.loads(pickle.dumps(table))
+
+    for current in (table, restored):
+        options = current.latest_storage_options()
+        assert options["caller_only"] == "keep"
+        assert options["vended"] == "fresh"
+
+
+@pytest.mark.parametrize("entrypoint", ["create", "open"])
+def test_namespace_to_lance_preserves_storage_options_and_refresh(tmp_path, entrypoint):
+    pytest.importorskip("lance")
+    location = str(tmp_path / "physical.lance")
+    namespace_path = ["analytics", "nested"]
+    table_id = namespace_path + ["events"]
+
+    class VendingNamespace(LanceNamespace):
+        options = {"sdk_vended": "old"}
+
+        def namespace_id(self):
+            return f"to-lance-refresh:{location}"
+
+        def declare_table(self, request):
+            assert request.model_dump()["id"] == table_id
+            return DeclareTableResponse(location=location, storage_options=self.options)
+
+        def describe_table(self, request):
+            assert request.model_dump()["id"] == table_id
+            return DescribeTableResponse(
+                location=location, storage_options=self.options
+            )
+
+    namespace = VendingNamespace()
+    db = LanceNamespaceDBConnection(
+        namespace, storage_options={"block_size": "4096", "client_max_retries": "2"}
+    )
+    table_options = {"block_size": "8192", "vended": "caller"}
+    if entrypoint == "create":
+        table = db.create_table(
+            "events",
+            [{"id": 1}],
+            namespace_path=namespace_path,
+            storage_options=table_options,
+        )
+    else:
+        lancedb.connect(tmp_path).create_table("physical", [{"id": 1}])
+        table = db.open_table(
+            "events", namespace_path=namespace_path, storage_options=table_options
+        )
+
+    namespace.options = {"vended": "expired", "expires_at_millis": "1"}
+    dataset = table.to_lance()
+    options = dataset.initial_storage_options
+    assert options["block_size"] == "8192"
+    assert options["client_max_retries"] == "2"
+    assert options["vended"] == "expired"
+    assert "sdk_vended" not in options
+
+    namespace.options = {"vended": "refreshed"}
+    assert dataset.latest_storage_options()["vended"] == "refreshed"
+    assert dataset.to_table()["id"].to_pylist() == [1]
+
+
+@pytest.mark.asyncio
+async def test_managed_namespace_branch_to_lance_preserves_root_and_snapshot(tmp_path):
+    """Managed-versioning branch to_lance() resolves snapshots from table root."""
+    pytest.importorskip("lance")
+    from lance.namespace import DescribeTableRequest
+
+    props = {
+        "root": str(tmp_path),
+        "manifest_enabled": "true",
+        "table_version_tracking_enabled": "true",
+    }
+    db = lancedb.connect_namespace("dir", props)
+    main = db.create_table("items", [{"id": 1}])
+
+    # Diverge main and two branches so all share version 2 with distinct rows,
+    # and advance `exp` to version 3 (which does not exist on main).
+    exp = main.branches.create("exp")
+    exp.add([{"id": 20}, {"id": 21}])  # exp v2: 3 rows
+    nested = main.branches.create("team/exp")
+    nested.add([{"id": 30}, {"id": 31}, {"id": 32}])  # team/exp v2: 4 rows
+    main.add([{"id": 10}])  # main v2: 2 rows
+    exp.add([{"id": 22}])  # exp v3: 4 rows (ahead of main v2)
+
+    resp = db.namespace_client().describe_table(
+        DescribeTableRequest(id=["items"], version=None)
+    )
+    assert resp.managed_versioning is True
+
+    # Sync: main v2 vs exp v2 (same version, different rows) vs exp v3 vs nested v2
+    main_ds = main.to_lance()
+    assert main_ds.version == 2
+    assert not main_ds.uri.endswith("/tree/exp")
+    assert sorted(main_ds.to_table()["id"].to_pylist()) == [1, 10]
+
+    exp_v2 = db.open_table("items", branch="exp", version=2)
+    exp_v2_ds = exp_v2.to_lance()
+    assert exp_v2_ds.version == 2
+    assert exp_v2_ds.uri.rstrip("/").endswith("/tree/exp")
+    assert exp_v2_ds.count_rows() == 3
+    assert sorted(exp_v2_ds.to_table()["id"].to_pylist()) == [1, 20, 21]
+
+    exp_v3_ds = exp.to_lance()
+    assert exp_v3_ds.version == 3
+    assert exp_v3_ds.uri.rstrip("/").endswith("/tree/exp")
+    assert exp_v3_ds.count_rows() == 4
+    assert sorted(exp_v3_ds.to_table()["id"].to_pylist()) == [1, 20, 21, 22]
+
+    nested_ds = nested.to_lance()
+    assert nested_ds.version == 2
+    assert nested_ds.uri.rstrip("/").endswith("/tree/team/exp")
+    assert nested_ds.count_rows() == 4
+    assert sorted(nested_ds.to_table()["id"].to_pylist()) == [1, 30, 31, 32]
+
+    # Async: same assertions via AsyncTable.to_lance()
+    async_db = lancedb.connect_namespace_async("dir", props)
+    async_main = await async_db.open_table("items")
+    async_main_ds = await async_main.to_lance()
+    assert async_main_ds.version == 2
+    assert sorted(async_main_ds.to_table()["id"].to_pylist()) == [1, 10]
+
+    async_exp_v2 = await async_db.open_table("items", branch="exp", version=2)
+    async_exp_v2_ds = await async_exp_v2.to_lance()
+    assert async_exp_v2_ds.version == 2
+    assert async_exp_v2_ds.uri.rstrip("/").endswith("/tree/exp")
+    assert async_exp_v2_ds.count_rows() == 3
+    assert sorted(async_exp_v2_ds.to_table()["id"].to_pylist()) == [1, 20, 21]
+
+    async_exp_v3 = await async_db.open_table("items", branch="exp")
+    async_exp_v3_ds = await async_exp_v3.to_lance()
+    assert async_exp_v3_ds.version == 3
+    assert async_exp_v3_ds.uri.rstrip("/").endswith("/tree/exp")
+    assert async_exp_v3_ds.count_rows() == 4
+    assert sorted(async_exp_v3_ds.to_table()["id"].to_pylist()) == [1, 20, 21, 22]
+
+
+def test_table_pickle_allows_declared_namespace_without_properties(tmp_path):
+    pytest.importorskip("lance")
+
+    lancedb.connect_namespace("dir", {"root": str(tmp_path)}).create_table(
+        "t", [{"id": 1}]
+    )
+    _DeclaredNamespaceWithoutProperties.root = str(tmp_path)
+    try:
+        impl = f"{__name__}._DeclaredNamespaceWithoutProperties"
+        db = LanceNamespaceDBConnection(
+            _DeclaredNamespaceWithoutProperties(), namespace_client_impl=impl
+        )
+        table = db.open_table("t")
+
+        restored = pickle.loads(pickle.dumps(table))
+
+        assert restored.to_arrow()["id"].to_pylist() == [1]
+    finally:
+        _DeclaredNamespaceWithoutProperties.root = None
 
 
 class TestNamespaceCreateTableOptions:
@@ -200,15 +496,16 @@ class _NamespaceClient:
 
 
 def _namespace_lance_table(namespace_client: _NamespaceClient) -> LanceTable:
-    table = LanceTable.__new__(LanceTable)
-    table._table = _FailingSyncInner()
-    table._namespace_path = ["geneva"]
-    table._namespace_client = namespace_client
-    table._pushdown_operations = {"QueryTable"}
-    # This test exercises the Python-side pushdown path (non-native client), so
-    # pushdown is not routed to Rust.
-    table._route_pushdown_to_rust = False
-    return table
+    inner = _FailingSyncInner()
+    return LanceTable(
+        Mock(),
+        inner.name,
+        namespace_path=["geneva"],
+        namespace_client=namespace_client,
+        pushdown_operations={"QueryTable"},
+        route_pushdown_to_rust=False,
+        _async=inner,
+    )
 
 
 @pytest.mark.asyncio
@@ -282,6 +579,328 @@ def paginated_rest_namespace():
         thread = start_server_thread(server)
         try:
             yield {"uri": f"http://127.0.0.1:{server.server_port}"}, requests
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_rest_namespace_table_pickle_keeps_live_storage_options(tmp_path):
+    from time import time
+
+    local = lancedb.connect(tmp_path)
+    local.create_table("t", [{"id": 1}])
+    location = str(tmp_path / "t.lance")
+    ipc = _ipc_file(pa.table({"id": [42]}))
+    seen = []
+    current_options = {
+        "block_size": "4096",
+        "expires_at_millis": str(int(time() * 1000) + 30_000),
+    }
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            path = urlparse(self.path).path
+            seen.append(path)
+            if path.endswith("/describe"):
+                body = json.dumps(
+                    {"location": location, "storage_options": current_options}
+                ).encode()
+                content_type = "application/json"
+            elif path.endswith("/query"):
+                body = ipc
+                content_type = "application/vnd.apache.arrow.file"
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = start_server_thread(server)
+        try:
+            db = lancedb.connect_namespace(
+                "rest",
+                {"uri": f"http://127.0.0.1:{server.server_port}"},
+                namespace_client_pushdown_operations=["QueryTable"],
+            )
+            table = db.open_table("t")
+            restored = pickle.loads(pickle.dumps(table))
+
+            seen.clear()
+            assert restored.search().limit(1).to_list() == [{"id": 42}]
+            assert seen == ["/v1/table/t/query"]
+
+            current_options = {
+                "block_size": "8192",
+                "expires_at_millis": str(int(time() * 1000) + 3_600_000),
+            }
+            assert table.latest_storage_options()["block_size"] == "8192"
+            assert restored.latest_storage_options()["block_size"] == "8192"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_rest_namespace_create_empty_refresh_does_not_restore_expired_seed(tmp_path):
+    from time import time
+
+    location = str(tmp_path / "t.lance")
+    current_options = {
+        "vended_seed": "short-lived",
+        "expires_at_millis": str(int(time() * 1000) + 30_000),
+    }
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            path = urlparse(self.path).path
+            if not (path.endswith("/declare") or path.endswith("/describe")):
+                self.send_error(404)
+                return
+            body = json.dumps(
+                {"location": location, "storage_options": current_options}
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = start_server_thread(server)
+        try:
+            db = lancedb.connect_namespace(
+                "rest", {"uri": f"http://127.0.0.1:{server.server_port}"}
+            )
+            table = db.create_table("t", [{"id": 1}])
+            payload = pickle.dumps(table)
+            assert b"short-lived" not in payload
+            restored = pickle.loads(payload)
+
+            current_options = {}
+            assert table.latest_storage_options() == {}
+            assert restored.latest_storage_options() == {}
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize("entrypoint", ["create", "open"])
+def test_rest_namespace_pickle_layers_caller_storage_options(tmp_path, entrypoint):
+    from time import time
+
+    location = str(tmp_path / "t.lance")
+    caller_options = {"caller_option": "kept", "conflict": "caller"}
+    vended_options = {
+        "vended_1": "old",
+        "conflict": "vended",
+        "expires_at_millis": str(int(time() * 1000) + 30_000),
+    }
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            path = urlparse(self.path).path
+            if path.endswith("/declare") or path.endswith("/describe"):
+                body = json.dumps(
+                    {"location": location, "storage_options": vended_options}
+                ).encode()
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = start_server_thread(server)
+        try:
+            db = lancedb.connect_namespace(
+                "rest",
+                {"uri": f"http://127.0.0.1:{server.server_port}"},
+            )
+            if entrypoint == "create":
+                table = db.create_table(
+                    "t", [{"id": 1}], storage_options=caller_options
+                )
+            else:
+                db.create_table("t", [{"id": 1}])
+                table = db.open_table("t", storage_options=caller_options)
+            restored = pickle.loads(pickle.dumps(table))
+
+            for current in (table, restored):
+                options = current.latest_storage_options()
+                assert options["caller_option"] == "kept"
+                assert options["conflict"] == "vended"
+
+            vended_options.update(
+                {
+                    "vended_2": "new",
+                    "conflict": "vended-new",
+                    "expires_at_millis": str(int(time() * 1000) + 3_600_000),
+                }
+            )
+
+            for current in (table, restored):
+                options = current.latest_storage_options()
+                assert options["caller_option"] == "kept"
+                assert options["vended_2"] == "new"
+                assert options["conflict"] == "vended-new"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_namespace_open_uses_explicit_storage_options_provider(tmp_path):
+    from time import time
+
+    from lancedb._lancedb import connect_namespace as connect_namespace_inner
+    from lancedb.db import AsyncConnection
+
+    location = str(tmp_path / "t.lance")
+    seed_options = {
+        "vended_seed": "short-lived",
+        "expires_at_millis": str(int(time() * 1000) + 30_000),
+    }
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            path = urlparse(self.path).path
+            if not (path.endswith("/declare") or path.endswith("/describe")):
+                self.send_error(404)
+                return
+            result = {"location": location, "storage_options": seed_options}
+            body = json.dumps(result).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    class ExplicitClient(LanceNamespace):
+        calls = 0
+
+        def namespace_id(self):
+            return "explicit-storage-options-provider"
+
+        def describe_table(self, request):
+            self.calls += 1
+            return DescribeTableResponse(
+                location=location,
+                storage_options={
+                    "explicit_provider": "fresh",
+                    "expires_at_millis": str(int(time() * 1000) + 3_600_000),
+                },
+            )
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = start_server_thread(server)
+        try:
+            properties = {"uri": f"http://127.0.0.1:{server.server_port}"}
+            db = lancedb.connect_namespace("rest", properties)
+            db.create_table("t", [{"id": 1}])
+
+            async def check():
+                connection = AsyncConnection(
+                    connect_namespace_inner("rest", properties)
+                )
+                client = ExplicitClient()
+                table = await connection.open_table("t", namespace_client=client)
+                options = await table.latest_storage_options()
+                assert client.calls > 0
+                assert options["explicit_provider"] == "fresh"
+
+            asyncio.run(check())
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_namespace_create_without_seed_uses_connection_provider(tmp_path):
+    from time import time
+
+    from lancedb._lancedb import connect_namespace as connect_namespace_inner
+    from lancedb.db import AsyncConnection
+
+    location = str(tmp_path / "t.lance")
+    seed_options = {
+        "vended_seed": "short-lived",
+        "expires_at_millis": str(int(time() * 1000) + 30_000),
+    }
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            path = urlparse(self.path).path
+            result = {"location": location}
+            if path.endswith("/describe"):
+                result["storage_options"] = seed_options
+            elif not path.endswith("/declare"):
+                self.send_error(404)
+                return
+            body = json.dumps(result).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    class ExplicitClient(LanceNamespace):
+        calls = 0
+
+        def namespace_id(self):
+            return "explicit-storage-options-provider"
+
+        def describe_table(self, request):
+            self.calls += 1
+            return DescribeTableResponse(
+                location=location,
+                storage_options={
+                    "explicit_provider": "fresh",
+                    "expires_at_millis": str(int(time() * 1000) + 3_600_000),
+                },
+            )
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = start_server_thread(server)
+        try:
+            properties = {"uri": f"http://127.0.0.1:{server.server_port}"}
+
+            async def check():
+                connection = AsyncConnection(
+                    connect_namespace_inner("rest", properties)
+                )
+                client = ExplicitClient()
+                table = await connection.create_table(
+                    "t", [{"id": 1}], namespace_client=client
+                )
+                options = await table.latest_storage_options()
+                assert client.calls == 0
+                assert options["vended_seed"] == "short-lived"
+
+            asyncio.run(check())
         finally:
             server.shutdown()
             thread.join()
@@ -411,8 +1030,17 @@ class TestNamespaceConnection:
         assert "test_ns" in db.list_namespaces().namespaces
 
         schema = pa.schema([pa.field("id", pa.int64())])
+        db.create_table("root_table", schema=schema)
+        assert db.table_exists(["root_table"]) is True
+        assert "root_table" in db
+        assert db.table_exists(["missing"]) is False
+        assert "missing" not in db
         table = db.create_table("test_table", schema=schema, namespace_path=["test_ns"])
         assert table.namespace == ["test_ns"]
+        assert db.table_exists(["test_ns", "test_table"]) is True
+        assert db.table_exists(["test_ns", "missing"]) is False
+        assert "test_table" not in db
+        assert list(db) == ["root_table"]
         assert "test_table" in db.table_names(namespace_path=["test_ns"])
         assert "test_table" in db.list_tables(namespace_path=["test_ns"]).tables
 
@@ -420,7 +1048,10 @@ class TestNamespaceConnection:
         assert opened.namespace == ["test_ns"]
 
         db.drop_table("test_table", namespace_path=["test_ns"])
+        assert db.table_exists(["test_ns", "test_table"]) is False
         assert db.list_tables(namespace_path=["test_ns"]).tables == []
+        db.drop_table("root_table")
+        assert "root_table" not in db
         db.drop_namespace(["test_ns"])
         assert "test_ns" not in db.list_namespaces().namespaces
 
@@ -625,6 +1256,47 @@ class TestNamespaceConnection:
         table = reopened.open_table("new_name", namespace_path=[destination_namespace])
         assert table.namespace == [destination_namespace]
         assert table.to_arrow().equals(data)
+
+    def test_rename_table_omitted_vs_explicit_root_destination(self):
+        """Omitting new_namespace_path keeps the table in cur_namespace_path,
+        while passing [] explicitly moves it to the root namespace."""
+        # Default directory namespace: omitted destination stays in child namespace.
+        default_root = Path(self.temp_dir) / "default_dir"
+        default_root.mkdir(parents=True, exist_ok=True)
+        default_db = lancedb.connect_namespace("dir", {"root": str(default_root)})
+        default_db.create_namespace(["test_ns"])
+        default_db.create_table("src", data=[{"id": 1}], namespace_path=["test_ns"])
+        default_db.rename_table("src", "dst", cur_namespace_path=["test_ns"])
+        assert default_db.list_tables(namespace_path=["test_ns"]).tables == ["dst"]
+        assert default_db.list_tables().tables == []
+
+        # Manifest-only directory namespace: omitted stays in child, [] moves to root.
+        manifest_root = Path(self.temp_dir) / "manifest_only"
+        manifest_root.mkdir(parents=True, exist_ok=True)
+        db = lancedb.connect_namespace(
+            "dir",
+            {
+                "root": str(manifest_root),
+                "manifest_enabled": "true",
+                "dir_listing_enabled": "false",
+            },
+        )
+        db.create_namespace(["test_ns"])
+        db.create_table("src", data=[{"id": 1}], namespace_path=["test_ns"])
+
+        db.rename_table("src", "in_place", cur_namespace_path=["test_ns"])
+        assert db.list_tables(namespace_path=["test_ns"]).tables == ["in_place"]
+        assert db.list_tables().tables == []
+
+        db.rename_table(
+            "in_place",
+            "moved_root",
+            cur_namespace_path=["test_ns"],
+            new_namespace_path=[],
+        )
+        assert db.list_tables(namespace_path=["test_ns"]).tables == []
+        assert db.list_tables().tables == ["moved_root"]
+        assert db.open_table("moved_root").count_rows() == 1
 
     def test_drop_all_tables(self):
         """Test dropping all tables through namespace."""
@@ -898,6 +1570,21 @@ class TestAsyncNamespaceConnection:
         table_names = await db.table_names()
         assert len(list(table_names)) == 0
 
+    async def test_close(self):
+        db = lancedb.connect_namespace_async("dir", {"root": self.temp_dir})
+        assert db.is_open()
+        assert db.close() is None
+        assert not db.is_open()
+        assert db.close() is None
+        with pytest.raises(RuntimeError, match="Connection is closed"):
+            await db.create_table("test", [{"id": 1}])
+
+        async with lancedb.connect_namespace_async(
+            "dir", {"root": self.temp_dir}
+        ) as db:
+            assert db.is_open()
+        assert not db.is_open()
+
     async def test_list_materialized_views(self):
         db = lancedb.connect_namespace_async("dir", {"root": self.temp_dir})
         await db.create_table("source", [{"id": 1}])
@@ -942,12 +1629,18 @@ class TestAsyncNamespaceConnection:
         assert "test_ns" in (await db.list_namespaces()).namespaces
 
         schema = pa.schema([pa.field("id", pa.int64())])
+        await db.create_table("root_table", schema=schema)
+        assert await db.table_exists(["root_table"]) is True
+        assert await db.table_exists(["missing"]) is False
         table = await db.create_table(
             "test_table", schema=schema, namespace_path=["test_ns"]
         )
         assert table._namespace_path == ["test_ns"]
         assert table._namespace_client is None
         assert table._route_pushdown_to_rust is True
+        assert await db.table_exists(["test_ns", "test_table"]) is True
+        assert await db.table_exists(["test_ns", "missing"]) is False
+        assert await db.table_exists(["test_table"]) is False
         assert "test_table" in await db.table_names(namespace_path=["test_ns"])
         assert "test_table" in (await db.list_tables(namespace_path=["test_ns"])).tables
 
@@ -955,7 +1648,10 @@ class TestAsyncNamespaceConnection:
         assert opened._namespace_path == ["test_ns"]
 
         await db.drop_table("test_table", namespace_path=["test_ns"])
+        assert await db.table_exists(["test_ns", "test_table"]) is False
         assert (await db.list_tables(namespace_path=["test_ns"])).tables == []
+        await db.drop_table("root_table")
+        assert await db.table_exists(["root_table"]) is False
         await db.drop_namespace(["test_ns"])
         assert "test_ns" not in (await db.list_namespaces()).namespaces
 
@@ -973,6 +1669,50 @@ class TestAsyncNamespaceConnection:
         namespace_id = ns_client.namespace_id().replace("\\\\", "\\")
         assert str(self.temp_dir) in namespace_id
         assert db._namespace_client is ns_client
+
+    async def test_rename_table_omitted_vs_explicit_root_destination_async(self):
+        """Async rename_table keeps omitted destinations in cur_namespace_path
+        and moves explicit [] destinations to root."""
+        default_root = Path(self.temp_dir) / "async_default_dir"
+        default_root.mkdir(parents=True, exist_ok=True)
+        default_db = lancedb.connect_namespace_async("dir", {"root": str(default_root)})
+        await default_db.create_namespace(["test_ns"])
+        await default_db.create_table(
+            "src", data=[{"id": 1}], namespace_path=["test_ns"]
+        )
+        await default_db.rename_table("src", "dst", cur_namespace_path=["test_ns"])
+        assert (await default_db.list_tables(namespace_path=["test_ns"])).tables == [
+            "dst"
+        ]
+        assert (await default_db.list_tables()).tables == []
+
+        manifest_root = Path(self.temp_dir) / "async_manifest_only"
+        manifest_root.mkdir(parents=True, exist_ok=True)
+        db = lancedb.connect_namespace_async(
+            "dir",
+            {
+                "root": str(manifest_root),
+                "manifest_enabled": "true",
+                "dir_listing_enabled": "false",
+            },
+        )
+        await db.create_namespace(["test_ns"])
+        await db.create_table("src", data=[{"id": 1}], namespace_path=["test_ns"])
+
+        await db.rename_table("src", "in_place", cur_namespace_path=["test_ns"])
+        assert (await db.list_tables(namespace_path=["test_ns"])).tables == ["in_place"]
+        assert (await db.list_tables()).tables == []
+
+        await db.rename_table(
+            "in_place",
+            "moved_root",
+            cur_namespace_path=["test_ns"],
+            new_namespace_path=[],
+        )
+        assert (await db.list_tables(namespace_path=["test_ns"])).tables == []
+        assert (await db.list_tables()).tables == ["moved_root"]
+        root_table = await db.open_table("moved_root")
+        assert await root_table.count_rows() == 1
 
     # Async connect via namespace helper is not enabled yet.
 
@@ -1310,6 +2050,116 @@ class TestPushdownOperations:
         assert request.maximum_nprobes == 0
         assert request.to_dict()["maximum_nprobes"] == 0
 
+    def test_lance_table_order_by_is_not_pushed_down(self, tmp_path):
+        namespace_client = _NamespaceClient()
+        db = lancedb.connect(str(tmp_path / "db"))
+        table = db.create_table("hist", data=[{"id": 3}, {"id": 1}, {"id": 2}])
+        table._namespace_path = ["geneva"]
+        table._namespace_client = namespace_client
+        table._pushdown_operations = {"QueryTable"}
+        table._route_pushdown_to_rust = False
+
+        result = table._execute_query(
+            Query(limit=1, order_by=[ColumnOrdering(column_name="id")])
+        ).read_all()
+
+        # Pushing this query down would drop order_by and return id 3.
+        assert result.column("id").to_pylist() == [1]
+        assert namespace_client.requests == []
+
+    def test_lance_table_scan_in_order_is_not_pushed_down(self, tmp_path):
+        namespace_client = _NamespaceClient()
+        db = lancedb.connect(str(tmp_path / "db"))
+        table = db.create_table("hist", data=[{"id": 3}, {"id": 1}])
+        table.add([{"id": 2}])
+        table._namespace_path = ["geneva"]
+        table._namespace_client = namespace_client
+        table._pushdown_operations = {"QueryTable"}
+        table._route_pushdown_to_rust = False
+
+        result = table._execute_query(
+            Query(
+                limit=2,
+                filter="id >= 1",
+                columns=["id"],
+                scan_in_order=True,
+            )
+        ).read_all()
+
+        # The namespace request has no scan-order field. Local execution keeps
+        # membership order, projection and limit; a dropped order or a sort
+        # would return [1, 3] or [1, 2].
+        assert result.column("id").to_pylist() == [3, 1]
+        assert namespace_client.requests == []
+
+    @pytest.mark.parametrize(
+        "bound_kwargs",
+        [
+            {"io_buffer_size": 1024 * 1024},
+            {"batch_readahead": 1},
+            {"fragment_readahead": 1},
+            {"batch_size_bytes": 4096},
+        ],
+    )
+    def test_lance_table_scan_memory_bounds_are_not_pushed_down(
+        self, tmp_path, bound_kwargs
+    ):
+        namespace_client = _NamespaceClient()
+        db = lancedb.connect(str(tmp_path / "db"))
+        table = db.create_table("hist", data=[{"id": 3}, {"id": 1}, {"id": 2}])
+        table._namespace_path = ["geneva"]
+        table._namespace_client = namespace_client
+        table._pushdown_operations = {"QueryTable"}
+        table._route_pushdown_to_rust = False
+
+        result = table._execute_query(
+            Query(limit=3, columns=["id"], **bound_kwargs)
+        ).read_all()
+
+        assert sorted(result.column("id").to_pylist()) == [1, 2, 3]
+        assert namespace_client.requests == []
+
+    def test_pyarrow_adapter_readahead_preserves_namespace_pushdown(self, tmp_path):
+        from lancedb.integrations.pyarrow import PyarrowDatasetAdapter
+
+        namespace_client = _NamespaceClient()
+        db = lancedb.connect(str(tmp_path / "db"))
+        table = db.create_table("hist", data=[{"id": 99}])
+        table._namespace_path = ["geneva"]
+        table._namespace_client = namespace_client
+        table._pushdown_operations = {"QueryTable"}
+        table._route_pushdown_to_rust = False
+
+        adapter = PyarrowDatasetAdapter(table)
+        result = adapter.to_table(batch_readahead=1, fragment_readahead=1)
+
+        assert result.equals(PUSHDOWN_DATA)
+        assert len(namespace_client.requests) == 1
+
+    def test_lance_table_row_addresses_use_embedded_scan(self, tmp_path):
+        namespace_client = _NamespaceClient()
+        db = lancedb.connect(tmp_path)
+        table = db.create_table("hist", data=[{"id": 1}])
+        table._namespace_client = namespace_client
+        table._pushdown_operations = {"QueryTable"}
+        table._route_pushdown_to_rust = False
+
+        result = table.search().with_row_address().to_arrow()
+        assert result.to_pylist() == [{"id": 1, "_rowaddr": 0}]
+        assert namespace_client.requests == []
+
+    def test_native_namespace_row_addresses_use_embedded_scan(self, tmp_path):
+        db = lancedb.connect_namespace(
+            "dir",
+            {"root": str(tmp_path)},
+            namespace_client_pushdown_operations=["QueryTable"],
+        )
+        table = db.create_table("hist", data=[{"id": 1}])
+
+        assert table._route_pushdown_to_rust
+        result = table.search().with_row_address().to_arrow()
+        assert result.to_pylist() == [{"id": 1, "_rowaddr": 0}]
+
 
 @pytest.mark.asyncio
 class TestAsyncPushdownOperations:
@@ -1371,6 +2221,91 @@ class TestAsyncPushdownOperations:
         # field is i32); sys.maxsize would overflow the Rust binding.
         assert [request.k for request in namespace_client.requests] == [_MAX_QUERY_K]
         assert all(r.k <= 2**31 - 1 for r in namespace_client.requests)
+
+    async def test_async_table_order_by_is_not_pushed_down(self, tmp_path):
+        namespace_client = _NamespaceClient()
+        db = await lancedb.connect_async(str(tmp_path / "db"))
+        table = await db.create_table("hist", data=[{"id": 3}, {"id": 1}, {"id": 2}])
+        table._namespace_path = ["geneva"]
+        table._namespace_client = namespace_client
+        table._pushdown_operations = {"QueryTable"}
+        table._route_pushdown_to_rust = False
+
+        result = await table._execute_query(
+            Query(limit=1, order_by=[ColumnOrdering(column_name="id")])
+        )
+
+        # Pushing this query down would drop order_by and return id 3.
+        batches = await result.read_all()
+        assert pa.Table.from_batches(batches).column("id").to_pylist() == [1]
+        assert namespace_client.requests == []
+
+    async def test_async_table_scan_in_order_is_not_pushed_down(self, tmp_path):
+        namespace_client = _NamespaceClient()
+        db = await lancedb.connect_async(str(tmp_path / "db"))
+        table = await db.create_table("hist", data=[{"id": 3}, {"id": 1}])
+        await table.add([{"id": 2}])
+        table._namespace_path = ["geneva"]
+        table._namespace_client = namespace_client
+        table._pushdown_operations = {"QueryTable"}
+        table._route_pushdown_to_rust = False
+
+        result = await table._execute_query(
+            Query(
+                limit=2,
+                filter="id >= 1",
+                columns=["id"],
+                scan_in_order=True,
+            )
+        )
+
+        batches = await result.read_all()
+        assert pa.Table.from_batches(batches).column("id").to_pylist() == [3, 1]
+        assert namespace_client.requests == []
+
+    @pytest.mark.parametrize(
+        "bound_kwargs",
+        [
+            {"io_buffer_size": 1024 * 1024},
+            {"batch_readahead": 1},
+            {"fragment_readahead": 1},
+            {"batch_size_bytes": 4096},
+        ],
+    )
+    async def test_async_table_scan_memory_bounds_are_not_pushed_down(
+        self, tmp_path, bound_kwargs
+    ):
+        namespace_client = _NamespaceClient()
+        db = await lancedb.connect_async(str(tmp_path / "db"))
+        table = await db.create_table("hist", data=[{"id": 3}, {"id": 1}, {"id": 2}])
+        table._namespace_path = ["geneva"]
+        table._namespace_client = namespace_client
+        table._pushdown_operations = {"QueryTable"}
+        table._route_pushdown_to_rust = False
+
+        result = await table._execute_query(
+            Query(limit=3, columns=["id"], **bound_kwargs)
+        )
+
+        batches = await result.read_all()
+        assert sorted(pa.Table.from_batches(batches).column("id").to_pylist()) == [
+            1,
+            2,
+            3,
+        ]
+        assert namespace_client.requests == []
+
+    async def test_async_table_row_addresses_use_embedded_scan(self, tmp_path):
+        namespace_client = _NamespaceClient()
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.create_table("hist", data=[{"id": 1}])
+        table._namespace_client = namespace_client
+        table._pushdown_operations = {"QueryTable"}
+        table._route_pushdown_to_rust = False
+
+        result = await table._execute_arrow(Query(with_row_address=True))
+        assert result.to_pylist() == [{"id": 1, "_rowaddr": 0}]
+        assert namespace_client.requests == []
 
     @pytest.mark.parametrize(
         "query_kwargs",
@@ -1461,6 +2396,111 @@ class AttributeAccessNamespace(LanceNamespace):
         return self._inner.describe_table(request)
 
 
+def test_namespace_pushdown_expr_filter(tmp_path):
+    from lancedb.expr import col
+
+    source = lancedb.connect(tmp_path).create_table("t", data=PUSHDOWN_DATA)
+    filters = []
+
+    class QueryNamespace(LanceNamespace):
+        def namespace_id(self):
+            return f"expr-filter:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            filters.append(request.filter)
+            return _ipc_file(source.search().where(request.filter).to_arrow())
+
+    table = LanceNamespaceDBConnection(
+        QueryNamespace(), namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t")
+    predicate = (col("id") >= 2) & (col("id") < 3)
+    result = table.search().where(predicate).to_arrow()
+
+    assert filters == [predicate.to_sql()]
+    assert result.to_pylist() == [{"id": 2, "text": "row-2"}]
+
+
+def test_query_result_uses_custom_namespace_route(tmp_path):
+    from lancedb.exceptions import UnsupportedMetadata
+
+    lancedb.connect(tmp_path).create_table("t", data=[{"id": 1, "text": "dog"}])
+
+    class QueryNamespace(LanceNamespace):
+        def __init__(self):
+            self.requests = []
+
+        def namespace_id(self):
+            return f"query-result:{tmp_path}"
+
+        def describe_table(self, request):
+            assert request.id == ["t"]
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            self.requests.append(request)
+            if request.full_text_query is not None:
+                return _ipc_file(pa.table({"id": [1]}).slice(0, request.k))
+            assert request.columns.column_aliases == {"next_id": "id + 1"}
+            return _ipc_file(pa.table({"next_id": [2]}))
+
+    namespace = QueryNamespace()
+    db = LanceNamespaceDBConnection(
+        namespace, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    table = db.open_table("t")
+    query = table.search().select({"next_id": "id + 1"})
+    expected = query.to_batches().read_all()
+    with query.to_result() as result:
+        assert pa.Table.from_batches(list(result)).equals(expected)
+        assert result.metadata().total_hits is None
+    assert expected.to_pylist() == [{"next_id": 2}]
+    assert len(namespace.requests) == 2
+    assert namespace.requests[0] == namespace.requests[1]
+
+    empty = table.search("dog", query_type="fts").limit(0)
+    with empty.to_result() as result:
+        assert sum(batch.num_rows for batch in result) == 0
+    assert namespace.requests[-1].k == 0
+    for builder in (query, empty):
+        with pytest.raises(UnsupportedMetadata):
+            builder.to_result(track_total_hits=True)
+    assert len(namespace.requests) == 3
+
+
+@pytest.mark.parametrize(("batch_size", "expected_sizes"), [(0, [5]), (2, [2, 2, 1])])
+def test_sync_fts_batches_preserve_namespace_pushdown(
+    tmp_path, batch_size, expected_sizes
+):
+    lancedb.connect(tmp_path).create_table("t", data=[{"id": 1, "text": "dog"}])
+    expected = pa.table({"id": [5, 2, 3, 1, 4]})
+    requests = []
+
+    class QueryNamespace(LanceNamespace):
+        def namespace_id(self):
+            return f"fts-batches:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            requests.append(request)
+            return _ipc_file(expected)
+
+    table = LanceNamespaceDBConnection(
+        QueryNamespace(), namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t")
+    reader = table.search("dog", query_type="fts").select(["id"]).to_batches(batch_size)
+    batches = list(reader)
+
+    assert len(requests) == 1
+    assert requests[0].full_text_query is not None
+    assert [batch.num_rows for batch in batches] == expected_sizes
+    assert pa.Table.from_batches(batches, schema=reader.schema).equals(expected)
+
+
 def test_python_namespace_attribute_access(tmp_path):
     pytest.importorskip("lance.namespace")
     root = str(tmp_path)
@@ -1483,3 +2523,595 @@ def test_python_namespace_attribute_access(tmp_path):
     # Missing dunder lookups still raise, so copy/hasattr probes work.
     assert not hasattr(request, "__missing_dunder__")
     assert copy.deepcopy(request) == request
+
+
+@pytest.mark.parametrize("columns", [None, ["text"], ["title", "body"]])
+def test_namespace_fts_operator_is_preserved(columns):
+    request = _query_to_namespace_request(
+        ["matches"],
+        Query(
+            full_text_query=FullTextSearchQuery(
+                query="gripper closed", columns=columns, operator="AND"
+            )
+        ),
+    )
+    structured = request.to_dict()["full_text_query"]["structured_query"]["query"]
+    if columns and len(columns) > 1:
+        assert all(
+            query["operator"] == "And"
+            for query in structured["multi_match"]["match_queries"]
+        )
+    else:
+        assert structured["match"]["operator"] == "And"
+        assert structured["match"].get("column") == (columns[0] if columns else None)
+
+
+def test_namespace_fts_count_fast_search(tmp_path):
+    properties = {"root": str(tmp_path)}
+    db = lancedb.connect_namespace("dir", properties)
+    table = db.create_table("matches", pa.table({"text": ["gripper"] * 15}))
+    table.create_index("text", config=FTS())
+    table.add(pa.table({"text": ["gripper"] * 5}))
+    assert table.search("gripper", query_type="fts").fast_search().count_rows() == 15
+    pushed = lancedb.connect_namespace(
+        "dir", properties, namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("matches")
+    assert pushed.search("gripper", query_type="fts").count_rows() == 20
+    query = pushed.search("gripper", query_type="fts").fast_search()
+    assert query.use_rte(False).count_rows() == 15
+    query = pushed.search("gripper", query_type="fts").fast_search()
+    assert query.count_rows() == 15
+    assert len(query.limit(100).to_list()) == 15
+
+
+@pytest.fixture
+def subquery_namespace(tmp_path):
+    properties = {"root": str(tmp_path)}
+    db = lancedb.connect_namespace("dir", properties)
+    path = ["team"]
+    db.create_namespace(path)
+    schema = pa.schema(
+        [
+            ("id", pa.int32()),
+            ("text", pa.string()),
+            ("vector", pa.list_(pa.float32(), 2)),
+        ]
+    )
+    table = db.create_table(
+        "chunks",
+        [
+            {"id": 1, "text": "alpha alpha", "vector": [0.0, 0.0]},
+            {"id": 2, "text": "alpha", "vector": [1.0, 1.0]},
+        ],
+        schema=schema,
+        namespace_path=path,
+    )
+    table.create_index("text", config=FTS())
+    db.create_table("acl", [{"id": 1}])
+    db.create_table("acl", [{"id": 2}], namespace_path=path)
+    return properties, path
+
+
+@pytest.mark.parametrize("python_dispatch", [False, True])
+def test_subquery_filter_query_table_pushdown(subquery_namespace, python_dispatch):
+    properties, path = subquery_namespace
+    filter_sql = "id IN (SELECT id FROM acl)"
+    for enabled in (False, True):
+        db = lancedb.connect_namespace(
+            "dir",
+            properties,
+            namespace_client_pushdown_operations=["QueryTable"] if enabled else [],
+        )
+        table = db.open_table("chunks", namespace_path=path)
+        client = _NamespaceClient()
+        if python_dispatch:
+            table._route_pushdown_to_rust = False
+            table._namespace_client = client
+            table._table._route_pushdown_to_rust = False
+            table._table._namespace_client = client
+
+        query = table.search([0.0, 0.0]).where(filter_sql).limit(1)
+        assert query.to_arrow()["id"].to_pylist() == [2]
+        assert query.to_batches().read_all()["id"].to_pylist() == [2]
+        assert table.search("alpha", query_type="fts").where(filter_sql).limit(
+            1
+        ).to_arrow()["id"].to_pylist() == [2]
+        assert client.requests == []
+
+
+def test_hybrid_subquery_filter_sync(subquery_namespace):
+    properties, path = subquery_namespace
+    table = lancedb.connect_namespace("dir", properties).open_table(
+        "chunks", namespace_path=path
+    )
+    result = (
+        table.search(query_type="hybrid")
+        .vector([0.0, 0.0])
+        .text("alpha")
+        .where("id IN (SELECT id FROM acl)")
+        .limit(1)
+        .to_arrow()
+    )
+    assert result["id"].to_pylist() == [2]
+
+
+@pytest.mark.asyncio
+async def test_hybrid_subquery_filter_async(subquery_namespace):
+    properties, path = subquery_namespace
+    db = lancedb.connect_namespace_async("dir", properties)
+    table = await db.open_table("chunks", namespace_path=path)
+    result = await (
+        table.vector_search([0.0, 0.0])
+        .nearest_to_text("alpha")
+        .where("id IN (SELECT id FROM acl)")
+        .limit(1)
+        .to_arrow()
+    )
+    assert result["id"].to_pylist() == [2]
+
+
+def test_subquery_filter_rejects_wrapped_nullable_membership(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "chunks",
+        pa.table(
+            {
+                "id": [1, 2, 3],
+                "key": [10, 20, None],
+                "vector": pa.array(
+                    [[0, 0], [1, 1], [2, 2]], type=pa.list_(pa.float32(), 2)
+                ),
+            }
+        ),
+    )
+    db.create_table("acl", pa.table({"key": [20, None]}))
+    membership = "key IN (SELECT key FROM acl)"
+    assert (
+        table.search([0.0, 0.0])
+        .where(f"(id = 2 OR id = 3) AND ({membership})")
+        .to_arrow()["id"]
+        .to_pylist()
+    ) == [2]
+    for predicate in [
+        f"({membership}) IS NULL",
+        "key NOT IN (SELECT key FROM acl) OR id = 3",
+    ]:
+        with pytest.raises(NotImplementedError, match="positive IN"):
+            table.search([0.0, 0.0]).where(predicate).to_arrow()
+
+
+def test_namespace_pushdown_vector_shape_and_dtype_parity(tmp_path):
+    import numpy as np
+
+    schema = pa.schema([("id", pa.int64()), ("vector", pa.list_(pa.float32(), 2))])
+    lancedb.connect(tmp_path).create_table(
+        "t", [{"id": 1, "vector": [1.0, 2.0]}], schema=schema
+    )
+
+    class VectorQueryNamespace(LanceNamespace):
+        def __init__(self):
+            self.requests = []
+
+        def namespace_id(self):
+            return f"vector-pushdown:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            self.requests.append(request)
+            return _ipc_file(pa.table({"id": [1]}))
+
+    ns = VectorQueryNamespace()
+    table = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t")
+
+    # (1, D) and (N, D) 2D arrays / FixedSizeListArray map to multi_vector.
+    for vec, expected_multi in (
+        (np.array([[1.0, 2.0]], dtype=np.float32), [[1.0, 2.0]]),
+        (
+            np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32),
+            [[1.0, 2.0], [3.0, 4.0]],
+        ),
+        (
+            pa.array([[1.0, 2.0]], type=pa.list_(pa.float32(), 2)),
+            [[1.0, 2.0]],
+        ),
+        (
+            pa.array([[1.0, 2.0], [3.0, 4.0]], type=pa.list_(pa.float32(), 2)),
+            [[1.0, 2.0], [3.0, 4.0]],
+        ),
+    ):
+        req_direct = _query_to_namespace_request(
+            ["t"], table.search(vec)._execution_query_object()
+        )
+        assert req_direct.vector.multi_vector == expected_multi
+        assert table.search(vec).limit(1).to_arrow()["id"].to_pylist() == [1]
+        assert ns.requests[-1].vector.multi_vector == expected_multi
+
+    # String-number, boolean, and uint8 vectors coerce for QueryTableRequestVector.
+    for vec, expected_single in (
+        (["1.0", "2.0"], [1.0, 2.0]),
+        (pa.array(["1.0", "2.0"]), [1.0, 2.0]),
+        (np.array([True, False], dtype=np.bool_), [1.0, 0.0]),
+        (pa.array([True, False]), [1.0, 0.0]),
+        (np.array([1, 2], dtype=np.uint8), [1.0, 2.0]),
+    ):
+        assert table.search(vec).limit(1).to_arrow()["id"].to_pylist() == [1]
+        assert ns.requests[-1].vector.single_vector == expected_single
+
+
+def test_query_table_pushdown_lowers_expr_column_projections(tmp_path):
+    from lancedb.expr import col
+
+    lancedb.connect(tmp_path).create_table("t", data=[{"id": 1, "x": 10}])
+    expected = pa.table({"doubled": [20], "raw": [1]})
+    requests = []
+
+    class ExprProjectionNamespace(LanceNamespace):
+        def namespace_id(self):
+            return f"expr-proj:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            requests.append(request)
+            return _ipc_file(expected)
+
+    table = LanceNamespaceDBConnection(
+        ExprProjectionNamespace(), namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t")
+
+    result = (
+        table.search()
+        .select({"doubled": col("x") * 2, "raw": "id"})
+        .limit(1)
+        .to_arrow()
+    )
+    assert result.equals(expected)
+    assert len(requests) == 1
+    assert requests[0].columns is not None
+    assert requests[0].columns.column_aliases == {
+        "doubled": (col("x") * 2).to_sql(),
+        "raw": "id",
+    }
+
+    # Tuple-pair projections should lower Expr values identically.
+    tuple_req = _query_to_namespace_request(
+        ["t"],
+        Query(columns=[("doubled", col("x") * 2), ("raw", "id")]),
+    )
+    assert tuple_req.columns is not None
+    assert tuple_req.columns.column_aliases == {
+        "doubled": (col("x") * 2).to_sql(),
+        "raw": "id",
+    }
+
+
+def test_query_table_pushdown_serializes_structured_fts_queries(tmp_path):
+    from lancedb.index import FTS
+    from lancedb.query import (
+        BooleanQuery,
+        BoostQuery,
+        CombinedFieldsQuery,
+        DocumentGranularity,
+        MatchQuery,
+        MultiMatchQuery,
+        Occur,
+        PhraseQuery,
+    )
+
+    local_tbl = lancedb.connect(tmp_path).create_table(
+        "t", data=[{"id": 1, "title": "hello world", "body": "quick brown fox"}]
+    )
+    local_tbl.create_index("title", config=FTS(with_position=True))
+    local_tbl.create_index("body", config=FTS(with_position=True))
+    expected = pa.table({"id": [1], "title": ["hello world"], "_score": [1.0]})
+    requests = []
+
+    class StructuredFtsNamespace(LanceNamespace):
+        def namespace_id(self):
+            return f"structured-fts:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            requests.append(request)
+            return _ipc_file(expected)
+
+    table = LanceNamespaceDBConnection(
+        StructuredFtsNamespace(), namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t")
+
+    queries = [
+        MatchQuery("hello", "title", fuzziness=1, operator="AND"),
+        PhraseQuery("hello world", "title", slop=1),
+        BooleanQuery(
+            [
+                (Occur.MUST, MatchQuery("hello", "title")),
+                (Occur.SHOULD, PhraseQuery("quick brown", "body")),
+            ]
+        ),
+        BoostQuery(
+            MatchQuery("hello", "title"),
+            MatchQuery("spam", "body"),
+            negative_boost=0.25,
+        ),
+        MultiMatchQuery("hello", ["title", "body"], boosts=[2.0, 1.0], operator="AND"),
+    ]
+
+    for query in queries:
+        result = table.search(query).limit(5).to_arrow()
+        assert result.equals(expected)
+        req_fts = requests[-1].to_dict()["full_text_query"]
+        assert "structured_query" in req_fts
+        assert "string_query" not in req_fts
+        expected_query = json.loads(query.to_json())
+        if isinstance(query, MultiMatchQuery):
+            assert req_fts["structured_query"]["query"] == {
+                "multi_match": {
+                    "match_queries": expected_query["multi_match"]["match_queries"]
+                }
+            }
+        else:
+            assert req_fts["structured_query"]["query"] == expected_query
+
+    # fts_columns binds unbound leaf queries (including multi-column MatchQuery).
+    table.search(MatchQuery("hello", fuzziness=1), fts_columns=["title", "body"]).limit(
+        5
+    ).to_arrow()
+    bound = requests[-1].to_dict()["full_text_query"]["structured_query"]["query"]
+    assert [q["column"] for q in bound["multi_match"]["match_queries"]] == [
+        "title",
+        "body",
+    ]
+    assert all(q["fuzziness"] == 1 for q in bound["multi_match"]["match_queries"])
+
+    # Conflicting fts_columns must raise ValueError before sending the request.
+    with pytest.raises(ValueError, match="Conflicting columns"):
+        _query_to_namespace_request(
+            ["t"],
+            Query(
+                full_text_query=FullTextSearchQuery(
+                    query=MatchQuery("hello", "title"), columns=["body"]
+                )
+            ),
+        )
+
+    # Queries using features not represented by QueryTable FtsQuery fall back locally
+    # and raise ValueError if passed directly to _query_to_namespace_request.
+    for unsupported in (
+        CombinedFieldsQuery("hello", ["title", "body"]),
+        BooleanQuery([(Occur.MUST, CombinedFieldsQuery("hello", ["title", "body"]))]),
+        MatchQuery("hellp", "title", fuzziness=None),
+        BooleanQuery([(Occur.MUST, MatchQuery("hellp", "title", fuzziness=None))]),
+        MatchQuery("hello", "title", document_granularity=DocumentGranularity.ROW),
+        PhraseQuery(
+            "hello world", "title", document_granularity=DocumentGranularity.ROW
+        ),
+    ):
+        with pytest.raises(ValueError, match="namespace QueryTable does not support"):
+            _query_to_namespace_request(
+                ["t"],
+                Query(full_text_query=FullTextSearchQuery(query=unsupported)),
+            )
+
+    before = len(requests)
+    local_result = (
+        table.search(CombinedFieldsQuery("hello", ["title", "body"]))
+        .limit(5)
+        .to_arrow()
+    )
+    assert len(requests) == before
+    assert local_result["id"].to_pylist() == [1]
+
+    # Automatic fuzziness (fuzziness=None) falls back locally and preserves typo hits.
+    fuzzy_result = (
+        table.search(MatchQuery("hellp", "title", fuzziness=None)).limit(5).to_arrow()
+    )
+    assert len(requests) == before
+    assert fuzzy_result["id"].to_pylist() == [1]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["combined_fields", "auto_fuzziness", "document_granularity"],
+)
+def test_namespace_hybrid_fts_fallback_keeps_consistent_snapshot(tmp_path, case):
+    pytest.importorskip("lance.namespace")
+    from lance.namespace import DirectoryNamespace
+    from lancedb.index import FTS
+    from lancedb.query import CombinedFieldsQuery, DocumentGranularity, MatchQuery
+
+    if case == "combined_fields":
+        fts_query = CombinedFieldsQuery("hello", ["title", "body"])
+    elif case == "auto_fuzziness":
+        fts_query = MatchQuery("hellp", "title", fuzziness=None)
+    else:
+        fts_query = MatchQuery(
+            "hello", "title", document_granularity=DocumentGranularity.ROW
+        )
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "t", [{"id": 1, "vector": [0.0, 0.0], "title": "hello", "body": "world"}]
+    )
+    table.create_index("title", config=FTS())
+    table.create_index("body", config=FTS())
+    backend = DirectoryNamespace(root=str(tmp_path), manifest_enabled="false")
+    pushdown_calls = 0
+
+    class HybridFallbackNamespace(LanceNamespace):
+        def namespace_id(self):
+            return f"hybrid-fallback:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            nonlocal pushdown_calls
+            pushdown_calls += 1
+            return backend.query_table(request).data
+
+    pushed = LanceNamespaceDBConnection(
+        HybridFallbackNamespace(),
+        namespace_client_pushdown_operations=["QueryTable"],
+    ).open_table("t")
+    assert pushed.count_rows() == 1
+
+    db.create_table(
+        "t",
+        [{"id": 2, "vector": [0.0, 0.0], "title": "other", "body": "new"}],
+        mode="overwrite",
+    )
+
+    result = (
+        pushed.search(query_type="hybrid")
+        .vector([0.0, 0.0])
+        .text(fts_query)
+        .limit(10)
+        .to_arrow()
+    )
+    assert pushdown_calls == 0
+    assert set(result["id"].to_pylist()) == {1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    ["combined_fields", "auto_fuzziness", "document_granularity"],
+)
+async def test_async_namespace_hybrid_fts_fallback_keeps_consistent_snapshot(
+    tmp_path, case
+):
+    pytest.importorskip("lance.namespace")
+    from lance.namespace import DirectoryNamespace
+    from lancedb.index import FTS
+    from lancedb.query import CombinedFieldsQuery, DocumentGranularity, MatchQuery
+
+    if case == "combined_fields":
+        fts_query = CombinedFieldsQuery("hello", ["title", "body"])
+    elif case == "auto_fuzziness":
+        fts_query = MatchQuery("hellp", "title", fuzziness=None)
+    else:
+        fts_query = MatchQuery(
+            "hello", "title", document_granularity=DocumentGranularity.ROW
+        )
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "t", [{"id": 1, "vector": [0.0, 0.0], "title": "hello", "body": "world"}]
+    )
+    table.create_index("title", config=FTS())
+    table.create_index("body", config=FTS())
+    backend = DirectoryNamespace(root=str(tmp_path), manifest_enabled="false")
+    pushdown_calls = 0
+
+    class HybridFallbackNamespace(LanceNamespace):
+        def namespace_id(self):
+            return f"async-hybrid-fallback:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            nonlocal pushdown_calls
+            pushdown_calls += 1
+            return backend.query_table(request).data
+
+    adb = lancedb.AsyncLanceNamespaceDBConnection(
+        HybridFallbackNamespace(),
+        namespace_client_pushdown_operations=["QueryTable"],
+    )
+    pushed = await adb.open_table("t")
+    assert await pushed.count_rows() == 1
+
+    db.create_table(
+        "t",
+        [{"id": 2, "vector": [0.0, 0.0], "title": "other", "body": "new"}],
+        mode="overwrite",
+    )
+
+    result = (
+        await pushed.query()
+        .nearest_to([0.0, 0.0])
+        .nearest_to_text(fts_query)
+        .limit(10)
+        .to_arrow()
+    )
+    assert pushdown_calls == 0
+    assert set(result["id"].to_pylist()) == {1}
+
+
+def test_sync_namespace_create_table_mode_exist_ok_and_case_insensitive(tmp_path):
+    db = lancedb.connect_namespace("dir", {"root": str(tmp_path)})
+
+    # Uppercase "CREATE" must be lowercased before forwarding to Rust.
+    tbl = db.create_table("items", [{"id": 1}], mode="CREATE")
+    assert tbl.to_arrow()["id"].to_pylist() == [1]
+
+    # mode="exist_ok" and "EXIST_OK" open the existing table without adding data.
+    existing = db.create_table("items", [{"id": 99}], mode="exist_ok")
+    assert existing.to_arrow()["id"].to_pylist() == [1]
+    existing_upper = db.create_table("items", [{"id": 99}], mode="EXIST_OK")
+    assert existing_upper.to_arrow()["id"].to_pylist() == [1]
+
+    # mode="CREATE" with exist_ok=True must also open the existing table.
+    existing_flag = db.create_table("items", [{"id": 99}], mode="CREATE", exist_ok=True)
+    assert existing_flag.to_arrow()["id"].to_pylist() == [1]
+
+    # mode=None defaults to "create" (and honors exist_ok=True).
+    existing_none = db.create_table("items", [{"id": 99}], mode=None, exist_ok=True)
+    assert existing_none.to_arrow()["id"].to_pylist() == [1]
+
+    # Uppercase "OVERWRITE" replaces the table.
+    overwritten = db.create_table("items", [{"id": 2}], mode="OVERWRITE")
+    assert overwritten.to_arrow()["id"].to_pylist() == [2]
+
+    # mode="exist_ok" also creates a new table when it does not exist yet.
+    fresh = db.create_table("fresh", [{"id": 7}], mode="exist_ok")
+    assert fresh.to_arrow()["id"].to_pylist() == [7]
+
+    with pytest.raises(ValueError, match="exist_ok"):
+        db.create_table("items", [{"id": 3}], mode="invalid")
+    with pytest.raises(TypeError, match="mode must be a str or None"):
+        db.create_table("items", [{"id": 3}], mode=123)
+
+
+@pytest.mark.asyncio
+async def test_async_namespace_create_table_mode_exist_ok_and_case_insensitive(
+    tmp_path,
+):
+    db = lancedb.connect_namespace_async("dir", {"root": str(tmp_path)})
+
+    tbl = await db.create_table("items", [{"id": 1}], mode="CREATE")
+    assert (await tbl.to_arrow())["id"].to_pylist() == [1]
+
+    existing = await db.create_table("items", [{"id": 99}], mode="exist_ok")
+    assert (await existing.to_arrow())["id"].to_pylist() == [1]
+    existing_upper = await db.create_table("items", [{"id": 99}], mode="EXIST_OK")
+    assert (await existing_upper.to_arrow())["id"].to_pylist() == [1]
+
+    existing_flag = await db.create_table(
+        "items", [{"id": 99}], mode="CREATE", exist_ok=True
+    )
+    assert (await existing_flag.to_arrow())["id"].to_pylist() == [1]
+
+    existing_none = await db.create_table(
+        "items", [{"id": 99}], mode=None, exist_ok=True
+    )
+    assert (await existing_none.to_arrow())["id"].to_pylist() == [1]
+
+    overwritten = await db.create_table("items", [{"id": 2}], mode="OVERWRITE")
+    assert (await overwritten.to_arrow())["id"].to_pylist() == [2]
+
+    fresh = await db.create_table("fresh", [{"id": 7}], mode="exist_ok")
+    assert (await fresh.to_arrow())["id"].to_pylist() == [7]
+
+    with pytest.raises(ValueError, match="exist_ok"):
+        await db.create_table("items", [{"id": 3}], mode="invalid")
+    with pytest.raises(TypeError, match="mode must be a str or None"):
+        await db.create_table("items", [{"id": 3}], mode=123)

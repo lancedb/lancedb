@@ -14,18 +14,22 @@
 //!  * Tables may be managed by a database system (e.g. Postgres)
 //!  * A custom table implementation (e.g. remote table, etc.) may be used
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
+use arrow_schema::Schema;
 use lance::dataset::ReadParams;
+use lance_io::object_store::ObjectStoreParams;
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
     CreateNamespaceRequest, CreateNamespaceResponse, DescribeNamespaceRequest,
     DescribeNamespaceResponse, DropNamespaceRequest, DropNamespaceResponse, ListNamespacesRequest,
     ListNamespacesResponse, ListTablesRequest, ListTablesResponse,
 };
+use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 
 use crate::data::scannable::Scannable;
 use crate::docs::DocLink;
@@ -40,6 +44,7 @@ use crate::table::{BaseTable, WriteOptions};
 use crate::view::ViewDescription;
 
 pub mod listing;
+pub(crate) mod listing_staging;
 pub mod namespace;
 pub(crate) mod read_freshness;
 
@@ -163,6 +168,8 @@ impl CreateTableRequest {
 /// sharing the same data, deletion, and index files.
 #[derive(Clone, Debug)]
 pub struct CloneTableRequest {
+    /// Preserve an existing target rather than returning a duplicate-name error.
+    pub exist_ok: bool,
     /// The name of the target table to create
     pub target_table_name: String,
     /// The namespace path for the target table. Empty list represents root namespace.
@@ -184,6 +191,7 @@ pub struct CloneTableRequest {
 impl CloneTableRequest {
     pub fn new(target_table_name: String, source_uri: String) -> Self {
         Self {
+            exist_ok: false,
             target_table_name,
             target_namespace_path: vec![],
             source_uri,
@@ -209,6 +217,8 @@ pub struct ExecuteQueryRequest {
     /// also binds `$<name>`. See
     /// [`ExecuteQueryAsyncBuilder::parameters`](crate::connection::ExecuteQueryAsyncBuilder::parameters).
     pub parameters: Option<RecordBatch>,
+    /// Execution limits and cancellation behavior for this statement.
+    pub options: crate::sql::QueryOptions,
 }
 
 impl ExecuteQueryRequest {
@@ -217,6 +227,7 @@ impl ExecuteQueryRequest {
             query: query.into(),
             default_namespace_path: vec!["public".to_string()],
             parameters: None,
+            options: Default::default(),
         }
     }
 }
@@ -235,6 +246,45 @@ pub enum ReadConsistency {
     Strong,
 }
 
+/// Registry lifecycle states accepted when filtering jobs.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobListState {
+    /// A job that has not reached a terminal state.
+    InProgress,
+    /// A job that completed successfully.
+    Succeeded,
+    /// A job that failed.
+    Failed,
+    /// A job that was canceled.
+    Canceled,
+    /// A job that exceeded its timeout.
+    TimedOut,
+}
+
+/// Server-side filters applied before job pagination.
+///
+/// Continuation tokens must be resumed with the same filters. Creation times
+/// are Unix timestamps in milliseconds; the lower bound is inclusive and the
+/// upper bound is exclusive.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct JobListFilter {
+    /// Table name within `namespace_path`, including all its branches; absent means all tables.
+    pub table: Option<String>,
+    /// Namespace of `table`; requires a table name.
+    pub namespace_path: Vec<String>,
+    /// Registry state, such as `in_progress`, `succeeded`, or `failed`.
+    /// These are server states, rather than the labels in [`JobInfo::state`].
+    pub state: Option<JobListState>,
+    /// Include jobs of any of these types; empty means all types.
+    pub job_types: Vec<String>,
+    /// Inclusive creation-time lower bound.
+    pub created_at_gte_millis: Option<i64>,
+    /// Exclusive creation-time upper bound.
+    pub created_at_lt_millis: Option<i64>,
+}
+
 /// A row from [`Database::list_jobs`]: one server-side job (index build,
 /// compaction, column refresh, ...).
 #[derive(Debug, Clone)]
@@ -249,6 +299,20 @@ pub struct JobInfo {
     pub state: String,
     /// When the job was created, in milliseconds since the epoch.
     pub created_at_millis: i64,
+    /// Terminal timestamp, in milliseconds since the epoch; unknown on older servers.
+    pub completed_at_millis: Option<i64>,
+    /// Creation-to-completion wall time, including queueing and pauses.
+    /// Absent for unfinished jobs or when the server cannot establish the duration.
+    pub duration_millis: Option<i64>,
+    /// Columns affected by this job. Empty when unavailable or not column-scoped.
+    pub columns: Vec<String>,
+    /// Pinned Function catalog name, with namespace segments joined by `$`.
+    /// Present for computed column refreshes when supplied by the server.
+    pub function_name: Option<String>,
+    /// Pinned Function version, when supplied by the server.
+    pub function_version: Option<String>,
+    /// Durable failure summary; absent when unavailable or the job did not fail.
+    pub failure: Option<crate::error::JobFailure>,
     /// Latest progress sample for a job type that reports structured progress.
     pub progress: Option<serde_json::Value>,
     /// Coarse server-derived phase, including phases introduced by newer
@@ -284,6 +348,20 @@ impl JobInfo {
 #[derive(Debug, Clone)]
 pub struct JobDescription {
     pub job_id: String,
+    /// Exact selected attempt when job_id is a durable operation handle.
+    pub attempt_job_id: Option<String>,
+    /// Root identity shared by the explicit retry lineage, when reported.
+    pub operation_id: Option<String>,
+    /// One-based attempt ordinal, when reported.
+    pub attempt: Option<u32>,
+    /// Immediate predecessor attempt, when reported.
+    pub retry_of: Option<String>,
+    /// Detailed state before folding it into legacy client labels.
+    pub lifecycle_state: Option<crate::job::JobState>,
+    /// Pinned source snapshot, when reported.
+    pub source_table_version: Option<u64>,
+    /// Most recent execution's fencing token, when reported.
+    pub execution_epoch: Option<i64>,
     pub job_type: String,
     /// Lifecycle state: "running", "finished", "failed", or "cancelled".
     pub state: String,
@@ -342,6 +420,28 @@ impl JobDescription {
             for (key, value) in progress {
                 snapshot.insert(key.clone(), value.clone());
             }
+        }
+        if let Some(operation_id) = &self.operation_id {
+            snapshot.insert("operation_id".to_string(), operation_id.clone().into());
+        }
+        snapshot.insert("job_id".to_string(), self.job_id.clone().into());
+        if let Some(attempt_job_id) = &self.attempt_job_id {
+            snapshot.insert("attempt_job_id".to_string(), attempt_job_id.clone().into());
+        }
+        if let Some(attempt) = self.attempt {
+            snapshot.insert("attempt".to_string(), attempt.into());
+        }
+        if let Some(retry_of) = &self.retry_of {
+            snapshot.insert("retry_of".to_string(), retry_of.clone().into());
+        }
+        if let Some(state) = &self.lifecycle_state {
+            snapshot.insert("lifecycle_state".to_string(), state.as_str().into());
+        }
+        if let Some(version) = self.source_table_version {
+            snapshot.insert("source_table_version".to_string(), version.into());
+        }
+        if let Some(epoch) = self.execution_epoch {
+            snapshot.insert("execution_epoch".to_string(), epoch.into());
         }
         serde_json::Value::Object(snapshot)
     }
@@ -430,6 +530,10 @@ pub trait Database:
 {
     /// Get the uri of the database
     fn uri(&self) -> &str;
+    /// Return the connection's shared Lance session, if any.
+    fn session(&self) -> Option<Arc<lance::session::Session>> {
+        None
+    }
     /// Get the read consistency of the database
     async fn read_consistency(&self) -> Result<ReadConsistency>;
     /// List immediate child namespace names in the given namespace
@@ -475,9 +579,29 @@ pub trait Database:
     ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
         function_catalog_not_supported()
     }
+    /// Submit a Function creation job with a result stability declaration.
+    #[doc(hidden)]
+    async fn create_function_async_with_result_stability(
+        &self,
+        request: crate::function::FunctionRegistrationRequest,
+        namespace_path: &[String],
+        result_stability: Option<crate::function::FunctionResultStability>,
+    ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
+        if result_stability.is_some() {
+            return function_catalog_not_supported();
+        }
+        self.create_function_async(request, namespace_path).await
+    }
     /// List the operator-configured GPU classes available to Function workers.
     async fn list_gpu_classes(&self) -> Result<Vec<GpuClass>> {
         gpu_class_catalog_not_supported()
+    }
+
+    /// Read the responding remote server's build identity.
+    async fn server_info(&self) -> Result<crate::server_info::ServerInfo> {
+        Err(crate::Error::NotSupported {
+            message: "Server build discovery requires a remote LanceDB connection".into(),
+        })
     }
     /// Create a materialized view through a remote catalog and return its
     /// initial-population job. Local connections use the native declaration
@@ -548,6 +672,14 @@ pub trait Database:
         &self,
         _name: &str,
         _version: &str,
+        _namespace_path: &[String],
+    ) -> Result<crate::function::FunctionVersion> {
+        function_catalog_not_supported()
+    }
+    /// Look up the latest currently visible immutable Function version.
+    async fn get_function_latest(
+        &self,
+        _name: &str,
         _namespace_path: &[String],
     ) -> Result<crate::function::FunctionVersion> {
         function_catalog_not_supported()
@@ -627,13 +759,14 @@ pub trait Database:
         secret_catalog_not_supported()
     }
 
-    /// Create a named Secret in this database. Fails if the name is taken, so
-    /// a create can never silently become a rotation.
+    /// Create a named Secret in this database. If the name is taken, fail unless
+    /// `exist_ok` is true, in which case the stored value is left unchanged.
     async fn create_secret(
         &self,
         _name: &str,
         _value: &str,
         _namespace_path: &[String],
+        _exist_ok: bool,
     ) -> Result<()> {
         secret_catalog_not_supported()
     }
@@ -677,6 +810,7 @@ pub trait Database:
         _name: &str,
         _query: &str,
         _namespace_path: &[String],
+        _exist_ok: bool,
     ) -> Result<ViewDescription> {
         view_ops_not_supported()
     }
@@ -761,6 +895,14 @@ pub trait Database:
     async fn list_jobs(&self, _options: ListingOptions) -> Result<ListingPage<JobInfo>> {
         job_op_not_supported("list_jobs")
     }
+    /// Fetch one page of jobs matching server-side filters.
+    async fn list_jobs_filtered(
+        &self,
+        _filter: JobListFilter,
+        _options: ListingOptions,
+    ) -> Result<ListingPage<JobInfo>> {
+        job_op_not_supported("list_jobs_filtered")
+    }
     /// Request cancellation of a job by id. Returns true if the server
     /// accepted the cancellation, false if no such job exists. Cancelling an
     /// already-terminal job is a no-op success.
@@ -794,6 +936,54 @@ pub trait Database:
     }
     /// Open a table in the database
     async fn open_table(&self, request: OpenTableRequest) -> Result<Arc<dyn BaseTable>>;
+    /// Open a table with explicit external base storage grants.
+    ///
+    /// Implementations that do not support explicit base grants reject
+    /// non-empty `base_store_params` with [`Error::NotSupported`] and delegate
+    /// empty grants to [`Self::open_table`].
+    async fn open_table_with_base_store_params(
+        &self,
+        request: OpenTableRequest,
+        base_store_params: HashMap<String, ObjectStoreParams>,
+    ) -> Result<Arc<dyn BaseTable>> {
+        if !base_store_params.is_empty() {
+            return Err(crate::Error::NotSupported {
+                message: "base_store_params is not supported by this database implementation"
+                    .to_string(),
+            });
+        }
+        self.open_table(request).await
+    }
+    /// Open a table directly at an optional `(branch, version)` snapshot with
+    /// explicit external base storage grants.
+    ///
+    /// The default implementation opens via [`Self::open_table`] or
+    /// [`Self::open_table_with_base_store_params`] and checks out the requested
+    /// branch/version. Local and namespace backends override this to resolve
+    /// the target snapshot on initial load without touching `main`.
+    async fn open_table_at_snapshot(
+        &self,
+        request: OpenTableRequest,
+        base_store_params: HashMap<String, ObjectStoreParams>,
+        branch: Option<String>,
+        version: Option<u64>,
+    ) -> Result<Arc<dyn BaseTable>> {
+        let table = if base_store_params.is_empty() {
+            self.open_table(request).await?
+        } else {
+            self.open_table_with_base_store_params(request, base_store_params)
+                .await?
+        };
+        match branch {
+            Some(branch) => table.checkout_branch_version(&branch, version).await,
+            None => {
+                if let Some(version) = version {
+                    table.checkout(version).await?;
+                }
+                Ok(table)
+            }
+        }
+    }
     /// Rename a table in the database
     async fn rename_table(
         &self,
@@ -834,4 +1024,65 @@ pub trait Database:
     /// This is useful for Python bindings where we want to return a Python
     /// namespace object rather than a Rust trait object.
     async fn namespace_client_config(&self) -> Result<(String, HashMap<String, String>)>;
+}
+
+/// Inherit the committed Managed Blob policy when an exist-ok request omits it.
+fn inherit_managed_blob_policy<'a>(requested: &'a Schema, existing: &Schema) -> Cow<'a, Schema> {
+    if let (None, Some(policy)) = (
+        requested.metadata().get(MANAGED_BLOBS_META_KEY),
+        existing.metadata().get(MANAGED_BLOBS_META_KEY),
+    ) {
+        let mut schema = requested.clone();
+        schema
+            .metadata
+            .insert(MANAGED_BLOBS_META_KEY.to_owned(), policy.clone());
+        Cow::Owned(schema)
+    } else {
+        Cow::Borrowed(requested)
+    }
+}
+
+/// Build base-store grants for idempotent `create_table(..., exist_ok=True)` retries.
+///
+/// Preserves explicit caller `base_store_params` (including parent-prefix grants) and
+/// authorizes any cross-authority `initial_bases` requested by the caller without adding
+/// empty bindings for same-authority bases (which use primary / `base_<id>.*` options).
+pub(crate) fn exist_ok_base_store_params(
+    table_uri: &str,
+    storage_options: Option<&HashMap<String, String>>,
+    write_params: Option<&lance::dataset::WriteParams>,
+) -> HashMap<String, ObjectStoreParams> {
+    let Some(write_params) = write_params else {
+        return HashMap::new();
+    };
+    let mut grants = write_params.base_store_params.clone().unwrap_or_default();
+    let Some(initial_bases) = write_params.initial_bases.as_ref() else {
+        return grants;
+    };
+    for base in initial_bases {
+        if base.path.is_empty() {
+            continue;
+        }
+        if grants.contains_key(&base.path)
+            || grants.keys().any(|prefix| {
+                lance_io::object_store::storage_prefix_match(prefix, &base.path)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })
+        {
+            continue;
+        }
+        if lance_io::object_store::is_same_registered_base_authority(
+            table_uri,
+            storage_options,
+            &base.path,
+        )
+        .unwrap_or(false)
+        {
+            continue;
+        }
+        grants.insert(base.path.clone(), ObjectStoreParams::default());
+    }
+    grants
 }

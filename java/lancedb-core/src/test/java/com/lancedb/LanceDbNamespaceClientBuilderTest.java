@@ -75,6 +75,89 @@ public class LanceDbNamespaceClientBuilderTest {
   }
 
   @Test
+  public void testEndpointCannotBeEmpty() {
+    IllegalArgumentException emptyException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> LanceDbNamespaceClientBuilder.newBuilder().endpoint(""));
+    assertEquals("Endpoint cannot be empty", emptyException.getMessage());
+
+    IllegalArgumentException blankException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> LanceDbNamespaceClientBuilder.newBuilder().endpoint("   "));
+    assertEquals("Endpoint cannot be empty", blankException.getMessage());
+  }
+
+  @Test
+  public void testEndpointNullClearsPreviousEndpoint() {
+    LanceDbNamespaceClientBuilder builder =
+        LanceDbNamespaceClientBuilder.newBuilder()
+            .database("test-db")
+            .region("eu-west-1")
+            .endpoint("https://enterprise.example.com");
+
+    assertEquals("https://enterprise.example.com", builder.resolveUri());
+    assertSame(builder, builder.endpoint(null));
+    assertEquals("https://test-db.eu-west-1.api.lancedb.com", builder.resolveUri());
+  }
+
+  @Test
+  public void testRegionCannotBeEmpty() {
+    IllegalArgumentException emptyException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> LanceDbNamespaceClientBuilder.newBuilder().region(""));
+    assertEquals("Region cannot be empty", emptyException.getMessage());
+
+    IllegalArgumentException blankException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> LanceDbNamespaceClientBuilder.newBuilder().region("   "));
+    assertEquals("Region cannot be empty", blankException.getMessage());
+  }
+
+  @Test
+  public void testRegionNullClearsPreviousRegion() {
+    LanceDbNamespaceClientBuilder builder =
+        LanceDbNamespaceClientBuilder.newBuilder().database("test-db").region("eu-west-1");
+
+    assertEquals("https://test-db.eu-west-1.api.lancedb.com", builder.resolveUri());
+    assertSame(builder, builder.region(null));
+    assertEquals("https://test-db.us-east-1.api.lancedb.com", builder.resolveUri());
+  }
+
+  @Test
+  public void testConfigKeyCannotBeNullOrEmpty() {
+    IllegalArgumentException nullKeyException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> LanceDbNamespaceClientBuilder.newBuilder().config(null, "v"));
+    assertEquals("Config key cannot be null or empty", nullKeyException.getMessage());
+
+    IllegalArgumentException emptyKeyException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> LanceDbNamespaceClientBuilder.newBuilder().config("", "v"));
+    assertEquals("Config key cannot be null or empty", emptyKeyException.getMessage());
+
+    IllegalArgumentException blankKeyException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> LanceDbNamespaceClientBuilder.newBuilder().config("   ", "v"));
+    assertEquals("Config key cannot be null or empty", blankKeyException.getMessage());
+  }
+
+  @Test
+  public void testConfigValueCannotBeNull() {
+    IllegalArgumentException exception =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> LanceDbNamespaceClientBuilder.newBuilder().config("k", null));
+    assertEquals("Config value cannot be null", exception.getMessage());
+  }
+
+  @Test
   public void testBuilderFluentApi() {
     // Verify the builder returns itself for chaining
     LanceDbNamespaceClientBuilder builder = LanceDbNamespaceClientBuilder.newBuilder();

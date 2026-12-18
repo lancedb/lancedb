@@ -13,6 +13,8 @@ use napi_derive::*;
 mod blob;
 mod catalog;
 mod connection;
+mod connection_params;
+mod embedding;
 mod error;
 mod expr;
 mod header;
@@ -56,7 +58,7 @@ pub struct ConnectionOptions {
     pub read_consistency_interval: Option<f64>,
     /// (For LanceDB Embedded only): configuration for object storage.
     ///
-    /// The available options are described at https://docs.lancedb.com/storage/
+    /// The available options are described at <https://docs.lancedb.com/storage/>
     pub storage_options: Option<HashMap<String, String>>,
     /// (For LanceDB Embedded only): use directory namespace manifests as the source
     /// of truth for table metadata. Existing directory-listed root tables are
@@ -74,6 +76,8 @@ pub struct ConnectionOptions {
     /// (For LanceDB Enterprise or LanceDB Cloud only): the API key to use.
     ///
     /// Can also be set via the environment variable `LANCEDB_API_KEY`.
+    /// An explicit `apiKey` takes precedence. The variable is not read when
+    /// `oauthConfig` is set.
     pub api_key: Option<String>,
     /// (For LanceDB Cloud only): the region to use for LanceDB Cloud (legacy).
     /// Defaults to 'us-east-1'.
@@ -104,7 +108,7 @@ pub struct ConnectNamespaceOptions {
     /// eventual consistency.
     pub read_consistency_interval: Option<f64>,
     /// Configuration for object storage. The available options are described
-    /// at https://docs.lancedb.com/storage/
+    /// at <https://docs.lancedb.com/storage/>
     pub storage_options: Option<HashMap<String, String>>,
     /// Extra properties for the backing namespace client.
     pub namespace_client_properties: Option<HashMap<String, String>>,

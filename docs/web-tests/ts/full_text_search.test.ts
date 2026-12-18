@@ -43,3 +43,28 @@ test("full text search", async () => {
     // --8<-- [end:full_text_search]
   });
 }, 10_000);
+
+test("full-text search prefilters with where", async () => {
+  await withTempDirectory(async (databaseDir) => {
+    const db = await lancedb.connect(databaseDir);
+
+    // --8<-- [start:fts_prefiltering]
+    const table = await db.createTable("documents", [
+      { text: "Puppy puppy puppy", category: "guide" },
+      { text: "Frodo was a happy puppy", category: "pet" },
+      { text: "There are several kittens playing", category: "pet" },
+    ]);
+    await table.createIndex("text", { config: lancedb.Index.fts() });
+
+    const results = await table
+      .search("puppy", "fts")
+      .where("category = 'pet'")
+      .limit(1)
+      .toArray();
+    // --8<-- [end:fts_prefiltering]
+
+    const unfiltered = await table.search("puppy", "fts").limit(1).toArray();
+    expect(unfiltered.map((row) => row.category)).toEqual(["guide"]);
+    expect(results.map((row) => row.text)).toEqual(["Frodo was a happy puppy"]);
+  });
+});

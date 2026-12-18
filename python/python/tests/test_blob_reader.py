@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import io
+from array import array
 
 import pytest
 
@@ -33,6 +34,47 @@ def test_reader_is_lazy_and_seekable():
         assert reader.tell() == 4
     with pytest.raises(ValueError, match="closed"):
         reader.read(1)
+
+
+@pytest.mark.parametrize("target", [b"xx", memoryview(b"xx")])
+def test_readinto_rejects_readonly_buffers_without_consuming_data(target):
+    requests = []
+    payload = b"abcd"
+
+    def read_range(offset, length):
+        requests.append((offset, length))
+        return payload[offset : offset + length]
+
+    with BlobReader(read_range, len(payload)) as reader:
+        reader.seek(1)
+        with pytest.raises(TypeError):
+            reader.readinto(target)
+        assert reader.tell() == 1
+        assert requests == []
+        assert reader.read() == b"bcd"
+
+
+def test_readinto_writable_views_and_eof():
+    words = array("I", [0])
+    word_bytes = b"c" * words.itemsize
+    payload = b"ab" + word_bytes
+    with BlobReader(
+        lambda offset, length: payload[offset : offset + length], len(payload)
+    ) as reader:
+        target = bytearray(b"----")
+        with memoryview(target) as view:
+            with pytest.raises(TypeError):
+                reader.readinto(view[::2])
+            assert reader.tell() == 0
+            assert reader.readinto(view[:0]) == 0
+            assert reader.tell() == 0
+            assert reader.readinto(view[1:3]) == 2
+        assert target == b"-ab-"
+
+        assert reader.readinto(words) == words.itemsize
+        assert words.tobytes() == word_bytes
+        assert reader.readinto(target) == 0
+        assert target == b"-ab-"
 
 
 def test_reader_supports_buffered_io_and_bounds_range_requests():
