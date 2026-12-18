@@ -2855,7 +2855,8 @@ impl VectorQuery {
         }
 
         vec_results = hybrid::normalize_scores(vec_results, DIST_COL, None)?;
-        fts_results = hybrid::normalize_scores(fts_results, SCORE_COL, None)?;
+        // Higher-is-better FTS scores tie at the best normalized value.
+        fts_results = hybrid::normalize_scores_with_tie(fts_results, SCORE_COL, None, 1.0)?;
 
         let mut results = reranker
             .rerank_hybrid(fts_query, vec_results, fts_results)
@@ -6538,6 +6539,43 @@ mod tests {
             .await
             .unwrap();
         table
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_search_normalizes_single_fts_match_to_one() {
+        #[derive(Debug, Default)]
+        struct CaptureFts(std::sync::Mutex<Vec<RecordBatch>>);
+
+        #[async_trait::async_trait]
+        impl Reranker for CaptureFts {
+            async fn rerank_hybrid(
+                &self,
+                query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                self.0.lock().unwrap().push(fts_results.clone());
+                RRFReranker::default()
+                    .rerank_hybrid(query, vector_results, fts_results)
+                    .await
+            }
+        }
+
+        let table = rank_window_table(&[(0, "apple", [0.0, 0.0]), (1, "banana", [1.0, 0.0])]).await;
+
+        for norm in [NormalizeMethod::Score, NormalizeMethod::Rank] {
+            let reranker = Arc::new(CaptureFts::default());
+            collect_hybrid(
+                rank_window_query(&table)
+                    .norm(norm)
+                    .rerank(reranker.clone()),
+            )
+            .await;
+            let captured = reranker.0.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            let scores = captured[0][SCORE_COL].as_primitive::<Float32Type>();
+            assert_eq!(scores.values().as_ref(), &[1.0]);
+        }
     }
 
     fn rank_window_query(table: &Table) -> VectorQuery {
