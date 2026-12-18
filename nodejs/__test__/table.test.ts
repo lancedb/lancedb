@@ -25,6 +25,7 @@ import {
   UnsupportedMetadataError,
   VectorQuery,
   blob,
+  col,
   connect,
   isBlobField,
   makeJsonField,
@@ -5191,6 +5192,33 @@ describe("when dealing with blob columns", () => {
       .toArray({ blobMode: "bytes" });
     expect(withRowId._rowid).toBe(rowIds[0]);
     expect(Buffer.from(withRowId.image)).toEqual(alpha);
+  });
+
+  it("preserves explicitly selected _rowid in blobMode bytes", async () => {
+    const { table, rowIds, alpha } = await openBlobTable();
+    for (const selection of [
+      ["_rowid", "image"],
+      { _rowid: "_rowid", image: "image" },
+      { _rowid: "`_rowid`", image: "image" },
+      { _rowid: col("_rowid"), image: "image" },
+    ]) {
+      const [row] = await table
+        .query()
+        .where("id = 1")
+        .select(selection)
+        .toArray({ blobMode: "bytes" });
+      expect(Object.keys(row)).toEqual(["_rowid", "image"]);
+      expect(row._rowid).toBe(rowIds[0]);
+      expect(Buffer.from(row.image)).toEqual(alpha);
+    }
+
+    const [taken] = await table
+      .takeRowIds([rowIds[0]])
+      .select(["_rowid", "image"])
+      .toArray({ blobMode: "bytes" });
+    expect(Object.keys(taken)).toEqual(["_rowid", "image"]);
+    expect(taken._rowid).toBe(rowIds[0]);
+    expect(Buffer.from(taken.image)).toEqual(alpha);
   });
 
   it("fills a renamed blob column with bytes", async () => {
