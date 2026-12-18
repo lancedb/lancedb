@@ -382,3 +382,54 @@ async def test_async_table_reuses_the_tables_embedding_functions(two_column_mode
 
     assert sorted(two_column_models.loaded) == ["org/model-a", "org/model-b"]
     assert await table.count_rows() == 3
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_query_embeddings", "compute_query_embeddings_with_retry"]
+)
+def test_sentence_transformers_queries_keep_null_positions(monkeypatch, method):
+    model = FakeSentenceTransformer()
+    use_model(monkeypatch, model)
+    func = SentenceTransformerEmbeddings(max_retries=0)
+    result = getattr(func, method)(["alpha", None, "beta"])
+    assert result == [
+        [float(len(QUERY_PROMPT + "alpha")), 1.0],
+        None,
+        [float(len(QUERY_PROMPT + "beta")), 1.0],
+    ]
+    assert model.encoded == [QUERY_PROMPT + "alpha", QUERY_PROMPT + "beta"]
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "generate_embeddings",
+        "compute_source_embeddings",
+        "compute_source_embeddings_with_retry",
+        "compute_query_embeddings",
+        "compute_query_embeddings_with_retry",
+    ],
+)
+def test_sentence_transformers_empty_batch_does_not_load_model(monkeypatch, method):
+    def unexpected_model(self):
+        pytest.fail("empty batch must not load the model")
+
+    monkeypatch.setattr(
+        SentenceTransformerEmbeddings, "get_embedding_model", unexpected_model
+    )
+    func = SentenceTransformerEmbeddings(max_retries=0)
+    assert getattr(func, method)([]) == []
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_query_embeddings", "compute_query_embeddings_with_retry"]
+)
+def test_sentence_transformers_null_only_queries_do_not_load_model(monkeypatch, method):
+    def unexpected_model(self):
+        pytest.fail("null queries must not load the model")
+
+    monkeypatch.setattr(
+        SentenceTransformerEmbeddings, "get_embedding_model", unexpected_model
+    )
+    func = SentenceTransformerEmbeddings(max_retries=0)
+    assert getattr(func, method)([None, None]) == [None, None]
