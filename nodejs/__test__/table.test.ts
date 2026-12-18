@@ -1475,6 +1475,190 @@ describe.each(arrowVersions)(
       expect(copied.value).toBe(8);
     });
 
+    it.each([
+      ["Int8", new arrow.Int8(), -128n, 127n],
+      ["Uint8", new arrow.Uint8(), 0n, 255n],
+      ["Int16", new arrow.Int16(), -32768n, 32767n],
+      ["Uint16", new arrow.Uint16(), 0n, 65535n],
+      ["Int32", new arrow.Int32(), -(2n ** 31n), 2n ** 31n - 1n],
+      ["Uint32", new arrow.Uint32(), 0n, 2n ** 32n - 1n],
+      ["Int64", new arrow.Int64(), -(2n ** 63n), 2n ** 63n - 1n],
+      ["Uint64", new arrow.Uint64(), 0n, 2n ** 64n - 1n],
+      ["Time32", new arrow.TimeSecond(), -(2n ** 31n), 2n ** 31n - 1n],
+    ])(
+      "rejects %s values the column cannot hold",
+      async (name, type, min, max) => {
+        const bitWidth = (type as arrow.Int).bitWidth ?? 32;
+        const int = (value: bigint) =>
+          bitWidth === 64 ? value : Number(value);
+        const struct = new arrow.Struct([
+          new arrow.Field("n", type, true),
+          new arrow.Field("label", new arrow.Utf8(), true),
+        ]);
+        const schema = new arrow.Schema([
+          new arrow.Field("id", new arrow.Int32(), true),
+          new arrow.Field("value", type, true),
+          new arrow.Field(
+            "fixed",
+            new arrow.FixedSizeList(2, new arrow.Field("item", type, true)),
+            true,
+          ),
+          new arrow.Field(
+            "list",
+            new arrow.List(new arrow.Field("item", type, true)),
+            true,
+          ),
+          new arrow.Field(
+            "structs",
+            new arrow.List(new arrow.Field("item", struct, true)),
+            true,
+          ),
+          new arrow.Field(
+            "map",
+            new arrow.Map_(
+              new arrow.Field(
+                "entries",
+                new arrow.Struct([
+                  new arrow.Field("key", new arrow.Utf8(), false),
+                  new arrow.Field("value", type, true),
+                ]),
+                false,
+              ),
+            ),
+            true,
+          ),
+        ]);
+        const db = await connect(tmpDir.name);
+        // The smallest and largest values are kept, also when given as
+        // bigint, number, numeric string or inside a struct given as a Map
+        // or an array (the forms Arrow's StructBuilder reads).
+        const rows = [
+          {
+            id: 1,
+            value: min,
+            fixed: [int(min), String(max)],
+            // A typed array: the whole range of the column's integers
+            list:
+              bitWidth < 64
+                ? new Float64Array([Number(min), Number(max)])
+                : min < 0n
+                  ? new BigInt64Array([min, max])
+                  : new BigUint64Array([min, max]),
+            structs: [
+              new Map<string, unknown>([
+                ["n", int(max)],
+                ["label", "a"],
+              ]),
+              [int(min), "b"],
+              { n: 7 },
+            ],
+            map: new Map([["a", int(max)]]),
+          },
+        ];
+        const table = await db.createTable("integers", rows, { schema });
+        const [stored] = await table.query().toArray();
+        expect(stored.value).toEqual(int(min));
+        expect([...stored.fixed]).toEqual([int(min), int(max)]);
+        expect([...stored.list]).toEqual([int(min), int(max)]);
+        const structs = [...stored.structs];
+        expect(structs.map((item) => item.n)).toEqual([
+          int(max),
+          int(min),
+          int(7n),
+        ]);
+        expect(structs.map((item) => item.label)).toEqual(["a", "b", null]);
+        expect([...stored.map].map(([, value]) => value)).toEqual([int(max)]);
+
+        // Typed arrays whose first item fits and the second does not.
+        const fraction = new Float64Array([1, 1.5]);
+        const nan = new Float64Array([1, Number.NaN]);
+        const tooLarge =
+          bitWidth < 64
+            ? new Float64Array([1, Number(max) + 1])
+            : min < 0n
+              ? new BigUint64Array([1n, max + 1n])
+              : new BigInt64Array([1n, -1n]);
+        const bad: [string, Record<string, unknown>][] = [
+          ["not an integer", { value: 1.5 }],
+          ["not an integer", { value: Number.NaN }],
+          ["not an integer", { value: "abc" }],
+          ["not an integer", { value: "" }],
+          ["not an integer", { value: "  " }],
+          ["not an integer", { fixed: fraction }],
+          ["not an integer", { fixed: nan }],
+          ["out of range", { fixed: tooLarge }],
+          ["not an integer", { list: fraction }],
+          ["not an integer", { list: nan }],
+          ["out of range", { list: tooLarge }],
+          ["out of range", { value: max + 1n }],
+          ["out of range", { value: min - 1n }],
+          ["out of range", { value: Number(max) * 2 }],
+          ["not an integer", { fixed: [1, 2.5] }],
+          ["out of range", { fixed: [1, max + 1n] }],
+          ["not an integer", { structs: [{ n: 0.5 }] }],
+          ["not an integer", { structs: [new Map([["n", 0.5]])] }],
+          ["out of range", { structs: [[min - 1n, "x"]] }],
+          ["not an integer", { map: new Map([["a", "1.5"]]) }],
+        ];
+        for (const [message, fields] of bad) {
+          const row = { id: 2, ...fields };
+          await expect(table.add([row])).rejects.toThrow(message);
+          await expect(table.add([row])).rejects.toThrow(String(type));
+          expect(() => makeArrowTable([row], { schema })).toThrow(message);
+          await expect(
+            db.createTable(`bad_${name}`, [row], { schema }),
+          ).rejects.toThrow(message);
+        }
+        expect(await table.countRows()).toBe(1);
+      },
+    );
+
+    it("rejects integers a dictionary column cannot hold", async () => {
+      const schema = new arrow.Schema([
+        new arrow.Field(
+          "code",
+          new arrow.Dictionary(new arrow.Int8(), new arrow.Int32()),
+          true,
+        ),
+      ]);
+      const table = makeArrowTable([{ code: 5 }, { code: -128 }, { code: 5 }], {
+        schema,
+      });
+      expect([...(table.getChild("code") ?? [])]).toEqual([5, -128, 5]);
+      for (const code of [300, 1.5, ""]) {
+        expect(() => makeArrowTable([{ code }], { schema })).toThrow("Int8");
+      }
+    });
+
+    it("keeps distinct nested dictionary values apart", async () => {
+      const entries = new arrow.Struct([
+        new arrow.Field("key", new arrow.Utf8(), false),
+        new arrow.Field("value", new arrow.Int8(), true),
+      ]);
+      const map = new arrow.Map_(
+        new arrow.Field("entries", entries, false),
+        false,
+      );
+      const item = new arrow.Dictionary(map, new arrow.Int32());
+      const schema = new arrow.Schema([
+        new arrow.Field(
+          "items",
+          new arrow.List(new arrow.Field("item", item, true)),
+          true,
+        ),
+      ]);
+      const table = makeArrowTable(
+        [{ items: [{ a: 1 }, new Map([["a", 2]])] }],
+        { schema },
+      );
+      const values = table.getChild("items")?.get(0);
+      expect([values?.get(0)?.a, values?.get(1)?.a]).toEqual([1, 2]);
+      // Nested values are still checked.
+      expect(() =>
+        makeArrowTable([{ items: [{ a: 300 }] }], { schema }),
+      ).toThrow("Int8");
+    });
+
     it("keeps all properties of structs whose integers are converted", async () => {
       const struct = new arrow.Struct([
         new arrow.Field("n", new arrow.Int64(), true),
