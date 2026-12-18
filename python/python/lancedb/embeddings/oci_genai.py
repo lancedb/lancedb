@@ -287,7 +287,16 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
             _ = self._client
         failed = threading.Event()
 
+        fixed_expected_dims = (
+            self.output_dimensions
+            if self.output_dimensions is not None
+            else self.__dict__.get("_resolved_ndims")
+        )
+        sequential = min(self.max_concurrency, len(bounds)) <= 1
+        sequential_expected_dims = fixed_expected_dims
+
         def embed_slice(start: int, stop: int) -> list:
+            nonlocal sequential_expected_dims
             batch = valid[start:stop]
             embeddings = self._embed_batch(
                 [text for _, text in batch],
@@ -299,20 +308,27 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
                 raise ValueError(
                     f"OCI returned {len(embeddings)} embeddings for {len(batch)} inputs"
                 )
-            return list(embeddings)
+            validated = list(embeddings)
+            slice_expected_dims = (
+                sequential_expected_dims if sequential else fixed_expected_dims
+            )
+            for (idx, _), embedding in zip(batch, validated):
+                dims = self._validate_embedding(embedding, idx, slice_expected_dims)
+                if slice_expected_dims is None:
+                    slice_expected_dims = dims
+                    if sequential:
+                        sequential_expected_dims = dims
+            return validated
 
         all_embeddings = self._run_slices(bounds, embed_slice, failed)
-        # Validate dimensions in input order after workers finish so the inferred
-        # `_resolved_ndims` does not depend on thread completion order.
-        expected_dims = (
-            self.output_dimensions
-            if self.output_dimensions is not None
-            else self.__dict__.get("_resolved_ndims")
-        )
+        # Check cross-slice dimensions in input order after concurrent workers finish
+        # so the inferred `_resolved_ndims` does not depend on thread completion order.
+        expected_dims = sequential_expected_dims if sequential else fixed_expected_dims
         for (idx, _), embedding in zip(valid, all_embeddings):
-            dims = self._validate_embedding(embedding, idx, expected_dims)
-            if expected_dims is None:
-                expected_dims = dims
+            if fixed_expected_dims is None and not sequential:
+                dims = self._validate_embedding(embedding, idx, expected_dims)
+                if expected_dims is None:
+                    expected_dims = dims
             results[idx] = embedding
         if (
             self.output_dimensions is None

@@ -122,9 +122,9 @@ def transform_input(input_data: Union[str, bytes, Path, "PIL.Image.Image"]):
     return {"content": [content]}
 
 
-def sanitize_multimodal_input(inputs: Union[TEXT, IMAGES]) -> List[Any]:
+def _normalize_multimodal_inputs(inputs: Union[TEXT, IMAGES]) -> List[Any]:
     """
-    Sanitize the input to the embedding function.
+    Normalize and validate multimodal input types without reading files.
     """
     PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
     if isinstance(inputs, (str, bytes, Path, PIL_Image.Image)):
@@ -147,60 +147,85 @@ def sanitize_multimodal_input(inputs: Union[TEXT, IMAGES]) -> List[Any]:
     if not all(isinstance(x, (str, bytes, Path, PIL_Image.Image)) for x in inputs):
         raise ValueError("Each input should be either str, bytes, Path or Image.")
 
-    return [transform_input(i) for i in inputs]
+    return inputs
 
 
-def _estimate_multimodal_tokens(multimodal_input: dict) -> int:
+def sanitize_multimodal_input(inputs: Union[TEXT, IMAGES]) -> List[Any]:
     """
-    Upper estimate of the tokens one input of a multimodal request costs.
+    Sanitize the input to the embedding function.
+    """
+    return [transform_input(i) for i in _normalize_multimodal_inputs(inputs)]
+
+
+def _estimate_raw_multimodal_tokens(input_data: Any) -> int:
+    """
+    Upper estimate of the tokens one raw multimodal input costs without encoding.
     """
     PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
-    tokens = 0
-    for segment in multimodal_input["content"]:
-        if segment["type"] == "text":
+    if isinstance(input_data, str):
+        if is_valid_url(input_data):
+            if is_video_url(input_data):
+                tokens = MULTIMODAL_INPUT_TOKEN_LIMIT
+            else:
+                # The size is unknown without downloading the image
+                tokens = MAX_IMAGE_PIXELS // PIXELS_PER_TOKEN
+        else:
             # Counting characters errs on the high side
-            tokens += len(segment["text"])
-        elif segment["type"] == "image_base64":
-            data = base64.b64decode(segment["image_base64"].split(",", 1)[1])
-            with (
-                BytesIO(data) as stream,
-                PIL_Image.open(stream) as image,
-                closing(image),
-            ):
+            tokens = len(input_data)
+    elif isinstance(input_data, PIL_Image.Image):
+        pixels = min(
+            max(input_data.width * input_data.height, MIN_IMAGE_PIXELS),
+            MAX_IMAGE_PIXELS,
+        )
+        tokens = pixels // PIXELS_PER_TOKEN
+    elif isinstance(input_data, bytes):
+        with (
+            BytesIO(input_data) as stream,
+            PIL_Image.open(stream) as image,
+            closing(image),
+        ):
+            pixels = image.width * image.height
+        pixels = min(max(pixels, MIN_IMAGE_PIXELS), MAX_IMAGE_PIXELS)
+        tokens = pixels // PIXELS_PER_TOKEN
+    elif isinstance(input_data, Path):
+        if is_video_path(input_data):
+            # Videos: assume the most one input can cost without reading bytes.
+            tokens = MULTIMODAL_INPUT_TOKEN_LIMIT
+        else:
+            with PIL_Image.open(input_data) as image, closing(image):
                 pixels = image.width * image.height
             pixels = min(max(pixels, MIN_IMAGE_PIXELS), MAX_IMAGE_PIXELS)
-            tokens += pixels // PIXELS_PER_TOKEN
-        elif segment["type"] == "image_url":
-            # The size is unknown without downloading the image
-            tokens += MAX_IMAGE_PIXELS // PIXELS_PER_TOKEN
-        else:
-            # Videos: assume the most one input can cost
-            tokens += MULTIMODAL_INPUT_TOKEN_LIMIT
+            tokens = pixels // PIXELS_PER_TOKEN
+    else:
+        raise ValueError("Each input should be either str, bytes, Path or Image.")
     # Longer inputs are truncated by the API
     return min(tokens, MULTIMODAL_INPUT_TOKEN_LIMIT)
 
 
-def _build_multimodal_batches(
-    inputs: List[dict], max_batch_size: Optional[int] = None
-) -> Generator[List[dict], None, None]:
+def _build_multimodal_batch_bounds(
+    inputs: List[Any], max_batch_size: Optional[int] = None
+) -> list[tuple[int, int]]:
     """
-    Split inputs, in order, into batches within the limits of one request.
+    Plan slice bounds, in order, for raw multimodal inputs within request limits.
     """
     limit = BATCH_SIZE if max_batch_size is None else min(max_batch_size, BATCH_SIZE)
-    batch: List[dict] = []
+    if limit <= 1:
+        return [(i, i + 1) for i in range(len(inputs))]
+    bounds: list[tuple[int, int]] = []
+    start = 0
     batch_tokens = 0
-    for multimodal_input in inputs:
-        tokens = _estimate_multimodal_tokens(multimodal_input)
-        if batch and (
-            len(batch) >= limit or batch_tokens + tokens > MULTIMODAL_TOKEN_LIMIT
+    for idx, item in enumerate(inputs):
+        tokens = _estimate_raw_multimodal_tokens(item)
+        if idx > start and (
+            idx - start >= limit or batch_tokens + tokens > MULTIMODAL_TOKEN_LIMIT
         ):
-            yield batch
-            batch = []
+            bounds.append((start, idx))
+            start = idx
             batch_tokens = 0
-        batch.append(multimodal_input)
         batch_tokens += tokens
-    if batch:
-        yield batch
+    if start < len(inputs):
+        bounds.append((start, len(inputs)))
+    return bounds
 
 
 def sanitize_text_input(inputs: TEXT) -> List[str]:
@@ -454,21 +479,21 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
     ) -> List[np.array]:
         client = VoyageAIEmbeddingFunction._get_client()
 
-        # For multimodal models, check if inputs contain images
+        # For multimodal models, check if inputs contain media or URLs
         if self._is_multimodal_model(self.name):
-            sanitized = sanitize_multimodal_input(inputs)
-            has_images = any(
-                inp["content"][0].get("type") != "text" for inp in sanitized
+            raw_inputs = _normalize_multimodal_inputs(inputs)
+            has_media = any(
+                not isinstance(item, str) or is_valid_url(item) for item in raw_inputs
             )
-            if has_images:
-                # Images can't be tokenized like text, so batch them on an
-                # estimate of their token cost
+            if has_media:
+                # Media can't be tokenized like text, so plan bounds without
+                # reading or encoding files upfront and transform per slice.
                 multimodal_kwargs = self._get_multimodal_kwargs(**kwargs)
                 max_batch_size = min(self.batch_size or BATCH_SIZE, BATCH_SIZE)
-                batches = list(
-                    _build_multimodal_batches(sanitized, max_batch_size=max_batch_size)
+                bounds = _build_multimodal_batch_bounds(
+                    raw_inputs, max_batch_size=max_batch_size
                 )
-                if not batches:
+                if not bounds:
                     return []
                 failed = threading.Event()
                 request = client.multimodal_embed
@@ -478,7 +503,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
                     )
 
                 def embed_slice(start: int, stop: int) -> list:
-                    batch = batches[start]
+                    batch = [transform_input(item) for item in raw_inputs[start:stop]]
                     result = request(
                         inputs=batch,
                         model=self.name,
@@ -488,10 +513,8 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
                     self._check_batch_size(batch, result.embeddings)
                     return list(result.embeddings)
 
-                bounds = [(i, i + 1) for i in range(len(batches))]
                 return self._run_slices(bounds, embed_slice, failed)
-            # Extract texts for batching
-            inputs = [inp["content"][0]["text"] for inp in sanitized]
+            inputs = raw_inputs
         else:
             inputs = sanitize_text_input(inputs)
 

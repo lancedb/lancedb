@@ -1045,3 +1045,127 @@ def test_oci_genai_concurrent_validates_ndims_in_input_order(monkeypatch):
     with pytest.raises(ValueError, match=r"index 1 with 3 dimensions, expected 2"):
         func.compute_source_embeddings_with_retry(["t0", "t1"])
     assert "_resolved_ndims" not in func.__dict__
+
+
+def test_voyageai_multimodal_encodes_video_paths_lazily_per_slice(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("PIL.Image")
+    from lancedb.embeddings import voyageai
+
+    events = []
+    orig_transform = voyageai.transform_input
+
+    def recording_transform(item):
+        events.append(("encode", item.name))
+        return orig_transform(item)
+
+    def multimodal_embed(*, inputs, model, input_type, **kwargs):
+        events.append(("embed", len(inputs)))
+        return SimpleNamespace(embeddings=[[float(i)] for i in range(len(inputs))])
+
+    monkeypatch.setattr(voyageai, "transform_input", recording_transform)
+    client = SimpleNamespace(multimodal_embed=multimodal_embed)
+    monkeypatch.setattr(voyageai.VoyageAIEmbeddingFunction, "client", client)
+
+    # Subcase 1: batch_size=1 encodes one video at a time before each request.
+    v0 = tmp_path / "v0.mp4"
+    v1 = tmp_path / "v1.mp4"
+    v0.write_bytes(b"video-0")
+    v1.write_bytes(b"video-1")
+    func1 = (
+        get_registry()
+        .get("voyageai")
+        .create(
+            name="voyage-multimodal-3",
+            batch_size=1,
+            max_concurrency=1,
+            max_retries=1,
+        )
+    )
+    res1 = func1.compute_source_embeddings_with_retry([v0, v1])
+    assert len(res1) == 2
+    assert events == [
+        ("encode", "v0.mp4"),
+        ("embed", 1),
+        ("encode", "v1.mp4"),
+        ("embed", 1),
+    ]
+
+    # Subcase 2: batch_size=None splits by the 320k video token estimate (10 + 2)
+    # and does not encode batch 1 until batch 0 is embedded.
+    events.clear()
+    videos = []
+    for i in range(12):
+        path = tmp_path / f"b{i}.mp4"
+        path.write_bytes(f"video-{i}".encode())
+        videos.append(path)
+    func2 = (
+        get_registry()
+        .get("voyageai")
+        .create(
+            name="voyage-multimodal-3",
+            batch_size=None,
+            max_concurrency=1,
+            max_retries=1,
+        )
+    )
+    res2 = func2.compute_source_embeddings_with_retry(videos)
+    assert len(res2) == 12
+    assert events == [
+        *[("encode", f"b{i}.mp4") for i in range(10)],
+        ("embed", 10),
+        ("encode", "b10.mp4"),
+        ("encode", "b11.mp4"),
+        ("embed", 2),
+    ]
+
+
+def test_oci_genai_invalid_embedding_stops_subsequent_slices_sequential(monkeypatch):
+    calls = []
+
+    def handle_batch(labels):
+        calls.append(list(labels))
+        if labels[0] == "t0":
+            return [[float("nan"), 1.0]]
+        return [[1.0, 2.0]]
+
+    func = _make_fake_provider(
+        "oci-genai",
+        monkeypatch,
+        handle_batch,
+        batch_size=1,
+        max_concurrency=1,
+        max_retries=1,
+    )
+    with pytest.raises(ValueError, match=r"invalid embedding at index 0"):
+        func.compute_source_embeddings_with_retry(["t0", "t1"])
+    assert calls == [["t0"]]
+
+
+def test_oci_genai_invalid_embedding_cancels_concurrent_503_retries(monkeypatch):
+    monkeypatch.setattr(utils.time, "sleep", lambda _: time.sleep(0.2))
+    started = threading.Event()
+    attempts = []
+    lock = threading.Lock()
+
+    def handle_batch(labels):
+        if labels[0] == "t0":
+            assert started.wait(5)
+            return [[float("nan"), 1.0]]
+        with lock:
+            attempts.append(labels[0])
+        started.set()
+        raise StatusError(503)
+
+    func = _make_fake_provider(
+        "oci-genai",
+        monkeypatch,
+        handle_batch,
+        batch_size=1,
+        max_concurrency=2,
+        max_retries=5,
+    )
+    with pytest.raises(ValueError, match=r"invalid embedding at index 0"):
+        func.compute_source_embeddings_with_retry(["t0", "t1"])
+    assert len(attempts) == 1
