@@ -51,6 +51,7 @@ import {
   installLanceErrorTranslation,
   originalNative,
 } from "./errors";
+import { Expr } from "./expr";
 import {
   type FunctionErrorRowsOptions,
   type FunctionFailedRow,
@@ -327,14 +328,15 @@ export interface UpdateOptions {
   /**
    * A filter that limits the scope of the update.
    *
-   * This should be an SQL filter expression.
+   * This can be an SQL filter expression or an expression built with `col`,
+   * which preserves case-sensitive column names.
    *
    * Only rows that satisfy the expression will be updated.
    *
-   * For example, this could be 'my_col == 0' to replace all instances
-   * of 0 in a column with some other default value.
+   * For example, this could be 'my_col == 0' or `col("myCol").eq(0)` to
+   * replace all instances of 0 in a column with some other default value.
    */
-  where: string;
+  where: string | Expr;
 }
 
 /** Settings for data-cache prewarm submissions and metadata previews. */
@@ -732,14 +734,29 @@ export abstract class Table {
     options?: Partial<UpdateOptions>,
   ): Promise<UpdateResult>;
 
-  /** Count the total number of rows in the dataset. */
-  abstract countRows(filter?: string): Promise<number>;
+  /**
+   * Count the rows in the dataset.
+   *
+   * @param filter An optional SQL filter or an expression built with `col`.
+   * Only rows that satisfy it are counted.
+   * @example
+   * ```ts
+   * await table.countRows(col("firstName").eq("Alice"));
+   * ```
+   */
+  abstract countRows(filter?: string | Expr): Promise<number>;
   /**
    * Delete the rows that satisfy the predicate.
+   *
+   * @param predicate An SQL filter or an expression built with `col`.
    * @returns {Promise<DeleteResult>} A promise that resolves to an object
    * containing the new version number of the table
+   * @example
+   * ```ts
+   * await table.delete(col("firstName").eq("Alice"));
+   * ```
    */
-  abstract delete(predicate: string): Promise<DeleteResult>;
+  abstract delete(predicate: string | Expr): Promise<DeleteResult>;
   /**
    * Create an index to speed up queries.
    *
@@ -2054,6 +2071,12 @@ export abstract class Table {
   >;
 }
 
+function predicateToSql<T extends string | undefined>(
+  predicate: T | Expr,
+): T | string {
+  return predicate instanceof Expr ? predicate.toSql() : predicate;
+}
+
 export class LocalTable extends Table {
   private readonly inner: _NativeTable;
 
@@ -2209,15 +2232,15 @@ export class LocalTable extends Table {
         columns = Object.entries(optsOrUpdates as Record<string, string>);
         predicate = options?.where;
     }
-    return await this.inner.update(predicate, columns);
+    return await this.inner.update(predicateToSql(predicate), columns);
   }
 
-  async countRows(filter?: string): Promise<number> {
-    return await this.inner.countRows(filter);
+  async countRows(filter?: string | Expr): Promise<number> {
+    return await this.inner.countRows(predicateToSql(filter));
   }
 
-  async delete(predicate: string): Promise<DeleteResult> {
-    return await this.inner.delete(predicate);
+  async delete(predicate: string | Expr): Promise<DeleteResult> {
+    return await this.inner.delete(predicateToSql(predicate));
   }
 
   async createIndex(column: string, options?: Partial<IndexOptions>) {

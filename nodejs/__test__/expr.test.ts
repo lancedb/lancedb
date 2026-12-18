@@ -272,6 +272,150 @@ describe("expr", () => {
     });
   });
 
+  describe("table predicates", () => {
+    let db: Awaited<ReturnType<typeof connect>>;
+    let tmpDir: tmp.DirResult;
+    const rows = [
+      { id: 1, firstName: "Alice", score: 10 },
+      { id: 2, firstName: "Bob", score: 20 },
+      { id: 3, firstName: "Bob", score: 30 },
+      { id: 4, firstName: "Dana", score: 40 },
+    ];
+
+    beforeEach(async () => {
+      tmpDir = tmp.dirSync({ unsafeCleanup: true });
+      db = await connect(tmpDir.name);
+    });
+
+    afterEach(() => {
+      db.close();
+      tmpDir.removeCallback();
+    });
+
+    it("counts rows matching an Expr like the SQL string", async () => {
+      const table = await db.createTable("t", rows);
+      const expr = col("firstName").eq(lit("Bob")).and(col("score").gt(25));
+      await expect(table.countRows(expr)).resolves.toBe(1);
+      await expect(
+        table.countRows("`firstName` = 'Bob' AND score > 25"),
+      ).resolves.toBe(1);
+      await expect(table.countRows(col("firstName").eq("Bob"))).resolves.toBe(
+        2,
+      );
+    });
+
+    it("deletes rows matching an Expr", async () => {
+      const table = await db.createTable("t", rows);
+      const result = await table.delete(
+        col("firstName")
+          .eq(lit("Bob"))
+          .or(col("id").eq(lit(1))),
+      );
+      expect(result.numDeletedRows).toBe(3);
+      const left = await table.query().toArray();
+      expect(left.map((r) => r.id)).toEqual([4]);
+    });
+
+    it("updates rows matching an Expr in every update form", async () => {
+      const table = await db.createTable("t", rows);
+      const bob = col("firstName").eq(lit("Bob"));
+      const res = await table.update({ where: bob, values: { score: 0 } });
+      expect(res.rowsUpdated).toBe(2);
+      await table.update({
+        where: col("id").eq(lit(1)),
+        valuesSql: { score: "score + 1" },
+      });
+      await table.update(
+        { score: "100" },
+        { where: col("firstName").eq("Dana") },
+      );
+      const scores = (await table.query().toArray())
+        .sort((a, b) => a.id - b.id)
+        .map((r) => r.score);
+      expect(scores).toEqual([11, 0, 0, 100]);
+    });
+
+    it("sends an Expr to Enterprise as its SQL predicate", async () => {
+      const requests: [string, unknown][] = [];
+      const server = http.createServer((req, res) => {
+        const path = req.url ?? "";
+        if (path.endsWith("/describe/")) {
+          res.writeHead(200, { "Content-Type": "application/json" }).end(
+            JSON.stringify({
+              name: "people",
+              version: 1,
+              schema: {
+                fields: [
+                  { name: "id", type: { type: "int64" }, nullable: false },
+                  {
+                    name: "firstName",
+                    type: { type: "string" },
+                    nullable: false,
+                  },
+                ],
+              },
+            }),
+          );
+          return;
+        }
+        const op = ["count_rows", "delete", "update"].find((name) =>
+          path.endsWith(`/${name}/`),
+        );
+        if (op === undefined) {
+          res.writeHead(404).end();
+          return;
+        }
+        let body = "";
+        req.on("data", (chunk) => {
+          body += chunk;
+        });
+        req.on("end", () => {
+          const { predicate } = JSON.parse(body);
+          requests.push([op, predicate]);
+          const reply =
+            op === "count_rows"
+              ? "1"
+              : op === "delete"
+                ? '{"num_deleted_rows":1,"version":2}'
+                : '{"rows_updated":1,"version":2}';
+          res.writeHead(200, { "Content-Type": "application/json" }).end(reply);
+        });
+      });
+
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      const address = server.address() as AddressInfo;
+      const expr = col("firstName").eq(lit("Bob")).and(col("id").gt(1));
+      const sql = "((`firstName` = 'Bob') AND (id > 1))";
+
+      try {
+        const remote = await connect("db://dev", {
+          apiKey: "fake",
+          hostOverride: `http://127.0.0.1:${address.port}`,
+        });
+        try {
+          const table = await remote.openTable("people");
+          for (const where of [expr, sql]) {
+            await table.countRows(where);
+            await table.delete(where);
+            await table.update({ where, values: { id: 5 } });
+          }
+        } finally {
+          remote.close();
+        }
+      } finally {
+        await new Promise<void>((resolve) => {
+          server.closeAllConnections();
+          server.close(() => resolve());
+        });
+      }
+
+      const sent = ["count_rows", "delete", "update"].map((op) => [op, sql]);
+      expect(requests).toEqual([...sent, ...sent]);
+    });
+  });
+
   describe("select", () => {
     let db: Awaited<ReturnType<typeof connect>>;
     let table: Table;
