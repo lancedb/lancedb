@@ -1587,6 +1587,67 @@ impl<S: HttpSend> RemoteTable<S> {
         )
     }
 
+    async fn check_bases_response(
+        &self,
+        request_id: &str,
+        response: reqwest::Response,
+        operation: &str,
+    ) -> Result<reqwest::Response> {
+        if matches!(
+            response.status(),
+            StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+        ) {
+            return Err(Error::NotSupported {
+                message: format!("{operation} is not supported by this server version"),
+            });
+        }
+        match self.client.check_response(request_id, response).await {
+            Err(Error::Http {
+                status_code: Some(StatusCode::NOT_FOUND),
+                ref source,
+                ..
+            }) if source
+                .downcast_ref::<HttpErrorSource>()
+                .is_some_and(|source| {
+                    // Enterprise distinguishes an unsupported route (ErrorCode::Unsupported)
+                    // from a missing table (ErrorCode::TableNotFound). Older servers and
+                    // proxies can also send a bare 404 without a namespace error code.
+                    source.namespace_error_code().is_none_or(|code| {
+                        code == u64::from(lance_namespace::error::ErrorCode::Unsupported.as_u32())
+                    })
+                }) =>
+            {
+                Err(Error::NotSupported {
+                    message: format!("{operation} is not supported by this server version"),
+                })
+            }
+            Err(
+                err @ Error::Http {
+                    status_code: Some(StatusCode::NOT_FOUND),
+                    ..
+                },
+            ) => {
+                self.invalidate_schema_cache();
+                Err(Error::TableNotFound {
+                    name: self.name.clone(),
+                    source: Box::new(err),
+                })
+            }
+            Err(err) => {
+                if let Error::Http {
+                    status_code: Some(status),
+                    ..
+                } = &err
+                    && Self::should_invalidate_cache_for_status(*status)
+                {
+                    self.invalidate_schema_cache();
+                }
+                Err(err)
+            }
+            Ok(response) => Ok(response),
+        }
+    }
+
     async fn check_table_response(
         &self,
         request_id: &str,
@@ -4549,23 +4610,9 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let (request_id, response) = self
             .send_with_freshness(request, false, freshness_request)
             .await?;
-        if response.status() == StatusCode::METHOD_NOT_ALLOWED
-            || response.status() == StatusCode::NOT_FOUND
-        {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            if status == StatusCode::METHOD_NOT_ALLOWED || text.trim().is_empty() {
-                return Err(Error::NotSupported {
-                    message: "Registering table bases is not supported by this server version"
-                        .into(),
-                });
-            }
-            return Err(Error::TableNotFound {
-                name: self.name.clone(),
-                source: text.into(),
-            });
-        }
-        let response = self.check_table_response(&request_id, response).await?;
+        let response = self
+            .check_bases_response(&request_id, response, "Registering table bases")
+            .await?;
         let text = response.text().await.err_to_http(request_id.clone())?;
 
         #[derive(Deserialize)]
@@ -4604,22 +4651,9 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             .post(&format!("/v1/table/{}/bases/list/", self.identifier))
             .json(&body);
         let (request_id, response) = self.send(request, true).await?;
-        if response.status() == StatusCode::METHOD_NOT_ALLOWED
-            || response.status() == StatusCode::NOT_FOUND
-        {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            if status == StatusCode::METHOD_NOT_ALLOWED || text.trim().is_empty() {
-                return Err(Error::NotSupported {
-                    message: "Listing table bases is not supported by this server version".into(),
-                });
-            }
-            return Err(Error::TableNotFound {
-                name: self.name.clone(),
-                source: text.into(),
-            });
-        }
-        let response = self.check_table_response(&request_id, response).await?;
+        let response = self
+            .check_bases_response(&request_id, response, "Listing table bases")
+            .await?;
         let text = response.text().await.err_to_http(request_id.clone())?;
 
         #[derive(Deserialize)]
@@ -9587,10 +9621,56 @@ mod tests {
 
     #[tokio::test]
     async fn test_remote_bases_old_server_returns_not_supported() {
-        let table = Table::new_with_handler("my_table", |_| {
+        let unsupported_code = lance_namespace::error::ErrorCode::Unsupported.as_u32();
+        let table_not_found_code = lance_namespace::error::ErrorCode::TableNotFound.as_u32();
+
+        // Bare 404 (legacy proxy/server) and JSON 404 with Unsupported error code
+        // both map to Error::NotSupported.
+        for body in [
+            String::new(),
+            serde_json::json!({
+                "code": unsupported_code,
+                "error": "No route for /v1/table/my_table/bases/add/",
+            })
+            .to_string(),
+        ] {
+            let body_for_handler = body.clone();
+            let table = Table::new_with_handler("my_table", move |_| {
+                http::Response::builder()
+                    .status(404)
+                    .body(body_for_handler.clone())
+                    .unwrap()
+            });
+            let err = table
+                .add_bases(vec![crate::BasePath::new(
+                    0,
+                    "s3://bucket/media/".into(),
+                    None,
+                    false,
+                )])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::NotSupported { .. }),
+                "expected NotSupported for body {body:?}, got {err:?}"
+            );
+            let err = table.list_bases().await.unwrap_err();
+            assert!(
+                matches!(err, Error::NotSupported { .. }),
+                "expected NotSupported for body {body:?}, got {err:?}"
+            );
+        }
+
+        // JSON 404 with TableNotFound error code maps to Error::TableNotFound.
+        let missing_table_body = serde_json::json!({
+            "code": table_not_found_code,
+            "error": "Table 'my_table' was not found",
+        })
+        .to_string();
+        let table = Table::new_with_handler("my_table", move |_| {
             http::Response::builder()
                 .status(404)
-                .body(String::new())
+                .body(missing_table_body.clone())
                 .unwrap()
         });
         let err = table
@@ -9602,9 +9682,15 @@ mod tests {
             )])
             .await
             .unwrap_err();
-        assert!(matches!(err, Error::NotSupported { .. }), "got {err:?}");
+        assert!(
+            matches!(err, Error::TableNotFound { .. }),
+            "expected TableNotFound, got {err:?}"
+        );
         let err = table.list_bases().await.unwrap_err();
-        assert!(matches!(err, Error::NotSupported { .. }), "got {err:?}");
+        assert!(
+            matches!(err, Error::TableNotFound { .. }),
+            "expected TableNotFound, got {err:?}"
+        );
     }
 
     #[tokio::test]
