@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import sys
+import types
 from typing import Any, cast
 
 import lancedb
@@ -186,3 +188,26 @@ def test_gte_encodes_single_text_as_one_input(monkeypatch, mlx, as_input):
     inputs = as_input("hello")
     assert embedder.generate_embeddings(inputs) == [[0.0, 0.0]]
     assert encode.call_args.args[0] == ["hello"]
+
+
+def test_each_model_is_loaded_once_across_columns(monkeypatch):
+    loaded = []
+
+    class CountingSentenceTransformer(FakeSentenceTransformer):
+        def __init__(self, name, **kwargs):
+            super().__init__()
+            loaded.append(name)
+
+    fake_module = types.ModuleType("sentence_transformers")
+    fake_module.SentenceTransformer = CountingSentenceTransformer
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_module)
+
+    registry = get_registry().get("sentence-transformers")
+    first = registry.create(name="org/model-a")
+    second = registry.create(name="org/model-b")
+
+    for _ in range(3):
+        first.generate_embeddings(["hello"])
+        second.generate_embeddings(["hello"])
+
+    assert sorted(loaded) == ["org/model-a", "org/model-b"]

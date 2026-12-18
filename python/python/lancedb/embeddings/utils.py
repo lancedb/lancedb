@@ -202,13 +202,17 @@ class FunctionWrapper:
 
 def weak_lru(maxsize=128):
     """
-    LRU cache that keeps weak references to the objects it caches. Only caches the
-    latest instance of the objects to make sure memory usage is bounded.
+    LRU cache for methods that keeps only a weak reference to the instance.
+
+    Each live instance gets its own cache of up to ``maxsize`` results, so
+    different instances never evict each other's entries. Instances that compare
+    equal share one cache. A cache is dropped when its instance is garbage
+    collected, so memory usage stays bounded.
 
     Parameters
     ----------
     maxsize : int, default 128
-        The maximum number of objects to cache.
+        The maximum number of results to cache for each instance.
 
     Returns
     -------
@@ -231,13 +235,22 @@ def weak_lru(maxsize=128):
     """
 
     def wrapper(func):
-        @functools.lru_cache(maxsize)
-        def _func(_self, *args, **kwargs):
-            return func(_self(), *args, **kwargs)
+        caches = weakref.WeakKeyDictionary()
+        lock = threading.Lock()
 
         @functools.wraps(func)
         def inner(self, *args, **kwargs):
-            return _func(weakref.ref(self), *args, **kwargs)
+            with lock:
+                cache = caches.get(self)
+                if cache is None:
+
+                    @functools.lru_cache(maxsize)
+                    def _func(_self_ref, *a, **kw):
+                        return func(_self_ref(), *a, **kw)
+
+                    caches[self] = _func
+                    cache = _func
+            return cache(weakref.ref(self), *args, **kwargs)
 
         return inner
 
