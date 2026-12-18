@@ -2703,6 +2703,9 @@ impl VectorQuery {
             vec_results.try_collect::<Vec<_>>()
         )?;
 
+        // An empty vector leg still says, through its stream schema, whether it ran
+        // several independent query vectors.
+        let vec_query_index = hybrid::query_index_field_of(&stream_schemas.1);
         // Preserve remote output schemas even when a leg has no batches.
         // The WAL primary-key fallback retains its synthesized score schema.
         let (fts_schema, vec_schema) = if self.parent.as_native().is_none() && pk_fusion.is_none() {
@@ -2710,6 +2713,7 @@ impl VectorQuery {
         } else {
             hybrid::query_schemas(&fts_results, &vec_results)
         };
+        let vec_schema = hybrid::with_query_index_field(vec_schema, vec_query_index);
 
         // concatenate all the batches together
         let mut fts_results = concat_batches(&fts_schema, fts_results.iter())?;
@@ -2727,22 +2731,6 @@ impl VectorQuery {
             .clone()
             .unwrap_or(Arc::new(RRFReranker::default()));
 
-        let original_scores = reranker.restore_original_scores().then(|| {
-            hybrid::OriginalScores::capture(
-                &vec_results,
-                &fts_results,
-                self.request.query_vector.len() > 1,
-            )
-        });
-
-        if matches!(self.request.base.norm, Some(NormalizeMethod::Rank)) {
-            vec_results = hybrid::rank(vec_results, DIST_COL, None)?;
-            fts_results = hybrid::rank(fts_results, SCORE_COL, None)?;
-        }
-
-        vec_results = hybrid::normalize_scores(vec_results, DIST_COL, None)?;
-        fts_results = hybrid::normalize_scores(fts_results, SCORE_COL, None)?;
-
         let fts_query = self
             .request
             .base
@@ -2750,16 +2738,53 @@ impl VectorQuery {
             .as_ref()
             .ok_or(Error::Runtime {
                 message: "there should be an FTS search".to_string(),
-            })?;
+            })?
+            .query
+            .query();
 
-        let mut results = reranker
-            .rerank_hybrid(&fts_query.query.query(), vec_results, fts_results)
-            .await?;
-
-        check_reranker_result(&results)?;
-        if let Some(original_scores) = &original_scores {
-            results = original_scores.restore(results)?;
-        }
+        let num_query_vectors = self.request.query_vector.len();
+        let query_index_field =
+            if num_query_vectors > 1 && hybrid::query_index_field(&fts_results).is_none() {
+                hybrid::query_index_field(&vec_results)
+            } else {
+                None
+            };
+        let mut results = if let Some(field) = query_index_field {
+            // Independent query vectors: fuse each one with the full-text results on
+            // its own, as if it had been run alone. A query vector whose vector
+            // search found nothing still gets the full-text matches. As in a batched
+            // vector search, limit and offset apply to each query vector.
+            let mut pages = Vec::with_capacity(num_query_vectors);
+            for query_index in 0..num_query_vectors {
+                let query_index = i32::try_from(query_index).map_err(|_| Error::InvalidInput {
+                    message: format!("too many query vectors: {num_query_vectors}"),
+                })?;
+                let page = self
+                    .fuse_hybrid_results(
+                        reranker.as_ref(),
+                        &fts_query,
+                        hybrid::rows_of_query(&vec_results, query_index)?,
+                        fts_results.clone(),
+                        false,
+                        limit,
+                        offset,
+                    )
+                    .await?;
+                pages.push(hybrid::with_query_index(page, &field, query_index)?);
+            }
+            hybrid::concat_query_pages(&pages)?
+        } else {
+            self.fuse_hybrid_results(
+                reranker.as_ref(),
+                &fts_query,
+                vec_results,
+                fts_results,
+                num_query_vectors > 1,
+                limit,
+                offset,
+            )
+            .await?
+        };
 
         if self.parent.as_native().is_none() {
             let metadata = results.schema_metadata_mut();
@@ -2769,6 +2794,57 @@ impl VectorQuery {
                 metadata.insert("lancedb:query_version".into(), version);
                 metadata.insert("lancedb:query_snapshot".into(), identity);
             }
+        }
+
+        // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
+        match &pk_fusion {
+            None => {
+                if row_id_alias.is_some() || !self.request.base.requests_row_id() {
+                    results = results.drop_column(ROW_ID)?;
+                }
+            }
+            Some(pk_fusion) => results = pk_fusion.strip(results)?,
+        }
+        if let Some(alias) = row_id_alias {
+            results = rename_batch_column(results, &alias, ROW_ID)?;
+        }
+
+        Ok(single_batch_stream(results, max_batch_length))
+    }
+
+    /// Normalize and rerank the results of one hybrid search, then return the
+    /// requested page. `batched` says whether `vec_results` holds the rows of
+    /// several query vectors, keyed by `query_index`.
+    #[allow(clippy::too_many_arguments)]
+    async fn fuse_hybrid_results(
+        &self,
+        reranker: &dyn Reranker,
+        fts_query: &str,
+        mut vec_results: RecordBatch,
+        mut fts_results: RecordBatch,
+        batched: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<RecordBatch> {
+        let original_scores = reranker
+            .restore_original_scores()
+            .then(|| hybrid::OriginalScores::capture(&vec_results, &fts_results, batched));
+
+        if matches!(self.request.base.norm, Some(NormalizeMethod::Rank)) {
+            vec_results = hybrid::rank(vec_results, DIST_COL, None)?;
+            fts_results = hybrid::rank(fts_results, SCORE_COL, None)?;
+        }
+
+        vec_results = hybrid::normalize_scores(vec_results, DIST_COL, None)?;
+        fts_results = hybrid::normalize_scores(fts_results, SCORE_COL, None)?;
+
+        let mut results = reranker
+            .rerank_hybrid(fts_query, vec_results, fts_results)
+            .await?;
+
+        check_reranker_result(&results)?;
+        if let Some(original_scores) = &original_scores {
+            results = original_scores.restore(results)?;
         }
 
         let start = if limit == 0 {
@@ -2793,21 +2869,7 @@ impl VectorQuery {
                 )?;
             }
         }
-
-        // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
-        match &pk_fusion {
-            None => {
-                if row_id_alias.is_some() || !self.request.base.requests_row_id() {
-                    results = results.drop_column(ROW_ID)?;
-                }
-            }
-            Some(pk_fusion) => results = pk_fusion.strip(results)?,
-        }
-        if let Some(alias) = row_id_alias {
-            results = rename_batch_column(results, &alias, ROW_ID)?;
-        }
-
-        Ok(single_batch_stream(results, max_batch_length))
+        Ok(results)
     }
 
     async fn hybrid_output_schema(&self, options: QueryExecutionOptions) -> Result<SchemaRef> {
@@ -2898,10 +2960,25 @@ impl VectorQuery {
                 message: "there should be an FTS search".to_string(),
             })?;
 
+        // A batched hybrid search fuses each query vector on its own and puts
+        // `query_index` back first; see `run_hybrid`.
+        let query_index_field = if self.request.query_vector.len() > 1
+            && hybrid::query_index_field(&fts_results).is_none()
+        {
+            hybrid::query_index_field(&vec_results)
+        } else {
+            None
+        };
+        if query_index_field.is_some() {
+            vec_results = hybrid::rows_of_query(&vec_results, 0)?;
+        }
         let mut results = reranker
             .rerank_hybrid(&fts.query.query(), vec_results, fts_results)
             .await?;
         check_reranker_result(&results)?;
+        if let Some(field) = &query_index_field {
+            results = hybrid::with_query_index(results, field, 0)?;
+        }
 
         if self.parent.as_native().is_none() {
             let snapshot = |schema: &SchemaRef| {
@@ -6725,6 +6802,131 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(by_id_and_query(results), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_search_fuses_each_query_vector() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let dims = 2;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("text", DataType::Utf8, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    dims,
+                ),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2])),
+                Arc::new(StringArray::from(vec![
+                    "red apple",
+                    "green apple",
+                    "banana",
+                ])),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        vec![
+                            Some(vec![Some(0.0), Some(0.0)]),
+                            Some(vec![Some(10.0), Some(10.0)]),
+                            Some(vec![Some(10.0), Some(10.1)]),
+                        ],
+                        dims,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        // The ids each query vector gets, in result order.
+        let ids_per_query = |batches: Vec<RecordBatch>| {
+            let mut ids: HashMap<i32, Vec<i32>> = HashMap::new();
+            for batch in batches {
+                let query_indices = batch["query_index"].as_primitive::<Int32Type>();
+                let batch_ids = batch["id"].as_primitive::<Int32Type>();
+                for i in 0..batch.num_rows() {
+                    ids.entry(query_indices.value(i))
+                        .or_default()
+                        .push(batch_ids.value(i));
+                }
+            }
+            ids
+        };
+        let hybrid = |first: [f32; 2], second: [f32; 2]| {
+            table
+                .query()
+                .nearest_to(&first)
+                .unwrap()
+                .add_query_vector(&second)
+                .unwrap()
+                .full_text_search(FullTextSearchQuery::new("apple".to_string()))
+        };
+
+        // Each query vector is fused with the text matches on its own.
+        let results = hybrid([0.0, 0.0], [10.0, 10.0])
+            .limit(10)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let ids = ids_per_query(results);
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[&0][0], 0);
+        assert_eq!(ids[&1][0], 1);
+        for query_ids in ids.values() {
+            let mut query_ids = query_ids.clone();
+            query_ids.sort();
+            assert_eq!(query_ids, vec![0, 1, 2]);
+        }
+
+        // As in a batched vector search, the limit applies to each query vector.
+        let query = hybrid([0.0, 0.0], [10.0, 10.0]).limit(2);
+        let planned = query.output_schema().await.unwrap();
+        let results = query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(planned.fields(), results[0].schema().fields());
+        let ids = ids_per_query(results);
+        assert_eq!(ids[&0].len(), 2);
+        assert_eq!(ids[&1].len(), 2);
+
+        // A query vector whose vector search finds nothing keeps the text matches.
+        for (first, second) in [
+            ([0.0, 0.0], [100.0, 100.0]),
+            ([100.0, 100.0], [200.0, 200.0]),
+        ] {
+            let results = hybrid(first, second)
+                .distance_range(None, Some(1.0))
+                .limit(10)
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let mut ids = ids_per_query(results);
+            for query_ids in ids.values_mut() {
+                query_ids.sort();
+            }
+            assert_eq!(ids, HashMap::from([(0, vec![0, 1]), (1, vec![0, 1])]));
         }
     }
 

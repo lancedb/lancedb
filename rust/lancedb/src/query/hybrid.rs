@@ -2,15 +2,16 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 use arrow::compute::{
+    concat_batches, filter_record_batch,
     kernels::numeric::{div, sub},
     max, min,
 };
 use arrow_array::{
-    Array, Float32Array, Int32Array, RecordBatch,
+    Array, BooleanArray, Float32Array, Int32Array, RecordBatch,
     cast::{AsArray, downcast_array},
     types::{Float32Type, Int32Type, UInt64Type},
 };
-use arrow_schema::{DataType, Field, Schema, SortOptions};
+use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef, SortOptions};
 use lance::dataset::ROW_ID;
 use lance_index::{scalar::inverted::SCORE_COL, vector::DIST_COL};
 use std::collections::HashMap;
@@ -130,6 +131,103 @@ fn scores_by_key(
             .or_insert(score);
     }
     values
+}
+
+/// The `query_index` field of results that hold the rows of several independent
+/// query vectors, if `results` has one.
+pub fn query_index_field(results: &RecordBatch) -> Option<FieldRef> {
+    query_index_field_of(&results.schema())
+}
+
+/// The `query_index` field of `schema`, if it has one.
+pub fn query_index_field_of(schema: &Schema) -> Option<FieldRef> {
+    schema
+        .field_with_name(QUERY_INDEX)
+        .ok()
+        .filter(|field| field.data_type() == &DataType::Int32)
+        .map(|field| Arc::new(field.clone()))
+}
+
+/// Prepend `query_index` to `schema` when it lacks it. A vector search that returns
+/// no batches has its schema rebuilt from the other leg, which loses the column.
+pub fn with_query_index_field(schema: SchemaRef, query_index: Option<FieldRef>) -> SchemaRef {
+    match query_index {
+        Some(field) if schema.field_with_name(QUERY_INDEX).is_err() => {
+            let fields = std::iter::once(field)
+                .chain(schema.fields().iter().cloned())
+                .collect::<Vec<_>>();
+            Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+        }
+        _ => schema,
+    }
+}
+
+/// The rows of `results` that belong to `query_index`, without the `query_index`
+/// column.
+pub fn rows_of_query(results: &RecordBatch, query_index: i32) -> Result<RecordBatch> {
+    let indices = results
+        .column_by_name(QUERY_INDEX)
+        .and_then(|column| column.as_primitive_opt::<Int32Type>())
+        .ok_or_else(|| Error::Runtime {
+            message: format!("expected an Int32 {QUERY_INDEX} column"),
+        })?;
+    let mask = indices
+        .iter()
+        .map(|value| Some(value == Some(query_index)))
+        .collect::<BooleanArray>();
+    let mut rows = filter_record_batch(results, &mask)?;
+    rows.remove_column(rows.schema().index_of(QUERY_INDEX)?);
+    Ok(rows)
+}
+
+/// Prepend a `query_index` column, holding `query_index` in every row, to `results`.
+pub fn with_query_index(
+    results: RecordBatch,
+    field: &FieldRef,
+    query_index: i32,
+) -> Result<RecordBatch> {
+    let schema = results.schema();
+    let fields = std::iter::once(field.clone())
+        .chain(schema.fields().iter().cloned())
+        .collect::<Vec<_>>();
+    let columns =
+        std::iter::once(Arc::new(Int32Array::from(vec![query_index; results.num_rows()])) as _)
+            .chain(results.columns().iter().cloned())
+            .collect::<Vec<_>>();
+    let schema = Schema::new_with_metadata(fields, schema.metadata().clone());
+    Ok(RecordBatch::try_new(Arc::new(schema), columns)?)
+}
+
+/// Concatenate the per-query pages of a batched hybrid search. A column is nullable
+/// in the result if it is nullable on any page, since restoring original scores
+/// makes a column nullable only on the pages where a search missed a row.
+pub fn concat_query_pages(pages: &[RecordBatch]) -> Result<RecordBatch> {
+    let Some(first) = pages.first() else {
+        return Err(Error::Runtime {
+            message: "a batched hybrid search needs at least one query vector".to_string(),
+        });
+    };
+    let first_schema = first.schema();
+    let fields = first_schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            let nullable = pages
+                .iter()
+                .any(|page| page.schema().field(i).is_nullable());
+            Arc::new(field.as_ref().clone().with_nullable(nullable))
+        })
+        .collect::<Vec<_>>();
+    let schema = Arc::new(Schema::new_with_metadata(
+        fields,
+        first_schema.metadata().clone(),
+    ));
+    let pages = pages
+        .iter()
+        .map(|page| RecordBatch::try_new(schema.clone(), page.columns().to_vec()))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(concat_batches(&schema, &pages)?)
 }
 
 /// Converts results's score column to a rank.
