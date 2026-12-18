@@ -1174,13 +1174,41 @@ def test_fixed_size_list_validation():
     class TestModel(pydantic.BaseModel):
         vec: Vector(8)
 
-    with pytest.raises(pydantic.ValidationError):
+    with pytest.raises(
+        pydantic.ValidationError,
+        match="expected vector of dimension 8, got length 9",
+    ) as long_err:
         TestModel(vec=range(9))
+    assert long_err.value.errors()[0]["type"] == "vector_dimension"
 
-    with pytest.raises(pydantic.ValidationError):
+    with pytest.raises(
+        pydantic.ValidationError,
+        match="expected vector of dimension 8, got length 7",
+    ) as short_err:
         TestModel(vec=range(7))
+    assert short_err.value.errors()[0]["type"] == "vector_dimension"
 
     TestModel(vec=range(8))
+
+
+def test_vector_rejects_oversized_iterable_early():
+    """Native max_length must stop unbounded iterables before full materialization."""
+    from pydantic import TypeAdapter
+
+    for factory in (Vector, MultiVector):
+        consumed = [0]
+
+        def values():
+            for _ in range(100_000):
+                consumed[0] += 1
+                yield 1.0
+
+        data = [values()] if factory is MultiVector else values()
+        with pytest.raises(pydantic.ValidationError) as exc_info:
+            TypeAdapter(factory(3)).validate_python(data)
+        assert exc_info.value.errors()[0]["type"] == "vector_dimension"
+        # list_schema max_length rejects after reading dim + 1 items
+        assert consumed[0] <= 5
 
 
 def test_lance_model():
@@ -1319,11 +1347,19 @@ def test_multi_vector():
         [pa.field("vec", pa.list_(pa.list_(pa.float32(), 8)), True)]
     )
 
-    with pytest.raises(pydantic.ValidationError):
+    with pytest.raises(
+        pydantic.ValidationError,
+        match="expected vector of dimension 8, got length 7",
+    ) as short_err:
         TestModel(vec=[[1.0] * 7])
+    assert short_err.value.errors()[0]["type"] == "vector_dimension"
 
-    with pytest.raises(pydantic.ValidationError):
+    with pytest.raises(
+        pydantic.ValidationError,
+        match="expected vector of dimension 8, got length 9",
+    ) as long_err:
         TestModel(vec=[[1.0] * 9])
+    assert long_err.value.errors()[0]["type"] == "vector_dimension"
 
     TestModel(vec=[[1.0] * 8])
     TestModel(vec=[[1.0] * 8, [2.0] * 8])
