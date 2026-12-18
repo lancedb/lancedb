@@ -1432,6 +1432,99 @@ impl Default for QueryRequest {
     }
 }
 
+fn is_row_id_sql_identity(sql: &str) -> bool {
+    let trimmed = sql.trim();
+    trimmed == ROW_ID
+        || trimmed
+            .strip_prefix('`')
+            .and_then(|s| s.strip_suffix('`'))
+            .is_some_and(|s| s == ROW_ID)
+        || trimmed
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .is_some_and(|s| s == ROW_ID)
+}
+
+fn is_row_id_expr_identity(expr: &datafusion_expr::Expr) -> bool {
+    matches!(
+        expr,
+        datafusion_expr::Expr::Column(column)
+            if column.relation.is_none() && column.name == ROW_ID
+    )
+}
+
+fn alias_non_identity_row_id_projection(
+    select: &mut Select,
+    reserved: &[String],
+) -> Option<String> {
+    let has_non_identity_alias = match select {
+        Select::Dynamic(pairs) => pairs
+            .iter()
+            .any(|(name, sql)| name == ROW_ID && !is_row_id_sql_identity(sql)),
+        Select::Expr(pairs) => pairs
+            .iter()
+            .any(|(name, expr)| name == ROW_ID && !is_row_id_expr_identity(expr)),
+        Select::All | Select::Columns(_) => false,
+    };
+    if !has_non_identity_alias {
+        return None;
+    }
+    let existing_names: Vec<&str> = match select {
+        Select::Dynamic(pairs) => pairs.iter().map(|(name, _)| name.as_str()).collect(),
+        Select::Expr(pairs) => pairs.iter().map(|(name, _)| name.as_str()).collect(),
+        Select::All | Select::Columns(_) => unreachable!(),
+    };
+    let mut alias = "__lancedb_hybrid_row_id".to_string();
+    while existing_names.iter().any(|name| *name == alias)
+        || reserved.iter().any(|name| name == &alias)
+    {
+        alias.push('_');
+    }
+    match select {
+        Select::Dynamic(pairs) => {
+            for (name, sql) in pairs.iter_mut() {
+                if name == ROW_ID && !is_row_id_sql_identity(sql) {
+                    *name = alias.clone();
+                }
+            }
+        }
+        Select::Expr(pairs) => {
+            for (name, expr) in pairs.iter_mut() {
+                if name == ROW_ID && !is_row_id_expr_identity(expr) {
+                    *name = alias.clone();
+                }
+            }
+        }
+        Select::All | Select::Columns(_) => unreachable!(),
+    }
+    Some(alias)
+}
+
+fn rename_batch_column(batch: RecordBatch, from: &str, to: &str) -> Result<RecordBatch> {
+    let schema = batch.schema();
+    let fields: Vec<Arc<arrow_schema::Field>> = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            if field.name() == from {
+                Arc::new(field.as_ref().clone().with_name(to))
+            } else {
+                field.clone()
+            }
+        })
+        .collect();
+    let new_schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    ));
+    let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    Ok(RecordBatch::try_new_with_options(
+        new_schema,
+        batch.columns().to_vec(),
+        &options,
+    )?)
+}
+
 impl QueryRequest {
     /// Set the fast-search option for SDK bindings.
     #[doc(hidden)]
@@ -1452,6 +1545,25 @@ impl QueryRequest {
 
     pub(crate) fn has_take(&self) -> bool {
         self.take_offsets.is_some() || self.take_row_ids.is_some()
+    }
+
+    /// Returns whether the caller requested the system `_rowid` column, either
+    /// via [`QueryBase::with_row_id`] or by selecting `_rowid` directly in
+    /// [`Select`]. Non-identity expressions aliased to `_rowid` (such as
+    /// `Select::expr_projection(&[(ROW_ID, lit(0_u64))])`) are not treated as
+    /// requests for the system `_rowid` column.
+    pub(crate) fn requests_row_id(&self) -> bool {
+        self.with_row_id
+            || match &self.select {
+                Select::All => false,
+                Select::Columns(cols) => cols.iter().any(|c| c == ROW_ID),
+                Select::Dynamic(pairs) => pairs
+                    .iter()
+                    .any(|(name, sql)| name == ROW_ID && is_row_id_sql_identity(sql)),
+                Select::Expr(pairs) => pairs
+                    .iter()
+                    .any(|(name, expr)| name == ROW_ID && is_row_id_expr_identity(expr)),
+            }
     }
 
     /// Clear any configured page token while preserving `page_size` and `max_results`.
@@ -2503,6 +2615,18 @@ impl VectorQuery {
         let mut fts_query = Query::new(self.parent.clone());
         fts_query.request = self.request.base.clone();
         let mut vector_query = self.clone();
+        // If a Dynamic or Expr projection aliases a non-`_rowid` expression to
+        // `_rowid`, rename it temporarily so `with_row_id` (or WAL PK fusion)
+        // supplies real fusion IDs without colliding with the user alias or
+        // any primary-key column injected by WAL PK fusion.
+        let reserved = pk_fusion
+            .as_ref()
+            .map_or(&[][..], wal_fusion::PkFusion::columns);
+        let row_id_alias =
+            alias_non_identity_row_id_projection(&mut fts_query.request.select, reserved);
+        if row_id_alias.is_some() {
+            alias_non_identity_row_id_projection(&mut vector_query.request.base.select, reserved);
+        }
         // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
         match &pk_fusion {
             None => {
@@ -2673,11 +2797,14 @@ impl VectorQuery {
         // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
         match &pk_fusion {
             None => {
-                if !self.request.base.with_row_id {
+                if row_id_alias.is_some() || !self.request.base.requests_row_id() {
                     results = results.drop_column(ROW_ID)?;
                 }
             }
             Some(pk_fusion) => results = pk_fusion.strip(results)?,
+        }
+        if let Some(alias) = row_id_alias {
+            results = rename_batch_column(results, &alias, ROW_ID)?;
         }
 
         Ok(single_batch_stream(results, max_batch_length))
@@ -2706,6 +2833,14 @@ impl VectorQuery {
         fts_query.request = self.request.base.clone();
         fts_query.request.reranker = None;
         let mut vector_query = self.clone();
+        let reserved = pk_fusion
+            .as_ref()
+            .map_or(&[][..], wal_fusion::PkFusion::columns);
+        let row_id_alias =
+            alias_non_identity_row_id_projection(&mut fts_query.request.select, reserved);
+        if row_id_alias.is_some() {
+            alias_non_identity_row_id_projection(&mut vector_query.request.base.select, reserved);
+        }
         // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
         match &pk_fusion {
             None => {
@@ -2790,11 +2925,14 @@ impl VectorQuery {
         // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
         match &pk_fusion {
             None => {
-                if !self.request.base.with_row_id {
+                if row_id_alias.is_some() || !self.request.base.requests_row_id() {
                     results = results.drop_column(ROW_ID)?;
                 }
             }
             Some(pk_fusion) => results = pk_fusion.strip(results)?,
+        }
+        if let Some(alias) = row_id_alias {
+            results = rename_batch_column(results, &alias, ROW_ID)?;
         }
 
         Ok(results.schema())
@@ -7564,6 +7702,97 @@ mod tests {
         assert_eq!(planned_proj.fields(), executed_proj[0].schema().fields());
         assert!(planned_proj.field_with_name("_relevance_score").is_ok());
         assert!(planned_proj.field_with_name(ROW_ID).is_ok());
+
+        // 3. Hybrid query selecting `_rowid` explicitly via Select (without `.with_row_id()`)
+        // preserves `_rowid` in both output_schema() and execute().
+        for selection in [
+            Select::columns(&["id", ROW_ID]),
+            Select::dynamic(&[("id", "id"), (ROW_ID, ROW_ID)]),
+            Select::expr_projection(&[
+                ("id", crate::expr::col("id")),
+                (ROW_ID, crate::expr::col(ROW_ID)),
+            ]),
+        ] {
+            let q_sel = table
+                .query()
+                .nearest_to(&[1.0_f32, 0.0])
+                .unwrap()
+                .full_text_search(FullTextSearchQuery::new("hello".to_string()))
+                .select(selection)
+                .limit(2);
+            let planned_sel = q_sel.output_schema().await.unwrap();
+            let executed_sel = q_sel
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(planned_sel.fields(), executed_sel[0].schema().fields());
+            assert!(planned_sel.field_with_name("_relevance_score").is_ok());
+            assert!(planned_sel.field_with_name(ROW_ID).is_ok());
+            assert!(executed_sel[0].column_by_name(ROW_ID).is_some());
+        }
+
+        // 4. Non-identity expressions aliased to `_rowid` are not treated as system
+        // `_rowid` requests, do not collapse distinct rows during RRF fusion, and
+        // preserve the aliased expression values in output.
+        for (selection, label) in [
+            (
+                Select::expr_projection(&[
+                    ("id", crate::expr::col("id")),
+                    (ROW_ID, crate::expr::lit(0_i64)),
+                ]),
+                "expr",
+            ),
+            (
+                Select::dynamic(&[("id", "id"), (ROW_ID, "CAST(0 AS BIGINT)")]),
+                "dynamic",
+            ),
+        ] {
+            let req = QueryRequest {
+                select: selection.clone(),
+                ..Default::default()
+            };
+            assert!(
+                !req.requests_row_id(),
+                "{label} alias should not be classified as a system _rowid request"
+            );
+
+            let q_alias = table
+                .query()
+                .nearest_to(&[1.0_f32, 0.0])
+                .unwrap()
+                .full_text_search(FullTextSearchQuery::new("hello".to_string()))
+                .select(selection)
+                .limit(2);
+            let planned_alias = q_alias.output_schema().await.unwrap();
+            let executed_alias = q_alias
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(planned_alias.fields(), executed_alias[0].schema().fields());
+            let total_rows: usize = executed_alias.iter().map(|b| b.num_rows()).sum();
+            assert_eq!(
+                total_rows, 2,
+                "{label} alias must not collapse distinct rows"
+            );
+            let row_ids = executed_alias[0]
+                .column_by_name(ROW_ID)
+                .unwrap()
+                .as_primitive::<arrow_array::types::Int64Type>();
+            assert_eq!(row_ids.values(), &[0_i64, 0_i64]);
+        }
+
+        // 5. Temporary `_rowid` alias avoids colliding with reserved RTE fusion-key names.
+        let mut colliding_select =
+            Select::dynamic(&[("text", "text"), (ROW_ID, "CAST(0 AS BIGINT)")]);
+        let reserved_pk = vec!["__lancedb_hybrid_row_id".to_string()];
+        let chosen = alias_non_identity_row_id_projection(&mut colliding_select, &reserved_pk);
+        assert_eq!(chosen.as_deref(), Some("__lancedb_hybrid_row_id_"));
     }
 
     // TODO: Implement a good FTS test data generator in lance_datagen.
