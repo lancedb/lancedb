@@ -26,7 +26,7 @@ use crate::blob::{
     spawn_abortable,
 };
 use crate::error::{NapiErrorExt, convert_error};
-use crate::index::Index;
+use crate::index::{Index, IndexProgressFn, JsIndexBuildProgress};
 use crate::iterator::RecordBatchIterator;
 use crate::job::JobFailureInfo;
 use crate::merge::NativeMergeInsertBuilder;
@@ -414,7 +414,10 @@ impl Table {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[napi(catch_unwind)]
+    #[napi(
+        catch_unwind,
+        ts_args_type = "index: Index | undefined | null, column: string, replace?: boolean | undefined | null, waitTimeoutS?: number | undefined | null, name?: string | undefined | null, train?: boolean | undefined | null, existOk?: boolean | undefined | null, progress?: (event: IndexBuildProgressInfo) => void"
+    )]
     pub async fn create_index(
         &self,
         index: Option<&Index>,
@@ -424,6 +427,7 @@ impl Table {
         name: Option<String>,
         train: Option<bool>,
         exist_ok: Option<bool>,
+        progress: Option<IndexProgressFn>,
     ) -> napi::Result<()> {
         let lancedb_index = if let Some(index) = index {
             index.consume()?
@@ -451,11 +455,17 @@ impl Table {
         if let Some(exist_ok) = exist_ok {
             builder = builder.exist_ok(exist_ok);
         }
+        if let Some(progress) = progress {
+            builder = builder.progress(Arc::new(JsIndexBuildProgress::new(progress)));
+        }
         builder.execute().await.default_error()
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[napi(catch_unwind)]
+    #[napi(
+        catch_unwind,
+        ts_args_type = "index: Index | undefined | null, column: string, replace?: boolean | undefined | null, waitTimeoutS?: number | undefined | null, name?: string | undefined | null, train?: boolean | undefined | null, existOk?: boolean | undefined | null, progress?: (event: IndexBuildProgressInfo) => void"
+    )]
     pub async fn create_index_async(
         &self,
         index: Option<&Index>,
@@ -465,6 +475,7 @@ impl Table {
         name: Option<String>,
         train: Option<bool>,
         exist_ok: Option<bool>,
+        progress: Option<IndexProgressFn>,
     ) -> napi::Result<crate::job::Job> {
         let lancedb_index = if let Some(index) = index {
             index.consume()?
@@ -491,6 +502,9 @@ impl Table {
         }
         if let Some(exist_ok) = exist_ok {
             builder = builder.exist_ok(exist_ok);
+        }
+        if let Some(progress) = progress {
+            builder = builder.progress(Arc::new(JsIndexBuildProgress::new(progress)));
         }
         let job = builder.execute_async().await.default_error()?;
         Ok(crate::job::Job::new(job))

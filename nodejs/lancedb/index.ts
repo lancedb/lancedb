@@ -185,6 +185,7 @@ export {
 
 export {
   Index,
+  IndexBuildProgressEvent,
   IndexOptions,
   IvfPqOptions,
   IvfRqOptions,

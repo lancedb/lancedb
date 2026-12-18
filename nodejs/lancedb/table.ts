@@ -60,7 +60,7 @@ import {
   decodeRefreshColumnJobResult,
   readFailedRows,
 } from "./function_recovery";
-import { IndexOptions } from "./indices";
+import { IndexBuildProgressEvent, IndexOptions } from "./indices";
 import { Job } from "./job";
 import { validateNonNegativeInteger } from "./materialized_view";
 import { MergeInsertBuilder } from "./merge";
@@ -77,6 +77,7 @@ import {
   FunctionProvenance,
   FunctionProvenanceOptions,
   FunctionQuarantineOptions,
+  IndexBuildProgressInfo,
   IndexConfig,
   IndexStatistics,
   JobFailureInfo,
@@ -2054,6 +2055,38 @@ export abstract class Table {
   >;
 }
 
+// The callback runs from a napi threadsafe function, where an uncaught
+// exception would crash the process, so errors are reported and dropped.
+function wrapIndexProgress(
+  progress: IndexOptions["progress"],
+  method: "createIndex" | "createIndexAsync",
+): ((event: IndexBuildProgressInfo) => void) | undefined {
+  if (progress === undefined || progress === null) {
+    return undefined;
+  }
+  if (typeof progress !== "function") {
+    throw new TypeError("progress must be a function");
+  }
+  const reportError = (error: unknown) => {
+    try {
+      console.warn(`Table.${method} progress callback threw:`, error);
+    } catch {
+      // A failing logger must not stop the build or crash the process.
+    }
+  };
+  return (event) => {
+    try {
+      // The native event names its stage event with a plain string.
+      const result: unknown = progress(event as IndexBuildProgressEvent);
+      if (result !== undefined) {
+        void Promise.resolve(result).catch(reportError);
+      }
+    } catch (e) {
+      reportError(e);
+    }
+  };
+}
+
 export class LocalTable extends Table {
   private readonly inner: _NativeTable;
 
@@ -2238,6 +2271,7 @@ export class LocalTable extends Table {
       options?.name,
       options?.train,
       options?.existOk,
+      wrapIndexProgress(options?.progress, "createIndex"),
     );
   }
 
@@ -2262,6 +2296,7 @@ export class LocalTable extends Table {
         options?.name,
         options?.train,
         options?.existOk,
+        wrapIndexProgress(options?.progress, "createIndexAsync"),
       ),
     );
   }

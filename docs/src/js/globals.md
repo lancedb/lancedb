@@ -167,6 +167,7 @@
 - [FunctionValueProvenance](interfaces/FunctionValueProvenance.md)
 - [HnswPqOptions](interfaces/HnswPqOptions.md)
 - [HnswSqOptions](interfaces/HnswSqOptions.md)
+- [IndexBuildProgressEvent](interfaces/IndexBuildProgressEvent.md)
 - [IndexConfig](interfaces/IndexConfig.md)
 - [IndexOptions](interfaces/IndexOptions.md)
 - [IndexStatistics](interfaces/IndexStatistics.md)

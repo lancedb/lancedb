@@ -6382,6 +6382,8 @@ dependencies = [
  "env_logger",
  "futures",
  "half",
+ "lance-core",
+ "lance-index",
  "lance-namespace",
  "lancedb",
  "log",
