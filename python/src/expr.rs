@@ -285,10 +285,13 @@ fn parse_decimal(s: &str) -> PyResult<(i128, u8, i8)> {
         .parse::<i128>()
         .map_err(|e| PyValueError::new_err(format!("failed to parse decimal digits: {}", e)))?;
 
-    // Positive scale cannot exceed precision, including for tiny values such as 1E-38.
+    // Strip non-significant leading zeros (such as the leading "0" in "0.<38 digits>")
+    // while keeping at least one digit for zero and ensuring precision >= scale.
     let mut precision = digits
         .trim_start_matches('-')
+        .trim_start_matches('0')
         .len()
+        .max(1)
         .max(usize::try_from(scale).unwrap_or(0));
     if scale < 0 {
         // Arrow cannot cast SQL text to a decimal with negative scale. Normalize
