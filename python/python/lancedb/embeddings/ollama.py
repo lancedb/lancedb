@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import copy
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Union
 
@@ -47,6 +48,9 @@ class OllamaEmbeddings(TextEmbeddingFunction):
         return urls
 
     def ndims(self) -> int:
+        cached = self.__dict__.get("_dimension_cache")
+        if cached is not None and cached[0] == (self.name, self.host, self.options):
+            return cached[1]
         return len(self.generate_embeddings(["foo"])[0])
 
     def _compute_embedding(self, text: Sequence[str]) -> Sequence[Sequence[float]]:
@@ -83,18 +87,32 @@ class OllamaEmbeddings(TextEmbeddingFunction):
         ]
         embeddings: list[Union[np.array, None]] = [None] * len(texts)
         if valid_indices:
+            config = (self.name, self.host, copy.deepcopy(self.options))
             computed = self._compute_embedding([texts[idx] for idx in valid_indices])
             if len(computed) != len(valid_indices):
                 raise ValueError(
                     f"Ollama returned {len(computed)} embeddings for "
                     f"{len(valid_indices)} texts"
                 )
+            cached = self.__dict__.get("_dimension_cache")
+            expected_dims = (
+                cached[1] if cached is not None and cached[0] == config else None
+            )
             for idx, embedding in zip(valid_indices, computed):
                 if not isinstance(embedding, list) or not embedding:
                     raise ValueError(
                         f"Ollama returned an empty or invalid embedding at index {idx}"
                     )
+                dims = len(embedding)
+                if expected_dims is None:
+                    expected_dims = dims
+                elif dims != expected_dims:
+                    raise ValueError(
+                        f"Ollama returned embedding at index {idx} with {dims} "
+                        f"dimensions, expected {expected_dims}"
+                    )
                 embeddings[idx] = embedding
+            self.__dict__["_dimension_cache"] = (config, expected_dims)
         return embeddings
 
     def __getstate__(self) -> dict[str, Any]:
