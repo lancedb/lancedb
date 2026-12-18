@@ -3028,6 +3028,22 @@ def test_blob_file_seek_read_and_read_range():
         handle.seek(0, 99)
 
 
+@pytest.mark.parametrize("target", [b"xx", memoryview(b"xx")])
+def test_blob_file_readinto_rejects_readonly_buffer_without_advancing(target):
+    table = _blob_table("readinto_readonly", [{"id": 1, "image": b"abcdef"}])
+    row_id = _row_ids_by_id(table)[1]
+    with table.fetch_blob_files("image", [row_id])[0] as handle:
+        handle.seek(1)
+        with pytest.raises(TypeError):
+            handle.readinto(target)
+        assert handle.tell() == 1
+
+        writable = bytearray(2)
+        assert handle.readinto(writable) == 2
+        assert writable == b"bc"
+        assert handle.read() == b"def"
+
+
 def test_blob_file_matches_file_error_and_range_contract():
     payload = b"abcdef"
     table = _blob_table("file_contract", [{"id": 1, "image": payload}])

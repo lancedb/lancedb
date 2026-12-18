@@ -204,10 +204,16 @@ class BlobFile(io.RawIOBase):
     def readinto(self, b: WriteableBuffer) -> int:
         if self.closed:
             raise ValueError("readinto of closed file")
-        with memoryview(b) as raw_view, raw_view.cast("B") as view:
-            chunk = self._inner.read_up_to(len(view))
-            view[: len(chunk)] = chunk
-            return len(chunk)
+        with memoryview(b) as raw_view:
+            if raw_view.readonly:
+                raise TypeError(
+                    "readinto() argument must be read-write bytes-like object, "
+                    f"not {type(b).__name__}"
+                )
+            with raw_view.cast("B") as view:
+                chunk = self._inner.read_up_to(len(view))
+                view[: len(chunk)] = chunk
+                return len(chunk)
 
     def __repr__(self) -> str:
         return f"<BlobFile size={self.size()}>"
