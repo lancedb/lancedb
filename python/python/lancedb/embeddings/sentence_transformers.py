@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import os
+from functools import partial
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
@@ -92,11 +93,13 @@ class SentenceTransformerEmbeddings(TextEmbeddingFunction):
         return self._encode(self.sanitize_input(texts), query=False)
 
     def compute_query_embeddings(self, query: str, *args, **kwargs) -> List[np.array]:
-        return self._encode(self.sanitize_input(query), query=True)
+        return self._embed_non_null(query, partial(self._encode, query=True))
 
     def _encode(
         self, texts: Union[List[str], np.ndarray], query: bool
     ) -> List[np.array]:
+        if len(texts) == 0:
+            return []
         model = self.embedding_model
         # sentence-transformers 5 adds the model's own query or document prompt,
         # such as the query instruction of Qwen3-Embedding, in encode_query and
