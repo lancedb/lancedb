@@ -222,6 +222,16 @@ directory on disk.
     </CodeBlock>
 </CodeGroup>
 
+##### Local filesystem (POSIX) requirements {#posix-requirements}
+
+Local directory databases (`file://` or bare paths) use `object_store`'s `LocalFileSystem` backend and Lance's native local commit paths. A local or shared network filesystem must provide the following capabilities:
+
+- **Atomic same-filesystem `rename`.** Overwrite operations, local tag updates, and rename-based commit paths stage data into a temporary file in the target directory and publish it with an atomic `rename`. Readers only see complete manifests or files, provided staging and target paths stay on the same mount.
+- **Hard links (`link`) on a single mount.** Conditional manifest commits (`PutMode::Create`), `copy_if_not_exists`, and `rename_if_not_exists` rely on `hard_link` so publishing a new manifest version fails atomically with `EEXIST` if another writer commits that version first. Filesystems that disallow hard links or span multiple mounts across the database directory will fail writes.
+- **Advisory inode locking on local mounts.** Native tag and mutable local file updates check `(dev, ino)` identity and acquire advisory file locks (`try_lock`) on supported local filesystems (including `ext2`, `ext3`, `ext4`, `xfs`, `btrfs`, `f2fs`, `overlay`, and `tmpfs` on Linux, as well as local macOS and Windows volumes). In containers without `procfs` or on shared network/FUSE mounts without reliable cross-client locking, bind-mount `procfs` and the dataset mount or coordinate tag writes externally with `local_tag_external_coordination=true`.
+- **Standard file, directory, and sync operations.** The filesystem must support directory creation and listing (`mkdir`, `readdir`), `unlink` and `rmdir`, `stat`, seekable/range reads, sequential writes, and `fsync` when local durability sync is enabled.
+- **Reserved staging filenames and symlinks.** `LocalFileSystem` reserves names matching `/.*#\d+/` (such as `foo#0`) for staged uploads; files matching that pattern are ignored during listings and cannot be addressed directly. Broken symlinks are skipped during listings, and symlinked directories that resolve outside the dataset root are rejected.
+
 #### Object storage {#object-storage}
 
 With an object storage URI the library is still embedded: your process runs
