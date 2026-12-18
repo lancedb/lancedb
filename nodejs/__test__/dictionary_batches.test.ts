@@ -816,8 +816,15 @@ describe.each(MAJORS)("apache-arrow %s", (major) => {
     }
   });
 
+  const viewType = (name: "Utf8View" | "BinaryView"): ArrowNs.DataType => {
+    const ctor = (
+      arrow as unknown as Record<string, new () => ArrowNs.DataType>
+    )[name];
+    return new ctor();
+  };
+
   itArrow21("keeps Utf8View dictionary values sharing a view prefix", () => {
-    const view = new arrow.Utf8View();
+    const view = viewType("Utf8View");
     const values = ["aaaaaaaaaaaaa1", "aaaaaaaaaaaaa2"];
     const table = dictionaryTable(
       new arrow.Dictionary(view, new arrow.Int32()),
@@ -834,7 +841,7 @@ describe.each(MAJORS)("apache-arrow %s", (major) => {
   });
 
   itArrow21("keeps BinaryView dictionary values sharing a view prefix", () => {
-    const view = new arrow.BinaryView();
+    const view = viewType("BinaryView");
     const enc = new TextEncoder();
     const dec = new TextDecoder();
     const values = ["aaaaaaaaaaaaa1", "aaaaaaaaaaaaa2"];
@@ -857,7 +864,7 @@ describe.each(MAJORS)("apache-arrow %s", (major) => {
   });
 
   itArrow21("handles Utf8View dictionaries with Int8 indices", () => {
-    const view = new arrow.Utf8View();
+    const view = viewType("Utf8View");
     const words = (batch: number, count: number) =>
       Array.from(
         { length: count },
