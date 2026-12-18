@@ -1059,6 +1059,62 @@ def test_iterator_keeps_list_view_values(mem_db: DBConnection, operation, view):
     assert table.to_arrow()["items"].to_pylist() == [[1], [2, 3]]
 
 
+@pytest.mark.parametrize("operation", ["add", "create", "merge"])
+@pytest.mark.parametrize("view", [pa.list_view, pa.large_list_view])
+def test_iterator_keeps_list_view_values_without_null_inference(
+    mem_db, operation, view
+):
+    schema = pa.schema([("id", pa.int64()), ("items", pa.list_(pa.int64()))])
+    first = pa.record_batch({"id": [1], "items": [[1]]})
+    second = pa.record_batch(
+        {"id": [2, 3], "items": pa.array([[2, 3], [4]], type=view(pa.int64()))}
+    )
+    if operation == "create":
+        table = mem_db.create_table("t", iter([first, second]), schema=schema)
+    else:
+        table = mem_db.create_table("t", schema=schema)
+        if operation == "add":
+            table.add(iter([first, second]))
+        else:
+            table.merge_insert("id").when_not_matched_insert_all().execute(
+                iter([first, second])
+            )
+    assert table.to_arrow().sort_by("id")["items"].to_pylist() == [[1], [2, 3], [4]]
+
+
+@pytest.mark.parametrize("view", [pa.list_view, pa.large_list_view])
+@pytest.mark.parametrize("operation", ["add", "create", "merge"])
+def test_list_view_batch_rejects_later_struct_child(mem_db, view, operation):
+    a = pa.struct([("a", pa.int64())])
+    ab = pa.struct([("a", pa.int64()), ("b", pa.int64())])
+    schema = pa.schema(
+        [("id", pa.int64()), ("items", pa.list_(pa.int64())), ("point", ab)]
+    )
+    first = pa.record_batch(
+        {"id": [1], "items": [[0]], "point": pa.array([{"a": 10}], type=a)}
+    )
+    second = pa.record_batch(
+        {
+            "id": [2, 3],
+            "items": pa.array([[1], [2]], type=view(pa.int64())),
+            "point": pa.array([{"a": 20, "b": 200}, {"a": 30, "b": 300}], type=ab),
+        }
+    )
+    with pytest.raises((ValueError, RuntimeError), match="not in the first batch"):
+        if operation == "create":
+            mem_db.create_table("t", iter([first, second]), schema=schema)
+        else:
+            table = mem_db.create_table("t", schema=schema)
+            if operation == "add":
+                table.add(iter([first, second]))
+            else:
+                table.merge_insert("id").when_not_matched_insert_all().execute(
+                    iter([first, second])
+                )
+    if operation != "create":
+        assert mem_db.open_table("t").count_rows() == 0
+
+
 @pytest.mark.parametrize("batches", [1, 2])
 def test_merge_insert_null_struct_child_keeps_omitted_children(
     mem_db: DBConnection, batches
