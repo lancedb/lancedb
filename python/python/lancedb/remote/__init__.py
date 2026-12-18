@@ -164,8 +164,10 @@ class RetryConfig:
     ------
     ValueError
         If a retry count is not an integer from 0 to 255, if a backoff value is
-        not a finite non-negative number, or if a status is not an integer
-        from 100 to 999.
+        not a non-negative number of seconds up to the float32 maximum
+        (about 3.4e38), or if a status is not an integer from 100 to 999.
+        A bool is refused in every field, so pass `1` or `0` instead of
+        `True` or `False`.
     """
 
     retries: Optional[int] = None
