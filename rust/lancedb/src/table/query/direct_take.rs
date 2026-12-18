@@ -36,6 +36,7 @@ use crate::table::NativeTable;
 /// path (e.g. non-stable row IDs, duplicate row IDs, RTE/LSM tables, namespace pushdown,
 /// explicit `order_by`, scan memory bounds, custom filters, blob/JSON fields requiring
 /// logical schema conversion, or dynamic/nested/duplicate projections).
+#[allow(clippy::redundant_pub_crate)]
 pub(crate) async fn try_create_direct_take_plan(
     table: &NativeTable,
     request: &QueryRequest,
