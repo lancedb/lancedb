@@ -28,19 +28,21 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
 
     Notes
     -----
-    If you're running an Ollama server locally,
-    you can just override the `base_url` parameter
-    and provide the Ollama embedding model you want
-    to use (https://ollama.com/library):
+    To use a local Ollama embedding model through the OpenAI adapter, point
+    `base_url` to Ollama's OpenAI-compatible API. The OpenAI SDK needs an
+    API key value, and a local Ollama server ignores that value.
+    See https://docs.ollama.com/api/openai-compatibility.
 
     ```python
     from lancedb.embeddings import get_registry
-    openai = get_registry().get("openai")
-    embedding_function = openai.create(
+    registry = get_registry()
+    registry.set_var("ollama_api_key", "ollama")
+    embedding_function = registry.get("openai").create(
         name="<ollama-embedding-model-name>",
-        base_url="http://localhost:11434",
+        base_url="http://localhost:11434/v1",
+        api_key="$var:ollama_api_key",
         dim=768,  # the model's embedding dimension; required for unlisted names
-        )
+    )
     ```
 
     For Azure OpenAI, set `use_azure=True` and use the deployment name as
