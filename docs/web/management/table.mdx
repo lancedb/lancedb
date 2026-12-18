@@ -810,12 +810,16 @@ IDs; explicitly requested row IDs remain visible.
 Bytes mode has the same restrictions as `to_arrow(blob_mode="bytes")`,
 including no blobs inside lists, in-memory tables, namespace `QueryTable`
 pushdown, or query shapes that cannot preserve their row results. Enterprise
-batches and Embedded synchronous full-text and hybrid batches read blob bytes
-from the snapshot that produced the rows. Legacy v1 bytes are limited to
-eligible Embedded plain scans. For other Embedded queries, if concurrent
-writers can overwrite the table, use a separate reader checked out to a fixed
-version before querying. Otherwise, an overwrite can invalidate the row IDs
-used to fetch bytes and raise `ValueError`.
+batches, Embedded async batches, and Embedded synchronous full-text and hybrid
+batches read blob bytes from the snapshot that produced the rows. Embedded
+async readers keep that snapshot even if the table handle switches versions
+while you consume the reader. Legacy v1 bytes are limited to eligible Embedded
+plain scans.
+
+For other Embedded synchronous queries, if concurrent writers can overwrite
+the table, use a separate reader checked out to a fixed version before
+querying. Otherwise, an overwrite can invalidate the row IDs used to fetch
+bytes and raise `ValueError`.
 
 ###### Optional pandas examples {#multimodal-blob-pandas}
 
