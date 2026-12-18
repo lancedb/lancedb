@@ -8727,6 +8727,10 @@ mod tests {
                 "/v1/table/my_table/describe/" => {
                     schema_describe_response(&schema).map(|body| body.into_bytes())
                 }
+                "/v1/table/my_table/blob_locations/" => http::Response::builder()
+                    .status(404)
+                    .body(Vec::new())
+                    .unwrap(),
                 "/v1/table/my_table/query/" => http::Response::builder()
                     .status(200)
                     .header(CONTENT_TYPE, ARROW_STREAM_CONTENT_TYPE)
