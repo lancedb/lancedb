@@ -602,3 +602,26 @@ def test_jina_numpy_array_inputs_serialize_as_json_without_pillow(monkeypatch) -
         np.array(["hello", None, "world"], dtype=object)
     ) == [[0.0, 0.5], None, [1.0, 0.5]]
     assert sent_payloads[-1] == {"input": ["hello", "world"], "model": func.name}
+
+
+@pytest.mark.parametrize(
+    "vector",
+    [
+        None,
+        [],
+        "bad",
+        [None],
+        [True],
+        [float("nan")],
+        [float("inf")],
+        [-float("inf")],
+        [1, "bad"],
+    ],
+)
+@pytest.mark.parametrize(
+    "method", ["compute_query_embeddings", "compute_source_embeddings"]
+)
+def test_jina_rejects_invalid_vector_values(vector, method):
+    func = jina_with_response([{"index": 0, "embedding": vector}])
+    with pytest.raises(ValueError, match="invalid embedding at index 0"):
+        getattr(func, method)("hello")
