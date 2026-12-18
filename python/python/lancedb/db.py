@@ -1088,10 +1088,15 @@ class DBConnection(EnforceOverrides):
 
     def _all_table_names(self) -> Generator[str, None, None]:
         page_token = None
+        seen_tokens = set()
         while True:
             response = self.list_tables(page_token=page_token)
-            yield from response.tables
             page_token = response.page_token
+            if page_token:
+                if page_token in seen_tokens:
+                    raise RuntimeError("table listing repeated its page token")
+                seen_tokens.add(page_token)
+            yield from response.tables
             if not page_token:
                 return
 

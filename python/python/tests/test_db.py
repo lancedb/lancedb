@@ -476,6 +476,25 @@ def test_db_len_includes_all_table_pages(tmp_db: lancedb.DBConnection, monkeypat
     assert calls == [None, "next"]
 
 
+@pytest.mark.parametrize("count", [False, True])
+def test_db_rejects_repeated_table_page_token(tmp_db, monkeypatch, count):
+    pages = iter(
+        [
+            SimpleNamespace(tables=["table_0"], page_token="first"),
+            SimpleNamespace(tables=["table_1"], page_token="second"),
+            SimpleNamespace(tables=["table_2"], page_token="first"),
+        ]
+    )
+    monkeypatch.setattr(tmp_db, "list_tables", lambda **kwargs: next(pages))
+
+    with pytest.raises(RuntimeError, match="table listing repeated its page token"):
+        if count:
+            len(tmp_db)
+        else:
+            for _ in tmp_db:
+                pass
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace_path", [[], ["analytics", "nested"]])
 async def test_local_table_exists_without_listing(
