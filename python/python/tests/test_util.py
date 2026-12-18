@@ -27,8 +27,10 @@ from lancedb.table import (
     sanitize_create_table,
 )
 import numpy as np
+from packaging.version import Version
 import pyarrow as pa
 import polars as pl
+import pydantic
 import pytest
 import lancedb
 from lancedb.util import (
@@ -478,6 +480,10 @@ def test_value_to_sql_map_of_a_column_type():
     assert mark_maps_by_type(values, pa.list_(pa.float32())) is values
 
 
+@pytest.mark.skipif(
+    Version(pydantic.VERSION) < Version("2.11"),
+    reason="serialize_by_alias requires pydantic>=2.11",
+)
 def test_value_to_sql_model_field_names_come_from_the_dump():
     from pydantic import BaseModel, ConfigDict, Field
 

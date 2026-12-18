@@ -85,7 +85,7 @@ tables. Otherwise, the call raises `ValueError` before writing any rows. Use
 [`merge_insert`](/ingestion/merge-insert) with the new source values to generate
 embeddings automatically.
 
-Nested-field updates are not supported by these operations. For schema changes,
+Nested-field updates are not supported by these operations, except that Python `update` on an Embedded table can target a struct field with a dotted or quoted path, such as `"info.labels"`. For schema changes,
 see [schema evolution](/management/table#schema). Treat derived values separately:
 changing an input field is not a guarantee that every stored feature has been
 recomputed. See [Refresh a computed column](/feature-engineering/refresh-column).

@@ -147,7 +147,7 @@ from .util import (
     get_uri_scheme,
     infer_vector_column_name,
     join_uri,
-    mark_maps_by_type,
+    prepare_update_value,
     value_to_sql,
 )
 from .index import lang_mapping
@@ -11463,7 +11463,7 @@ class AsyncTable:
             for k, v in updates.items():
                 data_type = _update_target_type(schema, k)
                 if data_type is not None:
-                    v = mark_maps_by_type(v, data_type)
+                    v = prepare_update_value(v, data_type)
                 updates_sql[k] = value_to_sql(v)
         column_pairs = _embedding_column_pairs(schema.metadata)
         if column_pairs:

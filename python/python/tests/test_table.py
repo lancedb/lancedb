@@ -4932,6 +4932,127 @@ def test_update_model_with_serialize_by_alias_beside_a_map(tmp_path):
     ]
 
 
+def test_update_model_keeps_python_names_beside_a_map(tmp_path):
+    class Info(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+
+        tags: Dict[str, int]
+        source_id: Optional[int] = Field(serialization_alias="sourceId")
+
+    class Row(LanceModel):
+        id: int
+        info: Info
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("t", schema=Row)
+    table.add([Row(id=1, info=Info(tags={"a": 1}, source_id=7))])
+
+    result = table.update(values={"info": Info(tags={"b": 2}, source_id=42)})
+
+    assert result.rows_updated == 1
+    assert db.open_table("t").to_arrow().to_pylist() == [
+        {"id": 1, "info": {"tags": [("b", 2)], "source_id": 42}}
+    ]
+
+
+def test_update_nested_model_keeps_python_names_beside_a_map(tmp_path):
+    class Info(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+
+        tags: Dict[str, int]
+        source_id: Optional[int] = Field(serialization_alias="sourceId")
+
+    class Outer(BaseModel):
+        info: Any
+        items: List[Info]
+        by_key: Optional[Dict[str, Info]] = None
+
+    info_type = pa.struct(
+        [("tags", pa.map_(pa.string(), pa.int64())), ("source_id", pa.int64())]
+    )
+    schema = pa.schema(
+        [
+            (
+                "outer",
+                pa.struct(
+                    [
+                        ("info", info_type),
+                        ("items", pa.list_(info_type)),
+                        ("by_key", pa.map_(pa.string(), info_type)),
+                    ]
+                ),
+            )
+        ]
+    )
+    old = {"tags": [("a", 1)], "source_id": 7}
+    data = pa.table(
+        {"outer": [{"info": old, "items": [old], "by_key": [("a", old)]}]},
+        schema=schema,
+    )
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("t", data)
+
+    new = Info(tags={"b": 2}, source_id=42)
+    result = table.update(
+        values={"outer": Outer(info=new, items=[new], by_key={"b": new})}
+    )
+
+    assert result.rows_updated == 1
+    info = {"tags": [("b", 2)], "source_id": 42}
+    assert db.open_table("t").to_arrow().to_pylist() == [
+        {"outer": {"info": info, "items": [info], "by_key": [("b", info)]}}
+    ]
+
+
+def test_update_model_matches_struct_fields_one_by_one(tmp_path):
+    class Swapped(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+
+        tags: Dict[str, int]
+        left_id: int = Field(serialization_alias="right_id")
+        right_id: int = Field(serialization_alias="left_id")
+
+    class Row(LanceModel):
+        info: Swapped
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "swapped", [Row(info=Swapped(tags={"a": 1}, left_id=1, right_id=2))]
+    )
+    table.update(values={"info": Swapped(tags={"b": 2}, left_id=42, right_id=99)})
+    assert db.open_table("swapped").to_arrow().to_pylist() == [
+        {"info": {"tags": [("b", 2)], "left_id": 42, "right_id": 99}}
+    ]
+
+    class Mixed(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+
+        tags: Dict[str, int]
+        first_id: Optional[int] = Field(serialization_alias="firstId")
+        second_id: Optional[int] = Field(serialization_alias="secondId")
+
+    # The table uses the Python name of one field and the alias of the other.
+    info = pa.struct(
+        [
+            ("tags", pa.map_(pa.string(), pa.int64())),
+            ("first_id", pa.int64()),
+            ("secondId", pa.int64()),
+        ]
+    )
+    data = pa.table(
+        {
+            "info": pa.array(
+                [{"tags": [("a", 1)], "first_id": 7, "secondId": 8}], type=info
+            )
+        }
+    )
+    table = db.create_table("mixed", data)
+    table.update(values={"info": Mixed(tags={"b": 2}, first_id=42, second_id=99)})
+    assert db.open_table("mixed").to_arrow().to_pylist() == [
+        {"info": {"tags": [("b", 2)], "first_id": 42, "secondId": 99}}
+    ]
+
+
 @pytest.mark.parametrize("source_first", [False, True])
 def test_update_model_alias_does_not_overwrite_a_field(tmp_path, source_first):
     if source_first:
