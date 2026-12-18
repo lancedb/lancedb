@@ -195,8 +195,35 @@ def _should_push_down_query_table(
     return namespace_client is not None and "QueryTable" in pushdown_operations
 
 
+def _table_has_rte_spec_sync(table: Optional[AsyncTable]) -> bool:
+    if table is None:
+        return False
+    inner = getattr(table, "_inner", None)
+    if inner is None:
+        return False
+    has_rte_spec_sync = getattr(inner, "_has_rte_spec_sync", None)
+    if not callable(has_rte_spec_sync):
+        return False
+    return bool(has_rte_spec_sync())
+
+
+async def _table_has_rte_spec(table: Optional[AsyncTable]) -> bool:
+    if table is None:
+        return False
+    inner = getattr(table, "_inner", None)
+    if inner is None:
+        return False
+    has_rte_spec = getattr(inner, "_has_rte_spec", None)
+    if not callable(has_rte_spec):
+        return False
+    return bool(await has_rte_spec())
+
+
 def _requires_local_namespace_execution(
-    query: Query, table: Optional[AsyncTable] = None
+    query: Query,
+    table: Optional[AsyncTable] = None,
+    *,
+    check_rte_spec: bool = True,
 ) -> bool:
     from lancedb.query import FullTextQuery, _unsupported_namespace_fts_feature
 
@@ -252,6 +279,13 @@ def _requires_local_namespace_execution(
         or query.batch_readahead is not None
         or query.fragment_readahead is not None
         or query.batch_size_bytes is not None
+        # Namespace QueryTable has no use_rte field, so keep explicit use_rte
+        # values and RTE-enabled tables on Embedded execution.
+        or query.use_rte is not None
+        # DirectoryNamespace sends k=limit and skips offset candidates,
+        # truncating single- and multi-vector pages when offset > 0.
+        or (query.vector is not None and (query.offset or 0) > 0)
+        or (check_rte_spec and _table_has_rte_spec_sync(table))
     )
 
 
@@ -8947,6 +8981,12 @@ class LanceTable(Table):
             and not _requires_local_namespace_execution(query, self._table)
         )
 
+    def _execute_python_query_pushdown(self, query: Query) -> pa.RecordBatchReader:
+        from lancedb.namespace import _execute_server_side_query
+
+        table_id = self._namespace_path + [self.name]
+        return _execute_server_side_query(self._namespace_client, table_id, query)
+
     def _execute_query(
         self,
         query: Query,
@@ -8955,10 +8995,7 @@ class LanceTable(Table):
         timeout: Optional[timedelta] = None,
     ) -> pa.RecordBatchReader:
         if self._uses_python_query_pushdown(query):
-            from lancedb.namespace import _execute_server_side_query
-
-            table_id = self._namespace_path + [self.name]
-            return _execute_server_side_query(self._namespace_client, table_id, query)
+            return self._execute_python_query_pushdown(query)
 
         async_iter = LOOP.run(
             self._table._execute_query(query, batch_size=batch_size, timeout=timeout)
@@ -9002,7 +9039,7 @@ class LanceTable(Table):
     ) -> pa.Table:
         # Keep the Python namespace pushdown path, including its branch rule.
         if self._uses_python_query_pushdown(query):
-            return self._execute_query(query, timeout=timeout).read_all()
+            return self._execute_python_query_pushdown(query).read_all()
 
         async_query = self._table._sync_query_to_async(query)
         async_query._blob_row_id_prepared = query._blob_row_id_prepared
@@ -10970,8 +11007,9 @@ class AsyncTable:
                 self._namespace_client, self._pushdown_operations
             )
             and not self._route_pushdown_to_rust
+            and not await _table_has_rte_spec(self)
         ):
-            tbl = (await self._execute_query(Query())).read_all()
+            tbl = self._execute_python_query_pushdown(Query()).read_all()
             if blob_mode == "descriptions":
                 tbl = strip_auto_row_ids(tbl, row_addressable_blob_v2_paths(schema))
             return tbl
@@ -12115,6 +12153,12 @@ class AsyncTable:
                 async_query._inner.ordered_results(False)
         return async_query
 
+    def _execute_python_query_pushdown(self, query: Query) -> pa.RecordBatchReader:
+        from lancedb.namespace import _execute_server_side_query
+
+        table_id = self._namespace_path + [self.name]
+        return _execute_server_side_query(self._namespace_client, table_id, query)
+
     async def _execute_query(
         self,
         query: Query,
@@ -12127,12 +12171,12 @@ class AsyncTable:
                 self._namespace_client, self._pushdown_operations
             )
             and not self._route_pushdown_to_rust
-            and not _requires_local_namespace_execution(query, self)
+            and not _requires_local_namespace_execution(
+                query, self, check_rte_spec=False
+            )
+            and not await _table_has_rte_spec(self)
         ):
-            from lancedb.namespace import _execute_server_side_query
-
-            table_id = self._namespace_path + [self.name]
-            return _execute_server_side_query(self._namespace_client, table_id, query)
+            return self._execute_python_query_pushdown(query)
 
         # The sync table calls into this method, so we need to map the
         # query to the async version of the query and run that here. This is only
@@ -12156,9 +12200,12 @@ class AsyncTable:
                 self._namespace_client, self._pushdown_operations
             )
             and not self._route_pushdown_to_rust
-            and not _requires_local_namespace_execution(query, self)
+            and not _requires_local_namespace_execution(
+                query, self, check_rte_spec=False
+            )
+            and not await _table_has_rte_spec(self)
         ):
-            return (await self._execute_query(query, timeout=timeout)).read_all()
+            return self._execute_python_query_pushdown(query).read_all()
 
         async_query = self._sync_query_to_async(query)
         async_query._blob_row_id_prepared = query._blob_row_id_prepared
