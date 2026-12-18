@@ -139,6 +139,23 @@ class LinearCombinationReranker(Reranker):
             pa.nulls(len(table), type=pa.float32()),
         )
 
+    @staticmethod
+    def _in_merged_order(
+        table: pa.Table, vector_results: pa.Table, fts_results: pa.Table
+    ) -> pa.Table:
+        # Order the columns as a merge of both sides does (vector columns, then
+        # FTS-only columns), so the schema does not depend on which side has
+        # hits. Select by index: chained rerankers can repeat a column name.
+        names = dict.fromkeys(vector_results.column_names + fts_results.column_names)
+        position = {name: index for index, name in enumerate(names)}
+        columns = table.column_names
+        return table.select(
+            sorted(
+                range(len(columns)),
+                key=lambda index: position.get(columns[index], len(position)),
+            )
+        )
+
     def merge_results(
         self, vector_results: pa.Table, fts_results: pa.Table, fill: float
     ):
@@ -148,7 +165,11 @@ class LinearCombinationReranker(Reranker):
         if len(vector_results) == 0:
             fts_results = self._dedup_single_side(fts_results)
             missing_vector_score = self._invert_score(fill)
-            results = fts_results.append_column(
+            results = fts_results
+            if self.score == "all":
+                results = self._set_missing_score_column(results, "_distance")
+                results = self._in_merged_order(results, vector_results, fts_results)
+            results = results.append_column(
                 "_relevance_score",
                 pa.array(
                     [
@@ -163,8 +184,6 @@ class LinearCombinationReranker(Reranker):
             results = self._sort_by_relevance_score(results)
             if self.score == "relevance":
                 results = self._keep_relevance_score(results)
-            elif self.score == "all":
-                results = self._set_missing_score_column(results, "_distance")
             return results
 
         if len(fts_results) == 0:
@@ -172,8 +191,12 @@ class LinearCombinationReranker(Reranker):
                 vector_results,
                 by_query_index=self._has_batch_query_index(vector_results, fts_results),
             )
+            results = vector_results
+            if self.score == "all":
+                results = self._set_missing_score_column(results, "_score")
+                results = self._in_merged_order(results, vector_results, fts_results)
             # invert the distance to relevance score
-            results = vector_results.append_column(
+            results = results.append_column(
                 "_relevance_score",
                 pa.array(
                     [
@@ -190,8 +213,6 @@ class LinearCombinationReranker(Reranker):
             results = self._sort_by_relevance_score(results)
             if self.score == "relevance":
                 results = self._keep_relevance_score(results)
-            elif self.score == "all":
-                results = self._set_missing_score_column(results, "_score")
             return results
 
         # A null ID would merge unrelated hits under the same None key.
