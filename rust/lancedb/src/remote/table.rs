@@ -24066,6 +24066,206 @@ mod tests {
         assert_eq!(batch.num_rows(), 2, "`a` is in both legs and fuses");
     }
 
+    #[rstest]
+    #[case::dynamic(false, false, true)]
+    #[case::typed_composite_batch(true, true, true)]
+    #[case::typed_unshadowed(true, false, false)]
+    #[tokio::test]
+    async fn test_wal_hybrid_expression_projection(
+        #[case] typed: bool,
+        #[case] batched: bool,
+        #[case] shadow_key: bool,
+    ) {
+        use crate::expr::{col, lit};
+        use arrow_array::Float32Array;
+        use arrow_array::UInt32Array;
+        use arrow_schema::FieldRef;
+        use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY_POSITION;
+        use lance_datafusion::planner::Planner;
+
+        let orders = if batched {
+            ["a", "b", "a"]
+        } else {
+            ["a", "b", "c"]
+        };
+        let data = record_batch!(
+            ("order", Utf8, orders.to_vec()),
+            ("`order`", Utf8, vec!["wrong"; 3]),
+            ("doc-id", Utf8, vec!["x", "x", "y"]),
+            ("category", Utf8, vec!["shared"; 3]),
+            ("text", Utf8, vec!["A", "B", "C"]),
+            ("n", Int64, vec![10, 20, 30])
+        )
+        .unwrap();
+        let pk_field = |name: &str, position: &str| {
+            Field::new(name, DataType::Utf8, false).with_metadata(HashMap::from([(
+                LANCE_UNENFORCED_PRIMARY_KEY_POSITION.to_string(),
+                position.to_string(),
+            )]))
+        };
+        let mut fields = data.schema().fields().to_vec();
+        fields[0] = Arc::new(pk_field("order", "1"));
+        if batched {
+            fields[2] = Arc::new(pk_field("doc-id", "2"));
+        }
+        let schema = Schema::new(fields);
+        let describe_calls = Arc::new(AtomicUsize::new(0));
+        let refusal_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let table = Table::new_with_handler_version("my_table", semver::Version::new(0, 5, 0), {
+            let describe_calls = describe_calls.clone();
+            let refusal_calls = refusal_calls.clone();
+            let fallback_calls = fallback_calls.clone();
+            move |request| match request.url().path() {
+                "/v1/table/my_table/describe/" => {
+                    describe_calls.fetch_add(1, Ordering::Relaxed);
+                    http::Response::new(describe_response(&schema).into_bytes())
+                }
+                "/v1/table/my_table/query/" => {
+                    let body = request_body_json(&request);
+                    if body["with_row_id"] == true {
+                        refusal_calls.fetch_add(1, Ordering::Relaxed);
+                        return http::Response::builder()
+                            .status(400)
+                            .body(WAL_ROW_ID_REFUSAL_BODY.as_bytes().to_vec())
+                            .unwrap();
+                    }
+                    fallback_calls.fetch_add(1, Ordering::Relaxed);
+                    let fts = body.get("full_text_query").is_some();
+                    let multi_vector = body["vector"][0].is_array();
+                    assert_eq!(multi_vector, batched && !fts);
+                    let rows = if fts {
+                        vec![0, 2]
+                    } else if multi_vector {
+                        vec![0, 1, 2]
+                    } else {
+                        vec![0, 1]
+                    };
+                    let input =
+                        arrow::compute::take_record_batch(&data, &UInt32Array::from(rows)).unwrap();
+                    let aliases = body["columns"].as_object().unwrap();
+                    assert!(!aliases.contains_key(ROW_ID));
+                    assert!(!aliases.contains_key("column_names"));
+                    assert!(!aliases.contains_key("column_aliases"));
+                    let planner = Planner::new(input.schema());
+                    let mut fields: Vec<FieldRef> = Vec::new();
+                    let mut columns: Vec<arrow_array::ArrayRef> = Vec::new();
+                    // The Enterprise endpoint forwards the alias map to Lance's
+                    // Dynamic projection planner. Evaluate what actually arrived.
+                    for (name, sql) in aliases {
+                        let expression = planner.parse_expr(sql.as_str().unwrap()).unwrap();
+                        let expression = planner.optimize_expr(expression).unwrap();
+                        let column = planner
+                            .create_physical_expr(&expression)
+                            .unwrap()
+                            .evaluate(&input)
+                            .unwrap()
+                            .into_array(input.num_rows())
+                            .unwrap();
+                        fields.push(Arc::new(Field::new(name, column.data_type().clone(), true)));
+                        columns.push(column);
+                    }
+                    if multi_vector {
+                        fields.push(Arc::new(Field::new("query_index", DataType::Int32, false)));
+                        columns.push(Arc::new(Int32Array::from(vec![0, 0, 1])));
+                    }
+                    let score = if fts { "_score" } else { "_distance" };
+                    fields.push(Arc::new(Field::new(score, DataType::Float32, false)));
+                    columns.push(Arc::new(Float32Array::from(vec![1.0; input.num_rows()])));
+                    let batch =
+                        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+                    http::Response::new(write_ipc_file(&batch))
+                }
+                path => panic!("unexpected request path: {path}"),
+            }
+        });
+
+        let mut select = if typed {
+            Select::expr_projection(&[
+                ("value", col("n") + lit(1_i64)),
+                (ROW_ID, col("text")),
+                ("__lancedb_wal_pk_0", col("category")),
+            ])
+        } else {
+            Select::dynamic(&[
+                ("value", "n + 1"),
+                (ROW_ID, "text"),
+                ("__lancedb_wal_pk_0", "category"),
+            ])
+        };
+        let mut output_names = vec!["value", ROW_ID, "__lancedb_wal_pk_0"];
+        if shadow_key {
+            output_names.push("order");
+            match &mut select {
+                Select::Dynamic(pairs) => pairs.push(("order".into(), "category".into())),
+                Select::Expr(pairs) => pairs.push(("order".into(), col("category"))),
+                _ => unreachable!(),
+            }
+        }
+        if batched {
+            output_names.insert(0, "query_index");
+        }
+        let mut query = hybrid(&table).select(select).limit(10);
+        if batched {
+            query = query.add_query_vector(&[1.0, 1.0]).unwrap();
+        }
+
+        let mut refusals = 0;
+        for attempt in 0..2 {
+            let stream = query.execute().await.unwrap();
+            let schema = stream.schema();
+            let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+            let results = concat_batches(&schema, &batches).unwrap();
+            let names = schema.fields().iter().map(|f| f.name().as_str());
+            let caller_names = names
+                .filter(|name| !matches!(*name, "_distance" | "_score" | "_relevance_score"))
+                .collect::<Vec<_>>();
+            assert_eq!(caller_names, output_names);
+            let labels = results[ROW_ID].as_string::<i32>();
+            let values = results["value"].as_primitive::<arrow::datatypes::Int64Type>();
+            let query_index = results
+                .column_by_name("query_index")
+                .map(|column| column.as_primitive::<Int32Type>());
+            let mut hits = (0..results.num_rows())
+                .map(|row| {
+                    (
+                        query_index.map_or(0, |index| index.value(row)),
+                        labels.value(row),
+                        values.value(row),
+                    )
+                })
+                .collect::<Vec<_>>();
+            hits.sort_unstable();
+            let mut expected = vec![(0, "A", 11), (0, "B", 21), (0, "C", 31)];
+            if batched {
+                expected.extend([(1, "A", 11), (1, "C", 31)]);
+            }
+            assert_eq!(hits, expected, "distinct primary keys must survive fusion");
+            for alias in ["__lancedb_wal_pk_0", "order"] {
+                if let Some(column) = results.column_by_name(alias) {
+                    assert!(
+                        column
+                            .as_string::<i32>()
+                            .iter()
+                            .all(|v| v == Some("shared"))
+                    );
+                }
+            }
+            if attempt == 0 {
+                refusals = refusal_calls.load(Ordering::Relaxed);
+                assert!((1..=2).contains(&refusals));
+                assert_eq!(fallback_calls.load(Ordering::Relaxed), 2);
+                assert_eq!(
+                    query.output_schema().await.unwrap().fields(),
+                    schema.fields()
+                );
+            }
+        }
+        assert_eq!(describe_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(refusal_calls.load(Ordering::Relaxed), refusals);
+        assert_eq!(fallback_calls.load(Ordering::Relaxed), 6);
+    }
+
     /// A hybrid query that matches nothing must return nothing, not fail.
     /// When both legs come back empty, `query_schemas` synthesizes a schema
     /// that already carries `_rowid`, which the stamping has to tolerate.

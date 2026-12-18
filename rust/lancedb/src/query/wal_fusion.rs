@@ -139,10 +139,10 @@ impl PkFusionMemory {
 /// How the legs of a hybrid query on an RTE table are joined: on a surrogate
 /// `_rowid` derived client-side from the primary key.
 pub(super) struct PkFusion {
+    /// Result column names to read when building the surrogate, in key order.
     columns: Vec<String>,
-    /// Key columns the caller did not ask for, added to the projection so the
-    /// surrogate can be built and dropped again before returning.
-    injected: Vec<String>,
+    /// Extra projection entries, pairing the result name with the source key.
+    injected: Vec<(String, String)>,
 }
 
 impl PkFusion {
@@ -153,20 +153,94 @@ impl PkFusion {
             return Err(wal_row_id_unsupported());
         }
         let schema = query.parent.schema().await?;
-        let columns = pk_columns(&schema);
-        let injected = pk_columns_to_inject(&query.request.base.select, &columns);
-        Ok(Self { columns, injected })
+        Ok(Self::for_projection(
+            &query.request.base.select,
+            pk_columns(&schema),
+        ))
     }
 
-    /// The primary-key column names that fusion reads and may inject into each leg.
+    fn for_projection(select: &Select, keys: Vec<String>) -> Self {
+        let (selected, expressions): (Vec<&str>, _) = match select {
+            Select::All => {
+                return Self {
+                    columns: keys,
+                    injected: Vec::new(),
+                };
+            }
+            Select::Columns(names) => (names.iter().map(String::as_str).collect(), false),
+            Select::Dynamic(pairs) => (pairs.iter().map(|(name, _)| name.as_str()).collect(), true),
+            Select::Expr(pairs) => (pairs.iter().map(|(name, _)| name.as_str()).collect(), true),
+        };
+        let mut columns = Vec::with_capacity(keys.len());
+        let mut injected = Vec::new();
+        let mut next_alias = 0;
+        for key in &keys {
+            let name_taken = selected.contains(&key.as_str());
+            if !expressions && name_taken {
+                columns.push(key.clone());
+                continue;
+            }
+            // An expression output with the key's name may hold unrelated
+            // values. Also keep the key clear of score fields and wire wrappers.
+            let output = if expressions
+                && (name_taken
+                    || matches!(
+                        key.as_str(),
+                        ROW_ID
+                            | "_score"
+                            | "_distance"
+                            | "_relevance_score"
+                            | "query_index"
+                            | "column_names"
+                            | "column_aliases"
+                    )) {
+                loop {
+                    let alias = format!("__lancedb_wal_pk_{next_alias}");
+                    next_alias += 1;
+                    if !selected.contains(&alias.as_str()) && !keys.contains(&alias) {
+                        break alias;
+                    }
+                }
+            } else {
+                key.clone()
+            };
+            columns.push(output.clone());
+            injected.push((output, key.clone()));
+        }
+        Self { columns, injected }
+    }
+
+    /// Reserve the projected key columns when renaming a user `_rowid` alias.
     pub(super) fn columns(&self) -> &[String] {
         &self.columns
     }
 
-    /// Make a leg return the key columns, in place of the `_rowid` an RTE
-    /// table would refuse.
-    pub(super) fn prepare_leg(&self, select: &mut Select) {
-        inject_pk_columns(select, &self.columns);
+    /// Make the projection return the actual key columns for each leg.
+    pub(super) fn prepare_leg(&self, select: &mut Select) -> Result<()> {
+        if self.injected.is_empty() {
+            return Ok(());
+        }
+        match select {
+            Select::All => {}
+            Select::Columns(columns) => {
+                columns.extend(self.injected.iter().map(|(_, key)| key.clone()));
+            }
+            Select::Dynamic(pairs) => pairs.extend(self.injected.iter().cloned()),
+            Select::Expr(pairs) => {
+                // The server's projection planner resolves literal names first.
+                // Serializing an injected column expression could quote its name
+                // and resolve to a sibling whose name includes those quotes.
+                let mut projection = pairs
+                    .iter()
+                    .map(|(name, expr)| {
+                        crate::expr::expr_to_sql_string(expr).map(|sql| (name.clone(), sql))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                projection.extend(self.injected.iter().cloned());
+                *select = Select::Dynamic(projection);
+            }
+        }
+        Ok(())
     }
 
     /// Give both legs a surrogate `_rowid` built from the key.
@@ -189,7 +263,7 @@ impl PkFusion {
     /// already refused the query if they did.
     pub(super) fn strip(&self, results: RecordBatch) -> Result<RecordBatch> {
         let mut results = results.drop_column(ROW_ID)?;
-        for column in &self.injected {
+        for (column, _) in &self.injected {
             // A reranker is free to reshape its output, so only drop what
             // actually came back.
             if results.schema().column_with_name(column).is_some() {
@@ -197,43 +271,6 @@ impl PkFusion {
             }
         }
         Ok(results)
-    }
-}
-
-/// The key columns `select` does not already produce, and so would have to be
-/// added to it for the surrogate to be buildable.
-fn pk_columns_to_inject(select: &Select, pk_columns: &[String]) -> Vec<String> {
-    let produced: Vec<&String> = match select {
-        // Already every non-system column, the key among them.
-        Select::All => return Vec::new(),
-        Select::Columns(columns) => columns.iter().collect(),
-        Select::Dynamic(pairs) => pairs.iter().map(|(name, _)| name).collect(),
-        Select::Expr(pairs) => pairs.iter().map(|(name, _)| name).collect(),
-    };
-    pk_columns
-        .iter()
-        .filter(|pk| !produced.contains(pk))
-        .cloned()
-        .collect()
-}
-
-/// Add the key columns `select` is missing, as identity projections where the
-/// selection is expression-shaped.
-fn inject_pk_columns(select: &mut Select, pk_columns: &[String]) {
-    let missing = pk_columns_to_inject(select, pk_columns);
-    if missing.is_empty() {
-        return;
-    }
-    match select {
-        Select::All => {}
-        Select::Columns(columns) => columns.extend(missing),
-        Select::Dynamic(pairs) => pairs.extend(missing.into_iter().map(|pk| (pk.clone(), pk))),
-        Select::Expr(pairs) => {
-            pairs.extend(missing.into_iter().map(|pk| {
-                let expr = crate::expr::col(&pk);
-                (pk, expr)
-            }));
-        }
     }
 }
 
