@@ -90,7 +90,7 @@ where
         Err(e) if is_wal_row_id_refusal(&e) => {
             // A caller who asked for `_rowid` gets the reason, not a bare 400
             // — the same message the learned path raises up front.
-            if query.request.base.with_row_id {
+            if query.request.base.requests_row_id() {
                 return Err(wal_row_id_unsupported());
             }
             // Learned, so later queries on this table skip straight to it.
@@ -149,7 +149,7 @@ impl PkFusion {
     /// Resolve the primary key the legs will be fused on. Needs the schema,
     /// which the table has already fetched and cached for its own reasons.
     async fn resolve(query: &VectorQuery) -> Result<Self> {
-        if query.request.base.with_row_id {
+        if query.request.base.requests_row_id() {
             return Err(wal_row_id_unsupported());
         }
         let schema = query.parent.schema().await?;

@@ -1400,6 +1400,18 @@ impl QueryRequest {
         self.take_offsets.is_some() || self.take_row_ids.is_some()
     }
 
+    /// Returns whether the caller requested the `_rowid` column, either via
+    /// [`QueryBase::with_row_id`] or by explicitly naming it in [`Select`].
+    pub(crate) fn requests_row_id(&self) -> bool {
+        self.with_row_id
+            || match &self.select {
+                Select::All => false,
+                Select::Columns(cols) => cols.iter().any(|c| c == ROW_ID),
+                Select::Dynamic(pairs) => pairs.iter().any(|(name, _)| name == ROW_ID),
+                Select::Expr(pairs) => pairs.iter().any(|(name, _)| name == ROW_ID),
+            }
+    }
+
     /// Clear any configured page token while preserving `page_size` and `max_results`.
     #[doc(hidden)]
     pub fn clear_page_token(&mut self) {
@@ -2615,7 +2627,7 @@ impl VectorQuery {
         // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
         match &pk_fusion {
             None => {
-                if !self.request.base.with_row_id {
+                if !self.request.base.requests_row_id() {
                     results = results.drop_column(ROW_ID)?;
                 }
             }
@@ -2734,7 +2746,7 @@ impl VectorQuery {
         // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
         match &pk_fusion {
             None => {
-                if !self.request.base.with_row_id {
+                if !self.request.base.requests_row_id() {
                     results = results.drop_column(ROW_ID)?;
                 }
             }
@@ -7289,6 +7301,37 @@ mod tests {
         assert_eq!(planned_proj.fields(), executed_proj[0].schema().fields());
         assert!(planned_proj.field_with_name("_relevance_score").is_ok());
         assert!(planned_proj.field_with_name(ROW_ID).is_ok());
+
+        // 3. Hybrid query selecting `_rowid` explicitly via Select (without `.with_row_id()`)
+        // preserves `_rowid` in both output_schema() and execute().
+        for selection in [
+            Select::columns(&["id", ROW_ID]),
+            Select::dynamic(&[("id", "id"), (ROW_ID, ROW_ID)]),
+            Select::expr_projection(&[
+                ("id", crate::expr::col("id")),
+                (ROW_ID, crate::expr::col(ROW_ID)),
+            ]),
+        ] {
+            let q_sel = table
+                .query()
+                .nearest_to(&[1.0_f32, 0.0])
+                .unwrap()
+                .full_text_search(FullTextSearchQuery::new("hello".to_string()))
+                .select(selection)
+                .limit(2);
+            let planned_sel = q_sel.output_schema().await.unwrap();
+            let executed_sel = q_sel
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(planned_sel.fields(), executed_sel[0].schema().fields());
+            assert!(planned_sel.field_with_name("_relevance_score").is_ok());
+            assert!(planned_sel.field_with_name(ROW_ID).is_ok());
+            assert!(executed_sel[0].column_by_name(ROW_ID).is_some());
+        }
     }
 
     // TODO: Implement a good FTS test data generator in lance_datagen.
