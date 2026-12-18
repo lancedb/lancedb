@@ -43,7 +43,7 @@ def test_sync_table_signatures(method):
 
 
 @pytest.fixture(params=[LanceTable, RemoteTable], ids=["local", "remote"])
-def sync_table(request, monkeypatch):
+def sync_table(request):
     """Exercise real sync wrappers with a recording async backend."""
     handle = MagicMock()
     handle.name = "test"
@@ -54,9 +54,8 @@ def sync_table(request, monkeypatch):
     if request.param is RemoteTable:
         table = RemoteTable(handle, "test_db")
     else:
-        table = LanceTable.__new__(LanceTable)
-        table._table = handle
-        monkeypatch.setattr(table, "_ensure_no_legacy_fts_index", lambda: None)
+        handle.current_branch.return_value = None
+        table = LanceTable(MagicMock(uri="memory://"), handle.name, _async=handle)
     return table, handle
 
 
@@ -115,7 +114,12 @@ def test_vector_tuning_options(sync_table):
     }.items():
         assert getattr(config, name) == value
     assert kwargs == dict(
-        wait_timeout=timeout, name="custom_idx", replace=False, train=False
+        wait_timeout=timeout,
+        name="custom_idx",
+        replace=False,
+        train=False,
+        exist_ok=False,
+        progress=None,
     )
 
 
@@ -189,14 +193,49 @@ def test_remote_optimize_options():
     handle.optimize = AsyncMock(side_effect=NotImplementedError("remote optimize"))
     table = RemoteTable(handle, "test_db")
     age = timedelta(days=1)
+    compaction_options = MagicMock()
     with pytest.raises(NotImplementedError, match="remote optimize"):
-        table.optimize(cleanup_older_than=age, delete_unverified=True, retrain=True)
+        table.optimize(
+            cleanup_older_than=age,
+            delete_unverified=True,
+            retrain=True,
+            compaction_options=compaction_options,
+        )
     handle.optimize.assert_awaited_once_with(
         cleanup_older_than=age,
         delete_unverified=True,
         retrain=True,
-        compaction_options=None,
+        compaction_options=compaction_options,
     )
+
+
+def test_sync_table_optimize_returns_stats():
+    # Test LanceTable returns result from _do_optimize
+    handle = MagicMock()
+    handle.current_branch.return_value = None
+    expected_stats = MagicMock()
+    handle._do_optimize = AsyncMock(return_value=expected_stats)
+    lance_table = LanceTable(MagicMock(uri="memory://"), "test", _async=handle)
+
+    stats = lance_table.optimize()
+    handle._do_optimize.assert_awaited_once()
+    assert stats is expected_stats
+
+    # Test RemoteTable returns result from optimize and forwards compaction_options
+    remote_handle = MagicMock()
+    remote_stats = MagicMock()
+    remote_handle.optimize = AsyncMock(return_value=remote_stats)
+    remote_table = RemoteTable(remote_handle, "test_db")
+    opts = MagicMock()
+
+    stats = remote_table.optimize(compaction_options=opts)
+    remote_handle.optimize.assert_awaited_once_with(
+        cleanup_older_than=None,
+        delete_unverified=False,
+        retrain=False,
+        compaction_options=opts,
+    )
+    assert stats is remote_stats
 
 
 @pytest.mark.parametrize(

@@ -169,11 +169,11 @@ public class TableShardStats {
     return new TableShardStats(
         JsonFields.requiredText(node, "shard_id", CONTEXT),
         JsonFields.requiredText(node, "status", CONTEXT),
-        JsonFields.requiredLong(node, "writer_epoch", CONTEXT),
-        JsonFields.requiredLong(node, "manifest_version", CONTEXT),
-        JsonFields.requiredLong(node, "current_generation", CONTEXT),
-        JsonFields.requiredLong(node, "replay_after_wal_entry_position", CONTEXT),
-        JsonFields.requiredLong(node, "wal_entry_position_last_seen", CONTEXT),
+        JsonFields.requiredNonNegativeLong(node, "writer_epoch", CONTEXT),
+        JsonFields.requiredNonNegativeLong(node, "manifest_version", CONTEXT),
+        JsonFields.requiredNonNegativeLong(node, "current_generation", CONTEXT),
+        JsonFields.requiredNonNegativeLong(node, "replay_after_wal_entry_position", CONTEXT),
+        JsonFields.requiredNonNegativeLong(node, "wal_entry_position_last_seen", CONTEXT),
         sstables,
         JsonFields.requiredBoolean(node, "compacting", CONTEXT),
         memtables);

@@ -6,6 +6,7 @@
 import os
 import warnings
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import timedelta
 from functools import cached_property
 from typing import Any, AsyncIterator, Iterator, Optional, Union
@@ -15,7 +16,7 @@ from .background_loop import LOOP
 from .authz import AsyncAuthorization, Authorization
 from .common import URI, sanitize_uri
 from .db import AsyncConnection, DBConnection
-from .remote import ClientConfig, OAuthConfig
+from .remote import ClientConfig, OAuthConfig, TimeoutConfig
 from .remote.db import RemoteDBConnection
 
 
@@ -382,6 +383,16 @@ def connect_catalog(
         client_config = ClientConfig(**client_config)
     if client_config is None:
         client_config = ClientConfig()
+    if (
+        kwargs.get("connection_timeout") is not None
+        or kwargs.get("read_timeout") is not None
+    ):
+        timeout_config = (
+            replace(client_config.timeout_config)
+            if client_config.timeout_config is not None
+            else TimeoutConfig()
+        )
+        client_config = replace(client_config, timeout_config=timeout_config)
     for name, field in (
         ("connection_timeout", "connect_timeout"),
         ("read_timeout", "read_timeout"),

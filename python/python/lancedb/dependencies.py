@@ -143,7 +143,16 @@ def _lazy_import(module_name: str) -> tuple[ModuleType, bool]:
     """
     # check if module is LOADED
     if module_name in sys.modules:
-        return sys.modules[module_name], True
+        loaded_module = sys.modules[module_name]
+        if loaded_module is None:
+            return (
+                _LazyModule(
+                    module_name=module_name,
+                    module_available=False,
+                ),
+                False,
+            )
+        return loaded_module, True
 
     # check if module is AVAILABLE
     try:
@@ -189,7 +198,11 @@ def _might_be(cls: type, type_: str) -> bool:
     # infer whether the given class "might" be associated with the given
     # module (in which case it's reasonable to do a real isinstance check)
     try:
-        return any(f"{type_}." in str(o) for o in cls.mro())
+        return any(
+            isinstance(mod := getattr(o, "__module__", None), str)
+            and (mod == type_ or mod.startswith(f"{type_}."))
+            for o in cls.mro()
+        )
     except TypeError:
         return False
 

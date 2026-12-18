@@ -15,7 +15,7 @@ import {
   newVectorType,
 } from "../arrow";
 import { sanitizeType } from "../sanitize";
-import { getRegistry } from "./registry";
+import { getVariableRegistry } from "./registry";
 
 /**
  * Options for a given embedding function
@@ -29,6 +29,34 @@ export interface EmbeddingFunctionConstructor<
   T extends EmbeddingFunction = EmbeddingFunction,
 > {
   new (modelOptions?: T["TOptions"]): T;
+  /**
+   * The models these options make the function load, other than its default
+   * model, as `[name, revision]` pairs. A function restored from table
+   * metadata only loads them once they are approved with
+   * `EmbeddingFunctionRegistry.allowModel`.
+   *
+   * It is called before the constructor, with the non-sensitive options.
+   */
+  loadedModels?(options: FunctionOptions): [string, string | undefined][];
+  /**
+   * The custom endpoints these options make the function send data to. A
+   * function restored from table metadata only uses them once they are
+   * approved with `EmbeddingFunctionRegistry.allowEndpoint`.
+   *
+   * It is called before the constructor, with the non-sensitive options.
+   */
+  endpoints?(options: FunctionOptions): string[];
+}
+
+/**
+ * Raised when an embedding function restored from table metadata is used
+ * before its options are approved.
+ */
+export class UntrustedEmbeddingConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UntrustedEmbeddingConfigError";
+  }
 }
 
 /**
@@ -87,39 +115,17 @@ export abstract class EmbeddingFunction<
 
   /**
    * Apply variables to the config.
+   *
+   * Secret variables, the default for
+   * `EmbeddingFunctionRegistry.setVar`, only resolve in the keys
+   * returned by {@link getSensitiveKeys}.
    */
   protected resolveVariables(config: Partial<M>): Partial<M> {
     this.#config = config;
-    const registry = getRegistry();
-    const newConfig = { ...config };
-    for (const [key_, value] of Object.entries(newConfig)) {
-      if (
-        this.getSensitiveKeys().includes(key_) &&
-        !value.startsWith("$var:")
-      ) {
-        throw new Error(
-          `The key "${key_}" is sensitive and cannot be set directly. Please use the $var: syntax to set it.`,
-        );
-      }
-      // Makes TS happy (https://stackoverflow.com/a/78391854)
-      const key = key_ as keyof M;
-      if (typeof value === "string" && value.startsWith("$var:")) {
-        const [name, defaultValue] = value.slice(5).split(":", 2);
-        const variableValue = registry.getVar(name);
-        if (!variableValue) {
-          if (defaultValue) {
-            // biome-ignore lint/suspicious/noExplicitAny:
-            newConfig[key] = defaultValue as any;
-          } else {
-            throw new Error(`Variable "${name}" not found`);
-          }
-        } else {
-          // biome-ignore lint/suspicious/noExplicitAny:
-          newConfig[key] = variableValue as any;
-        }
-      }
-    }
-    return newConfig;
+    return getVariableRegistry().resolveVariables(
+      config,
+      this.getSensitiveKeys(),
+    ) as Partial<M>;
   }
 
   /**
@@ -142,6 +148,8 @@ export abstract class EmbeddingFunction<
     optionsOrDatatype: Partial<FieldOptions> | DataType,
   ): [DataType, Map<string, EmbeddingFunction>] {
     let datatype =
+      typeof optionsOrDatatype === "object" &&
+      optionsOrDatatype !== null &&
       "datatype" in optionsOrDatatype
         ? optionsOrDatatype.datatype
         : optionsOrDatatype;
@@ -169,18 +177,19 @@ export abstract class EmbeddingFunction<
     let vectorType: DataType;
     let dims: number | undefined = this.ndims();
 
-    // `func.vectorField(new Float32())`
     if (optionsOrDatatype === undefined) {
       dtype = new Float32();
-    } else if (!("datatype" in optionsOrDatatype)) {
-      dtype = sanitizeType(optionsOrDatatype);
+    } else if (isFieldOptions(optionsOrDatatype)) {
+      // `func.vectorField({ datatype: new Float32(), dims: 10 })`
+      // or `func.vectorField({ dims: 10 })`
+      dims = dims ?? optionsOrDatatype.dims;
+      dtype =
+        optionsOrDatatype.datatype !== undefined
+          ? sanitizeType(optionsOrDatatype.datatype)
+          : undefined;
     } else {
-      // `func.vectorField({
-      //  datatype: new Float32(),
-      //  dims: 10
-      // })`
-      dims = dims ?? optionsOrDatatype?.dims;
-      dtype = sanitizeType(optionsOrDatatype?.datatype);
+      // `func.vectorField(new Float32())`
+      dtype = sanitizeType(optionsOrDatatype);
     }
 
     if (dtype !== undefined) {
@@ -273,7 +282,100 @@ export abstract class TextEmbeddingFunction<
   }
 }
 
+/**
+ * Stands in for an embedding function restored from table metadata whose
+ * options aren't approved yet. Computing embeddings throws
+ * {@link UntrustedEmbeddingConfigError}, which says how to approve them.
+ * Writing the table's metadata again keeps the original options.
+ */
+export class UntrustedEmbeddingFunction extends EmbeddingFunction {
+  readonly functionName: string;
+  readonly reasons: string[];
+  #options: FunctionOptions;
+
+  constructor(
+    functionName: string,
+    options: FunctionOptions,
+    reasons: string[],
+  ) {
+    super();
+    this.functionName = functionName;
+    this.#options = options;
+    this.reasons = reasons;
+  }
+
+  // biome-ignore lint/suspicious/noExplicitAny :
+  override toJSON(): Record<string, any> {
+    return JSON.parse(JSON.stringify(this.#options));
+  }
+
+  embeddingDataType(): Float {
+    return new Float32();
+  }
+
+  computeSourceEmbeddings(): Promise<number[][]> {
+    return Promise.reject(this.#error());
+  }
+
+  override computeQueryEmbeddings(): Promise<Awaited<IntoVector>> {
+    return Promise.reject(this.#error());
+  }
+
+  #error(): UntrustedEmbeddingConfigError {
+    const reasons = this.reasons.map((reason) => `\n  - ${reason}`).join("");
+    return new UntrustedEmbeddingConfigError(
+      `Embedding function "${this.functionName}" was restored from table ` +
+        `metadata, which anyone who can write the table controls. It won't ` +
+        `compute embeddings until you approve its options. It${reasons}`,
+    );
+  }
+}
+
+/**
+ * Embed only the texts that aren't null, in one `embed` call, and return null
+ * in place of the others. Callers that pass no nulls get none back.
+ * @internal
+ */
+export async function embedNonNullTexts(
+  texts: string[],
+  embed: (texts: string[]) => Promise<number[][]>,
+): Promise<number[][]> {
+  if (texts.length === 0) {
+    return [];
+  }
+  const present = texts.filter((text) => text != null);
+  if (present.length === texts.length) {
+    return embed(texts);
+  }
+  const vectors = present.length > 0 ? await embed(present) : [];
+  if (vectors.length !== present.length) {
+    throw new Error(
+      "Embedding function did not return an embedding for each input element",
+    );
+  }
+  let next = 0;
+  return texts.map((text) =>
+    text == null ? null : vectors[next++],
+  ) as number[][];
+}
+
 export interface FieldOptions<T extends DataType = DataType> {
   datatype: T;
   dims?: number;
+}
+
+function isFieldOptions(
+  value: Partial<FieldOptions> | DataType,
+): value is Partial<FieldOptions> {
+  if (typeof value !== "object" || value === null || "typeId" in value) {
+    return false;
+  }
+  if ("datatype" in value || "dims" in value) {
+    return true;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return (
+    (proto === null || Object.getPrototypeOf(proto) === null) &&
+    Object.keys(value).length === 0
+  );
 }

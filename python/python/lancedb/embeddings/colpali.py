@@ -4,19 +4,22 @@
 
 from functools import lru_cache
 from logging import warning
-from typing import List, Union, Optional, Any, Callable
+from typing import List, Union, Optional, Any, Callable, Tuple
+from urllib.error import HTTPError
+from urllib.parse import urlparse
 import numpy as np
 import io
 import warnings
+from pydantic import Field
 
 from ..util import attempt_import_or_raise
-from .base import EmbeddingFunction
+from .base import ImageEmbeddingFunction
 from .registry import register
-from .utils import TEXT, IMAGES, is_flash_attn_2_available
+from .utils import TEXT, IMAGES, _ImageDownloadError, is_flash_attn_2_available
 
 
-@register("colpali")
-class ColPaliEmbeddings(EmbeddingFunction):
+@register("colpali", safe_to_restore=True)
+class ColPaliEmbeddings(ImageEmbeddingFunction):
     """
     An embedding function that uses the ColPali engine for
     multimodal multi-vector embeddings.
@@ -41,7 +44,8 @@ class ColPaliEmbeddings(EmbeddingFunction):
     use_token_pooling : bool
         DEPRECATED. Whether to use token pooling. Use `pooling_strategy` instead.
     pooling_strategy : str, optional
-        The token pooling strategy to use, by default "hierarchical".
+        The token pooling strategy for image embeddings, by default
+        "hierarchical". Query embeddings are not pooled.
         - "hierarchical": Progressively pools tokens to reduce sequence length.
         - "lambda": A simpler pooling that uses a custom `pooling_func`.
     pooling_func : typing.Callable, optional
@@ -65,7 +69,7 @@ class ColPaliEmbeddings(EmbeddingFunction):
     pooling_func: Optional[Any] = None
     pool_factor: int = 2
     quantization_config: Optional[Any] = None
-    batch_size: int = 2
+    batch_size: int = Field(default=2, gt=0)
     offload_folder: Optional[str] = None
 
     _model = None
@@ -103,11 +107,17 @@ class ColPaliEmbeddings(EmbeddingFunction):
         if device == "mps" and dtype == "bfloat16":
             dtype = "float32"  # Avoid NaNs on MPS
 
+        load_model = self._load_model
+        if self.quantization_config is not None:
+            # BitsAndBytesConfig is mutable and unhashable. Load it without
+            # using it as an lru_cache key; keep caching unquantized models.
+            load_model = self._load_model.__wrapped__
+
         (
             self._model,
             self._processor,
             self._token_pooler,
-        ) = self._load_model(
+        ) = load_model(
             self.model_name,
             dtype,
             device,
@@ -115,6 +125,9 @@ class ColPaliEmbeddings(EmbeddingFunction):
             self.pooling_func,
             self.quantization_config,
         )
+
+    def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
+        return [] if self._uses_default("model_name") else [(self.model_name, None)]
 
     @staticmethod
     @lru_cache(maxsize=1)
@@ -174,6 +187,12 @@ class ColPaliEmbeddings(EmbeddingFunction):
         if model_class is None:
             raise ValueError(f"Unsupported model: {model_name}")
 
+        model_kwargs = {}
+        if quantization_config is not None:
+            # Place quantized weights while loading; casting them afterwards
+            # is not supported by Transformers' bitsandbytes integration.
+            model_kwargs["device_map"] = {"": device}
+
         model = model_class.from_pretrained(
             model_name,
             torch_dtype=torch_dtype,
@@ -184,9 +203,11 @@ class ColPaliEmbeddings(EmbeddingFunction):
             if is_flash_attn_2_available()
             else None,
             low_cpu_mem_usage=True,
+            **model_kwargs,
         ).eval()
-        model = model.to(device)
-        model = model.to(torch_dtype)  # Force cast after moving to device
+        if quantization_config is None:
+            model = model.to(device)
+            model = model.to(torch_dtype)  # Force cast after moving to device
         processor = processor_class.from_pretrained(model_name)
 
         token_pooler = None
@@ -210,48 +231,34 @@ class ColPaliEmbeddings(EmbeddingFunction):
             with torch.no_grad():
                 query_embeddings = self._model(**batch_queries)
 
-            if self.pooling_strategy and self._token_pooler is not None:
-                query_embeddings = self._token_pooler.pool_embeddings(
-                    query_embeddings,
-                    pool_factor=self.pool_factor,
-                    padding=True,
-                    padding_side=self._processor.tokenizer.padding_side,
-                )
-
             self._vector_dim = query_embeddings[0].shape[-1]
         return self._vector_dim
 
-    def _process_embeddings(self, embeddings):
+    def _process_embeddings(self, embeddings, attention_mask, pool=False):
         """
-        Format model embeddings into List[List[float]].
-        Use token pooling if enabled.
+        Format model embeddings into List[List[float]], keeping only the rows
+        of each input's own tokens, not the batch padding. Use token pooling
+        if `pool` is set and pooling is enabled.
         """
         torch = attempt_import_or_raise("torch", "torch")
-        if self.pooling_strategy and self._token_pooler is not None:
+        mask = attention_mask.bool()
+        embeddings = [item[item_mask] for item, item_mask in zip(embeddings, mask)]
+        if pool and self.pooling_strategy and self._token_pooler is not None:
             if self.pooling_strategy == "hierarchical":
                 embeddings = self._token_pooler.pool_embeddings(
-                    embeddings,
-                    pool_factor=self.pool_factor,
-                    padding=True,
-                    padding_side=self._processor.tokenizer.padding_side,
+                    embeddings, pool_factor=self.pool_factor
                 )
             elif self.pooling_strategy == "lambda":
-                embeddings = self._token_pooler.pool_embeddings(
-                    embeddings,
-                    padding=True,
-                    padding_side=self._processor.tokenizer.padding_side,
-                )
+                embeddings = self._token_pooler.pool_embeddings(embeddings)
 
-        if isinstance(embeddings, torch.Tensor):
-            tensors = embeddings.detach().cpu()
-            if tensors.dtype == torch.bfloat16:
-                tensors = tensors.to(torch.float32)
-            return (
-                tensors.numpy()
-                .astype(np.float64 if self.dtype == "float64" else np.float32)
-                .tolist()
-            )
-        return []
+        dtype = np.float64 if self.dtype == "float64" else np.float32
+        result = []
+        for item in embeddings:
+            item = item.detach().cpu()
+            if item.dtype == torch.bfloat16:
+                item = item.to(torch.float32)
+            result.append(item.numpy().astype(dtype).tolist())
+        return result
 
     def generate_text_embeddings(self, text: TEXT) -> List[List[List[float]]]:
         """
@@ -269,34 +276,49 @@ class ColPaliEmbeddings(EmbeddingFunction):
             with torch.no_grad():
                 query_embeddings = self._model(**batch_queries)
             query_embeddings = torch.nan_to_num(query_embeddings)
-            all_embeddings.extend(self._process_embeddings(query_embeddings))
+            all_embeddings.extend(
+                self._process_embeddings(
+                    query_embeddings, batch_queries["attention_mask"]
+                )
+            )
         return all_embeddings
+
+    def sanitize_input(self, images: IMAGES):
+        if isinstance(images, bytes):
+            return [images]
+        return super().sanitize_input(images)
 
     def _prepare_images(self, images: IMAGES) -> List:
         """
         Convert image inputs to PIL Images.
         """
         PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
-        requests = attempt_import_or_raise("requests", "requests")
         images = self.sanitize_input(images)
         pil_images = []
         try:
             for image in images:
                 if isinstance(image, str):
-                    if image.startswith(("http://", "https://")):
-                        response = requests.get(image, timeout=10)
-                        response.raise_for_status()
-                        pil_images.append(PIL_Image.open(io.BytesIO(response.content)))
+                    if urlparse(image).scheme in ("http", "https"):
+                        image_bytes = self._fetch_image_url(image)
+                        with (
+                            io.BytesIO(image_bytes) as stream,
+                            PIL_Image.open(stream) as im,
+                        ):
+                            pil_images.append(im.copy())
                     else:
                         with PIL_Image.open(image) as im:
                             pil_images.append(im.copy())
                 elif isinstance(image, bytes):
-                    pil_images.append(PIL_Image.open(io.BytesIO(image)))
+                    with io.BytesIO(image) as stream, PIL_Image.open(stream) as im:
+                        pil_images.append(im.copy())
                 else:
                     # Assume it's a PIL Image; will raise if invalid
                     pil_images.append(image)
+        except (_ImageDownloadError, HTTPError, ConnectionError):
+            # Keep download policy failures and HTTP status codes visible to retries.
+            raise
         except Exception as e:
-            raise ValueError(f"Failed to process image: {e}")
+            raise ValueError(f"Failed to process image: {e}") from e
 
         return pil_images
 
@@ -316,7 +338,11 @@ class ColPaliEmbeddings(EmbeddingFunction):
             with torch.no_grad():
                 image_embeddings = self._model(**batch_images)
             image_embeddings = torch.nan_to_num(image_embeddings)
-            all_embeddings.extend(self._process_embeddings(image_embeddings))
+            all_embeddings.extend(
+                self._process_embeddings(
+                    image_embeddings, batch_images["attention_mask"], pool=True
+                )
+            )
         return all_embeddings
 
     def compute_query_embeddings(
@@ -333,9 +359,10 @@ class ColPaliEmbeddings(EmbeddingFunction):
 
     def compute_source_embeddings(
         self, images: IMAGES, *args, **kwargs
-    ) -> List[List[List[float]]]:
+    ) -> List[Optional[List[List[float]]]]:
         """
-        Compute embeddings for a batch of source images.
+        Compute embeddings for a batch of source images. Null rows get a null
+        embedding.
 
         Parameters
         ----------
@@ -343,4 +370,6 @@ class ColPaliEmbeddings(EmbeddingFunction):
             Batch of images (paths, URLs, bytes, or PIL Images).
         """
         images = self.sanitize_input(images)
-        return self.generate_image_embeddings(images)
+        valid = [image for image in images if image is not None]
+        rows = iter(self.generate_image_embeddings(valid))
+        return [None if image is None else next(rows) for image in images]

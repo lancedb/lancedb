@@ -9,6 +9,7 @@ import base64
 import importlib
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import textwrap
@@ -17,11 +18,20 @@ import warnings
 from pathlib import Path
 from typing import Annotated, Optional, get_type_hints
 
+import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 
-from lancedb import col
-from lancedb.functions import FunctionDefinition, FunctionVersion, function, udf
+from lancedb import blob, col
+from lancedb.functions import (
+    Table,
+    BlobWriter,
+    FunctionDefinition,
+    FunctionVersion,
+    function,
+    udf,
+)
 
 FIXTURES = (
     Path(__file__).parents[3]
@@ -47,12 +57,14 @@ def bundle_files(definition) -> dict[str, str]:
 def helper_package(tmp_path, monkeypatch):
     """A local package on sys.path, the way a project's own helpers are."""
 
-    def write(name: str, files: dict[str, str]):
+    def write(name: str, files: dict[str, str | bytes]):
         root = tmp_path / name
         for path, source in files.items():
             target = root / path
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(textwrap.dedent(source))
+            if isinstance(source, str):
+                source = textwrap.dedent(source).encode("utf-8")
+            target.write_bytes(source)
         monkeypatch.syspath_prepend(str(tmp_path))
         for module in [
             module for module in sys.modules if module.split(".")[0] == name
@@ -118,6 +130,96 @@ def test_class_function_declares_inputs_output_and_initialization():
     assert "class scale:" in source and "@function" not in source
 
 
+class Embed:
+    def __init__(self, width: int, scale: float, *, bias: float = 0.0):
+        self.width = width
+        self.scale = scale
+        self.bias = bias
+
+    def __call__(self, x: float | None) -> list[float]:
+        return [0.0 if x is None else x * self.scale + self.bias] * self.width
+
+
+@function(init={"bias": None, "offsets": [2, 3]})
+class Shift:
+    def __init__(self, offsets: list[int], bias: int = 4):
+        self.delta = offsets.pop() + bias
+
+    def __call__(self, x: int) -> int:
+        return x + self.delta
+
+
+def test_definition_fixes_embedding_width_across_instances_and_dry_runs():
+    def embedding(width):
+        return function(
+            Embed, init={"width": width}, output_schema=pa.list_(pa.float32(), width)
+        )
+
+    versions = [embedding(384), embedding(512)]
+    batch = pa.record_batch({"x": [None, 3.0]})
+    for width, definition in zip((384, 512), versions):
+        request = definition.registration_request
+        assert [f.name for f in request.signature.initialization] == ["scale", "bias"]
+        signature = json.loads(request.to_canonical_json())["signature"]
+        assert signature["fixed_initialization"] == [
+            {
+                "field": {"name": "width", "arrow_type": "int64", "nullable": False},
+                "value": width,
+            }
+        ]
+        payload = json.loads(
+            (FIXTURES / "remote_function_version.canonical.json").read_text()
+        )
+        version = FunctionVersion.from_json(
+            json.dumps({**payload, "signature": signature})
+        )
+        assert version.signature == request.signature
+        assert version(x=col("x"), scale=2).initialization == {"scale": 2}
+        with pytest.raises(TypeError, match="width"):
+            version(x=col("x"), scale=2, width=width)
+        with pytest.raises(TypeError, match="width"):
+            definition(2, width=width)
+        with pytest.raises(TypeError):
+            definition(2, 1)
+        with pytest.raises(ValueError, match="width"):
+            definition.dry_run(batch, init={"scale": 2, "width": width})
+        instance = definition(2, bias=1)
+        assert instance(None) == [0.0] * width
+        assert instance(3) == [7.0] * width
+        result = definition.dry_run(batch, init={"scale": 2, "bias": 1})
+        assert result.values.to_pylist() == [[0.0] * width, [7.0] * width]
+
+
+def test_fixed_initialization_snapshots_values_and_applies_defaults():
+    assert Shift()(1) == Shift()(1) == 8
+    request = json.loads(Shift.registration_request.to_canonical_json())
+    assert "initialization" not in request["signature"]
+    assert [p["value"] for p in request["signature"]["fixed_initialization"]] == [
+        [2, 3],
+        None,
+    ]
+    schema = pa.schema([pa.field("x", pa.int64(), nullable=False)])
+    result = Shift.dry_run(pa.record_batch([[1]], schema=schema))
+    assert result.values.to_pylist() == [8]
+
+
+def test_fixed_initialization_is_checked_at_definition():
+    with pytest.raises(TypeError, match="class"):
+        function(lambda x: x, init={"width": 1})
+    with pytest.raises(ValueError, match="unknown"):
+        function(Embed, init={"unknown": 1})
+    with pytest.raises(TypeError, match="width"):
+        function(Embed, init={"width": True})
+    with pytest.raises(TypeError, match="constant"):
+        function(Embed, init={"width": col("x")})
+    with pytest.raises(ValueError, match="width"):
+        function(Embed, init={"width": None})
+    assert (
+        function(Embed, init={}).registration_request
+        == function(Embed).registration_request
+    )
+
+
 def test_function_without_initialization_keeps_its_wire_form():
     @function
     def double(value: int) -> int:
@@ -125,45 +227,119 @@ def test_function_without_initialization_keeps_its_wire_form():
 
     request = json.loads(double.registration_request.to_canonical_json())
     assert "initialization" not in request["signature"]
+    assert "fixed_initialization" not in request["signature"]
     assert request["artifact"]["kind"] == "python_callable"
 
 
-@pytest.mark.filterwarnings("ignore:lancedb.udf is deprecated:DeprecationWarning")
-@pytest.mark.parametrize("decorator", [function, udf])
-@pytest.mark.parametrize("explicit_schemas", [False, True])
+_CHUNK = pa.struct([pa.field("text", pa.string(), False), ("ordinal", pa.int64())])
+_CHUNK_FIELDS = [
+    {"name": "text", "arrow_type": "utf8", "nullable": False},
+    {"name": "ordinal", "arrow_type": "int64", "nullable": True},
+]
+
+
 @pytest.mark.parametrize("class_function", [False, True])
+def test_generator_function_registers_a_table_output(helper_package, class_function):
+    signature = "__call__(self, body: str)" if class_function else "chunk(body: str)"
+    source = (
+        f"def {signature} -> Table[Chunk]:\n    yield {{'text': body, 'ordinal': 0}}\n"
+    )
+    if class_function:
+        source = "class chunk:\n" + textwrap.indent(source, "    ")
+    header = (
+        "from typing import Annotated\n"
+        "import pyarrow as pa\n"
+        "from lancedb.functions import Table\n"
+        "Chunk = Annotated[dict, pa.struct([pa.field('text', pa.string(), False), "
+        "('ordinal', pa.int64())])]\n"
+    )
+    module = helper_package("fx_table", {"__init__.py": header + source})
+    request = json.loads(
+        function(module.chunk).registration_request.to_canonical_json()
+    )
+    assert request["signature"]["output"] == {"kind": "table", "fields": _CHUNK_FIELDS}
+
+
+@pytest.mark.parametrize("output_schema", [pa.schema(_CHUNK), _CHUNK])
+def test_generator_function_takes_its_rows_from_output_schema(output_schema):
+    @function(
+        input_schema=pa.schema([pa.field("body", pa.string(), nullable=False)]),
+        output_schema=output_schema,
+    )
+    def chunk(body) -> Table:
+        yield {"text": body, "ordinal": 0}
+
+    output = json.loads(chunk.registration_request.to_canonical_json())["signature"][
+        "output"
+    ]
+    assert output == {"kind": "table", "fields": _CHUNK_FIELDS}
+
+
 @pytest.mark.parametrize(
-    ("declaration", "statement"),
+    ("source", "options", "message"),
     [
-        ("def", "yield value"),
-        ("def", "yield from [value]"),
-        ("async def", "yield value"),
+        ("async def f(value: int) -> int:\n    yield value\n", {}, "async generator"),
+        ("def f(value: int) -> int:\n    yield value\n", {}, "returns a table"),
+        (
+            "def f(value: int) -> Iterator[Chunk]:\n    yield value\n",
+            {},
+            "returns a table",
+        ),
+        (
+            "def f(value):\n    yield value\n",
+            {
+                "input_schema": pa.schema([pa.field("value", pa.int64(), False)]),
+                "output_schema": pa.schema(_CHUNK),
+            },
+            "returns a table",
+        ),
+        ("def f(value: int) -> Table:\n    yield value\n", {}, "needs its columns"),
+        (
+            "def f(value: int) -> Table[Chunk]:\n    return value\n",
+            {},
+            "must be a generator",
+        ),
+        (
+            "def f(value: int) -> Table[int]:\n    yield value\n",
+            {},
+            "rows of a struct type",
+        ),
+        (
+            "def f(value: int) -> Table[Optional[Chunk]]:\n    yield None\n",
+            {},
+            "cannot yield None rows",
+        ),
+        (
+            "def f(value) -> Table:\n    yield value\n",
+            {
+                "input_schema": pa.schema([pa.field("value", pa.int64(), False)]),
+                "output_schema": pa.int64(),
+            },
+            "rows of a struct type",
+        ),
+        (
+            "def f(value: pa.Array) -> Table:\n    yield value\n",
+            {
+                "input_schema": pa.schema([pa.field("value", pa.int64(), False)]),
+                "output_schema": pa.schema(_CHUNK),
+            },
+            "one row per call",
+        ),
     ],
 )
-def test_generator_functions_are_rejected_at_decoration(
-    helper_package, decorator, explicit_schemas, class_function, declaration, statement
+def test_generator_function_rejects_a_non_table_declaration(
+    helper_package, source, options, message
 ):
-    signature = (
-        "__call__(self, value: int)" if class_function else "generates(value: int)"
+    header = (
+        "from collections.abc import Iterator\n"
+        "from typing import Annotated, Optional\n"
+        "import pyarrow as pa\n"
+        "from lancedb.functions import Table\n"
+        "Chunk = Annotated[dict, pa.struct([('text', pa.string())])]\n"
     )
-    source = f"{declaration} {signature} -> int:\n    {statement}\n"
-    if class_function:
-        source = "class generates:\n" + textwrap.indent(source, "    ")
-    module = helper_package("fx_generator", {"__init__.py": source})
-    options = (
-        {
-            "input_schema": pa.schema([pa.field("value", pa.int64(), nullable=False)]),
-            "output_schema": pa.int64(),
-        }
-        if explicit_schemas
-        else {}
-    )
-    with pytest.raises(TypeError) as error:
-        decorator(**options)(module.generates)
-    message = str(error.value)
-    assert "generator Functions are not supported" in message
-    assert "return a value" in message
-    assert "return a list" in message
+    module = helper_package("fx_generator", {"__init__.py": header + source})
+    with pytest.raises(TypeError, match=message):
+        function(**options)(module.f)
 
 
 @pytest.mark.filterwarnings("ignore:lancedb.udf is deprecated:DeprecationWarning")
@@ -234,10 +410,15 @@ def test_function_can_return_a_list_from_a_generator_expression():
 @pytest.mark.parametrize(
     ("global_value", "value_type"),
     [
-        ("pa.struct([('label', pa.string())])", "StructType"),
-        ("(1, (pa.int64(),))", "DataType"),
-        ("{'label': 1}", "dict"),
         ("float('inf')", "float"),
+        ("{'label': float('nan')}", "float"),
+        ("[1, (2, object())]", "object"),
+        ("{'labels': range(2)}", "range"),
+        ("pa.array([1])", "Int64Array"),
+        ("np.array(['label'])", "ndarray with dtype <U5"),
+        ("np.array([1.0], dtype=np.longdouble)", "ndarray with dtype"),
+        ("np.datetime64('2026-01-01')", "datetime64 with dtype datetime64[D]"),
+        ("np.ma.masked_array([1.0])", "MaskedArray"),
     ],
 )
 def test_unsupported_global_names_value_and_remedy(
@@ -254,8 +435,8 @@ def test_unsupported_global_names_value_and_remedy(
     module = helper_package(
         "fx_unsupported_global",
         {
-            "__init__.py": f"import pyarrow as pa\nCAPTURED_VALUE = {global_value}\n"
-            + definition
+            "__init__.py": "import numpy as np\nimport pyarrow as pa\n"
+            f"CAPTURED_VALUE = {global_value}\n" + definition
         },
     )
     with pytest.raises(TypeError) as error:
@@ -282,6 +463,256 @@ def test_supported_nested_literal_global_still_packages(helper_package):
     exec(compile(artifact(definition), "user_function.py", "exec"), namespace)
     assert namespace["uses_global"](3) == 4
     assert namespace["CAPTURED_VALUE"] == module.CAPTURED_VALUE
+
+
+@pytest.mark.parametrize("kind", ["function", "class"])
+def test_arrow_and_structured_globals_are_captured(helper_package, kind):
+    body = (
+        "    if x is None:\n"
+        "        return (LABELS, EMPTY, ARROW, WEIGHTS, NUMPY)\n"
+        "    rows = [{'label': 'pick', 'score': LABELS['pick']}] * len(x)\n"
+        "    return pa.array(rows, type=OUT_TYPE)\n"
+    )
+    definition = (
+        "class judge:\n    def __call__(self, x: pa.Array) -> pa.Array:\n"
+        + textwrap.indent(body, "    ")
+        if kind == "class"
+        else "def judge(x: pa.Array) -> pa.Array:\n" + body
+    )
+    module = helper_package(
+        "fx_structured_global",
+        {
+            "__init__.py": textwrap.dedent("""
+                import numpy as np
+                import pyarrow as pa
+
+                OUT_TYPE = pa.struct(
+                    [pa.field("label", pa.string()), pa.field("score", pa.int32())]
+                )
+                LABELS = {
+                    "pick": 0,
+                    "place": 1,
+                    "nested": [None, (1.5, b"x"), {"deep": frozenset({"b", "a"})}],
+                }
+                EMPTY = ([], {}, set(), frozenset(), ())
+                ARROW = {
+                    "field": pa.field(
+                        "score", pa.int32(), nullable=False, metadata={"unit": "pts"}
+                    ),
+                    "schema": pa.schema(
+                        [pa.field("label", pa.dictionary(pa.int8(), pa.utf8(), True))],
+                        metadata={"version": "1"},
+                    ),
+                    "tensor": pa.fixed_shape_tensor(pa.float32(), [2, 2]),
+                }
+                WEIGHTS = np.array([[0.1, 0.2], [0.3, 0.4]], dtype=np.float32)
+                NUMPY = (
+                    np.float32(0.5),
+                    np.True_,
+                    np.uint64(2**64 - 1),
+                    np.array(1.5),
+                    np.zeros((0, 3), dtype=np.int16),
+                    np.array([1.0, -0.0], dtype=">f8"),
+                )
+            """)
+            + definition
+        },
+    )
+    out_type = module.OUT_TYPE
+    packaged = function(
+        input_schema=pa.schema([pa.field("x", pa.int64(), nullable=False)]),
+        output_schema=pa.field("out", out_type, nullable=False),
+    )(module.judge)
+    source = artifact(packaged).decode()
+    assert "import numpy as _lancedb_numpy" in source
+    assert "import pyarrow as _lancedb_pyarrow" in source
+
+    namespace = {}
+    exec(compile(source, "user_function.py", "exec"), namespace)
+    call = namespace["judge"]() if kind == "class" else namespace["judge"]
+    result = call(pa.array([1, 2]))
+    assert result.type == out_type
+    assert result.to_pylist() == [{"label": "pick", "score": 0}] * 2
+    assert namespace["OUT_TYPE"] == out_type
+
+    assert namespace["LABELS"] == module.LABELS
+    assert list(namespace["LABELS"]) == list(module.LABELS)
+    assert namespace["EMPTY"] == module.EMPTY
+    assert [type(value) for value in namespace["EMPTY"]] == [
+        type(value) for value in module.EMPTY
+    ]
+    for key, value in module.ARROW.items():
+        assert namespace["ARROW"][key].equals(value, check_metadata=True)
+        assert type(namespace["ARROW"][key]) is type(value)
+
+    weights = namespace["WEIGHTS"]
+    assert weights.dtype == module.WEIGHTS.dtype
+    assert np.array_equal(weights, module.WEIGHTS)
+    for captured, original in zip(namespace["NUMPY"], module.NUMPY, strict=True):
+        assert type(captured) is type(original)
+        assert captured.dtype == original.dtype
+        assert np.shape(captured) == np.shape(original)
+        assert np.array_equal(captured, original)
+    assert np.signbit(namespace["NUMPY"][-1][1])
+
+
+@pytest.mark.parametrize("kind", ["function", "class"])
+@pytest.mark.parametrize("shape", [(0,), (0, 3), (2, 0, 3), (500_000, 0)])
+def test_empty_numpy_captures_preserve_shape_without_expanding(
+    helper_package, kind, shape
+):
+    definition = (
+        "class empty_size:\n    def __call__(self, value: int) -> int:\n"
+        "        return value + EMPTY.size\n"
+        if kind == "class"
+        else "def empty_size(value: int) -> int:\n    return value + EMPTY.size\n"
+    )
+    module = helper_package(
+        "fx_empty_numpy_global",
+        {
+            "__init__.py": "import numpy as np\n"
+            f"EMPTY = np.empty({shape!r}, dtype='>i2')\n" + definition
+        },
+    )
+    source = artifact(function(module.empty_size))
+    assert len(source) < 1024
+    namespace = {}
+    exec(compile(source, "user_function.py", "exec"), namespace)
+    captured = namespace["EMPTY"]
+    assert captured.shape == shape
+    assert captured.dtype == module.EMPTY.dtype
+    assert captured.size == 0
+    call = namespace["empty_size"]() if kind == "class" else namespace["empty_size"]
+    assert call(7) == 7
+
+
+def test_captured_containers_are_copied_when_decorated(helper_package):
+    module = helper_package(
+        "fx_captured_copy",
+        {
+            "__init__.py": """
+                SHARED = [1, 2]
+                CONFIG = {"shared": SHARED, "again": SHARED}
+
+                def uses_config(value: int) -> int:
+                    return value + len(CONFIG["shared"]) + len(SHARED)
+            """
+        },
+    )
+    definition = function(module.uses_config)
+    module.SHARED.append(3)
+
+    namespace = {}
+    exec(compile(artifact(definition), "user_function.py", "exec"), namespace)
+    assert namespace["SHARED"] == [1, 2]
+    assert namespace["CONFIG"] == {"shared": [1, 2], "again": [1, 2]}
+    assert namespace["CONFIG"]["shared"] is not namespace["CONFIG"]["again"]
+    assert namespace["CONFIG"]["shared"] is not namespace["SHARED"]
+    assert namespace["uses_config"](1) == 5
+
+
+def test_captured_sets_package_deterministically(tmp_path):
+    script = tmp_path / "sets.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import json
+
+            from lancedb import function
+
+            WORDS = {f"word{index}" for index in range(20)}
+            MIXED = frozenset({("pair", 1), b"bytes", None, 2.5, "text"})
+
+            @function
+            def known(word: str) -> bool:
+                return word in WORDS or word in MIXED
+
+            print(json.dumps([
+                known.registration_request.artifact.digest,
+                list(WORDS),
+            ]))
+            """
+        )
+    )
+    runs = []
+    for seed in ("0", "1", "2", "3"):
+        result = subprocess.run(
+            [sys.executable, str(script)],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PYTHONHASHSEED": seed},
+        )
+        assert result.returncode == 0, result.stderr
+        runs.append(json.loads(result.stdout))
+    # Hash randomization reorders the client's set; the artifact must not change.
+    assert len({tuple(order) for _, order in runs}) > 1
+    assert len({digest for digest, _ in runs}) == 1
+
+
+@pytest.mark.parametrize(
+    ("global_value", "message"),
+    [
+        ("list(range(300_000))", "too large to capture"),
+        ("np.zeros(2_000_000)", "too large to capture"),
+        ("'x' * (1024 * 1024)", "too large to capture"),
+        ("functools.reduce(lambda inner, _: [inner], range(40), [])", "32 levels"),
+        ("_cycle()", "contains itself"),
+        ("pa.schema([pa.field('x', pa.list_(_Extension()))])", "defined in Python"),
+    ],
+)
+def test_captured_value_limits_name_the_global(helper_package, global_value, message):
+    module = helper_package(
+        "fx_captured_limits",
+        {
+            "__init__.py": textwrap.dedent("""
+                import functools
+
+                import numpy as np
+                import pyarrow as pa
+
+                class _Extension(pa.ExtensionType):
+                    def __init__(self):
+                        super().__init__(pa.int64(), "fx.extension")
+
+                    def __arrow_ext_serialize__(self):
+                        return b""
+
+                    @classmethod
+                    def __arrow_ext_deserialize__(cls, storage_type, serialized):
+                        return cls()
+
+                def _cycle():
+                    value = []
+                    value.append(value)
+                    return value
+            """)
+            + f"CAPTURED_VALUE = {global_value}\n"
+            "def uses_global(value: int) -> int:\n"
+            "    return value if CAPTURED_VALUE else 0\n"
+        },
+    )
+    with pytest.raises((TypeError, ValueError)) as error:
+        function(module.uses_global)
+    assert "CAPTURED_VALUE" in str(error.value)
+    assert message in str(error.value)
+    assert "inside the function or class body" in str(error.value)
+
+
+def test_captured_sets_keep_their_builtins(helper_package):
+    module = helper_package(
+        "fx_captured_builtins",
+        {
+            "__init__.py": """
+                STOP = frozenset({"a"})
+                frozenset = ("shadowed",)
+
+                def uses_sets(word: str) -> bool:
+                    return word in STOP or word in frozenset
+            """
+        },
+    )
+    with pytest.raises(ValueError, match="cannot package 'frozenset'"):
+        function(module.uses_sets)
 
 
 @pytest.mark.parametrize("annotation", ["Array", "RecordBatch"])
@@ -323,6 +754,245 @@ def test_array_batch_annotations_accept_explicit_schemas():
     assert signature.output.nullable is False
     values = pa.array([1, 2, 3])
     assert identity(values).equals(values)
+
+
+def test_batch_functions_take_one_array_parameter_per_input_column():
+    @function(
+        input_schema=pa.schema(
+            [
+                pa.field("value", pa.float64(), nullable=False),
+                pa.field("weight", pa.float64(), nullable=False),
+            ]
+        ),
+        output_schema=pa.float64(),
+    )
+    def weighted_score(value: pa.Array, weight: pa.Array) -> pa.Array:
+        return pc.multiply(value, weight)
+
+    signature = weighted_score.registration_request.signature
+    assert [parameter.name for parameter in signature.inputs] == ["value", "weight"]
+    result = weighted_score(pa.array([1.0, 2.0]), pa.array([3.0, 4.0]))
+    assert result.to_pylist() == [3.0, 8.0]
+
+
+@pytest.mark.parametrize(
+    "invoke",
+    [
+        lambda definition: definition(col("value")),
+        lambda definition: definition(value=col("value")),
+        lambda definition: definition(value=col("value") * 2),
+    ],
+    ids=["positional", "keyword", "derived"],
+)
+def test_definition_calls_reject_expr_inputs_before_user_code(invoke):
+    @function
+    def double(value: float) -> float:
+        raise AssertionError("user code ran")
+
+    with pytest.raises(TypeError, match="registered FunctionVersion"):
+        invoke(double)
+
+
+def test_class_definition_binds_initialization_only_on_a_version():
+    with pytest.raises(TypeError, match="registered FunctionVersion"):
+        scale(factor=col("factor"), label="x")
+
+
+def test_blob_writer_scalar_annotation_and_bytes_keep_distinct_wire_shapes():
+    @function
+    def render(text: str) -> BlobWriter:
+        with BlobWriter.open() as output:
+            output.write(text.encode())
+        return output
+
+    @function(output_schema=blob("image", nullable=False))
+    def render_bytes(text: str) -> bytes:
+        return text.encode()
+
+    scalar = {"kind": "scalar", "arrow_type": "blob_v2", "nullable": False}
+    writer = {**scalar, "kind": "scalar_blob_writer", "blob_writer_paths": [[]]}
+    for definition, expected in ((render, writer), (render_bytes, scalar)):
+        request = json.loads(definition.registration_request.to_canonical_json())
+        assert request["signature"]["output"] == expected
+        assert request["artifact"]["adapter"] == {
+            "kind": "scalar_to_arrow_batch",
+            "version": 1,
+        }
+    assert render_bytes("text") == b"text"
+    with pytest.raises(RuntimeError, match="computed column refresh"):
+        render("text")
+
+
+@pytest.mark.parametrize("input_type", ["Array", "RecordBatch"])
+@pytest.mark.parametrize("return_type", ["list[Writer]", "tuple[Writer, ...]"])
+def test_blob_writer_vectorized_annotations_resolve_in_the_artifact(
+    helper_package, monkeypatch, input_type, return_type
+):
+    as_tuple = return_type.startswith("tuple")
+    result = "tuple(results)" if as_tuple else "results"
+    column = "values" if input_type == "Array" else "values.column(0)"
+    module = helper_package(
+        "fx_blob_writers",
+        {
+            "__init__.py": f"""
+                from __future__ import annotations
+
+                import pyarrow as pa
+                from pyarrow import {input_type} as Batch
+                from lancedb.functions import BlobWriter as Writer, function
+
+                Output = {return_type}
+
+                @function(input_schema=pa.schema([pa.field("values", pa.string())]))
+                def render(values: Batch) -> Output:
+                    results = []
+                    for text in {column}:
+                        with Writer.open() as output:
+                            output.write(text.as_py().encode())
+                        results.append(output)
+                    return {result}
+            """,
+        },
+    )
+    assert json.loads(
+        module.render.registration_request.signature.output.to_canonical_json()
+    ) == {
+        "kind": "scalar_blob_writer",
+        "arrow_type": "blob_v2",
+        "nullable": False,
+        "blob_writer_paths": [[]],
+    }
+
+    class WorkerWriter:
+        def __init__(self):
+            self.payload = bytearray()
+            self.closed = False
+
+        @classmethod
+        def open(cls):
+            return cls()
+
+        def write(self, data):
+            self.payload.extend(data)
+            return len(data)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            self.closed = True
+
+    worker = types.ModuleType("lance_blob")
+    worker.BlobWriter = WorkerWriter
+    monkeypatch.setitem(sys.modules, "lance_blob", worker)
+    namespace = {}
+    exec(compile(artifact(module.render), "user_function.py", "exec"), namespace)
+    render = namespace["render"]
+    input_annotation = getattr(pa, input_type)
+    output_annotation = (
+        tuple[WorkerWriter, ...]
+        if return_type.startswith("tuple")
+        else list[WorkerWriter]
+    )
+    assert get_type_hints(render) == {
+        "values": input_annotation,
+        "return": output_annotation,
+    }
+    column = pa.array(["alpha", "", "omega"])
+    batch = column if input_type == "Array" else pa.record_batch([column], names=["x"])
+    output = render(batch)
+    assert [(type(value), value.closed, bytes(value.payload)) for value in output] == [
+        (WorkerWriter, True, b"alpha"),
+        (WorkerWriter, True, b""),
+        (WorkerWriter, True, b"omega"),
+    ]
+
+
+@pytest.mark.parametrize("list_type", [pa.list_, pa.large_list])
+def test_blob_writer_nested_paths_keep_logical_arrow_schema(list_type):
+    def output_schema(blob_field):
+        return list_type(
+            pa.field(
+                "asset",
+                pa.struct(
+                    [
+                        blob_field("item"),
+                        blob("bytes_sibling"),
+                        pa.field("checksum", pa.binary(), nullable=False),
+                        blob_field("rendered.blob", nullable=False),
+                    ]
+                ),
+            )
+        )
+
+    def render_batch(values: pa.Array):
+        return [
+            [
+                {
+                    "item": None,
+                    "bytes_sibling": b"",
+                    "checksum": b"ok",
+                    "rendered.blob": b"",
+                }
+            ]
+        ] * len(values)
+
+    input_schema = pa.schema([pa.field("values", pa.string())])
+    streaming = function(
+        render_batch,
+        input_schema=input_schema,
+        output_schema=output_schema(BlobWriter.field),
+    )
+    materialized = function(
+        render_batch, input_schema=input_schema, output_schema=output_schema(blob)
+    )
+    plain = json.loads(
+        materialized.registration_request.signature.output.to_canonical_json()
+    )
+    writer = json.loads(
+        streaming.registration_request.signature.output.to_canonical_json()
+    )
+    assert writer == {
+        **plain,
+        "kind": "scalar_blob_writer",
+        "blob_writer_paths": [
+            ["item", {"field": "item"}],
+            ["item", {"field": "rendered.blob"}],
+        ],
+    }
+    item = json.loads(writer["arrow_type"])["fields"][0]
+    assert item["name"] == "asset"
+    assert item["nullable"] is True
+    assert item["type"]["fields"][0]["metadata"] == {
+        "ARROW:extension:name": "lance.blob.v2"
+    }
+
+
+def test_blob_writer_requires_supported_output_leaves():
+    def annotated(value: str) -> BlobWriter:
+        return BlobWriter.open()
+
+    def optional(value: str) -> BlobWriter | None:
+        return None
+
+    def explicit(value: str):
+        return value
+
+    with pytest.raises(TypeError, match="requires a Blob v2 field"):
+        function(annotated, output_schema=pa.binary())
+    with pytest.raises(ValueError, match="must be non-nullable"):
+        function(optional)
+    invalid_field = pa.field(
+        "value", pa.binary(), metadata={"lance.function.blob_writer": "true"}
+    )
+    with pytest.raises(TypeError, match="requires a Blob v2 field"):
+        function(explicit, output_schema=pa.struct([invalid_field]))
+    for schema in (
+        pa.list_(BlobWriter.field("item"), 2),
+        pa.map_(pa.string(), BlobWriter.field("value")),
+    ):
+        with pytest.raises(TypeError, match="nested under collection types"):
+            function(explicit, output_schema=schema)
 
 
 @pytest.mark.parametrize("class_function", [False, True])
@@ -470,7 +1140,6 @@ def test_nested_class_and_closure_are_rejected_with_the_reason():
 @pytest.mark.parametrize(
     "module_name",
     [
-        "sys",
         "builtins",
         "importlib",
         "inspect",
@@ -478,7 +1147,6 @@ def test_nested_class_and_closure_are_rejected_with_the_reason():
         "ctypes",
         "types",
         "ctypes.util",
-        "importlib.metadata",
     ],
 )
 @pytest.mark.parametrize("import_style", ["import", "from", "global"])
@@ -513,6 +1181,146 @@ def test_namespace_module_errors_explain_the_rule_and_remedy(
     assert "importable helper module" in message
     assert "code=, pip=, or conda=" in message
     assert "dynamic namespace access" not in message
+
+
+@pytest.mark.parametrize("module_level", [False, True], ids=["body", "module"])
+@pytest.mark.parametrize(
+    ("import_statement", "expression"),
+    [
+        ("import sys", "sys.stderr"),
+        ("import sys as diagnostic", "diagnostic.stderr"),
+        ("from sys import stderr", "stderr"),
+        ("from sys import stderr as error_stream", "error_stream"),
+        ("import sys", "sys.version_info"),
+        ("import sys as diagnostic", "diagnostic.version_info"),
+        ("from sys import version_info", "version_info"),
+        ("from sys import version_info as python_version", "python_version"),
+        ("import importlib.metadata", "importlib.metadata.version('pytest')"),
+        ("import importlib.metadata as diagnostic", "diagnostic.version('pytest')"),
+        ("from importlib import metadata", "metadata.version('pytest')"),
+        (
+            "from importlib import metadata as diagnostic",
+            "diagnostic.version('pytest')",
+        ),
+        ("from importlib.metadata import version", "version('pytest')"),
+        (
+            "from importlib.metadata import version as diagnostic",
+            "diagnostic('pytest')",
+        ),
+    ],
+)
+def test_diagnostic_namespace_operations_package_and_run(
+    helper_package, module_level, import_statement, expression
+):
+    if module_level:
+        source = (
+            f"{import_statement}\n\n"
+            "def probe(value: str) -> str:\n"
+            f"    return str({expression}) + value\n"
+        )
+    else:
+        source = (
+            "def probe(value: str) -> str:\n"
+            f"    {import_statement}\n"
+            f"    return str({expression}) + value\n"
+        )
+    module = helper_package("fx_diagnostic_operation", {"__init__.py": source})
+
+    packaged = artifact(function(module.probe)).decode()
+    namespace = {}
+    exec(compile(packaged, "user_function.py", "exec"), namespace)
+    assert namespace["probe"]("!").endswith("!")
+
+
+@pytest.mark.parametrize(
+    ("body", "operation"),
+    [
+        ("import sys\nreturn str(sys.modules)", "sys.modules"),
+        ("import sys as s\nreturn str(s.path)", "s.path"),
+        ("import sys\nreturn str(sys.version)", "sys.version"),
+        ("import sys\nreturn str(sys.stdout)", "sys.stdout"),
+        ("import sys\nreturn str(getattr(sys, 'stderr'))", "sys"),
+        ("import sys\nstream = sys\nreturn str(stream)", "sys"),
+        ("import sys\nsys = object()\nreturn str(sys)", "sys"),
+        ("from sys import path\nreturn str(path)", "sys.path"),
+        (
+            "import importlib.metadata\n"
+            "return importlib.metadata.distribution('pytest').version",
+            "importlib.metadata.distribution",
+        ),
+        (
+            "import importlib.metadata as m\nreturn m.distribution('pytest').version",
+            "m.distribution",
+        ),
+        (
+            "from importlib.metadata import distribution\n"
+            "return distribution('pytest').version",
+            "importlib.metadata.distribution",
+        ),
+        (
+            "from importlib.metadata import version\nreturn str(version.__globals__)",
+            "version.__globals__",
+        ),
+        (
+            "import importlib\nreturn str(importlib.import_module('os'))",
+            "importlib",
+        ),
+        (
+            "from importlib import import_module\nreturn str(import_module('os'))",
+            "importlib",
+        ),
+        (
+            "import importlib.resources\nreturn str(importlib.resources.files('x'))",
+            "importlib.resources",
+        ),
+        ("import inspect\nreturn str(inspect.currentframe())", "inspect"),
+        (
+            "from ctypes import util\nreturn str(util.find_library('c'))",
+            "ctypes",
+        ),
+        ("import gc\nreturn str(gc.get_objects())", "gc"),
+        ("import builtins\nreturn str(builtins)", "builtins"),
+        ("import types\nreturn str(types.SimpleNamespace())", "types"),
+    ],
+)
+def test_unsupported_namespace_operations_are_rejected(helper_package, body, operation):
+    source = "def blocked(value: str) -> str:\n" + textwrap.indent(body, "    ")
+    module = helper_package(
+        "fx_unsupported_namespace_operation", {"__init__.py": source}
+    )
+
+    with pytest.raises(ValueError) as error:
+        function(module.blocked)
+    message = str(error.value)
+    assert repr(operation) in message
+    assert "supported diagnostic operations" in message
+
+
+@pytest.mark.parametrize(
+    ("preamble", "body", "operation"),
+    [
+        (
+            "import sys as diagnostic",
+            "return str(diagnostic.modules)",
+            "diagnostic.modules",
+        ),
+        (
+            "import importlib.metadata as diagnostic",
+            "return diagnostic.distribution('pytest').version",
+            "diagnostic.distribution",
+        ),
+        ("from sys import stderr", "return str(stderr.__class__)", "stderr.__class__"),
+    ],
+)
+def test_module_level_diagnostic_alias_rejects_unsupported_use(
+    helper_package, preamble, body, operation
+):
+    source = f"{preamble}\n\ndef blocked(value: str) -> str:\n    {body}\n"
+    module = helper_package("fx_diagnostic_alias", {"__init__.py": source})
+
+    with pytest.raises(ValueError) as error:
+        function(module.blocked)
+    assert repr(operation) in str(error.value)
 
 
 @pytest.mark.filterwarnings("ignore:lancedb.udf is deprecated:DeprecationWarning")
@@ -723,6 +1531,494 @@ def test_vendored_package_resources_survive_an_isolated_import(
         ).registration_request.artifact.digest
         != first_digest
     )
+
+
+def module_batch(values, name="value"):
+    array = pa.array(values)
+    schema = pa.schema([pa.field(name, array.type, nullable=False)])
+    return pa.record_batch([array], schema=schema)
+
+
+def test_decorator_module_entry_lazy_snapshot(helper_package, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from lancedb import functions
+
+    package_calls = []
+    package = functions._code_files
+
+    def record(modules, **kwargs):
+        if kwargs.get("worker_api"):
+            package_calls.append(modules)
+        return package(modules, **kwargs)
+
+    monkeypatch.setattr(functions, "_code_files", record)
+    module = helper_package(
+        "fx_declarations",
+        {
+            "__init__.py": """\
+                import sys
+                import lancedb
+
+                @lancedb.function
+                def legacy(value: int) -> int:
+                    return value + 1
+
+                @lancedb.function(source="module", code=[sys.modules[__name__]],
+                                   init={"offset": 5})
+                class Score:
+                    def __init__(self, offset: int, scale: int = 2):
+                        self.offset = offset
+                        self.scale = scale
+
+                    def __call__(self, value: int) -> int:
+                        return value * self.scale + self.offset
+
+                public_alias = Score
+            """,
+        },
+    )
+    definition = module.public_alias
+    assert isinstance(definition, FunctionDefinition)
+    assert not package_calls
+    assert definition()(3) == 11
+    assert definition(4)(3) == 17
+    assert not package_calls
+
+    with monkeypatch.context() as changes:
+        changes.setattr(module, "Score", object())
+        with pytest.raises(ValueError, match="export the same Function"):
+            definition.registration_request
+    assert not package_calls
+
+    def materialize(index):
+        if index % 2:
+            return definition.bind_secrets(None)
+        return definition.registration_request
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        requests = list(pool.map(materialize, range(8)))
+    assert len(package_calls) == 1
+    assert all(request is requests[0] for request in requests)
+    assert requests[0].artifact.kind == "python_module_bundle"
+    assert json.loads(artifact(definition))["files"]["user_function.py"] == (
+        "from fx_declarations import Score as entry\n"
+    )
+    assert definition.dry_run(module_batch([3])).values.to_pylist() == [11]
+    assert len(package_calls) == 1
+    assert definition(4)(3) == 17
+    assert module.legacy.registration_request.artifact.kind == "python_callable"
+
+
+def test_module_factory_worker_api_schema_only_and_legacy_bytes(helper_package):
+    module = helper_package(
+        "fx_worker_schema",
+        {
+            "__init__.py": """\
+                from __future__ import annotations
+
+                import lancedb
+                from lancedb.worker import BlobReader as Reader, BlobWriter, Table
+
+                schema_field = BlobWriter.field("data", nullable=False)
+
+                @lancedb.function(source="module")
+                def peer(value: int) -> int:
+                    return value * 2
+
+                def score(value: int) -> int:
+                    import inspect
+                    assert inspect.isfunction(peer)
+                    return peer(value)
+
+                def copy(value: Reader | None) -> BlobWriter:
+                    raise AssertionError("only available in the worker")
+
+                def rows(value: int) -> Table:
+                    yield {"value": value}
+
+                def blob_rows(value: Reader) -> Table:
+                    yield {"value": value.size()}
+
+                def binary_rows(value: bytes) -> Table:
+                    yield {"value": len(value)}
+            """,
+        },
+    )
+    legacy = FunctionDefinition.from_module(module.score, code=[module])
+    authored = FunctionDefinition.from_module(
+        module, "score", worker_api=True, code=[module]
+    )
+    assert legacy.registration_request.artifact.kind == "python_bundle"
+    assert authored.registration_request.artifact.kind == "python_module_bundle"
+    assert artifact(legacy) == artifact(authored)
+    assert authored.dry_run(module_batch([4])).values.to_pylist() == [8]
+    with pytest.raises(TypeError, match="decorated FunctionDefinition directly"):
+        FunctionDefinition.from_module(module, "peer", worker_api=True)
+
+    copy = FunctionDefinition.from_module(module.copy, worker_api=True, code=[module])
+    signature = copy.registration_request.signature
+    assert signature.inputs[0].nullable and signature.inputs[0].blob_access == "reader"
+    assert signature.output.kind == "scalar_blob_writer"
+    with pytest.raises(ValueError, match="cannot open BlobReader"):
+        copy.dry_run(module_batch([0]))
+    schema = pa.schema([pa.field("value", pa.int64(), nullable=False)])
+    rows = FunctionDefinition.from_module(
+        module.rows, worker_api=True, code=[module], output_schema=schema
+    )
+    assert rows.registration_request.signature.output.kind == "table"
+    with pytest.raises(TypeError, match="cannot take Blob inputs"):
+        FunctionDefinition.from_module(
+            module.blob_rows, worker_api=True, code=[module], output_schema=schema
+        )
+    binary_rows = FunctionDefinition.from_module(
+        module.binary_rows, worker_api=True, code=[module], output_schema=schema
+    )
+    assert binary_rows.registration_request.signature.output.kind == "table"
+    assert binary_rows.registration_request.signature.inputs[0].arrow_type == "binary"
+    assert binary_rows.registration_request.signature.inputs[0].blob_access is None
+    serialized_input = json.loads(binary_rows.registration_request.to_canonical_json())[
+        "signature"
+    ]["inputs"][0]
+    assert serialized_input == {
+        "name": "value",
+        "arrow_type": "binary",
+        "nullable": False,
+    }
+    assert "blob_access" not in serialized_input
+    with pytest.raises(TypeError, match="cannot take Blob inputs"):
+        FunctionDefinition.from_module(
+            module.binary_rows,
+            worker_api=True,
+            code=[module],
+            input_schema=pa.schema(
+                [
+                    module.schema_field.with_name("value").with_metadata(
+                        {b"ARROW:extension:name": b"lance.blob.v2"}
+                    )
+                ]
+            ),
+            output_schema=schema,
+        )
+
+
+def test_module_entry_runs_authored_decorator_and_preserves_traceback(helper_package):
+    source = textwrap.dedent("""\
+        from functools import wraps
+
+        def increment(fn):
+            @wraps(fn)
+            def wrapped(*args, **kwargs):
+                return fn(*args, **kwargs) + 1
+            return wrapped
+
+        # Keep this comment and blank line in the shipped source.
+
+        @increment
+        def score(value: int) -> int:
+            if value < 0:
+                raise ValueError("negative input")
+            return 2 * value
+    """).replace("\n", "\r\n")
+    package = helper_package(
+        "fx_scoring",
+        {
+            "__init__.py": "from . import scoring",
+            "scoring.py": source.encode("utf-8"),
+        },
+    )
+    score = package.scoring.score
+    fn = FunctionDefinition.from_module(score, code=[package])
+    request = fn.registration_request
+    assert request.name == "score"
+    assert request.artifact.entrypoint == "entry"
+    assert bundle_files(fn)["user_function.py"] == (
+        "from fx_scoring.scoring import score as entry\n"
+    )
+    assert bundle_files(fn)["fx_scoring/scoring.py"] == source
+    assert fn(2) == 5
+    result = fn.dry_run(module_batch([2, -1]), error_policy="skip")
+    assert result.values is not None, result
+    assert result.values.to_pylist() == [5, None]
+    (error,) = result.row_errors
+    line = next(i for i, text in enumerate(source.splitlines(), 1) if "raise" in text)
+    assert f'scoring.py", line {line}, in score' in error.traceback
+    with pytest.raises(TypeError, match="decorated wrappers"):
+        function(score)
+
+
+def test_module_entry_keeps_callable_decorator_state_private(helper_package):
+    package = helper_package(
+        "fx_decorated",
+        {
+            "__init__.py": """
+        from functools import update_wrapper
+
+        class Increment:
+            def __init__(self, fn):
+                self._function = fn
+                update_wrapper(self, fn)
+
+            def __call__(self, value):
+                return self._function(value) + 1
+
+        @Increment
+        def score(value: int) -> int:
+            return 2 * value
+        """
+        },
+    )
+    fn = FunctionDefinition.from_module(package.score, code=[package])
+    assert fn(2) == 5
+    result = fn.dry_run(module_batch([2]))
+    assert result.values is not None, result
+    assert result.values.to_pylist() == [5]
+
+
+def test_decorated_class_keeps_explicit_batch_signature(helper_package):
+    helper_package("fx_signature", {"__init__.py": "from inspect import signature"})
+    package = helper_package(
+        "fx_batch",
+        {
+            "__init__.py": """
+        import fx_signature
+        import pyarrow as arrow
+        from lancedb import function
+
+        @function(
+            code=[fx_signature],
+            input_schema=arrow.schema([arrow.field("value", arrow.int64(), False)]),
+            output_schema=arrow.int64(),
+        )
+        class BatchSize:
+            def __init__(self):
+                self.__wrapped__ = len
+                self.__signature__ = fx_signature.signature(self.__call__)
+
+            def __call__(self, value: 'arrow.Array') -> arrow.Array:
+                if isinstance(value, arrow.Array):
+                    return arrow.array([len(value)] * len(value))
+                return 1
+        """
+        },
+    )
+    result = package.BatchSize.dry_run(module_batch([2, 7]))
+    assert result.values is not None, result
+    assert result.values.to_pylist() == [2, 2]
+
+
+def test_module_entry_checks_decorated_arrow_inputs_before_shipping(helper_package):
+    package = helper_package(
+        "fx_arrays",
+        {
+            "decorators.py": """
+        from functools import update_wrapper
+
+        class Forward:
+            def __init__(self, fn):
+                update_wrapper(self, fn)
+
+            def __call__(self, value):
+                return self.__wrapped__(value)
+        """,
+            "__init__.py": """
+        from __future__ import annotations
+        import pyarrow as pa
+        from pyarrow import Array as Values
+        from .decorators import Forward
+
+        @Forward
+        def aliased(value: Values) -> Values:
+            return value.slice(0)
+
+        @Forward
+        def score(value: pa.Array) -> pa.Array:
+            return value.slice(0)
+        """,
+        },
+    )
+    batch = module_batch([2, 7])
+    options = dict(code=[package], input_schema=batch.schema, output_schema=pa.int64())
+    with pytest.raises(TypeError, match="worker.*value.*pyarrow.Array"):
+        FunctionDefinition.from_module(package.aliased, **options)
+    fn = FunctionDefinition.from_module(package.score, **options)
+    result = fn.dry_run(batch)
+    assert result.values is not None, result
+    assert result.values.to_pylist() == [2, 7]
+
+
+def test_module_entry_requires_object_identity_or_explicit_export(helper_package):
+    module = helper_package(
+        "fx_exports",
+        {
+            "__init__.py": """
+        def build(offset):
+            def score(value: int) -> int:
+                return value + offset
+            return score
+
+        score = build(1)
+        other = build(10)
+    """
+        },
+    )
+    with pytest.raises(ValueError, match="from_module.*attr"):
+        FunctionDefinition.from_module(module.other, code=[module])
+    with pytest.raises(ValueError, match="fx_exports.*missing"):
+        FunctionDefinition.from_module(module, "missing", code=[module])
+    fn = FunctionDefinition.from_module(module, "other", code=[module])
+    assert fn.registration_request.name == "other"
+    result = fn.dry_run(module_batch([2]))
+    assert result.values is not None, result
+    assert result.values.to_pylist() == [12]
+    assert set(bundle_files(FunctionDefinition.from_module(module.score))) == {
+        "user_function.py"
+    }
+
+
+def test_module_entry_imports_installed_wheel_without_bundling_it():
+    from packaging.utils import is_normalized_name
+
+    fn = FunctionDefinition.from_module(is_normalized_name, pip=["packaging>=24"])
+    assert fn.registration_request.runtime.environment.packages == ("packaging>=24",)
+    assert bundle_files(fn) == {
+        "user_function.py": "from packaging.utils import is_normalized_name as entry\n"
+    }
+    result = fn.dry_run(module_batch(["my-package", "My_Package"], name="name"))
+    assert result.values is not None, result
+    assert result.values.to_pylist() == [True, False]
+
+
+def test_module_entry_class_and_cached_call(helper_package):
+    module = helper_package(
+        "fx_model",
+        {
+            "__init__.py": """
+        from functools import cache
+
+        class Scale:
+            def __init__(self, factor: int):
+                self.factor = factor
+
+            @cache
+            def __call__(self, value: int) -> int:
+                return self.factor * value
+    """
+        },
+    )
+    fn = FunctionDefinition.from_module(module.Scale, name="scale", code=[module])
+    assert fn.registration_request.name == "scale"
+    assert fn(3)(4) == 12
+    result = fn.dry_run(module_batch([4]), init={"factor": 3})
+    assert result.values is not None, result
+    assert result.values.to_pylist() == [12]
+
+    init = {"factor": 5}
+    fixed = FunctionDefinition.from_module(
+        module.Scale, name="scale", code=[module], init=init
+    )
+    init["factor"] = 9
+    assert fixed.registration_request.signature.initialization == ()
+    assert fixed.registration_request.runtime == fn.registration_request.runtime
+    assert fixed.registration_request.artifact == fn.registration_request.artifact
+    assert fixed()(4) == 20
+    assert fixed.dry_run(module_batch([4])).values.to_pylist() == [20]
+
+
+@pytest.mark.parametrize("wrapper", ["async def wrapped(value)", "def wrapped()"])
+def test_module_entry_checks_actual_wrapper(helper_package, wrapper):
+    module = helper_package(
+        "fx_bad_wrapper",
+        {
+            "__init__.py": f"""
+        from functools import wraps
+        def score(value: int) -> int:
+            return value
+        @wraps(score)
+        {wrapper}:
+            return 1
+    """
+        },
+    )
+    with pytest.raises(TypeError, match="synchronous|declared parameters"):
+        FunctionDefinition.from_module(module, "wrapped", code=[module])
+
+
+def test_module_entry_checks_callable_instance_signature(helper_package):
+    module = helper_package(
+        "fx_instance",
+        {
+            "__init__.py": """
+        from functools import update_wrapper
+
+        class ZeroArgs:
+            def __init__(self, fn):
+                update_wrapper(self, fn)
+
+            def __call__(self):
+                return 42
+
+        @ZeroArgs
+        def score(value: int) -> int:
+            return value
+        """
+        },
+    )
+    with pytest.raises(TypeError, match="declared parameters"):
+        FunctionDefinition.from_module(module.score, code=[module])
+
+
+@pytest.mark.parametrize("bad_name", ["not-valid.py", "bad-dir/helper.py", "class.py"])
+def test_module_entry_rejects_unshippable_source(helper_package, bad_name):
+    module = helper_package(
+        "fx_invalid",
+        {
+            "__init__.py": "def score(value: int) -> int: return value",
+            bad_name: "",
+        },
+    )
+    with pytest.raises(ValueError, match="cannot ship") as exc:
+        FunctionDefinition.from_module(module.score, code=[module])
+    assert bad_name in str(exc.value)
+
+
+def test_module_entry_rejects_symlink(helper_package, tmp_path):
+    module = helper_package(
+        "fx_link",
+        {
+            "__init__.py": "def score(value: int) -> int: return value",
+        },
+    )
+    (tmp_path / "fx_link/alias.py").symlink_to("__init__.py")
+    with pytest.raises(ValueError, match="symlink.*alias.py"):
+        FunctionDefinition.from_module(module.score, code=[module])
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        "def score(value: BlobReader | None) -> int: ...",
+        "def score(value: BlobWriter) -> int: ...",
+        "def score(value: Table[int]) -> int: ...",
+        "def score(value: int) -> BlobWriter: ...",
+        "def score(value: int) -> Table[int]: yield value",
+        "class score:\n    def __init__(self, data: BlobReader): ...\n"
+        "    def __call__(self, value: int) -> int: ...",
+    ],
+)
+def test_module_entry_rejects_worker_only_types(helper_package, definition):
+    module = helper_package(
+        "fx_runtime",
+        {
+            "__init__.py": (
+                "from __future__ import annotations\n"
+                "from lancedb.functions import BlobReader, BlobWriter, Table\n"
+                + definition
+            )
+        },
+    )
+    with pytest.raises(TypeError, match="@lancedb.function.*code="):
+        FunctionDefinition.from_module(module.score, code=[module])
 
 
 def test_code_packages_ship_as_a_bundle_and_version_with_their_source(

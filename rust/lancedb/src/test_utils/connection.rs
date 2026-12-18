@@ -6,6 +6,7 @@
 use regex::Regex;
 use std::env;
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::mpsc;
@@ -18,8 +19,27 @@ pub struct TestConnection {
     pub uri: String,
     pub connection: Connection,
     pub is_remote: bool,
+    host_override: Option<String>,
     _temp_dir: Option<TempDir>,
     _process: Option<TestProcess>,
+}
+
+impl TestConnection {
+    pub async fn reconnect(&self, read_consistency_interval: Duration) -> Result<Connection> {
+        let connection = match &self.host_override {
+            Some(host_override) => {
+                create_new_connection(&self.uri, host_override, Some(read_consistency_interval))
+                    .await?
+            }
+            None => {
+                connect(&self.uri)
+                    .read_consistency_interval(read_consistency_interval)
+                    .execute()
+                    .await?
+            }
+        };
+        Ok(connection)
+    }
 }
 
 struct TestProcess {
@@ -124,30 +144,38 @@ async fn new_remote_connection(script_path: &str) -> Result<TestConnection> {
     };
     let uri = "db://test";
     let host_override = format!("http://localhost:{}", port);
-    let connection = create_new_connection(uri, &host_override).await?;
+    let connection = create_new_connection(uri, &host_override, None).await?;
     Ok(TestConnection {
         uri: uri.to_string(),
         connection,
         is_remote: true,
+        host_override: Some(host_override),
         _temp_dir: Some(temp_dir),
         _process: Some(process),
     })
 }
 
 #[cfg(feature = "remote")]
-async fn create_new_connection(uri: &str, host_override: &str) -> crate::error::Result<Connection> {
-    connect(uri)
+async fn create_new_connection(
+    uri: &str,
+    host_override: &str,
+    read_consistency_interval: Option<Duration>,
+) -> crate::error::Result<Connection> {
+    let mut builder = connect(uri)
         .region("us-east-1")
         .api_key("sk_localtest")
-        .host_override(host_override)
-        .execute()
-        .await
+        .host_override(host_override);
+    if let Some(interval) = read_consistency_interval {
+        builder = builder.read_consistency_interval(interval);
+    }
+    builder.execute().await
 }
 
 #[cfg(not(feature = "remote"))]
 async fn create_new_connection(
     _uri: &str,
     _host_override: &str,
+    _read_consistency_interval: Option<Duration>,
 ) -> crate::error::Result<Connection> {
     panic!("remote feature not supported");
 }
@@ -160,6 +188,7 @@ async fn new_local_connection() -> Result<TestConnection> {
         uri: uri.to_string(),
         connection,
         is_remote: false,
+        host_override: None,
         _temp_dir: Some(temp_dir),
         _process: None,
     })

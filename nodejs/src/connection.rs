@@ -10,6 +10,9 @@ use napi_derive::*;
 
 use crate::ConnectNamespaceOptions;
 use crate::ConnectionOptions;
+use crate::connection_params::{
+    LanceReadParams, LanceWriteParams, apply_open_table_params, parse_write_options,
+};
 use crate::error::NapiErrorExt;
 use crate::header::JsHeaderProvider;
 use crate::table::Table;
@@ -98,7 +101,7 @@ impl Connection {
 #[napi]
 impl Connection {
     /// Create a new Connection instance from the given URI.
-    #[napi(factory)]
+    #[napi(factory, catch_unwind)]
     pub async fn new(
         uri: String,
         options: ConnectionOptions,
@@ -106,8 +109,12 @@ impl Connection {
     ) -> napi::Result<Self> {
         let mut builder = ConnectBuilder::new(&uri);
         if let Some(interval) = options.read_consistency_interval {
-            builder =
-                builder.read_consistency_interval(std::time::Duration::from_secs_f64(interval));
+            let interval = std::time::Duration::try_from_secs_f64(interval).map_err(|err| {
+                crate::error::convert_error(&lancedb::Error::InvalidInput {
+                    message: format!("Invalid readConsistencyInterval: {err}"),
+                })
+            })?;
+            builder = builder.read_consistency_interval(interval);
         }
         if let Some(storage_options) = options.storage_options {
             for (key, value) in storage_options {
@@ -123,7 +130,7 @@ impl Connection {
 
         // Create client config, optionally with header provider
         let client_config = options.client_config.unwrap_or_default();
-        let mut rust_config: lancedb::remote::ClientConfig = client_config.into();
+        let mut rust_config: lancedb::remote::ClientConfig = client_config.try_into()?;
 
         if let Some(provider) = header_provider {
             rust_config.header_provider =
@@ -160,7 +167,7 @@ impl Connection {
     }
 
     /// Create a new Connection instance backed by a namespace implementation.
-    #[napi(factory)]
+    #[napi(factory, catch_unwind)]
     pub async fn new_with_namespace(
         impl_name: String,
         properties: HashMap<String, String>,
@@ -174,8 +181,12 @@ impl Connection {
 
         let mut builder = connect_namespace(&impl_name, properties);
         if let Some(interval) = options.read_consistency_interval {
-            builder =
-                builder.read_consistency_interval(std::time::Duration::from_secs_f64(interval));
+            let interval = std::time::Duration::try_from_secs_f64(interval).map_err(|err| {
+                crate::error::convert_error(&lancedb::Error::InvalidInput {
+                    message: format!("Invalid readConsistencyInterval: {err}"),
+                })
+            })?;
+            builder = builder.read_consistency_interval(interval);
         }
         if let Some(storage_options) = options.storage_options {
             for (key, value) in storage_options {
@@ -249,6 +260,7 @@ impl Connection {
     /// - buf: The buffer containing the IPC file.
     ///
     #[napi(catch_unwind)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_table(
         &self,
         name: String,
@@ -256,6 +268,8 @@ impl Connection {
         mode: String,
         namespace_path: Option<Vec<String>>,
         storage_options: Option<HashMap<String, String>>,
+        write_params: Option<LanceWriteParams>,
+        allow_external_blob_outside_bases: Option<bool>,
     ) -> napi::Result<Table> {
         let batches = ipc_file_to_batches(buf.to_vec())
             .map_err(|e| napi::Error::from_reason(format!("Failed to read IPC file: {}", e)))?;
@@ -264,10 +278,18 @@ impl Connection {
 
         builder = builder.namespace(namespace_path.unwrap_or_default());
 
+        // Apply write_options before storage_options so both merge into store_params.
+        if let Some(write_options) = write_params.map(parse_write_options).transpose()?.flatten() {
+            builder = builder.write_options(write_options);
+        }
+
         if let Some(storage_options) = storage_options {
             for (key, value) in storage_options {
                 builder = builder.storage_option(key, value);
             }
+        }
+        if allow_external_blob_outside_bases == Some(true) {
+            builder = builder.allow_external_blob_outside_bases(true);
         }
         let tbl = builder.execute().await.default_error()?;
         Ok(Table::new(tbl))
@@ -281,6 +303,7 @@ impl Connection {
         mode: String,
         namespace_path: Option<Vec<String>>,
         storage_options: Option<HashMap<String, String>>,
+        write_params: Option<LanceWriteParams>,
     ) -> napi::Result<Table> {
         let schema = ipc_file_to_schema(schema_buf.to_vec()).map_err(|e| {
             napi::Error::from_reason(format!("Failed to marshal schema from JS to Rust: {}", e))
@@ -293,6 +316,11 @@ impl Connection {
 
         builder = builder.namespace(namespace_path.unwrap_or_default());
 
+        // Apply write_options before storage_options so both merge into store_params.
+        if let Some(write_options) = write_params.map(parse_write_options).transpose()?.flatten() {
+            builder = builder.write_options(write_options);
+        }
+
         if let Some(storage_options) = storage_options {
             for (key, value) in storage_options {
                 builder = builder.storage_option(key, value);
@@ -303,6 +331,7 @@ impl Connection {
     }
 
     #[napi(catch_unwind)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_materialized_view(
         &self,
         name: String,
@@ -311,6 +340,11 @@ impl Connection {
         filter: Option<String>,
         limit: Option<i64>,
         with_no_data: bool,
+        total_cpu_millis: Option<f64>,
+        total_memory_bytes: Option<f64>,
+        total_gpu_count: Option<f64>,
+        gpu_class: Option<String>,
+        gpu_count: Option<f64>,
     ) -> napi::Result<Table> {
         let mut builder = self.get_inner()?.create_materialized_view(name, source);
         if let Some(projections) = projections {
@@ -330,6 +364,45 @@ impl Connection {
             let limit = u64::try_from(limit)
                 .map_err(|_| napi::Error::from_reason("limit must be a non-negative integer"))?;
             builder = builder.limit(limit);
+        }
+        const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+        for (name, value, maximum, minimum) in [
+            ("total_cpu_millis", total_cpu_millis, MAX_SAFE_INTEGER, 1.0),
+            (
+                "total_memory_bytes",
+                total_memory_bytes,
+                MAX_SAFE_INTEGER,
+                1.0,
+            ),
+            ("total_gpu_count", total_gpu_count, u32::MAX as f64, 0.0),
+        ] {
+            if let Some(value) = value {
+                if !value.is_finite() || value.fract() != 0.0 || value < minimum || value > maximum
+                {
+                    return Err(napi::Error::from_reason(format!(
+                        "{name} must be an integer between {minimum} and {maximum}"
+                    )));
+                }
+                builder = match name {
+                    "total_cpu_millis" => builder.total_cpu_millis(value as u64),
+                    "total_memory_bytes" => builder.total_memory_bytes(value as u64),
+                    _ => builder.total_gpu_count(value as u32),
+                };
+            }
+        }
+        if let Some(class) = gpu_class {
+            builder = builder.gpu_class(class);
+        }
+        if let Some(count) = gpu_count {
+            if !count.is_finite()
+                || count.fract() != 0.0
+                || !(1.0..=u32::MAX as f64).contains(&count)
+            {
+                return Err(napi::Error::from_reason(
+                    "gpuCount must be an integer between 1 and 4294967295",
+                ));
+            }
+            builder = builder.gpu_count(count as u32);
         }
         builder = builder.with_no_data(with_no_data);
         let view = builder.execute().await.default_error()?;
@@ -469,24 +542,38 @@ impl Connection {
     }
 
     #[napi(catch_unwind)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn open_table(
         &self,
         name: String,
         namespace_path: Option<Vec<String>>,
         storage_options: Option<HashMap<String, String>>,
         index_cache_size: Option<u32>,
+        base_store_params: Option<HashMap<String, HashMap<String, String>>>,
+        allow_external_blob_outside_bases: Option<bool>,
+        branch: Option<String>,
+        version: Option<i64>,
+        read_params: Option<LanceReadParams>,
     ) -> napi::Result<Table> {
         let mut builder = self.get_inner()?.open_table(&name);
 
         builder = builder.namespace(namespace_path.unwrap_or_default());
 
-        if let Some(storage_options) = storage_options {
-            for (key, value) in storage_options {
-                builder = builder.storage_option(key, value);
-            }
+        builder = apply_open_table_params(
+            builder,
+            read_params,
+            index_cache_size,
+            storage_options,
+            base_store_params,
+            allow_external_blob_outside_bases,
+        )?;
+        if let Some(branch) = branch {
+            builder = builder.branch(branch);
         }
-        if let Some(index_cache_size) = index_cache_size {
-            builder = builder.index_cache_size(index_cache_size);
+        if let Some(version) = version {
+            let version = u64::try_from(version)
+                .map_err(|_| napi::Error::from_reason("version must be a non-negative integer"))?;
+            builder = builder.version(version);
         }
         let tbl = builder.execute().await.default_error()?;
         Ok(Table::new(tbl))
@@ -509,7 +596,10 @@ impl Connection {
         builder = builder.target_namespace(target_namespace_path.unwrap_or_default());
 
         if let Some(version) = source_version {
-            builder = builder.source_version(version as u64);
+            let version = u64::try_from(version).map_err(|_| {
+                napi::Error::from_reason("sourceVersion must be a non-negative integer")
+            })?;
+            builder = builder.source_version(version);
         }
 
         if let Some(tag) = source_tag {
@@ -567,7 +657,24 @@ impl Connection {
     #[napi(catch_unwind)]
     pub async fn open_job(&self, job_id: String) -> napi::Result<crate::job::Job> {
         let job = self.get_inner()?.open_job(&job_id).await.default_error()?;
-        Ok(crate::job::Job::new(job))
+        if job.job_type().as_deref() == Some("prewarm_page_cache") {
+            Ok(crate::job::Job::new_typed(
+                job.into_typed::<lancedb::table::PrewarmDataResult>()
+                    .default_error()?,
+            ))
+        } else if job.job_type().as_deref() == Some("cleanup") {
+            Ok(crate::job::Job::new_typed(
+                job.into_typed::<lancedb::table::CleanupResult>()
+                    .default_error()?,
+            ))
+        } else if job.job_type().as_deref() == Some("compact") {
+            Ok(crate::job::Job::new_typed(
+                job.into_typed::<lancedb::table::CompactionResult>()
+                    .default_error()?,
+            ))
+        } else {
+            Ok(crate::job::Job::new(job))
+        }
     }
 
     /// List server-side jobs across the database's tables.
@@ -735,9 +842,10 @@ impl Connection {
         })
     }
 
-    /// Rename a table. `current_namespace_path` and `new_namespace_path` default to
-    /// the root namespace when omitted; the caller is expected to either pass both
-    /// or pass neither.
+    /// Rename a table. `current_namespace_path` defaults to the root namespace
+    /// (`[]`) when omitted; `new_namespace_path` defaults to
+    /// `current_namespace_path` when omitted, while an explicit empty array
+    /// (`Some(vec![])`) moves the table to the root namespace.
     #[napi(catch_unwind)]
     pub async fn rename_table(
         &self,
@@ -747,7 +855,7 @@ impl Connection {
         new_namespace_path: Option<Vec<String>>,
     ) -> napi::Result<()> {
         let cur_ns = current_namespace_path.unwrap_or_default();
-        let new_ns = new_namespace_path.unwrap_or_default();
+        let new_ns = new_namespace_path.unwrap_or_else(|| cur_ns.clone());
         self.get_inner()?
             .rename_table(&current_name, &new_name, &cur_ns, &new_ns)
             .await

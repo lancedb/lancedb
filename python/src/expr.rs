@@ -14,8 +14,13 @@ use datafusion_common::ScalarValue;
 use lancedb::expr::{
     DfExpr, col as ldb_col, contains, expr_cast, is_in, lit as df_lit, lower, upper,
 };
-use pyo3::types::{PyBytes, PyDate, PyDateTime};
-use pyo3::{Bound, PyAny, PyResult, exceptions::PyValueError, prelude::*, pyfunction};
+use pyo3::types::{PyBytes, PyDate, PyDateTime, PyInt};
+use pyo3::{
+    Bound, PyAny, PyResult,
+    exceptions::{PyOverflowError, PyValueError},
+    prelude::*,
+    pyfunction,
+};
 
 /// A type-safe DataFusion expression.
 ///
@@ -164,15 +169,31 @@ pub fn expr_col(name: &str) -> PyExpr {
 /// Create a literal value expression.
 ///
 /// Supported Python types: `bool`, `int`, `float`, `str`, `bytes`, `date`,
-/// `datetime`, `Decimal`.
+/// `datetime`, `Decimal`, and `None` (SQL NULL).
 #[pyfunction]
 pub fn expr_lit(value: Bound<'_, PyAny>) -> PyResult<PyExpr> {
+    if value.is_none() {
+        return Ok(PyExpr(df_lit(ScalarValue::Null)));
+    }
     // bool must be checked before int because bool is a subclass of int in Python
     if let Ok(b) = value.extract::<bool>() {
         return Ok(PyExpr(df_lit(b)));
     }
     if let Ok(i) = value.extract::<i64>() {
         return Ok(PyExpr(df_lit(i)));
+    }
+    if let Ok(i) = value.extract::<u64>() {
+        return Ok(PyExpr(df_lit(i)));
+    }
+    // Reject out-of-range Python ints before falling through to f64, which
+    // would silently round large integers to inexact floats (or fail with a
+    // misleading "unsupported literal type: int" error above f64::MAX).
+    if value.is_instance_of::<PyInt>() {
+        return Err(PyOverflowError::new_err(format!(
+            "integer literal is outside the supported 64-bit integer range [{}, {}]",
+            i64::MIN,
+            u64::MAX
+        )));
     }
     // Decimal must be checked before f64: Python's Decimal implements __float__,
     // so value.extract::<f64>() would succeed and silently truncate the value to
@@ -264,10 +285,13 @@ fn parse_decimal(s: &str) -> PyResult<(i128, u8, i8)> {
         .parse::<i128>()
         .map_err(|e| PyValueError::new_err(format!("failed to parse decimal digits: {}", e)))?;
 
-    // Positive scale cannot exceed precision, including for tiny values such as 1E-38.
+    // Strip non-significant leading zeros (such as the leading "0" in "0.<38 digits>")
+    // while keeping at least one digit for zero and ensuring precision >= scale.
     let mut precision = digits
         .trim_start_matches('-')
+        .trim_start_matches('0')
         .len()
+        .max(1)
         .max(usize::try_from(scale).unwrap_or(0));
     if scale < 0 {
         // Arrow cannot cast SQL text to a decimal with negative scale. Normalize

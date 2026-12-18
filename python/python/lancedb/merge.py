@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import copy
 from datetime import timedelta
 from typing import TYPE_CHECKING, List, Optional, Union
 
@@ -39,6 +40,7 @@ class LanceMergeInsertBuilder(object):
         self._use_index = True
         self._use_rte = None
         self._validate_single_shard = None
+        self._allow_external_blob_outside_bases = False
 
     def when_matched_update_all(
         self, *, where: Optional[str] = None
@@ -100,17 +102,35 @@ class LanceMergeInsertBuilder(object):
 
     def use_index(self, use_index: bool) -> LanceMergeInsertBuilder:
         """
-        Controls whether to use indexes for the merge operation.
+        Controls the join and write strategy for the merge operation.
 
-        When set to `True` (the default), the operation will use an index if available
-        on the join key for improved performance. When set to `False`, it forces a full
-        table scan even if an index exists. This can be useful for benchmarking or when
-        the query optimizer chooses a suboptimal path.
+        When ``True`` (the default), the operation can use scalar indexes on the
+        join keys when the operation supports the indexed path and all join keys
+        have usable indexes. When a partial-column update actually takes this path,
+        it patches the supplied non-key columns, rewriting those columns for every
+        row in each fragment containing a match.
+
+        An indexed partial update preserves index coverage on the join keys, but indexes
+        on the rewritten non-key columns, including vector indexes, lose coverage in the
+        patched fragments. Newly written rows, including inserted rows and full-row
+        replacements, are not covered by existing indexes until the indexes are
+        optimized.
+
+        When ``False``, the operation performs a full-scan join and rewrites matched
+        rows by deleting and appending them. This can also happen with ``True``, for
+        example when a join key lacks a usable index or a partial-column update
+        includes a blob column. Any full-scan plan can materialize the entire target
+        table on the hash-join build side and exhaust the server on large tables.
+        The default flag alone is not a memory safeguard. Do not treat ``False`` as
+        a general-purpose row-rewrite switch.
+
+        See [Lance merge insert write modes](https://docs.rs/lance/latest/lance/dataset/write/merge_insert/enum.MergeInsertWriteMode.html)
+        for the tradeoffs between rewriting rows and rewriting columns.
 
         Parameters
         ----------
         use_index: bool
-            Whether to use indices for the merge operation. Defaults to `True`.
+            Whether to allow index use for the merge. Defaults to ``True``.
         """
         self._use_index = use_index
         return self
@@ -161,6 +181,9 @@ class LanceMergeInsertBuilder(object):
         on_bad_vectors: str = "error",
         fill_value: float = 0.0,
         timeout: Optional[timedelta] = None,
+        *,
+        retries: Optional[int] = None,
+        allow_external_blob_outside_bases: bool = False,
     ) -> MergeInsertResult:
         """
         Executes the merge insert operation
@@ -189,13 +212,38 @@ class LanceMergeInsertBuilder(object):
             first attempt will not be cancelled.
 
             When this is set, the timeout is enforced on all attempts, including
-            the first.
+            the first. For remote tables it is sent as a server execution timeout;
+            it does not extend HTTP read or proxy idle timeouts, or prove that a
+            failed request did not commit.
+        retries: int, optional
+            Override the remote retry budget for this execution only (0 to 255).
+            Use ``execute(new_data, retries=0)`` to disable even retries after
+            precommit conflicts (409) or rate limits (429). This does not change
+            connection-wide/read budgets or local transaction conflict retries.
+
+            By default, remote calls use the connection's
+            [RetryConfig][lancedb.remote.RetryConfig]. Its ``statuses`` (also set
+            through ``LANCE_CLIENT_RETRY_STATUSES``) selects candidates within
+            the retry budget; it never permits replay of ambiguous merge outcomes.
+            In particular, 502, ordinary 503, and 504 are never replayed, even if
+            configured. Reconcile table contents before manually repeating a merge
+            whose commit outcome is unknown.
+        allow_external_blob_outside_bases: bool, default False
+            Store blob URIs that sit outside registered blob bases. The row
+            keeps a reference, so the object has to stay readable. Applies to
+            this execution only. LanceDB Embedded only.
+
+            Has no effect on writes routed through an RTE write spec, which
+            already store these URIs without it.
 
         Returns
         -------
         MergeInsertResult
             version: the new version number of the table after doing merge insert.
         """
-        if timeout is not None:
-            self._timeout = timeout
-        return self._table._do_merge(self, new_data, on_bad_vectors, fill_value)
+        merge = copy.copy(self)
+        merge._timeout = timeout
+        merge._allow_external_blob_outside_bases = allow_external_blob_outside_bases
+        return self._table._do_merge(
+            merge, new_data, on_bad_vectors, fill_value, retries=retries
+        )

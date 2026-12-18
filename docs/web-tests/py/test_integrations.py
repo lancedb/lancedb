@@ -79,6 +79,51 @@ def test_embedding_aws_usage() -> None:
     # --8<-- [end:embedding_aws_usage]
 
 
+def test_embedding_aws_image_usage() -> None:
+    require_flag("RUN_AWS_BEDROCK_SNIPPETS")
+
+    # --8<-- [start:embedding_aws_image_usage]
+    import io
+    import tempfile
+    from pathlib import Path
+
+    import lancedb
+    from lancedb.embeddings import get_registry
+    from lancedb.pydantic import LanceModel, Vector
+    from PIL import Image
+
+    model = get_registry().get("bedrock-image").create()
+
+    class Photo(LanceModel):
+        label: str
+        image: bytes = model.SourceField()
+        vector: Vector(model.ndims()) = model.VectorField()
+
+    def png_bytes(color: str) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), color).save(buf, format="PNG")
+        return buf.getvalue()
+
+    db_path = Path(tempfile.mkdtemp()) / "bedrock-image-demo"
+    db = lancedb.connect(db_path)
+    table = db.create_table("photos", schema=Photo, mode="overwrite")
+
+    table.add(
+        [
+            {"label": "red", "image": png_bytes("red")},
+            {"label": "blue", "image": png_bytes("blue")},
+        ]
+    )
+
+    text_matches = table.search("red square").limit(1).to_list()
+    print(text_matches[0]["label"])
+
+    query_image = Image.new("RGB", (64, 64), "blue")
+    image_matches = table.search(query_image).limit(1).to_list()
+    print(image_matches[0]["label"])
+    # --8<-- [end:embedding_aws_image_usage]
+
+
 def test_embedding_cohere_usage() -> None:
     require_env("COHERE_API_KEY")
 
@@ -106,6 +151,39 @@ def test_embedding_cohere_usage() -> None:
     tbl = db.create_table("test", schema=TextModel, mode="overwrite")
     tbl.add(data)
     # --8<-- [end:embedding_cohere_usage]
+
+
+def test_embedding_cohere_foundry(monkeypatch) -> None:
+    from lancedb.embeddings import EmbeddingFunctionRegistry
+
+    monkeypatch.setenv("FOUNDRY_COHERE_API_KEY", "test-foundry-key")
+    registry = EmbeddingFunctionRegistry.get_instance()
+    monkeypatch.setattr(registry, "_variables", {})
+    monkeypatch.setattr(registry, "_allowed_endpoints", set())
+
+    # --8<-- [start:embedding_cohere_foundry]
+    import os
+
+    from lancedb.embeddings import get_registry
+    from lancedb.pydantic import LanceModel
+
+    registry = get_registry()
+    registry.set_var("foundry-cohere-key", os.environ["FOUNDRY_COHERE_API_KEY"])
+    endpoint = "https://<resource>.services.ai.azure.com/providers/cohere"
+    embed = registry.get("cohere").create(
+        name="embed-v-4-0",
+        base_url=endpoint,
+        output_dimension=1536,
+        api_key="$var:foundry-cohere-key",
+    )
+
+    class Document(LanceModel):
+        text: str = embed.SourceField()
+        vector: list[float] = embed.VectorField()
+
+    # --8<-- [end:embedding_cohere_foundry]
+
+    assert Document.to_arrow_schema().field("vector").type.list_size == 1536
 
 
 def test_embedding_gemini_usage() -> None:
@@ -265,7 +343,7 @@ def test_embedding_ibm_usage() -> None:
         EmbeddingFunctionRegistry.get_instance()
         .get("watsonx")
         .create(
-            name="ibm/slate-125m-english-rtrvr",
+            name="ibm/granite-embedding-278m-multilingual",
             api_key=os.environ.get("WATSONX_API_KEY"),
             project_id=os.environ.get("WATSONX_PROJECT_ID"),
         )
@@ -545,6 +623,46 @@ def test_embedding_ollama_usage() -> None:
     # --8<-- [end:embedding_ollama_usage]
 
 
+def test_embedding_openclip_siglip_example(tmp_path, monkeypatch) -> None:
+    require_flag("RUN_SIGLIP_SNIPPETS")
+    from PIL import Image as PILImage
+
+    monkeypatch.chdir(tmp_path)
+    PILImage.new("RGB", (384, 384), "red").save("frame.jpg")
+
+    # --8<-- [start:embedding_openclip_siglip]
+    from pathlib import Path
+
+    import lancedb
+    from lancedb.embeddings import get_registry
+    from lancedb.pydantic import LanceModel, Vector
+    from PIL import Image
+
+    embedder = get_registry().get("open-clip").create(
+        name="ViT-SO400M-14-SigLIP-384",
+        pretrained="webli",
+    )
+
+    class Frame(LanceModel):
+        image_path: str = embedder.SourceField()
+        vector: Vector(embedder.ndims()) = embedder.VectorField()
+
+    db = lancedb.connect("./frame-search")
+    table = db.create_table("frames", schema=Frame)
+    frame = Path("frame.jpg")
+    table.add([{"image_path": str(frame)}])
+
+    text_matches = table.search("a dog running", query_type="vector").limit(5).to_list()
+    path_matches = table.search(frame, query_type="vector").limit(5).to_list()
+    with Image.open(frame) as image:
+        image_matches = table.search(image, query_type="vector").limit(5).to_list()
+    # --8<-- [end:embedding_openclip_siglip]
+
+    for matches in (text_matches, path_matches, image_matches):
+        assert matches[0]["image_path"] == str(frame)
+        assert len(matches[0]["vector"]) == 1152
+
+
 def test_embedding_openclip_examples() -> None:
     require_flag("RUN_OPENCLIP_SNIPPETS")
 
@@ -766,47 +884,6 @@ def test_reranking_answerdotai_usage() -> None:
     # --8<-- [end:reranking_answerdotai_usage]
 
 
-def test_reranking_cohere_usage() -> None:
-    require_flag("RUN_RERANKER_SNIPPETS")
-    os.environ["COHERE_API_KEY"] = require_env("COHERE_API_KEY")
-
-    # --8<-- [start:reranking_cohere_usage]
-    import os
-
-    import lancedb
-    from lancedb.embeddings import get_registry
-    from lancedb.pydantic import LanceModel, Vector
-    from lancedb.rerankers import CohereReranker
-
-    embedder = get_registry().get("sentence-transformers").create()
-    db = lancedb.connect("~/.lancedb")
-
-    class Schema(LanceModel):
-        text: str = embedder.SourceField()
-        vector: Vector(embedder.ndims()) = embedder.VectorField()
-
-    data = [
-        {"text": "hello world"},
-        {"text": "goodbye world"},
-    ]
-    tbl = db.create_table("test", schema=Schema, mode="overwrite")
-    tbl.add(data)
-    reranker = CohereReranker(api_key=os.environ["COHERE_API_KEY"])
-
-    # Run vector search with a reranker
-    result = tbl.search("hello").rerank(reranker=reranker).to_list()
-
-    # Run FTS search with a reranker
-    result = tbl.search("hello", query_type="fts").rerank(reranker=reranker).to_list()
-
-    # Run hybrid search with a reranker
-    tbl.create_fts_index("text", replace=True)
-    result = (
-        tbl.search("hello", query_type="hybrid").rerank(reranker=reranker).to_list()
-    )
-    # --8<-- [end:reranking_cohere_usage]
-
-
 def test_reranking_colbert_usage() -> None:
     require_flag("RUN_RERANKER_SNIPPETS")
 
@@ -893,47 +970,6 @@ def test_reranking_cross_encoder_usage() -> None:
     # --8<-- [end:reranking_cross_encoder_usage]
 
 
-def test_reranking_jina_usage() -> None:
-    require_flag("RUN_RERANKER_SNIPPETS")
-    os.environ["JINA_API_KEY"] = require_env("JINA_API_KEY")
-
-    # --8<-- [start:reranking_jina_usage]
-    import os
-
-    import lancedb
-    from lancedb.embeddings import get_registry
-    from lancedb.pydantic import LanceModel, Vector
-    from lancedb.rerankers import JinaReranker
-
-    embedder = get_registry().get("jina").create()
-    db = lancedb.connect("~/.lancedb")
-
-    class Schema(LanceModel):
-        text: str = embedder.SourceField()
-        vector: Vector(embedder.ndims()) = embedder.VectorField()
-
-    data = [
-        {"text": "hello world"},
-        {"text": "goodbye world"},
-    ]
-    tbl = db.create_table("test", schema=Schema, mode="overwrite")
-    tbl.add(data)
-    reranker = JinaReranker(api_key=os.environ["JINA_API_KEY"])
-
-    # Run vector search with a reranker
-    result = tbl.search("hello").rerank(reranker=reranker).to_list()
-
-    # Run FTS search with a reranker
-    result = tbl.search("hello", query_type="fts").rerank(reranker=reranker).to_list()
-
-    # Run hybrid search with a reranker
-    tbl.create_fts_index("text", replace=True)
-    result = (
-        tbl.search("hello", query_type="hybrid").rerank(reranker=reranker).to_list()
-    )
-    # --8<-- [end:reranking_jina_usage]
-
-
 def test_reranking_linear_combination_usage() -> None:
     require_flag("RUN_RERANKER_SNIPPETS")
 
@@ -967,45 +1003,6 @@ def test_reranking_linear_combination_usage() -> None:
         tbl.search("hello", query_type="hybrid").rerank(reranker=reranker).to_list()
     )
     # --8<-- [end:reranking_linear_combination_usage]
-
-
-def test_reranking_openai_usage() -> None:
-    require_flag("RUN_RERANKER_SNIPPETS")
-    os.environ["OPENAI_API_KEY"] = require_env("OPENAI_API_KEY")
-
-    # --8<-- [start:reranking_openai_usage]
-    import lancedb
-    from lancedb.embeddings import get_registry
-    from lancedb.pydantic import LanceModel, Vector
-    from lancedb.rerankers import OpenaiReranker
-
-    embedder = get_registry().get("sentence-transformers").create()
-    db = lancedb.connect("~/.lancedb")
-
-    class Schema(LanceModel):
-        text: str = embedder.SourceField()
-        vector: Vector(embedder.ndims()) = embedder.VectorField()
-
-    data = [
-        {"text": "hello world"},
-        {"text": "goodbye world"},
-    ]
-    tbl = db.create_table("test", schema=Schema, mode="overwrite")
-    tbl.add(data)
-    reranker = OpenaiReranker()
-
-    # Run vector search with a reranker
-    result = tbl.search("hello").rerank(reranker=reranker).to_list()
-
-    # Run FTS search with a reranker
-    result = tbl.search("hello", query_type="fts").rerank(reranker=reranker).to_list()
-
-    # Run hybrid search with a reranker
-    tbl.create_fts_index("text", replace=True)
-    result = (
-        tbl.search("hello", query_type="hybrid").rerank(reranker=reranker).to_list()
-    )
-    # --8<-- [end:reranking_openai_usage]
 
 
 def test_reranking_rrf_usage() -> None:
@@ -1081,47 +1078,6 @@ def test_reranking_mrr_usage() -> None:
     rs2 = tbl.search("greeting").limit(10).with_row_id(True).to_arrow()
     combined = MRRReranker().rerank_multivector([rs1, rs2])
     # --8<-- [end:reranking_mrr_usage]
-
-
-def test_reranking_voyageai_usage() -> None:
-    require_flag("RUN_RERANKER_SNIPPETS")
-    os.environ["VOYAGE_API_KEY"] = require_env("VOYAGE_API_KEY")
-
-    # --8<-- [start:reranking_voyageai_usage]
-    import os
-
-    import lancedb
-    from lancedb.embeddings import get_registry
-    from lancedb.pydantic import LanceModel, Vector
-    from lancedb.rerankers import VoyageAIReranker
-
-    embedder = get_registry().get("sentence-transformers").create()
-    db = lancedb.connect("~/.lancedb")
-
-    class Schema(LanceModel):
-        text: str = embedder.SourceField()
-        vector: Vector(embedder.ndims()) = embedder.VectorField()
-
-    data = [
-        {"text": "hello world"},
-        {"text": "goodbye world"},
-    ]
-    tbl = db.create_table("test", schema=Schema, mode="overwrite")
-    tbl.add(data)
-    reranker = VoyageAIReranker(model_name="rerank-2")
-
-    # Run vector search with a reranker
-    result = tbl.search("hello").rerank(reranker=reranker).to_list()
-
-    # Run FTS search with a reranker
-    result = tbl.search("hello", query_type="fts").rerank(reranker=reranker).to_list()
-
-    # Run hybrid search with a reranker
-    tbl.create_fts_index("text", replace=True)
-    result = (
-        tbl.search("hello", query_type="hybrid").rerank(reranker=reranker).to_list()
-    )
-    # --8<-- [end:reranking_voyageai_usage]
 
 
 # Framework integrations
@@ -1568,7 +1524,7 @@ def test_frameworks_agno_openai_examples() -> None:
 
     # --8<-- [start:frameworks_agno_agent]
     agent = Agent(
-        model=OpenAIResponses(id="gpt-5-mini"),
+        model=OpenAIResponses(id="gpt-6.1-terra"),
         knowledge=knowledge,
         search_knowledge=True,
         instructions="Search the transcript and answer only from retrieved context.",

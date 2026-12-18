@@ -75,10 +75,10 @@ public class MemtableStats {
       indexes.add(index.asText());
     }
     return new MemtableStats(
-        JsonFields.requiredLong(node, "generation", CONTEXT),
-        JsonFields.requiredLong(node, "rows", CONTEXT),
-        JsonFields.requiredLong(node, "bytes", CONTEXT),
-        JsonFields.requiredLong(node, "batches", CONTEXT),
+        JsonFields.requiredNonNegativeLong(node, "generation", CONTEXT),
+        JsonFields.requiredNonNegativeLong(node, "rows", CONTEXT),
+        JsonFields.requiredNonNegativeLong(node, "bytes", CONTEXT),
+        JsonFields.requiredNonNegativeLong(node, "batches", CONTEXT),
         indexes);
   }
 

@@ -44,7 +44,8 @@ impl TableWriter {
         let term_width = term_width.unwrap_or_else(get_terminal_width);
         let table_width = compute_hotdog_table_width(headers, data);
 
-        if term_width < table_width {
+        // The expanded layout writes column names alongside each row.
+        if !data.is_empty() && term_width < table_width {
             Self::print_hamburger(writer, term_width, headers, data)
         } else {
             Self::print_hotdog(writer, headers, data)

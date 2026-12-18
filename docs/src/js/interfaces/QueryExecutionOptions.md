@@ -26,11 +26,14 @@ How to return blob v2 columns. Applies to `toArrow()` and `toArray()`.
   called. All the bytes are held in memory.
 
 Selecting a parent struct or directly aliasing a blob or struct also returns
-bytes. Blobs inside lists keep their descriptors. Arbitrary projection
-expressions are not materialized as bytes.
+bytes, including through an `Expr` that only references a column, such as
+`col("image")`. Blobs inside lists keep their descriptors. Arbitrary
+projection expressions are not materialized as bytes.
 
-The rows and the bytes come from the same table version. If the table
-changes while the query runs, the query runs again, up to three times.
+The rows and bytes come from the same snapshot. Remote queries require
+authoritative query version and snapshot identity headers, verified again
+by the blob response. Older servers can still return `"descriptions"`.
+Local queries retry up to three times if the table changes while they run.
 
 #### Example
 
@@ -54,6 +57,27 @@ The maximum number of rows to return in a single batch
 
 Batches may have fewer rows if the underlying data is stored
 in smaller chunks.
+
+***
+
+### parseJson?
+
+```ts
+optional parseJson: boolean;
+```
+
+Parse JSON extension columns into native JavaScript objects when calling
+[QueryBase.toArray](../classes/QueryBase.md#toarray). Defaults to false.
+
+#### Example
+
+```ts
+const defaultRows = await table.query().toArray();
+// defaultRows[0].metadata is '{"source":"api"}'
+
+const parsedRows = await table.query().toArray({ parseJson: true });
+// parsedRows[0].metadata is { source: "api" }
+```
 
 ***
 

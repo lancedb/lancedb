@@ -4,14 +4,15 @@
 use std::{
     any::TypeId,
     collections::{HashMap, HashSet},
+    fmt::Write as _,
 };
 
 use arrow_array::types::{
     Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, DecimalType,
 };
 use arrow_schema::DataType;
-use datafusion_common::ScalarValue;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_common::{Column, ScalarValue, TableReference};
 use datafusion_expr::Expr;
 use datafusion_functions::core::expr_fn::{
     arrow_cast as datafusion_arrow_cast, arrow_try_cast as datafusion_arrow_try_cast,
@@ -55,7 +56,7 @@ impl UnparserDialect for LanceSqlDialect {
 /// delegates only identifier recognition, leaving every other dialect option at
 /// its default. In particular, `/*! ... */` remains an ordinary block comment.
 #[derive(Debug, Default)]
-struct PredicateDialect(GenericDialect);
+pub struct PredicateDialect(GenericDialect);
 
 impl SqlParserDialect for PredicateDialect {
     fn dialect(&self) -> TypeId {
@@ -73,6 +74,10 @@ impl SqlParserDialect for PredicateDialect {
     fn is_delimited_identifier_start(&self, ch: char) -> bool {
         ch == '"' || ch == '`'
     }
+
+    fn supports_lambda_functions(&self) -> bool {
+        true
+    }
 }
 
 /// Canonicalize a raw SQL predicate for Lance's parser.
@@ -85,23 +90,37 @@ pub fn canonicalize_sql_predicate(predicate: &str) -> crate::Result<String> {
     let dialect = PredicateDialect::default();
     let tokens = Tokenizer::new(&dialect, predicate)
         .with_unescape(false)
-        .tokenize()
+        .tokenize_with_location()
         .map_err(|err| crate::Error::InvalidInput {
             message: format!("invalid SQL predicate: {err}"),
         })?;
 
-    Ok(tokens
-        .into_iter()
-        .map(|token| match token {
+    let mut output = String::with_capacity(predicate.len());
+    for token in tokens {
+        match token.token {
             Token::Word(word) if word.quote_style == Some('"') => {
                 // with_unescape(false) retains doubled double quotes. Decode
                 // those before escaping any backticks for Lance's delimiter.
-                let identifier = word.value.replace("\"\"", "\"").replace('`', "``");
-                format!("`{identifier}`")
+                output.push('`');
+                let mut chars = word.value.chars().peekable();
+                while let Some(ch) = chars.next() {
+                    match ch {
+                        '"' if chars.peek() == Some(&'"') => {
+                            chars.next();
+                            output.push('"');
+                        }
+                        '`' => output.push_str("``"),
+                        other => output.push(other),
+                    }
+                }
+                output.push('`');
             }
-            other => other.to_string(),
-        })
-        .collect())
+            other => {
+                let _ = write!(output, "{other}");
+            }
+        }
+    }
+    Ok(output)
 }
 
 /// Prefixes for placeholder strings inserted in place of literals. Chosen to
@@ -256,6 +275,24 @@ fn bind_literals(
     })
 }
 
+// Lance requires every backtick to be doubled, even after a backslash.
+// We rely on DataFusion's sqlparser treating the pre-doubled backticks as
+// already escaped and emitting the identifier contents unchanged. If the
+// backtick tests in expr/sql.rs, query.rs, or remote/table.rs fail after a
+// DataFusion upgrade, check whether sqlparser's escaping rules changed.
+fn escape_column(mut column: Column) -> Column {
+    if column.name.contains('`') {
+        column.name = column.name.replace('`', "``");
+    }
+    // The unparser emits only the table part of a qualified reference.
+    if let Some(relation) = &column.relation
+        && relation.table().contains('`')
+    {
+        column.relation = Some(TableReference::bare(relation.table().replace('`', "``")));
+    }
+    column
+}
+
 fn run_unparser(expr: &Expr) -> crate::Result<String> {
     let ast = unparser::Unparser::new(&LanceSqlDialect)
         .expr_to_sql(expr)
@@ -293,6 +330,10 @@ pub fn expr_to_sql_string(expr: &Expr) -> crate::Result<String> {
     let mut bindings = HashMap::new();
     let rewritten = rewritten
         .transform(|e: Expr| match e {
+            Expr::Column(column) => Ok(Transformed::yes(Expr::Column(escape_column(column)))),
+            Expr::OuterReferenceColumn(field, column) => Ok(Transformed::yes(
+                Expr::OuterReferenceColumn(field, escape_column(column)),
+            )),
             Expr::Literal(ScalarValue::Binary(Some(bytes)), m)
             | Expr::Literal(ScalarValue::LargeBinary(Some(bytes)), m) => {
                 let placeholder = next_placeholder(
@@ -412,7 +453,21 @@ pub fn expr_to_sql_string(expr: &Expr) -> crate::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::canonicalize_sql_predicate;
+    use super::{Column, Expr, TableReference, canonicalize_sql_predicate, expr_to_sql_string};
+
+    #[test]
+    fn escapes_backticks_in_qualified_and_outer_columns() {
+        use arrow_schema::{DataType, Field};
+
+        let column = Column::new(Some(TableReference::full("c", "s", "t``")), "a\\`b");
+        let field = Field::new("a\\`b", DataType::Int32, false);
+        for expr in [
+            Expr::Column(column.clone()),
+            Expr::OuterReferenceColumn(field.into(), column),
+        ] {
+            assert_eq!(expr_to_sql_string(&expr).unwrap(), "`t`````.`a\\``b`");
+        }
+    }
 
     #[test]
     fn normalizes_double_quoted_identifiers() {
@@ -455,5 +510,35 @@ mod tests {
     fn rejects_unterminated_double_quoted_identifier() {
         let error = canonicalize_sql_predicate(r#""PartyAbbrev = 'D'"#).unwrap_err();
         assert!(matches!(error, crate::Error::InvalidInput { .. }));
+    }
+
+    #[test]
+    fn canonicalize_sql_predicate_is_idempotent_and_normalizes_neq() {
+        assert_eq!(canonicalize_sql_predicate("id != 5").unwrap(), "id <> 5");
+        assert_eq!(
+            canonicalize_sql_predicate(r#""a`b" = 1"#).unwrap(),
+            "`a``b` = 1"
+        );
+        assert_eq!(
+            canonicalize_sql_predicate(r#""a""b" != 1"#).unwrap(),
+            "`a\"b` <> 1"
+        );
+        assert_eq!(
+            canonicalize_sql_predicate(r#""a""`b" = 'x != y'"#).unwrap(),
+            "`a\"``b` = 'x != y'"
+        );
+
+        for predicate in [
+            "id != 5",
+            r#""a`b" = 1"#,
+            r#""a""b" = 1"#,
+            r#""PartyAbbrev" = 'D' AND "MetaData"."userId" != 5"#,
+            r#"name = 'Alice "Ace"' AND `quoted"field` = 1"#,
+            r#"path = '\' AND "PartyAbbrev" = 'D' -- comment"#,
+        ] {
+            let once = canonicalize_sql_predicate(predicate).unwrap();
+            let twice = canonicalize_sql_predicate(&once).unwrap();
+            assert_eq!(twice, once, "predicate was not idempotent: {predicate}");
+        }
     }
 }

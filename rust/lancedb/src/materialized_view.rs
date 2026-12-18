@@ -287,6 +287,8 @@ pub struct MaterializedViewInfo {
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateMaterializedViewRequest {
+    /// Preserve an existing materialized view without refreshing it.
+    pub exist_ok: bool,
     /// Name of the new view.
     pub name: String,
     /// Namespace in which to create the view.
@@ -299,6 +301,11 @@ pub struct CreateMaterializedViewRequest {
     pub auto_refresh_enabled: Option<bool>,
     /// Refresh interval in seconds. When absent, the server determines when to refresh.
     pub auto_refresh_interval_seconds: Option<f64>,
+    pub total_cpu_millis: Option<u64>,
+    pub total_memory_bytes: Option<u64>,
+    pub total_gpu_count: Option<u32>,
+    pub gpu_class: Option<String>,
+    pub gpu_count: Option<u32>,
 }
 
 /// Prefix of the internal columns holding source columns a computed column
@@ -335,11 +342,20 @@ pub(crate) fn definition_to_metadata(definition: &MaterializedViewDefinition) ->
     ))
 }
 
+/// The format a raw SQL definition needs when serialized: if it parses as a
+/// [`MaterializedViewDefinition`], use [`format_of`]; broader queries outside
+/// the local grammar stay at format 1.
+fn format_of_sql(sql: &str) -> u64 {
+    MaterializedViewDefinition::from_sql(sql)
+        .map(|definition| format_of(&definition))
+        .unwrap_or(1)
+}
+
 /// Serialize an arbitrary SQL definition into the materialized-view metadata
 /// envelope. Sophon uses this for SQL queries that are broader than the local
 /// refresh engine's supported shape.
 pub fn definition_metadata_from_sql(sql: &str) -> String {
-    definition_metadata_from_sql_with_format(sql, 1)
+    definition_metadata_from_sql_with_format(sql, format_of_sql(sql))
 }
 
 /// Serialize an arbitrary SQL definition together with the resolution
@@ -351,7 +367,7 @@ pub fn definition_metadata_from_sql_with_defaults(
 ) -> String {
     serde_json::json!({
         "kind": "query",
-        "format": 1,
+        "format": format_of_sql(sql),
         "query": sql,
         "default_database": default_database,
         "default_namespace_path": default_namespace_path,
@@ -1089,7 +1105,13 @@ impl PreparedDeclaration {
             .iter()
             .map(|f| f.as_ref().clone())
             .collect();
-        fields.push(without_declarations(&field.with_name(name.clone())));
+        let mut field = without_declarations(&field.with_name(name.clone()));
+        // Match plan(): only top-level column projections preserve source
+        // nullability; nested field access is always nullable.
+        if source_column.contains('.') {
+            field = field.with_nullable(true);
+        }
+        fields.push(field);
         self.definition.projections.push(ViewProjection {
             output: name.clone(),
             expression: source_column
@@ -1256,12 +1278,22 @@ impl PreparedDeclaration {
         name: &str,
     ) -> Result<MaterializedView> {
         crate::require_experimental_functions()?;
+        if self.definition.projections.is_empty() {
+            return Err(Error::InvalidInput {
+                message: "a materialized view must project at least one column".into(),
+            });
+        }
         ensure_no_source_cycle(&self.database, namespace_path, name, &self.definition).await?;
         let empty: Vec<std::result::Result<arrow_array::RecordBatch, arrow_schema::ArrowError>> =
             vec![];
         let reader: Box<dyn arrow_array::RecordBatchReader + Send> =
             Box::new(arrow_array::RecordBatchIterator::new(empty, self.schema));
-        let mut request = CreateTableRequest::new(name.to_string(), Box::new(reader));
+        let mut request = CreateTableRequest::new(
+            name.to_string(),
+            Box::new(crate::data::scannable::RecordBatchReaderScannable::new(
+                reader,
+            )),
+        );
         request.namespace_path = namespace_path.to_vec();
         let table = self.database.clone().create_table(request).await?;
         let table = Table::new(table, self.database);
@@ -1586,8 +1618,14 @@ pub struct CreateMaterializedViewBuilder {
     filter: Option<String>,
     limit: Option<u64>,
     with_no_data: bool,
+    exist_ok: bool,
     auto_refresh_enabled: Option<bool>,
     auto_refresh_interval_seconds: Option<f64>,
+    total_cpu_millis: Option<u64>,
+    total_memory_bytes: Option<u64>,
+    total_gpu_count: Option<u32>,
+    gpu_class: Option<String>,
+    gpu_count: Option<u32>,
 }
 
 enum MaterializedViewInput {
@@ -1626,8 +1664,14 @@ impl CreateMaterializedViewBuilder {
             filter: None,
             limit: None,
             with_no_data: false,
+            exist_ok: false,
             auto_refresh_enabled: None,
             auto_refresh_interval_seconds: None,
+            total_cpu_millis: None,
+            total_memory_bytes: None,
+            total_gpu_count: None,
+            gpu_class: None,
+            gpu_count: None,
         }
     }
 
@@ -1676,6 +1720,35 @@ impl CreateMaterializedViewBuilder {
     pub fn with_no_data(mut self, with_no_data: bool) -> Self {
         self.with_no_data = with_no_data;
         self
+    }
+
+    /// Preserve an existing view's definition, data and refresh settings.
+    /// Defaults to false. A skipped creation does not refresh the view.
+    ///
+    /// ```no_run
+    /// # #![recursion_limit = "256"]
+    /// # async fn example(db: &lancedb::Connection) -> lancedb::Result<()> {
+    /// db.create_materialized_view("saved", "source").exist_ok(true).execute().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn exist_ok(mut self, exist_ok: bool) -> Self {
+        self.exist_ok = exist_ok;
+        self
+    }
+
+    async fn existing_view(&self) -> Result<Option<MaterializedView>> {
+        match self
+            .connection
+            .open_table(&self.name)
+            .namespace(self.namespace.clone())
+            .execute()
+            .await
+        {
+            Ok(table) => MaterializedView::from_table(table).await.map(Some),
+            Err(Error::TableNotFound { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Enable or disable automatic refresh in LanceDB Enterprise.
@@ -1750,6 +1823,36 @@ impl CreateMaterializedViewBuilder {
         Ok(query)
     }
 
+    /// Set the default total cpu millis budget for this materialized view.
+    pub fn total_cpu_millis(mut self, value: u64) -> Self {
+        self.total_cpu_millis = Some(value);
+        self
+    }
+
+    /// Set the default total memory bytes budget for this materialized view.
+    pub fn total_memory_bytes(mut self, value: u64) -> Self {
+        self.total_memory_bytes = Some(value);
+        self
+    }
+
+    /// Set the default total gpu count budget for this materialized view.
+    pub fn total_gpu_count(mut self, value: u32) -> Self {
+        self.total_gpu_count = Some(value);
+        self
+    }
+
+    /// Set the default GPU pool for initial population and later refreshes.
+    pub fn gpu_class(mut self, class: impl Into<String>) -> Self {
+        self.gpu_class = Some(class.into());
+        self
+    }
+
+    /// Set the default positive GPU count for each worker.
+    pub fn gpu_count(mut self, count: u32) -> Self {
+        self.gpu_count = Some(count);
+        self
+    }
+
     /// Submit creation and initial population, returning a [`Job`] that
     /// settles when the view is ready. Remote creation submits SQL; the handle's
     /// [`Job::job_type`] is `"query"` and its ID identifies that query.
@@ -1759,12 +1862,18 @@ impl CreateMaterializedViewBuilder {
                 .connection
                 .database()
                 .create_materialized_view_async(CreateMaterializedViewRequest {
+                    exist_ok: self.exist_ok,
                     name: self.name.clone(),
                     namespace_path: self.namespace.clone(),
                     query: self.query()?,
                     with_no_data: self.with_no_data,
                     auto_refresh_enabled: self.auto_refresh_enabled,
                     auto_refresh_interval_seconds: self.auto_refresh_interval_seconds,
+                    total_cpu_millis: self.total_cpu_millis,
+                    total_memory_bytes: self.total_memory_bytes,
+                    total_gpu_count: self.total_gpu_count,
+                    gpu_class: self.gpu_class.clone(),
+                    gpu_count: self.gpu_count,
                 })
                 .await;
         }
@@ -1793,7 +1902,19 @@ impl CreateMaterializedViewBuilder {
 
     async fn execute_native(self) -> Result<MaterializedView> {
         crate::require_experimental_functions()?;
-        if self.auto_refresh_enabled == Some(true) || self.auto_refresh_interval_seconds.is_some() {
+        if self.exist_ok
+            && let Some(view) = self.existing_view().await?
+        {
+            return Ok(view);
+        }
+        if self.auto_refresh_enabled == Some(true)
+            || self.auto_refresh_interval_seconds.is_some()
+            || self.total_cpu_millis.is_some()
+            || self.total_memory_bytes.is_some()
+            || self.total_gpu_count.is_some()
+            || self.gpu_class.is_some()
+            || self.gpu_count.is_some()
+        {
             return Err(Error::NotSupported {
                 message: "automatic materialized-view refresh requires LanceDB Enterprise"
                     .to_string(),
@@ -1826,7 +1947,15 @@ impl CreateMaterializedViewBuilder {
                 prepare_definition(&source, definition).await?
             }
         };
-        let view = prepared.create_in(&self.namespace, &self.name).await?;
+        let view = match prepared.create_in(&self.namespace, &self.name).await {
+            Ok(view) => view,
+            Err(Error::TableAlreadyExists { .. }) if self.exist_ok => {
+                return self.existing_view().await?.ok_or_else(|| Error::Runtime {
+                    message: "materialized view disappeared after concurrent creation".into(),
+                });
+            }
+            Err(error) => return Err(error),
+        };
         if !self.with_no_data {
             view.refresh().execute().await?;
         }
@@ -1914,69 +2043,77 @@ impl MaterializedView {
 /// Per-execution resource caps and GPU placement for Enterprise MV refreshes.
 ///
 /// CPU is in millicores (1000 = one core), memory is bytes, and GPUs are a
-/// simultaneous cap across the refresh, not a per-Function allocation. CPU or
-/// memory requires all three budget fields. Embedded refreshes reject options.
+/// simultaneous cap across the refresh. Each omitted resource inherits the
+/// view defaults, then Function defaults, then deployment defaults.
+/// Embedded refreshes reject these options.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RefreshMaterializedViewOptions {
-    pub cpu_millis: Option<u64>,
-    pub memory_bytes: Option<u64>,
-    pub gpu_count: Option<u32>,
+    pub total_cpu_millis: Option<u64>,
+    pub total_memory_bytes: Option<u64>,
+    pub total_gpu_count: Option<u32>,
     pub gpu_class: Option<String>,
+    pub gpu_count: Option<u32>,
 }
 
 impl RefreshMaterializedViewOptions {
     pub(crate) fn is_empty(&self) -> bool {
-        self.cpu_millis.is_none()
-            && self.memory_bytes.is_none()
-            && self.gpu_count.is_none()
+        self.total_cpu_millis.is_none()
+            && self.total_memory_bytes.is_none()
+            && self.total_gpu_count.is_none()
             && self.gpu_class.is_none()
+            && self.gpu_count.is_none()
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
         let invalid = |message: &str| Error::InvalidInput {
             message: message.into(),
         };
-        if self.cpu_millis == Some(0) || self.memory_bytes == Some(0) {
+        if self.total_cpu_millis == Some(0) || self.total_memory_bytes == Some(0) {
             return Err(invalid(
-                "cpu_millis and memory_bytes must be positive integers",
-            ));
-        }
-        if (self.cpu_millis.is_some() || self.memory_bytes.is_some())
-            && !(self.cpu_millis.is_some()
-                && self.memory_bytes.is_some()
-                && self.gpu_count.is_some())
-        {
-            return Err(invalid(
-                "cpu_millis, memory_bytes, and gpu_count must be specified together",
+                "total_cpu_millis and total_memory_bytes must be positive integers",
             ));
         }
         if let Some(class) = &self.gpu_class {
             crate::function::validate_gpu_class_name(class)?;
-            if self.gpu_count == Some(0) {
+            if self.total_gpu_count == Some(0) {
                 return Err(invalid("gpu_class requires a positive GPU budget"));
             }
+        }
+        if self.gpu_count == Some(0) {
+            return Err(invalid("gpu_count must be positive"));
+        }
+        if self
+            .gpu_count
+            .zip(self.total_gpu_count)
+            .is_some_and(|(per_worker, total)| per_worker > total)
+        {
+            return Err(invalid("total_gpu_count cannot fit one Function worker"));
         }
         Ok(())
     }
 
+    #[cfg(feature = "remote")]
     pub(crate) fn sql_clause(&self, full: bool) -> Result<String> {
         self.validate()?;
         let mut values = Vec::new();
         if full {
             values.push("full = true".to_string());
         }
-        if let Some(cpu) = self.cpu_millis {
-            values.push(format!("cpu_millis = {cpu}"));
+        if let Some(cpu) = self.total_cpu_millis {
+            values.push(format!("total_cpu_millis = {cpu}"));
         }
-        if let Some(memory) = self.memory_bytes {
-            values.push(format!("memory_bytes = {memory}"));
+        if let Some(memory) = self.total_memory_bytes {
+            values.push(format!("total_memory_bytes = {memory}"));
         }
-        if let Some(gpu) = self.gpu_count {
-            values.push(format!("gpu_count = {gpu}"));
+        if let Some(gpu) = self.total_gpu_count {
+            values.push(format!("total_gpu_count = {gpu}"));
         }
         if let Some(class) = &self.gpu_class {
             values.push(format!("gpu_class = '{class}'"));
+        }
+        if let Some(count) = self.gpu_count {
+            values.push(format!("gpu_count = {count}"));
         }
         Ok(if values.is_empty() {
             String::new()
@@ -1995,25 +2132,31 @@ pub struct RefreshMaterializedViewBuilder {
 }
 
 impl RefreshMaterializedViewBuilder {
-    /// Cap total CPU capacity in millicores; requires memory and GPU budgets.
-    pub fn cpu_millis(mut self, cpu_millis: u64) -> Self {
-        self.options.cpu_millis = Some(cpu_millis);
+    /// Override total CPU capacity in millicores for this refresh.
+    pub fn total_cpu_millis(mut self, total_cpu_millis: u64) -> Self {
+        self.options.total_cpu_millis = Some(total_cpu_millis);
         self
     }
 
-    /// Cap total memory in bytes; requires CPU and GPU budgets.
-    pub fn memory_bytes(mut self, memory_bytes: u64) -> Self {
-        self.options.memory_bytes = Some(memory_bytes);
+    /// Override total memory in bytes for this refresh.
+    pub fn total_memory_bytes(mut self, total_memory_bytes: u64) -> Self {
+        self.options.total_memory_bytes = Some(total_memory_bytes);
         self
     }
 
     /// Cap concurrent GPUs for this refresh. Zero is CPU-only.
-    pub fn gpu_count(mut self, gpu_count: u32) -> Self {
-        self.options.gpu_count = Some(gpu_count);
+    pub fn total_gpu_count(mut self, total_gpu_count: u32) -> Self {
+        self.options.total_gpu_count = Some(total_gpu_count);
         self
     }
 
     /// Select an operator-configured GPU class for this execution only.
+    /// Set the positive number of GPUs allocated to each worker.
+    pub fn gpu_count(mut self, count: u32) -> Self {
+        self.options.gpu_count = Some(count);
+        self
+    }
+
     pub fn gpu_class(mut self, gpu_class: impl Into<String>) -> Self {
         self.options.gpu_class = Some(gpu_class.into());
         self
@@ -2382,6 +2525,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sql_definition_metadata_uses_format_for_grouped_queries() {
+        let grouped_sql = "SELECT k, count(x) AS n FROM source GROUP BY k";
+        let expected = MaterializedViewDefinition::from_sql(grouped_sql).unwrap();
+
+        let plain_raw = definition_metadata_from_sql(grouped_sql);
+        let plain_meta = HashMap::from([(DEFINITION_META_KEY.to_string(), plain_raw.clone())]);
+        assert_eq!(
+            read_definition(&plain_meta).unwrap(),
+            Some(StoredDefinition::Query(expected.clone()))
+        );
+        let plain_json: serde_json::Value = serde_json::from_str(&plain_raw).unwrap();
+        assert_eq!(plain_json["format"], 2);
+
+        let defaults_raw = definition_metadata_from_sql_with_defaults(
+            grouped_sql,
+            "db",
+            &["analytics".to_string()],
+        );
+        let defaults_meta =
+            HashMap::from([(DEFINITION_META_KEY.to_string(), defaults_raw.clone())]);
+        assert_eq!(
+            read_definition(&defaults_meta).unwrap(),
+            Some(StoredDefinition::Query(expected))
+        );
+        let defaults_json: serde_json::Value = serde_json::from_str(&defaults_raw).unwrap();
+        assert_eq!(defaults_json["format"], 2);
+
+        // Ordinary queries and SQL outside the local grammar stay at format 1.
+        let simple_json: serde_json::Value =
+            serde_json::from_str(&definition_metadata_from_sql("SELECT x FROM source")).unwrap();
+        assert_eq!(simple_json["format"], 1);
+        let remote_sql = "SELECT a.x, b.y FROM a JOIN b ON a.id = b.id";
+        let remote_json: serde_json::Value =
+            serde_json::from_str(&definition_metadata_from_sql(remote_sql)).unwrap();
+        assert_eq!(remote_json["format"], 1);
+        let remote_defaults_json: serde_json::Value = serde_json::from_str(
+            &definition_metadata_from_sql_with_defaults(remote_sql, "db", &[]),
+        )
+        .unwrap();
+        assert_eq!(remote_defaults_json["format"], 1);
+    }
+
     #[tokio::test]
     #[cfg_attr(
         not(feature = "experimental-functions"),
@@ -2401,7 +2587,7 @@ mod tests {
             .unwrap();
 
         assert!(matches!(
-            view.refresh().gpu_count(0).execute().await,
+            view.refresh().total_gpu_count(0).execute().await,
             Err(Error::NotSupported { .. })
         ));
         assert!(matches!(
@@ -2842,5 +3028,205 @@ mod tests {
         view.table().drop_columns(&["doubled"]).await.unwrap();
         view.refresh().execute().await.unwrap();
         assert_eq!(view.table().count_rows(None).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn view_with_chained_sql_computed_columns_still_refreshes() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let source = conn
+            .create_table("src", record_batch!(("x", Int32, [1, 2])).unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let view = conn
+            .create_materialized_view("m", "src")
+            .execute()
+            .await
+            .unwrap();
+        view.table()
+            .add_columns()
+            .computed("a", "x + 1")
+            .computed("b", "a * 10")
+            .execute()
+            .await
+            .unwrap();
+
+        view.table().refresh_column("a").await.unwrap();
+        view.table().refresh_column("b").await.unwrap();
+        assert_eq!(
+            view.table()
+                .count_rows(Some("b = (x + 1) * 10".into()))
+                .await
+                .unwrap(),
+            2
+        );
+
+        // Source updates and view rebuilds with NULL placeholders for both
+        // computed columns; subsequent ordered column refreshes refill them.
+        source
+            .add(record_batch!(("x", Int32, [3])).unwrap())
+            .execute()
+            .await
+            .unwrap();
+        view.refresh().execute().await.unwrap();
+        assert_eq!(view.table().count_rows(None).await.unwrap(), 3);
+        assert_eq!(
+            view.table()
+                .count_rows(Some("a IS NULL AND b IS NULL".into()))
+                .await
+                .unwrap(),
+            3
+        );
+
+        view.table().refresh_column("a").await.unwrap();
+        view.table().refresh_column("b").await.unwrap();
+        assert_eq!(
+            view.table()
+                .count_rows(Some("b = (x + 1) * 10".into()))
+                .await
+                .unwrap(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn create_rejects_zero_projection_declaration() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let source = conn
+            .create_table("src", record_batch!(("x", Int32, [1, 2])).unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let prepared = prepare_declaration(&source, Some(&[]), None, None)
+            .await
+            .unwrap();
+        let err = prepared.create("empty_mv").await.unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("at least one")),
+            "{err:?}"
+        );
+        // No poisoned table was committed, so listing views stays healthy.
+        let views: Vec<String> = conn
+            .list_materialized_views(Default::default())
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(views.is_empty());
+
+        // Starting from `Some(&[])` and adding a projection via `input_column` still works.
+        let mut prepared = prepare_declaration(&source, Some(&[]), None, None)
+            .await
+            .unwrap();
+        prepared.input_column("x").unwrap();
+        let view = prepared.create("from_input_column").await.unwrap();
+        view.refresh().execute().await.unwrap();
+        let views: Vec<String> = conn
+            .list_materialized_views(Default::default())
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(views, vec!["from_input_column".to_string()]);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn input_column_nested_non_nullable_leaf_refreshes() {
+        use arrow_array::{Int32Array, RecordBatch, StructArray};
+        use arrow_buffer::NullBuffer;
+        use arrow_schema::Fields;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let meta_fields = Fields::from(vec![ArrowField::new("age", DataType::Int32, false)]);
+        let opt_meta_fields = Fields::from(vec![ArrowField::new("score", DataType::Int32, false)]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("code", DataType::Int32, false),
+            ArrowField::new("meta", DataType::Struct(meta_fields.clone()), false),
+            ArrowField::new("opt_meta", DataType::Struct(opt_meta_fields.clone()), true),
+        ]));
+        let meta = StructArray::try_new(
+            meta_fields,
+            vec![Arc::new(Int32Array::from(vec![10, 20]))],
+            None,
+        )
+        .unwrap();
+        let opt_meta = StructArray::try_new(
+            opt_meta_fields,
+            vec![Arc::new(Int32Array::from(vec![100, 200]))],
+            Some(NullBuffer::from(vec![true, false])),
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![7, 8])),
+                Arc::new(meta),
+                Arc::new(opt_meta),
+            ],
+        )
+        .unwrap();
+        let source = conn.create_table("src", batch).execute().await.unwrap();
+
+        let mut prepared =
+            prepare_declaration(&source, Some(&[("id".into(), "id".into())]), None, None)
+                .await
+                .unwrap();
+        let code_col = prepared.input_column("code").unwrap();
+        let age_col = prepared.input_column("meta.age").unwrap();
+        let score_col = prepared.input_column("opt_meta.score").unwrap();
+        assert!(
+            !prepared
+                .schema()
+                .field_with_name(&code_col)
+                .unwrap()
+                .is_nullable(),
+            "top-level non-nullable input_column should preserve non-nullability"
+        );
+        assert!(
+            prepared
+                .schema()
+                .field_with_name(&age_col)
+                .unwrap()
+                .is_nullable(),
+            "nested input_column projection must match plan()'s nullable schema"
+        );
+        assert!(
+            prepared
+                .schema()
+                .field_with_name(&score_col)
+                .unwrap()
+                .is_nullable(),
+            "nested input_column under nullable struct must be nullable"
+        );
+        let view = prepared.create("v").await.unwrap();
+        view.refresh().execute().await.unwrap();
+        assert_eq!(view.table().count_rows(None).await.unwrap(), 2);
+        assert_eq!(
+            view.table()
+                .count_rows(Some(format!("{age_col} = 20")))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            view.table()
+                .count_rows(Some(format!("{score_col} IS NULL")))
+                .await
+                .unwrap(),
+            1
+        );
     }
 }

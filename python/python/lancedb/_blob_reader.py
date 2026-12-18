@@ -137,7 +137,13 @@ class BlobReader(io.RawIOBase):
         return data
 
     def readinto(self, buffer) -> int:
-        view = memoryview(buffer).cast("B")
-        data = self.read(len(view))
-        view[: len(data)] = data
-        return len(data)
+        with memoryview(buffer) as view:
+            if view.readonly:
+                raise TypeError(
+                    "readinto() argument must be read-write bytes-like object, "
+                    f"not {type(buffer).__name__}"
+                )
+            with view.cast("B") as byte_view:
+                data = self.read(len(byte_view))
+                byte_view[: len(data)] = data
+                return len(data)

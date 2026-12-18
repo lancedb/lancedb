@@ -117,6 +117,35 @@ def test_bad_hf_dataset(tmp_path: Path, mock_embedding_function, hf_dataset_with
     train_table.add(hf_dataset_with_split)
 
 
+def test_add_hf_dataset_dict_keeps_existing_split_column(
+    tmp_path: Path, hf_dataset_with_split
+):
+    db = lancedb.connect(tmp_path)
+    schema = hf_dataset_with_split["train"].features.arrow_schema
+    table = db.create_table("splits", schema=schema)
+
+    table.add(hf_dataset_with_split)
+
+    assert table.schema.names == ["text", "label", "split"]
+    assert table.to_arrow().to_pylist() == [
+        row for ds in hf_dataset_with_split.values() for row in ds.to_list()
+    ]
+
+
+def test_add_hf_dataset_dict_rejects_mismatched_split_schemas(tmp_path: Path):
+    db = lancedb.connect(tmp_path)
+    train = datasets.Dataset.from_dict({"question": ["q1"], "answer": ["a1"]})
+    # Same columns in a different order would be combined by position.
+    test = datasets.Dataset.from_dict({"answer": ["a2"], "question": ["q2"]})
+    data = datasets.DatasetDict({"train": train, "test": test})
+    schema = train.features.arrow_schema.append(pa.field("split", pa.string()))
+    table = db.create_table("splits", schema=schema)
+
+    with pytest.raises(TypeError, match="must have the same schema"):
+        table.add(data)
+    assert table.count_rows() == 0
+
+
 def test_generator(tmp_path: Path):
     db = lancedb.connect(tmp_path)
 
@@ -206,6 +235,46 @@ async def test_write_selected_hf_splits(tmp_path, asynchronous, operation):
         actual = table.to_arrow()
     assert actual.to_pylist() == expected
     assert actual.schema.equals(schema, check_metadata=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("operation", ["create", "add"])
+async def test_write_empty_hf_dataset_dict_raises_value_error(
+    tmp_path: Path, asynchronous: bool, operation: str
+):
+    data = datasets.DatasetDict()
+    existing = pa.table({"id": [1, 2], "split": ["train", "test"]})
+    if asynchronous:
+        db = await lancedb.connect_async(tmp_path)
+        if operation == "create":
+            with pytest.raises(
+                ValueError, match="Cannot create table from empty DatasetDict"
+            ):
+                await db.create_table("empty_splits", data)
+        else:
+            table = await db.create_table("empty_splits", existing)
+            with pytest.raises(
+                ValueError, match="Cannot create table from empty DatasetDict"
+            ):
+                await table.add(data)
+            assert await table.count_rows() == 2
+            assert (await table.to_arrow()).to_pylist() == existing.to_pylist()
+    else:
+        db = lancedb.connect(tmp_path)
+        if operation == "create":
+            with pytest.raises(
+                ValueError, match="Cannot create table from empty DatasetDict"
+            ):
+                db.create_table("empty_splits", data)
+        else:
+            table = db.create_table("empty_splits", existing)
+            with pytest.raises(
+                ValueError, match="Cannot create table from empty DatasetDict"
+            ):
+                table.add(data)
+            assert table.count_rows() == 2
+            assert table.to_arrow().to_pylist() == existing.to_pylist()
 
 
 @pytest.mark.parametrize("format_type", [None, "numpy", "pandas", "arrow"])

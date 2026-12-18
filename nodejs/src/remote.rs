@@ -8,7 +8,7 @@ use napi_derive::*;
 
 use crate::error::NapiErrorExt;
 
-/// Timeout configuration for remote HTTP client.
+/// Timeout configuration for the Enterprise HTTP client.
 #[napi(object)]
 #[derive(Debug)]
 pub struct TimeoutConfig {
@@ -30,10 +30,11 @@ pub struct TimeoutConfig {
     /// A large or slowly produced request body (for example, when creating a
     /// table) may need a longer timeout even if data is still being uploaded.
     pub read_timeout: Option<f64>,
-    /// The timeout for keeping idle connections in the connection pool in seconds.
-    /// Default is 300 seconds (5 minutes). This can also be set via the
-    /// environment variable `LANCE_CLIENT_CONNECTION_TIMEOUT`, as an integer
-    /// number of seconds.
+    /// How long idle connections stay in the pool, in seconds. The default is
+    /// 300 seconds for Enterprise requests and 30 seconds for presigned
+    /// object-store requests. A configured value applies to both pools. The
+    /// `LANCE_CLIENT_CONNECTION_TIMEOUT` environment variable accepts a value
+    /// in whole seconds.
     pub pool_idle_timeout: Option<f64>,
 }
 
@@ -115,18 +116,34 @@ pub struct ClientConfig {
     pub user_id: Option<String>,
 }
 
-impl From<TimeoutConfig> for lancedb::remote::TimeoutConfig {
-    fn from(config: TimeoutConfig) -> Self {
-        Self {
-            timeout: config.timeout.map(std::time::Duration::from_secs_f64),
-            connect_timeout: config
-                .connect_timeout
-                .map(std::time::Duration::from_secs_f64),
-            read_timeout: config.read_timeout.map(std::time::Duration::from_secs_f64),
-            pool_idle_timeout: config
-                .pool_idle_timeout
-                .map(std::time::Duration::from_secs_f64),
-        }
+fn parse_optional_duration(
+    value: Option<f64>,
+    name: &str,
+) -> napi::Result<Option<std::time::Duration>> {
+    value
+        .map(|seconds| {
+            std::time::Duration::try_from_secs_f64(seconds).map_err(|err| {
+                crate::error::convert_error(&lancedb::Error::InvalidInput {
+                    message: format!("Invalid {name}: {err}"),
+                })
+            })
+        })
+        .transpose()
+}
+
+impl TryFrom<TimeoutConfig> for lancedb::remote::TimeoutConfig {
+    type Error = napi::Error;
+
+    fn try_from(config: TimeoutConfig) -> napi::Result<Self> {
+        Ok(Self {
+            timeout: parse_optional_duration(config.timeout, "timeout")?,
+            connect_timeout: parse_optional_duration(config.connect_timeout, "connectTimeout")?,
+            read_timeout: parse_optional_duration(config.read_timeout, "readTimeout")?,
+            pool_idle_timeout: parse_optional_duration(
+                config.pool_idle_timeout,
+                "poolIdleTimeout",
+            )?,
+        })
     }
 }
 
@@ -428,14 +445,21 @@ impl From<lancedb::remote::SessionStatus> for SessionStatus {
     }
 }
 
-impl From<ClientConfig> for lancedb::remote::ClientConfig {
-    fn from(config: ClientConfig) -> Self {
-        Self {
+impl TryFrom<ClientConfig> for lancedb::remote::ClientConfig {
+    type Error = napi::Error;
+
+    fn try_from(config: ClientConfig) -> napi::Result<Self> {
+        let timeout_config = config
+            .timeout_config
+            .map(TryInto::try_into)
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Self {
             user_agent: config
                 .user_agent
                 .unwrap_or(concat!("LanceDB-Node-Client/", env!("CARGO_PKG_VERSION")).to_string()),
             retry_config: config.retry_config.map(Into::into).unwrap_or_default(),
-            timeout_config: config.timeout_config.map(Into::into).unwrap_or_default(),
+            timeout_config,
             blob_request_concurrency: config.blob_request_concurrency.map(|value| value as usize),
             extra_headers: config.extra_headers.unwrap_or_default(),
             id_delimiter: config.id_delimiter,
@@ -446,7 +470,7 @@ impl From<ClientConfig> for lancedb::remote::ClientConfig {
             max_bytes_per_request: None,
             // Resolved from LANCE_CLIENT_MAX_REQUEST_DURATION or the read timeout.
             max_request_duration: None,
-        }
+        })
     }
 }
 

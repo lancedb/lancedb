@@ -15,11 +15,14 @@ package com.lancedb;
 
 import com.fasterxml.jackson.databind.JsonNode;
 
-import java.util.HashMap;
+import java.util.AbstractMap;
+import java.util.ArrayDeque;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.regex.Pattern;
 
 /**
  * The RTE write path for one LanceDB Enterprise table.
@@ -69,6 +72,11 @@ public class LanceDbTableRTE {
   private static final long RETRY_BACKOFF_BASE_MS = 100L;
   private static final long RETRY_BACKOFF_MAX_MS = 5_000L;
 
+  private static final int MAX_TABLE_NAME_CHARS = 128;
+  private static final int MAX_NAMESPACE_NAME_CHARS = 64;
+  private static final int MAX_NAMESPACE_COMPONENTS = 10;
+  private static final Pattern IDENTIFIER_SEGMENT_PATTERN = Pattern.compile("[A-Za-z0-9._-]+");
+
   private final LanceDbRestClient client;
   private final String tableIdentifier;
 
@@ -83,11 +91,49 @@ public class LanceDbTableRTE {
     if (client == null) {
       throw new IllegalArgumentException("Client cannot be null");
     }
+    validateTableIdentifier(tableIdentifier);
+    this.client = client;
+    this.tableIdentifier = tableIdentifier;
+  }
+
+  private static void validateTableIdentifier(String tableIdentifier) {
     if (tableIdentifier == null || tableIdentifier.trim().isEmpty()) {
       throw new IllegalArgumentException("Table identifier cannot be null or empty");
     }
-    this.client = client;
-    this.tableIdentifier = tableIdentifier;
+    String[] segments = tableIdentifier.split("\\$", -1);
+    int namespaceCount = segments.length - 1;
+    if (namespaceCount > MAX_NAMESPACE_COMPONENTS) {
+      throw new IllegalArgumentException(
+          "Table identifier cannot have more than "
+              + MAX_NAMESPACE_COMPONENTS
+              + " namespace components");
+    }
+    if (namespaceCount > 1 && "public".equals(segments[0])) {
+      throw new IllegalArgumentException("Multi-component namespace cannot start with 'public'");
+    }
+    for (int i = 0; i < segments.length; i++) {
+      String segment = segments[i];
+      boolean isTableSegment = i == segments.length - 1;
+      int maxLen = isTableSegment ? MAX_TABLE_NAME_CHARS : MAX_NAMESPACE_NAME_CHARS;
+      String kind = isTableSegment ? "table name" : "namespace component";
+      if (segment.isEmpty() || ".".equals(segment) || "..".equals(segment)) {
+        throw new IllegalArgumentException(
+            "Invalid "
+                + kind
+                + " segment in table identifier: must be non-empty and not '.' or '..'");
+      }
+      if (segment.length() > maxLen) {
+        throw new IllegalArgumentException(
+            "Invalid " + kind + " segment in table identifier: exceeds " + maxLen + " characters");
+      }
+      if (!IDENTIFIER_SEGMENT_PATTERN.matcher(segment).matches()) {
+        throw new IllegalArgumentException(
+            "Invalid "
+                + kind
+                + " segment in table identifier: only ASCII alphanumeric characters, '-', '_', and"
+                + " '.' are allowed");
+      }
+    }
   }
 
   /**
@@ -169,22 +215,33 @@ public class LanceDbTableRTE {
    * @throws IllegalStateException if the response is absent or does not decode.
    */
   public Optional<RTEStats> getRTEStats(boolean includeSstableRows) {
-    Map<String, Object> body = new LinkedHashMap<String, Object>();
-    body.put("include_sstable_rows", includeSstableRows);
-    JsonNode response = client.post(route("get_rte_stats"), body);
-    if (response == null) {
-      throw new IllegalStateException("get_rte_stats returned an empty response body");
-    }
-    JsonNode stats = response.get("rte_stats");
-    if (stats == null || stats.isNull()) {
-      return Optional.empty();
-    }
-    return Optional.of(RTEStats.fromJson(stats));
+    return parseRteStats(fetchRteStats(includeSstableRows, null));
   }
 
   /** Equivalent to {@code getRTEStats(false)}. */
   public Optional<RTEStats> getRTEStats() {
     return getRTEStats(false);
+  }
+
+  private JsonNode fetchRteStats(boolean includeSstableRows, Map<String, ?> checkpoint) {
+    Map<String, Object> body = new LinkedHashMap<String, Object>();
+    body.put("include_sstable_rows", includeSstableRows);
+    if (checkpoint != null) {
+      body.put("checkpoint", checkpoint);
+    }
+    JsonNode response = client.post(route("get_rte_stats"), body);
+    if (response == null) {
+      throw new IllegalStateException("get_rte_stats returned an empty response body");
+    }
+    return response;
+  }
+
+  private static Optional<RTEStats> parseRteStats(JsonNode response) {
+    JsonFields.requiredObject(response, "get_rte_stats response");
+    JsonNode stats = response.get("rte_stats");
+    return stats == null || stats.isNull()
+        ? Optional.empty()
+        : Optional.of(RTEStats.fromJson(stats));
   }
 
   /**
@@ -201,8 +258,8 @@ public class LanceDbTableRTE {
    * Completion is read from generation numbers in the shard manifest — durable state, unlike a
    * count in a compact response, which a concurrent write invalidates.
    *
-   * <p>No liveness bound — the caller owns the deadline. The compactor pool is shared across
-   * tables, so a checkpoint queued behind unrelated work looks exactly like one that is merging.
+   * <p>A supporting Enterprise server reports repeated terminal compaction failures for a pending
+   * target. Queued jobs, index catch-up and servers without failure evidence continue polling.
    */
   public void checkpointRTE() {
     for (int reissue = 0; reissue <= MAX_REISSUES; reissue++) {
@@ -214,22 +271,31 @@ public class LanceDbTableRTE {
         continue;
       }
 
-      Attempt<Optional<RTEStats>> stats = issue(() -> getRTEStats(false));
+      Attempt<JsonNode> stats = issue(() -> fetchRteStats(false, Collections.emptyMap()));
       if (stats.lostClaim) {
         backoff(reissue);
         continue;
       }
-      if (!stats.value.isPresent()) {
+      Optional<RTEStats> rteStats = parseRteStats(stats.value);
+      if (!rteStats.isPresent()) {
         // Not WAL-backed; flushRTE would have errored first but for a race.
         return;
       }
 
-      Map<String, Long> targets = newestSstableGenerations(stats.value.get());
+      Map<String, Long> targets = newestSstableGenerations(rteStats.get());
       if (targets.isEmpty()) {
         return;
       }
 
-      if (drainToTargets(targets)) {
+      ArrayDeque<Map.Entry<String, String>> observations = new ArrayDeque<>();
+      JsonNode cursors = stats.value.path("checkpoint").path("cursors");
+      for (String shardId : targets.keySet()) {
+        JsonNode cursor = cursors.path(shardId);
+        if (cursor.isTextual()) {
+          observations.add(new AbstractMap.SimpleImmutableEntry<>(shardId, cursor.textValue()));
+        }
+      }
+      if (drainToTargets(targets, observations)) {
         return;
       }
       backoff(reissue);
@@ -244,13 +310,24 @@ public class LanceDbTableRTE {
    *
    * @return true when the drain finished, false when the table needs re-claiming from flush.
    */
-  private boolean drainToTargets(Map<String, Long> targets) {
+  private boolean drainToTargets(
+      Map<String, Long> targets, ArrayDeque<Map.Entry<String, String>> observations) {
     while (true) {
-      Attempt<Optional<RTEStats>> stats = issue(() -> getRTEStats(false));
+      Map.Entry<String, String> observation = observations.poll();
+      Map<String, Object> checkpoint = null;
+      if (observation != null) {
+        checkpoint = new LinkedHashMap<>();
+        checkpoint.put("shard_id", observation.getKey());
+        checkpoint.put("target_generation", targets.get(observation.getKey()));
+        checkpoint.put("cursor", observation.getValue());
+      }
+      final Map<String, Object> request = checkpoint;
+      Attempt<JsonNode> stats = issue(() -> fetchRteStats(false, request));
       if (stats.lostClaim) {
         return false;
       }
-      if (!stats.value.isPresent()) {
+      Optional<RTEStats> rteStats = parseRteStats(stats.value);
+      if (!rteStats.isPresent()) {
         return true;
       }
 
@@ -260,7 +337,8 @@ public class LanceDbTableRTE {
       // as idle.
       long outstanding = 0;
       boolean allCompacting = true;
-      for (TableShardStats tableShard : stats.value.get().tableShards()) {
+      TableShardStats observedShard = null;
+      for (TableShardStats tableShard : rteStats.get().tableShards()) {
         Long target = targets.get(tableShard.shardId());
         if (target == null) {
           continue;
@@ -269,10 +347,27 @@ public class LanceDbTableRTE {
         if (remaining > 0) {
           outstanding += remaining;
           allCompacting &= tableShard.compacting();
+          if (observation != null && observation.getKey().equals(tableShard.shardId())) {
+            observedShard = tableShard;
+          }
         }
       }
       if (outstanding == 0) {
         return true;
+      }
+      if (observedShard != null) {
+        String shardId = observation.getKey();
+        String cursor = observation.getValue();
+        JsonNode diagnostic = stats.value.path("checkpoint");
+        if (shardId.equals(diagnostic.path("shard_id").textValue())) {
+          JsonNode replacement = diagnostic.path("cursor");
+          if (replacement.isTextual()) {
+            cursor = replacement.textValue();
+          } else {
+            checkCompactionFailure(observedShard, targets.get(shardId), diagnostic);
+          }
+        }
+        observations.add(new AbstractMap.SimpleImmutableEntry<>(shardId, cursor));
       }
 
       if (!allCompacting) {
@@ -295,9 +390,31 @@ public class LanceDbTableRTE {
     }
   }
 
+  private static void checkCompactionFailure(
+      TableShardStats shard, long target, JsonNode diagnostic) {
+    JsonNode generation = diagnostic.path("failed_generation");
+    if (!"compaction_job_failed".equals(diagnostic.path("failure_kind").textValue())
+        || !generation.isIntegralNumber()
+        || !generation.canConvertToLong()
+        || generation.longValue() > target) {
+      return;
+    }
+    for (SsTableStats sstable : shard.sstables()) {
+      if (sstable.generation() == generation.longValue()) {
+        throw new IllegalStateException(
+            "checkpointRTE: repeated RTE compaction failure for shard "
+                + shard.shardId()
+                + ", SSTable generation "
+                + sstable.generation()
+                + ". Inspect the Enterprise memwal_compaction jobs for this shard"
+                + " before retrying.");
+      }
+    }
+  }
+
   /** The newest SSTable generation held by each table shard, skipping table shards holding none. */
   private static Map<String, Long> newestSstableGenerations(RTEStats stats) {
-    Map<String, Long> targets = new HashMap<String, Long>();
+    Map<String, Long> targets = new LinkedHashMap<String, Long>();
     for (TableShardStats tableShard : stats.tableShards()) {
       OptionalLong newest = tableShard.newestSstableGeneration();
       if (newest.isPresent()) {

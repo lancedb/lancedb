@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use crate::error::NapiErrorExt;
 use crate::error::convert_error;
-use crate::iterator::RecordBatchIterator;
-use crate::rerankers::RerankHybridCallbackArgs;
-use crate::rerankers::Reranker;
+use crate::iterator::{NativeQueryResult, RecordBatchIterator};
+use crate::rerankers::{
+    RerankFtsCallbackArgs, RerankHybridCallbackArgs, RerankVectorCallbackArgs, Reranker,
+};
 use crate::util::{parse_distance_type, schema_to_buffer};
 use arrow_array::{
     Array, Float16Array as ArrowFloat16Array, Float32Array as ArrowFloat32Array,
@@ -18,10 +19,11 @@ use half::f16;
 use lancedb::ApproxMode;
 use lancedb::index::scalar::{
     BooleanQuery, BoostQuery, FtsQuery, FullTextSearchQuery, MatchQuery, MultiMatchQuery, Occur,
-    Operator, PhraseQuery,
+    Operator, PhraseQuery, apply_fts_query_columns,
 };
 use lancedb::query::AnalyzePlanDistributedMetrics;
 use lancedb::query::ExecutableQuery;
+use lancedb::query::HasQuery;
 use lancedb::query::Query as LanceDbQuery;
 use lancedb::query::QueryBase;
 use lancedb::query::QueryExecutionOptions;
@@ -49,6 +51,25 @@ impl From<ColumnOrdering> for LanceDbColumnOrdering {
     }
 }
 
+fn metadata_request(
+    track: bool,
+    cap: Option<BigInt>,
+) -> napi::Result<lancedb::query::MetadataRequest> {
+    use lancedb::query::{MetadataRequest, TrackTotalHits};
+    let mode = if let Some(cap) = cap {
+        let (negative, value, lossless) = cap.get_u64();
+        let cap = std::num::NonZeroU64::new(value)
+            .filter(|_| !negative && lossless)
+            .ok_or_else(|| napi::Error::from_reason("trackTotalHits must be a positive u64"))?;
+        TrackTotalHits::UpTo(cap)
+    } else if track {
+        TrackTotalHits::Exact
+    } else {
+        TrackTotalHits::Off
+    };
+    Ok(MetadataRequest::new().track_total_hits(mode))
+}
+
 fn analyze_plan_options(
     distributed_metrics: Option<String>,
 ) -> napi::Result<QueryExecutionOptions> {
@@ -72,29 +93,58 @@ fn analyze_plan_options(
 }
 
 fn bytes_to_arrow_array(data: Uint8Array, dtype: String) -> napi::Result<Arc<dyn Array>> {
-    let buf = arrow_buffer::Buffer::from(data.to_vec());
-    let num_bytes = buf.len();
-    match dtype.as_str() {
+    bytes_slice_to_arrow_array(data.as_ref(), &dtype)
+}
+
+fn bytes_slice_to_arrow_array(bytes: &[u8], dtype: &str) -> napi::Result<Arc<dyn Array>> {
+    let elem_size = match dtype {
+        "float16" => 2,
+        "float32" => 4,
+        "float64" => 8,
+        "uint8" => 1,
+        _ => {
+            return Err(napi::Error::from_reason(format!(
+                "Unsupported vector dtype: {}. Expected one of: float16, float32, float64, uint8",
+                dtype
+            )));
+        }
+    };
+
+    let num_bytes = bytes.len();
+    if num_bytes == 0 {
+        return Err(napi::Error::from_reason(
+            "Query vector must not be empty".to_string(),
+        ));
+    }
+    if !num_bytes.is_multiple_of(elem_size) {
+        return Err(napi::Error::from_reason(format!(
+            "Vector byte length {} is not a multiple of {} bytes for dtype '{}'",
+            num_bytes, elem_size, dtype
+        )));
+    }
+
+    // Copy into an Arrow-aligned buffer (64-byte aligned) rather than `Vec<u8>`
+    // (1-byte aligned), so `ScalarBuffer::new` never panics on unaligned pointers.
+    let buf = arrow_buffer::Buffer::from_slice_ref(bytes);
+    let len = num_bytes / elem_size;
+    match dtype {
         "float16" => {
-            let scalar_buf = ScalarBuffer::<f16>::new(buf, 0, num_bytes / 2);
+            let scalar_buf = ScalarBuffer::<f16>::new(buf, 0, len);
             Ok(Arc::new(ArrowFloat16Array::new(scalar_buf, None)))
         }
         "float32" => {
-            let scalar_buf = ScalarBuffer::<f32>::new(buf, 0, num_bytes / 4);
+            let scalar_buf = ScalarBuffer::<f32>::new(buf, 0, len);
             Ok(Arc::new(ArrowFloat32Array::new(scalar_buf, None)))
         }
         "float64" => {
-            let scalar_buf = ScalarBuffer::<f64>::new(buf, 0, num_bytes / 8);
+            let scalar_buf = ScalarBuffer::<f64>::new(buf, 0, len);
             Ok(Arc::new(ArrowFloat64Array::new(scalar_buf, None)))
         }
         "uint8" => {
-            let scalar_buf = ScalarBuffer::<u8>::new(buf, 0, num_bytes);
+            let scalar_buf = ScalarBuffer::<u8>::new(buf, 0, len);
             Ok(Arc::new(ArrowUInt8Array::new(scalar_buf, None)))
         }
-        _ => Err(napi::Error::from_reason(format!(
-            "Unsupported vector dtype: {}. Expected one of: float16, float32, float64, uint8",
-            dtype
-        ))),
+        _ => unreachable!(),
     }
 }
 
@@ -123,6 +173,33 @@ impl Query {
     }
 
     #[napi]
+    pub fn rerank(
+        &mut self,
+        rerank_hybrid: Function<RerankHybridCallbackArgs, Promise<Buffer>>,
+        rerank_vector: Option<Function<RerankVectorCallbackArgs, Promise<Buffer>>>,
+        output_schema: Option<Function<Buffer, Promise<Buffer>>>,
+        rerank_fts: Option<Function<RerankFtsCallbackArgs, Promise<Buffer>>>,
+        restore_original_scores: Option<bool>,
+        use_default_hybrid_rank_window: Option<bool>,
+    ) -> napi::Result<()> {
+        if self.inner.current_request().full_text_search.is_none() {
+            return Err(convert_error(&lancedb::Error::InvalidInput {
+                message: "call fullTextSearch or nearestToText before rerank".to_string(),
+            }));
+        }
+        let reranker = Reranker::new(
+            rerank_hybrid,
+            rerank_vector,
+            output_schema,
+            rerank_fts,
+            restore_original_scores.unwrap_or(false),
+            use_default_hybrid_rank_window.unwrap_or(false),
+        )?;
+        self.inner = self.inner.clone().rerank(Arc::new(reranker));
+        Ok(())
+    }
+
+    #[napi]
     pub fn select(&mut self, columns: Vec<(String, String)>) {
         self.inner = self.inner.clone().select(Select::dynamic(&columns));
     }
@@ -143,6 +220,21 @@ impl Query {
     }
 
     #[napi]
+    pub fn paginate(&mut self, page_size: u32) {
+        self.inner = self.inner.clone().paginate(page_size as usize);
+    }
+
+    #[napi]
+    pub fn page_token(&mut self, token: String) {
+        self.inner = self.inner.clone().page_token(token);
+    }
+
+    #[napi]
+    pub fn max_results(&mut self, max_results: u32) {
+        self.inner = self.inner.clone().max_results(max_results as usize);
+    }
+
+    #[napi]
     pub fn nearest_to(&mut self, vector: Float32Array) -> Result<VectorQuery> {
         let inner = self
             .inner
@@ -152,7 +244,7 @@ impl Query {
         Ok(VectorQuery { inner })
     }
 
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn nearest_to_raw(&mut self, data: Uint8Array, dtype: String) -> Result<VectorQuery> {
         let array = bytes_to_arrow_array(data, dtype)?;
         let inner = self.inner.clone().nearest_to(array).default_error()?;
@@ -160,8 +252,10 @@ impl Query {
     }
 
     #[napi]
-    pub fn fast_search(&mut self) {
-        self.inner = self.inner.clone().fast_search();
+    pub fn fast_search(&mut self, enabled: Option<bool>) {
+        self.inner
+            .mut_query()
+            .set_fast_search(enabled.unwrap_or(true));
     }
 
     #[napi]
@@ -172,6 +266,16 @@ impl Query {
     #[napi(js_name = "useRTE")]
     pub fn use_rte(&mut self, enable: bool) {
         self.inner = self.inner.clone().use_rte(enable);
+    }
+
+    #[napi]
+    pub fn use_scalar_index(&mut self, enabled: bool) {
+        self.inner = self.inner.clone().use_scalar_index(enabled);
+    }
+
+    #[napi]
+    pub fn ordered_results(&mut self, ordered: bool) {
+        self.inner = self.inner.clone().ordered_results(ordered);
     }
 
     #[napi]
@@ -193,16 +297,49 @@ impl Query {
     }
 
     #[napi(catch_unwind)]
+    pub async fn execute_with_metadata(
+        &self,
+        track: bool,
+        cap: Option<BigInt>,
+        timeout_ms: Option<u32>,
+    ) -> napi::Result<NativeQueryResult> {
+        let request = metadata_request(track, cap)?;
+        let mut options = QueryExecutionOptions::default().with_optional_max_batch_length(None);
+        if let Some(timeout_ms) = timeout_ms {
+            options.timeout = Some(std::time::Duration::from_millis(timeout_ms as u64));
+        }
+        let result = self
+            .inner
+            .execute_with_metadata(options, request)
+            .await
+            .default_error()?;
+        Ok(NativeQueryResult::new(result))
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn execute_page_with_metadata(
+        &self,
+        track: bool,
+        cap: Option<BigInt>,
+        timeout_ms: Option<u32>,
+    ) -> napi::Result<NativeQueryResult> {
+        if !self.inner.current_request().has_pagination() {
+            return Err(convert_error(&lancedb::Error::InvalidInput {
+                message: "toPage() requires paginate(pageSize) to be configured".to_string(),
+            }));
+        }
+        self.execute_with_metadata(track, cap, timeout_ms).await
+    }
+
+    #[napi(catch_unwind)]
     pub async fn execute(
         &self,
         max_batch_length: Option<u32>,
         timeout_ms: Option<u32>,
         with_row_id: Option<bool>,
     ) -> napi::Result<RecordBatchIterator> {
-        let mut execution_opts = QueryExecutionOptions::default();
-        if let Some(max_batch_length) = max_batch_length {
-            execution_opts.max_batch_length = max_batch_length;
-        }
+        let mut execution_opts =
+            QueryExecutionOptions::default().with_optional_max_batch_length(max_batch_length);
         if let Some(timeout_ms) = timeout_ms {
             execution_opts.timeout = Some(std::time::Duration::from_millis(timeout_ms as u64))
         }
@@ -214,23 +351,16 @@ impl Query {
         let inner_stream = query
             .execute_with_options(execution_opts)
             .await
-            .map_err(|e| {
-                napi::Error::from_reason(format!(
-                    "Failed to execute query stream: {}",
-                    convert_error(&e)
-                ))
-            })?;
+            .map_err(|e| convert_error(&e))?;
         Ok(RecordBatchIterator::new(inner_stream))
     }
 
     #[napi]
     pub async fn explain_plan(&self, verbose: bool) -> napi::Result<String> {
-        self.inner.explain_plan(verbose).await.map_err(|e| {
-            napi::Error::from_reason(format!(
-                "Failed to retrieve the query plan: {}",
-                convert_error(&e)
-            ))
-        })
+        self.inner
+            .explain_plan(verbose)
+            .await
+            .map_err(|e| convert_error(&e))
     }
 
     #[napi(catch_unwind)]
@@ -239,12 +369,7 @@ impl Query {
         self.inner
             .analyze_plan_with_options(options)
             .await
-            .map_err(|e| {
-                napi::Error::from_reason(format!(
-                    "Failed to execute analyze plan: {}",
-                    convert_error(&e)
-                ))
-            })
+            .map_err(|e| convert_error(&e))
     }
 }
 
@@ -270,7 +395,7 @@ impl VectorQuery {
         Ok(())
     }
 
-    #[napi]
+    #[napi(catch_unwind)]
     pub fn add_query_vector_raw(&mut self, data: Uint8Array, dtype: String) -> Result<()> {
         let array = bytes_to_arrow_array(data, dtype)?;
         self.inner = self.inner.clone().add_query_vector(array).default_error()?;
@@ -398,8 +523,25 @@ impl VectorQuery {
     }
 
     #[napi]
-    pub fn fast_search(&mut self) {
-        self.inner = self.inner.clone().fast_search();
+    pub fn paginate(&mut self, page_size: u32) {
+        self.inner = self.inner.clone().paginate(page_size as usize);
+    }
+
+    #[napi]
+    pub fn page_token(&mut self, token: String) {
+        self.inner = self.inner.clone().page_token(token);
+    }
+
+    #[napi]
+    pub fn max_results(&mut self, max_results: u32) {
+        self.inner = self.inner.clone().max_results(max_results as usize);
+    }
+
+    #[napi]
+    pub fn fast_search(&mut self, enabled: Option<bool>) {
+        self.inner
+            .mut_query()
+            .set_fast_search(enabled.unwrap_or(true));
     }
 
     #[napi]
@@ -413,13 +555,35 @@ impl VectorQuery {
     }
 
     #[napi]
+    pub fn use_scalar_index(&mut self, enabled: bool) {
+        self.inner = self.inner.clone().use_scalar_index(enabled);
+    }
+
+    #[napi]
     pub fn rerank(
         &mut self,
         rerank_hybrid: Function<RerankHybridCallbackArgs, Promise<Buffer>>,
+        rerank_vector: Option<Function<RerankVectorCallbackArgs, Promise<Buffer>>>,
+        output_schema: Option<Function<Buffer, Promise<Buffer>>>,
+        rerank_fts: Option<Function<RerankFtsCallbackArgs, Promise<Buffer>>>,
+        restore_original_scores: Option<bool>,
+        use_default_hybrid_rank_window: Option<bool>,
     ) -> napi::Result<()> {
-        let reranker = Reranker::new(rerank_hybrid)?;
+        let reranker = Reranker::new(
+            rerank_hybrid,
+            rerank_vector,
+            output_schema,
+            rerank_fts,
+            restore_original_scores.unwrap_or(false),
+            use_default_hybrid_rank_window.unwrap_or(false),
+        )?;
         self.inner = self.inner.clone().rerank(Arc::new(reranker));
         Ok(())
+    }
+
+    #[napi]
+    pub fn ordered_results(&mut self, ordered: bool) {
+        self.inner = self.inner.clone().ordered_results(ordered);
     }
 
     #[napi]
@@ -441,16 +605,49 @@ impl VectorQuery {
     }
 
     #[napi(catch_unwind)]
+    pub async fn execute_with_metadata(
+        &self,
+        track: bool,
+        cap: Option<BigInt>,
+        timeout_ms: Option<u32>,
+    ) -> napi::Result<NativeQueryResult> {
+        let request = metadata_request(track, cap)?;
+        let mut options = QueryExecutionOptions::default().with_optional_max_batch_length(None);
+        if let Some(timeout_ms) = timeout_ms {
+            options.timeout = Some(std::time::Duration::from_millis(timeout_ms as u64));
+        }
+        let result = self
+            .inner
+            .execute_with_metadata(options, request)
+            .await
+            .default_error()?;
+        Ok(NativeQueryResult::new(result))
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn execute_page_with_metadata(
+        &self,
+        track: bool,
+        cap: Option<BigInt>,
+        timeout_ms: Option<u32>,
+    ) -> napi::Result<NativeQueryResult> {
+        if !self.inner.current_request().base.has_pagination() {
+            return Err(convert_error(&lancedb::Error::InvalidInput {
+                message: "toPage() requires paginate(pageSize) to be configured".to_string(),
+            }));
+        }
+        self.execute_with_metadata(track, cap, timeout_ms).await
+    }
+
+    #[napi(catch_unwind)]
     pub async fn execute(
         &self,
         max_batch_length: Option<u32>,
         timeout_ms: Option<u32>,
         with_row_id: Option<bool>,
     ) -> napi::Result<RecordBatchIterator> {
-        let mut execution_opts = QueryExecutionOptions::default();
-        if let Some(max_batch_length) = max_batch_length {
-            execution_opts.max_batch_length = max_batch_length;
-        }
+        let mut execution_opts =
+            QueryExecutionOptions::default().with_optional_max_batch_length(max_batch_length);
         if let Some(timeout_ms) = timeout_ms {
             execution_opts.timeout = Some(std::time::Duration::from_millis(timeout_ms as u64))
         }
@@ -462,23 +659,16 @@ impl VectorQuery {
         let inner_stream = query
             .execute_with_options(execution_opts)
             .await
-            .map_err(|e| {
-                napi::Error::from_reason(format!(
-                    "Failed to execute query stream: {}",
-                    convert_error(&e)
-                ))
-            })?;
+            .map_err(|e| convert_error(&e))?;
         Ok(RecordBatchIterator::new(inner_stream))
     }
 
     #[napi]
     pub async fn explain_plan(&self, verbose: bool) -> napi::Result<String> {
-        self.inner.explain_plan(verbose).await.map_err(|e| {
-            napi::Error::from_reason(format!(
-                "Failed to retrieve the query plan: {}",
-                convert_error(&e)
-            ))
-        })
+        self.inner
+            .explain_plan(verbose)
+            .await
+            .map_err(|e| convert_error(&e))
     }
 
     #[napi(catch_unwind)]
@@ -487,12 +677,7 @@ impl VectorQuery {
         self.inner
             .analyze_plan_with_options(options)
             .await
-            .map_err(|e| {
-                napi::Error::from_reason(format!(
-                    "Failed to execute analyze plan: {}",
-                    convert_error(&e)
-                ))
-            })
+            .map_err(|e| convert_error(&e))
     }
 }
 
@@ -534,6 +719,26 @@ impl TakeQuery {
     }
 
     #[napi(catch_unwind)]
+    pub async fn execute_with_metadata(
+        &self,
+        track: bool,
+        cap: Option<BigInt>,
+        timeout_ms: Option<u32>,
+    ) -> napi::Result<NativeQueryResult> {
+        let request = metadata_request(track, cap)?;
+        let mut options = QueryExecutionOptions::default();
+        if let Some(timeout_ms) = timeout_ms {
+            options.timeout = Some(std::time::Duration::from_millis(timeout_ms as u64));
+        }
+        let result = self
+            .inner
+            .execute_with_metadata(options, request)
+            .await
+            .default_error()?;
+        Ok(NativeQueryResult::new(result))
+    }
+
+    #[napi(catch_unwind)]
     pub async fn execute(
         &self,
         max_batch_length: Option<u32>,
@@ -555,23 +760,16 @@ impl TakeQuery {
         let inner_stream = query
             .execute_with_options(execution_opts)
             .await
-            .map_err(|e| {
-                napi::Error::from_reason(format!(
-                    "Failed to execute query stream: {}",
-                    convert_error(&e)
-                ))
-            })?;
+            .map_err(|e| convert_error(&e))?;
         Ok(RecordBatchIterator::new(inner_stream))
     }
 
     #[napi]
     pub async fn explain_plan(&self, verbose: bool) -> napi::Result<String> {
-        self.inner.explain_plan(verbose).await.map_err(|e| {
-            napi::Error::from_reason(format!(
-                "Failed to retrieve the query plan: {}",
-                convert_error(&e)
-            ))
-        })
+        self.inner
+            .explain_plan(verbose)
+            .await
+            .map_err(|e| convert_error(&e))
     }
 
     #[napi(catch_unwind)]
@@ -580,12 +778,7 @@ impl TakeQuery {
         self.inner
             .analyze_plan_with_options(options)
             .await
-            .map_err(|e| {
-                napi::Error::from_reason(format!(
-                    "Failed to execute analyze plan: {}",
-                    convert_error(&e)
-                ))
-            })
+            .map_err(|e| convert_error(&e))
     }
 }
 
@@ -707,8 +900,14 @@ fn parse_fts_query(query: Object) -> napi::Result<FullTextSearchQuery> {
     // path, which is only usable from generated `#[napi]` argument conversion. This is a
     // manual lookup on a nested `Object` property instead, so use `ClassInstance`, which
     // unwraps the class without requiring a borrow scope.
-    if let Ok(Some(query)) = query.get::<ClassInstance<JsFullTextQuery>>("query") {
-        Ok(FullTextSearchQuery::new_query(query.inner.clone()))
+    if let Ok(Some(fts_query)) = query.get::<ClassInstance<JsFullTextQuery>>("query") {
+        let columns = query
+            .get::<Option<Vec<String>>>("columns")?
+            .flatten()
+            .unwrap_or_default();
+        let fts_query = apply_fts_query_columns(fts_query.inner.clone(), &columns)
+            .map_err(|e| convert_error(&e))?;
+        Ok(FullTextSearchQuery::new_query(fts_query))
     } else if let Ok(Some(query_text)) = query.get::<String>("query") {
         let mut query_text = query_text;
         let columns = query.get::<Option<Vec<String>>>("columns")?.flatten();
@@ -744,5 +943,53 @@ fn parse_fts_query(query: Object) -> napi::Result<FullTextSearchQuery> {
         Err(napi::Error::from_reason(
             "Invalid full text search query object".to_string(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bytes_slice_to_arrow_array_rejects_empty_and_aligns_unaligned_slices() {
+        for dtype in ["float16", "float32", "float64", "uint8"] {
+            let err = bytes_slice_to_arrow_array(&[], dtype)
+                .expect_err(&format!("empty {dtype} slice must be rejected"));
+            assert!(err.reason.contains("must not be empty"), "{err}");
+        }
+
+        // Prefix with 1 padding byte so the input slice pointer is 1-byte aligned.
+        let mut padded_f64 = vec![0u8];
+        for v in [1.5_f64, -2.25_f64] {
+            padded_f64.extend_from_slice(&v.to_ne_bytes());
+        }
+        let arr = bytes_slice_to_arrow_array(&padded_f64[1..], "float64").unwrap();
+        let f64_arr = arr.as_any().downcast_ref::<ArrowFloat64Array>().unwrap();
+        assert_eq!(f64_arr.values().as_ref(), &[1.5_f64, -2.25_f64]);
+
+        let mut padded_f16 = vec![0u8];
+        for v in [f16::from_f32(1.0), f16::from_f32(-0.5)] {
+            padded_f16.extend_from_slice(&v.to_ne_bytes());
+        }
+        let arr = bytes_slice_to_arrow_array(&padded_f16[1..], "float16").unwrap();
+        let f16_arr = arr.as_any().downcast_ref::<ArrowFloat16Array>().unwrap();
+        assert_eq!(
+            f16_arr.values().as_ref(),
+            &[f16::from_f32(1.0), f16::from_f32(-0.5)]
+        );
+    }
+
+    #[test]
+    fn test_bytes_slice_to_arrow_array_rejects_unaligned_length() {
+        for (dtype, bad_len) in [("float16", 1), ("float32", 3), ("float64", 5)] {
+            let bytes = vec![0u8; bad_len];
+            let err = bytes_slice_to_arrow_array(&bytes, dtype).expect_err(&format!(
+                "non-multiple length {bad_len} for {dtype} must fail"
+            ));
+            assert!(err.reason.contains("not a multiple of"));
+        }
+
+        let err = bytes_slice_to_arrow_array(&[0u8; 4], "int32").unwrap_err();
+        assert!(err.reason.contains("Unsupported vector dtype"));
     }
 }

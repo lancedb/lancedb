@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-import lancedb
-
 # --8<-- [start:imports]
 from lancedb.pydantic import LanceModel, Vector
 from lancedb.embeddings import get_registry
@@ -90,6 +88,151 @@ def test_embeddings_manual_query():
     # --8<-- [end:manual_query_embeddings]
 
 
+def test_multiple_embedding_columns(monkeypatch):
+    from types import SimpleNamespace
+
+    import numpy as np
+    from lancedb.embeddings import SentenceTransformerEmbeddings
+
+    vectors = {
+        "Hiking in the Alps": [1.0, 0.0, 0.0, 0.0],
+        "A guide to mountain trails": [0.0, 1.0, 0.0, 0.0],
+        "Baking sourdough": [0.0, 0.0, 1.0, 0.0],
+        "How to feed a starter": [0.0, 0.0, 0.0, 1.0],
+        "Alpine hiking": [0.8, 0.0, 0.0, 0.6],
+        "feeding sourdough starter": [0.6, 0.0, 0.0, 0.8],
+    }
+
+    def encode(texts, **_kwargs):
+        return np.asarray([vectors.get(text, [0.0] * 4) for text in texts])
+
+    model = SimpleNamespace(
+        encode=encode,
+        encode_document=encode,
+        encode_query=encode,
+    )
+    monkeypatch.setattr(
+        SentenceTransformerEmbeddings, "get_embedding_model", lambda self: model
+    )
+
+    # --8<-- [start:multiple_embedding_columns]
+    import lancedb
+    from lancedb.embeddings import get_registry
+    from lancedb.pydantic import LanceModel
+
+    provider = get_registry().get("sentence-transformers")
+    title_embedder = provider.create(name="all-MiniLM-L6-v2")
+    description_embedder = provider.create(name="all-MiniLM-L6-v2")
+
+    class Article(LanceModel):
+        title: str = title_embedder.SourceField()
+        description: str = description_embedder.SourceField()
+        title_vector: list[float] = title_embedder.VectorField()
+        description_vector: list[float] = description_embedder.VectorField()
+
+    db = lancedb.connect("memory://")
+    table = db.create_table("articles", schema=Article)
+    table.add(
+        [
+            {
+                "title": "Hiking in the Alps",
+                "description": "A guide to mountain trails",
+            },
+            {"title": "Baking sourdough", "description": "How to feed a starter"},
+        ]
+    )
+
+    table = db.open_table("articles")
+    title_match = (
+        table.search(
+            "Alpine hiking", query_type="vector", vector_column_name="title_vector"
+        )
+        .limit(1)
+        .to_list()[0]
+    )
+    description_match = (
+        table.search(
+            "feeding sourdough starter",
+            query_type="vector",
+            vector_column_name="description_vector",
+        )
+        .limit(1)
+        .to_list()[0]
+    )
+    print(title_match["title"])  # Hiking in the Alps
+    print(description_match["title"])  # Baking sourdough
+    # --8<-- [end:multiple_embedding_columns]
+
+    assert {
+        name: config.source_column for name, config in table.embedding_functions.items()
+    } == {"title_vector": "title", "description_vector": "description"}
+    stored = table.to_arrow()
+    assert stored.num_rows == 2
+    assert stored.schema.field("title_vector").type.list_size == 4
+    assert stored.schema.field("description_vector").type.list_size == 4
+    for row in stored.to_pylist():
+        assert row["title_vector"] == vectors[row["title"]]
+        assert row["description_vector"] == vectors[row["description"]]
+    assert title_match["title"] == "Hiking in the Alps"
+    assert description_match["title"] == "Baking sourdough"
+    with pytest.raises(ValueError, match="more than one vector column"):
+        table.search("Alpine hiking", query_type="vector")
+
+
+def test_switch_embedding_model():
+    # --8<-- [start:switch_embedding_model]
+    from tempfile import TemporaryDirectory
+
+    import lancedb
+    from lancedb.embeddings import TextEmbeddingFunction, get_registry, register
+    from lancedb.pydantic import LanceModel, Vector
+
+    @register("example-model-revisions")
+    class ExampleEmbedding(TextEmbeddingFunction):
+        revision: str
+
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts, *args, **kwargs):
+            return [[float(self.revision), float(len(text))] for text in texts]
+
+    def document_schema(revision):
+        model = ExampleEmbedding.create(revision=revision)
+
+        class Document(LanceModel):
+            text: str = model.SourceField()
+            vector: Vector(2) = model.VectorField()
+
+        return Document
+
+    with TemporaryDirectory() as path:
+        db = lancedb.connect(path)
+        registry = get_registry()
+        registry.set_var("example_model_revision", "1", secret=False)
+        db.create_table(
+            "documents",
+            [{"text": "agent"}],
+            schema=document_schema("$var:example_model_revision"),
+        )
+
+        registry.set_var("example_model_revision", "2", secret=False)
+        original = db.open_table("documents")
+        original_vectors = original.to_arrow()["vector"].to_pylist()
+        source_rows = original.search().select(["text"]).to_arrow()
+        replacement = db.create_table(
+            "documents_v2", source_rows, schema=document_schema("2")
+        )
+        replacement_vectors = replacement.to_arrow()["vector"].to_pylist()
+        print(original_vectors, replacement_vectors)  # [[1.0, 5.0]] [[2.0, 5.0]]
+        # --8<-- [end:switch_embedding_model]
+
+        assert original_vectors == [[1.0, 5.0]]
+        assert replacement_vectors == [[2.0, 5.0]]
+        assert original.search("agent").limit(1).to_list()[0]["_distance"] == 1.0
+        assert replacement.search("agent").limit(1).to_list()[0]["_distance"] == 0.0
+
+
 def test_custom_embedding_function():
     # --8<-- [start:embedding_function]
     from functools import cached_property
@@ -140,7 +283,7 @@ def test_embeddings_secret():
 
     registry = get_registry()
     if torch.cuda.is_available():
-        registry.set_var("device", "cuda")
+        registry.set_var("device", "cuda", secret=False)
 
     func = registry.get("huggingface").create(device="$var:device:cpu")
     # --8<-- [end:register_device]

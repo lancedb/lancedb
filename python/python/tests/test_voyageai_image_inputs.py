@@ -3,12 +3,15 @@
 
 import base64
 from io import BytesIO
+from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
 from lancedb.embeddings import get_registry
-from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
+from lancedb.embeddings import voyageai as voyageai_module
+from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction, transform_input
 
 
 @pytest.mark.parametrize("model_name", ["voyage-multimodal-3", "voyage-multimodal-3.5"])
@@ -86,3 +89,274 @@ def test_multimodal_source_embeddings_reject_invalid_image(
 
     client.multimodal_embed.assert_not_called()
     client.embed.assert_not_called()
+
+
+def _install_handle_tracker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    dict[int, dict[str, int]],
+    list[BytesIO],
+]:
+    Image = pytest.importorskip("PIL.Image")
+    ImageFile = pytest.importorskip("PIL.ImageFile")
+
+    opened_handles: list[dict[str, Any]] = []
+    converted_images: list[dict[str, Any]] = []
+    lifecycle_counts: dict[int, dict[str, int]] = {}
+    bytes_streams: list[BytesIO] = []
+
+    def _counts_for(img: Any) -> dict[str, int]:
+        return lifecycle_counts.setdefault(id(img), {"exit": 0, "close": 0})
+
+    real_image_exit = Image.Image.__exit__
+    real_image_close = Image.Image.close
+    real_file_exit = ImageFile.ImageFile.__exit__
+    real_file_close = ImageFile.ImageFile.close
+    real_open = Image.open
+    real_convert = Image.Image.convert
+    real_bytes_io = BytesIO
+
+    def tracked_image_exit(self: Any, *args: Any) -> None:
+        _counts_for(self)["exit"] += 1
+        return real_image_exit(self, *args)
+
+    def tracked_image_close(self: Any) -> None:
+        _counts_for(self)["close"] += 1
+        return real_image_close(self)
+
+    def tracked_file_exit(self: Any, *args: Any) -> None:
+        _counts_for(self)["exit"] += 1
+        return real_file_exit(self, *args)
+
+    def tracked_file_close(self: Any) -> None:
+        _counts_for(self)["close"] += 1
+        return real_file_close(self)
+
+    def tracked_open(*args: Any, **kwargs: Any) -> Any:
+        handle = real_open(*args, **kwargs)
+        counts = _counts_for(handle)
+        opened_handles.append(
+            {
+                "handle": handle,
+                "fp": getattr(handle, "fp", None),
+                "counts": counts,
+            }
+        )
+        return handle
+
+    def tracked_convert(self: Any, *args: Any, **kwargs: Any) -> Any:
+        converted = real_convert(self, *args, **kwargs)
+        converted_images.append(
+            {
+                "source": self,
+                "converted": converted,
+                "counts": _counts_for(converted),
+            }
+        )
+        return converted
+
+    def tracked_bytes_io(*args: Any, **kwargs: Any) -> BytesIO:
+        stream = real_bytes_io(*args, **kwargs)
+        bytes_streams.append(stream)
+        return stream
+
+    monkeypatch.setattr(Image.Image, "__exit__", tracked_image_exit)
+    monkeypatch.setattr(Image.Image, "close", tracked_image_close)
+    monkeypatch.setattr(ImageFile.ImageFile, "__exit__", tracked_file_exit)
+    monkeypatch.setattr(ImageFile.ImageFile, "close", tracked_file_close)
+    monkeypatch.setattr(Image, "open", tracked_open)
+    monkeypatch.setattr(Image.Image, "convert", tracked_convert)
+    monkeypatch.setattr(voyageai_module, "BytesIO", tracked_bytes_io)
+    return opened_handles, converted_images, lifecycle_counts, bytes_streams
+
+
+def _make_png_bytes(mode: str = "RGBA") -> bytes:
+    Image = pytest.importorskip("PIL.Image")
+    color = (64, 128, 192, 128) if mode == "RGBA" else (64, 128, 192)
+    with BytesIO() as buf:
+        with Image.new(mode, (8, 6), color) as img:
+            img.save(buf, format="PNG")
+        return buf.getvalue()
+
+
+@pytest.mark.parametrize("input_kind", ["bytes", "path"])
+def test_transform_input_closes_owned_handles_on_success(
+    input_kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    png_bytes = _make_png_bytes("RGBA")
+    image_input: bytes | Path = png_bytes
+    if input_kind == "path":
+        image_input = tmp_path / "sample.png"
+        image_input.write_bytes(png_bytes)
+
+    opened_handles, converted_images, _, bytes_streams = _install_handle_tracker(
+        monkeypatch
+    )
+
+    result = transform_input(image_input)
+    assert result["content"][0]["type"] == "image_base64"
+
+    assert len(opened_handles) == 1
+    opened_entry = opened_handles[0]
+    assert opened_entry["counts"]["exit"] == 1
+    assert opened_entry["counts"]["close"] >= 1
+    assert opened_entry["handle"].fp is None
+    assert opened_entry["fp"] is not None
+    assert opened_entry["fp"].closed is True
+
+    assert len(converted_images) == 1
+    converted_entry = converted_images[0]
+    assert converted_entry["counts"]["close"] >= 1
+    with pytest.raises(ValueError, match="closed image"):
+        converted_entry["converted"].tobytes()
+
+    expected_streams = 2 if input_kind == "bytes" else 1
+    assert len(bytes_streams) == expected_streams
+    assert all(stream.closed for stream in bytes_streams)
+
+
+@pytest.mark.parametrize("input_kind", ["bytes", "path"])
+@pytest.mark.parametrize("failure_kind", ["open_error", "convert_error", "save_error"])
+def test_transform_input_closes_owned_handles_on_error(
+    input_kind: str,
+    failure_kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Image = pytest.importorskip("PIL.Image")
+    PIL = pytest.importorskip("PIL")
+
+    payload = b"not an image" if failure_kind == "open_error" else _make_png_bytes()
+    image_input: bytes | Path = payload
+    if input_kind == "path":
+        image_input = tmp_path / "input.png"
+        image_input.write_bytes(payload)
+
+    opened_handles, converted_images, _, bytes_streams = _install_handle_tracker(
+        monkeypatch
+    )
+
+    if failure_kind == "convert_error":
+
+        def fail_convert(self: Any, *_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("convert failed")
+
+        monkeypatch.setattr(Image.Image, "convert", fail_convert)
+        expected_exc: type[Exception] = RuntimeError
+    elif failure_kind == "save_error":
+
+        def fail_save(self: Any, *_args: Any, **_kwargs: Any) -> None:
+            raise RuntimeError("save failed")
+
+        monkeypatch.setattr(Image.Image, "save", fail_save)
+        expected_exc = RuntimeError
+    else:
+        expected_exc = PIL.UnidentifiedImageError
+
+    with pytest.raises(expected_exc):
+        transform_input(image_input)
+
+    assert all(stream.closed for stream in bytes_streams)
+    if input_kind == "bytes":
+        assert len(bytes_streams) >= 1
+
+    if failure_kind == "open_error":
+        assert opened_handles == []
+    else:
+        assert len(opened_handles) == 1
+        opened_entry = opened_handles[0]
+        assert opened_entry["counts"]["exit"] == 1
+        assert opened_entry["counts"]["close"] >= 1
+        assert opened_entry["handle"].fp is None
+        assert opened_entry["fp"] is not None
+        assert opened_entry["fp"].closed is True
+
+    if failure_kind == "save_error":
+        assert len(converted_images) == 1
+        assert converted_images[0]["counts"]["close"] >= 1
+
+
+@pytest.mark.parametrize("mode", ["RGB", "RGBA"])
+@pytest.mark.parametrize("failure_kind", [None, "convert_error", "save_error"])
+def test_transform_input_keeps_caller_pil_image_open(
+    mode: str,
+    failure_kind: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Image = pytest.importorskip("PIL.Image")
+
+    png_bytes = _make_png_bytes(mode)
+    with Image.open(BytesIO(png_bytes)) as reference:
+        expected_pixels = reference.tobytes()
+
+    caller_stream = BytesIO(png_bytes)
+    caller_image = Image.open(caller_stream)
+    try:
+        opened_handles, converted_images, lifecycle_counts, bytes_streams = (
+            _install_handle_tracker(monkeypatch)
+        )
+
+        if failure_kind == "convert_error":
+
+            def fail_convert(self: Any, *_args: Any, **_kwargs: Any) -> Any:
+                raise RuntimeError("convert failed")
+
+            monkeypatch.setattr(Image.Image, "convert", fail_convert)
+            with pytest.raises(RuntimeError, match="convert failed"):
+                transform_input(caller_image)
+        elif failure_kind == "save_error":
+
+            def fail_save(self: Any, *_args: Any, **_kwargs: Any) -> None:
+                raise RuntimeError("save failed")
+
+            monkeypatch.setattr(Image.Image, "save", fail_save)
+            with pytest.raises(RuntimeError, match="save failed"):
+                transform_input(caller_image)
+        else:
+            result = transform_input(caller_image)
+            assert result["content"][0]["type"] == "image_base64"
+
+        assert opened_handles == []
+        assert lifecycle_counts.get(id(caller_image), {"exit": 0, "close": 0}) == {
+            "exit": 0,
+            "close": 0,
+        }
+        assert not caller_stream.closed
+        assert caller_image.tobytes() == expected_pixels
+        assert caller_stream not in bytes_streams
+        assert all(stream.closed for stream in bytes_streams)
+
+        if failure_kind != "convert_error":
+            assert len(converted_images) == 1
+            converted_entry = converted_images[0]
+            assert converted_entry["converted"] is not caller_image
+            assert converted_entry["counts"]["close"] >= 1
+    finally:
+        caller_image.close()
+        caller_stream.close()
+
+
+def test_transform_input_does_not_close_caller_image_when_convert_returns_self(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Image = pytest.importorskip("PIL.Image")
+
+    caller_image = Image.new("RGB", (8, 6), (64, 128, 192))
+    try:
+        original_pixels = caller_image.tobytes()
+        _, _, lifecycle_counts, bytes_streams = _install_handle_tracker(monkeypatch)
+        monkeypatch.setattr(Image.Image, "convert", lambda self, *_a, **_kw: self)
+
+        result = transform_input(caller_image)
+        assert result["content"][0]["type"] == "image_base64"
+        assert lifecycle_counts.get(id(caller_image), {"exit": 0, "close": 0}) == {
+            "exit": 0,
+            "close": 0,
+        }
+        assert caller_image.tobytes() == original_pixels
+        assert len(bytes_streams) == 1
+        assert bytes_streams[0].closed is True
+    finally:
+        caller_image.close()

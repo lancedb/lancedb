@@ -12,7 +12,9 @@ use futures::TryStreamExt;
 use lance::Dataset;
 use lance::blob::blob_field as blob;
 use lance::dataset::WriteParams;
+use lance::io::ObjectStoreParams;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
+use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::BasePath;
 use lancedb::{
     Connection, Error, Result, Table,
@@ -22,6 +24,7 @@ use lancedb::{
         ListingDatabaseOptions, NewTableConfig, OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS,
         OPT_NEW_TABLE_STORAGE_VERSION,
     },
+    index::Index,
     query::{ExecutableQuery, QueryBase},
     table::{AddDataMode, CompactionOptions, OptimizeAction, OptimizeStats, WriteOptions},
 };
@@ -1662,7 +1665,18 @@ async fn external_uri_struct_round_trips_with_flag() -> Result<()> {
         .await?;
 
     let ids = collect_row_ids(&table).await?;
-    let bytes = table.fetch_blobs("image", &ids).await?;
+    let err = table.fetch_blobs("image", &ids).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("allow_external_blob_outside_bases"),
+        "default read handle must reject unregistered external blobs, got: {err}"
+    );
+    let reopened = db
+        .open_table("t")
+        .allow_external_blob_outside_bases(true)
+        .execute()
+        .await?;
+    let bytes = reopened.fetch_blobs("image", &ids).await?;
     assert_eq!(bytes.value(0), payload);
     Ok(())
 }
@@ -1732,7 +1746,27 @@ async fn external_ranges_round_trip_with_registered_base_and_opt_in() -> Result<
             .allow_external_blob_outside_bases(!registered_base)
             .execute()
             .await?;
-        let reopened = db.open_table(name).execute().await?;
+        let reopened = if registered_base {
+            // Local file:// registered bases share the table's storage authority
+            // and reopen directly without explicit base_store_params.
+            db.open_table(name).execute().await?
+        } else {
+            let default_reopened = db.open_table(name).execute().await?;
+            let default_ids = collect_row_ids(&default_reopened).await?;
+            let err = default_reopened
+                .fetch_blobs("image", &default_ids)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("allow_external_blob_outside_bases"),
+                "default read handle must reject unregistered external blobs, got: {err}"
+            );
+            db.open_table(name)
+                .allow_external_blob_outside_bases(true)
+                .execute()
+                .await?
+        };
         let ids = collect_row_ids(&reopened).await?;
         let bytes = reopened.fetch_blobs("image", &ids).await?;
         assert_eq!(bytes.value(0), &payload[..6]);
@@ -1776,6 +1810,67 @@ async fn external_uri_add_requires_opt_in() -> Result<()> {
     Ok(())
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn merge_insert_external_uri_requires_opt_in(
+    #[values(false, true)] indexed: bool,
+    #[values(false, true)] string_uri: bool,
+) -> Result<()> {
+    let tmp = tempdir().unwrap();
+    let db = connect(tmp.path().join("db").to_str().unwrap())
+        .execute()
+        .await?;
+    let payload: &[u8] = b"external-merge-payload";
+    let uri = write_payload_file_uri(tmp.path(), "payload.bin", payload);
+    let table =
+        create_inline_blob_table(&db, "t", &[1], &[Some(b"inline-bytes".as_slice())]).await?;
+    if indexed {
+        table.create_index(&["id"], Index::Auto).execute().await?;
+    }
+    let source = |id| {
+        if string_uri {
+            uri_string_batch(id, &uri)
+        } else {
+            uri_struct_batch(id, &uri)
+        }
+    };
+    let mut merge = table.merge_insert(&["id"]);
+    merge
+        .when_matched_update_all(None)
+        .when_not_matched_insert_all();
+
+    // Row 1 takes the update path and row 2 the insert path.
+    for id in [1, 2] {
+        let version = table.version().await?;
+        let err = merge.clone().execute(source(id)).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("outside registered external bases"),
+            "got: {err}"
+        );
+        assert_eq!(table.version().await?, version);
+
+        let mut allowed = merge.clone();
+        allowed.allow_external_blob_outside_bases(true);
+        let result = allowed.execute(source(id)).await?;
+        assert_eq!(result.num_updated_rows, u64::from(id == 1));
+        assert_eq!(result.num_inserted_rows, u64::from(id == 2));
+    }
+
+    let reopened = db
+        .open_table("t")
+        .allow_external_blob_outside_bases(true)
+        .execute()
+        .await?;
+    let pairs = collect_id_rowid(&reopened).await?;
+    assert_eq!(pairs.len(), 2);
+    let row_ids: Vec<u64> = pairs.iter().map(|(_, row_id)| *row_id).collect();
+    let bytes = reopened.fetch_blobs("image", &row_ids).await?;
+    assert_eq!(bytes.value(0), payload);
+    assert_eq!(bytes.value(1), payload);
+    Ok(())
+}
+
 #[tokio::test]
 async fn string_uri_input_round_trips_as_external_reference() -> Result<()> {
     let tmp = tempdir().unwrap();
@@ -1796,10 +1891,21 @@ async fn string_uri_input_round_trips_as_external_reference() -> Result<()> {
         .await?;
 
     let ids = collect_row_ids(&table).await?;
-    let bytes = table.fetch_blobs("image", &ids).await?;
+    let err = table.fetch_blobs("image", &ids).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("allow_external_blob_outside_bases"),
+        "default read handle must reject unregistered external blobs, got: {err}"
+    );
+    let reopened = db
+        .open_table("t")
+        .allow_external_blob_outside_bases(true)
+        .execute()
+        .await?;
+    let bytes = reopened.fetch_blobs("image", &ids).await?;
     assert_eq!(bytes.value(0), payload);
 
-    let files = table.fetch_blob_files("image", &ids).await?;
+    let files = reopened.fetch_blob_files("image", &ids).await?;
     let file = files[0].as_ref().expect("missing blob file");
     assert_eq!(file.uri(), Some(uri.as_str()));
     Ok(())
@@ -1867,7 +1973,18 @@ async fn external_uri_rows_mix_with_inline_rows() -> Result<()> {
 
     let pairs = collect_id_rowid(&table).await?;
     let row_ids: Vec<u64> = pairs.iter().map(|(_, r)| *r).collect();
-    let bytes = table.fetch_blobs("image", &row_ids).await?;
+    let err = table.fetch_blobs("image", &row_ids).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("allow_external_blob_outside_bases"),
+        "default read handle must reject unregistered external blobs, got: {err}"
+    );
+    let reopened = db
+        .open_table("t")
+        .allow_external_blob_outside_bases(true)
+        .execute()
+        .await?;
+    let bytes = reopened.fetch_blobs("image", &row_ids).await?;
     for (i, (id, _)) in pairs.iter().enumerate() {
         match id {
             1 => assert_eq!(bytes.value(i), b"inline-bytes"),
@@ -1946,7 +2063,10 @@ async fn blob_layout_append_and_merge_normalize_both_directions() -> Result<()> 
             let tmp = tempdir().unwrap();
             let db = connect(tmp.path().to_str().unwrap()).execute().await?;
             let initial = layout_batch(wide, 1, None, None);
-            let schema = initial.schema();
+            let mut expected_schema = initial.schema().as_ref().clone();
+            expected_schema
+                .metadata
+                .insert(MANAGED_BLOBS_META_KEY.to_owned(), "true".to_owned());
             let table = db.create_table("layouts", initial).execute().await?;
             let input = layout_batch(!wide, if merge { 1 } else { 2 }, None, None);
             if merge {
@@ -1965,7 +2085,7 @@ async fn blob_layout_append_and_merge_normalize_both_directions() -> Result<()> 
             } else {
                 table.add(input).execute().await?;
             }
-            assert_eq!(table.schema().await?, schema);
+            assert_eq!(table.schema().await?.as_ref(), &expected_schema);
             assert_eq!(table.count_rows(None).await?, 2);
             let ids = collect_row_ids(&table).await?;
             let values = table.fetch_blobs("image", &ids).await?;
@@ -2083,5 +2203,406 @@ async fn blob_layout_rte_merge_normalizes_before_writing() -> Result<()> {
             assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
         }
     }
+    Ok(())
+}
+
+/// One-row blob v2 batch carrying an external URI with an explicit byte range.
+fn range_uri_batch(
+    ids: &[i64],
+    uris: &[&str],
+    positions: &[Option<u64>],
+    sizes: &[Option<u64>],
+) -> RecordBatch {
+    let image_field = lancedb::blob("image", true);
+    let DataType::Struct(children) = image_field.data_type().clone() else {
+        unreachable!("blob field is a struct");
+    };
+    let values = StructArray::new(
+        children,
+        vec![
+            new_null_array(&DataType::LargeBinary, ids.len()),
+            Arc::new(StringArray::from_iter_values(uris.iter().copied())),
+            Arc::new(UInt64Array::from(positions.to_vec())),
+            Arc::new(UInt64Array::from(sizes.to_vec())),
+        ],
+        None,
+    );
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            image_field,
+        ])),
+        vec![Arc::new(Int64Array::from(ids.to_vec())), Arc::new(values)],
+    )
+    .unwrap()
+}
+
+fn wide_blob_table_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        lancedb::blob("image", true),
+    ]))
+}
+
+fn local_base(id: u32, path: String) -> BasePath {
+    BasePath {
+        id,
+        name: Some(format!("base{id}")),
+        path,
+        is_dataset_root: false,
+    }
+}
+
+fn write_local_payload(dir: &std::path::Path, name: &str, payload: &[u8]) -> (String, String) {
+    let path = dir.join(name);
+    std::fs::write(&path, payload).unwrap();
+    (
+        url::Url::from_file_path(&path).unwrap().to_string(),
+        url::Url::from_directory_path(dir).unwrap().to_string(),
+    )
+}
+
+/// A create with data and `initial_bases` must commit once. Registering the
+/// base in a later commit, or creating empty first, would bump the version and
+/// leave an intermediate table without its storage.
+#[tokio::test]
+async fn create_table_with_data_registers_initial_base_atomically() -> Result<()> {
+    let tmp = tempdir().unwrap();
+    let payload = b"0123456789abcdef";
+    let (clip_uri, base_uri) = write_local_payload(tmp.path(), "clip.mp4", payload);
+    let db = connect(tmp.path().join("db").to_str().unwrap())
+        .execute()
+        .await?;
+
+    let table = db
+        .create_table(
+            "videos",
+            range_uri_batch(&[1], &[clip_uri.as_str()], &[Some(0)], &[Some(6)]),
+        )
+        .initial_bases(vec![local_base(1, base_uri.clone())])
+        .execute()
+        .await?;
+
+    assert_eq!(table.version().await?, 1);
+    let manifest = table.as_native().unwrap().manifest().await?;
+    let registered = manifest.base_paths.get(&1).expect("base 1 registered");
+    assert_eq!(registered.path, base_uri);
+    assert!(!registered.is_dataset_root);
+
+    let reopened = db.open_table("videos").execute().await?;
+    let ids = collect_row_ids(&reopened).await?;
+    let files = reopened.fetch_blob_files("image", &ids).await?;
+    let file = files[0].as_ref().unwrap();
+    assert_eq!(file.uri(), Some("clip.mp4"));
+    assert_eq!(file.position(), Some(0));
+    assert_eq!(file.size(), 6);
+    let bytes = reopened.fetch_blobs("image", &ids).await?;
+    assert_eq!(bytes.value(0), &payload[..6]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_table_with_data_accepts_unregistered_uri_only_with_opt_in() -> Result<()> {
+    let tmp = tempdir().unwrap();
+    let payload = b"0123456789abcdef";
+    let (clip_uri, _) = write_local_payload(tmp.path(), "clip.mp4", payload);
+    let db = connect(tmp.path().join("db").to_str().unwrap())
+        .execute()
+        .await?;
+    let batch = range_uri_batch(&[1], &[clip_uri.as_str()], &[Some(0)], &[Some(6)]);
+
+    let err = db
+        .create_table("videos", batch.clone())
+        .execute()
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("allow_external_blob_outside_bases"),
+        "got: {err}"
+    );
+    assert!(db.open_table("videos").execute().await.is_err());
+
+    let table = db
+        .create_table("videos", batch)
+        .allow_external_blob_outside_bases(true)
+        .execute()
+        .await?;
+    assert_eq!(table.version().await?, 1);
+    let default_reopened = db.open_table("videos").execute().await?;
+    let ids = collect_row_ids(&default_reopened).await?;
+    let err = default_reopened
+        .fetch_blobs("image", &ids)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("allow_external_blob_outside_bases"),
+        "default read handle must reject unregistered external blobs, got: {err}"
+    );
+    let reopened = db
+        .open_table("videos")
+        .allow_external_blob_outside_bases(true)
+        .execute()
+        .await?;
+    let bytes = reopened.fetch_blobs("image", &ids).await?;
+    assert_eq!(bytes.value(0), &payload[..6]);
+    Ok(())
+}
+
+/// An explicit `id=0` asks Lance to assign the base ID in the create commit.
+#[tokio::test]
+async fn create_empty_table_with_initial_bases_bootstraps_base_with_auto_id() -> Result<()> {
+    let tmp = tempdir().unwrap();
+    let payload = b"payload-bytes";
+    let (clip_uri, base_uri) = write_local_payload(tmp.path(), "clip.mp4", payload);
+    let db = connect(tmp.path().join("db").to_str().unwrap())
+        .execute()
+        .await?;
+
+    let table = db
+        .create_empty_table("videos", wide_blob_table_schema())
+        .initial_bases(vec![local_base(0, base_uri.clone())])
+        .execute()
+        .await?;
+    let manifest = table.as_native().unwrap().manifest().await?;
+    let registered = manifest
+        .base_paths
+        .values()
+        .find(|base| base.path == base_uri)
+        .expect("base registered with the empty create");
+    assert!(registered.id > 0);
+    assert!(!registered.is_dataset_root);
+
+    table
+        .add(range_uri_batch(
+            &[1],
+            &[clip_uri.as_str()],
+            &[None],
+            &[None],
+        ))
+        .execute()
+        .await?;
+    let reopened = db.open_table("videos").execute().await?;
+    let ids = collect_row_ids(&reopened).await?;
+    let files = reopened.fetch_blob_files("image", &ids).await?;
+    assert_eq!(files[0].as_ref().unwrap().uri(), Some("clip.mp4"));
+    let bytes = reopened.fetch_blobs("image", &ids).await?;
+    assert_eq!(bytes.value(0), payload);
+    Ok(())
+}
+
+/// Scoped `base_<id>.<key>` options travel with the table and keep each base
+/// readable after reopen. Unscoped options stay shared defaults.
+#[tokio::test]
+async fn created_bases_read_back_with_scoped_storage_options() -> Result<()> {
+    let tmp = tempdir().unwrap();
+    let payload_a = b"base-a-payload";
+    let payload_b = b"base-b-payload";
+    let dir_a = tmp.path().join("base-a");
+    let dir_b = tmp.path().join("base-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let (uri_a, base_a) = write_local_payload(&dir_a, "clip.mp4", payload_a);
+    let (uri_b, base_b) = write_local_payload(&dir_b, "clip.mp4", payload_b);
+    let storage_options = [
+        ("timeout", "7s"),
+        ("base_1.region", "base-one"),
+        ("base_2.region", "base-two"),
+    ];
+    let db = connect(tmp.path().join("db").to_str().unwrap())
+        .execute()
+        .await?;
+
+    let table = db
+        .create_table(
+            "videos",
+            range_uri_batch(
+                &[1, 2],
+                &[uri_a.as_str(), uri_b.as_str()],
+                &[None, None],
+                &[None, None],
+            ),
+        )
+        .initial_bases(vec![
+            local_base(1, base_a.clone()),
+            local_base(2, base_b.clone()),
+        ])
+        .storage_options(storage_options)
+        .execute()
+        .await?;
+    assert_eq!(table.version().await?, 1);
+
+    let reopened = db
+        .open_table("videos")
+        .storage_options(storage_options)
+        .base_store_params([
+            (base_a, ObjectStoreParams::default()),
+            (base_b, ObjectStoreParams::default()),
+        ])
+        .execute()
+        .await?;
+    let ids = collect_row_ids(&reopened).await?;
+    let files = reopened.fetch_blob_files("image", &ids).await?;
+    assert_eq!(files[0].as_ref().unwrap().uri(), Some("clip.mp4"));
+    assert_eq!(files[1].as_ref().unwrap().uri(), Some("clip.mp4"));
+    let bytes = reopened.fetch_blobs("image", &ids).await?;
+    assert_eq!(bytes.value(0), payload_a);
+    assert_eq!(bytes.value(1), payload_b);
+    Ok(())
+}
+
+/// Scoped `base_<id>.<key>` options belong to exactly one base. An option
+/// that only base 1 can reject must not change what base 2 reads on reopen.
+#[tokio::test]
+async fn scoped_storage_options_do_not_leak_between_bases_on_reopen() -> Result<()> {
+    let tmp = tempdir().unwrap();
+    let payload_a = b"base-a-payload";
+    let payload_b = b"base-b-payload";
+    let dir_a = tmp.path().join("base-a");
+    let dir_b = tmp.path().join("base-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let (uri_a, base_a) = write_local_payload(&dir_a, "clip.mp4", payload_a);
+    let (uri_b, base_b) = write_local_payload(&dir_b, "clip.mp4", payload_b);
+    let db = connect(tmp.path().join("db").to_str().unwrap())
+        .execute()
+        .await?;
+
+    db.create_table(
+        "videos",
+        range_uri_batch(
+            &[1, 2],
+            &[uri_a.as_str(), uri_b.as_str()],
+            &[None, None],
+            &[None, None],
+        ),
+    )
+    .initial_bases(vec![
+        local_base(1, base_a.clone()),
+        local_base(2, base_b.clone()),
+    ])
+    .execute()
+    .await?;
+
+    let reopened = db
+        .open_table("videos")
+        .storage_options([("base_1.scheduler_error_mode", "invalid")])
+        .execute()
+        .await?;
+    let pairs = sorted_id_rowid(&reopened).await?;
+    let row_for = |id: i64| {
+        pairs
+            .iter()
+            .find(|(row_id, _)| *row_id == id)
+            .map(|(_, row_id)| *row_id)
+            .expect("row present")
+    };
+
+    let err = reopened
+        .fetch_blobs("image", &[row_for(1)])
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("scheduler_error_mode"),
+        "base 1 should carry its scoped option, got: {err}"
+    );
+    let bytes = reopened.fetch_blobs("image", &[row_for(2)]).await?;
+    assert_eq!(bytes.value(0), payload_b);
+    Ok(())
+}
+
+fn namespace_properties(root: &std::path::Path) -> std::collections::HashMap<String, String> {
+    std::collections::HashMap::from([("root".to_string(), root.to_str().unwrap().to_string())])
+}
+
+/// Connection-level storage options must be merged under the request's
+/// storage options on the namespace create path. Replacing the request
+/// accessor drops `base_<id>.<key>` settings and silently accepts options the
+/// selected base cannot use.
+#[tokio::test]
+async fn namespace_create_keeps_caller_scoped_storage_options() -> Result<()> {
+    let tmp = tempdir().unwrap();
+    let (uri, base_uri) = write_local_payload(tmp.path(), "clip.mp4", b"namespace-scoped");
+    let db = connect_namespace("dir", namespace_properties(&tmp.path().join("ns")))
+        .storage_options([("timeout", "7s")])
+        .execute()
+        .await?;
+
+    let err = db
+        .create_table(
+            "videos",
+            range_uri_batch(&[1], &[uri.as_str()], &[None], &[None]),
+        )
+        .initial_bases(vec![local_base(1, base_uri)])
+        .storage_option("base_1.scheduler_error_mode", "invalid")
+        .execute()
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("scheduler_error_mode"),
+        "request-scoped option was dropped, got: {err}"
+    );
+    Ok(())
+}
+
+/// A namespace reopen keeps scoped options attached to their own base: base
+/// 1's invalid option fails its read while base 2 still returns exact bytes.
+#[tokio::test]
+async fn namespace_reopen_applies_scoped_options_to_their_own_base() -> Result<()> {
+    let tmp = tempdir().unwrap();
+    let payload_a = b"namespace-base-a";
+    let payload_b = b"namespace-base-b";
+    let dir_a = tmp.path().join("base-a");
+    let dir_b = tmp.path().join("base-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let (uri_a, base_a) = write_local_payload(&dir_a, "clip.mp4", payload_a);
+    let (uri_b, base_b) = write_local_payload(&dir_b, "clip.mp4", payload_b);
+    let db = connect_namespace("dir", namespace_properties(&tmp.path().join("ns")))
+        .storage_options([("timeout", "7s")])
+        .execute()
+        .await?;
+
+    db.create_table(
+        "videos",
+        range_uri_batch(
+            &[1, 2],
+            &[uri_a.as_str(), uri_b.as_str()],
+            &[None, None],
+            &[None, None],
+        ),
+    )
+    .initial_bases(vec![
+        local_base(1, base_a.clone()),
+        local_base(2, base_b.clone()),
+    ])
+    .execute()
+    .await?;
+
+    let reopened = db
+        .open_table("videos")
+        .storage_options([("base_1.scheduler_error_mode", "invalid")])
+        .execute()
+        .await?;
+    let pairs = sorted_id_rowid(&reopened).await?;
+    let row_for = |id: i64| {
+        pairs
+            .iter()
+            .find(|(row_id, _)| *row_id == id)
+            .map(|(_, row_id)| *row_id)
+            .expect("row present")
+    };
+
+    let err = reopened
+        .fetch_blobs("image", &[row_for(1)])
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("scheduler_error_mode"),
+        "base 1 should carry its scoped option, got: {err}"
+    );
+    let bytes = reopened.fetch_blobs("image", &[row_for(2)]).await?;
+    assert_eq!(bytes.value(0), payload_b);
     Ok(())
 }

@@ -1,19 +1,220 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import * as vm from "node:vm";
 import * as tmp from "tmp";
 
-import { type Table, connect } from "../lancedb";
+import {
+  MetadataCancelledError,
+  MetadataPendingError,
+  type Table,
+  UnsupportedMetadataError,
+  connect,
+  makeJsonField,
+} from "../lancedb";
 import {
   Field,
   FixedSizeList,
   Float32,
+  Int32,
   Int64,
   Schema,
+  Struct,
   Utf8,
   makeArrowTable,
 } from "../lancedb/arrow";
 import { Index } from "../lancedb/indices";
+
+describe("Query column array snapshots", () => {
+  let table: Table;
+
+  beforeAll(async () => {
+    const db = await connect("memory://");
+    table = await db.createTable("documents", [
+      { id: 1, title: "match", body: "other", vector: [1, 0] },
+      { id: 2, title: "other", body: "match", vector: [0, 1] },
+    ]);
+    for (const column of ["title", "body"]) {
+      await table.createIndex(column, { config: Index.fts() });
+    }
+  });
+
+  it.each(["auto", "fts"])(
+    "%s search uses its original full-text columns",
+    async (queryType) => {
+      const columns = ["title"];
+      const search = () =>
+        table.search("match", queryType, columns).select(["id", "_score"]);
+      const title = search().toArray();
+      columns[0] = "body";
+      const body = search().toArray();
+
+      const [titleRows, bodyRows] = await Promise.all([title, body]);
+      expect(titleRows.map((row) => row.id)).toEqual([1]);
+      expect(bodyRows.map((row) => row.id)).toEqual([2]);
+    },
+  );
+
+  it.each(["auto", "fts"])(
+    "%s search keeps the selected schema even when no rows match",
+    async (queryType) => {
+      const projection = ["id", "_score"];
+      const results = table
+        .search("nohits", queryType, "title")
+        .select(projection)
+        .toArrow();
+      projection[0] = "body";
+
+      const result = await results;
+      expect(result.numRows).toBe(0);
+      expect(result.schema.fields.map((field) => field.name)).toEqual([
+        "id",
+        "_score",
+      ]);
+    },
+  );
+
+  it("keeps the projection when a promised vector delays preparation", async () => {
+    const projection = ["id", "_distance"];
+    const result = table
+      .vectorSearch(Promise.resolve([1, 0]))
+      .limit(1)
+      .select(projection)
+      .toArray();
+    projection[0] = "body";
+
+    const [row] = await result;
+    expect(Object.keys(row)).toEqual(["id", "_distance"]);
+    expect(row.id).toBe(1);
+  });
+
+  it("keeps full-text columns passed to a deferred search builder", async () => {
+    const columns = ["title"];
+    const result = table
+      .search("match", "auto", "title")
+      .fullTextSearch("match", { columns })
+      .select(["id", "_score"])
+      .toArray();
+    columns[0] = "body";
+
+    expect((await result).map((row) => row.id)).toEqual([1]);
+  });
+});
+
+describe("Search subquery filters", () => {
+  const documentIdColumn = "document_id";
+  const teamIdColumn = "team_id";
+  let tmpDir: tmp.DirResult;
+  let chunks: Table;
+  let teamDocuments: Table;
+
+  beforeEach(async () => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(tmpDir.name);
+    chunks = await db.createTable("chunks", [
+      { [documentIdColumn]: "AAA", text: "cat cat cat cat", vector: [0, 0] },
+      { [documentIdColumn]: "BBB", text: "cat dog dog dog", vector: [1, 1] },
+    ]);
+    await chunks.createIndex("text", { config: Index.fts() });
+    teamDocuments = await db.createTable("team_documents", [
+      { [teamIdColumn]: "Team 1", [documentIdColumn]: "BBB" },
+      { [teamIdColumn]: "Team 1", [documentIdColumn]: "BBB" },
+      { [teamIdColumn]: "Team 2", [documentIdColumn]: "AAA" },
+    ]);
+  });
+
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it.each(["vector", "fts"])(
+    "%s search preserves the selected rows when delivery order is relaxed",
+    async (kind) => {
+      const search = () =>
+        (kind === "vector"
+          ? chunks.vectorSearch([0, 0])
+          : chunks.search("cat", "fts")
+        ).limit(1);
+      const ranked = await search().toArray();
+      expect(ranked.map((row) => row[documentIdColumn])).toEqual(["AAA"]);
+      const scoreColumn = kind === "vector" ? "_distance" : "_score";
+      const hits = (rows: typeof ranked) =>
+        rows.map((row) => [row[documentIdColumn], row[scoreColumn]]);
+      expect(typeof ranked[0][scoreColumn]).toBe("number");
+      expect(hits(await search().orderedResults(false).toArray())).toEqual(
+        hits(ranked),
+      );
+    },
+  );
+
+  it.each(["vector", "fts"])(
+    "%s search prefilters by keys from another table",
+    async (kind) => {
+      const search = () =>
+        (kind === "vector"
+          ? chunks.vectorSearch([0, 0])
+          : chunks.search("cat", "fts")
+        ).limit(1);
+      const ids = async (query: ReturnType<typeof search>) =>
+        (await query.toArray()).map((row) => row[documentIdColumn]);
+
+      expect(await ids(search())).toEqual(["AAA"]);
+      expect(await ids(search().where("document_id IN ('BBB')"))).toEqual([
+        "BBB",
+      ]);
+
+      const predicate = (team: string) =>
+        `document_id IN (SELECT "document_id" FROM team_documents WHERE team_id = '${team}')`;
+      expect(
+        await ids(
+          search().where("document_id IS NOT NULL").where(predicate("Team 1")),
+        ),
+      ).toEqual(["BBB"]);
+      expect(
+        await ids(
+          search().where("document_id = 'AAA'").where(predicate("Team 1")),
+        ),
+      ).toEqual([]);
+      expect(await ids(search().where(predicate("Missing team")))).toEqual([]);
+    },
+  );
+
+  it.each(["flat", "indexed"])(
+    "%s vector search reads current keys on repeated execution",
+    async (kind) => {
+      if (kind === "indexed") {
+        await chunks.createIndex("vector", {
+          config: Index.ivfFlat({ numPartitions: 1 }),
+        });
+      }
+      const query = chunks
+        .vectorSearch([0, 0])
+        .where(
+          "document_id IN (SELECT document_id FROM team_documents WHERE team_id = 'Team 1')",
+        )
+        .limit(1);
+      expect(
+        (await query.toArray()).map((row) => row[documentIdColumn]),
+      ).toEqual(["BBB"]);
+      await teamDocuments.add([
+        { [teamIdColumn]: "Team 1", [documentIdColumn]: "AAA" },
+      ]);
+      expect(
+        (await query.toArray()).map((row) => row[documentIdColumn]),
+      ).toEqual(["AAA"]);
+    },
+  );
+
+  it("rejects a missing lookup table and explicit postfiltering", async () => {
+    const filter = "document_id IN (SELECT document_id FROM missing_table)";
+    await expect(
+      chunks.vectorSearch([0, 0]).where(filter).toArray(),
+    ).rejects.toThrow(/missing_table/);
+    await expect(
+      chunks.vectorSearch([0, 0]).postfilter().where(filter).toArray(),
+    ).rejects.toThrow("SQL subquery filters require prefiltering");
+  });
+});
 
 describe("Query outputSchema", () => {
   let tmpDir: tmp.DirResult;
@@ -78,6 +279,20 @@ describe("Query outputSchema", () => {
     expect(schema.fields[1].type.toString()).toBe("Float32");
   });
 
+  it.each([false, true])(
+    "reports a rejected vector when outputSchema is called later (with filters: %s)",
+    async (withFilters) => {
+      const failure = new Error("vector preparation failed");
+      const query = table.query().nearestTo(Promise.reject(failure));
+      if (withFilters) {
+        query.where("a > 1").limit(1);
+      }
+
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await expect(query.outputSchema()).rejects.toBe(failure);
+    },
+  );
+
   it("should return schema for FTS search", async () => {
     await table.createIndex("text", { config: Index.fts() });
 
@@ -107,6 +322,102 @@ describe("Query outputSchema", () => {
 
     // Should return all columns
     expect(schema.fields.length).toBe(3);
+  });
+});
+
+describe("vectorSearch with promised additional vectors", () => {
+  let tmpDir: tmp.DirResult;
+  let table: Table;
+
+  beforeEach(async () => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(tmpDir.name);
+    table = await db.createTable("vectors", [
+      { label: "first", vector: [1, 2] },
+      { label: "second", vector: [3, 4] },
+    ]);
+  });
+
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it("rejects with the original error when the promised vector fails", async () => {
+    const failure = new Error("additional vector rejected");
+    const query = table.vectorSearch([[1, 2], Promise.reject(failure)]);
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await expect(query.toArray()).rejects.toBe(failure);
+  });
+
+  it("returns results for both vectors when the promised vector resolves", async () => {
+    const results = await table
+      .vectorSearch([[1, 2], Promise.resolve([3, 4])])
+      .limit(1)
+      .toArray();
+
+    expect(results).toHaveLength(2);
+    expect(
+      results.map(({ query_index, label }) => [query_index, label]),
+    ).toEqual(
+      expect.arrayContaining([
+        [0, "first"],
+        [1, "second"],
+      ]),
+    );
+  });
+
+  it("handles a MultiVector starting with a promised vector", async () => {
+    const bothPromised = await table
+      .vectorSearch([Promise.resolve([1, 2]), Promise.resolve([3, 4])])
+      .limit(1)
+      .toArray();
+    expect(bothPromised).toHaveLength(2);
+    expect(
+      bothPromised.map(({ query_index, label }) => [query_index, label]),
+    ).toEqual(
+      expect.arrayContaining([
+        [0, "first"],
+        [1, "second"],
+      ]),
+    );
+
+    const firstPromised = await table
+      .vectorSearch([Promise.resolve(new Float32Array([1, 2])), [3, 4]])
+      .limit(1)
+      .toArray();
+    expect(firstPromised).toHaveLength(2);
+    expect(
+      firstPromised.map(({ query_index, label }) => [query_index, label]),
+    ).toEqual(
+      expect.arrayContaining([
+        [0, "first"],
+        [1, "second"],
+      ]),
+    );
+
+    const foreignPromise = vm.runInNewContext("Promise.resolve([1, 2])");
+    const foreignResults = await table
+      .vectorSearch([foreignPromise, [3, 4]])
+      .limit(1)
+      .toArray();
+    expect(foreignResults).toHaveLength(2);
+    expect(
+      foreignResults.map(({ query_index, label }) => [query_index, label]),
+    ).toEqual(
+      expect.arrayContaining([
+        [0, "first"],
+        [1, "second"],
+      ]),
+    );
+  });
+
+  it("rejects with the original error when the first promised vector fails", async () => {
+    const failure = new Error("first vector rejected");
+    const query = table.vectorSearch([Promise.reject(failure), [3, 4]]);
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await expect(query.toArray()).rejects.toBe(failure);
   });
 });
 
@@ -215,6 +526,13 @@ describe("Query empty results", () => {
       "searchable text",
     );
     expect(result.schema.metadata.get("source")).toBe("empty-query-regression");
+  });
+
+  it("restores the Embedded flat vector scan when fast search is disabled", async () => {
+    const query = table.vectorSearch([1, 2]).bypassVectorIndex().fastSearch();
+    expect(await query.toArray()).toEqual([]);
+    const rows = await query.fastSearch(false).toArray();
+    expect(rows.map((row) => row.id)).toEqual([1n]);
   });
 
   it("preserves the score column for full-text search with no matches", async () => {
@@ -635,5 +953,226 @@ describe("IVF search effort", () => {
     expect(() =>
       table.vectorSearch(vector).fullTextSearch("dog").searchEffort(effort),
     ).toThrow("search_effort must be finite and in [0, 1]");
+  });
+});
+
+describe("Query result metadata", () => {
+  let dir: tmp.DirResult;
+  let table: Table;
+
+  beforeEach(async () => {
+    dir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(dir.name);
+    table = await db.createTable("docs", [
+      { id: 1, text: "cat", vector: [0, 0] },
+      { id: 2, text: "cat dog", vector: [0, 1] },
+      { id: 3, text: "dog", vector: [1, 0] },
+    ]);
+  });
+
+  afterEach(() => dir.removeCallback());
+
+  it("keeps metadata pending until EOF and retains it after close", async () => {
+    const result = await table
+      .query()
+      .limit(1)
+      .toResult({ trackTotalHits: true });
+    expect((await result.batches.next()).value.numRows).toEqual(1);
+    expect(() => result.metadata()).toThrow(MetadataPendingError);
+    expect(await result.finish()).toEqual({
+      totalHits: { value: 3n, relation: "eq" },
+    });
+    await result.close();
+    expect(result.metadata().totalHits?.value).toEqual(3n);
+    expect(await (await table.query().toResult()).finish()).toEqual({});
+  });
+
+  it("preserves ranking with a capped count and cancels on break", async () => {
+    await table.createIndex("text", { config: Index.fts() });
+    const query = table.query().fullTextSearch("cat dog").limit(1);
+    const capped = await query.toResult({ trackTotalHits: 2n });
+    expect(await capped.finish()).toEqual({
+      totalHits: { value: 2n, relation: "gte" },
+    });
+    const early = await query.toResult({ trackTotalHits: true });
+    for await (const batch of early.batches) {
+      expect(batch.numRows).toEqual(1);
+      break;
+    }
+    expect(() => early.metadata()).toThrow(MetadataCancelledError);
+    await expect(
+      table.vectorSearch([0, 0]).toResult({ trackTotalHits: true }),
+    ).rejects.toThrow(UnsupportedMetadataError);
+  });
+
+  it("normalizes threshold boundaries and accepts the largest u64", async () => {
+    const query = table.query().limit(1);
+    for (const [cap, value, relation] of [
+      [2n, 2n, "gte"],
+      [3, 3n, "gte"],
+      [4n, 3n, "eq"],
+      [(1n << 64n) - 1n, 3n, "eq"],
+    ] as const) {
+      const result = await query.toResult({ trackTotalHits: cap });
+      expect((await result.finish()).totalHits).toEqual({ value, relation });
+    }
+  });
+
+  it.each([0n, -1, 0.5, Number.MAX_SAFE_INTEGER + 1, 1n << 64n])(
+    "rejects invalid cap %s",
+    async (cap) => {
+      await expect(
+        table.query().toResult({ trackTotalHits: cap }),
+      ).rejects.toThrow(RangeError);
+    },
+  );
+});
+
+describe("useScalarIndex", () => {
+  let tmpDir: tmp.DirResult;
+
+  beforeEach(() => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+  });
+
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it("scans instead of using a scalar index without changing results", async () => {
+    const db = await connect(tmpDir.name);
+    const table = await db.createTable(
+      "items",
+      Array.from({ length: 1000 }, (_, id) => ({ id, vector: [id, 1] })),
+    );
+    await table.createIndex("id", { config: Index.btree() });
+    const filter = "id >= 100 AND id < 150";
+    const usesScalarIndex = (plan: string) =>
+      plan.includes("ScalarIndexQuery") || plan.includes("MaterializeIndex");
+    const ids = (rows: Array<{ id: number }>) =>
+      rows.map((row) => row.id).sort((a, b) => a - b);
+
+    const indexed = table.query().where(filter);
+    const scanned = table.query().where(filter).useScalarIndex(false);
+    expect(usesScalarIndex(await indexed.explainPlan(true))).toBe(true);
+    expect(usesScalarIndex(await scanned.explainPlan(true))).toBe(false);
+    const expected = Array.from({ length: 50 }, (_, i) => 100 + i);
+    expect(ids(await indexed.toArray())).toEqual(expected);
+    expect(ids(await scanned.toArray())).toEqual(expected);
+
+    const vectorSearch = () =>
+      table.vectorSearch([120, 1]).where(filter).limit(5);
+    expect(usesScalarIndex(await vectorSearch().explainPlan(true))).toBe(true);
+    expect(
+      usesScalarIndex(
+        await vectorSearch().useScalarIndex(false).explainPlan(true),
+      ),
+    ).toBe(false);
+    expect(ids(await vectorSearch().useScalarIndex(false).toArray())).toEqual(
+      ids(await vectorSearch().toArray()),
+    );
+  });
+});
+
+describe("Query parseJson with wide schemas", () => {
+  const rowCount = 30;
+  const columnPairs = 20;
+  const json = (row: number, col: number) =>
+    JSON.stringify({ row, col, nested: { value: row * col } });
+  let table: Table;
+
+  beforeAll(async () => {
+    const db = await connect("memory://");
+    const fields: Field[] = [new Field("id", new Int32(), false)];
+    for (let col = 0; col < columnPairs; col++) {
+      fields.push(makeJsonField(`json_${col}`));
+      fields.push(new Field(`text_${col}`, new Utf8(), true));
+    }
+    fields.push(
+      new Field(
+        "nested",
+        new Struct([makeJsonField("payload"), new Field("label", new Utf8())]),
+        true,
+      ),
+    );
+    table = await db.createEmptyTable("wide_json", new Schema(fields));
+    await table.add(
+      Array.from({ length: rowCount }, (_, row) => {
+        const record: Record<string, unknown> = { id: row };
+        for (let col = 0; col < columnPairs; col++) {
+          // Every third JSON value and every fifth text value is null.
+          record[`json_${col}`] = (row + col) % 3 === 0 ? null : json(row, col);
+          record[`text_${col}`] = (row + col) % 5 === 0 ? null : json(row, col);
+        }
+        record.nested =
+          row % 4 === 0 ? null : { payload: json(row, 0), label: json(row, 1) };
+        return record;
+      }),
+    );
+  });
+
+  it("looks up each field once per result, not once per row value", async () => {
+    const originalFind = Array.prototype.find;
+    let fieldScans = 0;
+    const spy = jest
+      .spyOn(Array.prototype, "find")
+      .mockImplementation(function (this: unknown[], ...args: unknown[]) {
+        if (this[0] instanceof Field) {
+          fieldScans += 1;
+        }
+        return (originalFind as (...a: unknown[]) => unknown).apply(this, args);
+      } as typeof Array.prototype.find);
+    try {
+      const rows = await table.query().toArray({ parseJson: true });
+      expect(rows).toHaveLength(rowCount);
+    } finally {
+      spy.mockRestore();
+    }
+    // Rows times columns is 1,260 scans if each value looks its field up.
+    expect(fieldScans).toBeLessThan(rowCount);
+  });
+
+  it("parses JSON columns and leaves other values unchanged", async () => {
+    const raw = await table.query().toArray();
+    const rows = await table
+      .query()
+      .where("id >= 0")
+      .toArray({ parseJson: true });
+    const rawById = new Map(raw.map((row) => [row.id, row]));
+    expect(rows).toHaveLength(rowCount);
+    for (const row of rows) {
+      const source = rawById.get(row.id);
+      expect(Object.keys(row)).toEqual(Object.keys(source));
+      for (let col = 0; col < columnPairs; col++) {
+        const jsonValue = source[`json_${col}`];
+        expect(row[`json_${col}`]).toEqual(
+          jsonValue === null ? null : JSON.parse(jsonValue),
+        );
+        expect(row[`text_${col}`]).toBe(source[`text_${col}`]);
+      }
+      if (row.id % 4 === 0) {
+        expect(row.nested).toBeNull();
+      } else {
+        expect(row.nested.payload).toEqual(JSON.parse(json(row.id, 0)));
+        expect(row.nested.label).toBe(json(row.id, 1));
+      }
+    }
+  });
+
+  it("parses only the projected JSON columns", async () => {
+    const rows = await table
+      .query()
+      .select(["id", "json_3", "text_3", "json_17"])
+      .toArray({ parseJson: true });
+    expect(rows).toHaveLength(rowCount);
+    for (const row of rows) {
+      expect(Object.keys(row).sort()).toEqual(
+        ["id", "json_17", "json_3", "text_3"].sort(),
+      );
+      expect(row.json_3).toEqual(
+        (row.id + 3) % 3 === 0 ? null : JSON.parse(json(row.id, 3)),
+      );
+      expect(row.text_3).toBe((row.id + 3) % 5 === 0 ? null : json(row.id, 3));
+    }
   });
 });

@@ -4,31 +4,32 @@
 import concurrent.futures
 import io
 import os
-from typing import TYPE_CHECKING, List, Union
+from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 import urllib.parse as urlparse
+from urllib.request import url2pathname
 import warnings
 
 import numpy as np
 import pyarrow as pa
 from tqdm import tqdm
-from pydantic import PrivateAttr
+from pydantic import Field, PrivateAttr
 
 from ..util import attempt_import_or_raise
-from .base import EmbeddingFunction
+from .base import ImageEmbeddingFunction
 from .registry import register
-from .utils import IMAGES, url_retrieve
+from .utils import IMAGES
 
 if TYPE_CHECKING:
     import PIL
     import torch
 
 
-@register("siglip")
-class SigLipEmbeddings(EmbeddingFunction):
+@register("siglip", safe_to_restore=True)
+class SigLipEmbeddings(ImageEmbeddingFunction):
     # Deprecated: prefer CLIP embeddings via `open-clip`.
     model_name: str = "google/siglip-base-patch16-224"
     device: str = "cpu"
-    batch_size: int = 64
+    batch_size: int = Field(default=64, gt=0)
     normalize: bool = True
 
     _model = PrivateAttr()
@@ -52,6 +53,9 @@ class SigLipEmbeddings(EmbeddingFunction):
         self._model.to(self.device)
         self._model.eval()
         self._ndims = None
+
+    def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
+        return [] if self._uses_default("model_name") else [(self.model_name, None)]
 
     def ndims(self):
         if self._ndims is None:
@@ -97,7 +101,7 @@ class SigLipEmbeddings(EmbeddingFunction):
 
     def compute_source_embeddings(
         self, images: IMAGES, *args, **kwargs
-    ) -> List[np.ndarray]:
+    ) -> List[Optional[np.ndarray]]:
         images = self.sanitize_input(images)
         embeddings = []
 
@@ -107,13 +111,21 @@ class SigLipEmbeddings(EmbeddingFunction):
             embeddings.extend(self._parallel_get(batch))
         return embeddings
 
-    def _parallel_get(self, images: Union[List[str], List[bytes]]) -> List[np.ndarray]:
+    def _parallel_get(
+        self, images: Union[List[str], List[bytes]]
+    ) -> List[Optional[np.ndarray]]:
         with concurrent.futures.ThreadPoolExecutor() as executor:
+            # A null row has no embedding; don't try to load it as an image.
             futures = [
-                executor.submit(self.generate_image_embedding, image)
+                None
+                if image is None
+                else executor.submit(self.generate_image_embedding, image)
                 for image in images
             ]
-            return [f.result() for f in tqdm(futures, desc="SigLIP Embedding")]
+            return [
+                None if f is None else f.result()
+                for f in tqdm(futures, desc="SigLIP Embedding")
+            ]
 
     def generate_image_embedding(
         self, image: Union[str, bytes, "PIL.Image.Image"]
@@ -138,19 +150,31 @@ class SigLipEmbeddings(EmbeddingFunction):
         PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
         if isinstance(image, PIL_Image.Image):
             return image.convert("RGB") if image.mode != "RGB" else image
-        elif isinstance(image, bytes):
-            return PIL_Image.open(io.BytesIO(image)).convert("RGB")
+
+        source: Union[str, io.BytesIO]
+        if isinstance(image, bytes):
+            source = io.BytesIO(image)
         elif isinstance(image, str):
-            parsed = urlparse.urlparse(image)
-            if parsed.scheme == "file":
-                return PIL_Image.open(parsed.path).convert("RGB")
-            elif parsed.scheme == "":
-                path = image if os.name == "nt" else parsed.path
-                return PIL_Image.open(path).convert("RGB")
-            elif parsed.scheme.startswith("http"):
-                image_bytes = url_retrieve(image)
-                return PIL_Image.open(io.BytesIO(image_bytes)).convert("RGB")
+            # On Windows a drive prefix can look like a URI scheme.
+            if os.path.splitdrive(image)[0]:
+                source = image
             else:
-                raise NotImplementedError("Only local and http(s) urls are supported")
+                parsed = urlparse.urlparse(image)
+                if not parsed.scheme:
+                    source = image
+                elif parsed.scheme == "file":
+                    source = url2pathname(parsed.path)
+                elif parsed.scheme in ("http", "https"):
+                    source = io.BytesIO(self._fetch_image_url(image))
+                else:
+                    raise NotImplementedError(
+                        "Only filesystem paths and HTTP(S) URLs are supported"
+                    )
         else:
             raise ValueError(f"Unsupported image type: {type(image)}")
+
+        if isinstance(source, io.BytesIO):
+            with source, PIL_Image.open(source) as opened:
+                return opened.convert("RGB")
+        with PIL_Image.open(source) as opened:
+            return opened.convert("RGB")

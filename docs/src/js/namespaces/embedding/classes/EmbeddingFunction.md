@@ -28,6 +28,7 @@ class MyEmbeddingFunction extends EmbeddingFunction {
 ## Extended by
 
 - [`TextEmbeddingFunction`](TextEmbeddingFunction.md)
+- [`UntrustedEmbeddingFunction`](UntrustedEmbeddingFunction.md)
 
 ## Type Parameters
 
@@ -81,7 +82,7 @@ Creates a vector representation for the given values.
 
 #### Returns
 
-`Promise`&lt;`number`[][] \| `Float32Array`[] \| `Float64Array`[]&gt;
+`Promise`&lt;`number`[]&#91;&#93; \| `Float32Array`[] \| `Float64Array`[]&gt;
 
 ***
 
@@ -153,6 +154,10 @@ protected resolveVariables(config): Partial<M>
 ```
 
 Apply variables to the config.
+
+Secret variables, the default for
+`EmbeddingFunctionRegistry.setVar`, only resolve in the keys
+returned by [getSensitiveKeys](EmbeddingFunction.md#getsensitivekeys).
 
 #### Parameters
 

@@ -19,7 +19,7 @@ one-dimensional NumPy string array. Both inputs are sent to Ollama in one batch.
 | `host`                 | `str`                      | `http://localhost:11434` | The Ollama host to connect to.                                                                                                                 |
 | `options`              | `ollama.Options` or `dict` | `None`                   | Additional model parameters listed in the documentation for the Modelfile such as `temperature`. |
 | `keep_alive`           | `float` or `str`           | `"5m"`                   | Controls how long the model will stay loaded into memory following the request.                                                                |
-| `ollama_client_kwargs` | `dict`                     | `{}`                     | kwargs that can be past to the `ollama.Client`.                                                                                                |
+| `ollama_client_kwargs` | `dict`                     | `{}`                     | kwargs that can be passed to the `ollama.Client`. Credentials such as an `Authorization` header must be `$var:` references, not hardcoded values, because this setting is saved in the table metadata.                                                                                                |
 
 <CodeGroup>
   <CodeBlock filename="Python" language="Python" icon="python">

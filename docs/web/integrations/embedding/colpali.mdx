@@ -30,10 +30,26 @@ Supported parameters (to be passed in `create` method) are:
 | `model_name` | `str` | `"Metric-AI/ColQwen2.5-3b-multilingual-v1.0"` | The name of the model to use. |
 | `device` | `str` | `"auto"` | The device for inference. Can be `"auto"`, `"cpu"`, `"cuda"`, or `"mps"`. |
 | `dtype` | `str` | `"bfloat16"` | Data type for model weights (bfloat16, float16, float32, float64). |
-| `pooling_strategy` | `str` | `"hierarchical"` | Token pooling strategy: `"hierarchical"`, `"lambda"`, or `None`. |
+| `pooling_strategy` | `str` | `"hierarchical"` | Token pooling strategy for image embeddings: `"hierarchical"`, `"lambda"`, or `None`. Query embeddings are not pooled. |
 | `pool_factor` | `int` | `2` | Factor to reduce sequence length when pooling is enabled. |
 | `batch_size` | `int` | `2` | Batch size for processing inputs. |
 | `quantization_config` | `Optional[BitsAndBytesConfig]` | `None` | Quantization configuration for the model (requires bitsandbytes). |
+
+{/*
+Draft for the image download controls release (#5008). Move these rows into
+the parameter table above when the settings are released.
+
+| `allow_image_downloads` | `bool` | `True` | Set to `False` to disable image URL downloads. |
+| `image_download_timeout` | `float` | `10.0` | Positive, finite connect/read inactivity timeout, in seconds. |
+| `image_download_max_bytes` | `int` | `52428800` | Positive maximum response size in bytes (50 MiB). |
+
+Pass these options to `create(...)`. Image downloads accept only HTTP(S),
+including redirect destinations. The timeout bounds socket inactivity rather
+than total download duration. The byte limit applies to each response, rather
+than decoded image memory or an entire batch. Disabling URL downloads still
+allows local paths, image bytes, and PIL images. Applications must still validate
+untrusted image references, including hosts and redirect destinations.
+*/}
 
 This embedding function supports ingesting images as both bytes and URLs. You can query them using text.
 

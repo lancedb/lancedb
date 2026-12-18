@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { isDate, isMap, isRegExp, isSet } from "node:util/types";
 import { RefreshMaterializedViewResult } from "./native";
 import { Table } from "./table";
 
@@ -45,6 +46,23 @@ export function validateNonNegativeInteger(
   }
 }
 
+/**
+ * Validates a parameter that crosses N-API as a Rust `u32`: it must be an
+ * integer inside the representable range, otherwise the conversion would
+ * silently truncate or wrap it.
+ */
+export function validateU32Integer(
+  value: number | undefined,
+  name: string,
+): void {
+  if (
+    value !== undefined &&
+    !(Number.isSafeInteger(value) && value >= 0 && value <= 4294967295)
+  ) {
+    throw new Error(`${name} must be an integer between 0 and 4294967295`);
+  }
+}
+
 /** @internal Quote a column name as a Lance SQL identifier (backticks). */
 function quoteIdentifier(name: string): string {
   return "`" + name.replace(/`/g, "``") + "`";
@@ -80,6 +98,20 @@ export function definitionFromMetadata(
     throw new Error(`Table '${name}' is not a materialized view`);
   }
   return definitionFromJson(raw, name);
+}
+
+function isRefreshOptionsObject(
+  value: unknown,
+): value is Record<string, unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    !isDate(value) &&
+    !isMap(value) &&
+    !isSet(value) &&
+    !isRegExp(value)
+  );
 }
 
 /** @internal Parse the backend-independent definition returned by native code. */
@@ -197,11 +229,50 @@ export class MaterializedView {
   async refresh(options?: {
     full?: boolean;
     sourceVersion?: number;
+    totalCpuMillis?: number;
+    totalMemoryBytes?: number;
+    totalGpuCount?: number;
+    gpuClass?: string;
+    gpuCount?: number;
   }): Promise<RefreshMaterializedViewResult> {
-    validateNonNegativeInteger(options?.sourceVersion, "sourceVersion");
+    if (options !== undefined && !isRefreshOptionsObject(options)) {
+      throw new TypeError("refresh options must be an object");
+    }
+    const full = options?.full;
+    const sourceVersion = options?.sourceVersion;
+    const totalCpuMillis = options?.totalCpuMillis;
+    const totalMemoryBytes = options?.totalMemoryBytes;
+    const totalGpuCount = options?.totalGpuCount;
+    const gpuClass = options?.gpuClass;
+    const gpuCount = options?.gpuCount;
+
+    validateNonNegativeInteger(sourceVersion, "sourceVersion");
+    for (const [name, value] of [
+      ["totalCpuMillis", totalCpuMillis],
+      ["totalMemoryBytes", totalMemoryBytes],
+      ["totalGpuCount", totalGpuCount],
+      ["gpuCount", gpuCount],
+    ] as const) {
+      validateNonNegativeInteger(value, name);
+      if (value === 0 && name !== "totalGpuCount") {
+        throw new Error(`${name} must be positive`);
+      }
+      if (
+        (name === "gpuCount" || name === "totalGpuCount") &&
+        value !== undefined &&
+        value > 4294967295
+      ) {
+        throw new Error(`${name} exceeds 4294967295`);
+      }
+    }
     return await this.inner.refreshMaterializedView(
-      options?.sourceVersion,
-      options?.full,
+      sourceVersion,
+      full,
+      totalCpuMillis,
+      totalMemoryBytes,
+      totalGpuCount,
+      gpuClass,
+      gpuCount,
     );
   }
 }

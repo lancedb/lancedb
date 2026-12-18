@@ -128,6 +128,7 @@ pub(crate) struct HttpErrorSource {
     message: String,
     details: Option<HttpErrorDetails>,
     metadata: RemoteErrorMetadata,
+    namespace_error_code: Option<u64>,
 }
 
 #[cfg(feature = "remote")]
@@ -161,7 +162,12 @@ impl HttpErrorSource {
             message,
             details,
             metadata,
+            namespace_error_code: body.as_ref().and_then(|body| body.get("code")?.as_u64()),
         }
+    }
+
+    pub(crate) fn namespace_error_code(&self) -> Option<u64> {
+        self.namespace_error_code
     }
 }
 
@@ -344,6 +350,46 @@ fn server_build_suffix(_source: &(dyn std::error::Error + Send + Sync + 'static)
     String::new()
 }
 
+/// Actionable guidance attached to a [`Error::TableNotFound`].
+///
+/// The hint is kept in the error source chain so the missing-table
+/// classification and the original failure stay unchanged.
+#[derive(Debug)]
+pub(crate) struct TableNotFoundHint {
+    hint: String,
+    source: BoxError,
+}
+
+impl TableNotFoundHint {
+    pub(crate) fn new(hint: impl Into<String>, source: BoxError) -> Self {
+        Self {
+            hint: hint.into(),
+            source,
+        }
+    }
+}
+
+impl Display for TableNotFoundHint {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.hint)
+    }
+}
+
+impl std::error::Error for TableNotFoundHint {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+fn table_not_found_hint<'a>(
+    source: &'a (dyn std::error::Error + Send + Sync + 'static),
+) -> &'a str {
+    source
+        .downcast_ref::<TableNotFoundHint>()
+        .map(|hint| hint.hint.as_str())
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(crate)))]
 pub enum Error {
@@ -351,7 +397,11 @@ pub enum Error {
     InvalidTableName { name: String, reason: String },
     #[snafu(display("Invalid input, {message}"))]
     InvalidInput { message: String },
-    #[snafu(display("Table '{name}' was not found{}", server_build_suffix(source.as_ref())))]
+    #[snafu(display(
+        "Table '{name}' was not found{}{}",
+        server_build_suffix(source.as_ref()),
+        table_not_found_hint(source.as_ref())
+    ))]
     TableNotFound { name: String, source: BoxError },
     #[snafu(display(
         "Table '{name}' exists but could not be loaded (it may be corrupt or incomplete): {source}"
@@ -469,7 +519,7 @@ pub enum Error {
     ))]
     ResponseInterrupted {
         request_id: String,
-        /// Batches returned before the interruption.
+        /// Arrow batches decoded from the server before the interruption.
         batches: u64,
         /// Rows in those batches.
         rows: u64,
@@ -534,8 +584,27 @@ fn find_error<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a Er
         .find_map(|error| error.downcast_ref::<Error>())
 }
 
+fn find_lance_pagination_error<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a lance::dataset::scanner::PaginationError> {
+    std::iter::successors(Some(error), |error| error.source()).find_map(|error| {
+        if let Some(pagination) = error.downcast_ref::<lance::dataset::scanner::PaginationError>() {
+            return Some(pagination);
+        }
+        if let Some(lance::dataset::scanner::MetadataExecutionError::Pagination(pagination)) =
+            error.downcast_ref::<lance::dataset::scanner::MetadataExecutionError>()
+        {
+            return Some(pagination);
+        }
+        None
+    })
+}
+
 impl From<lance::Error> for Error {
     fn from(source: lance::Error) -> Self {
+        if let Some(pagination) = find_lance_pagination_error(&source) {
+            return Self::pagination(pagination.clone().into());
+        }
         if has_unsupported_local_filesystem_source(&source) {
             return Self::NotSupported {
                 message: "the filesystem does not support an operation required for safe Lance commits (such as atomic rename). Object-storage mounts such as Mountpoint for Amazon S3 are not supported; use the native object-store URI (for example, s3://bucket/path) instead".to_string(),
@@ -665,6 +734,22 @@ impl Error {
     /// Copy supported errors without flattening sources retained by a shared plan
     /// or schema cache.
     pub(crate) fn clone_shared(&self) -> Option<Self> {
+        if let Some(pagination) = self.pagination_error() {
+            return Some(Self::pagination(pagination.clone()));
+        }
+        if let Some(unsupported) = self.unsupported_metadata() {
+            return Some(Self::metadata_unsupported(unsupported.message.clone()));
+        }
+        if let Self::InvalidInput { message } = self {
+            return Some(Self::InvalidInput {
+                message: message.clone(),
+            });
+        }
+        if let Self::Timeout { message } = self {
+            return Some(Self::Timeout {
+                message: message.clone(),
+            });
+        }
         #[cfg(feature = "remote")]
         match self {
             Self::Http {
@@ -776,6 +861,16 @@ impl From<polars::prelude::PolarsError> for Error {
     fn from(source: polars::prelude::PolarsError) -> Self {
         Self::Other {
             message: "Error in Polars DataFrame integration.".to_string(),
+            source: Some(Box::new(source)),
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl From<serde_arrow::Error> for Error {
+    fn from(source: serde_arrow::Error) -> Self {
+        Self::Other {
+            message: format!("Error in serde Arrow integration: {source}"),
             source: Some(Box::new(source)),
         }
     }

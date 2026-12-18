@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import importlib
 import os
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -29,33 +30,50 @@ from ._lancedb import (
 )
 from ._lancedb import FunctionErrorFragment as FunctionErrorFragment
 from ._lancedb import FunctionErrorRecord as FunctionErrorRecord
-from ._lancedb import FunctionErrors as FunctionErrors
 from ._lancedb import GpuClass as GpuClass
 from ._lancedb import RTEWriteSpec
 from ._lancedb import tokenize as _tokenize
 from .common import URI, sanitize_uri
 from urllib.parse import urlparse
-from .db import AsyncConnection, DBConnection, LanceDBConnection
+from .db import (
+    AsyncConnection,
+    DBConnection,
+    LanceDBConnection,
+    _normalize_local_uri,
+)
 from .remote import ClientConfig
 from .remote.db import RemoteDBConnection
 from .expr import Expr, col, lit, func
-from .schema import blob, vector
+from .schema import BasePath, blob, blob_uri_array, vector
 from ._blob_reader import BlobReader as BlobReader
-from .job import AsyncJob, Job
+from .job import AsyncJob, Job, JobState
 from .sql import AsyncQuery as AsyncSqlQuery
 from .sql import Query as SqlQuery
 from .sql import QueryDescription
 from .functions import (
+    FunctionErrors as FunctionErrors,
+    AsyncFunctionErrors as AsyncFunctionErrors,
+    FunctionErrorGroup as FunctionErrorGroup,
+    FunctionProvenance as FunctionProvenance,
+    FunctionValueProvenance as FunctionValueProvenance,
     AssignmentMapping as AssignmentMapping,
     FunctionArtifactRequest as FunctionArtifactRequest,
     FunctionApplication as FunctionApplication,
     FunctionBinding as FunctionBinding,
     FunctionDefinition as FunctionDefinition,
+    FunctionDryRunEnvironment as FunctionDryRunEnvironment,
+    FunctionDryRunError as FunctionDryRunError,
+    FunctionDryRunResult as FunctionDryRunResult,
+    FunctionDryRunRowError as FunctionDryRunRowError,
+    FunctionEnvironment as FunctionEnvironment,
     FunctionRegistrationRequest as FunctionRegistrationRequest,
     FunctionRetryPolicy as FunctionRetryPolicy,
     FunctionVersion as FunctionVersion,
     HuggingFaceModel as HuggingFaceModel,
     PythonRuntimeSpec as PythonRuntimeSpec,
+    ResolvedEnvironment as ResolvedEnvironment,
+    ResolvedEnvironmentProvenance as ResolvedEnvironmentProvenance,
+    ResolvedPackage as ResolvedPackage,
     RefreshColumnResult as RefreshColumnResult,
     function as function,
     udf as udf,
@@ -70,16 +88,10 @@ from .materialized_view import (
 )
 from .view import ViewDescription as ViewDescription
 from .graph import PropertyGraph, PropertyGraphDescription
-from .table import AsyncTable, CompactionOptions, Table
+from .table import AsyncStagedWrite, AsyncTable, CompactionOptions, StagedWrite, Table
+from .query import ColumnOrdering as ColumnOrdering
 from .types import BaseTokenizerType
-from ._lancedb import Session
-from .namespace import (
-    connect_namespace,
-    connect_namespace_async,
-    LanceNamespaceDBConnection,
-    AsyncLanceNamespaceDBConnection,
-)
-
+from ._lancedb import ObjectStoreProvider, ObjectStoreRegistry, Session
 from .catalog import (
     AsyncCatalog,
     Catalog,
@@ -91,9 +103,32 @@ from .catalog import (
 if TYPE_CHECKING:
     from lance.blob import BlobType as BlobType
     from .functions import UdfDefinition as UdfDefinition
+    from .namespace import (
+        connect_namespace as connect_namespace,
+        connect_namespace_async as connect_namespace_async,
+        LanceNamespaceDBConnection as LanceNamespaceDBConnection,
+        AsyncLanceNamespaceDBConnection as AsyncLanceNamespaceDBConnection,
+    )
+
+
+_NAMESPACE_EXPORTS = {
+    "connect_namespace",
+    "connect_namespace_async",
+    "LanceNamespaceDBConnection",
+    "AsyncLanceNamespaceDBConnection",
+}
 
 
 def __getattr__(name: str):
+    if name in _NAMESPACE_EXPORTS:
+        from . import namespace
+
+        value = getattr(namespace, name)
+        globals()[name] = value
+        return value
+    if name == "namespace":
+        # Keep `lancedb.namespace` usable after a plain `import lancedb`.
+        return importlib.import_module(".namespace", __name__)
     if name == "BlobType":
         from .schema import BlobType
 
@@ -165,8 +200,10 @@ def connect(
     Parameters
     ----------
     uri: str or Path, optional
-        The uri of the database. When ``namespace_client_impl`` is provided you may
-        omit ``uri`` and connect through a namespace client instead.
+        The uri of the database. Explicit ``file:`` URIs are percent-decoded,
+        while percent sequences in plain filesystem paths stay literal. When
+        ``namespace_client_impl`` is provided you may omit ``uri`` and connect
+        through a namespace client instead.
     api_key: str, optional
         If presented, connect to LanceDB Enterprise or LanceDB Cloud (legacy).
         Otherwise, connect to a database on file system or cloud storage.
@@ -211,7 +248,9 @@ def connect(
         A session to use for this connection. Sessions allow you to configure
         cache sizes for index and metadata caches, which can significantly
         impact memory use and performance. They can also be re-used across
-        multiple connections to share the same cache state.
+        multiple connections to share the same cache state. A session's
+        [ObjectStoreRegistry][lancedb.ObjectStoreRegistry] can add object store
+        providers for other URI schemes.
     namespace_client_impl : str, optional
         When provided along with ``namespace_client_properties``, ``connect``
         returns a namespace-backed connection by delegating to
@@ -221,9 +260,11 @@ def connect(
         Configuration to pass to the namespace client implementation. Required
         when ``namespace_client_impl`` is set.
     namespace_client_pushdown_operations : list[str], optional
-        Only used when ``namespace_client_properties`` is provided. Forwards to
-        :func:`connect_namespace` to control which operations are executed on the
-        namespace service (e.g., ``["QueryTable", "CreateTable"]``).
+        Only used when ``namespace_client_properties`` is provided. Controls which
+        operations the namespace service executes. Insert and merge pushdown buffer
+        the entire input in client memory. See
+        [connect_namespace][lancedb.connect_namespace] for supported operations,
+        input sizing, and commit behavior.
 
     Examples
     --------
@@ -286,6 +327,8 @@ def connect(
             )
         if kwargs:
             raise ValueError(f"Unknown keyword arguments: {kwargs}")
+        from .namespace import connect_namespace
+
         return connect_namespace(
             namespace_client_impl,
             namespace_client_properties,
@@ -391,6 +434,10 @@ def tokenize(
     code flags (``split_identifiers``, ``split_on_numerics``, ``preserve_original``
     and ``index_operators``) behave as they do on :class:`lancedb.index.FTS`.
 
+    Supported Jieba and Lindera dictionaries are downloaded on first use and
+    reused offline. Set ``LANCE_LANGUAGE_MODEL_HOME`` to select a preinstalled
+    dictionary and disable downloads. See [FTS][lancedb.index.FTS].
+
     Examples
     --------
     Inspect the identifier and subwords produced by the code analyzer:
@@ -481,6 +528,8 @@ def deserialize_conn(
     storage_options = parsed.get("storage_options")
 
     if connection_type == "namespace":
+        from .namespace import connect_namespace
+
         props = dict(parsed.get("namespace_client_properties") or {})
         if for_worker:
             props = _apply_worker_overrides(props)
@@ -535,7 +584,8 @@ async def connect_async(
     Parameters
     ----------
     uri: str or Path
-        The uri of the database.
+        The uri of the database. Explicit ``file:`` URIs are percent-decoded,
+        while percent sequences in plain filesystem paths stay literal.
     api_key: str, optional
         If present, connect to LanceDB Enterprise or LanceDB Cloud (legacy).
         Otherwise, connect to a database on file system or cloud storage.
@@ -574,7 +624,9 @@ async def connect_async(
         A session to use for this connection. Sessions allow you to configure
         cache sizes for index and metadata caches, which can significantly
         impact memory use and performance. They can also be re-used across
-        multiple connections to share the same cache state.
+        multiple connections to share the same cache state. A session's
+        [ObjectStoreRegistry][lancedb.ObjectStoreRegistry] can add object store
+        providers for other URI schemes.
     manifest_enabled : bool, default False
         When true for LanceDB Embedded connections, use directory namespace
         manifests as the source of truth for table metadata. Existing
@@ -629,9 +681,10 @@ async def connect_async(
 
     _check_s3_bucket_with_dots(str(uri), storage_options)
 
+    normalized_uri, _ = _normalize_local_uri(uri)
     return AsyncConnection(
         await lancedb_connect(
-            sanitize_uri(uri),
+            sanitize_uri(normalized_uri),
             api_key,
             region,
             host_override,
@@ -643,7 +696,8 @@ async def connect_async(
             manifest_enabled,
             namespace_client_properties,
             oauth_config,
-        )
+        ),
+        session=session,
     )
 
 
@@ -668,12 +722,19 @@ __all__ = [
     "AsyncSqlQuery",
     "AsyncLanceNamespaceDBConnection",
     "AsyncTable",
+    "AsyncStagedWrite",
+    "StagedWrite",
     "CompactionOptions",
     "FtsToken",
     "FunctionColumnAutoRefreshStatus",
     "FunctionColumnLastRefreshJob",
     "FunctionColumnStatus",
     "FunctionColumnVersionStatus",
+    "FunctionErrors",
+    "AsyncFunctionErrors",
+    "FunctionErrorGroup",
+    "FunctionProvenance",
+    "FunctionValueProvenance",
     "col",
     "Expr",
     "func",
@@ -682,15 +743,20 @@ __all__ = [
     "sanitize_uri",
     "blob",
     "BlobType",
+    "BasePath",
+    "blob_uri_array",
     "vector",
     "DBConnection",
     "Job",
+    "JobState",
     "QueryDescription",
     "SqlQuery",
     "LanceDBConnection",
     "LanceNamespaceDBConnection",
     "RTEWriteSpec",
     "RemoteDBConnection",
+    "ObjectStoreProvider",
+    "ObjectStoreRegistry",
     "Session",
     "Table",
     "__version__",

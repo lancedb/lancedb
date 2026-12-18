@@ -26,6 +26,31 @@ will be used to determine the most useful kind of index to create.
 
 ***
 
+### existOk?
+
+```ts
+optional existOk: boolean;
+```
+
+Preserve an existing index with the requested or derived name.
+
+If an index with the same name already exists, `createIndex` succeeds
+without changing it, even when the new request has a different
+configuration. This takes precedence over `replace` and keeps the existing
+definition and build. A skipped creation does not rebuild the index or add
+a table version, so it is safe to call repeatedly.
+
+The name is [IndexOptions.name](IndexOptions.md#name) when set, and otherwise derived from
+the column, as in `${column}_idx`. An index on the same column under a
+different name is not matched.
+
+LanceDB Enterprise needs a server that supports this option. Without
+`existOk` the behavior is unchanged.
+
+The default is false
+
+***
+
 ### name?
 
 ```ts
@@ -35,6 +60,10 @@ optional name: string;
 Optional custom name for the index.
 
 If not provided, a default name will be generated based on the column name.
+Existing and generated names remain addressable through index operations,
+except that remote tables reject empty names, `.` and `..` to prevent URL
+path normalization. Existing `.` or `..` indices on managed tables require
+server-side cleanup, or a native connection with direct dataset access.
 
 ***
 
@@ -51,6 +80,8 @@ and the same name, then an error will be returned.  This is true even if
 that index is out of date.
 
 The default is true
+
+[IndexOptions.existOk](IndexOptions.md#existok) takes precedence over this option.
 
 ***
 

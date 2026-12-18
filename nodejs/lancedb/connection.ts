@@ -5,6 +5,7 @@ import {
   Data,
   SchemaLike,
   TableLike,
+  ensureNestedFieldsExist,
   fromTableToStreamBuffer,
   isArrowTable,
   makeArrowTable,
@@ -15,7 +16,9 @@ import {
   fromTableToBuffer,
   makeEmptyTable,
 } from "./arrow";
+import type { LanceReadParams, LanceWriteParams } from "./connection_params";
 import { EmbeddingFunctionConfig, getRegistry } from "./embedding/registry";
+import { bindErrorTranslator } from "./errors";
 import { Job } from "./job";
 import { Listing, ListingOptions, validateListingOptions } from "./listing";
 import {
@@ -37,7 +40,7 @@ export type {
   DescribeNamespaceResponse,
   DropNamespaceResponse,
 };
-import { sanitizeTable } from "./sanitize";
+import { sanitizeSchema, sanitizeTable } from "./sanitize";
 import { LocalTable, Table } from "./table";
 
 export interface CreateTableOptions {
@@ -91,8 +94,41 @@ export interface CreateTableOptions {
    */
   enableV2ManifestPaths?: boolean;
 
+  /**
+   * The schema of the new table.
+   *
+   * If the data is an Arrow table, its columns keep the types they have there,
+   * also if this schema declares others.  Build the Arrow columns with the types
+   * you want to store.  Arrays of records are converted to this schema: a
+   * field that no record sets is null, and a struct that a record leaves out
+   * gets null children.  Pass `null` for an optional struct whose children
+   * are not nullable.
+   */
   schema?: SchemaLike;
   embeddingFunction?: EmbeddingFunctionConfig;
+
+  /** Lance write parameters for the initial table creation write (Embedded only). */
+  writeParams?: LanceWriteParams;
+
+  /**
+   * Allow writing external blob URIs whose path falls outside the connection's
+   * registered `base_paths`. Defaults to `false`.
+   *
+   * Note: This stores a URI reference rather than copying blob bytes; the
+   * referenced object must remain accessible at that URI when reading later.
+   *
+   * @example
+   * ```ts
+   * const db = await lancedb.connect("/path/to/db");
+   * await db.createTable("docs", data, {
+   *   allowExternalBlobOutsideBases: true,
+   * });
+   * const tbl = await db.openTable("docs", undefined, {
+   *   allowExternalBlobOutsideBases: true,
+   * });
+   * ```
+   */
+  allowExternalBlobOutsideBases?: boolean;
 }
 
 export interface OpenTableOptions {
@@ -131,9 +167,30 @@ export interface OpenTableOptions {
    *
    * This cache applies to the entire opened table, across all indices.
    * Setting this value higher will increase performance on larger datasets
-   * at the expense of more RAM
+   * at the expense of more RAM. Setting this creates an independent
+   * table-scoped cache instead of sharing the connection's `Session`
+   * caches; omit it to retain aggregate cache budgeting across tables.
    */
   indexCacheSize?: number;
+  /**
+   * Explicit external storage prefix grants and independent storage options
+   * for shallow clones or multi-base tables.
+   *
+   * Unlike {@link OpenTableOptions.storageOptions}, each entry applies only
+   * to its matching base prefix and never inherits primary table credentials.
+   * Not supported for LanceDB Enterprise connections.
+   */
+  baseStoreParams?: Record<string, Record<string, string>>;
+  /**
+   * Allow reading unregistered external blob references (`base_id = 0`) and
+   * ungranted storage bases from trusted legacy tables.
+   *
+   * Prefer {@link OpenTableOptions.baseStoreParams} for tables with registered
+   * storage bases. Not supported for LanceDB Enterprise connections.
+   */
+  allowExternalBlobOutsideBases?: boolean;
+  /** Lance read parameters for opening the table (Embedded only). */
+  readParams?: LanceReadParams;
 }
 
 /**
@@ -286,6 +343,11 @@ export abstract class Connection {
       where?: string;
       limit?: number;
       withNoData?: boolean;
+      totalCpuMillis?: number;
+      totalMemoryBytes?: number;
+      totalGpuCount?: number;
+      gpuClass?: string;
+      gpuCount?: number;
     },
   ): Promise<MaterializedView>;
 
@@ -583,7 +645,7 @@ export abstract class Connection {
    * result, failure and event history, so there is no separate
    * connection-level call for any of them.
    */
-  abstract openJob(jobId: string): Promise<Job>;
+  abstract openJob<T = void>(jobId: string): Promise<Job<T>>;
 
   /**
    * Iterate lazily over server-side jobs across the database's tables.
@@ -626,7 +688,7 @@ export class LocalConnection extends Connection {
   /** @hidden */
   constructor(inner: LanceDbConnection) {
     super();
-    this.inner = inner;
+    this.inner = bindErrorTranslator(inner);
   }
 
   isOpen(): boolean {
@@ -674,9 +736,34 @@ export class LocalConnection extends Connection {
       where?: string;
       limit?: number;
       withNoData?: boolean;
+      totalCpuMillis?: number;
+      totalMemoryBytes?: number;
+      totalGpuCount?: number;
+      gpuClass?: string;
+      gpuCount?: number;
     },
   ): Promise<MaterializedView> {
     validateNonNegativeInteger(options?.limit, "limit");
+    for (const [name, value] of [
+      ["totalCpuMillis", options?.totalCpuMillis],
+      ["totalMemoryBytes", options?.totalMemoryBytes],
+      ["totalGpuCount", options?.totalGpuCount],
+      ["gpuCount", options?.gpuCount],
+    ] as const) {
+      validateNonNegativeInteger(value, name);
+      if (value === 0 && name !== "totalGpuCount") {
+        throw new Error(`${name} must be positive`);
+      }
+    }
+    if (
+      options?.totalGpuCount !== undefined &&
+      options.totalGpuCount > 4294967295
+    ) {
+      throw new Error("totalGpuCount exceeds 4294967295");
+    }
+    if (options?.gpuCount !== undefined && options.gpuCount > 4294967295) {
+      throw new Error("gpuCount exceeds 4294967295");
+    }
     const innerTable = await this.inner.createMaterializedView(
       name,
       source,
@@ -684,6 +771,11 @@ export class LocalConnection extends Connection {
       options?.where,
       options?.limit,
       options?.withNoData ?? false,
+      options?.totalCpuMillis,
+      options?.totalMemoryBytes,
+      options?.totalGpuCount,
+      options?.gpuClass,
+      options?.gpuCount,
     );
     return new MaterializedView(new LocalTable(innerTable));
   }
@@ -694,10 +786,8 @@ export class LocalConnection extends Connection {
   }
 
   listMaterializedViews(options: ListingOptions = {}): Listing<string> {
-    validateListingOptions(options);
-    return new Listing(
-      this.inner.listMaterializedViews(options.pageToken, options.pageLimit),
-    );
+    const { pageToken, pageLimit } = validateListingOptions(options);
+    return new Listing(this.inner.listMaterializedViews(pageToken, pageLimit));
   }
 
   async dropMaterializedView(
@@ -747,13 +837,9 @@ export class LocalConnection extends Connection {
     namespacePath?: string[],
     options: ListingOptions = {},
   ): Listing<string> {
-    validateListingOptions(options);
+    const { pageToken, pageLimit } = validateListingOptions(options);
     return new Listing(
-      this.inner.listViews(
-        namespacePath ?? [],
-        options.pageToken,
-        options.pageLimit,
-      ),
+      this.inner.listViews(namespacePath ?? [], pageToken, pageLimit),
     );
   }
 
@@ -761,13 +847,9 @@ export class LocalConnection extends Connection {
     namespacePath?: string[],
     options: ListingOptions = {},
   ): Listing<string> {
-    validateListingOptions(options);
+    const { pageToken, pageLimit } = validateListingOptions(options);
     return new Listing(
-      this.inner.listTables(
-        namespacePath ?? [],
-        options.pageToken,
-        options.pageLimit,
-      ),
+      this.inner.listTables(namespacePath ?? [], pageToken, pageLimit),
     );
   }
 
@@ -776,27 +858,29 @@ export class LocalConnection extends Connection {
     namespacePath?: string[],
     options?: Partial<OpenTableOptions>,
   ): Promise<Table> {
+    if (options?.version !== undefined && options.version !== null) {
+      validateNonNegativeInteger(options.version, "version");
+    }
+    // "main" is the default branch, so treat it as no branch. Pass branch and
+    // version into the native OpenTableBuilder so the selected snapshot is
+    // resolved on initial load without opening latest main first.
+    const branch =
+      options?.branch != null && options.branch !== "main"
+        ? options.branch
+        : undefined;
     const innerTable = await this.inner.openTable(
       name,
       namespacePath ?? [],
       cleanseStorageOptions(options?.storageOptions),
       options?.indexCacheSize,
+      cleanseBaseStoreParams(options?.baseStoreParams),
+      options?.allowExternalBlobOutsideBases,
+      branch,
+      options?.version,
+      options?.readParams,
     );
 
-    let table: Table = new LocalTable(innerTable);
-    // "main" is the default branch, so treat it as no branch. On a real branch,
-    // scope and pin in one step (yielding "version V of branch B"); otherwise
-    // pin the version, if any, against main.
-    const branch =
-      options?.branch != null && options.branch !== "main"
-        ? options.branch
-        : undefined;
-    if (branch != null) {
-      table = await (await table.branches()).checkout(branch, options?.version);
-    } else if (options?.version != null) {
-      await table.checkout(options.version);
-    }
-    return table;
+    return new LocalTable(innerTable);
   }
 
   async cloneTable(
@@ -809,13 +893,20 @@ export class LocalConnection extends Connection {
       isShallow?: boolean;
     },
   ): Promise<Table> {
+    const targetNamespacePath = options?.targetNamespacePath ?? [];
+    const sourceVersion = options?.sourceVersion;
+    if (sourceVersion !== undefined && sourceVersion !== null) {
+      validateNonNegativeInteger(sourceVersion, "sourceVersion");
+    }
+    const sourceTag = options?.sourceTag ?? null;
+    const isShallow = options?.isShallow ?? true;
     const innerTable = await this.inner.cloneTable(
       targetTableName,
       sourceUri,
-      options?.targetNamespacePath ?? [],
-      options?.sourceVersion ?? null,
-      options?.sourceTag ?? null,
-      options?.isShallow ?? true,
+      targetNamespacePath,
+      sourceVersion ?? null,
+      sourceTag,
+      isShallow,
     );
 
     return new LocalTable(innerTable);
@@ -899,6 +990,8 @@ export class LocalConnection extends Connection {
       mode,
       namespacePath ?? [],
       storageOptions,
+      options?.writeParams,
+      options?.allowExternalBlobOutsideBases,
     );
 
     return new LocalTable(innerTable);
@@ -924,6 +1017,12 @@ export class LocalConnection extends Connection {
       createOptions = namespacePathOrOptions ?? options;
     }
 
+    if (createOptions?.allowExternalBlobOutsideBases) {
+      throw new Error(
+        "allowExternalBlobOutsideBases is only supported when creating a table with data",
+      );
+    }
+
     let mode: string = createOptions?.mode ?? "create";
     const existOk = createOptions?.existOk ?? false;
 
@@ -946,6 +1045,7 @@ export class LocalConnection extends Connection {
       mode,
       namespacePath ?? [],
       storageOptions,
+      createOptions?.writeParams,
     );
     return new LocalTable(innerTable);
   }
@@ -972,13 +1072,9 @@ export class LocalConnection extends Connection {
     namespacePath?: string[],
     options: ListingOptions = {},
   ): Listing<string> {
-    validateListingOptions(options);
+    const { pageToken, pageLimit } = validateListingOptions(options);
     return new Listing(
-      this.inner.listNamespaces(
-        namespacePath ?? [],
-        options.pageToken,
-        options.pageLimit,
-      ),
+      this.inner.listNamespaces(namespacePath ?? [], pageToken, pageLimit),
     );
   }
 
@@ -1017,15 +1113,13 @@ export class LocalConnection extends Connection {
     );
   }
 
-  async openJob(jobId: string): Promise<Job> {
-    return new Job(await this.inner.openJob(jobId));
+  async openJob<T = void>(jobId: string): Promise<Job<T>> {
+    return new Job<T>(await this.inner.openJob(jobId));
   }
 
   listJobs(options: ListingOptions = {}): Listing<JobInfo> {
-    validateListingOptions(options);
-    return new Listing(
-      this.inner.listJobs(options.pageToken, options.pageLimit),
-    );
+    const { pageToken, pageLimit } = validateListingOptions(options);
+    return new Listing(this.inner.listJobs(pageToken, pageLimit));
   }
 
   async cancelJob(jobId: string): Promise<boolean> {
@@ -1067,6 +1161,21 @@ export function cleanseStorageOptions(
   return result;
 }
 
+function cleanseBaseStoreParams(
+  baseStoreParams?: Record<string, Record<string, string>>,
+): Record<string, Record<string, string>> | undefined {
+  if (baseStoreParams === undefined) {
+    return undefined;
+  }
+  const result: Record<string, Record<string, string>> = {};
+  for (const [prefix, options] of Object.entries(baseStoreParams)) {
+    if (options !== undefined) {
+      result[prefix] = cleanseStorageOptions(options) ?? {};
+    }
+  }
+  return result;
+}
+
 /**
  * Convert a string to snake case. It might already be snake case, in which case it is
  * returned unchanged.
@@ -1100,28 +1209,37 @@ async function parseTableData(
     mode = "exist_ok";
   }
 
+  const schema = options?.schema ? sanitizeSchema(options.schema) : undefined;
   let table: ArrowTable;
   if (isArrowTable(data)) {
     table = sanitizeTable(data);
+    if (schema?.metadata?.has("embedding_functions")) {
+      const names = new Set(schema.fields.map((field) => field.name));
+      const unknown = table.schema.fields.find(({ name }) => !names.has(name));
+      if (unknown !== undefined) {
+        throw new Error(`Found field not in schema: ${unknown.name}`);
+      }
+    }
   } else {
-    const records = await resolveBlobInputs(
-      data as Record<string, unknown>[],
-      options?.schema,
-    );
+    let records = data as Record<string, unknown>[];
+    if (schema !== undefined) {
+      records = ensureNestedFieldsExist(records, schema);
+    }
+    records = await resolveBlobInputs(records, schema);
     table = makeArrowTable(records, options);
   }
   if (streaming) {
     const buf = await fromTableToStreamBuffer(
       table,
       options?.embeddingFunction,
-      options?.schema,
+      schema,
     );
     return { buf, mode };
   } else {
     const buf = await fromTableToBuffer(
       table,
       options?.embeddingFunction,
-      options?.schema,
+      schema,
     );
     return { buf, mode };
   }

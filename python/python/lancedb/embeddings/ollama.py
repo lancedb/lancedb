@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 DEFAULT_OLLAMA_HOST = "http://localhost:11434"
 
 
-@register("ollama")
+@register("ollama", safe_to_restore=True)
 class OllamaEmbeddings(TextEmbeddingFunction):
     """
     An embedding function that uses Ollama
@@ -56,7 +56,10 @@ class OllamaEmbeddings(TextEmbeddingFunction):
             options=self.options,
             keep_alive=self.keep_alive,
         )
-        return response.embeddings
+        vectors = getattr(response, "embeddings", None)
+        if not isinstance(vectors, list):
+            raise ValueError("Ollama returned an invalid embeddings payload")
+        return vectors
 
     def generate_embeddings(
         self, texts: Union[List[str], np.ndarray]
@@ -72,8 +75,27 @@ class OllamaEmbeddings(TextEmbeddingFunction):
         # TODO retry, rate limit, token limit
         if isinstance(texts, np.ndarray):
             texts = texts.tolist()
-        embeddings = self._compute_embedding(texts)
-        return list(embeddings)
+        # Ollama rejects None, so null and empty texts get no embedding
+        valid_indices = [
+            idx
+            for idx, text in enumerate(texts)
+            if not (text is None or (isinstance(text, (str, bytes)) and not text))
+        ]
+        embeddings: list[Union[np.array, None]] = [None] * len(texts)
+        if valid_indices:
+            computed = self._compute_embedding([texts[idx] for idx in valid_indices])
+            if len(computed) != len(valid_indices):
+                raise ValueError(
+                    f"Ollama returned {len(computed)} embeddings for "
+                    f"{len(valid_indices)} texts"
+                )
+            for idx, embedding in zip(valid_indices, computed):
+                if not isinstance(embedding, list) or not embedding:
+                    raise ValueError(
+                        f"Ollama returned an empty or invalid embedding at index {idx}"
+                    )
+                embeddings[idx] = embedding
+        return embeddings
 
     def __getstate__(self) -> dict[str, Any]:
         state = super().__getstate__()
@@ -89,4 +111,4 @@ class OllamaEmbeddings(TextEmbeddingFunction):
     def _ollama_client(self) -> "ollama.Client":
         ollama = attempt_import_or_raise("ollama")
         # ToDo explore ollama.AsyncClient
-        return ollama.Client(host=self.host, **self.ollama_client_kwargs)
+        return ollama.Client(host=self.host, **(self.ollama_client_kwargs or {}))

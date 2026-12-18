@@ -42,8 +42,11 @@ WHERE json_extract(data, '$.user.profile.name') = '"Alice"'
 ```
 </CodeGroup>
 
-**`json_get`, its typed variants, and `json_extract` are index-accelerated** by a
-JSON scalar index on the column. The rest evaluate per row.
+A JSON scalar index on the key `status`, trained on integers, can serve
+`json_get_int(data, 'status') = 200`. The key and accessor type must match the
+index. A comparison on `json_extract` uses the serialized text. For example,
+`'10'` sorts before `'2'`, even when both values are JSON numbers. Use
+[`EXPLAIN`](/sql/dql/explain) to check whether your filter uses a scalar index.
 
 ## What to read next {#next}
 
@@ -52,6 +55,6 @@ JSON scalar index on the column. The rest evaluate per row.
     How a JSON column is stored, and reading it as a typed value.
   </Card>
   <Card title="CREATE INDEX" icon="bolt" href="/sql/ddl/index">
-    Build the scalar index that accelerates `json_get` and `json_extract`.
+    Create a scalar index for filters.
   </Card>
 </CardGroup>

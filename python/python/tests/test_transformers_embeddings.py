@@ -1,0 +1,198 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright The LanceDB Authors
+
+from contextlib import contextmanager
+from types import SimpleNamespace
+
+import lancedb
+import numpy as np
+import pyarrow as pa
+import pytest
+from lancedb.embeddings import EmbeddingFunctionConfig
+from lancedb.embeddings import transformers as transformers_module
+from lancedb.embeddings.registry import get_registry
+
+NDIMS = 4
+
+
+class _FakeEncoding(dict):
+    def to(self, device):
+        return self
+
+
+class _FakeTokenizer:
+    def __call__(self, text, **kwargs):
+        if text is None:
+            raise ValueError("You need to specify either `text` or `text_target`.")
+        return _FakeEncoding(length=len(text))
+
+
+class _FakeTensor:
+    def __init__(self, array):
+        self.array = np.asarray(array, dtype=float)
+
+    def mean(self, dim):
+        return _FakeTensor(self.array.mean(axis=dim))
+
+    def squeeze(self, dim=None):
+        return _FakeTensor(self.array.squeeze(axis=dim))
+
+    def tolist(self):
+        return self.array.tolist()
+
+
+class _FakeTorch:
+    def __init__(self):
+        self.no_grad_active = False
+        self.no_grad_entries = 0
+
+    @contextmanager
+    def no_grad(self):
+        self.no_grad_entries += 1
+        self.no_grad_active = True
+        try:
+            yield
+        finally:
+            self.no_grad_active = False
+
+
+class _FakeModel:
+    config = SimpleNamespace(hidden_size=NDIMS)
+
+    def __init__(self, torch):
+        self.torch = torch
+        self.training = True
+
+    def to(self, device):
+        return self
+
+    def eval(self):
+        self.training = False
+
+    def __call__(self, length):
+        assert self.torch.no_grad_active
+        hidden = np.full((1, 2, self.config.hidden_size), float(length))
+        return SimpleNamespace(last_hidden_state=_FakeTensor(hidden))
+
+
+@pytest.fixture
+def fake_transformers(monkeypatch):
+    torch = _FakeTorch()
+    models = []
+    tokenizer_calls = []
+    model_calls = []
+
+    def load_tokenizer(*args, **kwargs):
+        tokenizer_calls.append((args, kwargs))
+        return _FakeTokenizer()
+
+    def load_model(*args, **kwargs):
+        model_calls.append((args, kwargs))
+        model = _FakeModel(torch)
+        models.append(model)
+        return model
+
+    fake = SimpleNamespace(
+        AutoTokenizer=SimpleNamespace(from_pretrained=load_tokenizer),
+        AutoModel=SimpleNamespace(from_pretrained=load_model),
+    )
+    modules = {"transformers": fake, "torch": torch}
+    imported_modules = []
+
+    def import_module(name):
+        imported_modules.append(name)
+        return modules[name]
+
+    monkeypatch.setattr(transformers_module, "attempt_import_or_raise", import_module)
+    return SimpleNamespace(
+        imported_modules=imported_modules,
+        models=models,
+        torch=torch,
+        tokenizer_calls=tokenizer_calls,
+        model_calls=model_calls,
+    )
+
+
+@pytest.mark.parametrize("alias", ["huggingface", "colbert"])
+@pytest.mark.parametrize(
+    "texts",
+    [
+        ["hello", None, "world!"],
+        pa.array(["hello", None, "world!"], type=pa.string()),
+        pa.chunked_array([["hello"], [None, "world!"]], type=pa.string()),
+    ],
+)
+def test_transformers_source_embeddings_skip_null_rows(fake_transformers, alias, texts):
+    func = get_registry().get(alias).create(name="fake-model")
+    assert fake_transformers.models[0].training is False
+
+    embeddings = func.compute_source_embeddings(texts)
+
+    assert embeddings == [[5.0] * NDIMS, None, [6.0] * NDIMS]
+
+
+def test_transformers_source_embeddings_all_null(fake_transformers):
+    func = get_registry().get("huggingface").create(name="fake-model")
+
+    assert func.compute_source_embeddings([None, None]) == [None, None]
+    assert fake_transformers.imported_modules == ["transformers"]
+    assert fake_transformers.torch.no_grad_entries == 0
+
+
+def test_colbert_deprecated_alias_preserves_pooled_vectors(fake_transformers):
+    with pytest.warns(DeprecationWarning, match="mean-pooled.*pylate"):
+        legacy = get_registry().get("colbert").create()
+    generic = get_registry().get("huggingface").create()
+
+    assert legacy.ndims() == generic.ndims() == NDIMS
+    for compute in ["compute_source_embeddings", "compute_query_embeddings"]:
+        assert getattr(legacy, compute)("hello") == getattr(generic, compute)("hello")
+        assert getattr(legacy, compute)("hello") == [[5.0] * NDIMS]
+
+
+def test_transformers_add_with_null_text(tmp_path, fake_transformers):
+    func = get_registry().get("huggingface").create(name="fake-model", max_retries=0)
+    schema = pa.schema(
+        [
+            pa.field("text", pa.string()),
+            pa.field("vector", pa.list_(pa.float32(), NDIMS)),
+        ]
+    )
+    config = EmbeddingFunctionConfig(
+        source_column="text", vector_column="vector", function=func
+    )
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("docs", schema=schema, embedding_functions=[config])
+
+    table.add(
+        [{"text": "hello"}, {"text": None}, {"text": "world!"}],
+        on_bad_vectors="null",
+    )
+
+    vectors = table.to_arrow().sort_by("text")["vector"].to_pylist()
+    assert table.count_rows() == 3
+    assert vectors == [[5.0] * NDIMS, [6.0] * NDIMS, None]
+
+
+def test_transformers_preserves_one_dimension(fake_transformers, monkeypatch):
+    monkeypatch.setattr(_FakeModel, "config", SimpleNamespace(hidden_size=1))
+    func = get_registry().get("huggingface").create()
+    assert func.compute_source_embeddings(["dog", None]) == [[3.0], None]
+    assert func.compute_query_embeddings("dog") == [[3.0]]
+
+
+@pytest.mark.parametrize("trust_remote_code", [False, True])
+def test_transformers_passes_trust_remote_code_to_tokenizer_and_model(
+    fake_transformers, trust_remote_code
+):
+    get_registry().get("huggingface").create(
+        name="custom/model",
+        revision="abc123",
+        trust_remote_code=trust_remote_code,
+    )
+    expected_kwargs = {
+        "trust_remote_code": trust_remote_code,
+        "revision": "abc123",
+    }
+    assert fake_transformers.tokenizer_calls == [(("custom/model",), expected_kwargs)]
+    assert fake_transformers.model_calls == [(("custom/model",), expected_kwargs)]

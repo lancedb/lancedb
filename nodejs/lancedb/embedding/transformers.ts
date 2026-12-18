@@ -2,8 +2,14 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import { Float, Float32 } from "../arrow";
-import { EmbeddingFunction } from "./embedding_function";
+import {
+  EmbeddingFunction,
+  type FunctionOptions,
+  embedNonNullTexts,
+} from "./embedding_function";
 import { registerBuiltIn } from "./registry";
+
+const DEFAULT_MODEL = "Xenova/all-MiniLM-L6-v2";
 
 export type XenovaTransformerOptions = {
   /** The wasm compatible model to use */
@@ -21,7 +27,12 @@ export type XenovaTransformerOptions = {
    * you may need to manually specify this if using a model that doesn't have a 'hidden_size' in the config.
    * */
   ndims?: number;
-  /** Options for the tokenizer */
+  /**
+   * Options for the tokenizer
+   *
+   * Texts longer than the tokenizer's maximum length are truncated unless
+   * `truncation` is set to `false`.
+   */
   tokenizerOptions?: {
     textPair?: string | string[];
     padding?: boolean | "max_length";
@@ -37,23 +48,36 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
 > {
   #model?: import("@huggingface/transformers").PreTrainedModel;
   #tokenizer?: import("@huggingface/transformers").PreTrainedTokenizer;
+  #meanPooling?: typeof import("@huggingface/transformers").mean_pooling;
   #modelName: XenovaTransformerOptions["model"];
   #tokenizerName: string;
   #initialized = false;
   #tokenizerOptions: XenovaTransformerOptions["tokenizerOptions"];
   #ndims?: number;
 
+  /**
+   * The model and tokenizer repositories these options download, other than
+   * the default model. See `EmbeddingFunctionConstructor.loadedModels`.
+   */
+  static loadedModels(options: FunctionOptions): [string, undefined][] {
+    const model = options.model ?? DEFAULT_MODEL;
+    const names = new Set([model, options.tokenizer ?? model]);
+    names.delete(DEFAULT_MODEL);
+    return [...names].map((name) => [String(name), undefined]);
+  }
+
   constructor(
     optionsRaw: Partial<XenovaTransformerOptions> = {
-      model: "Xenova/all-MiniLM-L6-v2",
+      model: DEFAULT_MODEL,
     },
   ) {
     super();
     const options = this.resolveVariables(optionsRaw);
 
-    const modelName = options?.model ?? "Xenova/all-MiniLM-L6-v2";
+    const modelName = options?.model ?? DEFAULT_MODEL;
     this.#tokenizerOptions = {
       padding: true,
+      truncation: true,
       ...options.tokenizerOptions,
     };
 
@@ -63,7 +87,7 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
   }
 
   async init() {
-    let transformers;
+    let transformers: typeof import("@huggingface/transformers");
     try {
       // SAFETY:
       // since typescript transpiles `import` to `require`, we need to do this in an unsafe way
@@ -95,20 +119,36 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
         `error loading tokenizer ${this.#tokenizerName}. Make sure you are using a wasm compatible model:\nReason: ${e}`,
       );
     }
+    this.#meanPooling = transformers.mean_pooling;
     this.#initialized = true;
   }
 
   ndims(): number {
-    if (this.#ndims) {
+    if (this.#ndims !== undefined) {
+      if (!Number.isInteger(this.#ndims) || this.#ndims <= 0) {
+        throw new Error(
+          `Transformers embedding dimensions must be a positive integer, got ${this.#ndims}`,
+        );
+      }
       return this.#ndims;
     } else {
-      const config = this.#model!.config;
+      if (!this.#initialized || !this.#model) {
+        throw new Error(
+          "something went wrong: embedding function not initialized. Please call init()",
+        );
+      }
+      const config = this.#model.config;
 
       // biome-ignore lint/style/useNamingConvention: we don't control this name.
       const ndims = (config as unknown as { hidden_size: number }).hidden_size;
-      if (!ndims) {
+      if (ndims === undefined || ndims === null) {
         throw new Error(
           "hidden_size not found in model config, you may need to manually specify the embedding dimensions. ",
+        );
+      }
+      if (!Number.isInteger(ndims) || ndims <= 0) {
+        throw new Error(
+          `Transformers embedding dimensions must be a positive integer, got ${ndims}`,
         );
       }
       return ndims;
@@ -129,20 +169,63 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
         ),
       );
     }
+    return embedNonNullTexts(data, (texts) => this.#embed(texts));
+  }
+
+  async #embed(data: string[]): Promise<number[][]> {
+    const stride = this.ndims();
     const tokenizer = this.#tokenizer!;
     const model = this.#model!;
 
     const inputs = await tokenizer(data, this.#tokenizerOptions);
-    let tokens = await model.forward(inputs);
-    tokens = tokens[Object.keys(tokens)[0]];
+    const attentionMask = inputs.attention_mask;
+    const [batchSize, tokenCount] = attentionMask.dims;
+    for (let index = 0; index < batchSize; index++) {
+      const offset = index * tokenCount;
+      if (
+        !attentionMask.data.slice(offset, offset + tokenCount).some(Boolean)
+      ) {
+        throw new Error(
+          `Transformers embedding input at index ${index} has no valid tokens`,
+        );
+      }
+    }
 
-    const [nItems, nTokens] = tokens.dims;
-
-    tokens = tensorDiv(tokens.sum(1), nTokens);
+    const outputs = await model.forward(inputs);
+    const tokens = outputs[Object.keys(outputs)[0]];
+    const pooled = this.#meanPooling!(tokens, attentionMask);
 
     // TODO: support other data types
-    const tokenData = tokens.data;
-    const stride = this.ndims();
+    const tokenData = pooled.data;
+
+    const pooledDims = pooled.dims;
+    let nItems = batchSize;
+    if (pooledDims !== undefined) {
+      if (!Array.isArray(pooledDims) || pooledDims.length !== 2) {
+        throw new Error(
+          `Transformers pooled tensor shape mismatch: expected [${batchSize}, ${stride}], got ${JSON.stringify(pooledDims)}`,
+        );
+      }
+      const [pooledBatch, actualWidth] = pooledDims;
+      if (pooledBatch !== batchSize) {
+        throw new Error(
+          `Transformers embedding batch size mismatch: expected ${batchSize}, got ${pooledBatch}`,
+        );
+      }
+      if (actualWidth !== stride) {
+        throw new Error(
+          `Transformers embedding dimension mismatch: expected ${stride}, got ${actualWidth}`,
+        );
+      }
+      nItems = pooledBatch;
+    }
+
+    const expectedLength = nItems * stride;
+    if (tokenData.length !== expectedLength) {
+      throw new Error(
+        `Transformers embedding data length mismatch: expected ${expectedLength} (${nItems} x ${stride}), got ${tokenData.length}`,
+      );
+    }
 
     const embeddings = [];
     for (let i = 0; i < nItems; i++) {
@@ -155,18 +238,11 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
   }
 
   async computeQueryEmbeddings(data: string): Promise<number[]> {
+    if (typeof data !== "string") {
+      throw new Error("Data must be a string");
+    }
     return (await this.computeSourceEmbeddings([data]))[0];
   }
 }
 
 registerBuiltIn("huggingface", TransformersEmbeddingFunction);
-
-const tensorDiv = (
-  src: import("@huggingface/transformers").Tensor,
-  divBy: number,
-) => {
-  for (let i = 0; i < src.data.length; ++i) {
-    src.data[i] /= divBy;
-  }
-  return src;
-};
