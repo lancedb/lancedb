@@ -46,7 +46,8 @@ pub struct AddResult {
 #[derive(Debug, Default, Clone, Copy)]
 pub enum NaNVectorBehavior {
     /// Reject any vectors containing NaN values or null elements (the default).
-    /// Whole null vectors are allowed.
+    /// Whole null vectors are allowed. A multivector row (a list of vectors) is
+    /// rejected if any of its vectors is null or has a NaN or null element.
     #[default]
     Error,
     /// Allow NaN values and null elements to be added, but they will not be indexed
@@ -132,7 +133,9 @@ impl AddDataBuilder {
     ///
     /// By default, any vectors containing NaN values or null elements will be
     /// rejected with an error, since these vectors cannot be indexed for search.
-    /// Whole null vectors are allowed. Setting this to `Keep` will allow NaN values
+    /// Whole null vectors are allowed. In a multivector column, a row is rejected
+    /// if any of its vectors is null or has a NaN or null element; null and empty
+    /// rows are allowed. Setting this to `Keep` will allow NaN values
     /// and null elements to be added to the table, but these vectors will not be
     /// indexed and will not be searchable.
     pub fn on_nan_vectors(mut self, behavior: NaNVectorBehavior) -> Self {

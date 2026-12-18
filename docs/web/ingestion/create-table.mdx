@@ -155,6 +155,9 @@ vectors with incorrect sizes, NaNs, or null components, including pandas NaNs co
 nulls. Use `"drop"` to remove affected rows, or `"null"` to replace affected vectors with nulls.
 Use `"fill"` to replace NaN or null components with `fill_value` while preserving valid components.
 This also pads short vectors with `fill_value` and truncates long vectors to the expected dimension.
+For a multivector column (a list of vectors per row), a row is bad if any of its vectors is null or
+bad. `"drop"` and `"null"` act on the whole row, and `"fill"` repairs each vector in the row. Null
+and empty multivector rows are kept.
 
 Python's `on_bad_vectors` policies allow positive and negative infinity. Cosine search can omit rows
 whose vectors contain infinity, and vector search rejects query vectors with infinite components.

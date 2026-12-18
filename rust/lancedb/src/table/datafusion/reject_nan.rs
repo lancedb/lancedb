@@ -6,8 +6,12 @@
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
+use arrow_array::cast::AsArray;
 use arrow_array::types::{Float16Type, Float32Type, Float64Type};
-use arrow_array::{Array, ArrowPrimitiveType, FixedSizeListArray, PrimitiveArray};
+use arrow_array::{
+    Array, ArrowPrimitiveType, FixedSizeListArray, GenericListArray, OffsetSizeTrait,
+    PrimitiveArray,
+};
 use arrow_buffer::NullBuffer;
 use arrow_buffer::bit_chunk_iterator::BitChunks;
 use arrow_schema::{DataType, Field, FieldRef};
@@ -23,9 +27,9 @@ use crate::{Error, Result};
 static REJECT_NAN_UDF: LazyLock<Arc<datafusion_expr::ScalarUDF>> =
     LazyLock::new(|| Arc::new(datafusion_expr::ScalarUDF::from(RejectNanUdf::new())));
 
-/// Returns true if the field is a vector column: FixedSizeList<Float16/32/64>.
-fn is_vector_field(field: &Field) -> bool {
-    if let DataType::FixedSizeList(child, _) = field.data_type() {
+/// Returns true if the type is FixedSizeList<Float16/32/64>.
+fn is_float_vector_type(data_type: &DataType) -> bool {
+    if let DataType::FixedSizeList(child, _) = data_type {
         matches!(
             child.data_type(),
             DataType::Float16 | DataType::Float32 | DataType::Float64
@@ -35,12 +39,26 @@ fn is_vector_field(field: &Field) -> bool {
     }
 }
 
+/// Returns true if the field is a vector column, FixedSizeList<Float16/32/64>,
+/// or a multivector column, a List or LargeList of such vectors.
+fn is_vector_field(field: &Field) -> bool {
+    match field.data_type() {
+        DataType::List(child) | DataType::LargeList(child) => {
+            is_float_vector_type(child.data_type())
+        }
+        data_type => is_float_vector_type(data_type),
+    }
+}
+
 /// Wraps the input plan with a projection that checks vector columns for NaN or
 /// null elements.
 ///
 /// Non-vector columns pass through unchanged. Vector columns are wrapped with a
 /// UDF that returns the column as-is if no NaN or null elements are present, or
 /// errors otherwise. Whole null vectors pass through unchanged.
+///
+/// In a multivector column, a row is rejected if any of its vectors is null or
+/// has a NaN or null element. Null and empty multivector rows pass through.
 pub fn reject_nan_vectors(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     let schema = input.schema();
     let config = Arc::new(ConfigOptions::default());
@@ -75,8 +93,8 @@ pub fn reject_nan_vectors(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn Execu
     Ok(Arc::new(projection))
 }
 
-/// A scalar UDF that passes through FixedSizeList arrays unchanged, but errors
-/// if any float values in a valid list are NaN or null.
+/// A scalar UDF that passes through vector and multivector arrays unchanged, but
+/// errors if any float values in a valid row are NaN or null.
 #[derive(Debug, Hash, PartialEq, Eq)]
 struct RejectNanUdf {
     signature: Signature,
@@ -210,30 +228,62 @@ fn checked_vector_dim(len: usize, dim: i32, values_len: usize) -> datafusion_com
     Ok(dim)
 }
 
-fn check_no_nans(array: &dyn Array) -> datafusion_common::Result<()> {
-    let fsl = array
-        .as_any()
-        .downcast_ref::<FixedSizeListArray>()
-        .ok_or_else(|| {
-            datafusion_common::DataFusionError::Internal(
-                "reject_nan expected FixedSizeList".to_string(),
-            )
-        })?;
+fn as_fixed_size_list(array: &dyn Array) -> datafusion_common::Result<&FixedSizeListArray> {
+    array.as_fixed_size_list_opt().ok_or_else(|| {
+        datafusion_common::DataFusionError::Internal(
+            "reject_nan expected FixedSizeList".to_string(),
+        )
+    })
+}
 
+fn vectors_have_bad_values(fsl: &FixedSizeListArray) -> datafusion_common::Result<bool> {
     let len = fsl.len();
     let values = fsl.values();
     let dim = checked_vector_dim(len, fsl.value_length(), values.len())?;
     if len == 0 || dim == 0 || fsl.null_count() == len {
-        return Ok(());
+        return Ok(false);
     }
 
     // A null child in a valid row is an invalid vector component: pandas can
     // represent NaN components as Arrow nulls.
-    let has_bad_values = match values.data_type() {
+    Ok(match values.data_type() {
         DataType::Float16 => has_bad_float_values::<Float16Type>(fsl, dim, half::f16::is_nan)?,
         DataType::Float32 => has_bad_float_values::<Float32Type>(fsl, dim, f32::is_nan)?,
         DataType::Float64 => has_bad_float_values::<Float64Type>(fsl, dim, f64::is_nan)?,
         _ => has_bad_values(fsl, dim, |_| false),
+    })
+}
+
+/// Checks the vectors of each valid multivector row. A null vector inside a
+/// valid row is bad. Vectors under null rows are skipped.
+fn multivectors_have_bad_values<O: OffsetSizeTrait>(
+    list: &GenericListArray<O>,
+) -> datafusion_common::Result<bool> {
+    let vectors = as_fixed_size_list(list.values().as_ref())?;
+    let offsets = list.value_offsets();
+    let rows_have_bad_values = |start: usize, end: usize| -> datafusion_common::Result<bool> {
+        let first = offsets[start].as_usize();
+        let rows = vectors.slice(first, offsets[end].as_usize() - first);
+        Ok(rows.null_count() > 0 || vectors_have_bad_values(&rows)?)
+    };
+    match list.nulls().filter(|nulls| nulls.null_count() > 0) {
+        None => rows_have_bad_values(0, list.len()),
+        Some(nulls) => {
+            for (start, end) in nulls.valid_slices() {
+                if rows_have_bad_values(start, end)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+    }
+}
+
+fn check_no_nans(array: &dyn Array) -> datafusion_common::Result<()> {
+    let has_bad_values = match array.data_type() {
+        DataType::List(_) => multivectors_have_bad_values(array.as_list::<i32>())?,
+        DataType::LargeList(_) => multivectors_have_bad_values(array.as_list::<i64>())?,
+        _ => vectors_have_bad_values(as_fixed_size_list(array)?)?,
     };
 
     if has_bad_values {
@@ -263,6 +313,8 @@ mod tests {
     use half::f16;
 
     use crate::table::datafusion::scannable_exec::ScannableExec;
+
+    mod multivector;
 
     #[test]
     fn test_passes_clean_vectors() {
