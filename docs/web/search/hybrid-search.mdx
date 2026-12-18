@@ -306,9 +306,11 @@ candidate floor is separate from `limit()`, which only controls how many fused
 results are returned (default 10). Custom and model rerankers, including
 subclasses of `RRFReranker`, keep receiving `limit + offset` candidates per
 side, so raise `limit()` if you want them to score a wider window. In Rust and
-TypeScript, the floor never asks the vector search for more rows than an
-explicit `ef()` allows (`ef` divided by the refine factor, if one is set), so
-an HNSW index does not reject the query. With an `offset()`, the page
+TypeScript, when the vector column has an HNSW index, the floor never asks the
+vector search for more rows than an explicit `ef()` allows (`ef` divided by the
+refine factor, if one is set), so the index does not reject the query. `ef()`
+does not change the full-text window, or the vector window without an HNSW
+index. With an `offset()`, the page
 `[offset..offset + limit]` is sliced from the fused results. An async Python hybrid query with `limit(0)` raises a `ValueError`
 before any search runs, with or without an offset.
 

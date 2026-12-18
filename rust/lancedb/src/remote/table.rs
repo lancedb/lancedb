@@ -10204,6 +10204,86 @@ mod tests {
         }
     }
 
+    /// An explicit `ef` caps only the vector side, and only when the server
+    /// lists an HNSW index for it. `ef` means nothing to the full-text side,
+    /// and without an HNSW index it is ignored.
+    #[tokio::test]
+    async fn test_remote_hybrid_ef_caps_only_an_hnsw_vector_side() {
+        let index_type = Arc::new(std::sync::Mutex::new("IVF_PQ"));
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (listed, recorded) = (index_type.clone(), bodies.clone());
+        let table = Table::new_with_handler("my_table", move |request| {
+            let path = request.url().path().to_string();
+            if path.ends_with("/index/list/") {
+                let body = serde_json::json!({"indexes": [{
+                    "index_name": "vector_idx",
+                    "index_type": *listed.lock().unwrap(),
+                    "columns": ["vector"],
+                    "index_uuid": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+                    "index_status": "done"
+                }]});
+                return http::Response::builder()
+                    .status(200)
+                    .body(body.to_string().into_bytes())
+                    .unwrap();
+            }
+            if path.ends_with("/describe/") {
+                let schema = Schema::new(vec![
+                    Field::new("text", DataType::Utf8, true),
+                    Field::new(
+                        "vector",
+                        DataType::FixedSizeList(
+                            Arc::new(Field::new("item", DataType::Float32, true)),
+                            2,
+                        ),
+                        true,
+                    ),
+                ]);
+                return http::Response::builder()
+                    .status(200)
+                    .body(describe_response(&schema).into_bytes())
+                    .unwrap();
+            }
+            assert!(path.ends_with("/query/"), "unexpected request path: {path}");
+            let body = request_body_json(&request);
+            let is_fts = body.get("full_text_query").is_some_and(|v| !v.is_null());
+            recorded.lock().unwrap().push((is_fts, body["k"].clone()));
+            let batch = leg(
+                if is_fts { "_score" } else { "_distance" },
+                vec!["a", "b"],
+                true,
+            );
+            http::Response::builder()
+                .status(200)
+                .body(write_ipc_file(&batch))
+                .unwrap()
+        });
+
+        for (listed_type, vector_k) in [("IVF_PQ", 50), ("IVF_HNSW_SQ", 10)] {
+            *index_type.lock().unwrap() = listed_type;
+            bodies.lock().unwrap().clear();
+            hybrid(&table)
+                .limit(5)
+                .ef(10)
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let mut recorded = bodies.lock().unwrap().clone();
+            recorded.sort_by_key(|(is_fts, _)| *is_fts);
+            assert_eq!(
+                recorded,
+                vec![
+                    (false, serde_json::json!(vector_k)),
+                    (true, serde_json::json!(50))
+                ],
+                "{listed_type}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_remote_disable_scoring_autoprojection_describe_obeys_timeout() {
         use crate::query::HasQuery;
