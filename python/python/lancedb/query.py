@@ -1001,6 +1001,34 @@ def _hybrid_sub_query_limit(
     return window
 
 
+def _hybrid_vector_ef(
+    limit: int,
+    offset: int,
+    reranker: Optional[Reranker],
+    ef: Optional[int],
+    refine_factor: Optional[int],
+) -> Optional[int]:
+    """The `ef` the vector side of a hybrid query searches with.
+
+    An HNSW search needs `ef` to be at least the number of rows it fetches,
+    which is the window times the refine factor. The rank-fusion window
+    (DEFAULT_HYBRID_RANK_WINDOW) can be larger than an explicit `ef` that was
+    valid for the caller's own page, so raise `ef` to cover the window. Only do
+    that when the caller's own `(limit + offset) * refine_factor` already fits in
+    `ef`: a page that did not fit still fails, as it did before the window
+    existed. This follows the rule the Rust hybrid path uses. `ef` is only ever
+    raised, and never set on the full-text side.
+    """
+    if ef is None or limit <= 0:
+        return ef
+    refine = max(refine_factor or 1, 1)
+    needed = _hybrid_sub_query_limit(limit, offset, reranker) * refine
+    requested = min(limit + offset, _U32_MAX) * refine
+    if ef < needed and requested <= ef:
+        return min(needed, _U32_MAX)
+    return ef
+
+
 # Number of rows a vector or full-text search returns when no limit was set on
 # it (`DEFAULT_TOP_K` in the Rust query builder).
 _DEFAULT_SEARCH_LIMIT = 10
@@ -6705,7 +6733,15 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         if self._refine_factor:
             self._vector_query.refine_factor(self._refine_factor)
         if self._ef:
-            self._vector_query.ef(self._ef)
+            self._vector_query.ef(
+                _hybrid_vector_ef(
+                    limit,
+                    self._offset or 0,
+                    self._reranker,
+                    self._ef,
+                    self._refine_factor,
+                )
+            )
         if self._approx_mode:
             self._vector_query.approx_mode(self._approx_mode)
         if self._bypass_vector_index:
@@ -9458,6 +9494,19 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         vec_query.limit(sub_query_limit)
         fts_query.offset(0)
         vec_query.offset(0)
+        # The window can exceed an explicit `ef` that fit the caller's own page.
+        # Raise `ef` on the vector side to cover it (never on the FTS side).
+        vec_request = vec_query._inner.to_query_request()
+        if vec_request.ef is not None:
+            vec_query.ef(
+                _hybrid_vector_ef(
+                    limit,
+                    offset,
+                    self._reranker,
+                    vec_request.ef,
+                    vec_request.refine_factor,
+                )
+            )
 
         return fts_query, vec_query, limit, offset, schema
 
