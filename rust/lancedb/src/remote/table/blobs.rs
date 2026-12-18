@@ -3330,7 +3330,7 @@ impl BlobFileSnapshot {
         let (Some(version), Some(identity)) = query_response_snapshot(response.headers()) else {
             return Err(Error::NotSupported {
                 message: format!(
-                    "{operation} requires x-lancedb-query-version and x-lancedb-query-snapshot on native Enterprise Blob queries. Upgrade every serving node and ensure the gateway forwards both headers. Proxied data sources and Realtime/MemWAL tables are unsupported."
+                    "{operation} requires x-lancedb-query-version and x-lancedb-query-snapshot on native Enterprise Blob queries. The snapshot must have a verifiable commit identity. Ensure every serving node supports both headers and the gateway forwards them. Proxied data sources and Realtime/MemWAL tables are unsupported."
                 ),
             });
         };
