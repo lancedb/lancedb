@@ -458,6 +458,50 @@ def test_classified_async_propagates_genuine_cancellation(mode):
         udf.apply_skipping(_batch(1))
 
 
+@pytest.mark.parametrize(
+    ("skip", "abort", "expected"),
+    [
+        (False, ValueError, ExecutionError),
+        (True, InfrastructureError, InfrastructureError),
+        (True, asyncio.CancelledError, InvocationCancelled),
+        (True, InvocationCancelled, InvocationCancelled),
+    ],
+)
+def test_classified_async_peer_cancellation_prevents_retry(
+    monkeypatch, skip, abort, expected
+):
+    calls = []
+    peer_started = asyncio.Event()
+    cleaned_up = []
+
+    async def apply(count):
+        calls.append(count)
+        if count == 1:
+            await peer_started.wait()
+            raise abort("batch stopped")
+        if calls.count(count) == 1:
+            peer_started.set()
+            try:
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                cleaned_up.append(count)
+                raise TimeoutError("cleanup timed out")
+        return count
+
+    monkeypatch.setattr("lancedb._function_adapter.random.uniform", lambda *_: 0)
+    output = pa.schema([pa.field("result", pa.int64(), nullable=False)])
+    udf = Udf(apply, _INPUT, output, call_limit=2, error_classification={})
+    execute = udf.apply_skipping if skip else udf.apply
+    with pytest.raises(expected) as failure:
+        execute(_batch(1, 2))
+    if abort is asyncio.CancelledError:
+        assert isinstance(failure.value.__cause__, asyncio.CancelledError)
+    else:
+        assert "batch stopped" in str(failure.value)
+    assert cleaned_up == [2]
+    assert sorted(calls) == [1, 2]
+
+
 @pytest.mark.parametrize("error_type", [InfrastructureError, MemoryError])
 def test_classification_cannot_turn_wrapped_infrastructure_failure_into_a_row_error(
     error_type,

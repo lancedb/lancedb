@@ -2353,6 +2353,9 @@ class Udf:
         stopping = False
         workers = []
 
+        def batch_stopping():
+            return stopping
+
         def stop_workers():
             nonlocal stopping
             if not stopping:
@@ -2369,7 +2372,10 @@ class Udf:
                     if row is None:
                         return
                     value, attempts, error = await self._execute_async_row(
-                        tuple(column[row] for column in columns), row, skip
+                        tuple(column[row] for column in columns),
+                        row,
+                        skip,
+                        batch_stopping=batch_stopping,
                     )
                     values[row] = value
                     attempt_counts[row] = attempts
@@ -2414,10 +2420,12 @@ class Udf:
             await asyncio.sleep(CANCELLATION_POLL_SECONDS)
         raise InvocationCancelled("Function invocation cancelled")
 
-    async def _execute_async_row(self, args, row, skip):
+    async def _execute_async_row(self, args, row, skip, *, batch_stopping):
         attempts = 1
         try:
-            value, attempts = await self._invoke_async(args, legacy_retry=skip)
+            value, attempts = await self._invoke_async(
+                args, legacy_retry=skip, batch_stopping=batch_stopping
+            )
             if not skip:
                 field = self.output_schema.field(0)
                 _python_value_to_array(value, field, f"{field.name}[{row}]")
@@ -2458,20 +2466,22 @@ class Udf:
             )
         return 1, 0.0
 
-    async def _invoke_async(self, args, *, legacy_retry):
+    async def _invoke_async(self, args, *, legacy_retry, batch_stopping):
         policy = self.retry_policy
         managed = isinstance(policy, ManagedRetryPolicy)
         attempts = 0
         maximum, _ = self._async_retry_limits(legacy_retry)
         try:
             for attempt in range(1, maximum + 1):
-                if self.cancelled():
+                if batch_stopping() or self.cancelled():
                     raise InvocationCancelled("Function invocation cancelled")
                 attempts = attempt
                 try:
                     return await self._apply_attempt_async(args), attempt
                 except Exception as error:
-                    if managed and self.cancelled():
+                    # A peer may translate Task.cancel() into an ordinary
+                    # cleanup error. The batch has already stopped in that case.
+                    if batch_stopping() or (managed and self.cancelled()):
                         raise InvocationCancelled(
                             "Function invocation cancelled"
                         ) from error
