@@ -19,6 +19,7 @@ from .utils import (
     _DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES,
     _DEFAULT_IMAGE_DOWNLOAD_TIMEOUT,
     _ImageDownloadError,
+    RetryStopped,
     retry_with_exponential_backoff,
     url_retrieve,
 )
@@ -415,8 +416,10 @@ class EmbeddingFunction(BaseModel, ABC):
         A list of embeddings for each input. The embedding of each input can be None
         when the embedding is not valid.
         """
+        # Set when one slice fails for good, so the other slices stop retrying.
+        failed = threading.Event()
         compute = retry_with_exponential_backoff(
-            self.compute_source_embeddings, max_retries=self.max_retries
+            self.compute_source_embeddings, max_retries=self.max_retries, stop=failed
         )
         input_key = None
         if not args and kwargs:
@@ -461,12 +464,13 @@ class EmbeddingFunction(BaseModel, ABC):
                 )
             return embeddings
 
-        return self._run_slices(bounds, embed_slice)
+        return self._run_slices(bounds, embed_slice, failed)
 
     def _run_slices(
         self,
         bounds: List[Tuple[int, int]],
         embed_slice: Callable[[int, int], list],
+        failed: Optional[threading.Event] = None,
     ) -> list:
         """Run embedding slices with bounded concurrency and preserve input order."""
         results: list = []
@@ -475,7 +479,8 @@ class EmbeddingFunction(BaseModel, ABC):
             for start, stop in bounds:
                 results.extend(embed_slice(start, stop))
             return results
-        failed = threading.Event()
+        if failed is None:
+            failed = threading.Event()
 
         def run(start: int, stop: int) -> Optional[list]:
             if failed.is_set():
@@ -483,6 +488,10 @@ class EmbeddingFunction(BaseModel, ABC):
                 return None
             try:
                 return embed_slice(start, stop)
+            except RetryStopped:
+                # Another slice failed while this one was retrying. Skip it, so that
+                # its transient error does not hide the failure that ended the call.
+                return None
             except BaseException:
                 failed.set()
                 raise

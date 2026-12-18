@@ -232,6 +232,29 @@ def test_failure_stops_queued_slices_while_an_earlier_slice_is_still_running():
     assert [c[0] for c in calls] == ["t0", "t1"]
 
 
+@pytest.mark.parametrize("failing", ["t0", "t1"])
+def test_failure_stops_retries_of_slices_that_are_already_running(failing, monkeypatch):
+    # Back off long enough for the other slice to fail in the meantime.
+    monkeypatch.setattr(utils.time, "sleep", lambda _: time.sleep(0.2))
+    attempts = []
+    retrying_started = threading.Event()
+
+    def embed(texts):
+        if texts[0] == failing:
+            assert retrying_started.wait(5)
+            raise StatusError(400)
+        attempts.append(texts[0])
+        retrying_started.set()
+        raise StatusError(503)
+
+    func, _, _ = make_function(embed, batch_size=1, max_concurrency=2, max_retries=7)
+    # The permanent error is raised, also when the retrying slice comes first.
+    with pytest.raises(StatusError) as error:
+        func.compute_source_embeddings_with_retry(pa.array(["t0", "t1"]))
+    assert error.value.status_code == 400
+    assert len(attempts) == 1
+
+
 def test_first_failure_in_input_order_is_raised():
     def embed(texts):
         raise StatusError(400 + int(texts[0][1:]))
