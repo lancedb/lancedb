@@ -272,6 +272,11 @@ impl Query {
     }
 
     #[napi]
+    pub fn scan_in_order(&mut self, ordered: bool) {
+        self.inner = self.inner.clone().scan_in_order(ordered);
+    }
+
+    #[napi]
     pub fn ordered_results(&mut self, ordered: bool) {
         self.inner = self.inner.clone().ordered_results(ordered);
     }
