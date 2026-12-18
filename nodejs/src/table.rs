@@ -2658,33 +2658,47 @@ fn node_error_classification(
 ) -> napi::Result<lancedb::function::FunctionErrorClassification> {
     use lancedb::function::{FunctionErrorClassification, FunctionErrorRule};
 
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
-    struct Classification {
-        retryable: Vec<Rule>,
-        non_retryable: Vec<Rule>,
+    #[derive(serde::Deserialize)]
+    #[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+    enum Classification {
+        Object {
+            #[serde(default)]
+            retryable: Vec<Rule>,
+            #[serde(default)]
+            non_retryable: Vec<Rule>,
+        },
     }
 
     #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct Rule {
-        exception_type: Option<String>,
-        message_contains: Option<String>,
+    #[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+    enum Rule {
+        Object {
+            exception_type: Option<String>,
+            message_contains: Option<String>,
+        },
     }
 
-    fn convert(rule: Rule) -> FunctionErrorRule {
+    fn convert(
+        Rule::Object {
+            exception_type,
+            message_contains,
+        }: Rule,
+    ) -> FunctionErrorRule {
         let mut converted = FunctionErrorRule::default();
-        converted.exception_type = rule.exception_type;
-        converted.message_contains = rule.message_contains;
+        converted.exception_type = exception_type;
+        converted.message_contains = message_contains;
         converted
     }
 
-    let value: Classification = serde_json::from_value(value).map_err(|error| {
+    let Classification::Object {
+        retryable,
+        non_retryable,
+    } = serde_json::from_value(value).map_err(|error| {
         napi::Error::from_reason(format!("invalid error_classification: {error}"))
     })?;
     let mut classification = FunctionErrorClassification::default();
-    classification.retryable = value.retryable.into_iter().map(convert).collect();
-    classification.non_retryable = value.non_retryable.into_iter().map(convert).collect();
+    classification.retryable = retryable.into_iter().map(convert).collect();
+    classification.non_retryable = non_retryable.into_iter().map(convert).collect();
     Ok(classification)
 }
 

@@ -2187,6 +2187,16 @@ describe("remote connection", () => {
         ).rejects.toThrow(
           "error_classification and retry_policy cannot be used together",
         );
+        for (const invalid of [
+          [],
+          { retryable: [["builtins.RuntimeError", "temp"]] },
+        ]) {
+          await expect(
+            table.refreshColumnAsync("embedding", {
+              errorClassification: invalid as unknown as typeof classification,
+            }),
+          ).rejects.toThrow("invalid error_classification");
+        }
       },
     );
     expect(bodies).toEqual([

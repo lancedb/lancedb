@@ -14,7 +14,7 @@ use crate::{Error, Result};
 /// whether a terminal failure stops the refresh or records a failed row.
 /// An empty classification selects the managed transient retry preset.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(from = "ClassificationObject")]
 #[non_exhaustive]
 pub struct FunctionErrorClassification {
     /// Errors eligible for bounded retries.
@@ -25,7 +25,7 @@ pub struct FunctionErrorClassification {
 
 /// Match an exception by its class, its message, or both.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(from = "RuleObject")]
 #[non_exhaustive]
 pub struct FunctionErrorRule {
     /// Fully qualified Python class name. Subclasses also match.
@@ -34,6 +34,55 @@ pub struct FunctionErrorRule {
     /// Case-sensitive literal substring of the exception message.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_contains: Option<String>,
+}
+
+// An untagged struct variant accepts a JSON object instead of a positional array.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum ClassificationObject {
+    Object {
+        #[serde(default)]
+        retryable: Vec<FunctionErrorRule>,
+        #[serde(default)]
+        non_retryable: Vec<FunctionErrorRule>,
+    },
+}
+
+impl From<ClassificationObject> for FunctionErrorClassification {
+    fn from(
+        ClassificationObject::Object {
+            retryable,
+            non_retryable,
+        }: ClassificationObject,
+    ) -> Self {
+        Self {
+            retryable,
+            non_retryable,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum RuleObject {
+    Object {
+        exception_type: Option<String>,
+        message_contains: Option<String>,
+    },
+}
+
+impl From<RuleObject> for FunctionErrorRule {
+    fn from(
+        RuleObject::Object {
+            exception_type,
+            message_contains,
+        }: RuleObject,
+    ) -> Self {
+        Self {
+            exception_type,
+            message_contains,
+        }
+    }
 }
 
 impl FunctionErrorRule {
@@ -227,6 +276,8 @@ mod tests {
     use serde_json::json;
 
     #[rstest]
+    #[case(json!([]))]
+    #[case(json!({"retryable":[["builtins.RuntimeError", "temp"]]}))]
     #[case(json!({"retryable":[{}]}))]
     #[case(json!({"retryable":[{"exception_type":"TimeoutError"}]}))]
     #[case(json!({"retryable":[{"message_contains":""}]}))]
