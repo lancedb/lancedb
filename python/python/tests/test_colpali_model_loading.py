@@ -90,3 +90,20 @@ def test_colpali_rejects_invalid_quantization_config(model_loading):
             quantization_config={},
         )
     model_class.from_pretrained.assert_not_called()
+
+
+def test_colpali_forwards_offload_folder(model_loading):
+    _, model_class = model_loading
+    base_kwargs = dict(
+        model_name="vidore/colpali-v1.3", device="cpu", pooling_strategy=None
+    )
+
+    colpali.ColPaliEmbeddings(**base_kwargs)
+    assert "offload_folder" not in model_class.from_pretrained.call_args.kwargs
+
+    colpali.ColPaliEmbeddings(**base_kwargs, offload_folder="/tmp/colpali-offload")
+    assert model_class.from_pretrained.call_count == 2
+    assert (
+        model_class.from_pretrained.call_args.kwargs["offload_folder"]
+        == "/tmp/colpali-offload"
+    )
