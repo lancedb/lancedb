@@ -795,6 +795,10 @@ Use a clean Git checkout with a static `uv_build` project and a committed
 SDK in its default authoring dependency group. Export a Function definition
 from a module included in the project wheel.
 
+Pin the same uv version in each authoring environment when repeated builds
+must produce the same Function version. uv versions can differ in the wheel
+metadata they generate.
+
 ```python
 # acme/scoring.py
 def score(value: int) -> int:

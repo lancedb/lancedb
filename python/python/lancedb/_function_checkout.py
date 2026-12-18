@@ -127,11 +127,11 @@ class CheckoutProject:
             uv = shutil.which("uv")
             if uv is None:
                 raise RuntimeError("Install uv to prepare a checkout Function")
-            name = _project_name(project, uv, root)
-
             env = os.environ.copy()
             for key in (
                 "VIRTUAL_ENV",
+                "UV_WORKING_DIR",
+                "UV_PROJECT",
                 "UV_PROJECT_ENVIRONMENT",
                 "UV_NO_SYNC",
                 "UV_FROZEN",
@@ -139,7 +139,19 @@ class CheckoutProject:
             ):
                 env.pop(key, None)
             env["UV_PROJECT_ENVIRONMENT"] = str(root / ".venv")
-            _run([uv, "sync", "--locked", "--no-install-project"], root, env)
+            name = _project_name(project, uv, root, env)
+            _run(
+                [
+                    uv,
+                    "sync",
+                    "--project",
+                    str(root),
+                    "--locked",
+                    "--no-install-project",
+                ],
+                root,
+                env,
+            )
             dist = work / "dist"
             _run(
                 [
@@ -150,6 +162,7 @@ class CheckoutProject:
                     "--wheel",
                     "--out-dir",
                     str(dist),
+                    str(root),
                 ],
                 root,
                 env,
@@ -230,7 +243,7 @@ class CheckoutProject:
         )
 
 
-def _run(argv: list[str], cwd: Path, env: dict[str, str] | None = None) -> str:
+def _run(argv: list[str], cwd: Path, env: dict[str, str]) -> str:
     completed = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True)
     if completed.returncode:
         detail = completed.stderr.strip()[-2000:]
@@ -238,8 +251,31 @@ def _run(argv: list[str], cwd: Path, env: dict[str, str] | None = None) -> str:
     return completed.stdout
 
 
+def _checkout_git_env() -> dict[str, str]:
+    # Git hooks and wrappers can export repository state for a different checkout.
+    env = os.environ.copy()
+    for key in (
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_DIR",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_NAMESPACE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_WORK_TREE",
+    ):
+        env.pop(key, None)
+    return env
+
+
 def _git(path: Path, *args: str) -> str:
-    return _run(["git", *args], path)
+    return _run(["git", "--no-replace-objects", *args], path, _checkout_git_env())
 
 
 def _export_checkout(project: CheckoutProject, root: Path) -> None:
@@ -248,7 +284,10 @@ def _export_checkout(project: CheckoutProject, root: Path) -> None:
     )
     remaining = _MAX_CHECKOUT_BYTES
     with subprocess.Popen(
-        ["git", "archive", tree], cwd=project._git_root, stdout=subprocess.PIPE
+        ["git", "--no-replace-objects", "archive", tree],
+        cwd=project._git_root,
+        env=_checkout_git_env(),
+        stdout=subprocess.PIPE,
     ) as git:
         assert git.stdout is not None
         with tarfile.open(fileobj=git.stdout, mode="r|") as archive:
@@ -280,7 +319,7 @@ def _export_checkout(project: CheckoutProject, root: Path) -> None:
             raise RuntimeError("Could not export the committed checkout")
 
 
-def _project_name(project: str, uv: str, root: Path) -> str:
+def _project_name(project: str, uv: str, root: Path, env: dict[str, str]) -> str:
     document = tomllib.loads(project)
     metadata = document.get("project", {})
     build = document.get("build-system", {})
@@ -295,7 +334,7 @@ def _project_name(project: str, uv: str, root: Path) -> str:
     ):
         raise ValueError("Checkout requires one uv_build project with static metadata")
     requirement = Requirement(build["requires"][0])
-    version = Version(_run([uv, "--version"], root).split()[1])
+    version = Version(_run([uv, "--version"], root, env).split()[1])
     if (
         canonicalize_name(requirement.name) != "uv-build"
         or requirement.marker
