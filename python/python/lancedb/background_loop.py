@@ -162,6 +162,11 @@ class BackgroundEventLoop:
     def run(self, future):
         with self._start_lock:
             try:
+                if threading.current_thread() is self.thread:
+                    raise RuntimeError(
+                        "Cannot run a coroutine on the background event loop "
+                        "from inside its own thread"
+                    )
                 loop = self._start_locked()
                 concurrent_future = asyncio.run_coroutine_threadsafe(future, loop)
             except BaseException:
