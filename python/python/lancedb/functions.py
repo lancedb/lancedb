@@ -4049,16 +4049,24 @@ class FunctionDefinition:
             module_entry=entry is not None,
             worker_api=worker_api,
         )
-        if (
-            worker_api
-            and signature.output.kind == "table"
-            and any(
+        if worker_api and signature.output.kind == "table":
+            if any(
                 field.blob_access == "reader"
                 or field.arrow_type == _FUNCTION_BLOB_V2_TYPE
                 for field in signature.inputs
-            )
-        ):
-            raise TypeError("a table-returning Function cannot take Blob inputs")
+            ):
+                raise TypeError("a table-returning Function cannot take Blob inputs")
+            if any(field.blob_access is not None for field in signature.inputs):
+                signature = signature._copy(
+                    update={
+                        "inputs": tuple(
+                            field._copy(update={"blob_access": None})
+                            if field.blob_access is not None
+                            else field
+                            for field in signature.inputs
+                        )
+                    }
+                )
         if is_class:
             initialization = _initialization_signature(
                 function, module_entry=entry is not None and not worker_api
