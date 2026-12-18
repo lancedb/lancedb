@@ -175,9 +175,16 @@ public class LanceDbNamespaceClientBuilder {
     config.put("header.x-api-key", apiKey);
     config.put("uri", resolveUri());
 
-    LanceNamespace namespace = LanceNamespace.connect("rest", config, null);
-    if (namespace instanceof RestNamespace) {
-      return new RetryingRestNamespace((RestNamespace) namespace);
+    RetryingRestNamespace namespace = new RetryingRestNamespace();
+    try {
+      namespace.initialize(config, null);
+    } catch (Exception e) {
+      throw new IllegalArgumentException(
+          "Failed to construct namespace impl "
+              + RestNamespace.class.getName()
+              + ": "
+              + e.getMessage(),
+          e);
     }
     return namespace;
   }
