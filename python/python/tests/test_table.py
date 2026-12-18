@@ -8399,6 +8399,21 @@ def test_bad_binary_vector_components(mem_db, operation, policy, expected):
         assert result["payload"].to_pylist() == [[None, 9]] * len(expected)
 
 
+@pytest.mark.parametrize(
+    "policy, expected",
+    [("drop", [[3, 4]]), ("fill", [[7, 2], [3, 4]]), ("null", [None, [3, 4]])],
+)
+def test_inferred_binary_vector_handles_null_components(mem_db, policy, expected):
+    table = mem_db.create_table(
+        "inferred_binary",
+        [{"id": 1, "vector": [None, 2]}, {"id": 2, "vector": [3, 4]}],
+        on_bad_vectors=policy,
+        fill_value=7,
+    )
+    assert table.schema.field("vector").type == pa.list_(pa.uint8(), 2)
+    assert table.to_arrow().sort_by("id")["vector"].to_pylist() == expected
+
+
 def test_update_field_metadata(mem_db: DBConnection):
     data = pa.table({"id": [0, 1], "category": ["a", "b"]})
     table = mem_db.create_table("my_table", data=data)

@@ -1776,14 +1776,23 @@ async def _prepare_add_data(
             data = typed_table
         elif isinstance(data, Iterator) and not isinstance(data, pa.RecordBatchReader):
             data = _typed_batches(data, schema)
+        has_embeddings = (
+            schema.metadata is not None and b"embedding_functions" in schema.metadata
+        )
         if (
-            on_bad_vectors != "error"
-            or (
-                schema.metadata is not None
-                and b"embedding_functions" in schema.metadata
-            )
-            or any(_is_named_binary_vector(field) for field in schema)
+            on_bad_vectors == "error"
+            and not has_embeddings
+            and any(_is_named_binary_vector(field) for field in schema)
         ):
+            if isinstance(data, pa.RecordBatchReader):
+                data = _into_pyarrow_reader(data, schema)
+            elif (
+                isinstance(data, list) and data and isinstance(data[0], pa.RecordBatch)
+            ):
+                data = _table_from_batches(data, schema)
+            source = await asyncio.to_thread(_to_scannable_for_append, data, schema)
+            return await asyncio.to_thread(_validate_binary_append, source, schema)
+        if on_bad_vectors != "error" or has_embeddings:
             data = await asyncio.to_thread(
                 _sanitize_data,
                 data,
@@ -1804,6 +1813,20 @@ async def _prepare_add_data(
     if mode != "overwrite":
         return await asyncio.to_thread(_to_scannable_for_append, data, schema)
     return await asyncio.to_thread(to_scannable, data)
+
+
+def _validate_binary_append(source: Scannable, schema: pa.Schema) -> Scannable:
+    def reader():
+        return _sanitize_data(
+            source.reader(), schema, metadata=schema.metadata, allow_subschema=True
+        )
+
+    first = reader()
+    if not source.rescannable:
+        return to_scannable(first)
+    output_schema = first.schema
+    first.close()
+    return Scannable(schema=output_schema, num_rows=source.num_rows, reader=reader)
 
 
 def _overwrite_embedding_schema(
@@ -9552,8 +9575,15 @@ def _find_vector_columns(
         for field in reader_schema:
             # Rank-1 fixed-shape tensors are stored as fixed-size lists.
             field_type = _unwrap_rank1_tensor_type(field.type)
-            if not _is_floating_list_type(field_type) and not _is_named_binary_vector(
-                field
+            inferred_integer_vector = (
+                (pa.types.is_list(field_type) or pa.types.is_large_list(field_type))
+                and pa.types.is_integer(field_type.value_type)
+                and _name_suggests_vector_column(field.name)
+            )
+            if (
+                not _is_floating_list_type(field_type)
+                and not inferred_integer_vector
+                and not _is_named_binary_vector(field)
             ):
                 continue
 
@@ -9783,9 +9813,8 @@ def _handle_bad_list_vector_column(
         vec_arr = pa.array(vec_arr.to_pylist(), type=pa.list_(expected_value_type))
         data = data.set_column(position, vector_column_name, vec_arr)
 
-    if (
-        pa.types.is_floating(vec_arr.type.value_type)
-        or vec_arr.type.value_type == pa.uint8()
+    if pa.types.is_floating(vec_arr.type.value_type) or pa.types.is_integer(
+        vec_arr.type.value_type
     ):
         has_nan = has_nan_values(vec_arr)
     else:

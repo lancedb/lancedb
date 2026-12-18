@@ -198,10 +198,23 @@ async def test_binary_vector_append_keeps_dataset_scan_bounded(tmp_path, kind):
 
     expected = _bounded_scanner_kwargs(dataset.schema)["batch_size"]
     prepared = await _prepare_add_data(dataset, table.schema, "append", "error", None)
+    assert prepared.rescannable
+    assert prepared.num_rows == row_count
     batch_sizes = [batch.num_rows for batch in prepared.reader()]
 
     assert sum(batch_sizes) == row_count
     assert 0 < max(batch_sizes) <= expected < row_count
+    assert sum(batch.num_rows for batch in prepared.reader()) == row_count
+
+
+@pytest.mark.asyncio
+async def test_binary_vector_append_can_replay_arrow_table():
+    table = pa.table({"vector": pa.array([[1, 2], [3, 4]], pa.list_(pa.uint8(), 2))})
+    prepared = await _prepare_add_data(table, table.schema, "append", "error", None)
+    assert prepared.rescannable
+    assert prepared.num_rows == 2
+    assert prepared.reader().read_all().equals(table)
+    assert prepared.reader().read_all().equals(table)
 
 
 def test_dataset_reader_samples_variable_length_list_width(tmp_path):
