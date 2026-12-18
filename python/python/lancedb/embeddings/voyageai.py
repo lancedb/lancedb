@@ -399,6 +399,8 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             inputs = inputs.combine_chunks()
         if isinstance(inputs, pa.Array):
             inputs = inputs.to_pylist()
+        if isinstance(inputs, (list, np.ndarray)) and len(inputs) == 0:
+            return []
         if not isinstance(inputs, (list, np.ndarray)) or all(
             value is not None for value in inputs
         ):

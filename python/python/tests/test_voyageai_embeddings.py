@@ -344,6 +344,22 @@ def test_multimodal_source_embeddings_accept_ndarray():
         func.compute_source_embeddings(np.array([["first"], ["second"]]))
 
 
+@pytest.mark.parametrize(
+    "model", ["voyage-3", "voyage-context-3", "voyage-multimodal-3"]
+)
+@pytest.mark.parametrize(
+    "inputs",
+    [[], np.array([], dtype=str), pa.array([], type=pa.string())],
+    ids=["list", "numpy", "arrow"],
+)
+def test_empty_voyageai_batches_do_not_initialize_client(model, inputs):
+    func = get_registry().get("voyageai").create(name=model)
+    with patch.object(
+        type(func), "_get_client", side_effect=AssertionError("client initialized")
+    ):
+        assert func.compute_source_embeddings(inputs) == []
+
+
 @pytest.mark.parametrize("count", [1, 3])
 @pytest.mark.parametrize("multimodal", [False, True])
 def test_voyageai_checks_each_response_before_combining_batches(
