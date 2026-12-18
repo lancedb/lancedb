@@ -6916,17 +6916,20 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
                 lower_bound=self._lower_bound, upper_bound=self._upper_bound
             )
 
-        from lancedb.table import (
-            _requires_local_namespace_execution,
-            _should_push_down_query_table,
-        )
+        from lancedb.table import _requires_local_namespace_execution
 
-        if _should_push_down_query_table(
-            getattr(self._table, "_namespace_client", None),
-            getattr(self._table, "_pushdown_operations", set()),
-        ) and (
-            _requires_local_namespace_execution(self._vector_query.to_query_object())
-            or _requires_local_namespace_execution(self._fts_query.to_query_object())
+        operations = getattr(self._table, "_pushdown_operations", None)
+        if (
+            isinstance(operations, (set, frozenset))
+            and "QueryTable" in operations
+            and (
+                _requires_local_namespace_execution(
+                    self._vector_query.to_query_object()
+                )
+                or _requires_local_namespace_execution(
+                    self._fts_query.to_query_object()
+                )
+            )
         ):
             # Both ranks must describe the same snapshot for row-ID fusion.
             self._vector_query._force_local_namespace_execution()

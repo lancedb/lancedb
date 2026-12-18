@@ -2920,8 +2920,9 @@ def test_query_table_pushdown_serializes_structured_fts_queries(tmp_path):
     "option,value",
     [("search_effort", 0.5), ("approx_mode", "fast"), ("fast_search", True)],
 )
+@pytest.mark.parametrize("builtin", [False, True])
 def test_namespace_hybrid_vector_fallback_keeps_consistent_snapshot(
-    tmp_path, option, value
+    tmp_path, option, value, builtin
 ):
     pytest.importorskip("lance.namespace")
     from lance.namespace import DirectoryNamespace
@@ -2944,9 +2945,16 @@ def test_namespace_hybrid_vector_fallback_keeps_consistent_snapshot(
             calls.append(request)
             return backend.query_table(request).data
 
-    table = LanceNamespaceDBConnection(
-        Namespace(), namespace_client_pushdown_operations=["QueryTable"]
-    ).open_table("t")
+    if builtin:
+        table = lancedb.connect_namespace(
+            "dir",
+            {"root": str(tmp_path), "manifest_enabled": "false"},
+            namespace_client_pushdown_operations=["QueryTable"],
+        ).open_table("t")
+    else:
+        table = LanceNamespaceDBConnection(
+            Namespace(), namespace_client_pushdown_operations=["QueryTable"]
+        ).open_table("t")
     assert table.count_rows() == 1
 
     replacement = db.create_table(
