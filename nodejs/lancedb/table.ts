@@ -85,6 +85,7 @@ import {
   DeltaRef as NativeDeltaRef,
   StagedWrite as NativeStagedWrite,
   TableDelta as NativeTableDelta,
+  TableDeltaTransaction as NativeTableDeltaTransaction,
   OptimizeStats,
   RTEStats,
   RefreshColumnOptions,
@@ -441,6 +442,15 @@ export interface TableDeltaTransaction {
   operation: string;
   tag?: string;
   transactionProperties?: Record<string, string>;
+}
+
+/** The transaction behind one table version. */
+export interface VersionTransaction {
+  version: number;
+  /** When the version was committed, as `listVersions()` reports it. */
+  timestamp: Date;
+  /** `undefined` when the version recorded no transaction. */
+  transaction?: TableDeltaTransaction;
 }
 
 /**
@@ -1726,6 +1736,38 @@ export abstract class Table {
   abstract listVersions(): Promise<Version[]>;
 
   /**
+   * Read the transaction that produced one version on the current branch.
+   *
+   * Only that version is read. Unlike {@link Table.delta}, no earlier version
+   * has to exist, so this works for version 1 and after cleanup has removed
+   * the versions before `version`. The lookup does not depend on, or change,
+   * the checked-out version.
+   *
+   * LanceDB Enterprise tables reject this operation.
+   *
+   * @param {number | bigint} version The version to read, starting at 1. A
+   * `bigint` is also accepted, to interoperate with {@link TableDelta} and
+   * {@link TableDeltaTransaction.readVersion}. The result reports `version` as
+   * a `number`, like {@link Table.version}, so it is not exact above
+   * `Number.MAX_SAFE_INTEGER`.
+   * @throws If `version` is not a valid integer input (a fraction, a negative
+   * value, an unsafe `number`, or a `bigint` too large for a u64), if it is 0 or
+   * does not exist on the current branch (including versions removed by
+   * cleanup), or if this is a LanceDB Enterprise table.
+   * @example
+   * ```ts
+   * const record = await table.versionTransaction(await table.version());
+   * console.log(record.timestamp, record.transaction?.operation);
+   * ```
+   */
+  async versionTransaction(
+    // biome-ignore lint/correctness/noUnusedVariables: retain the public parameter name in generated docs
+    version: number | bigint,
+  ): Promise<VersionTransaction> {
+    throw new Error("versionTransaction is not supported on this table type");
+  }
+
+  /**
    * Get a tags manager for this table.
    *
    * Tags allow you to label specific versions of a table with a human-readable name.
@@ -2756,6 +2798,25 @@ export class LocalTable extends Table {
     }));
   }
 
+  async versionTransaction(
+    version: number | bigint,
+  ): Promise<VersionTransaction> {
+    if (typeof version === "number" && !Number.isSafeInteger(version)) {
+      throw new Error(
+        "version must be a safe integer; use bigint for larger versions",
+      );
+    }
+    const record = await this.inner.versionTransaction(BigInt(version));
+    return {
+      version: record.version,
+      timestamp: new Date(record.timestamp / 1000),
+      transaction:
+        record.transaction == null
+          ? undefined
+          : toTableDeltaTransaction(record.transaction),
+    };
+  }
+
   async restore(): Promise<void> {
     await this.inner.restore();
   }
@@ -3169,14 +3230,20 @@ export class TableDelta {
   /** List readable transactions committed in `(beginVersion, endVersion]`. */
   async listTransactions(): Promise<TableDeltaTransaction[]> {
     const transactions = await this.#inner.listTransactions();
-    return transactions.map((transaction) => ({
-      readVersion: transaction.readVersion,
-      uuid: transaction.uuid,
-      operation: transaction.operation,
-      tag: transaction.tag ?? undefined,
-      transactionProperties: transaction.transactionProperties ?? undefined,
-    }));
+    return transactions.map(toTableDeltaTransaction);
   }
+}
+
+function toTableDeltaTransaction(
+  transaction: NativeTableDeltaTransaction,
+): TableDeltaTransaction {
+  return {
+    readVersion: transaction.readVersion,
+    uuid: transaction.uuid,
+    operation: transaction.operation,
+    tag: transaction.tag ?? undefined,
+    transactionProperties: transaction.transactionProperties ?? undefined,
+  };
 }
 
 function toNativeDeltaRef(value: DeltaVersion): NativeDeltaRef {

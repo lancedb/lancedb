@@ -15,6 +15,7 @@ import {
   LanceError,
   MetadataCancelledError,
   MetadataPendingError,
+  NotSupportedError,
   OAuthConfig,
   OAuthFlowType,
   type Query,
@@ -585,6 +586,12 @@ describe("remote connection", () => {
         await expect(table.delta(1)).rejects.toThrow(
           "table.delta is only supported on LanceDB Embedded tables",
         );
+        const unsupported = table.versionTransaction(1);
+        await expect(unsupported).rejects.toThrow(NotSupportedError);
+        await expect(unsupported).rejects.toThrow(
+          "table.version_transaction is only supported on LanceDB Embedded tables",
+        );
+        expect(requests).toBe(requestsAfterOpen);
         const cases: [() => Promise<unknown>, string][] = [
           [() => table.usesV2ManifestPaths(), "uses_v2_manifest_paths"],
           [() => table.migrateManifestPathsV2(), "migrate_manifest_paths_v2"],

@@ -14,6 +14,7 @@ import {
   BranchContents,
   type CompactionOptions,
   Connection,
+  InvalidInputError,
   MatchQuery,
   PhraseQuery,
   Query,
@@ -6296,6 +6297,96 @@ describe("when dealing with branches", () => {
   });
 });
 
+describe("when reading the transaction behind a version", () => {
+  let tmpDir: tmp.DirResult;
+
+  beforeEach(() => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+  });
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it("reads version 1 and later versions without moving the checkout", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable("version_transaction", [{ id: 1 }]);
+    await table.add([{ id: 2 }]);
+
+    // Version 1 has no earlier version, so delta() cannot describe it.
+    const first = await table.versionTransaction(1);
+    expect(first.version).toBe(1);
+    expect(first.timestamp).toEqual((await table.listVersions())[0].timestamp);
+    expect(first.transaction?.operation).toBe("Overwrite");
+    expect(await table.version()).toBe(2);
+
+    await table.checkout(1);
+    const append = await table.versionTransaction(2n);
+    expect(append.transaction?.operation).toBe("Append");
+    expect(append.transaction?.readVersion).toBe(1n);
+    expect(await table.version()).toBe(1);
+
+    await table.checkoutLatest();
+    expect(await table.version()).toBe(2);
+    const delta = await table.delta(1);
+    expect(append.transaction).toEqual((await delta.listTransactions())[0]);
+  });
+
+  it("survives cleanup of earlier versions and rejects missing ones", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable("version_cleanup", [{ id: 1 }]);
+    await table.add([{ id: 2 }]);
+    await table.optimize();
+    const latest = await table.version();
+    // Compaction can commit more than one version, so look for the Rewrite
+    // instead of assuming its version number.
+    const operations: (string | undefined)[] = [];
+    for (let version = 3; version <= latest; version++) {
+      const record = await table.versionTransaction(version);
+      operations.push(record.transaction?.operation);
+    }
+    expect(operations).toContain("Rewrite");
+    const beforeCleanup = await table.versionTransaction(latest);
+
+    await table.optimize({
+      cleanupOlderThan: new Date(Date.now() + 1000),
+      deleteUnverified: true,
+    });
+    expect((await table.listVersions()).map((v) => v.version)).toEqual([
+      latest,
+    ]);
+    await expect(table.delta(latest - 1)).rejects.toThrow(/does not exist/);
+    expect(await table.versionTransaction(latest)).toEqual(beforeCleanup);
+
+    for (const missing of [0, 1, latest - 1, latest + 10]) {
+      const read = table.versionTransaction(missing);
+      await expect(read).rejects.toThrow(InvalidInputError);
+      await expect(read).rejects.toThrow(new RegExp(`version ${missing}\\b`));
+    }
+    await expect(table.versionTransaction(-1)).rejects.toThrow(/u64/);
+    await expect(table.versionTransaction(1n << 64n)).rejects.toThrow(/u64/);
+    await expect(table.versionTransaction(1.5)).rejects.toThrow(/safe integer/);
+  });
+
+  it("leaves transaction undefined when a version recorded none", async () => {
+    // The Rust tests cover a version with no transaction. This covers how the
+    // SDK maps the native reply.
+    for (const transaction of [undefined, null]) {
+      const versionTransaction = jest.fn().mockResolvedValue({
+        version: 1,
+        timestamp: 1_700_000_000_123_456,
+        transaction,
+      });
+      const table = new LocalTable({ versionTransaction } as never);
+
+      const record = await table.versionTransaction(1);
+
+      expect(record.transaction).toBeUndefined();
+      expect(record.timestamp).toBeInstanceOf(Date);
+      expect(record.timestamp.getTime()).toBe(1_700_000_000_123);
+    }
+  });
+});
+
 describe("when dealing with table delta", () => {
   let tmpDir: tmp.DirResult;
   // biome-ignore lint/style/useNamingConvention: storage option wire format
@@ -8782,6 +8873,7 @@ describe("Enterprise table overrides", () => {
         | "quarantineFailed"
         | "functionProvenance"
         | "optimizeIndices"
+        | "versionTransaction"
       > {}
     class LegacyTable extends Table {
       async functionErrors() {
@@ -8801,6 +8893,9 @@ describe("Enterprise table overrides", () => {
     );
     await expect(table.delta(1)).rejects.toThrow(
       "table.delta is only supported on LanceDB Embedded tables",
+    );
+    await expect(table.versionTransaction(1)).rejects.toThrow(
+      "versionTransaction is not supported on this table type",
     );
     await expect(table.getTableOverrides()).rejects.toThrow(
       "getTableOverrides is not supported on this table type",
