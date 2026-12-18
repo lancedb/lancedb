@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import asyncio
 import time
 
 import pyarrow as pa
@@ -52,6 +53,21 @@ def test_table_function_streams_rows_tagged_with_their_input_row(entry):
     assert _rows(chunks) == [(0, 0), (0, 1), (2, 0), (2, 1), (2, 2)]
     with pytest.raises(ExecutionError, match="called in FROM"):
         udf.apply(_batch(1))
+
+
+def test_classified_table_stream_propagates_control_after_emitting_a_row():
+    def stream(count):
+        yield {"n": count, "label": None}
+        try:
+            raise InfrastructureError("worker unavailable")
+        except InfrastructureError:
+            raise ValueError("invalid") from None
+
+    udf = Udf(stream, _INPUT, _OUTPUT, error_classification={})
+    chunks = udf.apply_table(_batch(1), chunk_rows=1)
+    assert _rows([next(chunks)]) == [(0, 1)]
+    with pytest.raises(InfrastructureError, match="worker unavailable"):
+        next(chunks)
 
 
 def test_table_function_never_holds_one_input_row_whole():
@@ -219,6 +235,64 @@ def test_classification_preserves_successful_rows_and_shared_marker_budget(monke
     assert calls == [[1, 2, 3], [1, 2, 3], [2]]
     assert result.column(0).to_pylist() == [1, None, None]
     assert [(error[0], error[3]) for error in errors] == [(1, 3), (2, 2)]
+
+
+@pytest.mark.parametrize(
+    "control",
+    [InfrastructureError, MemoryError, InvocationCancelled, asyncio.CancelledError],
+)
+@pytest.mark.parametrize("marker_retry", [False, True])
+def test_partial_vectorized_output_propagates_control_markers(
+    monkeypatch, control, marker_retry
+):
+    calls = []
+
+    def partial():
+        yield control("worker unavailable")
+        raise ValueError("invalid")
+
+    def apply(count):
+        calls.append(len(count))
+        if marker_retry and len(count) == 2:
+            return [RuntimeError("busy upstream"), 2]
+        return partial()
+
+    monkeypatch.setattr("lancedb._function_adapter.random.uniform", lambda *_: 0)
+    output = pa.schema([pa.field("result", pa.int64(), nullable=False)])
+    udf = Udf(
+        apply,
+        _INPUT,
+        output,
+        MODE_ARROW_ARRAYS,
+        error_classification={"retryable": [{"message_contains": "busy upstream"}]},
+    )
+    with pytest.raises(control, match="worker unavailable"):
+        udf.apply_skipping(_batch(1, 2))
+    assert calls == ([2, 1] if marker_retry else [2])
+
+
+@pytest.mark.parametrize("cause", [None, ValueError("separate cause")])
+def test_classification_propagates_infrastructure_in_hidden_context(cause):
+    calls = []
+
+    def apply(count):
+        calls.append(len(count))
+        try:
+            raise MemoryError("worker memory unavailable")
+        except MemoryError:
+            raise RuntimeError("busy upstream") from cause
+
+    output = pa.schema([pa.field("result", pa.int64(), nullable=False)])
+    udf = Udf(
+        apply,
+        _INPUT,
+        output,
+        MODE_ARROW_ARRAYS,
+        error_classification={"retryable": [{"message_contains": "busy upstream"}]},
+    )
+    with pytest.raises(MemoryError, match="worker memory unavailable"):
+        udf.apply_skipping(_batch(1, 2))
+    assert calls == [2]
 
 
 @pytest.mark.parametrize("error_type", [InfrastructureError, MemoryError])

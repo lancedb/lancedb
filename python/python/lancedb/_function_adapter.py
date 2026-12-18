@@ -97,7 +97,7 @@ class InvocationFailure(Exception):
 class _PartialVectorizedOutput(Exception):
     def __init__(self, error, rows):
         self.error = error
-        self.markers = tuple(row for row in rows if isinstance(row, Exception))
+        self.markers = tuple(row for row in rows if isinstance(row, BaseException))
 
 
 class _OomSubBatchError(Exception):
@@ -1477,7 +1477,7 @@ class Udf:
                 except (GeneratorExit, InvalidOutputError):
                     raise
                 except BaseException as exc:
-                    self._reraise_control(exc)
+                    self._raise_retry_control(exc)
                     raise ExecutionError(_format_exception(exc), row=row) from exc
                 finally:
                     self._active_blob_row = None
@@ -1755,6 +1755,8 @@ class Udf:
                 values = list(values)
         except BaseException as exc:
             values = None
+            if isinstance(exc, _PartialVectorizedOutput):
+                exc = exc.error
             self._raise_retry_control(exc)
             if self._is_oom(exc):
                 raise _OomSubBatchError(exc) from None
@@ -2127,12 +2129,7 @@ class Udf:
         for row, value in enumerate(values):
             if not isinstance(value, BaseException):
                 continue
-            if not isinstance(value, Exception):
-                self._reraise_control(value)
-                raise value
-            # A returned control exception retains the same propagation
-            # semantics as one raised directly by the callable.
-            self._raise_retry_control(value)
+            self._raise_marker_control(value)
             clean = list(values) if clean is None else clean
             clean[row] = None
             markers[row] = value
@@ -2308,7 +2305,7 @@ class Udf:
             try:
                 values = self._attempt(admitted_call)
             except _PartialVectorizedOutput as failure:
-                self._raise_retry_control(failure.error)
+                self._raise_partial_output_controls(failure)
                 return None, attempts, failure.error
             except BaseException as exc:
                 self._raise_retry_control(exc)
@@ -2735,9 +2732,10 @@ class Udf:
                 return call()
             except _PartialVectorizedOutput as failure:
                 error = failure.error
-                self._raise_retry_control(error)
+                self._raise_partial_output_controls(failure)
                 if not should_retry(error):
-                    raise error from None
+                    # Keep the original chain intact for CUDA recovery.
+                    raise
                 raise InvocationFailure(error, attempt) from error
             except Exception as error:
                 self._raise_retry_control(error)
@@ -2754,13 +2752,40 @@ class Udf:
             return False
         return self.retry_policy.matches(error)
 
+    def _raise_marker_control(self, marker):
+        self._raise_retry_control(marker)
+        if not isinstance(marker, Exception):
+            raise marker
+
+    def _raise_partial_output_controls(self, failure):
+        for marker in failure.markers:
+            self._raise_marker_control(marker)
+        self._raise_retry_control(failure.error)
+
     def _raise_retry_control(self, error):
-        self._reraise_control(error)
-        if isinstance(self.retry_policy, ManagedRetryPolicy):
-            for cause in _classification_chain(error):
-                self._reraise_control(cause)
-                if isinstance(cause, MemoryError):
-                    raise cause
+        if not isinstance(self.retry_policy, ManagedRetryPolicy):
+            self._reraise_control(error)
+            return
+
+        # Traceback display choices cannot hide runtime control errors.
+        pending = [error]
+        seen = set()
+        while pending:
+            cause = pending.pop()
+            if not isinstance(cause, BaseException) or id(cause) in seen:
+                continue
+            seen.add(id(cause))
+            self._reraise_control(cause)
+            if isinstance(cause, MemoryError):
+                raise cause
+            pending.extend(
+                (
+                    BaseException.__context__.__get__(cause),
+                    BaseException.__cause__.__get__(cause),
+                )
+            )
+            if isinstance(cause, InvocationFailure):
+                pending.append(cause.error)
 
     @staticmethod
     def _is_runtime_timeout(error):
