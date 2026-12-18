@@ -4053,7 +4053,7 @@ class FunctionDefinition:
             worker_api
             and signature.output.kind == "table"
             and any(
-                field.blob_access is not None
+                field.blob_access == "reader"
                 or field.arrow_type == _FUNCTION_BLOB_V2_TYPE
                 for field in signature.inputs
             )
