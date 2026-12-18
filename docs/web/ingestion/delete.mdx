@@ -168,8 +168,9 @@ does not remove copies held by a clone or a branch, so drop those too.
 
 ### Copies outside table history {#permanent-erasure-copies}
 
-LanceDB cleanup only removes files referenced by the table's retained versions
-and indexes. Other copies can keep the erased bytes:
+Cleanup protects files still referenced by retained versions or indexes.
+Only unreferenced files are eligible for removal, subject to the cleanup policy.
+Other copies can still retain deleted data:
 
 - **Object storage versioning and replication:** bucket versioning, noncurrent
   object versions, cross-region replication, and storage snapshots retain old
