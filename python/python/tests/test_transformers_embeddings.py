@@ -79,14 +79,21 @@ class _FakeModel:
 def fake_transformers(monkeypatch):
     torch = _FakeTorch()
     models = []
+    tokenizer_calls = []
+    model_calls = []
+
+    def load_tokenizer(*args, **kwargs):
+        tokenizer_calls.append((args, kwargs))
+        return _FakeTokenizer()
 
     def load_model(*args, **kwargs):
+        model_calls.append((args, kwargs))
         model = _FakeModel(torch)
         models.append(model)
         return model
 
     fake = SimpleNamespace(
-        AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **k: _FakeTokenizer()),
+        AutoTokenizer=SimpleNamespace(from_pretrained=load_tokenizer),
         AutoModel=SimpleNamespace(from_pretrained=load_model),
     )
     modules = {"transformers": fake, "torch": torch}
@@ -98,7 +105,11 @@ def fake_transformers(monkeypatch):
 
     monkeypatch.setattr(transformers_module, "attempt_import_or_raise", import_module)
     return SimpleNamespace(
-        imported_modules=imported_modules, models=models, torch=torch
+        imported_modules=imported_modules,
+        models=models,
+        torch=torch,
+        tokenizer_calls=tokenizer_calls,
+        model_calls=model_calls,
     )
 
 
@@ -168,3 +179,20 @@ def test_transformers_preserves_one_dimension(fake_transformers, monkeypatch):
     func = get_registry().get("huggingface").create()
     assert func.compute_source_embeddings(["dog", None]) == [[3.0], None]
     assert func.compute_query_embeddings("dog") == [[3.0]]
+
+
+@pytest.mark.parametrize("trust_remote_code", [False, True])
+def test_transformers_passes_trust_remote_code_to_tokenizer_and_model(
+    fake_transformers, trust_remote_code
+):
+    get_registry().get("huggingface").create(
+        name="custom/model",
+        revision="abc123",
+        trust_remote_code=trust_remote_code,
+    )
+    expected_kwargs = {
+        "trust_remote_code": trust_remote_code,
+        "revision": "abc123",
+    }
+    assert fake_transformers.tokenizer_calls == [(("custom/model",), expected_kwargs)]
+    assert fake_transformers.model_calls == [(("custom/model",), expected_kwargs)]
