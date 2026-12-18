@@ -67,7 +67,7 @@ class TransformersEmbeddingFunction(EmbeddingFunction):
         self._ndims = None
         transformers = attempt_import_or_raise("transformers")
         self._tokenizer = transformers.AutoTokenizer.from_pretrained(
-            self.name, revision=self.revision
+            self.name, trust_remote_code=self.trust_remote_code, revision=self.revision
         )
         self._model = transformers.AutoModel.from_pretrained(
             self.name, trust_remote_code=self.trust_remote_code, revision=self.revision
