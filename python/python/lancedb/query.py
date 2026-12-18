@@ -80,6 +80,7 @@ from ._blob import (
     BLOB_MODE_TO_HANDLING,
     FetchBlobsAsync,
     FetchBlobsSync,
+    _has_column_path,
     _remote_blob_snapshot,
     blob_auto_row_id_for_scan,
     blob_projection_sources,
@@ -286,6 +287,20 @@ _GENERATED_COLUMNS = frozenset(
         "query_index",
     }
 )
+
+
+def _is_plain_non_blob_projection(schema: pa.Schema, columns: object) -> bool:
+    return (
+        isinstance(columns, list)
+        and bool(columns)
+        and all(
+            isinstance(column, str)
+            and column != "*"
+            and "`" not in column
+            and (_has_column_path(schema, column) or column in _GENERATED_COLUMNS)
+            for column in columns
+        )
+    )
 
 
 def _unread_generated_columns(model: type[T], columns: List[str]) -> set[str]:
@@ -3804,7 +3819,9 @@ class LanceQueryBuilder(ABC):
             self._table._table, getattr(self._table, "_pushdown_operations", ())
         ):
             raise _blob_bytes_without_snapshot_error()
-        if not _is_remote_query_table(self._table):
+        if not _is_remote_query_table(self._table) and (
+            blob_sources or not _is_plain_non_blob_projection(schema, self._columns)
+        ):
             reject_unmatched_blob_outputs(self._blob_output_schema(), blob_sources)
         return blob_sources
 
@@ -5797,6 +5814,8 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         # Whether the caller asked for `_rowid`. Distinct from the row ids
         # `_run_hybrid` always requests on both legs for fusion/reranking.
         self._caller_requested_row_id = False
+        # Execution-scoped cache active only during `_execute_hybrid_page`.
+        self._hybrid_exec_cache: Optional[dict[str, Any]] = None
 
     def order_by(self, ordering: _OrderingInput = None) -> Self:
         """
@@ -5977,6 +5996,22 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         builder._table = pinned
         return builder, schema
 
+    def _prepare_blob_execution(
+        self, blob_mode: BlobMode, schema: Optional[pa.Schema] = None
+    ) -> tuple[dict[str, str], Optional[pa.Schema]]:
+        validate_blob_mode(blob_mode)
+        self._ensure_scan_memory_bounds_supported()
+        cache = self._hybrid_exec_cache
+        if (
+            cache is not None
+            and blob_mode == "bytes"
+            and not _is_remote_query_table(self._table)
+        ):
+            if schema is None:
+                schema = self._table.schema
+            cache["schema"] = schema
+        return super()._prepare_blob_execution(blob_mode, schema=schema)
+
     def _execute_hybrid_page(
         self,
         *,
@@ -5986,28 +6021,42 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         for_batches: bool = False,
     ) -> tuple[LanceHybridQueryBuilder, pa.Table, dict[str, str], Optional[pa.Schema]]:
         validate_blob_mode(blob_mode)
-        snapshot = self._late_materialization_snapshot()
-        if snapshot is not None:
-            pinned, pinned_schema = snapshot
-            sources, _ = pinned._prepare_blob_execution(blob_mode, schema=pinned_schema)
-            try:
-                results = pinned._run_hybrid(
-                    timeout=timeout, schema=pinned_schema, late_materialize=True
+        exec_cache: dict[str, Any] = {}
+        pinned: Optional[LanceHybridQueryBuilder] = None
+        builder: Optional[LanceHybridQueryBuilder] = None
+        prev_cache = self._hybrid_exec_cache
+        self._hybrid_exec_cache = exec_cache
+        try:
+            snapshot = self._late_materialization_snapshot()
+            if snapshot is not None:
+                pinned, pinned_schema = snapshot
+                sources, _ = pinned._prepare_blob_execution(
+                    blob_mode, schema=pinned_schema
                 )
-            except Exception as error:
-                if not _wal_hybrid._is_wal_row_id_refusal(error):
-                    raise
-                # The original eager path handles the refusal and any PK retry.
-            else:
-                return pinned, results, sources, pinned_schema
+                try:
+                    results = pinned._run_hybrid(
+                        timeout=timeout, schema=pinned_schema, late_materialize=True
+                    )
+                except Exception as error:
+                    if not _wal_hybrid._is_wal_row_id_refusal(error):
+                        raise
+                    # The original eager path handles the refusal and any PK retry.
+                else:
+                    return pinned, results, sources, pinned_schema
 
-        if for_batches:
-            builder, sources, schema = self._prepare_batch_execution(blob_mode)
-        else:
-            builder = self
-            sources, schema = self._prepare_blob_execution(blob_mode, schema=schema)
-        results = builder._rank_hybrid(timeout=timeout, schema=schema)
-        return builder, results, sources, schema
+            if for_batches:
+                builder, sources, schema = self._prepare_batch_execution(blob_mode)
+            else:
+                builder = self
+                sources, schema = self._prepare_blob_execution(blob_mode, schema=schema)
+            results = builder._rank_hybrid(timeout=timeout, schema=schema)
+            return builder, results, sources, schema
+        finally:
+            self._hybrid_exec_cache = prev_cache
+            if pinned is not None:
+                pinned._hybrid_exec_cache = None
+            if builder is not None and builder is not self:
+                builder._hybrid_exec_cache = None
 
     def _rank_hybrid(
         self, *, timeout: Optional[timedelta], schema: Optional[pa.Schema]
@@ -6022,6 +6071,23 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             caller_requested_row_id=self._caller_requested_row_id,
         )
 
+    def _reuse_prepared_builders(
+        self, *, schema: Optional[pa.Schema], force_pk_fusion: bool
+    ) -> bool:
+        cache = self._hybrid_exec_cache
+        if cache is None:
+            return False
+        cached = cache.pop("builders", None)
+        if cached is None:
+            return False
+        cached_owner, cached_table, cached_schema, cached_force_pk = cached
+        return (
+            cached_owner is self
+            and cached_table is self._table
+            and cached_schema is schema
+            and cached_force_pk == force_pk_fusion
+        )
+
     def _prepare_hybrid_legs(
         self,
         *,
@@ -6029,7 +6095,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         late_materialize: bool,
         force_pk_fusion: bool = False,
     ) -> tuple[bool, bool]:
-        self._create_query_builders(schema=schema, force_pk_fusion=force_pk_fusion)
+        if not self._reuse_prepared_builders(
+            schema=schema, force_pk_fusion=force_pk_fusion
+        ):
+            self._create_query_builders(schema=schema, force_pk_fusion=force_pk_fusion)
         fts_query, vector_query = self._fts_query, self._vector_query
         batched_vector_query = (
             _multivector_batch_dim(vector_query._execution_query_object().vector)
@@ -6884,8 +6953,13 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         return builder, late_materialize
 
     def _blob_output_schema(self) -> pa.Schema:
-        self._create_query_builders()
-        return self._vector_query.output_schema()
+        cache = self._hybrid_exec_cache
+        schema = cache.get("schema") if cache is not None else None
+        self._create_query_builders(schema=schema)
+        output_schema = self._vector_query.output_schema()
+        if cache is not None:
+            cache["builders"] = (self, self._table, schema, False)
+        return output_schema
 
     def _create_query_builders(
         self, *, schema: Optional[pa.Schema] = None, force_pk_fusion: bool = False
@@ -6904,9 +6978,23 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             fts_columns=self._fts_columns,
             fast_search=self._fast_search,
         )
-        vector_query = self._query_to_vector(
-            self._table, vector_query, self._vector_column, schema
-        )
+        cache = self._hybrid_exec_cache
+        if cache is not None and isinstance(vector_query, str):
+            embed_schema = schema if schema is not None else self._table.schema
+            metadata = (embed_schema.metadata or {}).get(b"embedding_functions")
+            vector_key = (vector_query, self._vector_column, metadata)
+            cached_vector = cache.get("vector")
+            if cached_vector is not None and cached_vector[0] == vector_key:
+                vector_query = cached_vector[1]
+            else:
+                vector_query = self._query_to_vector(
+                    self._table, vector_query, self._vector_column, embed_schema
+                )
+                cache["vector"] = (vector_key, vector_query)
+        else:
+            vector_query = self._query_to_vector(
+                self._table, vector_query, self._vector_column, schema
+            )
         self._vector_query = LanceVectorQueryBuilder(
             self._table,
             vector_query,
