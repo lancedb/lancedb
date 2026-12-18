@@ -109,6 +109,7 @@ class EmbeddingFunction(BaseModel, ABC):
     _original_args: dict = PrivateAttr()
     _registry_name: str = PrivateAttr()
     _registry_variable_tokens: dict[str, object] = PrivateAttr(default_factory=dict)
+    _registry_generation: int = PrivateAttr(default=0)
 
     @classmethod
     def create(cls, **kwargs):

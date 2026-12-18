@@ -194,6 +194,9 @@ class EmbeddingFunctionRegistry:
         self._allowed_endpoints: Set[str] = set()
         self._allowed_functions: Set[str] = set()
         self._trusted_configs: Set[Tuple[str, str]] = set()
+        # Bumped by reset() so cached restored functions, whose trust approvals
+        # were just cleared, are restored and checked again.
+        self._reset_generation: int = 0
 
     def register(self, alias: Optional[str] = None, *, safe_to_restore: bool = False):
         """
@@ -251,6 +254,7 @@ class EmbeddingFunctionRegistry:
         self._allowed_endpoints = set()
         self._allowed_functions = set()
         self._trusted_configs = set()
+        self._reset_generation += 1
 
     def get(self, name: str) -> Type[EmbeddingFunction]:
         """
@@ -360,6 +364,7 @@ class EmbeddingFunctionRegistry:
             func._original_args = args
             func._registry_name = name
             func._registry_variable_tokens = variable_tokens
+            func._registry_generation = self._reset_generation
             return func
         if inspectable:
             # Unresolved sensitive values stand in for the real ones, so
@@ -422,6 +427,7 @@ class EmbeddingFunctionRegistry:
         func._original_args = args
         func._registry_name = name
         func._registry_variable_tokens = variable_tokens
+        func._registry_generation = self._reset_generation
         return func
 
     def _function_approved(self, name: str, args: dict) -> bool:

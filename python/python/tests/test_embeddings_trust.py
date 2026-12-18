@@ -7,6 +7,7 @@ itself trust: remote model code and custom endpoints need approval from the
 process that opens the table.
 """
 
+import copy
 import enum
 import json
 import warnings
@@ -1194,3 +1195,68 @@ def test_reset_clears_function_approvals(unmarked_function):
     func = registry.parse_functions(metadata_for("unmarked", {"name": "anything"}))
     assert isinstance(func["vector"].function, UntrustedEmbeddingFunction)
     assert not registry._secret_variables
+
+
+@pytest.mark.parametrize("write", ["add", "merge_insert"])
+def test_registry_reset_revokes_trust_for_a_warm_table_cache(
+    monkeypatch, tmp_path, write
+):
+    registry = get_registry()
+    # reset() rebinds these, so monkeypatch restores the originals afterwards.
+    for attr in (
+        "_functions",
+        "_safe_to_restore",
+        "_variables",
+        "_variable_versions",
+        "_secret_variables",
+        "_allowed_remote_code",
+        "_allowed_endpoints",
+        "_allowed_functions",
+        "_trusted_configs",
+        "_reset_generation",
+    ):
+        monkeypatch.setattr(registry, attr, copy.copy(getattr(registry, attr)))
+
+    calls = []
+
+    class NoVariables(TextEmbeddingFunction):
+        name: str = "default"
+
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            calls.append(list(texts))
+            return [[1.0, 2.0] for _ in texts]
+
+    registry.register("no-variables")(NoVariables)
+    func = registry.get("no-variables").create(name="custom")
+    db = lancedb.connect(tmp_path)
+    db.create_table(
+        "t",
+        data=[{"id": 1, "text": "hello"}],
+        embedding_functions=[
+            EmbeddingFunctionConfig(
+                source_column="text", vector_column="vector", function=func
+            )
+        ],
+    )
+    table = db.open_table("t")
+
+    def run(text):
+        row = [{"id": 2, "text": text}]
+        if write == "add":
+            table.add(row)
+        else:
+            table.merge_insert("id").when_not_matched_insert_all().execute(row)
+
+    run("warm")  # restores the function and fills the table's cache
+    assert calls[-1] == ["warm"]
+
+    registry.reset()
+    registry.register("no-variables")(NoVariables)  # no allow_function again
+    calls.clear()
+
+    with pytest.raises(UntrustedEmbeddingConfigError):
+        run("after reset")
+    assert calls == []

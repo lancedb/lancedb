@@ -1759,31 +1759,54 @@ class _EmbeddingFunctionCache:
     loaded model) per vector column. Functions are restored lazily, one column
     at a time, so precomputed vectors never trigger a restore. An entry is
     restored again when its configuration changed, when it was blocked as an
-    UntrustedEmbeddingFunction, or when a variable it references was updated.
+    UntrustedEmbeddingFunction, when a variable it references was updated, or
+    when the registry was reset.
     """
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._entries: dict[str, tuple[str, dict, EmbeddingFunction]] = {}
+        self._entries: dict[str, EmbeddingFunction] = {}
 
-    def resolve(self, vector_column: str, name: str, args: dict) -> EmbeddingFunction:
+    @staticmethod
+    def _is_fresh(
+        registry: EmbeddingFunctionRegistry,
+        func: EmbeddingFunction,
+        name: str,
+        args: dict,
+    ) -> bool:
+        return (
+            func._registry_name == name
+            and func._original_args == args
+            and not isinstance(func, UntrustedEmbeddingFunction)
+            and func._registry_generation == registry._reset_generation
+            and all(
+                registry._variable_versions.get(variable) is token
+                for variable, token in func._registry_variable_tokens.items()
+            )
+        )
+
+    def resolve(
+        self,
+        vector_column: str,
+        name: str,
+        args: dict,
+        current: Optional[EmbeddingFunction] = None,
+    ) -> EmbeddingFunction:
+        """Return the function for a column, restoring it if it is stale.
+
+        `current` is a function restored elsewhere (such as a pinned snapshot's
+        seed) that is adopted when this cache has nothing for the column.
+        """
         registry = EmbeddingFunctionRegistry.get_instance()
         with self._lock:
-            entry = self._entries.get(vector_column)
-            if entry is not None:
-                cached_name, cached_args, func = entry
-                if (
-                    cached_name == name
-                    and cached_args == args
-                    and not isinstance(func, UntrustedEmbeddingFunction)
-                    and all(
-                        registry._variable_versions.get(variable) is token
-                        for variable, token in func._registry_variable_tokens.items()
-                    )
-                ):
-                    return func
+            func = self._entries.get(vector_column)
+            if func is None:
+                func = current
+            if func is not None and self._is_fresh(registry, func, name, args):
+                self._entries[vector_column] = func
+                return func
             func = registry._restore(name, args)
-            self._entries[vector_column] = (name, args, func)
+            self._entries[vector_column] = func
             return func
 
     def retain(self, vector_columns: Iterable[str]) -> None:
@@ -3522,23 +3545,15 @@ class Table(ABC):
             function_cache.retain(functions)
             cached = self._embedding_functions_cache = (raw, functions)
         else:
-            # Refresh blocked configs and changed variable bindings, while
-            # keeping other models loaded.
-            registry = EmbeddingFunctionRegistry.get_instance()
+            # Re-check each cached function, keeping fresh models loaded.
             restored = {}
             for column, config in cached[1].items():
                 func = config.function
-                if isinstance(func, UntrustedEmbeddingFunction) or any(
-                    registry._variable_versions.get(name) is not token
-                    for name, token in func._registry_variable_tokens.items()
-                ):
-                    restored[column] = config.model_copy(
-                        update={
-                            "function": function_cache.resolve(
-                                column, func._registry_name, func._original_args
-                            )
-                        }
-                    )
+                fresh = function_cache.resolve(
+                    column, func._registry_name, func._original_args, func
+                )
+                if fresh is not func:
+                    restored[column] = config.model_copy(update={"function": fresh})
             if restored:
                 functions = {**cached[1], **restored}
                 cached = self._embedding_functions_cache = (raw, functions)
