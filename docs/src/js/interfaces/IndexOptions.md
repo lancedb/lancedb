@@ -87,6 +87,10 @@ the build does not wait for it to settle. With this option set,
 `createIndexAsync` keeps the Node.js event loop alive until the build
 ends.
 
+When you build an index from a worker thread with this option set, keep
+the worker alive until the build finishes. If the worker is terminated
+while an event is waiting to be delivered, the build may never finish.
+
 If the callback throws or returns a rejected promise, the error is logged
 with `console.warn` and the build continues.
 
