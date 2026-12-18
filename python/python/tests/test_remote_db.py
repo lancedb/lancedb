@@ -5778,6 +5778,47 @@ def test_query_sync_hybrid():
         (table.search("puppy", query_type="hybrid").limit(42).to_list())
 
 
+@pytest.mark.parametrize(
+    "limit,ef,refine_factor,expected_ef",
+    [
+        # The window is 50 rows per side. ef is raised on the vector side only
+        # when the caller's own page fits in it.
+        (5, 10, None, 50),
+        (5, 10, 2, 100),
+        (20, 10, None, 10),
+    ],
+)
+def test_query_sync_hybrid_raises_ef_on_vector_side_only(
+    limit, ef, refine_factor, expected_ef
+):
+    seen = {}
+
+    def handler(body):
+        if "full_text_query" in body:
+            seen["fts"] = body
+            return pa.table({"_rowid": [1, 2, 3], "_score": [0.1, 0.2, 0.3]})
+        seen["vector"] = body
+        return pa.table({"_rowid": [1, 2, 3], "_distance": [0.1, 0.2, 0.3]})
+
+    config = EmbeddingFunctionConfig(
+        source_column="text",
+        vector_column="vector",
+        function=MockTextEmbeddingFunction.create(),
+    )
+    with query_test_table(
+        handler, vector_columns={"vector": 10}, embedding_functions=[config]
+    ) as table:
+        builder = table.search("puppy", query_type="hybrid").limit(limit).ef(ef)
+        if refine_factor is not None:
+            builder = builder.refine_factor(refine_factor)
+        builder.to_list()
+
+    assert seen["vector"]["k"] == 50
+    assert seen["vector"]["ef"] == expected_ef
+    assert seen["fts"]["k"] == 50
+    assert "ef" not in seen["fts"]
+
+
 class _IdDescendingReranker(Reranker):
     def _rerank(self, results):
         results = results.sort_by([("id", "descending")])

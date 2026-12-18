@@ -13,6 +13,7 @@ from lancedb.query import (
     LanceQueryBuilder,
     MatchQuery,
     _hybrid_sub_query_limit,
+    _hybrid_vector_ef,
 )
 from lancedb.embeddings import get_registry
 from lancedb.embeddings.base import TextEmbeddingFunction
@@ -27,7 +28,7 @@ import pytest
 import pytest_asyncio
 
 from lancedb.arrow import AsyncRecordBatchReader
-from lancedb.index import BTree, FTS, IvfFlat, IvfPq
+from lancedb.index import BTree, FTS, HnswSq, IvfFlat, IvfPq
 from lancedb.table import AsyncTable, LanceTable, Table
 
 
@@ -1718,6 +1719,170 @@ def _candidate_rows():
             ),
         }
     )
+
+
+# The default RRF window (50 rows per side) must not turn a query that fits an
+# explicit `ef` into an HNSW "ef must be greater than or equal to k" error. The
+# vector side raises `ef` to cover the window; the caller's own page must still
+# fit in `ef`, otherwise the query fails as it always did.
+_EF_CASES = [
+    pytest.param(5, 10, None, id="limit5-ef10"),
+    pytest.param(10, 10, None, id="limit10-ef10"),
+    pytest.param(5, 10, 2, id="limit5-ef10-refine2"),
+]
+_EF_TOO_SMALL = "ef must be greater than or equal to k"
+
+
+@pytest.mark.parametrize(
+    "limit,offset,reranker,ef,refine_factor,expected",
+    [
+        # Window is 50: ef is raised to window * refine_factor.
+        (5, 0, None, 10, None, 50),
+        (10, 0, None, 10, 0, 50),
+        (5, 0, None, 10, 2, 100),
+        (5, 5, RRFReranker(), 10, 1, 50),
+        # ef already covers the window: unchanged.
+        (5, 0, None, 50, None, 50),
+        (5, 0, None, 200, 2, 200),
+        # The caller's own page does not fit in ef: unchanged, so it still fails.
+        (20, 0, None, 10, None, 10),
+        (6, 0, None, 10, 2, 10),
+        (5, 6, None, 10, None, 10),
+        # No ef, an empty page, or a reranker that gets no floor: nothing to do.
+        (5, 0, None, None, None, None),
+        (0, 0, None, 10, None, 10),
+        (5, 0, _RecordingReranker(), 10, None, 10),
+    ],
+)
+def test_hybrid_vector_ef(limit, offset, reranker, ef, refine_factor, expected):
+    assert _hybrid_vector_ef(limit, offset, reranker, ef, refine_factor) == expected
+
+
+@pytest.mark.parametrize("limit,ef,refine_factor", _EF_CASES)
+def test_hybrid_query_explicit_ef_with_hnsw(tmpdir_factory, limit, ef, refine_factor):
+    table = lancedb.connect(str(tmpdir_factory.mktemp("data"))).create_table(
+        "t", _candidate_rows()
+    )
+    table.create_index(
+        metric="l2",
+        vector_column_name="vector",
+        index_type="IVF_HNSW_SQ",
+        num_partitions=1,
+    )
+    table.create_fts_index("text", with_position=False)
+
+    def query(limit):
+        builder = (
+            table.search(query_type="hybrid")
+            .vector([0.5, 0.5])
+            .text("match")
+            .limit(limit)
+            .ef(ef)
+        )
+        if refine_factor is not None:
+            builder = builder.refine_factor(refine_factor)
+        return builder
+
+    assert len(query(limit).to_list()) == limit
+    # The native KNN layer can wrap the error in a RuntimeError.
+    with pytest.raises((ValueError, RuntimeError), match=_EF_TOO_SMALL):
+        query(20).to_list()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit,ef,refine_factor", _EF_CASES)
+async def test_async_hybrid_query_explicit_ef_with_hnsw(
+    tmpdir_factory, limit, ef, refine_factor
+):
+    db = await lancedb.connect_async(str(tmpdir_factory.mktemp("data")))
+    table = await db.create_table("t", _candidate_rows())
+    await table.create_index("vector", config=HnswSq(num_partitions=1))
+    await table.create_index("text", config=FTS(with_position=False))
+
+    def query(limit):
+        builder = (
+            table.query()
+            .nearest_to([0.5, 0.5])
+            .nearest_to_text("match")
+            .limit(limit)
+            .ef(ef)
+        )
+        if refine_factor is not None:
+            builder = builder.refine_factor(refine_factor)
+        return builder
+
+    assert len(await query(limit).to_list()) == limit
+    # The native KNN layer can wrap the error in a RuntimeError.
+    with pytest.raises((ValueError, RuntimeError), match=_EF_TOO_SMALL):
+        await query(20).to_list()
+
+    # `ef` and `refine_factor` set on the vector query before it becomes a
+    # hybrid query are honored too.
+    builder = table.query().nearest_to([0.5, 0.5]).limit(limit).ef(ef)
+    if refine_factor is not None:
+        builder = builder.refine_factor(refine_factor)
+    assert len(await builder.nearest_to_text("match").to_list()) == limit
+
+
+def _stable_top_rows():
+    rng = np.random.default_rng(0)
+    random.seed(0)
+    words = "alpha beta gamma delta epsilon zeta eta theta iota kappa".split()
+    rows = [
+        {
+            "id": i,
+            "text": " ".join(random.choice(words) for _ in range(12)),
+            "vector": rng.random(16).astype("float32"),
+        }
+        for i in range(300)
+    ]
+    return rows, rng.random(16).astype("float32")
+
+
+def test_hybrid_query_ef_ignored_without_hnsw_index(tmpdir_factory):
+    # Without an HNSW index `ef` has no effect, so it must not shrink the
+    # rank-fusion window: the top result stays the same across limits.
+    rows, query_vec = _stable_top_rows()
+    table = lancedb.connect(str(tmpdir_factory.mktemp("data"))).create_table(
+        "t", data=rows
+    )
+    table.create_fts_index("text", with_position=False)
+
+    def top_id(limit):
+        result = (
+            table.search(query_type="hybrid")
+            .vector(query_vec)
+            .text("alpha beta gamma")
+            .limit(limit)
+            .ef(1)
+            .to_list()
+        )
+        assert len(result) == limit
+        return result[0]["id"]
+
+    assert top_id(1) == top_id(3) == top_id(10)
+
+
+@pytest.mark.asyncio
+async def test_async_hybrid_query_ef_ignored_without_hnsw_index(tmpdir_factory):
+    rows, query_vec = _stable_top_rows()
+    db = await lancedb.connect_async(str(tmpdir_factory.mktemp("data")))
+    table = await db.create_table("t", data=rows)
+    await table.create_index("text", config=FTS(with_position=False))
+
+    async def top_id(limit):
+        result = await (
+            table.query()
+            .nearest_to(query_vec)
+            .nearest_to_text("alpha beta gamma")
+            .limit(limit)
+            .ef(1)
+            .to_list()
+        )
+        assert len(result) == limit
+        return result[0]["id"]
+
+    assert await top_id(1) == await top_id(3) == await top_id(10)
 
 
 def test_hybrid_query_custom_reranker_keeps_candidate_budget(tmpdir_factory):

@@ -1001,6 +1001,34 @@ def _hybrid_sub_query_limit(
     return window
 
 
+def _hybrid_vector_ef(
+    limit: int,
+    offset: int,
+    reranker: Optional[Reranker],
+    ef: Optional[int],
+    refine_factor: Optional[int],
+) -> Optional[int]:
+    """The `ef` the vector side of a hybrid query searches with.
+
+    An HNSW search needs `ef` to be at least the number of rows it fetches,
+    which is the window times the refine factor. The rank-fusion window
+    (DEFAULT_HYBRID_RANK_WINDOW) can be larger than an explicit `ef` that was
+    valid for the caller's own page, so raise `ef` to cover the window. Only do
+    that when the caller's own `(limit + offset) * refine_factor` already fits in
+    `ef`: a page that did not fit still fails, as it did before the window
+    existed. This follows the rule the Rust hybrid path uses. `ef` is only ever
+    raised, and never set on the full-text side.
+    """
+    if ef is None or limit <= 0:
+        return ef
+    refine = max(refine_factor or 1, 1)
+    needed = _hybrid_sub_query_limit(limit, offset, reranker) * refine
+    requested = min(limit + offset, _U32_MAX) * refine
+    if ef < needed and requested <= ef:
+        return min(needed, _U32_MAX)
+    return ef
+
+
 # Number of rows a vector or full-text search returns when no limit was set on
 # it (`DEFAULT_TOP_K` in the Rust query builder).
 _DEFAULT_SEARCH_LIMIT = 10
@@ -6723,7 +6751,15 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         if self._refine_factor:
             self._vector_query.refine_factor(self._refine_factor)
         if self._ef:
-            self._vector_query.ef(self._ef)
+            self._vector_query.ef(
+                _hybrid_vector_ef(
+                    limit,
+                    self._offset or 0,
+                    self._reranker,
+                    self._ef,
+                    self._refine_factor,
+                )
+            )
         if self._approx_mode:
             self._vector_query.approx_mode(self._approx_mode)
         if self._bypass_vector_index:
@@ -8881,6 +8917,8 @@ class AsyncVectorQueryBase:
         data and the recall that you need to achieve.
         """
         self._inner.ef(ef)
+        # Kept in Python so a hybrid query can read it without an FFI call.
+        self._ef = ef
         return self
 
     def approx_mode(self, approx_mode: Literal["fast", "normal", "accurate"]) -> Self:
@@ -8944,6 +8982,7 @@ class AsyncVectorQueryBase:
         uncompressed vector.
         """
         self._inner.refine_factor(refine_factor)
+        self._refine_factor = refine_factor
         return self
 
     def distance_type(self, distance_type: str) -> Self:
@@ -9000,6 +9039,8 @@ class AsyncVectorQuery(
         self._reranker = None
         self._query_string = None
         self._force_local_namespace: bool = False
+        self._ef: Optional[int] = None
+        self._refine_factor: Optional[int] = None
 
     def _force_local_namespace_execution(self) -> "AsyncVectorQuery":
         """Mark this vector query to always execute locally (never namespace pushdown).
@@ -9097,27 +9138,29 @@ class AsyncVectorQuery(
             columns = []
 
         if isinstance(query, str):
-            return self._inherit_query_options(
-                AsyncHybridQuery(
-                    self._inner.nearest_to_text(
-                        {
-                            "query": query,
-                            "columns": columns,
-                            "operator": fts_query.operator,
-                        }
-                    ),
-                    self._table,
-                    reranker=self._reranker,
-                )
+            hybrid = AsyncHybridQuery(
+                self._inner.nearest_to_text(
+                    {
+                        "query": query,
+                        "columns": columns,
+                        "operator": fts_query.operator,
+                    }
+                ),
+                self._table,
+                reranker=self._reranker,
             )
-        # FullTextQuery object
-        return self._inherit_query_options(
-            AsyncHybridQuery(
+        else:
+            # FullTextQuery object
+            hybrid = AsyncHybridQuery(
                 self._inner.nearest_to_text({"query": query, "columns": columns}),
                 self._table,
                 reranker=self._reranker,
             )
-        )
+        # `ef` and `refine_factor` set before the conversion live on the inner
+        # query, and the hybrid builder tracks them in Python.
+        hybrid._ef = self._ef
+        hybrid._refine_factor = self._refine_factor
+        return self._inherit_query_options(hybrid)
 
     def _vector_batch_input(self) -> Optional[tuple[Optional[str], int]]:
         if hasattr(self._inner, "_multivector_meta"):
@@ -9318,6 +9361,8 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         # WAL-PK-FUSION: delete.
         # Set by `_create_child_queries` when the legs are fused on the key.
         self._pk_fusion: Optional[_wal_hybrid.PkFusion] = None
+        self._ef: Optional[int] = None
+        self._refine_factor: Optional[int] = None
 
     def rerank(
         self,
@@ -9506,6 +9551,14 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         vec_query.limit(sub_query_limit)
         fts_query.offset(0)
         vec_query.offset(0)
+        # The window can exceed an explicit `ef` that fit the caller's own page.
+        # Raise `ef` on the vector side to cover it (never on the FTS side).
+        if self._ef is not None:
+            vec_query.ef(
+                _hybrid_vector_ef(
+                    limit, offset, self._reranker, self._ef, self._refine_factor
+                )
+            )
 
         return fts_query, vec_query, limit, offset, schema
 
