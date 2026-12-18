@@ -42,6 +42,7 @@ from urllib.parse import urlparse
 from lancedb.scannable import (
     Scannable,
     _check_no_added_children,
+    _has_list_view,
     _checked_batches,
     _dataset_scanner_kwargs,
     _duckdb_relation_to_arrow,
@@ -1682,7 +1683,10 @@ def _iterator_to_reader(
 
     def _cast_batch_table(table: pa.Table) -> pa.Table:
         try:
-            if resolved_nulls:
+            if resolved_nulls or (
+                not table.schema.equals(schema)
+                and any(_has_list_view(field.type) for field in table.schema)
+            ):
                 _check_no_added_children(table.schema, schema)
             if resolved_nulls or not table.schema.equals(schema):
                 table = _without_list_views(table)
