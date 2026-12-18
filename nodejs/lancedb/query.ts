@@ -23,6 +23,7 @@ import { isBlobDescriptorField, isBlobField } from "./blob";
 import {
   InvalidInputError,
   TimeoutError as LanceTimeoutError,
+  NotSupportedError,
   UnsupportedMetadataError,
   bindErrorTranslator,
   materializeLanceError,
@@ -628,6 +629,32 @@ type PrepareQuery<T> = (
   deadlineMs?: number,
 ) => Promise<T>;
 
+const U64_MAX = 0xffff_ffff_ffff_ffffn;
+
+/**
+ * Check a scan memory bound before it reaches the native query. `null` and
+ * `undefined` reset the bound to the default.
+ */
+function scanMemoryBound(value: unknown, name: string): bigint | undefined {
+  if (value === null || value === undefined) {
+    return undefined;
+  }
+  const message = `${name} must be a positive safe integer or a positive u64 bigint, or null to use the default`;
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value <= 0) {
+      throw new RangeError(message);
+    }
+    return BigInt(value);
+  }
+  if (typeof value === "bigint") {
+    if (value <= 0n || value > U64_MAX) {
+      throw new RangeError(message);
+    }
+    return value;
+  }
+  throw new TypeError(message);
+}
+
 /** Common methods supported by all query types
  *
  * @see {@link Query}
@@ -650,6 +677,18 @@ export class QueryBase<
    * @hidden
    */
   protected blobContext?: QueryBlobContext;
+
+  /**
+   * Scan memory bounds this builder set (`true`) or reset (`false`).
+   * @hidden
+   */
+  protected scanMemoryBounds = new Map<string, boolean>();
+
+  /**
+   * The bounds of the builder this one prepares from, read at execution.
+   * @hidden
+   */
+  protected sourceScanMemoryBounds?: () => Set<string>;
 
   /**
    * @hidden
@@ -713,8 +752,20 @@ export class QueryBase<
   protected async getInner(
     trackTotalHits = false,
     deadlineMs?: number,
+    checkScanMemoryBounds = true,
   ): Promise<NativeQueryType> {
     if (this.deferred) {
+      // Rust rejects scan memory bounds on Enterprise tables, but preparing a
+      // deferred query reads the table schema first. Reject before that request.
+      if (
+        checkScanMemoryBounds &&
+        this.activeScanMemoryBounds().size > 0 &&
+        this.blobContext?.table.isNative() === false
+      ) {
+        throw new NotSupportedError(
+          "scan memory options (ioBufferSize, batchReadahead, fragmentReadahead, batchSizeBytes) are not supported on Enterprise tables; they apply only to Embedded scans",
+        );
+      }
       const calls = [...this.deferred.calls];
       const inner = bindErrorTranslator(
         await this.deferred.prepare(
@@ -835,6 +886,109 @@ export class QueryBase<
       this.blobContext = { ...this.blobContext, withRowId: true };
     }
     return this;
+  }
+
+  /**
+   * Set the most bytes an Embedded scan buffers from storage before it waits
+   * for the reader to catch up.
+   *
+   * This bounds the storage I/O buffer only, not the memory of the whole
+   * process. The setting applies to `toArrow`, `toArray`, batch iteration,
+   * `toResult`, `toPage`, `explainPlan`, `analyzePlan` and `outputSchema`.
+   *
+   * Only Embedded base-table scans support it. On an Enterprise table the
+   * query fails with `NotSupportedError` before any request is sent. On
+   * a table with an RTE write spec the query fails the same way unless it
+   * calls `useRTE(false)` to scan the base table.
+   *
+   * @param size - A positive number of bytes, as a safe integer or a
+   *   `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the default.
+   * @example
+   * ```ts
+   * const rows = await table.query().ioBufferSize(32 * 1024 * 1024).toArray();
+   * ```
+   */
+  ioBufferSize(size: number | bigint | null | undefined): this {
+    const value = scanMemoryBound(size, "ioBufferSize");
+    this.noteScanMemoryBound("ioBufferSize", value);
+    this.doCall((inner: NativeQueryType) => inner.ioBufferSize(value));
+    return this;
+  }
+
+  /**
+   * Set how many batches an Embedded scan decodes ahead of the reader.
+   *
+   * Applies to the same calls and has the same limits as
+   * {@link QueryBase#ioBufferSize}.
+   *
+   * @param readahead - A positive number of batches, as a safe integer or a
+   *   `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the default.
+   */
+  batchReadahead(readahead: number | bigint | null | undefined): this {
+    const value = scanMemoryBound(readahead, "batchReadahead");
+    this.noteScanMemoryBound("batchReadahead", value);
+    this.doCall((inner: NativeQueryType) => inner.batchReadahead(value));
+    return this;
+  }
+
+  /**
+   * Set how many fragments an Embedded scan reads from storage at the same
+   * time.
+   *
+   * This also applies when the scan keeps storage order. Set it to `1` to
+   * read one fragment at a time. Applies to the same calls and has the same
+   * limits as {@link QueryBase#ioBufferSize}.
+   *
+   * @param readahead - A positive number of fragments, as a safe integer or
+   *   a `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the
+   *   default.
+   */
+  fragmentReadahead(readahead: number | bigint | null | undefined): this {
+    const value = scanMemoryBound(readahead, "fragmentReadahead");
+    this.noteScanMemoryBound("fragmentReadahead", value);
+    this.doCall((inner: NativeQueryType) => inner.fragmentReadahead(value));
+    return this;
+  }
+
+  /**
+   * Set a target size in bytes for each batch an Embedded scan reads.
+   *
+   * This is a soft target, not a hard cap. A scan still returns rows larger
+   * than the target, and tables written with Lance file format 2.0 ignore
+   * the setting and log a warning. The row limit from
+   * `maxBatchLength` still applies, and a batch ends at whichever limit it
+   * reaches first. Applies to the same calls and has the same limits as
+   * {@link QueryBase#ioBufferSize}.
+   *
+   * @param size - A positive number of bytes, as a safe integer or a
+   *   `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the default.
+   */
+  batchSizeBytes(size: number | bigint | null | undefined): this {
+    const value = scanMemoryBound(size, "batchSizeBytes");
+    this.noteScanMemoryBound("batchSizeBytes", value);
+    this.doCall((inner: NativeQueryType) => inner.batchSizeBytes(value));
+    return this;
+  }
+
+  private noteScanMemoryBound(name: string, value: bigint | undefined): void {
+    this.scanMemoryBounds.set(name, value !== undefined);
+  }
+
+  /**
+   * The bounds the native query will have: the source's current bounds, then
+   * this builder's own calls, in the order the native query replays them.
+   * @hidden
+   */
+  protected activeScanMemoryBounds(): Set<string> {
+    const active = new Set(this.sourceScanMemoryBounds?.());
+    for (const [name, set] of this.scanMemoryBounds) {
+      if (set) {
+        active.add(name);
+      } else {
+        active.delete(name);
+      }
+    }
+    return active;
   }
 
   /**
@@ -1480,9 +1634,10 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
   protected override async getInner(
     trackTotalHits = false,
     deadlineMs?: number,
+    checkScanMemoryBounds = true,
   ): Promise<NativeVectorQuery> {
     if (trackTotalHits) throw unsupportedVectorMetadata();
-    return super.getInner(false, deadlineMs);
+    return super.getInner(false, deadlineMs, checkScanMemoryBounds);
   }
 
   /**
@@ -1755,7 +1910,9 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
         (reason) => ({ status: "rejected" as const, reason }),
       );
       const prepare = async () => {
-        const inner = await this.getInner();
+        // The new query already checked the bounds, including ones set on
+        // this builder after this call, before it calls prepare.
+        const inner = await this.getInner(false, undefined, false);
         const outcome = await settledVector;
         if (outcome.status === "rejected") {
           throw outcome.reason;
@@ -1765,10 +1922,14 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
       };
       // A string vector search may still need to call an embedding provider.
       // Keep that work behind the terminal operation even for batch queries.
-      return new VectorQuery(
+      const query = new VectorQuery(
         this.deferred ? prepare : prepare(),
         this.blobContext,
       );
+      if (this.deferred) {
+        query.sourceScanMemoryBounds = () => this.activeScanMemoryBounds();
+      }
+      return query;
     } else {
       this.doVectorCall((inner) => addQueryVectorToNative(inner, vector));
       return this;
