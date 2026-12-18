@@ -4496,6 +4496,163 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         self.blob_columns_impl().await
     }
 
+    async fn add_bases(&self, bases: Vec<crate::BasePath>) -> Result<()> {
+        self.check_mutable().await?;
+        if bases.is_empty() {
+            return Ok(());
+        }
+        for base in &bases {
+            if base.path.is_empty() {
+                return Err(Error::InvalidInput {
+                    message: "Storage base path must not be empty".into(),
+                });
+            }
+            if base.id != 0 {
+                return Err(Error::InvalidInput {
+                    message: "Registering table bases in LanceDB Enterprise does not accept explicit base IDs; set id to 0".into(),
+                });
+            }
+            if base.is_dataset_root {
+                return Err(Error::InvalidInput {
+                    message: "Registering dataset root bases is not supported through add_bases in LanceDB Enterprise".into(),
+                });
+            }
+        }
+
+        #[derive(Serialize)]
+        struct RemoteBasePathInput<'a> {
+            path: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            name: Option<&'a str>,
+            is_dataset_root: bool,
+        }
+
+        let mut body = serde_json::json!({
+            "bases": bases
+                .iter()
+                .map(|base| RemoteBasePathInput {
+                    path: &base.path,
+                    name: base.name.as_deref(),
+                    is_dataset_root: base.is_dataset_root,
+                })
+                .collect::<Vec<_>>(),
+        });
+        self.apply_branch_body(&mut body);
+
+        let request = self
+            .client
+            .post(&format!("/v1/table/{}/bases/add/", self.identifier))
+            .json(&body);
+        let freshness_request = self.snapshot_freshness_headers();
+        // Base registration mutates manifest metadata and is non-idempotent on
+        // duplicate names/paths, so avoid blind replay on ambiguous responses.
+        let (request_id, response) = self
+            .send_with_freshness(request, false, freshness_request)
+            .await?;
+        if response.status() == StatusCode::METHOD_NOT_ALLOWED
+            || response.status() == StatusCode::NOT_FOUND
+        {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            if status == StatusCode::METHOD_NOT_ALLOWED || text.trim().is_empty() {
+                return Err(Error::NotSupported {
+                    message: "Registering table bases is not supported by this server version"
+                        .into(),
+                });
+            }
+            return Err(Error::TableNotFound {
+                name: self.name.clone(),
+                source: text.into(),
+            });
+        }
+        let response = self.check_table_response(&request_id, response).await?;
+        let text = response.text().await.err_to_http(request_id.clone())?;
+
+        #[derive(Deserialize)]
+        struct AddBasesResponse {
+            #[serde(default)]
+            version: Option<u64>,
+        }
+
+        if !text.trim().is_empty() {
+            let parsed: AddBasesResponse =
+                serde_json::from_str(&text).map_err(|err| Error::Http {
+                    source: format!(
+                        "Failed to parse add_bases response: {}, body: {}",
+                        err, text
+                    )
+                    .into(),
+                    request_id,
+                    status_code: None,
+                })?;
+            if let Some(version) = parsed.version {
+                self.track_write_version(freshness_request, version);
+            }
+        }
+        Ok(())
+    }
+
+    async fn list_bases(&self) -> Result<Vec<crate::BasePath>> {
+        let mut body = serde_json::json!({});
+        if let Some(version) = *self.version.read().await {
+            body["version"] = serde_json::Value::from(version);
+        }
+        self.apply_branch_body(&mut body);
+
+        let request = self
+            .client
+            .post(&format!("/v1/table/{}/bases/list/", self.identifier))
+            .json(&body);
+        let (request_id, response) = self.send(request, true).await?;
+        if response.status() == StatusCode::METHOD_NOT_ALLOWED
+            || response.status() == StatusCode::NOT_FOUND
+        {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            if status == StatusCode::METHOD_NOT_ALLOWED || text.trim().is_empty() {
+                return Err(Error::NotSupported {
+                    message: "Listing table bases is not supported by this server version".into(),
+                });
+            }
+            return Err(Error::TableNotFound {
+                name: self.name.clone(),
+                source: text.into(),
+            });
+        }
+        let response = self.check_table_response(&request_id, response).await?;
+        let text = response.text().await.err_to_http(request_id.clone())?;
+
+        #[derive(Deserialize)]
+        struct RemoteBasePath {
+            id: u32,
+            path: String,
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            is_dataset_root: bool,
+        }
+
+        #[derive(Deserialize)]
+        struct ListBasesResponse {
+            bases: Vec<RemoteBasePath>,
+        }
+
+        let parsed: ListBasesResponse = serde_json::from_str(&text).map_err(|err| Error::Http {
+            source: format!(
+                "Failed to parse list_bases response: {}, body: {}",
+                err, text
+            )
+            .into(),
+            request_id,
+            status_code: None,
+        })?;
+        Ok(parsed
+            .bases
+            .into_iter()
+            .map(|base| crate::BasePath::new(base.id, base.path, base.name, base.is_dataset_root))
+            .collect())
+    }
+
     async fn fetch_blobs(&self, column: &str, row_ids: &[u64]) -> Result<LargeBinaryArray> {
         self.fetch_blobs_impl(column, row_ids).await
     }
@@ -9305,11 +9462,138 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_table_bases_are_unsupported_in_enterprise() {
-        let table = Table::new_with_handler("my_table", |_| -> http::Response<String> {
-            panic!("registering bases must not send a request to the server");
+    async fn test_remote_add_and_list_bases() {
+        let requests = Arc::new(std::sync::Mutex::new(
+            Vec::<(String, serde_json::Value)>::new(),
+        ));
+        let recorded = requests.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            let path = request.url().path().to_string();
+            let body: serde_json::Value = request
+                .body()
+                .and_then(|b| b.as_bytes())
+                .map(|bytes| serde_json::from_slice(bytes).unwrap())
+                .unwrap_or(serde_json::Value::Null);
+            recorded.lock().unwrap().push((path.clone(), body));
+            match path.as_str() {
+                "/v1/table/my_table/bases/add/" => http::Response::builder()
+                    .status(200)
+                    .body(r#"{"version":7,"bases":[{"id":1,"path":"s3://bucket/media","name":"media","is_dataset_root":false},{"id":2,"path":"s3://bucket/extra","name":null,"is_dataset_root":false}]}"#.to_string())
+                    .unwrap(),
+                "/v1/table/my_table/bases/list/" => http::Response::builder()
+                    .status(200)
+                    .body(r#"{"bases":[{"id":1,"path":"s3://bucket/media","name":"media","is_dataset_root":false},{"id":2,"path":"s3://bucket/extra","name":null,"is_dataset_root":false}]}"#.to_string())
+                    .unwrap(),
+                other => panic!("unexpected path: {other}"),
+            }
         });
-        let error = table
+
+        // Empty list is a local no-op.
+        table.add_bases(vec![]).await.unwrap();
+        assert!(requests.lock().unwrap().is_empty());
+
+        // Client-side validation rejects explicit non-zero IDs, empty paths, and dataset roots.
+        let err = table
+            .add_bases(vec![crate::BasePath::new(
+                3,
+                "s3://bucket/media/".into(),
+                None,
+                false,
+            )])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "got {err:?}");
+        let err = table
+            .add_bases(vec![crate::BasePath::new(
+                0,
+                "s3://bucket/media/".into(),
+                None,
+                true,
+            )])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "got {err:?}");
+        let err = table
+            .add_bases(vec![crate::BasePath::new(0, String::new(), None, false)])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "got {err:?}");
+        assert!(requests.lock().unwrap().is_empty());
+
+        table
+            .add_bases(vec![
+                crate::BasePath::new(0, "s3://bucket/media".into(), Some("media".into()), false),
+                crate::BasePath::new(0, "s3://bucket/extra".into(), None, false),
+            ])
+            .await
+            .unwrap();
+        let bases = table.list_bases().await.unwrap();
+        assert_eq!(
+            bases,
+            vec![
+                crate::BasePath::new(1, "s3://bucket/media".into(), Some("media".into()), false),
+                crate::BasePath::new(2, "s3://bucket/extra".into(), None, false),
+            ]
+        );
+
+        let calls = requests.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "/v1/table/my_table/bases/add/");
+        assert_eq!(calls[0].1["bases"].as_array().unwrap().len(), 2);
+        assert_eq!(calls[1].0, "/v1/table/my_table/bases/list/");
+    }
+
+    #[tokio::test]
+    async fn test_remote_list_bases_forwards_checked_out_version_and_branch() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let recorded = seen.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            let body: serde_json::Value = request
+                .body()
+                .and_then(|b| b.as_bytes())
+                .map(|bytes| serde_json::from_slice(bytes).unwrap())
+                .unwrap_or(serde_json::Value::Null);
+            match request.url().path() {
+                "/v1/table/my_table/describe/" => http::Response::builder()
+                    .status(200)
+                    .body(r#"{"version":5,"schema":{"fields":[]}}"#.to_string())
+                    .unwrap(),
+                "/v1/table/my_table/branches/list/" => http::Response::builder()
+                    .status(200)
+                    .body(
+                        r#"{"branches":{"exp":{"parentVersion":2,"createAt":1,"manifestSize":1}}}"#
+                            .to_string(),
+                    )
+                    .unwrap(),
+                "/v1/table/my_table/bases/list/" => {
+                    recorded.lock().unwrap().push(body);
+                    http::Response::builder()
+                        .status(200)
+                        .body(r#"{"bases":[]}"#.to_string())
+                        .unwrap()
+                }
+                other => panic!("unexpected path: {other}"),
+            }
+        });
+
+        let branched = table.checkout_branch("exp", None).await.unwrap();
+        branched.checkout(5).await.unwrap();
+        assert!(branched.list_bases().await.unwrap().is_empty());
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["version"], 5);
+        assert_eq!(calls[0]["branch"], "exp");
+    }
+
+    #[tokio::test]
+    async fn test_remote_bases_old_server_returns_not_supported() {
+        let table = Table::new_with_handler("my_table", |_| {
+            http::Response::builder()
+                .status(404)
+                .body(String::new())
+                .unwrap()
+        });
+        let err = table
             .add_bases(vec![crate::BasePath::new(
                 0,
                 "s3://bucket/media/".into(),
@@ -9318,14 +9602,9 @@ mod tests {
             )])
             .await
             .unwrap_err();
-        assert!(matches!(
-            error,
-            Error::NotSupported { ref message } if message.contains("Registering table bases")
-        ));
-        assert!(matches!(
-            table.list_bases().await.unwrap_err(),
-            Error::NotSupported { ref message } if message.contains("Listing table bases")
-        ));
+        assert!(matches!(err, Error::NotSupported { .. }), "got {err:?}");
+        let err = table.list_bases().await.unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "got {err:?}");
     }
 
     #[tokio::test]

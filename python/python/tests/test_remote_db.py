@@ -10879,3 +10879,99 @@ async def test_remote_output_schema_preserves_http_error_without_bounds(sync_api
                 await table.query().output_schema()
             assert exc_info.value.status_code == 403
             assert exc_info.value.request_id == request_id_holder["request_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_api", [True, False], ids=["sync", "async"])
+async def test_remote_table_add_and_list_bases(sync_api):
+    seen = []
+
+    def handler(request):
+        length = int(request.headers.get("Content-Length", "0") or "0")
+        raw = request.rfile.read(length) if length else b""
+        payload = json.loads(raw) if raw else {}
+        seen.append((request.path, payload))
+        if request.path.endswith("/describe/"):
+            body = {"version": 3, "schema": {"fields": []}}
+        elif request.path.endswith("/bases/add/"):
+            body = {
+                "version": 4,
+                "bases": [
+                    {
+                        "id": 1,
+                        "path": "s3://bucket/media",
+                        "name": "media",
+                        "is_dataset_root": False,
+                    },
+                    {
+                        "id": 2,
+                        "path": "s3://bucket/extra",
+                        "name": None,
+                        "is_dataset_root": False,
+                    },
+                ],
+            }
+        elif request.path.endswith("/bases/list/"):
+            body = {
+                "bases": [
+                    {
+                        "id": 1,
+                        "path": "s3://bucket/media",
+                        "name": "media",
+                        "is_dataset_root": False,
+                    },
+                    {
+                        "id": 2,
+                        "path": "s3://bucket/extra",
+                        "name": None,
+                        "is_dataset_root": False,
+                    },
+                ]
+            }
+        else:
+            raise AssertionError(f"unexpected path: {request.path}")
+        request.send_response(200)
+        request.send_header("Content-Type", "application/json")
+        request.end_headers()
+        request.wfile.write(json.dumps(body).encode())
+
+    if sync_api:
+        with mock_lancedb_connection(handler) as db:
+            table = db.open_table("test")
+            table.add_bases(
+                [
+                    lancedb.BasePath(path="s3://bucket/media", name="media"),
+                    "s3://bucket/extra",
+                ]
+            )
+            bases = table.list_bases()
+            assert [(b.id, b.path, b.name, b.is_dataset_root) for b in bases] == [
+                (1, "s3://bucket/media", "media", False),
+                (2, "s3://bucket/extra", None, False),
+            ]
+            with pytest.raises(ValueError, match="dataset root"):
+                table.add_bases(
+                    lancedb.BasePath(path="s3://bucket/root", is_dataset_root=True)
+                )
+    else:
+        async with mock_lancedb_connection_async(handler) as db:
+            table = await db.open_table("test")
+            await table.add_bases(
+                [
+                    lancedb.BasePath(path="s3://bucket/media", name="media"),
+                    "s3://bucket/extra",
+                ]
+            )
+            bases = await table.list_bases()
+            assert [(b.id, b.path, b.name, b.is_dataset_root) for b in bases] == [
+                (1, "s3://bucket/media", "media", False),
+                (2, "s3://bucket/extra", None, False),
+            ]
+            with pytest.raises(ValueError, match="dataset root"):
+                await table.add_bases(
+                    lancedb.BasePath(path="s3://bucket/root", is_dataset_root=True)
+                )
+
+    paths = [path for path, _ in seen]
+    assert "/v1/table/test/bases/add/" in paths
+    assert "/v1/table/test/bases/list/" in paths

@@ -4914,12 +4914,16 @@ class Table(ABC):
         """
 
     def add_bases(self, bases: Any) -> None:
-        """Register storage bases on the latest version of an Embedded table.
+        """Register storage bases on the latest version of the table.
 
         Accepts one base or a sequence of bases. A URI string registers a
         non-root base with no name. ``BasePath`` objects, equivalent dictionaries,
         and ``lance.DatasetBasePath`` objects can specify a name or dataset-root
         layout. Lance assigns IDs for bases supplied without an ID.
+
+        On LanceDB Enterprise tables, dataset-root bases and explicit non-zero
+        IDs are rejected; each cloud prefix must be covered by an authorized
+        storage integration.
 
         Examples
         --------
@@ -4930,9 +4934,11 @@ class Table(ABC):
         )
 
     def list_bases(self) -> list[BasePath]:
-        """List registered bases and their IDs in the current Embedded checkout.
+        """List registered bases and their IDs in the current table checkout.
 
-        The result reflects the current snapshot. Ordering is unspecified.
+        The result reflects the current snapshot. On LanceDB Enterprise tables,
+        only external bases are returned (internal branch/clone/placement bases
+        are omitted). Ordering is unspecified.
 
         ```python
         for base in table.list_bases():

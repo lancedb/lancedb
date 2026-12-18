@@ -60,6 +60,7 @@ from lancedb.functions import (
     RefreshColumnResult,
 )
 from lancedb.remote.db import LOOP
+from lancedb.schema import BasePath
 from lancedb.table import (
     IndexConfigType,
     _legacy_create_index_params,
@@ -1637,6 +1638,12 @@ class RemoteTable(Table):
 
     def fetch_blob_ranges(self, column: str, requests) -> pa.LargeBinaryArray:
         return LOOP.run(self._table.fetch_blob_ranges(column, list(requests)))
+
+    def add_bases(self, bases: Any) -> None:
+        return LOOP.run(self._table.add_bases(bases))
+
+    def list_bases(self) -> list[BasePath]:
+        return LOOP.run(self._table.list_bases())
 
     def fetch_blob_files(
         self,
