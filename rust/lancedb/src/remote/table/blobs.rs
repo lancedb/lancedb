@@ -49,6 +49,8 @@ const MAX_FETCH_BLOB_RANGE_BYTES: u64 = 64 * 1024 * 1024;
 // Refresh shortly before expiry so a request does not start with a URL that
 // expires while it is being signed and sent.
 const BLOB_PRESIGN_REFRESH_SKEW: Duration = Duration::from_secs(30);
+// Retry after a rolling upgrade without probing an older node on every open.
+const BLOB_METADATA_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const DIRECT_RANGE_PART_SIZE: usize = 16 * 1024 * 1024;
 
 fn is_blob_locations_unavailable(error: &Error) -> bool {
@@ -2656,7 +2658,14 @@ impl<S: HttpSend> RemoteTable<S> {
         let presign = allow_locations && self.blob_locations_supported.load(Ordering::Relaxed);
         // Only ordinary file opens can skip the descriptor query. Direct
         // reads need storage kinds, and legacy range reads keep their protocol.
-        let metadata_only = allow_locations && !presign && read_snapshot.is_none();
+        let metadata_only = allow_locations
+            && !presign
+            && read_snapshot.is_none()
+            && self
+                .blob_metadata_retry_at
+                .lock()
+                .unwrap()
+                .is_none_or(|retry_at| tokio::time::Instant::now() >= retry_at);
         let sizes = match self
             .fetch_blob_sizes(column, row_ids, &mut snapshot, metadata_only)
             .await
@@ -3143,8 +3152,9 @@ impl<S: HttpSend> RemoteTable<S> {
                     );
                     continue;
                 }
-                // Keep any earlier pin, and avoid probing the same unsupported
-                // route on every remaining chunk of this selection.
+                // Remember only the unsupported operation, never a response or snapshot.
+                *self.blob_metadata_retry_at.lock().unwrap() =
+                    Some(tokio::time::Instant::now() + BLOB_METADATA_RETRY_INTERVAL);
                 metadata_only = false;
             }
             let legacy_chunk_seen = index > 0 && snapshot.identity.is_none();
@@ -4091,6 +4101,44 @@ mod tests {
                 .body(Vec::new())
                 .unwrap(),
         )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn legacy_blob_metadata_probe_recovers_after_upgrade() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let table = RemoteTable::new_mock(
+            "my_table".into(),
+            move |request| match observed.fetch_add(1, Ordering::SeqCst) {
+                0 => legacy_blob_locations(&request).unwrap(),
+                1 | 2 => {
+                    assert!(request.url().path().ends_with("/query/"));
+                    offset_descriptor_response(
+                        &[(0, 10, Some((BlobKind::Packed, 4)))],
+                        Some(7),
+                        Some(SNAPSHOT_A),
+                    )
+                }
+                3 => {
+                    assert!(request.url().path().ends_with("/blob_locations/"));
+                    http::Response::builder()
+                        .header(VERSION_HEADER, "7")
+                        .header(QUERY_SNAPSHOT_HEADER, SNAPSHOT_A)
+                        .body(br#"{"metadata_only":true,"sizes":[5]}"#.to_vec())
+                        .unwrap()
+                }
+                _ => panic!("unexpected extra metadata request"),
+            },
+            Some(Version::new(1, 16, 0)),
+        );
+        for expected in [4, 4, 5] {
+            if expected == 5 {
+                tokio::time::advance(BLOB_METADATA_RETRY_INTERVAL).await;
+            }
+            let files = table.fetch_blob_files("image", &[10]).await.unwrap();
+            assert_eq!(files[0].as_ref().unwrap().size(), expected);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 
     fn assert_blob_byte_pin(request: &Request) {

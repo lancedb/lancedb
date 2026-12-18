@@ -891,6 +891,12 @@ See [Table.fetchBlobs](Table.md#fetchblobs) for row-ID validity across versions.
 One missing or deleted row ID rejects the entire batch, including on remote
 tables; no partial handles are returned.
 
+For Enterprise snapshot verification, upgrade every serving node and
+ensure gateways forward the version and snapshot identity headers.
+During a rolling upgrade, missing or inconsistent echoes can cause an
+open or a later read to fail instead of returning data from another snapshot.
+Batch row IDs to amortize descriptor lookups on older servers.
+
 #### Parameters
 
 * **column**: `string`
