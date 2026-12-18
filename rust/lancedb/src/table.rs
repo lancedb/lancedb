@@ -5001,6 +5001,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_set_unenforced_primary_key_commits_only_key_metadata() {
+        use lance::dataset::transaction::Operation;
+        use lance_core::datatypes::{
+            LANCE_UNENFORCED_PRIMARY_KEY, LANCE_UNENFORCED_PRIMARY_KEY_POSITION,
+        };
+
+        let tmp_dir = tempdir().unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false)
+                .with_metadata(HashMap::from([("app.caption".into(), "Identifier".into())])),
+        ]));
+        let conn = ConnectBuilder::new(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = conn
+            .create_empty_table("t", schema)
+            .execute()
+            .await
+            .unwrap();
+
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+
+        let dataset = table.as_native().unwrap().dataset.get().await.unwrap();
+        let field = dataset.schema().field("id").unwrap();
+        assert_eq!(field.metadata["app.caption"], "Identifier");
+        assert_eq!(field.metadata[LANCE_UNENFORCED_PRIMARY_KEY_POSITION], "1");
+        let transaction = dataset.read_transaction().await.unwrap().unwrap();
+        let Operation::UpdateConfig {
+            field_metadata_updates,
+            ..
+        } = transaction.operation
+        else {
+            panic!("expected a field metadata update");
+        };
+        assert_eq!(field_metadata_updates.len(), 1);
+        let edit = &field_metadata_updates[&field.id];
+        assert!(
+            !edit.replace,
+            "primary-key metadata must be a key-level edit"
+        );
+        let entries = edit
+            .update_entries
+            .iter()
+            .map(|entry| (entry.key.as_str(), entry.value.as_deref()))
+            .collect::<HashMap<_, _>>();
+        assert_eq!(
+            entries,
+            HashMap::from([
+                (LANCE_UNENFORCED_PRIMARY_KEY, None),
+                (LANCE_UNENFORCED_PRIMARY_KEY_POSITION, Some("1")),
+            ])
+        );
+    }
+
+    #[tokio::test]
     async fn test_set_unenforced_primary_key_concurrent() {
         let tmp_dir = tempdir().unwrap();
         let uri = tmp_dir.path().to_str().unwrap();
