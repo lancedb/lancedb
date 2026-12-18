@@ -370,12 +370,13 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             result = client.contextualized_embed(
                 inputs=[[query]], model=self.name, input_type="query", **kwargs
             )
-            result = result.results[0]
+            return self._contextual_embeddings([query], result)
         else:
             result = client.embed(
                 texts=[query], model=self.name, input_type="query", **kwargs
             )
 
+        self._check_batch_size([query], result.embeddings)
         return [result.embeddings[0]]
 
     def compute_source_embeddings(
@@ -547,7 +548,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
                     input_type=input_type,
                     **kwargs,
                 )
-                return [document.embeddings[0] for document in result.results]
+                return self._contextual_embeddings(batch, result)
 
             return embed_batch
 
@@ -560,6 +561,14 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
                 return result.embeddings
 
             return embed_batch
+
+    def _contextual_embeddings(self, batch, result):
+        self._check_batch_size(batch, result.results)
+        embeddings = []
+        for text, document in zip(batch, result.results):
+            self._check_batch_size([text], document.embeddings)
+            embeddings.append(document.embeddings[0])
+        return embeddings
 
     @staticmethod
     def _check_batch_size(batch, embeddings):
