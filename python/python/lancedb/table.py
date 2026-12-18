@@ -11943,7 +11943,7 @@ class AsyncTable:
                 async_query = async_query.refine_factor(query.refine_factor)
             if query.vector_column:
                 async_query = async_query.column(query.vector_column)
-            if query.ef:
+            if query.ef is not None:
                 async_query = async_query.ef(query.ef)
             if query.approx_mode:
                 async_query = async_query.approx_mode(query.approx_mode)
