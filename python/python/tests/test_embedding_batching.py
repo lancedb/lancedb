@@ -427,6 +427,40 @@ def test_missing_embeddings_for_present_texts_are_an_error():
         Short().compute_source_embeddings(pa.array(["a", None, "b"]))
 
 
+@pytest.mark.parametrize("count", [0, 2])
+@pytest.mark.parametrize(
+    "method",
+    [
+        "compute_source_embeddings",
+        "compute_query_embeddings",
+        "compute_query_embeddings_with_retry",
+    ],
+)
+def test_direct_text_embeddings_reject_wrong_count(count, method):
+    class IncorrectCount(TextEmbeddingFunction):
+        def ndims(self):
+            return 1
+
+        def generate_embeddings(self, texts, *args, **kwargs):
+            return [np.zeros(1) for _ in range(count)]
+
+    with pytest.raises(ValueError, match=f"returned {count} embeddings for 1 inputs"):
+        getattr(IncorrectCount(max_retries=0), method)("hello")
+
+
+def test_direct_text_embeddings_preserve_array_result():
+    class ArrayResult(TextEmbeddingFunction):
+        def ndims(self):
+            return 1
+
+        def generate_embeddings(self, texts, *args, **kwargs):
+            return np.zeros((len(texts), 1))
+
+    result = ArrayResult().compute_source_embeddings(["a", "b"])
+    assert isinstance(result, np.ndarray)
+    assert result.shape == (2, 1)
+
+
 @pytest.mark.parametrize("bad", [{"batch_size": 0}, {"max_concurrency": 0}])
 def test_invalid_settings_are_rejected(bad):
     with pytest.raises(ValueError):
@@ -573,37 +607,3 @@ def test_add_embeds_in_slices_and_keeps_rows_aligned(tmp_path):
     # The settings come back with the table.
     restored = db.open_table("docs").embedding_functions["vector"].function
     assert (restored.batch_size, restored.max_concurrency) == (100, 4)
-
-
-@pytest.mark.parametrize("count", [0, 2])
-@pytest.mark.parametrize(
-    "method",
-    [
-        "compute_source_embeddings",
-        "compute_query_embeddings",
-        "compute_query_embeddings_with_retry",
-    ],
-)
-def test_direct_text_embeddings_reject_wrong_count(count, method):
-    class IncorrectCount(TextEmbeddingFunction):
-        def ndims(self):
-            return 1
-
-        def generate_embeddings(self, texts, *args, **kwargs):
-            return [np.zeros(1) for _ in range(count)]
-
-    with pytest.raises(ValueError, match=f"returned {count} embeddings for 1 inputs"):
-        getattr(IncorrectCount(max_retries=0), method)("hello")
-
-
-def test_direct_text_embeddings_preserve_array_result():
-    class ArrayResult(TextEmbeddingFunction):
-        def ndims(self):
-            return 1
-
-        def generate_embeddings(self, texts, *args, **kwargs):
-            return np.zeros((len(texts), 1))
-
-    result = ArrayResult().compute_source_embeddings(["a", "b"])
-    assert isinstance(result, np.ndarray)
-    assert result.shape == (2, 1)
