@@ -7487,4 +7487,101 @@ mod tests {
         assert_eq!(total_rows, 2);
         assert!(result.metadata().unwrap().next_page_token.is_some());
     }
+
+    #[tokio::test]
+    async fn test_hybrid_with_explicit_reranker_pushes_down_both_legs() {
+        use crate::index::Index;
+        use crate::index::scalar::FullTextSearchQuery;
+        use crate::query::{ExecutableQuery, QueryBase};
+        use crate::rerankers::rrf::RRFReranker;
+        use arrow_array::{FixedSizeListArray, Int32Array, StringArray, types::Float32Type};
+        use arrow_schema::{DataType, Field, Schema};
+        use lance_namespace_impls::DirectoryNamespaceBuilder;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CountingDirectoryNamespace {
+            inner: Arc<dyn LanceNamespace>,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl LanceNamespace for CountingDirectoryNamespace {
+            fn namespace_id(&self) -> String {
+                self.inner.namespace_id()
+            }
+
+            async fn query_table(
+                &self,
+                request: NsQueryTableRequest,
+            ) -> lance::Result<bytes::Bytes> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.query_table(request).await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let db = crate::connect(uri).execute().await.unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["hello world", "goodbye world"])),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        vec![
+                            Some(vec![Some(1.0_f32), Some(0.0)]),
+                            Some(vec![Some(0.0_f32), Some(1.0)]),
+                        ],
+                        2,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        let tbl = db.create_table("items", batch).execute().await.unwrap();
+        tbl.create_index(&["text"], Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let dir_ns: Arc<dyn LanceNamespace> =
+            Arc::new(DirectoryNamespaceBuilder::new(uri).build().await.unwrap());
+        let counting_ns = Arc::new(CountingDirectoryNamespace {
+            inner: dir_ns,
+            calls: AtomicUsize::new(0),
+        });
+        let mut native = tbl.as_native().unwrap().clone();
+        native.namespace_client = Some(counting_ns.clone());
+        native
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+        let push_tbl = crate::Table::from(Arc::new(native) as Arc<dyn crate::table::BaseTable>);
+
+        let batches = push_tbl
+            .query()
+            .nearest_to(&[1.0_f32, 0.0])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new("hello".to_string()))
+            .rerank(Arc::new(RRFReranker::default()))
+            .limit(2)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(!batches.is_empty());
+        assert_eq!(counting_ns.calls.load(Ordering::SeqCst), 2);
+    }
 }

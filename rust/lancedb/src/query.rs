@@ -2628,6 +2628,7 @@ impl VectorQuery {
         // clone query and specify we want to include row IDs, which can be needed for reranking
         let mut fts_query = Query::new(self.parent.clone());
         fts_query.request = self.request.base.clone();
+        fts_query.request.reranker = None;
         let mut vector_query = self.clone();
         // If a Dynamic or Expr projection aliases a non-`_rowid` expression to
         // `_rowid`, rename it temporarily so `with_row_id` (or WAL PK fusion)
