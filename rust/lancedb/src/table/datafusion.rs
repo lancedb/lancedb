@@ -40,7 +40,7 @@ use crate::{
     query::{QueryExecutionOptions, QueryFilter, QueryRequest, Select},
 };
 use arrow_schema::{DataType, Field};
-use lance_index::scalar::FullTextSearchQuery;
+use lance_index::scalar::{FullTextSearchQuery, inverted::SCORE_COL};
 
 /// An execution plan that erases Arrow schema-level metadata from its input's batches.
 ///
@@ -435,7 +435,7 @@ impl BaseTableAdapter {
     /// The generated `_score` column is exposed only in [`BlobSchema::Read`] mode.
     pub fn with_fts_query(&self, fts_query: FullTextSearchQuery) -> Self {
         // Add _score column to the schema
-        let score_field = Field::new("_score", DataType::Float32, true);
+        let score_field = Field::new(SCORE_COL, DataType::Float32, true);
         let mut fields = self.schema.fields().to_vec();
         fields.push(Arc::new(score_field));
         let schema = Arc::new(ArrowSchema::new(fields));
@@ -651,6 +651,15 @@ impl TableProvider for BaseTableAdapter {
                     } else if references_row_version(filter) {
                         // Keep the version predicate above the storage plan, whose
                         // distributed filter schema contains only stored columns.
+                        TableProviderFilterPushDown::Unsupported
+                    } else if self.fts_query.is_some()
+                        && self.blob_schema == BlobSchema::Read
+                        && filter
+                            .column_refs()
+                            .iter()
+                            .any(|column| column.name == SCORE_COL)
+                    {
+                        // The scanner evaluates pushed predicates before full-text scoring.
                         TableProviderFilterPushDown::Unsupported
                     } else {
                         TableProviderFilterPushDown::Exact
