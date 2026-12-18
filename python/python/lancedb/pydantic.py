@@ -61,6 +61,30 @@ def vector(dim: int, value_type: pa.DataType = pa.float32()):
     return Vector(dim, value_type)
 
 
+def _vector_item_schema(value_type: pa.DataType) -> CoreSchema:
+    """The Pydantic schema for one element of a ``Vector``.
+
+    Integer elements are bounded to the range the Arrow type can hold, so a
+    value such as 256 in a ``uint8`` vector fails validation instead of
+    failing later, when the row is converted to Arrow. Other Arrow types
+    have no element schema that matches the stored type, so they are
+    rejected here rather than silently validated as floats.
+    """
+    if isinstance(value_type, pa.DataType) and pa.types.is_integer(value_type):
+        bit_width = value_type.bit_width
+        if pa.types.is_signed_integer(value_type):
+            return core_schema.int_schema(
+                ge=-(2 ** (bit_width - 1)), le=2 ** (bit_width - 1) - 1
+            )
+        return core_schema.int_schema(ge=0, le=2**bit_width - 1)
+    if isinstance(value_type, pa.DataType) and pa.types.is_floating(value_type):
+        return core_schema.float_schema()
+    raise TypeError(
+        "value_type must be an integer or floating point Arrow type, "
+        f"got {value_type!r}"
+    )
+
+
 def Vector(
     dim: int, value_type: pa.DataType = pa.float32(), nullable: bool = True
 ) -> Type[FixedSizeListMixin]:
@@ -81,8 +105,9 @@ def Vector(
     Raises
     ------
     TypeError
-        If ``dim`` is a boolean or cannot be interpreted as an integer, or if
-        ``nullable`` is neither ``bool`` nor ``numpy.bool_``.
+        If ``dim`` is a boolean or cannot be interpreted as an integer, if
+        ``nullable`` is neither ``bool`` nor ``numpy.bool_``, or if
+        ``value_type`` is not an integer or floating point Arrow type.
     ValueError
         If ``dim`` is not positive.
     OverflowError
@@ -121,6 +146,7 @@ def Vector(
     # TODO: make a public parameterized type.
     dim = _validate_vector_dimension(dim, "dim")
     nullable = _validate_nullable(nullable)
+    item_schema = _vector_item_schema(value_type)
 
     class FixedSizeList(list, FixedSizeListMixin):
         def __repr__(self):
@@ -147,11 +173,7 @@ def Vector(
                 core_schema.list_schema(
                     min_length=dim,
                     max_length=dim,
-                    items_schema=(
-                        core_schema.int_schema()
-                        if pa.types.is_integer(value_type)
-                        else core_schema.float_schema()
-                    ),
+                    items_schema=item_schema,
                 ),
             )
 
@@ -187,8 +209,9 @@ def MultiVector(
     Raises
     ------
     TypeError
-        If ``dim`` is a boolean or cannot be interpreted as an integer, or if
-        ``nullable`` is neither ``bool`` nor ``numpy.bool_``.
+        If ``dim`` is a boolean or cannot be interpreted as an integer, if
+        ``nullable`` is neither ``bool`` nor ``numpy.bool_``, or if
+        ``value_type`` is not an integer or floating point Arrow type.
     ValueError
         If ``dim`` is not positive.
     OverflowError
@@ -215,6 +238,7 @@ def MultiVector(
 
     dim = _validate_vector_dimension(dim, "dim")
     nullable = _validate_nullable(nullable)
+    item_schema = _vector_item_schema(value_type)
 
     class MultiVectorList(list, FixedSizeListMixin):
         def __repr__(self):
@@ -246,11 +270,7 @@ def MultiVector(
                     items_schema=core_schema.list_schema(
                         min_length=dim,
                         max_length=dim,
-                        items_schema=(
-                            core_schema.int_schema()
-                            if pa.types.is_integer(value_type)
-                            else core_schema.float_schema()
-                        ),
+                        items_schema=item_schema,
                     ),
                 ),
             )
