@@ -128,6 +128,7 @@ from .functions import (
     FunctionErrors,
     AsyncFunctionErrors,
     FunctionProvenance,
+    FunctionErrorClassification,
     FunctionRetryPolicy,
     FunctionApplication,
     RefreshColumnResult as RefreshColumnJobResult,
@@ -5862,6 +5863,7 @@ class Table(ABC):
         gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
+        error_classification: Optional[FunctionErrorClassification] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
         max_failed_rows: Optional[int] = None,
@@ -5940,6 +5942,10 @@ class Table(ABC):
             Nonnegative total GPU budget for Function workers without changing
             the other resource limits. Unspecified resources inherit column defaults,
             then Function defaults, then deployment defaults. LanceDB Enterprise only.
+        error_classification: FunctionErrorClassification, optional
+            Replace the Function version's classification with these rules.
+            An empty classification selects platform-managed defaults.
+            Mutually exclusive with `retry_policy`. LanceDB Enterprise only.
         retry_policy: FunctionRetryPolicy, optional
             Override retries of failed user-code calls. Only use when repeating
             partial work is safe. Set max_attempts=1 to disable retries.
@@ -6012,6 +6018,7 @@ class Table(ABC):
         gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
+        error_classification: Optional[FunctionErrorClassification] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
         max_failed_rows: Optional[int] = None,
@@ -6089,6 +6096,10 @@ class Table(ABC):
             Nonnegative total GPU budget for Function workers without changing
             the other resource limits. Unspecified resources inherit column defaults,
             then Function defaults, then deployment defaults. LanceDB Enterprise only.
+        error_classification: FunctionErrorClassification, optional
+            Replace the Function version's classification with these rules.
+            An empty classification selects platform-managed defaults.
+            Mutually exclusive with `retry_policy`. LanceDB Enterprise only.
         retry_policy: FunctionRetryPolicy, optional
             Override retries of failed user-code calls. Only use when repeating
             partial work is safe. Set max_attempts=1 to disable retries.
@@ -9213,6 +9224,7 @@ class LanceTable(Table):
         gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
+        error_classification: Optional[FunctionErrorClassification] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
         max_failed_rows: Optional[int] = None,
@@ -9245,6 +9257,7 @@ class LanceTable(Table):
                 gpu_class=gpu_class,
                 total_gpu_count=total_gpu_count,
                 retry_policy=retry_policy,
+                error_classification=error_classification,
                 error_policy=error_policy,
                 max_failed_fraction=max_failed_fraction,
                 max_failed_rows=max_failed_rows,
@@ -9279,6 +9292,7 @@ class LanceTable(Table):
         gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
+        error_classification: Optional[FunctionErrorClassification] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
         max_failed_rows: Optional[int] = None,
@@ -9313,6 +9327,7 @@ class LanceTable(Table):
                     gpu_class=gpu_class,
                     total_gpu_count=total_gpu_count,
                     retry_policy=retry_policy,
+                    error_classification=error_classification,
                     error_policy=error_policy,
                     max_failed_fraction=max_failed_fraction,
                     max_failed_rows=max_failed_rows,
@@ -12481,6 +12496,7 @@ class AsyncTable:
         gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
+        error_classification: Optional[FunctionErrorClassification] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
         max_failed_rows: Optional[int] = None,
@@ -12559,6 +12575,10 @@ class AsyncTable:
             Nonnegative total GPU budget for Function workers without changing
             the other resource limits. Unspecified resources inherit column defaults,
             then Function defaults, then deployment defaults. LanceDB Enterprise only.
+        error_classification: FunctionErrorClassification, optional
+            Replace the Function version's classification with these rules.
+            An empty classification selects platform-managed defaults.
+            Mutually exclusive with `retry_policy`. LanceDB Enterprise only.
         retry_policy: FunctionRetryPolicy, optional
             Override retries of failed user-code calls. Only use when repeating
             partial work is safe. Set max_attempts=1 to disable retries.
@@ -12634,6 +12654,11 @@ class AsyncTable:
             retry_policy=None
             if retry_policy is None
             else FunctionRetryPolicy.model_validate(retry_policy).model_dump_json(),
+            error_classification=None
+            if error_classification is None
+            else FunctionErrorClassification.model_validate(
+                error_classification
+            ).model_dump_json(exclude_none=True),
             error_policy=error_policy,
             max_failed_fraction=max_failed_fraction,
             max_failed_rows=max_failed_rows,
@@ -12873,6 +12898,7 @@ class AsyncTable:
         gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
+        error_classification: Optional[FunctionErrorClassification] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
         max_failed_rows: Optional[int] = None,
@@ -12950,6 +12976,10 @@ class AsyncTable:
             Nonnegative total GPU budget for Function workers without changing
             the other resource limits. Unspecified resources inherit column defaults,
             then Function defaults, then deployment defaults. LanceDB Enterprise only.
+        error_classification: FunctionErrorClassification, optional
+            Replace the Function version's classification with these rules.
+            An empty classification selects platform-managed defaults.
+            Mutually exclusive with `retry_policy`. LanceDB Enterprise only.
         retry_policy: FunctionRetryPolicy, optional
             Override retries of failed user-code calls. Only use when repeating
             partial work is safe. Set max_attempts=1 to disable retries.
@@ -13042,6 +13072,11 @@ class AsyncTable:
                 retry_policy=None
                 if retry_policy is None
                 else FunctionRetryPolicy.model_validate(retry_policy).model_dump_json(),
+                error_classification=None
+                if error_classification is None
+                else FunctionErrorClassification.model_validate(
+                    error_classification
+                ).model_dump_json(exclude_none=True),
                 error_policy=error_policy,
                 max_failed_fraction=max_failed_fraction,
                 max_failed_rows=max_failed_rows,

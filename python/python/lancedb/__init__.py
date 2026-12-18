@@ -67,6 +67,8 @@ from .functions import (
     FunctionDryRunRowError as FunctionDryRunRowError,
     FunctionEnvironment as FunctionEnvironment,
     FunctionRegistrationRequest as FunctionRegistrationRequest,
+    FunctionErrorClassification as FunctionErrorClassification,
+    FunctionErrorRule as FunctionErrorRule,
     FunctionRetryPolicy as FunctionRetryPolicy,
     FunctionVersion as FunctionVersion,
     HuggingFaceModel as HuggingFaceModel,

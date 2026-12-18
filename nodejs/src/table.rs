@@ -2506,6 +2506,11 @@ pub struct RefreshColumnOptions {
     pub total_gpu_count: Option<f64>,
     /// Override retries of failed user-code calls for this refresh.
     pub retry_policy: Option<FunctionRetryPolicy>,
+    /// Replace the Function's error classification with platform-managed rules.
+    #[napi(
+        ts_type = "{ retryable?: Array<{ exceptionType?: string; messageContains?: string }>; nonRetryable?: Array<{ exceptionType?: string; messageContains?: string }> }"
+    )]
+    pub error_classification: Option<serde_json::Value>,
     /// `"fail"` stops on a row error; `"skip"` records it and continues,
     /// subject to the failure limits. The default is server-dependent.
     pub error_policy: Option<String>,
@@ -2641,6 +2646,10 @@ impl TryFrom<RefreshColumnOptions> for lancedb::table::RefreshColumnOptions {
             }
             converted
         });
+        options.error_classification = value
+            .error_classification
+            .map(node_error_classification)
+            .transpose()?;
         options.error_policy = match value.error_policy.as_deref() {
             None => None,
             Some("fail") => Some(lancedb::function::FunctionErrorPolicy::Fail),
@@ -2666,6 +2675,55 @@ impl TryFrom<RefreshColumnOptions> for lancedb::table::RefreshColumnOptions {
         options.max_executor_processes_per_worker = value.max_executor_processes_per_worker;
         Ok(options)
     }
+}
+
+fn node_error_classification(
+    value: serde_json::Value,
+) -> napi::Result<lancedb::function::FunctionErrorClassification> {
+    use lancedb::function::{FunctionErrorClassification, FunctionErrorRule};
+
+    #[derive(serde::Deserialize)]
+    #[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+    enum Classification {
+        Object {
+            #[serde(default)]
+            retryable: Vec<Rule>,
+            #[serde(default)]
+            non_retryable: Vec<Rule>,
+        },
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+    enum Rule {
+        Object {
+            exception_type: Option<String>,
+            message_contains: Option<String>,
+        },
+    }
+
+    fn convert(
+        Rule::Object {
+            exception_type,
+            message_contains,
+        }: Rule,
+    ) -> FunctionErrorRule {
+        let mut converted = FunctionErrorRule::default();
+        converted.exception_type = exception_type;
+        converted.message_contains = message_contains;
+        converted
+    }
+
+    let Classification::Object {
+        retryable,
+        non_retryable,
+    } = serde_json::from_value(value).map_err(|error| {
+        napi::Error::from_reason(format!("invalid error_classification: {error}"))
+    })?;
+    let mut classification = FunctionErrorClassification::default();
+    classification.retryable = retryable.into_iter().map(convert).collect();
+    classification.non_retryable = non_retryable.into_iter().map(convert).collect();
+    Ok(classification)
 }
 
 /// One row a Function refresh skipped, as the server recorded it.

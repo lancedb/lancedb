@@ -980,6 +980,22 @@ impl Connection {
             .await
     }
 
+    /// Build and register a Function with optional version settings.
+    /// See [`Self::create_function_async`] for job and namespace semantics.
+    pub async fn create_function_async_with_options(
+        &self,
+        request: crate::function::FunctionRegistrationRequest,
+        namespace_path: &[String],
+        options: crate::function::FunctionRegistrationOptions,
+    ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
+        if let Some(classification) = &options.error_classification {
+            classification.validate_options(request.retry_policy.is_some())?;
+        }
+        self.internal
+            .create_function_async_with_options(request, namespace_path, options)
+            .await
+    }
+
     /// Look up one exact immutable Function version in the remote catalog.
     ///
     /// Both the logical name and server-assigned version id are required.

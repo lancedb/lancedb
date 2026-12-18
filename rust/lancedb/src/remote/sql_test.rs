@@ -3462,13 +3462,19 @@ async fn function_creation_and_description_use_sql_query_handles() {
             }]);
             request_json["models"] = models.clone();
             version_json["image"]["models"] = models;
+            request_json["error_classification"] = serde_json::json!({
+                "retryable": [{"message_contains": "temporarily rate limited"}],
+                "non_retryable": [{"exception_type": "builtins.ValueError"}],
+            });
         }
         let expected_models = version_json["image"].get("models");
         let mut expected_request = request_json.clone();
         expected_request.as_object_mut().unwrap().remove("name");
-        let mut request =
-            crate::function::FunctionRegistrationRequest::from_json(&request_json.to_string())
-                .unwrap();
+        let (mut request, options) =
+            crate::function::FunctionRegistrationRequest::from_json_with_options(
+                &request_json.to_string(),
+            )
+            .unwrap();
         assert!(!request.exist_ok);
         request.exist_ok = exist_ok;
         let result = RecordBatch::try_from_iter(vec![(
@@ -3498,10 +3504,13 @@ async fn function_creation_and_description_use_sql_query_handles() {
             panic!("unexpected REST request: {}", request.url().path());
         })
         .with_sql_client(client.clone());
-        let job = db
-            .create_function_async(request, &["team".into()])
-            .await
-            .unwrap();
+        let job = if options.error_classification.is_some() {
+            db.create_function_async_with_options(request, &["team".into()], options)
+                .await
+        } else {
+            db.create_function_async(request, &["team".into()]).await
+        }
+        .unwrap();
         assert_eq!(job.job_type().as_deref(), Some("query"));
         let id = Uuid::parse_str(job.id().unwrap()).unwrap();
         let created = job.wait().await.unwrap();
