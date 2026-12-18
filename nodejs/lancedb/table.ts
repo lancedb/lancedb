@@ -1091,6 +1091,44 @@ export abstract class Table {
   ): Promise<(BlobFile | null)[]>;
 
   /**
+   * Opens lazy blob handles for `column` by zero-based row position among the
+   * rows visible in the table's current checkout.
+   *
+   * Handles follow the order of `offsets`, and a repeated offset gets its own
+   * handle with its own cursor. A null blob returns `null`. An empty blob
+   * returns a handle whose `size()` is `0n`. One invalid or out-of-range offset
+   * rejects the whole call. An empty array returns `[]`.
+   *
+   * Offsets count live rows, so their meaning can change after deletions or
+   * compaction. Returned handles stay bound to the version selected when they
+   * were opened, which must remain available until reads finish.
+   *
+   * LanceDB Embedded supports Blob v1 and v2. LanceDB Enterprise requires
+   * Blob v2 on a native table and a gateway that verifies query snapshots.
+   * Realtime/MemWAL tables are not supported. When Enterprise direct Blob reads
+   * are enabled, eligible ranges at or above the client's threshold can use
+   * them. The client threshold defaults to 32 MiB.
+   *
+   * @throws If an offset is not a non-negative safe integer, or is out of range.
+   * @example
+   * ```ts
+   * for (const video of await table.takeBlobFiles("video", [5, 1, 5])) {
+   *   if (video) {
+   *     const header = await video.read(4096n);
+   *     await video.close();
+   *   }
+   * }
+   * ```
+   */
+  async takeBlobFiles(
+    _column: string,
+    _offsets: readonly number[],
+    _options?: BlobReadOptions,
+  ): Promise<(BlobFile | null)[]> {
+    throw new Error("takeBlobFiles is not supported on this table type");
+  }
+
+  /**
    * Opens a lazy handle from a source-bearing SQL `blob_descriptor` result.
    *
    * The descriptor's source pins the table version, branch, column and row
@@ -2209,13 +2247,7 @@ export class LocalTable extends Table {
   }
 
   takeOffsets(offsets: number[]): TakeQuery {
-    offsets.forEach((offset, index) => {
-      if (!(Number.isSafeInteger(offset) && offset >= 0)) {
-        throw new Error(
-          `Offset at index ${index} must be a non-negative safe integer, got ${String(offset)}`,
-        );
-      }
-    });
+    validateOffsets(offsets);
     return new TakeQuery(this.inner.takeOffsets(offsets), {
       table: this.inner,
       withRowId: false,
@@ -2283,10 +2315,19 @@ export class LocalTable extends Table {
     const files = await runWithSignal(options?.signal, (signal) =>
       this.inner.fetchBlobFiles(column, rowIdsToBigInts(rowIds), signal),
     );
-    // N-API Option maps missing values to undefined. Collapse those to null.
-    return files.map((file) =>
-      file == null ? null : BlobFile.fromNative(file),
+    return toBlobFiles(files);
+  }
+
+  async takeBlobFiles(
+    column: string,
+    offsets: readonly number[],
+    options?: BlobReadOptions,
+  ): Promise<(BlobFile | null)[]> {
+    validateOffsets(offsets);
+    const files = await runWithSignal(options?.signal, (signal) =>
+      this.inner.takeBlobFiles(column, [...offsets], signal),
     );
+    return toBlobFiles(files);
   }
 
   async openBlobFile(
@@ -3479,6 +3520,27 @@ export class Branches {
       dryRun,
     )) as unknown as CherryPickResult;
   }
+}
+
+function validateOffsets(offsets: readonly number[]): void {
+  offsets.forEach((offset, index) => {
+    if (!(Number.isSafeInteger(offset) && offset >= 0)) {
+      throw new Error(
+        `Offset at index ${index} must be a non-negative safe integer, got ${String(offset)}`,
+      );
+    }
+  });
+}
+
+/** N-API Option maps missing values to undefined. Collapse those to null. */
+function toBlobFiles(
+  files: readonly (
+    | Parameters<typeof BlobFile.fromNative>[0]
+    | null
+    | undefined
+  )[],
+): (BlobFile | null)[] {
+  return files.map((file) => (file == null ? null : BlobFile.fromNative(file)));
 }
 
 function rowIdsToBigInts(rowIds: readonly (bigint | number)[]): bigint[] {

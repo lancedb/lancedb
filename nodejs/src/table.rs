@@ -32,6 +32,17 @@ use crate::merge::NativeMergeInsertBuilder;
 use crate::query::{Query, TakeQuery, VectorQuery};
 use crate::util::schema_to_buffer;
 
+fn parse_offsets(offsets: Vec<i64>) -> napi::Result<Vec<u64>> {
+    offsets
+        .into_iter()
+        .map(|o| {
+            u64::try_from(o).map_err(|e| {
+                napi::Error::from_reason(format!("Failed to convert offset to u64: {}", e))
+            })
+        })
+        .collect()
+}
+
 /// Settings for durable data-cache prewarm submission.
 #[napi(object)]
 pub struct PrewarmDataOptions {
@@ -602,19 +613,7 @@ impl Table {
     #[napi(catch_unwind)]
     pub fn take_offsets(&self, offsets: Vec<i64>) -> napi::Result<TakeQuery> {
         Ok(TakeQuery::new(
-            self.inner_ref()?.take_offsets(
-                offsets
-                    .into_iter()
-                    .map(|o| {
-                        u64::try_from(o).map_err(|e| {
-                            napi::Error::from_reason(format!(
-                                "Failed to convert offset to u64: {}",
-                                e
-                            ))
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?,
-            ),
+            self.inner_ref()?.take_offsets(parse_offsets(offsets)?),
         ))
     }
 
@@ -741,6 +740,28 @@ impl Table {
         spawn_abortable(env, signal, async move {
             let files = table
                 .fetch_blob_files(column.as_str(), &row_ids)
+                .await
+                .default_error()?;
+            Ok(files
+                .into_iter()
+                .map(|file| file.map(BlobFile::new))
+                .collect())
+        })
+    }
+
+    #[napi(catch_unwind)]
+    pub fn take_blob_files<'env>(
+        &self,
+        env: &'env Env,
+        column: String,
+        offsets: Vec<i64>,
+        signal: Option<AbortSignal>,
+    ) -> napi::Result<PromiseRaw<'env, Vec<Option<BlobFile>>>> {
+        let offsets = parse_offsets(offsets)?;
+        let table = self.inner_ref()?.clone();
+        spawn_abortable(env, signal, async move {
+            let files = table
+                .take_blob_files(column.as_str(), &offsets)
                 .await
                 .default_error()?;
             Ok(files
