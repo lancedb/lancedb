@@ -167,6 +167,10 @@ impl Reranker for RRFReranker {
         true
     }
 
+    fn use_default_hybrid_rank_window(&self) -> bool {
+        true
+    }
+
     async fn rerank_hybrid(
         &self,
         _query: &str,

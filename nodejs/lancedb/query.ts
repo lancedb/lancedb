@@ -1823,6 +1823,10 @@ function nativeRerankerCallbacks(
     // The built-in RRF reranker passes `_distance` and `_score` through, so the
     // hybrid query reports their original values. Other rerankers keep their output.
     reranker instanceof RRFReranker,
+    // Only the built-in RRF reranker itself, not a subclass, gets the default
+    // hybrid candidate window. Other rerankers score every candidate they are
+    // given, so they keep `limit + offset` per side.
+    reranker.constructor === RRFReranker,
   ];
 }
 
