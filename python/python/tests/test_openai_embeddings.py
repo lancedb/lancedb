@@ -126,3 +126,28 @@ def test_openai_rejects_null_response_data_and_embedding(
 
     with pytest.raises(ValueError, match=message):
         model.compute_source_embeddings(texts)
+
+
+@pytest.mark.parametrize(
+    "vector",
+    [
+        [],
+        "bad",
+        [None],
+        [True],
+        [float("nan")],
+        [float("inf")],
+        [-float("inf")],
+        [1, "bad"],
+    ],
+)
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_query_embeddings"]
+)
+def test_openai_rejects_invalid_vector_values(mock_openai_client, method, vector):
+    model = get_registry().get("openai").create(max_retries=0)
+    mock_openai_client.embeddings.create.return_value.data = [
+        SimpleNamespace(index=0, embedding=vector)
+    ]
+    with pytest.raises(ValueError, match="invalid embedding at index 0"):
+        getattr(model, method)("hello")

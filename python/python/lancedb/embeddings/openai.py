@@ -4,6 +4,7 @@
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, List, Optional, Union
 import logging
+import math
 
 from pydantic import Field, field_validator
 
@@ -166,7 +167,20 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
                     raise ValueError(
                         f"OpenAI returned a missing embedding at index {index}"
                     )
-                embeddings[row_index] = item.embedding
+                vector = item.embedding
+                if (
+                    not isinstance(vector, list)
+                    or not vector
+                    or any(
+                        type(value) not in (int, float)
+                        or not -math.inf < value < math.inf
+                        for value in vector
+                    )
+                ):
+                    raise ValueError(
+                        f"OpenAI returned an invalid embedding at index {index}"
+                    )
+                embeddings[row_index] = vector
             return embeddings
 
         def embed_or_split(texts_batch, indices_batch):
