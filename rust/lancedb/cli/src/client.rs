@@ -145,8 +145,10 @@ impl Completer for LanceDBCompleter {
         // For \di commands, only complete index names (including qualified table.index)
         if trimmed.starts_with("\\di+ ") || trimmed.starts_with("\\di ") {
             let word_start = line[..pos]
-                .rfind(|c: char| c.is_whitespace())
-                .map(|i| i + 1)
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| c.is_whitespace())
+                .map(|(i, c)| i + c.len_utf8())
                 .unwrap_or(0);
             let partial = &line[word_start..pos];
             let partial_lower = partial.to_lowercase();
@@ -186,8 +188,10 @@ impl Completer for LanceDBCompleter {
 
         // Find the word being completed
         let word_start = line[..pos]
-            .rfind(|c: char| c.is_whitespace() || "(),;".contains(c))
-            .map(|i| i + 1)
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| c.is_whitespace() || "(),;".contains(c))
+            .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
 
         let partial = &line[word_start..pos];
@@ -2550,5 +2554,25 @@ mod watch_tests {
         ] {
             assert!(parse_watch_args(bad).is_err(), "{bad:?} should be rejected");
         }
+    }
+
+    #[test]
+    fn completer_handles_multibyte_utf8_whitespace() {
+        let mut completer = LanceDBCompleter::new();
+        completer.update_index_names(vec!["idx_vec".to_string()], vec!["t.idx_vec".to_string()]);
+        let history = rustyline::history::DefaultHistory::new();
+        let ctx = rustyline::Context::new(&history);
+
+        // Non-breaking space (U+00A0, 2 bytes) before SQL keyword fragment
+        let sql_line = "SELECT\u{00a0}fr";
+        let (start, pairs) = completer.complete(sql_line, sql_line.len(), &ctx).unwrap();
+        assert_eq!(&sql_line[start..], "fr");
+        assert!(pairs.iter().any(|p| p.replacement == "FROM"));
+
+        // Ideographic space (U+3000, 3 bytes) before \di index fragment
+        let di_line = "\\di \u{3000}idx";
+        let (start, pairs) = completer.complete(di_line, di_line.len(), &ctx).unwrap();
+        assert_eq!(&di_line[start..], "idx");
+        assert!(pairs.iter().any(|p| p.replacement == "idx_vec"));
     }
 }
