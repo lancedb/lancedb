@@ -4,6 +4,7 @@ import base64
 from contextlib import closing
 from io import BytesIO
 import os
+import threading
 from pathlib import Path
 from typing import ClassVar, TYPE_CHECKING, List, Union, Any, Generator, Optional, cast
 from urllib.parse import urlparse
@@ -14,7 +15,7 @@ import pyarrow as pa
 from ..util import attempt_import_or_raise
 from .base import EmbeddingFunction
 from .registry import register
-from .utils import api_key_not_found_help, IMAGES, TEXT
+from .utils import api_key_not_found_help, retry_with_exponential_backoff, IMAGES, TEXT
 
 if TYPE_CHECKING:
     import PIL.Image
@@ -179,16 +180,19 @@ def _estimate_multimodal_tokens(multimodal_input: dict) -> int:
     return min(tokens, MULTIMODAL_INPUT_TOKEN_LIMIT)
 
 
-def _build_multimodal_batches(inputs: List[dict]) -> Generator[List[dict], None, None]:
+def _build_multimodal_batches(
+    inputs: List[dict], max_batch_size: Optional[int] = None
+) -> Generator[List[dict], None, None]:
     """
     Split inputs, in order, into batches within the limits of one request.
     """
+    limit = BATCH_SIZE if max_batch_size is None else min(max_batch_size, BATCH_SIZE)
     batch: List[dict] = []
     batch_tokens = 0
     for multimodal_input in inputs:
         tokens = _estimate_multimodal_tokens(multimodal_input)
         if batch and (
-            len(batch) >= BATCH_SIZE or batch_tokens + tokens > MULTIMODAL_TOKEN_LIMIT
+            len(batch) >= limit or batch_tokens + tokens > MULTIMODAL_TOKEN_LIMIT
         ):
             yield batch
             batch = []
@@ -395,6 +399,24 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         -------
             List[np.array]: the list of embeddings, with None for each null input
         """
+        return self._compute_source_embeddings_with_nulls(
+            inputs, *args, max_retries=0, **kwargs
+        )
+
+    def compute_source_embeddings_with_retry(
+        self, inputs: Union[TEXT, IMAGES], *args, **kwargs
+    ) -> List[Union[np.array, None]]:
+        return self._compute_source_embeddings_with_nulls(
+            inputs, *args, max_retries=self.max_retries, **kwargs
+        )
+
+    def _compute_source_embeddings_with_nulls(
+        self,
+        inputs: Union[TEXT, IMAGES],
+        *args,
+        max_retries: int = 0,
+        **kwargs,
+    ) -> List[Union[np.array, None]]:
         if isinstance(inputs, pa.ChunkedArray):
             inputs = inputs.combine_chunks()
         if isinstance(inputs, pa.Array):
@@ -404,13 +426,15 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         if not isinstance(inputs, (list, np.ndarray)) or all(
             value is not None for value in inputs
         ):
-            return self._compute_source_embeddings(inputs, *args, **kwargs)
+            return self._compute_source_embeddings(
+                inputs, *args, max_retries=max_retries, **kwargs
+            )
 
         present = [i for i, value in enumerate(inputs) if value is not None]
         embeddings: List[Union[np.array, None]] = [None] * len(inputs)
         if present:
             computed = self._compute_source_embeddings(
-                [inputs[i] for i in present], *args, **kwargs
+                [inputs[i] for i in present], *args, max_retries=max_retries, **kwargs
             )
             if len(computed) != len(present):
                 raise ValueError(
@@ -422,7 +446,11 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         return embeddings
 
     def _compute_source_embeddings(
-        self, inputs: Union[TEXT, IMAGES], *args, **kwargs
+        self,
+        inputs: Union[TEXT, IMAGES],
+        *args,
+        max_retries: int = 0,
+        **kwargs,
     ) -> List[np.array]:
         client = VoyageAIEmbeddingFunction._get_client()
 
@@ -435,18 +463,33 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             if has_images:
                 # Images can't be tokenized like text, so batch them on an
                 # estimate of their token cost
-                kwargs = self._get_multimodal_kwargs(**kwargs)
-                embeddings = []
-                for batch in _build_multimodal_batches(sanitized):
-                    result = client.multimodal_embed(
+                multimodal_kwargs = self._get_multimodal_kwargs(**kwargs)
+                max_batch_size = min(self.batch_size or BATCH_SIZE, BATCH_SIZE)
+                batches = list(
+                    _build_multimodal_batches(sanitized, max_batch_size=max_batch_size)
+                )
+                if not batches:
+                    return []
+                failed = threading.Event()
+                request = client.multimodal_embed
+                if max_retries > 0:
+                    request = retry_with_exponential_backoff(
+                        request, max_retries=max_retries, stop=failed
+                    )
+
+                def embed_slice(start: int, stop: int) -> list:
+                    batch = batches[start]
+                    result = request(
                         inputs=batch,
                         model=self.name,
                         input_type="document",
-                        **kwargs,
+                        **multimodal_kwargs,
                     )
                     self._check_batch_size(batch, result.embeddings)
-                    embeddings.extend(result.embeddings)
-                return embeddings
+                    return list(result.embeddings)
+
+                bounds = [(i, i + 1) for i in range(len(batches))]
+                return self._run_slices(bounds, embed_slice, failed)
             # Extract texts for batching
             inputs = [inp["content"][0]["text"] for inp in sanitized]
         else:
@@ -454,7 +497,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
 
         # Use batching for all text inputs
         return self._embed_with_batching(
-            client, inputs, input_type="document", **kwargs
+            client, inputs, input_type="document", max_retries=max_retries, **kwargs
         )
 
     def _build_batches(
@@ -478,6 +521,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             return
 
         max_tokens_per_batch = VOYAGE_TOTAL_TOKEN_LIMITS.get(self.name, 120_000)
+        max_batch_size = min(self.batch_size or BATCH_SIZE, BATCH_SIZE)
         current_batch: List[str] = []
         current_batch_tokens = 0
 
@@ -490,7 +534,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
 
             # Check if adding this text would exceed limits
             if current_batch and (
-                len(current_batch) >= BATCH_SIZE
+                len(current_batch) >= max_batch_size
                 or (current_batch_tokens + n_tokens > max_tokens_per_batch)
             ):
                 # Yield the current batch and start a new one
@@ -506,7 +550,13 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             yield current_batch
 
     def _get_embed_function(
-        self, client, input_type: str = "document", **kwargs
+        self,
+        client,
+        input_type: str = "document",
+        *,
+        max_retries: int = 0,
+        stop: Optional[threading.Event] = None,
+        **kwargs,
     ) -> callable:
         """
         Get the appropriate embedding function based on model type.
@@ -517,6 +567,10 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             The VoyageAI client instance.
         input_type : str
             Either "query" or "document"
+        max_retries : int
+            Maximum retries per API request.
+        stop : threading.Event, optional
+            Shared event that stops retrying once another batch fails.
         **kwargs
             Additional arguments to pass to the embedding API
 
@@ -526,10 +580,15 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         """
         if self._is_multimodal_model(self.name):
             multimodal_kwargs = self._get_multimodal_kwargs(**kwargs)
+            request = client.multimodal_embed
+            if max_retries > 0:
+                request = retry_with_exponential_backoff(
+                    request, max_retries=max_retries, stop=stop
+                )
 
             def embed_batch(batch: List[str]) -> List[np.array]:
                 batch_inputs = sanitize_multimodal_input(batch)
-                result = client.multimodal_embed(
+                result = request(
                     inputs=batch_inputs,
                     model=self.name,
                     input_type=input_type,
@@ -540,11 +599,16 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             return embed_batch
 
         elif self._is_contextual_model(self.name):
+            request = client.contextualized_embed
+            if max_retries > 0:
+                request = retry_with_exponential_backoff(
+                    request, max_retries=max_retries, stop=stop
+                )
 
             def embed_batch(batch: List[str]) -> List[np.array]:
                 # Texts in one inner list are embedded as chunks of the same document.
                 # Rows can come from any document, so each gets its own list.
-                result = client.contextualized_embed(
+                result = request(
                     inputs=[[text] for text in batch],
                     model=self.name,
                     input_type=input_type,
@@ -555,9 +619,14 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             return embed_batch
 
         else:
+            request = client.embed
+            if max_retries > 0:
+                request = retry_with_exponential_backoff(
+                    request, max_retries=max_retries, stop=stop
+                )
 
             def embed_batch(batch: List[str]) -> List[np.array]:
-                result = client.embed(
+                result = request(
                     texts=batch, model=self.name, input_type=input_type, **kwargs
                 )
                 return result.embeddings
@@ -581,7 +650,13 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             )
 
     def _embed_with_batching(
-        self, client, texts: List[str], input_type: str = "document", **kwargs
+        self,
+        client,
+        texts: List[str],
+        input_type: str = "document",
+        *,
+        max_retries: int = 0,
+        **kwargs,
     ) -> List[np.array]:
         """
         Embed texts with automatic batching based on token limits.
@@ -594,6 +669,8 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             List of texts to embed.
         input_type : str
             Either "query" or "document"
+        max_retries : int
+            Maximum retries per API request.
         **kwargs
             Additional arguments to pass to the embedding API
 
@@ -604,17 +681,28 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         if not texts:
             return []
 
-        # Get the appropriate embedding function for this model type
-        embed_fn = self._get_embed_function(client, input_type=input_type, **kwargs)
+        batches = list(self._build_batches(client, texts))
+        if not batches:
+            return []
 
-        # Process each batch
-        all_embeddings = []
-        for batch in self._build_batches(client, texts):
+        failed = threading.Event()
+        # Get the appropriate embedding function for this model type
+        embed_fn = self._get_embed_function(
+            client,
+            input_type=input_type,
+            max_retries=max_retries,
+            stop=failed,
+            **kwargs,
+        )
+
+        def embed_slice(start: int, stop: int) -> list:
+            batch = batches[start]
             batch_embeddings = embed_fn(batch)
             self._check_batch_size(batch, batch_embeddings)
-            all_embeddings.extend(batch_embeddings)
+            return list(batch_embeddings)
 
-        return all_embeddings
+        bounds = [(i, i + 1) for i in range(len(batches))]
+        return self._run_slices(bounds, embed_slice, failed)
 
     @staticmethod
     def _get_client():

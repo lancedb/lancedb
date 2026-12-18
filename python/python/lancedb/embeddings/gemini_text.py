@@ -5,15 +5,16 @@
 from collections.abc import Sequence
 from functools import cached_property
 import os
+import threading
 from typing import List, Optional, Union
 
 import numpy as np
 from pydantic import ConfigDict, Field
 
 from ..util import attempt_import_or_raise
-from .base import EmbeddingFunction, TextEmbeddingFunction
+from .base import EmbeddingFunction, TextEmbeddingFunction, _slice_bounds
 from .registry import register
-from .utils import TEXT, api_key_not_found_help
+from .utils import TEXT, api_key_not_found_help, retry_with_exponential_backoff
 
 EMBEDDING_BATCH_SIZE = 100
 # Only the full 3072-dimensional output of gemini-embedding-001 is returned
@@ -150,6 +151,13 @@ class GeminiText(TextEmbeddingFunction):
         kwargs["task_type"] = kwargs.get("task_type") or self.source_task_type
         return self.generate_embeddings(texts, **kwargs)
 
+    def compute_source_embeddings_with_retry(
+        self, texts: TEXT, *args, **kwargs
+    ) -> List[np.array]:
+        texts = self.sanitize_input(texts)
+        kwargs["task_type"] = kwargs.get("task_type") or self.source_task_type
+        return self._generate_embeddings(texts, max_retries=self.max_retries, **kwargs)
+
     def generate_embeddings(
         self, texts: Union[List[str], np.ndarray], *args, **kwargs
     ) -> List[np.array]:
@@ -161,17 +169,29 @@ class GeminiText(TextEmbeddingFunction):
         texts: list[str] or np.ndarray (of str)
             The texts to embed
         """
+        return self._generate_embeddings(texts, max_retries=0, **kwargs)
+
+    def _generate_embeddings(
+        self,
+        texts: Union[List[str], np.ndarray],
+        *,
+        max_retries: int = 0,
+        **kwargs,
+    ) -> List[np.array]:
         from google.genai import types
 
         task_type = kwargs.get("task_type")
 
         # Gemini can't embed a null or empty text, so those rows get no embedding
         texts = list(texts)
+        results: List[Union[np.ndarray, None]] = [None] * len(texts)
         valid_indices = [
             idx
             for idx, text in enumerate(texts)
             if not (text is None or (isinstance(text, (str, bytes)) and not text))
         ]
+        if not valid_indices:
+            return results
 
         # Build content objects for embed_content
         contents = [{"parts": [{"text": texts[idx]}]} for idx in valid_indices]
@@ -185,11 +205,19 @@ class GeminiText(TextEmbeddingFunction):
 
         config = types.EmbedContentConfig(**config_kwargs) if config_kwargs else None
 
-        # Call embed_content in groups of at most EMBEDDING_BATCH_SIZE docs at a time
-        embeddings = []
-        for i in range(0, len(contents), EMBEDDING_BATCH_SIZE):
-            chunk = contents[i : i + EMBEDDING_BATCH_SIZE]
-            response = self.client.models.embed_content(
+        # Retry each chunk without resending earlier batches and honor user batch_size.
+        batch_size = min(self.batch_size or EMBEDDING_BATCH_SIZE, EMBEDDING_BATCH_SIZE)
+        bounds = _slice_bounds(contents, batch_size) or [(0, len(contents))]
+        failed = threading.Event()
+        request = self.client.models.embed_content
+        if max_retries > 0:
+            request = retry_with_exponential_backoff(
+                request, max_retries=max_retries, stop=failed
+            )
+
+        def embed_slice(start: int, stop: int) -> List[np.ndarray]:
+            chunk = contents[start:stop]
+            response = request(
                 model=self.name,
                 contents=chunk,
                 config=config,
@@ -213,7 +241,7 @@ class GeminiText(TextEmbeddingFunction):
                 values = (
                     None if embedding is None else getattr(embedding, "values", None)
                 )
-                row_index = valid_indices[i + offset]
+                row_index = valid_indices[start + offset]
                 if values is None or np.asarray(values).size == 0:
                     raise ValueError(
                         f"Gemini returned missing embedding values at index {row_index}"
@@ -225,7 +253,9 @@ class GeminiText(TextEmbeddingFunction):
                     cast_float32=False,
                 )
                 chunk_vectors.append(vector)
-            embeddings.extend(chunk_vectors)
+            return chunk_vectors
+
+        embeddings = self._run_slices(bounds, embed_slice, failed)
 
         if (
             self.normalize
@@ -234,7 +264,6 @@ class GeminiText(TextEmbeddingFunction):
         ):
             embeddings = [self._l2_normalize(e) for e in embeddings]
 
-        results: List[Union[np.ndarray, None]] = [None] * len(texts)
         for idx, embedding in zip(valid_indices, embeddings):
             results[idx] = embedding
         return results
@@ -302,6 +331,14 @@ class GeminiMultimodal(EmbeddingFunction):
         return self.dim
 
     def compute_source_embeddings(self, inputs) -> list[np.ndarray | None]:
+        return self._compute_source_embeddings(inputs, max_retries=0)
+
+    def compute_source_embeddings_with_retry(self, inputs) -> list[np.ndarray | None]:
+        return self._compute_source_embeddings(inputs, max_retries=self.max_retries)
+
+    def _compute_source_embeddings(
+        self, inputs, *, max_retries: int = 0
+    ) -> list[np.ndarray | None]:
         values = [inputs] if isinstance(inputs, bytes) else self.sanitize_input(inputs)
         results: list[np.ndarray | None] = [None] * len(values)
         valid = [
@@ -317,8 +354,17 @@ class GeminiMultimodal(EmbeddingFunction):
             raise TypeError("Gemini Embedding 2 inputs must be text or media bytes")
         types = attempt_import_or_raise("google.genai.types", "google-genai")
         config = types.EmbedContentConfig(output_dimensionality=self.dim)
-        for start in range(0, len(valid), EMBEDDING_BATCH_SIZE):
-            chunk = valid[start : start + EMBEDDING_BATCH_SIZE]
+        batch_size = min(self.batch_size or EMBEDDING_BATCH_SIZE, EMBEDDING_BATCH_SIZE)
+        bounds = _slice_bounds(valid, batch_size) or [(0, len(valid))]
+        failed = threading.Event()
+        request = self.client.models.embed_content
+        if max_retries > 0:
+            request = retry_with_exponential_backoff(
+                request, max_retries=max_retries, stop=failed
+            )
+
+        def embed_slice(start: int, stop: int) -> list[np.ndarray]:
+            chunk = valid[start:stop]
             contents = []
             for _, value in chunk:
                 part = (
@@ -328,7 +374,7 @@ class GeminiMultimodal(EmbeddingFunction):
                 )
                 # A separate Content for each row prevents Gemini aggregating rows.
                 contents.append(types.Content(parts=[part]))
-            response = self.client.models.embed_content(
+            response = request(
                 model="gemini-embedding-2", contents=contents, config=config
             )
             embeddings = response.embeddings or []
@@ -337,6 +383,7 @@ class GeminiMultimodal(EmbeddingFunction):
                     f"Gemini returned {len(embeddings)} embeddings for "
                     f"{len(chunk)} inputs"
                 )
+            chunk_vectors = []
             for (index, _), embedding in zip(chunk, embeddings):
                 embedding_values = (
                     None if embedding is None else getattr(embedding, "values", None)
@@ -345,12 +392,19 @@ class GeminiMultimodal(EmbeddingFunction):
                     raise ValueError(
                         f"Gemini returned missing embedding values at index {index}"
                     )
-                results[index] = _validate_finite_numeric_vector(
-                    embedding_values,
-                    expected_dim=self.dim,
-                    index=index,
-                    cast_float32=True,
+                chunk_vectors.append(
+                    _validate_finite_numeric_vector(
+                        embedding_values,
+                        expected_dim=self.dim,
+                        index=index,
+                        cast_float32=True,
+                    )
                 )
+            return chunk_vectors
+
+        vectors = self._run_slices(bounds, embed_slice, failed)
+        for (index, _), vector in zip(valid, vectors):
+            results[index] = vector
         return results
 
     def compute_query_embeddings(self, query: str | bytes) -> list[np.ndarray]:
