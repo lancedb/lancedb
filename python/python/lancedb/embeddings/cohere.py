@@ -4,6 +4,7 @@
 
 import inspect
 import os
+import threading
 from functools import cached_property, partial
 from importlib.metadata import version
 from typing import ClassVar, List, Literal, Optional, Union
@@ -318,10 +319,14 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
 
         # Retry each HTTP request without resending earlier successful batches.
         # The client refuses redirects, so repeating a redirected request cannot help.
+        failed = threading.Event()
         request = self._v2_client.embed
         if max_retries > 0:
             request = retry_with_exponential_backoff(
-                request, max_retries=max_retries, do_not_retry=_is_redirect_error
+                request,
+                max_retries=max_retries,
+                do_not_retry=_is_redirect_error,
+                stop=failed,
             )
         # Honor a smaller batch_size, never above the API limit per request.
         batch_size = min(self.batch_size or _COHERE_V2_MAX_TEXTS, _COHERE_V2_MAX_TEXTS)
@@ -352,7 +357,7 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
                 )
             return vectors
 
-        return self._run_slices(bounds, embed_slice)
+        return self._run_slices(bounds, embed_slice, failed)
 
     @cached_property
     def _v2_client(self):

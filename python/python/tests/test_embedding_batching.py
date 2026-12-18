@@ -255,6 +255,54 @@ def test_failure_stops_retries_of_slices_that_are_already_running(failing, monke
     assert len(attempts) == 1
 
 
+@pytest.mark.parametrize("provider", ["nvidia", "assetfeed", "cohere", "bedrock-text"])
+@pytest.mark.parametrize("failing", ["t0", "t1"])
+def test_provider_failure_stops_other_requests_retrying(provider, failing, monkeypatch):
+    import json
+
+    monkeypatch.setattr(utils.time, "sleep", lambda _: time.sleep(0.2))
+    started = threading.Event()
+    attempts = []
+
+    def request(text):
+        if text == failing:
+            assert started.wait(5)
+            raise StatusError(400)
+        attempts.append(text)
+        started.set()
+        raise StatusError(503)
+
+    options = dict(batch_size=1, max_concurrency=2, max_retries=7)
+    if provider == "cohere":
+        options.update(
+            name="test-cohere-deployment",
+            base_url="https://example.invalid/cohere",
+            output_dimension=256,
+            api_key="test-key",
+        )
+    func = get_registry().get(provider)(**options)
+    if provider in ("nvidia", "assetfeed"):
+        func.__dict__["_client"] = SimpleNamespace()
+        monkeypatch.setattr(
+            type(func), "_request", lambda self, batch, input_type: request(batch[0])
+        )
+    elif provider == "cohere":
+        func.__dict__["_v2_client"] = SimpleNamespace(
+            embed=lambda *, texts, **kwargs: request(texts[0])
+        )
+    else:
+        func.__dict__["client"] = SimpleNamespace(
+            invoke_model=lambda **kwargs: request(
+                json.loads(kwargs["body"])["inputText"]
+            )
+        )
+
+    # Bedrock wraps its original HTTP error in ValueError.
+    with pytest.raises((StatusError, ValueError), match="HTTP 400"):
+        func.compute_source_embeddings_with_retry(["t0", "t1"])
+    assert len(attempts) == 1
+
+
 def test_first_failure_in_input_order_is_raised():
     def embed(texts):
         raise StatusError(400 + int(texts[0][1:]))
