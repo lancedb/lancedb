@@ -47,7 +47,9 @@ import {
 } from "./blob";
 import { TableEmbeddingFunctionCache } from "./embedding/cache";
 import { parseEmbeddingMetadata } from "./embedding/registry";
+import { type RetryOptions, sleepWithAbort } from "./embedding/retry";
 import {
+  LanceTimeoutError,
   bindErrorTranslator,
   installLanceErrorTranslation,
   originalNative,
@@ -2526,6 +2528,7 @@ export class LocalTable extends Table {
       metadata: string,
       emptyError: string,
       checkDeadline?: () => void,
+      getDeadlineMs?: () => number | undefined,
     ) => {
       const entries = parseEmbeddingMetadata(metadata);
       this.embeddingCache.retain(entries.map((entry) => entry.vectorColumn));
@@ -2545,9 +2548,44 @@ export class LocalTable extends Table {
         resolved.discard();
         throw error;
       }
+      const retryOptions: RetryOptions | undefined = getDeadlineMs
+        ? {
+            doNotRetry: () => {
+              const deadline = getDeadlineMs();
+              return deadline !== undefined && Date.now() >= deadline;
+            },
+            sleep: (ms, signal) => {
+              const deadline = getDeadlineMs();
+              if (deadline !== undefined) {
+                const remaining = deadline - Date.now();
+                if (remaining <= 0) {
+                  return Promise.reject(
+                    new LanceTimeoutError(
+                      "Query timeout exceeded during preparation",
+                    ),
+                  );
+                }
+                if (ms >= remaining) {
+                  return sleepWithAbort(remaining, signal).then(() => {
+                    const updated = getDeadlineMs();
+                    if (updated !== undefined && Date.now() >= updated) {
+                      throw new LanceTimeoutError(
+                        "Query timeout exceeded during preparation",
+                      );
+                    }
+                  });
+                }
+              }
+              return sleepWithAbort(ms, signal);
+            },
+          }
+        : undefined;
       return {
         column: entry.vectorColumn,
-        vector: await resolved.function.computeQueryEmbeddingsWithRetry(query),
+        vector: await resolved.function.computeQueryEmbeddingsWithRetry(
+          query,
+          retryOptions,
+        ),
       };
     };
 
@@ -2556,22 +2594,24 @@ export class LocalTable extends Table {
         this.inner,
         query,
         columns,
-        (metadata, checkDeadline) =>
+        (metadata, checkDeadline, getDeadlineMs) =>
           resolveEmbedding(
             metadata,
             "Invalid embedding function metadata",
             checkDeadline,
+            getDeadlineMs,
           ),
       );
     }
 
     return createEmbeddingQuery(
       this.inner,
-      (metadata, checkDeadline) =>
+      (metadata, checkDeadline, getDeadlineMs) =>
         resolveEmbedding(
           metadata,
           "No embedding functions are defined in the table",
           checkDeadline,
+          getDeadlineMs,
         ),
       queryType === "hybrid" ? { query, columns } : undefined,
     );

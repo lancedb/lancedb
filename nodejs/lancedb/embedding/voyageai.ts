@@ -11,6 +11,7 @@ import {
   extractOrderedEmbeddings,
 } from "./embedding_function";
 import { registerBuiltIn } from "./registry";
+import { type RetryOptions, retryWithExponentialBackoff } from "./retry";
 
 const DEFAULT_MODEL = "voyage-3";
 const DEFAULT_BASE_URL = "https://api.voyageai.com/v1";
@@ -263,6 +264,19 @@ export class VoyageAIEmbeddingFunction extends EmbeddingFunction<
     return embedNonNullTexts(data, (texts) => this.#embed(texts, "document"));
   }
 
+  override async computeSourceEmbeddingsWithRetry(
+    data: string[],
+    options?: RetryOptions,
+  ): Promise<number[][]> {
+    const retryOptions: RetryOptions = {
+      ...options,
+      maxRetries: options?.maxRetries ?? this.maxRetries,
+    };
+    return embedNonNullTexts(data, (texts) =>
+      this.#embed(texts, "document", retryOptions),
+    );
+  }
+
   async computeQueryEmbeddings(data: string): Promise<number[]> {
     if (typeof data !== "string") {
       throw new Error("Data must be a string");
@@ -273,6 +287,7 @@ export class VoyageAIEmbeddingFunction extends EmbeddingFunction<
   async #embed(
     texts: string[],
     inputType: "document" | "query",
+    retryOptions?: RetryOptions,
   ): Promise<number[][]> {
     if (texts.length === 0) {
       return [];
@@ -289,7 +304,10 @@ export class VoyageAIEmbeddingFunction extends EmbeddingFunction<
       spec.tokenLimit,
       MAX_TOKENS_PER_INPUT,
     )) {
-      const batchEmbeddings = await this.#requestBatch(batch, inputType, spec);
+      const request = () => this.#requestBatch(batch, inputType, spec);
+      const batchEmbeddings = retryOptions
+        ? await retryWithExponentialBackoff(request, retryOptions)
+        : await request();
       for (const embedding of batchEmbeddings) {
         embeddings.push(embedding);
       }

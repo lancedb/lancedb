@@ -11,6 +11,7 @@ import {
   extractOrderedEmbeddings,
 } from "./embedding_function";
 import { registerBuiltIn } from "./registry";
+import { type RetryOptions, retryWithExponentialBackoff } from "./retry";
 
 // https://developers.openai.com/api/reference/resources/embeddings/methods/create/
 const MAX_INPUTS_PER_REQUEST = 2048;
@@ -90,7 +91,21 @@ export class OpenAIEmbeddingFunction extends EmbeddingFunction<
     return embedNonNullTexts(data, (texts) => this.#embed(texts));
   }
 
-  async #embed(data: string[]): Promise<number[][]> {
+  override async computeSourceEmbeddingsWithRetry(
+    data: string[],
+    options?: RetryOptions,
+  ): Promise<number[][]> {
+    const retryOptions: RetryOptions = {
+      ...options,
+      maxRetries: options?.maxRetries ?? this.maxRetries,
+    };
+    return embedNonNullTexts(data, (texts) => this.#embed(texts, retryOptions));
+  }
+
+  async #embed(
+    data: string[],
+    retryOptions?: RetryOptions,
+  ): Promise<number[][]> {
     const embeddings: number[][] = [];
     for (const input of batchTextsByTokenBudget(
       data,
@@ -98,10 +113,14 @@ export class OpenAIEmbeddingFunction extends EmbeddingFunction<
       MAX_TOKENS_PER_REQUEST,
       MAX_TOKENS_PER_INPUT,
     )) {
-      const response = await this.#openai.embeddings.create({
-        model: this.#modelName,
-        input,
-      });
+      const request = () =>
+        this.#openai.embeddings.create({
+          model: this.#modelName,
+          input,
+        });
+      const response = retryOptions
+        ? await retryWithExponentialBackoff(request, retryOptions)
+        : await request();
       for (const embedding of extractOrderedEmbeddings(
         "OpenAI",
         response?.data,

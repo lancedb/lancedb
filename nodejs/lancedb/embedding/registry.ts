@@ -7,6 +7,7 @@ import {
   type FunctionOptions,
   UntrustedEmbeddingFunction,
 } from "./embedding_function";
+import { DEFAULT_MAX_RETRIES } from "./retry";
 import "reflect-metadata";
 
 const builtInFunctionsKey = Symbol.for(
@@ -332,6 +333,15 @@ export class EmbeddingFunctionRegistry {
       this.#resolvingFromMetadata = false;
     }
     await func.init?.();
+    // Table metadata is controlled by whoever wrote the table and must not
+    // raise the reader's retry budget above the default ceiling unless this
+    // process explicitly created that exact configuration.
+    if (
+      !this.#trustedConfigs.has(configKey(name, options)) &&
+      func.maxRetries > DEFAULT_MAX_RETRIES
+    ) {
+      func.maxRetries = DEFAULT_MAX_RETRIES;
+    }
     this.#restored.add(func);
     return func;
   }

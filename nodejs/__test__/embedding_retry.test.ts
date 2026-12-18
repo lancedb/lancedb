@@ -506,4 +506,131 @@ describe("EmbeddingFunction retry methods and maxRetries option", () => {
       tmpDir.removeCallback();
     }
   });
+
+  it("retries failed OpenAI source batches in place without replaying completed batches", async () => {
+    getRegistry().setVar("test-key", "sk-test");
+    let available = true;
+    create.mockImplementation(async ({ input }: { input: string[] }) => {
+      if (!available) {
+        throw new HttpError("rate limit", { status: 429 });
+      }
+      available = false;
+      return { data: input.map(() => ({ embedding: [1, 2] })) };
+    });
+
+    const fn = new OpenAIEmbeddingFunction({ apiKey: "$var:test-key" });
+    const rows = Array.from({ length: 4096 }, (_, i) => `row ${i}`);
+    let sleeps = 0;
+
+    const vectors = await fn.computeSourceEmbeddingsWithRetry(rows, {
+      sleep: async () => {
+        sleeps += 1;
+        available = true;
+      },
+    });
+
+    expect(vectors).toHaveLength(4096);
+    expect(sleeps).toBe(1);
+    expect(create).toHaveBeenCalledTimes(3);
+    expect(create.mock.calls.map(([arg]) => arg.input[0])).toEqual([
+      "row 0",
+      "row 2048",
+      "row 2048",
+    ]);
+  });
+
+  it("caps metadata-restored maxRetries at DEFAULT_MAX_RETRIES while allowing lower values", async () => {
+    getRegistry().reset();
+    getRegistry().setVar("test-key", "sk-test");
+    const highMetadata = JSON.stringify([
+      {
+        name: "openai",
+        sourceColumn: "text",
+        vectorColumn: "vector",
+        model: { apiKey: "$var:test-key", maxRetries: 1_000_000_000 },
+      },
+    ]);
+    const highConfigs = await getRegistry().parseFunctions(
+      new Map([["embedding_functions", highMetadata]]),
+    );
+    const highFn = highConfigs.values().next().value!.function;
+    expect(highFn.maxRetries).toBe(DEFAULT_MAX_RETRIES);
+
+    const throttle = new HttpError("quota exhausted", { status: 429 });
+    const stop = new HttpError("test stop", { status: 401 });
+    create.mockImplementation(async () => {
+      throw create.mock.calls.length === 10 ? stop : throttle;
+    });
+    await expect(
+      highFn.computeQueryEmbeddingsWithRetry("hello", { sleep: noopSleep }),
+    ).rejects.toBe(throttle);
+    expect(create).toHaveBeenCalledTimes(DEFAULT_MAX_RETRIES + 1);
+
+    // Lower saved values (e.g. disabling retries with 0) are preserved.
+    const zeroMetadata = JSON.stringify([
+      {
+        name: "openai",
+        sourceColumn: "text",
+        vectorColumn: "vector",
+        model: { apiKey: "$var:test-key", maxRetries: 0 },
+      },
+    ]);
+    const zeroConfigs = await getRegistry().parseFunctions(
+      new Map([["embedding_functions", zeroMetadata]]),
+    );
+    const zeroFn = zeroConfigs.values().next().value!.function;
+    expect(zeroFn.maxRetries).toBe(0);
+    getRegistry().reset();
+  });
+
+  it("stops query embedding retries when query timeoutMs expires", async () => {
+    const tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    let queryCalls = 0;
+
+    class ThrottledQueryEmbedding extends TextEmbeddingFunction<FunctionOptions> {
+      constructor(optionsRaw: Partial<FunctionOptions> = {}) {
+        super();
+        this.resolveVariables(optionsRaw);
+      }
+
+      ndims(): number {
+        return 2;
+      }
+
+      async generateEmbeddings(texts: string[]): Promise<number[][]> {
+        return texts.map(() => [1, 2]);
+      }
+
+      override async computeQueryEmbeddings(): Promise<number[]> {
+        queryCalls += 1;
+        throw new HttpError("rate limited", { status: 429 });
+      }
+    }
+
+    getRegistry().reset();
+    register("throttled-timeout-embedding", { safeToRestore: true })(
+      ThrottledQueryEmbedding,
+    );
+    try {
+      const func = new ThrottledQueryEmbedding({ maxRetries: 5 });
+      const schema = LanceSchema({
+        text: func.sourceField(),
+        vector: func.vectorField(),
+      });
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable("docs", [{ text: "hello" }], {
+        schema,
+      });
+
+      await expect(
+        table.search("hello").toArray({ timeoutMs: 25 }),
+      ).rejects.toThrow(/timeout/i);
+      const callsAtTimeout = queryCalls;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(queryCalls).toBe(callsAtTimeout);
+    } finally {
+      getRegistry().reset();
+      tmpDir.removeCallback();
+    }
+  });
 });

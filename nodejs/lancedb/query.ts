@@ -2107,10 +2107,21 @@ function createEmbeddingCache() {
   return async (
     metadata: string | undefined,
     deadlineMs: number | undefined,
-    start: (checkDeadline: () => void) => Promise<QueryEmbedding>,
+    start: (
+      checkDeadline: () => void,
+      getDeadlineMs: () => number | undefined,
+    ) => Promise<QueryEmbedding>,
   ): Promise<QueryEmbedding> => {
     if (cached !== undefined && cached.metadata === metadata) {
-      if (cached.fulfilled || cached.startedCompute) {
+      if (cached.fulfilled) {
+        return cached.embedding;
+      }
+      if (cached.startedCompute) {
+        if (deadlineMs === undefined) {
+          cached.deadlineMs = undefined;
+        } else if (cached.deadlineMs !== undefined) {
+          cached.deadlineMs = Math.max(cached.deadlineMs, deadlineMs);
+        }
         return cached.embedding;
       }
       if (cached.deadlineMs === undefined || Date.now() < cached.deadlineMs) {
@@ -2142,8 +2153,9 @@ function createEmbeddingCache() {
       }
       entry.startedCompute = true;
     };
+    const getEntryDeadlineMs = () => entry.deadlineMs;
     entry.embedding = Promise.resolve()
-      .then(() => start(checkEntryDeadline))
+      .then(() => start(checkEntryDeadline, getEntryDeadlineMs))
       .then(
         (result) => {
           entry.fulfilled = true;
@@ -2191,6 +2203,7 @@ export function createAutoQuery(
   getEmbedding: (
     metadata: string,
     checkDeadline?: () => void,
+    getDeadlineMs?: () => number | undefined,
   ) => Promise<QueryEmbedding>,
 ): AutoQuery {
   const getCachedEmbedding = createEmbeddingCache();
@@ -2228,7 +2241,8 @@ export function createAutoQuery(
     const embedding = await getCachedEmbedding(
       metadata,
       deadlineMs,
-      (checkEntryDeadline) => getEmbedding(metadata, checkEntryDeadline),
+      (checkEntryDeadline, getEntryDeadlineMs) =>
+        getEmbedding(metadata, checkEntryDeadline, getEntryDeadlineMs),
     );
     checkDeadline();
 
@@ -2250,6 +2264,7 @@ export function createEmbeddingQuery(
   getEmbedding: (
     metadata: string,
     checkDeadline?: () => void,
+    getDeadlineMs?: () => number | undefined,
   ) => Promise<QueryEmbedding>,
   fullTextQuery?: { query: string; columns: string[] | null },
 ): VectorQuery {
@@ -2266,7 +2281,8 @@ export function createEmbeddingQuery(
       const resolved = await getCachedEmbedding(
         metadata,
         deadlineMs,
-        (checkEntryDeadline) => getEmbedding(metadata, checkEntryDeadline),
+        (checkEntryDeadline, getEntryDeadlineMs) =>
+          getEmbedding(metadata, checkEntryDeadline, getEntryDeadlineMs),
       );
       checkDeadline();
       const inner = nearestToEmbedding(route.table.query(), resolved);

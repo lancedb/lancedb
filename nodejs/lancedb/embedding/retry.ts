@@ -180,7 +180,14 @@ export function isNonRetryableError(error: unknown): boolean {
   return false;
 }
 
-function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+/**
+ * Abortable sleep helper.
+ * @internal
+ */
+export function sleepWithAbort(
+  ms: number,
+  signal?: AbortSignal,
+): Promise<void> {
   if (signal?.aborted) {
     return Promise.reject(
       signal.reason ?? new Error("Embedding retry aborted"),
@@ -224,7 +231,7 @@ export async function retryWithExponentialBackoff<T>(
   const jitter = options.jitter ?? true;
   const doNotRetry = options.doNotRetry;
   const signal = options.signal;
-  const sleep = options.sleep ?? defaultSleep;
+  const sleep = options.sleep ?? sleepWithAbort;
   const random = options.random ?? Math.random;
 
   if (!Number.isFinite(initialDelayMs) || initialDelayMs < 0) {
