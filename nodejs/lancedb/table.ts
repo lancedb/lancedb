@@ -46,7 +46,10 @@ import {
   toNativeBlobDescriptor,
 } from "./blob";
 import { TableEmbeddingFunctionCache } from "./embedding/cache";
-import { parseEmbeddingMetadata } from "./embedding/registry";
+import {
+  type EmbeddingMetadataEntry,
+  parseEmbeddingMetadata,
+} from "./embedding/registry";
 import {
   bindErrorTranslator,
   installLanceErrorTranslation,
@@ -2526,11 +2529,11 @@ export class LocalTable extends Table {
       metadata: string,
       emptyError: string,
       checkDeadline?: () => void,
+      targetColumn?: string,
     ) => {
       const entries = parseEmbeddingMetadata(metadata);
       this.embeddingCache.retain(entries.map((entry) => entry.vectorColumn));
-      // TODO: Support multiple embedding functions
-      const entry = entries[0];
+      const entry = selectEmbeddingEntry(entries, targetColumn);
       if (!entry) {
         throw new Error(emptyError);
       }
@@ -2567,11 +2570,12 @@ export class LocalTable extends Table {
 
     return createEmbeddingQuery(
       this.inner,
-      (metadata, checkDeadline) =>
+      (metadata, checkDeadline, targetColumn) =>
         resolveEmbedding(
           metadata,
           "No embedding functions are defined in the table",
           checkDeadline,
+          targetColumn,
         ),
       queryType === "hybrid" ? { query, columns } : undefined,
     );
@@ -3245,6 +3249,52 @@ function isSchemaLike(value: unknown): value is SchemaLike {
     "fields" in value &&
     Array.isArray((value as { fields: unknown }).fields)
   );
+}
+
+function unquoteColumnIdentifier(column: string): string | undefined {
+  if (column.length < 2 || !column.startsWith("`") || !column.endsWith("`")) {
+    return undefined;
+  }
+  const inner = column.slice(1, -1);
+  let result = "";
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (ch === "`") {
+      if (inner[i + 1] !== "`") {
+        return undefined;
+      }
+      result += "`";
+      i += 1;
+    } else {
+      result += ch;
+    }
+  }
+  return result;
+}
+
+function selectEmbeddingEntry(
+  entries: EmbeddingMetadataEntry[],
+  targetColumn?: string,
+): EmbeddingMetadataEntry | undefined {
+  if (targetColumn !== undefined) {
+    // Match Lance field-path parsing: decode a single-segment backtick-quoted
+    // identifier first, without falling back to the raw literal string.
+    const unquoted = unquoteColumnIdentifier(targetColumn);
+    if (unquoted !== undefined) {
+      const quoted = entries.find((entry) => entry.vectorColumn === unquoted);
+      if (quoted !== undefined) {
+        return quoted;
+      }
+    } else if (!/[.`]/.test(targetColumn)) {
+      const literal = entries.find(
+        (entry) => entry.vectorColumn === targetColumn,
+      );
+      if (literal !== undefined) {
+        return literal;
+      }
+    }
+  }
+  return entries[0];
 }
 
 function retainEmbeddingColumns(

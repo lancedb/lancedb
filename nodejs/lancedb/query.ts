@@ -665,6 +665,7 @@ type PrepareQuery<T> = (
   trackTotalHits: boolean,
   hasPageToken?: boolean,
   deadlineMs?: number,
+  targetVectorColumn?: string,
 ) => Promise<T>;
 
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
@@ -783,6 +784,13 @@ export class QueryBase<
   }
 
   /**
+   * @hidden
+   */
+  protected getTargetVectorColumn(): string | undefined {
+    return undefined;
+  }
+
+  /**
    * Return the native query used by the next terminal operation.
    *
    * @hidden
@@ -791,6 +799,7 @@ export class QueryBase<
     trackTotalHits = false,
     deadlineMs?: number,
     checkScanMemoryBounds = true,
+    targetVectorColumn?: string,
   ): Promise<NativeQueryType> {
     if (this.deferred) {
       // Rust rejects scan memory bounds on Enterprise tables, but preparing a
@@ -810,6 +819,7 @@ export class QueryBase<
           trackTotalHits,
           this.hasPageToken(),
           deadlineMs,
+          targetVectorColumn ?? this.getTargetVectorColumn(),
         ),
       );
       for (const call of calls) call(inner);
@@ -1641,6 +1651,8 @@ export interface ExecutableQuery {}
  * @hideconstructor
  */
 export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
+  private targetVectorColumn?: string;
+
   /**
    * @hidden
    */
@@ -1659,13 +1671,24 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
   }
 
   /** @hidden */
+  protected override getTargetVectorColumn(): string | undefined {
+    return this.targetVectorColumn;
+  }
+
+  /** @hidden */
   protected override async getInner(
     trackTotalHits = false,
     deadlineMs?: number,
     checkScanMemoryBounds = true,
+    targetVectorColumn?: string,
   ): Promise<NativeVectorQuery> {
     if (trackTotalHits) throw unsupportedVectorMetadata();
-    return super.getInner(false, deadlineMs, checkScanMemoryBounds);
+    return super.getInner(
+      false,
+      deadlineMs,
+      checkScanMemoryBounds,
+      targetVectorColumn,
+    );
   }
 
   /**
@@ -1866,6 +1889,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * whose data type is a fixed-size-list of floats.
    */
   column(column: string): VectorQuery {
+    this.targetVectorColumn = column;
     this.doVectorCall((inner) => inner.column(column));
     return this;
   }
@@ -1984,10 +2008,16 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
         _trackTotalHits,
         _hasPageToken,
         deadlineMs,
+        targetVectorColumn,
       ) => {
         // The new query already checked the bounds, including ones set on
         // this builder after this call, before it calls prepare.
-        const inner = await this.getInner(false, deadlineMs, false);
+        const inner = await this.getInner(
+          false,
+          deadlineMs,
+          false,
+          targetVectorColumn,
+        );
         const outcome = await settledVector;
         if (outcome.status === "rejected") {
           throw outcome.reason;
@@ -2086,6 +2116,7 @@ function nativeRerankerCallbacks(
  */
 type CachedEmbeddingEntry = {
   metadata?: string;
+  targetColumn?: string;
   embedding: Promise<QueryEmbedding>;
   /**
    * Latest deadline among callers sharing this in-flight preparation.
@@ -2106,10 +2137,15 @@ function createEmbeddingCache() {
 
   return async (
     metadata: string | undefined,
+    targetColumn: string | undefined,
     deadlineMs: number | undefined,
     start: (checkDeadline: () => void) => Promise<QueryEmbedding>,
   ): Promise<QueryEmbedding> => {
-    if (cached !== undefined && cached.metadata === metadata) {
+    if (
+      cached !== undefined &&
+      cached.metadata === metadata &&
+      cached.targetColumn === targetColumn
+    ) {
       if (cached.fulfilled || cached.startedCompute) {
         return cached.embedding;
       }
@@ -2129,6 +2165,7 @@ function createEmbeddingCache() {
 
     const entry: CachedEmbeddingEntry = {
       metadata,
+      targetColumn,
       deadlineMs,
       startedCompute: false,
       fulfilled: false,
@@ -2227,6 +2264,7 @@ export function createAutoQuery(
     const metadata = route.embeddingMetadata;
     const embedding = await getCachedEmbedding(
       metadata,
+      undefined,
       deadlineMs,
       (checkEntryDeadline) => getEmbedding(metadata, checkEntryDeadline),
     );
@@ -2250,12 +2288,13 @@ export function createEmbeddingQuery(
   getEmbedding: (
     metadata: string,
     checkDeadline?: () => void,
+    targetColumn?: string,
   ) => Promise<QueryEmbedding>,
   fullTextQuery?: { query: string; columns: string[] | null },
 ): VectorQuery {
   const getCachedEmbedding = createEmbeddingCache();
   return new VectorQuery(
-    async (_trackTotalHits, _hasPageToken, deadlineMs) => {
+    async (_trackTotalHits, _hasPageToken, deadlineMs, targetColumn) => {
       const checkDeadline = createPreparationDeadlineCheck(deadlineMs);
       checkDeadline();
       const route = await snapshotEmbeddingRoute(table, checkDeadline);
@@ -2265,8 +2304,10 @@ export function createEmbeddingQuery(
       const metadata = route.embeddingMetadata;
       const resolved = await getCachedEmbedding(
         metadata,
+        targetColumn,
         deadlineMs,
-        (checkEntryDeadline) => getEmbedding(metadata, checkEntryDeadline),
+        (checkEntryDeadline) =>
+          getEmbedding(metadata, checkEntryDeadline, targetColumn),
       );
       checkDeadline();
       const inner = nearestToEmbedding(route.table.query(), resolved);
