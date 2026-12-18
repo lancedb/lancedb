@@ -43,7 +43,9 @@ supports.
 
 Use one unfiltered refresh to backfill the entire column. You don't need to
 loop over row ranges. Each commit creates an ordinary
-[table version](/management/table#versioning).
+[table version](/management/table#versioning). If an Enterprise Function
+refresh is interrupted, [check for automatic recovery](/management/function-failures#resume-refresh)
+before submitting another job.
 
 <Note>
 The SQL form is [`REFRESH COLUMN`](/sql/dml/refresh-column), with the same resource options.
@@ -64,9 +66,7 @@ column and then ingesting more data does not mean recomputing the backfill.
 derives from `x` and a row's `x` is later updated, `doubled` keeps its old value
 until the next refresh recomputes it.
 
-That is what makes the call idempotent and safe to retry. However, unlike a
-spreadsheet formula, nothing is recomputed until you refresh, so a derived
-column is stale between an update and the next refresh.
+A derived column stays stale between an input update and the next refresh.
 
 ## Automatic refresh {#automatic}
 
@@ -765,10 +765,10 @@ commit, so a failure leaves the column unchanged. In LanceDB Enterprise, a
 failed refresh keeps any results already published. A completed Function
 batch may still be waiting for [publication](#publication) when the job fails.
 
-Fix the cause and run an unfiltered refresh again. It fills unassigned rows
-and recomputes values whose inputs changed. It can repeat unpublished work
-and even recompute published values if the job failed before recording their
-inputs. [Retrying with a filter](#partial) recomputes every matching live row.
+For an Enterprise Function refresh, [check the latest attempt and decide whether to resume](/management/function-failures#resume-refresh).
+A new unfiltered refresh can repeat unpublished work and even recompute
+published values if the job failed before recording their inputs.
+[Refreshing with a filter](#partial) recomputes every matching live row.
 
 For a column filled by a [function](/management/function), the usual cause is
 the worker environment rather than the data. See
