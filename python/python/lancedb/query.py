@@ -1752,7 +1752,7 @@ def _normalize_ordering_item(item: Any, index: int) -> ColumnOrdering:
     if isinstance(item, ColumnOrdering):
         if not item.column_name:
             raise ValueError(f"{prefix} has an empty column_name")
-        return item
+        return item.model_copy()
     if isinstance(item, str):
         if not item:
             raise ValueError(f"{prefix} is an empty column name")
