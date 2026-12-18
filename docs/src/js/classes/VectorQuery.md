@@ -857,6 +857,46 @@ can help recover matches.
 
 ***
 
+### queryParallelism()
+
+```ts
+queryParallelism(parallelism): VectorQuery
+```
+
+Set partition-search concurrency within each Embedded IVF index segment.
+
+The default, null, preserves Lance's default. 0 selects its automatic
+policy, which may choose sequential execution depending on the index. -1
+uses the CPU pool size, 1 searches partitions sequentially, and values
+greater than 1 enable partition-parallel search, capped by the execution
+CPU budget. Values below -1 are rejected.
+
+This controls how the selected IVF partitions are searched, not how many
+are probed. It does not set the thread count for a brute-force scan
+without an index. More concurrency may reduce latency but increase
+resource use. Separate index segments can run concurrently.
+
+LanceDB Enterprise, the shared batch IVF plan (used when searching several
+query vectors at once) and RTE vector search reject any explicit value,
+including 0, with a [NotSupportedError](NotSupportedError.md). Leave the option unset, or
+pass null, to use their default scheduling.
+
+#### Parameters
+
+* **parallelism**: `null` \| `number`
+
+#### Returns
+
+[`VectorQuery`](VectorQuery.md)
+
+#### Example
+
+```ts
+table.vectorSearch([0.1, 0.2]).queryParallelism(4).limit(10);
+```
+
+***
+
 ### refineFactor()
 
 ```ts

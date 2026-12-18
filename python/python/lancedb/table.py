@@ -222,6 +222,9 @@ def _requires_local_namespace_execution(
             and table._inner._is_native()
         )
         or query.search_effort is not None
+        # The request has no partition-concurrency field; dropping an explicit
+        # setting would silently fall back to the server's scheduling.
+        or query.query_parallelism is not None
         or query.approx_mode is not None
         # The namespace QueryTable request has no order_by field. Pushing a
         # nonempty ordering down would drop it and return the wrong top-K rows.
@@ -240,8 +243,8 @@ def _requires_local_namespace_execution(
         # Namespace QueryTable cannot represent non-default wand_factor values.
         # wand_factor=1.0 is equivalent to None and remains eligible for pushdown.
         or _fts_forces_local
-        # A hybrid vector subquery carries this sentinel when its FTS sibling
-        # requires local execution, ensuring both legs use the same snapshot.
+        # A hybrid subquery carries this sentinel when its sibling leg requires
+        # Embedded execution, ensuring both legs use the same snapshot.
         or query._force_local_namespace
         # Namespace QueryTable requests have no local scanner memory bound fields.
         or query.io_buffer_size is not None
@@ -11963,6 +11966,8 @@ class AsyncTable:
                 async_query = async_query.nprobes(query.nprobes)
             if query.search_effort is not None:
                 async_query = async_query.search_effort(query.search_effort)
+            if query.query_parallelism is not None:
+                async_query = async_query.query_parallelism(query.query_parallelism)
             if query.minimum_nprobes is not None and query.maximum_nprobes is not None:
                 async_query = async_query.minimum_nprobes(
                     query.minimum_nprobes

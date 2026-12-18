@@ -7,6 +7,7 @@ import asyncio
 import inspect
 import json
 import math
+import operator
 import sys
 from abc import ABC, abstractmethod
 from collections.abc import Iterable as AbcIterable, Sequence as AbcSequence
@@ -1157,6 +1158,18 @@ def _is_remote_query_table(table: Any) -> bool:
     return not async_table._inner._is_native()
 
 
+def _ensure_hybrid_query_parallelism_supported(
+    table: Any, parallelism: Optional[int]
+) -> None:
+    # A hybrid search sends its full-text side separately, so reject here,
+    # before either side reaches the server. The vector side raises the same
+    # error for a plain vector search.
+    if parallelism is not None and table is not None and _is_remote_query_table(table):
+        raise NotImplementedError(
+            "Enterprise vector search does not support query_parallelism"
+        )
+
+
 def _result_tracking(value: bool | int, table: Any) -> tuple[bool, int | None]:
     track, cap = _track_total_hits(value)
     if track and table is not None and _is_remote_query_table(table):
@@ -1353,6 +1366,7 @@ def _inner_query_projection(inner: Any) -> QueryProjection:
 
 
 _U64_MAX = (1 << 64) - 1
+_I32_MAX = (1 << 31) - 1
 _U32_MAX = (1 << 32) - 1
 _USIZE_MAX = min(_U64_MAX, sys.maxsize * 2 + 1)
 _REMOTE_SCAN_MEMORY_ERROR = (
@@ -1379,6 +1393,25 @@ def _validate_positive_scan_memory_bound(
     if value > max_value:
         raise OverflowError(f"{name} exceeds maximum supported value ({max_value})")
     return value
+
+
+def _validate_query_parallelism(parallelism: Optional[int]) -> Optional[int]:
+    if parallelism is None:
+        return None
+    try:
+        if isinstance(parallelism, (bool, np.bool_)):
+            raise TypeError
+        # `__index__` accepts NumPy integers and rejects floats and strings.
+        parallelism = operator.index(parallelism)
+    except TypeError:
+        raise TypeError("query_parallelism must be an integer or None") from None
+    if parallelism < -1:
+        raise ValueError(f"query_parallelism must be >= -1, got {parallelism}")
+    if parallelism > _I32_MAX:
+        raise OverflowError(
+            f"query_parallelism exceeds maximum supported value ({_I32_MAX})"
+        )
+    return parallelism
 
 
 def _validate_page_size(page_size: int) -> int:
@@ -2459,6 +2492,12 @@ class Query(pydantic.BaseModel):
     # Optional initial IVF effort; None preserves Auto and explicit nprobes.
     search_effort: Optional[float] = None
 
+    # Partition-search concurrency within each Embedded IVF index segment.
+    #
+    # None preserves Lance's default. See
+    # `LanceVectorQueryBuilder.query_parallelism` for the accepted values.
+    query_parallelism: Optional[int] = None
+
     # lower bound for distance search
     lower_bound: Optional[float] = None
 
@@ -2556,6 +2595,14 @@ class Query(pydantic.BaseModel):
         except (TypeError, OverflowError) as err:
             raise ValueError(str(err)) from err
 
+    @pydantic.field_validator("query_parallelism", mode="before")
+    @classmethod
+    def _validate_query_parallelism(cls, value: Any) -> Optional[int]:
+        try:
+            return _validate_query_parallelism(value)
+        except (TypeError, OverflowError) as err:
+            raise ValueError(str(err)) from err
+
     @classmethod
     def from_inner(cls, req: PyQueryRequest) -> Self:
         query = cls()
@@ -2580,6 +2627,7 @@ class Query(pydantic.BaseModel):
         query.minimum_nprobes = req.minimum_nprobes
         query.maximum_nprobes = req.maximum_nprobes
         query.search_effort = req.search_effort
+        query.query_parallelism = req.query_parallelism
         query.lower_bound = req.lower_bound
         query.upper_bound = req.upper_bound
         query.ef = req.ef
@@ -4402,6 +4450,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         self._minimum_nprobes = None
         self._maximum_nprobes = None
         self._search_effort = None
+        self._query_parallelism = None
         self._lower_bound = None
         self._upper_bound = None
         self._refine_factor = None
@@ -4535,6 +4584,35 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         >>> query = table.search([0.1, 0.2]).search_effort(0.75)
         """
         self._search_effort = search_effort
+        return self
+
+    def query_parallelism(self, parallelism: Optional[int]) -> LanceVectorQueryBuilder:
+        """Set partition-search concurrency within each Embedded IVF index segment.
+
+        None (the default) preserves Lance's default. 0 selects its automatic
+        policy, which may choose sequential execution depending on the index.
+        -1 uses the CPU pool size, 1 searches partitions sequentially, and
+        values greater than 1 enable partition-parallel search, capped by the
+        execution CPU budget. Values below -1 raise ``ValueError``.
+
+        This controls how the selected IVF partitions are searched, not how
+        many are probed. It does not set the thread count for a brute-force
+        scan without an index. More concurrency may reduce latency but
+        increase resource use. Separate index segments can run concurrently.
+
+        LanceDB Enterprise, the shared batch IVF plan (used when searching
+        several query vectors at once) and RTE vector search raise
+        ``NotImplementedError`` for any explicit value, including 0. Leave the
+        option unset, or pass None, to use their default scheduling.
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> db = lancedb.connect("memory://")
+        >>> table = db.create_table("parallel_vectors", [{"vector": [0.1, 0.2]}])
+        >>> query = table.search([0.1, 0.2]).query_parallelism(4)
+        """
+        self._query_parallelism = _validate_query_parallelism(parallelism)
         return self
 
     def minimum_nprobes(self, minimum_nprobes: int) -> LanceVectorQueryBuilder:
@@ -4816,6 +4894,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             minimum_nprobes=self._minimum_nprobes,
             maximum_nprobes=self._maximum_nprobes,
             search_effort=self._search_effort,
+            query_parallelism=self._query_parallelism,
             lower_bound=self._lower_bound,
             upper_bound=self._upper_bound,
             refine_factor=self._refine_factor,
@@ -5070,6 +5149,22 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             fts_columns = [fts_columns]
         self._fts_columns = fts_columns
         self._wand_factor = None
+        self._force_local_namespace = False
+
+    def _force_local_namespace_execution(self) -> "LanceFtsQueryBuilder":
+        """Mark this FTS query to always execute locally (never namespace pushdown).
+
+        This is an internal method used by LanceHybridQueryBuilder to keep the
+        vector and FTS legs on the same local Embedded table snapshot when a
+        vector-side option prevents namespace pushdown.
+
+        Returns
+        -------
+        LanceFtsQueryBuilder
+            self
+        """
+        self._force_local_namespace = True
+        return self
 
     def limit(self, limit: int | None) -> Self:
         # Legacy FTS terminals normalize zero to an unspecified limit. Preserve
@@ -5186,36 +5281,37 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         return self
 
     def to_query_object(self) -> Query:
-        return self._attach_pagination(
-            Query(
-                columns=self._columns,
-                filter=self._where,
-                limit=self._limit,
-                postfilter=self._postfilter,
-                with_row_id=self._with_row_id,
-                with_row_address=self._with_row_address,
-                fragments=self._fragments,
-                fragment_ids=self._fragment_ids,
-                use_rte=self._use_rte,
-                use_scalar_index=self._use_scalar_index,
-                full_text_query=FullTextSearchQuery(
-                    query=self._query_with_phrase_semantics(),
-                    columns=self._fts_columns,
-                    wand_factor=self._wand_factor,
-                    operator=self._operator,
-                ),
-                offset=self._offset,
-                fast_search=self._fast_search,
-                ordered=False
-                if not self._ordered_results and self._reranker is None
-                else None,
-                order_by=self._order_by,
-                io_buffer_size=self._io_buffer_size,
-                batch_readahead=self._batch_readahead,
-                fragment_readahead=self._fragment_readahead,
-                batch_size_bytes=self._batch_size_bytes,
-            )
+        query = Query(
+            columns=self._columns,
+            filter=self._where,
+            limit=self._limit,
+            postfilter=self._postfilter,
+            with_row_id=self._with_row_id,
+            with_row_address=self._with_row_address,
+            fragments=self._fragments,
+            fragment_ids=self._fragment_ids,
+            use_rte=self._use_rte,
+            use_scalar_index=self._use_scalar_index,
+            full_text_query=FullTextSearchQuery(
+                query=self._query_with_phrase_semantics(),
+                columns=self._fts_columns,
+                wand_factor=self._wand_factor,
+                operator=self._operator,
+            ),
+            offset=self._offset,
+            fast_search=self._fast_search,
+            ordered=False
+            if not self._ordered_results and self._reranker is None
+            else None,
+            order_by=self._order_by,
+            io_buffer_size=self._io_buffer_size,
+            batch_readahead=self._batch_readahead,
+            fragment_readahead=self._fragment_readahead,
+            batch_size_bytes=self._batch_size_bytes,
         )
+        if self._force_local_namespace:
+            query._force_local_namespace = True
+        return self._attach_pagination(query)
 
     def output_schema(self) -> pa.Schema:
         """
@@ -5590,6 +5686,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         self._minimum_nprobes = None
         self._maximum_nprobes = None
         self._search_effort = None
+        self._query_parallelism = None
         self._refine_factor = None
         self._distance_type = None
         self._phrase_query = None
@@ -6317,6 +6414,42 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         self._search_effort = search_effort
         return self
 
+    def query_parallelism(self, parallelism: Optional[int]) -> LanceHybridQueryBuilder:
+        """Set partition-search concurrency for the vector side of the search.
+
+        The setting applies within each Embedded IVF index segment.
+
+        None (the default) preserves Lance's default. 0 selects its automatic
+        policy, which may choose sequential execution depending on the index.
+        -1 uses the CPU pool size, 1 searches partitions sequentially, and
+        values greater than 1 enable partition-parallel search, capped by the
+        execution CPU budget. Values below -1 raise ``ValueError``.
+
+        This controls how the selected IVF partitions are searched, not how
+        many are probed. It does not set the thread count for a brute-force
+        scan without an index. More concurrency may reduce latency but
+        increase resource use. Separate index segments can run concurrently.
+
+        LanceDB Enterprise, the shared batch IVF plan (used when searching
+        several query vectors at once) and RTE vector search raise
+        ``NotImplementedError`` for any explicit value, including 0. Leave the
+        option unset, or pass None, to use their default scheduling.
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> db = lancedb.connect("memory://")
+        >>> table = db.create_table(
+        ...     "parallel_hybrid", [{"vector": [0.1, 0.2], "text": "dog"}]
+        ... )
+        >>> query = (
+        ...     table.search(query_type="hybrid").vector([0.1, 0.2])
+        ...     .text("dog").query_parallelism(4)
+        ... )
+        """
+        self._query_parallelism = _validate_query_parallelism(parallelism)
+        return self
+
     def minimum_nprobes(self, minimum_nprobes: int) -> LanceHybridQueryBuilder:
         """Set the minimum number of probes to use.
 
@@ -6654,6 +6787,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
     ):
         """Set up and configure the vector and FTS query builders."""
         self._ensure_scan_memory_bounds_supported()
+        _ensure_hybrid_query_parallelism_supported(self._table, self._query_parallelism)
         self._ensure_fragment_constraints_supported("this hybrid query")
         vector_query, fts_query = self._validate_query(
             self._query, self._vector, self._text
@@ -6752,6 +6886,11 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             self._vector_query.nprobes(self._nprobes)
         if self._search_effort is not None:
             self._vector_query.search_effort(self._search_effort)
+        if self._query_parallelism is not None:
+            self._vector_query.query_parallelism(self._query_parallelism)
+            # Keep both hybrid legs on the same Embedded snapshot when
+            # query_parallelism prevents namespace QueryTable pushdown.
+            self._fts_query._force_local_namespace_execution()
         if self._minimum_nprobes is not None:
             self._vector_query.minimum_nprobes(self._minimum_nprobes)
         if self._maximum_nprobes is not None:
@@ -8607,6 +8746,23 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         super().__init__(inner, table)
         self._inner = inner
         self._reranker = None
+        self._force_local_namespace: bool = False
+
+    def _force_local_namespace_execution(self) -> "AsyncFTSQuery":
+        """Mark this FTS query to always execute locally (never namespace pushdown).
+
+        Mirrors AsyncVectorQuery._force_local_namespace_execution() so
+        sync-to-async translation disables Rust-level namespace pushdown too.
+
+        Returns
+        -------
+        AsyncFTSQuery
+            self
+        """
+        self._force_local_namespace = True
+        if hasattr(self._inner, "_disable_namespace_pushdown"):
+            self._inner._disable_namespace_pushdown()
+        return self
 
     async def count_rows(self) -> int:
         """Count all full-text matches satisfying the query's filter.
@@ -8895,6 +9051,42 @@ class AsyncVectorQueryBase:
         self._inner.search_effort(search_effort)
         return self
 
+    def query_parallelism(self, parallelism: Optional[int]) -> Self:
+        """Set partition-search concurrency within each Embedded IVF index segment.
+
+        None (the default) preserves Lance's default. 0 selects its automatic
+        policy, which may choose sequential execution depending on the index.
+        -1 uses the CPU pool size, 1 searches partitions sequentially, and
+        values greater than 1 enable partition-parallel search, capped by the
+        execution CPU budget. Values below -1 raise ``ValueError``.
+
+        This controls how the selected IVF partitions are searched, not how
+        many are probed. It does not set the thread count for a brute-force
+        scan without an index. More concurrency may reduce latency but
+        increase resource use. Separate index segments can run concurrently.
+
+        LanceDB Enterprise, the shared batch IVF plan (used when searching
+        several query vectors at once) and RTE vector search raise
+        ``NotImplementedError`` for any explicit value, including 0. Leave the
+        option unset, or pass None, to use their default scheduling.
+
+        Examples
+        --------
+        >>> import asyncio
+        >>> import lancedb
+        >>> async def build_query():
+        ...     db = await lancedb.connect_async("memory://")
+        ...     table = await db.create_table(
+        ...         "parallel_async", [{"vector": [0.1, 0.2]}]
+        ...     )
+        ...     return table.vector_search([0.1, 0.2]).query_parallelism(4)
+        >>> query = asyncio.run(build_query())
+        """
+        parallelism = _validate_query_parallelism(parallelism)
+        self._inner.query_parallelism(parallelism)
+        self._query_parallelism = parallelism
+        return self
+
     def minimum_nprobes(self, minimum_nprobes: int) -> Self:
         """Set the minimum number of probes to use.
 
@@ -9082,6 +9274,7 @@ class AsyncVectorQuery(
         self._query_string = None
         self._force_local_namespace: bool = False
         self._ef: Optional[int] = None
+        self._query_parallelism: Optional[int] = None
         self._refine_factor: Optional[int] = None
 
     def _force_local_namespace_execution(self) -> "AsyncVectorQuery":
@@ -9201,6 +9394,7 @@ class AsyncVectorQuery(
         # `ef` and `refine_factor` set before the conversion live on the inner
         # query, and the hybrid builder tracks them in Python.
         hybrid._ef = self._ef
+        hybrid._query_parallelism = self._query_parallelism
         hybrid._refine_factor = self._refine_factor
         return self._inherit_query_options(hybrid)
 
@@ -9404,6 +9598,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         # Set by `_create_child_queries` when the legs are fused on the key.
         self._pk_fusion: Optional[_wal_hybrid.PkFusion] = None
         self._ef: Optional[int] = None
+        self._query_parallelism: Optional[int] = None
         self._refine_factor: Optional[int] = None
 
     def rerank(
@@ -9532,6 +9727,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         force_pk_fusion: bool = False,
     ) -> Tuple["AsyncFTSQuery", "AsyncVectorQuery", int, int, Optional[pa.Schema]]:
         self._ensure_scan_memory_bounds_supported()
+        _ensure_hybrid_query_parallelism_supported(self._table, self._query_parallelism)
         self._ensure_fragment_constraints_supported("this hybrid query")
         fts_query = self._copy_scan_memory_bounds_to(
             AsyncFTSQuery(self._inner.to_fts_query(), self._table)

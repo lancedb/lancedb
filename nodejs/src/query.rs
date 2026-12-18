@@ -535,6 +535,16 @@ impl VectorQuery {
     }
 
     #[napi]
+    pub fn query_parallelism(&mut self, parallelism: Option<i32>) -> napi::Result<()> {
+        self.inner = self
+            .inner
+            .clone()
+            .query_parallelism(parallelism)
+            .default_error()?;
+        Ok(())
+    }
+
+    #[napi]
     pub fn minimum_nprobes(&mut self, minimum_nprobe: u32) -> napi::Result<()> {
         self.inner = self
             .inner
