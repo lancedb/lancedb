@@ -7102,6 +7102,7 @@ class AsyncQueryBase(object):
         self._fragment_ids = None
         self._with_row_id = None
         self._blob_auto_row_id = False
+        self._blob_auto_row_id_active = 0
         self._blob_paths: tuple[str, ...] = ()
         # Set by the sync table path, which has already prepared blob row ids.
         self._blob_row_id_prepared = False
@@ -7297,25 +7298,35 @@ class AsyncQueryBase(object):
             blob_paths=self._blob_paths,
         )
 
-    def _clear_blob_auto_row_id(self) -> None:
+    def _restore_inner_blob_auto_row_id(self) -> None:
         if self._with_row_id is None and hasattr(self._inner, "_set_with_row_id"):
             self._inner._set_with_row_id(False)
+
+    def _release_blob_auto_row_id(self) -> None:
+        if self._blob_auto_row_id_active > 0:
+            self._blob_auto_row_id_active -= 1
+        if self._blob_auto_row_id_active == 0:
+            self._restore_inner_blob_auto_row_id()
+
+    def _clear_blob_auto_row_id(self) -> None:
+        self._restore_inner_blob_auto_row_id()
+        if self._with_row_id is None:
             self._blob_auto_row_id = False
             self._blob_paths = ()
             self._blob_row_id_prepared = False
 
-    async def _maybe_add_blob_row_id(self, schema: Optional[pa.Schema] = None) -> None:
+    async def _maybe_add_blob_row_id(self, schema: Optional[pa.Schema] = None) -> bool:
         if self._table is None or self._with_row_id is not None:
             self._blob_auto_row_id = False
             self._blob_paths = ()
-            return
+            return False
 
         if schema is None:
             schema = await self._table.schema()
         if not schema_has_blob_field(schema):
             self._blob_auto_row_id = False
             self._blob_paths = ()
-            return
+            return False
 
         projection = _inner_query_projection(self._inner)
         self._blob_auto_row_id = blob_auto_row_id_for_scan(
@@ -7325,22 +7336,24 @@ class AsyncQueryBase(object):
         )
         if not self._blob_auto_row_id:
             self._blob_paths = ()
-            return
+            return False
         self._blob_paths = tuple(blob_v2_projection_sources(schema, projection).keys())
         self._inner.with_row_id()
+        self._blob_auto_row_id_active += 1
+        return True
 
-    def _maybe_add_blob_row_id_sync(self, schema: Optional[pa.Schema] = None) -> None:
+    def _maybe_add_blob_row_id_sync(self, schema: Optional[pa.Schema] = None) -> bool:
         if self._table is None or self._with_row_id is not None:
             self._blob_auto_row_id = False
             self._blob_paths = ()
-            return
+            return False
 
         if schema is None:
             schema = self._table._schema_sync()
         if not schema_has_blob_field(schema):
             self._blob_auto_row_id = False
             self._blob_paths = ()
-            return
+            return False
 
         projection = _inner_query_projection(self._inner)
         self._blob_auto_row_id = blob_auto_row_id_for_scan(
@@ -7350,9 +7363,11 @@ class AsyncQueryBase(object):
         )
         if not self._blob_auto_row_id:
             self._blob_paths = ()
-            return
+            return False
         self._blob_paths = tuple(blob_v2_projection_sources(schema, projection).keys())
         self._inner.with_row_id()
+        self._blob_auto_row_id_active += 1
+        return True
 
     def _needs_lance_scanner(self) -> bool:
         if (
@@ -7430,6 +7445,10 @@ class AsyncQueryBase(object):
                 )
         else:
             raise TypeError("columns must be a list of column names or a dict")
+        if self._blob_auto_row_id_active == 0 and (
+            self._blob_auto_row_id or self._blob_row_id_prepared
+        ):
+            self._clear_blob_auto_row_id()
         return self
 
     def with_row_id(self) -> Self:
@@ -7513,11 +7532,16 @@ class AsyncQueryBase(object):
                     "total_hits is unavailable for hybrid or reranked queries"
                 )
             return AsyncQueryResult(None, await self.to_batches())
+        added_blob_row_id = False
         if is_paginated:
             self._clear_blob_auto_row_id()
         elif not self._blob_row_id_prepared:
-            await self._maybe_add_blob_row_id()
-        return AsyncQueryResult(await self._inner.execute_with_metadata(track, cap))
+            added_blob_row_id = await self._maybe_add_blob_row_id()
+        try:
+            return AsyncQueryResult(await self._inner.execute_with_metadata(track, cap))
+        finally:
+            if added_blob_row_id:
+                self._release_blob_auto_row_id()
 
     async def to_page(self, *, track_total_hits: bool | int = False) -> QueryPage:
         """Execute one page of a cursor-paginated query.
@@ -7649,9 +7673,16 @@ class AsyncQueryBase(object):
         self._reject_paginated_terminal()
         self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("to_arrow()")
+        added_blob_row_id = False
         if not self._blob_row_id_prepared:
-            await self._maybe_add_blob_row_id(schema=schema)
-        reader = await self._execution_inner(schema).execute_to_reader(None, timeout)
+            added_blob_row_id = await self._maybe_add_blob_row_id(schema=schema)
+        try:
+            reader = await self._execution_inner(schema).execute_to_reader(
+                None, timeout
+            )
+        finally:
+            if added_blob_row_id:
+                self._release_blob_auto_row_id()
         return pa.Table.from_batches(reader, schema=reader.schema)
 
     def _execute_eager_sync(
@@ -7663,9 +7694,14 @@ class AsyncQueryBase(object):
         self._reject_paginated_terminal()
         self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("to_arrow()")
+        added_blob_row_id = False
         if not self._blob_row_id_prepared:
-            self._maybe_add_blob_row_id_sync()
-        reader = self._execution_inner(None).execute_to_reader_sync(None, timeout)
+            added_blob_row_id = self._maybe_add_blob_row_id_sync()
+        try:
+            reader = self._execution_inner(None).execute_to_reader_sync(None, timeout)
+        finally:
+            if added_blob_row_id:
+                self._release_blob_auto_row_id()
         return pa.Table.from_batches(reader, schema=reader.schema)
 
     async def _execute_batches(
@@ -7697,13 +7733,18 @@ class AsyncQueryBase(object):
                 timeout=timeout,
                 schema=schema,
             )
+        added_blob_row_id = False
         if prepare_blob_row_id and not self._blob_row_id_prepared:
-            await self._maybe_add_blob_row_id(schema=schema)
-        return AsyncRecordBatchReader(
-            await self._execution_inner(schema).execute(
-                max_batch_length=max_batch_length, timeout=timeout
+            added_blob_row_id = await self._maybe_add_blob_row_id(schema=schema)
+        try:
+            return AsyncRecordBatchReader(
+                await self._execution_inner(schema).execute(
+                    max_batch_length=max_batch_length, timeout=timeout
+                )
             )
-        )
+        finally:
+            if added_blob_row_id:
+                self._release_blob_auto_row_id()
 
     def _execution_inner(
         self, schema: Optional[pa.Schema]
@@ -7723,6 +7764,8 @@ class AsyncQueryBase(object):
         self._ensure_scan_memory_bounds_supported()
         if self._has_pagination():
             self._clear_blob_auto_row_id()
+        elif self._blob_auto_row_id and self._blob_auto_row_id_active == 0:
+            self._restore_inner_blob_auto_row_id()
         return await self._inner.output_schema()
 
     def _uses_builtin_to_arrow(self) -> bool:
@@ -7788,6 +7831,9 @@ class AsyncQueryBase(object):
         query._table = copy(self._table)
         query._table._inner = await self._table._inner._query_snapshot()
         query._inner = self._inner._on_query_snapshot(query._table._inner)
+        query._blob_auto_row_id_active = 0
+        if not query._blob_row_id_prepared:
+            query._clear_blob_auto_row_id()
         query._blob_query_snapshot_bound = True
         return query
 
