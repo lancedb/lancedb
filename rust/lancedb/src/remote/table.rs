@@ -10347,6 +10347,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_hybrid_query_parallelism_is_rejected_before_any_enterprise_request() {
+        let table = Table::new_with_handler::<&str>("my_table", |request| {
+            panic!(
+                "unsupported hybrid query sent a request to {}",
+                request.url().path()
+            )
+        });
+        let query = table
+            .query()
+            .nearest_to(vec![0.1, 0.2])
+            .unwrap()
+            .query_parallelism(1)
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new("dog".to_string()));
+        // The text leg has no such setting, so it must not be sent on its own.
+        for error in [
+            query.execute().await.err().unwrap(),
+            query.output_schema().await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, Error::NotSupported { message } if message.contains("query_parallelism"))
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_unset_query_parallelism_on_enterprise() {
         let table = Table::new_with_handler("my_table", |request| {
             assert!(

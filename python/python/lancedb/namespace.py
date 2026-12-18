@@ -222,6 +222,11 @@ def _query_to_namespace_request(
             "namespace QueryTable does not support search_effort; "
             "execute the query locally"
         )
+    if query.query_parallelism is not None:
+        raise ValueError(
+            "namespace QueryTable does not support query_parallelism; "
+            "execute the query locally"
+        )
 
     vector_request = None
     if query.vector is not None:

@@ -2599,6 +2599,7 @@ impl VectorQuery {
             options.reject_scan_memory_bounds_for(
                 "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
             )?;
+            self.reject_enterprise_hybrid_query_parallelism()?;
         }
         // WAL-PK-FUSION: without the fallback, this body is `run_hybrid`'s,
         // with its `pk_fusion` branches taken as `None`.
@@ -2824,11 +2825,26 @@ impl VectorQuery {
         Ok(single_batch_stream(results, max_batch_length))
     }
 
+    /// Reject an explicit `query_parallelism` before either hybrid leg is sent.
+    ///
+    /// The vector leg rejects it on its own, but the legs run concurrently, so
+    /// without this check the text leg could already have reached the server.
+    fn reject_enterprise_hybrid_query_parallelism(&self) -> Result<()> {
+        self.request.validate_query_parallelism()?;
+        if self.request.query_parallelism.is_some() {
+            return Err(Error::NotSupported {
+                message: "Enterprise vector search does not support query_parallelism".into(),
+            });
+        }
+        Ok(())
+    }
+
     async fn hybrid_output_schema(&self, options: QueryExecutionOptions) -> Result<SchemaRef> {
         if self.parent.as_native().is_none() {
             options.reject_scan_memory_bounds_for(
                 "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
             )?;
+            self.reject_enterprise_hybrid_query_parallelism()?;
         }
         // WAL-PK-FUSION: without the fallback, this body is
         // `run_hybrid_output_schema(None, options)`.

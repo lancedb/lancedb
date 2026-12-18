@@ -218,6 +218,9 @@ def _requires_local_namespace_execution(
             and table._inner._is_native()
         )
         or query.search_effort is not None
+        # The request has no partition-concurrency field; dropping an explicit
+        # setting would silently fall back to the server's scheduling.
+        or query.query_parallelism is not None
         or query.approx_mode is not None
         # The namespace QueryTable request has no order_by field. Pushing a
         # nonempty ordering down would drop it and return the wrong top-K rows.
@@ -11931,6 +11934,8 @@ class AsyncTable:
                 async_query = async_query.nprobes(query.nprobes)
             if query.search_effort is not None:
                 async_query = async_query.search_effort(query.search_effort)
+            if query.query_parallelism is not None:
+                async_query = async_query.query_parallelism(query.query_parallelism)
             if query.minimum_nprobes is not None and query.maximum_nprobes is not None:
                 async_query = async_query.minimum_nprobes(
                     query.minimum_nprobes

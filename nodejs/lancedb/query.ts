@@ -1543,6 +1543,49 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
   }
 
   /**
+   * Set partition-search concurrency within each Embedded IVF index segment.
+   *
+   * The default, null, preserves Lance's default. 0 selects its automatic
+   * policy, which may choose sequential execution depending on the index. -1
+   * uses the CPU pool size, 1 searches partitions sequentially, and values
+   * greater than 1 enable partition-parallel search, capped by the execution
+   * CPU budget. Values below -1 are rejected.
+   *
+   * This controls how the selected IVF partitions are searched, not how many
+   * are probed. It does not set the thread count for a brute-force scan
+   * without an index. More concurrency may reduce latency but increase
+   * resource use. Separate index segments can run concurrently.
+   *
+   * LanceDB Enterprise, the shared batch IVF plan (used when searching several
+   * query vectors at once) and RTE vector search reject any explicit value,
+   * including 0, with a {@link NotSupportedError}. Leave the option unset, or
+   * pass null, to use their default scheduling.
+   *
+   * @example
+   * ```ts
+   * table.vectorSearch([0.1, 0.2]).queryParallelism(4).limit(10);
+   * ```
+   */
+  queryParallelism(parallelism: number | null): VectorQuery {
+    // Checked here because the native binding takes an i32 and would silently
+    // truncate a fraction or wrap a larger value.
+    if (
+      parallelism !== null &&
+      !(
+        Number.isInteger(parallelism) &&
+        parallelism >= -1 &&
+        parallelism <= 2147483647
+      )
+    ) {
+      throw new Error(
+        "queryParallelism must be null or an integer between -1 and 2147483647",
+      );
+    }
+    this.doVectorCall((inner) => inner.queryParallelism(parallelism));
+    return this;
+  }
+
+  /**
    * Set the minimum number of probes used.
    *
    * This controls the minimum number of partitions that will be searched.  This
