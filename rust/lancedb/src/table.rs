@@ -16,7 +16,6 @@ pub use lance::dataset::mem_wal::index as mem_index;
 pub use lance::dataset::transaction::Transaction;
 pub use query::AnyQuery;
 
-use lance_index::scalar::InvertedIndexParams;
 use lance_namespace::error::NamespaceError;
 pub type TableOverrides = serde_json::Value;
 use std::collections::HashMap;
@@ -27,12 +26,7 @@ use crate::data::scannable::Scannable;
 use crate::database::Database;
 use crate::embeddings::{EmbeddingRegistry, MemoryRegistry};
 use crate::error::{Error, Result};
-use crate::index::IndexStatistics;
-use crate::index::{Index, IndexBuilder};
-use crate::index::{IndexConfig, IndexType};
-use crate::job::Job;
 use crate::query::{IntoQueryVector, Query, TakeQuery, VectorQuery};
-use crate::utils::resolve_arrow_field_path;
 
 use self::merge::MergeInsertBuilder;
 
@@ -53,6 +47,7 @@ pub mod freshness;
 pub mod function_column_status;
 pub mod function_provenance;
 mod functions;
+mod index;
 mod maintenance;
 pub mod merge;
 mod namespace_pushdown;
@@ -124,7 +119,6 @@ pub use staged_write::StagedWriteId;
 pub use staged_write::{StagedAddBuilder, StagedWrite};
 pub use stats::{FragmentStatistics, FragmentSummaryStats, TableStatistics};
 pub use tags::{NativeTags, Tags};
-use tokenize::tokenize_with_params;
 pub use tokenize::{FtsToken, tokenize};
 pub use update::{UpdateBuilder, UpdateResult};
 
@@ -533,99 +527,6 @@ impl Table {
         }
     }
 
-    /// Create an index on the provided column(s).
-    ///
-    /// Indices are used to speed up searches and are often needed when the size of the table
-    /// becomes large (the exact size depends on many factors but somewhere between 100K rows
-    /// and 1M rows is a good rule of thumb)
-    ///
-    /// There are a variety of indices available.  They are described more in
-    /// [`crate::index::Index`].  The simplest thing to do is to use `index::Index::Auto` which
-    /// selects `IvfPq` for vector columns and `BTree` for scalar columns supported by Lance's
-    /// BTree index, including numeric, temporal, string, and binary columns.
-    ///
-    /// Once an index is created it will remain until the data is overwritten (e.g. an
-    /// add operation with mode overwrite) or the indexed column is dropped.
-    ///
-    /// Indices are not automatically updated with new data.  If you add new data to the
-    /// table then the index will not include the new rows.  However, a table search will
-    /// still consider the unindexed rows.  Searches will issue both an indexed search (on
-    /// the data covered by the index) and a flat search (on the unindexed data) and the
-    /// results will be combined.
-    ///
-    /// If there is enough unindexed data then the flat search will become slow and the index
-    /// should be optimized.  Optimizing an index will add any unindexed data to the existing
-    /// index without rerunning the full index creation process.  For more details see
-    /// [Table::optimize].
-    ///
-    /// Note: Multi-column (composite) indices are not currently supported.  However, they will
-    /// be supported in the future and the API is designed to be compatible with them.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// # use std::sync::Arc;
-    /// # use arrow_array::{FixedSizeListArray, types::Float32Type, RecordBatch,
-    /// #   RecordBatchIterator, Int32Array};
-    /// # use arrow_schema::{Schema, Field, DataType};
-    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
-    /// use lancedb::index::Index;
-    /// let tmpdir = tempfile::tempdir().unwrap();
-    /// let db = lancedb::connect(tmpdir.path().to_str().unwrap())
-    ///     .execute()
-    ///     .await
-    ///     .unwrap();
-    /// # let tbl = db.open_table("idx_test").execute().await.unwrap();
-    /// // Create IVF PQ index on the "vector" column by default.
-    /// tbl.create_index(&["vector"], Index::Auto)
-    ///    .execute()
-    ///    .await
-    ///    .unwrap();
-    /// // Create a BTree index on the "id" column.
-    /// tbl.create_index(&["id"], Index::Auto)
-    ///     .execute()
-    ///     .await
-    ///     .unwrap();
-    /// // Create a LabelList index on the "tags" column.
-    /// tbl.create_index(&["tags"], Index::LabelList(Default::default()))
-    ///     .execute()
-    ///     .await
-    ///     .unwrap();
-    /// # });
-    /// ```
-    pub fn create_index(&self, columns: &[impl AsRef<str>], index: Index) -> IndexBuilder {
-        IndexBuilder::new(
-            self.inner.clone(),
-            columns
-                .iter()
-                .map(|val| val.as_ref().to_string())
-                .collect::<Vec<_>>(),
-            index,
-        )
-    }
-
-    /// See [Table::create_index]
-    /// In LanceDB Enterprise, this allows an optional wait_timeout to poll until asynchronous indexing is complete
-    pub fn create_index_with_timeout(
-        &self,
-        columns: &[impl AsRef<str>],
-        index: Index,
-        wait_timeout: Option<std::time::Duration>,
-    ) -> IndexBuilder {
-        let mut builder = IndexBuilder::new(
-            self.inner.clone(),
-            columns
-                .iter()
-                .map(|val| val.as_ref().to_string())
-                .collect::<Vec<_>>(),
-            index,
-        );
-        if let Some(timeout) = wait_timeout {
-            builder = builder.wait_timeout(timeout);
-        }
-        builder
-    }
-
     /// Create a builder for a merge insert operation
     ///
     /// This operation can add rows, update rows, and remove rows all in a single
@@ -969,157 +870,6 @@ impl Table {
         self.inner.set_unenforced_primary_key(&borrowed).await
     }
 
-    /// Run the index maintenance stage of [`Self::optimize`].
-    ///
-    /// See [`OptimizeOptions`] for selecting indices, merging segments, and retraining.
-    /// LanceDB Enterprise returns [`Error::NotSupported`] for this action.
-    ///
-    /// ```
-    /// use lancedb::{Table, table::OptimizeOptions};
-    /// # async fn update_index(table: &Table) -> lancedb::Result<()> {
-    /// let mut options = OptimizeOptions::default();
-    /// options.index_names = Some(vec!["id_idx".into()]);
-    /// table.optimize_indices(options).await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub async fn optimize_indices(&self, options: OptimizeOptions) -> Result<()> {
-        self.optimize(OptimizeAction::Index(options)).await?;
-        Ok(())
-    }
-
-    /// List all indices that have been created with [`Self::create_index`].
-    ///
-    /// On older remote servers, indices named `.`, `..` or the empty string are
-    /// omitted because their statistics cannot be requested safely. Enriched
-    /// listings include these entries without requesting their statistics.
-    pub async fn list_indices(&self) -> Result<Vec<IndexConfig>> {
-        self.inner.list_indices().await
-    }
-
-    /// Tokenize a full-text search query using the tokenizer configured on an FTS index.
-    ///
-    /// This runs on the client and downloads supported Jieba and Lindera dictionaries
-    /// on first use. For an Enterprise index, the client dictionary must match the
-    /// server's dictionary. Set `LANCE_LANGUAGE_MODEL_HOME` to use preinstalled
-    /// model files and disable downloads.
-    pub async fn tokenize(&self, query: &str, index_name: &str) -> Result<Vec<FtsToken>> {
-        let indices = self.inner.list_indices().await?;
-        let matches = indices
-            .iter()
-            .filter(|idx| idx.name == index_name)
-            .collect::<Vec<_>>();
-        let index = match matches.as_slice() {
-            [index] => *index,
-            [] => {
-                return Err(Error::InvalidInput {
-                    message: format!("No index named '{}'", index_name),
-                });
-            }
-            _ => {
-                return Err(Error::InvalidInput {
-                    message: format!("Index name '{}' is ambiguous", index_name),
-                });
-            }
-        };
-        if index.index_type != IndexType::FTS {
-            return Err(Error::InvalidInput {
-                message: format!("Index '{}' is not a full text search index", index_name),
-            });
-        }
-        self.tokenize_with_index(query, index, index_name).await
-    }
-
-    /// Tokenize a full-text search query using the tokenizer configured on the
-    /// FTS index for a column.
-    ///
-    /// The column must have exactly one FTS index. See [`Self::tokenize`] for
-    /// client dictionary setup and Enterprise requirements.
-    pub async fn tokenize_with_column(&self, query: &str, column: &str) -> Result<Vec<FtsToken>> {
-        let schema = self.inner.schema().await?;
-        let (column, _) = resolve_arrow_field_path(schema.as_ref(), column)?;
-        let indices = self.inner.list_indices().await?;
-        let matches = indices
-            .iter()
-            .filter(|idx| {
-                idx.index_type == IndexType::FTS
-                    && idx.columns.len() == 1
-                    && idx.columns[0] == column
-            })
-            .collect::<Vec<_>>();
-        let index = match matches.as_slice() {
-            [index] => *index,
-            [] => {
-                return Err(Error::InvalidInput {
-                    message: format!("Column '{}' does not have a full text search index", column),
-                });
-            }
-            _ => {
-                return Err(Error::InvalidInput {
-                    message: format!(
-                        "Column '{}' has multiple full text search indexes; tokenization by column is ambiguous",
-                        column
-                    ),
-                });
-            }
-        };
-        self.tokenize(query, &index.name).await
-    }
-
-    async fn tokenize_with_index(
-        &self,
-        query: &str,
-        index: &IndexConfig,
-        index_name: &str,
-    ) -> Result<Vec<FtsToken>> {
-        let selector_description = format!("index name '{}'", index_name);
-        let details = index
-            .index_details
-            .as_deref()
-            .ok_or_else(|| Error::InvalidInput {
-                message: format!(
-                    "Full text search index '{}' for {} does not include tokenizer details",
-                    index.name, selector_description
-                ),
-            })?;
-        let params = serde_json::from_str::<InvertedIndexParams>(details).map_err(|err| {
-            Error::InvalidInput {
-                message: format!(
-                    "Failed to parse tokenizer details for full text search index '{}' for {}: {}",
-                    index.name, selector_description, err
-                ),
-            }
-        })?;
-        let tokenizer = lance_index::pbold::InvertedIndexDetails::try_from(&params)?
-            .base_tokenizer
-            .unwrap_or_default();
-        if let Some(model) = crate::index::tokenizer_model::Model::for_name(&tokenizer) {
-            model.ensure_async().await?;
-        }
-        tokenize_with_params(query, &params).map_err(|err| match err {
-            Error::InvalidInput { message } => {
-                let mut message = format!(
-                    "{} for full text search index '{}' for {}",
-                    message, index.name, selector_description
-                );
-                if tokenizer == "jieba"
-                    || tokenizer.starts_with("jieba/")
-                    || tokenizer.starts_with("lindera/")
-                {
-                    message.push_str(&format!(
-                        ". tokenize() runs on the client: the '{}' tokenizer is rebuilt \
-                         in this process from the index metadata, so its model files must \
-                         be available under LANCE_LANGUAGE_MODEL_HOME and, for Enterprise \
-                         tables, match the files the server uses",
-                        tokenizer
-                    ));
-                }
-                Error::InvalidInput { message }
-            }
-            err => err,
-        })
-    }
-
     /// Get the table URI (storage location)
     ///
     /// Returns the full storage location of the table (e.g., S3/GCS path).
@@ -1155,141 +905,6 @@ impl Table {
     /// Warning: This is an internal API and the return value is subject to change.
     pub async fn latest_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
         self.inner.latest_storage_options().await
-    }
-
-    /// Get statistics about an index.
-    /// Returns None if the index does not exist.
-    /// Remote tables reject empty names, `.` and `..` to prevent URL normalization.
-    pub async fn index_stats(
-        &self,
-        index_name: impl AsRef<str>,
-    ) -> Result<Option<IndexStatistics>> {
-        self.inner.index_stats(index_name.as_ref()).await
-    }
-
-    /// Drop an index from the table.
-    ///
-    /// Remote tables reject empty names, `.` and `..` to prevent URL normalization.
-    /// Legacy indices named `.` or `..` can still be dropped through a native
-    /// connection with direct access to the dataset. On managed remote tables,
-    /// these indices require server-side cleanup. Other existing and generated
-    /// names remain addressable.
-    ///
-    /// This does not delete the index from disk, it just removes it from the table.
-    /// To delete the index, run [`Self::optimize()`] after dropping the index.
-    ///
-    /// Use [`Self::list_indices()`] to find the names of the indices.
-    pub async fn drop_index(&self, name: &str) -> Result<()> {
-        self.inner.drop_index(name).await
-    }
-
-    /// Prewarm an index in the table.
-    ///
-    /// This is a hint to the database that the index will be accessed in the
-    /// future and should be loaded into memory if possible.  This can reduce
-    /// cold-start latency for subsequent queries.
-    ///
-    /// This call initiates prewarming and returns once the request is accepted.
-    /// It is idempotent and safe to call from multiple clients concurrently.
-    ///
-    /// It is generally wasteful to call this if the index does not fit into the
-    /// available cache.  Not all index types support prewarming; unsupported
-    /// indices will silently ignore the request.
-    ///
-    /// Use [`Self::list_indices()`] to find the names of the indices.
-    /// Remote tables reject empty names, `.` and `..` to prevent URL normalization.
-    pub async fn prewarm_index(&self, name: &str) -> Result<()> {
-        self.inner.prewarm_index(name).await
-    }
-
-    /// Prewarm data for the table.
-    ///
-    /// This is a hint to the database that the given columns will be accessed in
-    /// the future and the database should prefetch the data if possible.  This
-    /// can reduce cold-start latency for subsequent queries.  Currently only
-    /// supported in LanceDB Enterprise.
-    ///
-    /// This call initiates prewarming and returns once the request is accepted.
-    /// Remote tables use SQL PREWARM and require Flight SQL connectivity.
-    /// Use [`Self::prewarm_data_async`] to retain the durable job handle.
-    /// Repeated submissions can create distinct jobs; warming cached data is safe.
-    ///
-    /// This operation has a large upfront cost but can speed up future queries
-    /// that need to fetch the given columns.  Large columns such as embeddings
-    /// or binary data may not be practical to prewarm.  This feature is intended
-    /// for workloads that issue many queries against the same columns.
-    ///
-    /// If `columns` is `None`, all columns are prewarmed.
-    pub async fn prewarm_data(&self, columns: Option<Vec<String>>) -> Result<()> {
-        self.inner.prewarm_data(columns).await
-    }
-
-    /// Submit a durable data-cache prewarm job through SQL and return when accepted.
-    ///
-    /// The handle tracks the warming job, rather than the SQL submission. Use
-    /// [`Job::wait`] to wait for warming to finish, or save [`Job::id`] and
-    /// reopen it through [`crate::Connection::open_job`]. A wait timeout or
-    /// dropping the handle does not cancel the job. Waiting returns the reported
-    /// [`PrewarmDataResult`]; unavailable measurements remain `None`.
-    ///
-    /// Requires a compatible remote server with SQL PREWARM support and Flight
-    /// SQL connectivity. Under Standard authorization, submission requires
-    /// Select on the table and Usage on its database and namespace hierarchy.
-    /// Status and waiting use the generic HTTP job APIs; events and cancellation
-    /// retain their separate privileges. Unsupported servers are not retried
-    /// through REST or with requested settings removed. Local tables are unsupported.
-    /// Historical-version checkouts are unsupported; use `checkout_latest()` first.
-    /// After [`Job::refresh`], the pinned source version is in [`Job::spec`].
-    ///
-    /// ```no_run
-    /// # async fn warm(table: &lancedb::Table) -> lancedb::Result<()> {
-    /// use lancedb::table::PrewarmDataOptions;
-    /// let job = table.prewarm_data_async(PrewarmDataOptions::new()
-    ///     .columns(["video"])
-    ///     .filter("quality > 0.7")
-    ///     .concurrency(4)).await?;
-    /// job.wait().await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub async fn prewarm_data_async(
-        &self,
-        options: PrewarmDataOptions,
-    ) -> Result<Job<PrewarmDataResult>> {
-        self.inner.prewarm_data_async(options).await
-    }
-
-    /// Preview data-cache prewarm using the same options as [`Self::prewarm_data_async`].
-    ///
-    /// Requires LanceDB Enterprise with structured SQL PREWARM previews and
-    /// SELECT permission plus database/namespace usage. Reads metadata without
-    /// submitting a warming job. A later submission plans its own snapshot.
-    /// Historical-version and Embedded handles are unsupported.
-    ///
-    /// ```no_run
-    /// # async fn preview(table: &lancedb::Table) -> lancedb::Result<()> {
-    /// use lancedb::table::PrewarmDataOptions;
-    /// let plan = table.explain_prewarm_data(PrewarmDataOptions::new()
-    ///     .columns(["video"]).filter("quality > 0.7")).await?;
-    /// println!("version={}, selected={}", plan.table_version, plan.pruning.selected_fragments);
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub async fn explain_prewarm_data(
-        &self,
-        options: PrewarmDataOptions,
-    ) -> Result<PrewarmDataPlan> {
-        self.inner.explain_prewarm_data(options).await
-    }
-
-    /// Poll until the columns are fully indexed. Will return Error::Timeout if the columns
-    /// are not fully indexed within the timeout.
-    pub async fn wait_for_index(
-        &self,
-        index_names: &[&str],
-        timeout: std::time::Duration,
-    ) -> Result<()> {
-        self.inner.wait_for_index(index_names, timeout).await
     }
 
     /// Retrieve table and fragment statistics.

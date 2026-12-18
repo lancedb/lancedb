@@ -25,6 +25,7 @@ use super::*;
 use crate::connect;
 use crate::connection::ConnectBuilder;
 use crate::function::FunctionErrorsRequest;
+use crate::index::Index;
 use crate::query::QueryExecutionOptions;
 use crate::query::Select;
 use crate::query::{ExecutableQuery, QueryBase};
