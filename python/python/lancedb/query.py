@@ -3423,8 +3423,11 @@ class LanceQueryBuilder(ABC):
         limit: int or None
             The maximum number of results to return.
             Pass an integer (or an integer-like object such as a NumPy integer,
-            or a whole-number float) up to 4294967295 (2**32 - 1). ``None`` and
-            values <= 0 keep their existing meaning.
+            or a whole-number float) up to 4294967295 (2**32 - 1). For hybrid
+            queries, ``None`` and values <= 0 raise ``ValueError``; leave out
+            ``limit()`` to keep the default of 10 results. For other queries,
+            ``None`` and values <= 0 keep their existing meaning, except that
+            vector queries raise ``ValueError`` for them too.
             The default query limit is 10 results.
             For ANN/KNN queries, you must specify a limit.
             For plain searches, all records are returned if limit not set.
