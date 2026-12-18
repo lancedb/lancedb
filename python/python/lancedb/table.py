@@ -3397,19 +3397,23 @@ class Table(ABC):
             functions = registry.parse_functions(metadata)
             cached = self._embedding_functions_cache = (raw, functions)
         else:
-            # The process can approve a blocked config later, so restore those
-            # again. Keep the others, since some load a model when created.
+            # Refresh blocked configs and changed variable bindings, while
+            # keeping other models loaded.
             restored = {
                 column: config.model_copy(
                     update={
                         "function": registry._restore(
-                            config.function.function_name,
+                            config.function._registry_name,
                             config.function._original_args,
                         )
                     }
                 )
                 for column, config in cached[1].items()
                 if isinstance(config.function, UntrustedEmbeddingFunction)
+                or any(
+                    registry._variable_versions.get(name) is not token
+                    for name, token in config.function._registry_variable_tokens.items()
+                )
             }
             if restored:
                 functions = {**cached[1], **restored}
