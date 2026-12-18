@@ -215,6 +215,22 @@ impl TableNamesBuilder {
     /// An empty prefix matches all tables. Can be combined with
     /// [`Self::start_after`] and [`Self::limit`] to paginate within matching
     /// table names.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use lancedb::{Connection, Result};
+    /// # async fn list_prod_tables(conn: &Connection) -> Result<Vec<String>> {
+    /// let page = conn
+    ///     .table_names()
+    ///     .prefix("prod_")
+    ///     .start_after("prod_events")
+    ///     .limit(10)
+    ///     .execute()
+    ///     .await?;
+    /// # Ok(page)
+    /// # }
+    /// ```
     pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
         self.prefix = Some(prefix.into());
         self
