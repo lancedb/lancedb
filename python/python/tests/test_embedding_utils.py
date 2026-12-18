@@ -417,3 +417,47 @@ def test_weak_lru_respects_maxsize_per_instance():
     a.m(1)
 
     assert calls == [1, 2, 1]
+
+
+def test_weak_lru_preserves_shared_models_while_an_equal_instance_is_alive():
+    calls = []
+
+    class Payload:
+        pass
+
+    class Model:
+        def __init__(self, key):
+            self.key = key
+
+        def __eq__(self, other):
+            return isinstance(other, Model) and self.key == other.key
+
+        def __hash__(self):
+            return 1  # force a hash collision with a different model
+
+        @weak_lru(maxsize=2)
+        def load(self, revision):
+            calls.append((self.key, revision))
+            return Payload()
+
+    a, b, c = Model("same"), Model("same"), Model("same")
+    different = Model("different")
+    first = a.load("first")
+    second = a.load("second")
+    independent = different.load("first")
+    assert b.load("first") is first
+    assert c.load("second") is second
+    assert independent is not first
+    first_ref, second_ref = weakref.ref(first), weakref.ref(second)
+    a_ref, b_ref = weakref.ref(a), weakref.ref(b)
+    del a, b
+    gc.collect()
+    assert a_ref() is None and b_ref() is None
+    assert c.load("first") is first
+    assert c.load("second") is second
+    assert different.load("first") is independent
+    assert calls == [("same", "first"), ("same", "second"), ("different", "first")]
+    del c, first, second
+    gc.collect()
+    assert first_ref() is None and second_ref() is None
+    assert different.load("first") is independent

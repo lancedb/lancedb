@@ -215,6 +215,33 @@ def test_each_model_is_loaded_once_across_columns(monkeypatch):
     assert sorted(loaded) == ["org/model-a", "org/model-b"]
 
 
+def test_equal_sentence_transformers_keep_loaded_model_after_gc(monkeypatch):
+    loaded = []
+
+    class CountingSentenceTransformer(FakeSentenceTransformer):
+        def __init__(self, name, **kwargs):
+            super().__init__()
+            loaded.append(name)
+
+    fake_module = types.ModuleType("sentence_transformers")
+    fake_module.SentenceTransformer = CountingSentenceTransformer
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_module)
+
+    registry = get_registry().get("sentence-transformers")
+    first = registry.create(name="org/shared-model")
+    second = registry.create(name="org/shared-model")
+    assert first == second
+    first.generate_embeddings(["hello"])
+    second.generate_embeddings(["hello"])
+    first_ref = weakref.ref(first)
+    del first
+    gc.collect()
+    assert first_ref() is None
+
+    second.generate_embeddings(["world"])
+    assert loaded == ["org/shared-model"]
+
+
 class TwoColumnModels:
     """Counts model loads and builds a table with two embedding columns."""
 
