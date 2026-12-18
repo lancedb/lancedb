@@ -7,6 +7,12 @@ import lancedb
 import numpy as np
 import pyarrow as pa
 import pytest
+from lancedb.embeddings import (
+    EmbeddingFunctionConfig,
+    TextEmbeddingFunction,
+    get_registry,
+    register,
+)
 
 DIM = 4
 CLEAN = [[1.0] * DIM, [2.0] * DIM]
@@ -336,3 +342,64 @@ def test_sliced_multivector_batch():
         expected = _expected(policy)
         del expected[0]
         assert _rows(table) == expected, policy
+
+
+@pytest.fixture
+def inherited_multivector_table(mem_db, monkeypatch):
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_functions", registry._functions.copy())
+
+    @register("multivector-overwrite-testing")
+    class MultivectorEmbedding(TextEmbeddingFunction):
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            return [[[1.0, len(text)]] for text in texts]
+
+    metadata = get_registry().get_table_metadata(
+        [
+            EmbeddingFunctionConfig(
+                source_column="text",
+                vector_column="vector",
+                function=MultivectorEmbedding.create(),
+            )
+        ]
+    )
+    vector_type = pa.list_(pa.list_(pa.float32(), 2))
+    schema = pa.schema(
+        [pa.field("text", pa.string()), pa.field("vector", vector_type)],
+        metadata=metadata,
+    )
+    table = mem_db.create_table("docs", schema=schema)
+    table.add([{"text": "existing", "vector": [[9.0, 9.0]]}])
+    return table, vector_type
+
+
+def test_overwrite_inherited_embedding_multivector(inherited_multivector_table):
+    """Overwrite infers the multivector type after the policies run.
+
+    Variable-length nested lists bypass the policies and fail in the native
+    writer, leaving the table unchanged. A canonical multivector is repaired.
+    """
+    table, vector_type = inherited_multivector_table
+    vectors = [[[1.0, 2.0]], [[3.0, float("nan")], [4.0, 5.0]]]
+    rows = [{"text": t, "vector": v} for t, v in zip(["ok", "bad"], vectors)]
+    for policy in ("error", *POLICIES):
+        with pytest.raises(BAD_VECTOR_ERROR, match=BAD_VECTOR_MATCH):
+            table.add(rows, mode="overwrite", on_bad_vectors=policy)
+        assert table.to_arrow()["text"].to_pylist() == ["existing"], policy
+
+    canonical = pa.table(
+        {"text": ["ok", "bad"], "vector": pa.array(vectors, vector_type)}
+    )
+    expected = {
+        "drop": {"ok": [[1.0, 2.0]]},
+        "fill": {"ok": [[1.0, 2.0]], "bad": [[3.0, 0.0], [4.0, 5.0]]},
+        "null": {"ok": [[1.0, 2.0]], "bad": None},
+    }
+    for policy, rows_after in expected.items():
+        table.add(canonical, mode="overwrite", on_bad_vectors=policy)
+        result = table.to_arrow()
+        assert result.schema.field("vector").type == vector_type
+        assert dict(zip(*result.to_pydict().values())) == rows_after, policy

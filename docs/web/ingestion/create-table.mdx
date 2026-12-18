@@ -159,6 +159,17 @@ For a multivector column (a list of vectors per row), a row is bad if any of its
 bad. `"drop"` and `"null"` act on the whole row, and `"fill"` repairs each vector in the row. Null
 and empty multivector rows are kept.
 
+One case skips these policies. When you overwrite a table that has an embedding function, with
+`add(..., mode="overwrite")`, a multivector column whose inner lists are not
+fixed-size (Python lists, pandas, or Arrow `list<list<float>>`) gets its type only after the
+policies run. A NaN or null element then fails the write under every policy, and the table keeps
+its existing rows. To use `"drop"`, `"fill"` or `"null"` here, pass the column as an Arrow
+`list<fixed_size_list<float32>>` array.
+
+Rust and TypeScript have no `on_bad_vectors` option. Their `add` rejects a vector or multivector
+column with NaN or null elements, so clean or repair the data before you write it. In Rust you can
+store such vectors anyway with `AddDataBuilder::on_nan_vectors(NaNVectorBehavior::Keep)`.
+
 Python's `on_bad_vectors` policies allow positive and negative infinity. Cosine search can omit rows
 whose vectors contain infinity, and vector search rejects query vectors with infinite components.
 Check that your embeddings contain only finite values before ingestion.
