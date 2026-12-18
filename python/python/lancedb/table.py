@@ -14,7 +14,7 @@ from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from functools import cached_property
+from functools import cached_property, lru_cache
 from itertools import chain
 from os import PathLike
 from typing import (
@@ -41,7 +41,9 @@ from urllib.parse import urlparse
 from lancedb.scannable import (
     Scannable,
     _checked_batches,
+    _duckdb_relation_to_arrow,
     _hf_batches,
+    _is_duckdb_relation,
     _register_optional_converters,
     _table_from_batches,
     _to_scannable_for_append,
@@ -92,6 +94,7 @@ from .embeddings import (
     EmbeddingFunctionConfig,
     EmbeddingFunctionRegistry,
 )
+from .embeddings.base import UntrustedEmbeddingFunction
 from .embeddings.registry import (
     _embedding_column_pairs,
     _embedding_for_column,
@@ -145,6 +148,8 @@ from .query import (
     LanceVectorQueryBuilder,
     LanceTakeQueryBuilder,
     Query,
+    _filter_to_sql,
+    _validate_u32_query_option,
 )
 from .util import (
     _unwrap_rank1_tensor_type,
@@ -1298,6 +1303,8 @@ def _into_pyarrow_reader(
         and data.__class__.__name__ == "LazyFrame"
     ):
         return data.collect().to_arrow().to_reader()
+    elif _is_duckdb_relation(data):
+        return _duckdb_relation_to_arrow(data).to_reader()
     elif isinstance(data, Iterable) and not isinstance(data, str):
         return _iterator_to_reader(
             data, schema, overwrite_schema=overwrite_schema, partial_merge=partial_merge
@@ -1306,7 +1313,7 @@ def _into_pyarrow_reader(
         raise TypeError(
             f"Unknown data type {type(data)}. "
             "Supported types: list of dicts, pandas DataFrame, polars DataFrame, "
-            "pyarrow Table/RecordBatch, or Pydantic models. "
+            "DuckDB relation, pyarrow Table/RecordBatch, or Pydantic models. "
             "See https://docs.lancedb.com/tables/ for examples."
         )
 
@@ -1714,10 +1721,18 @@ def _typed_batches(batches: Iterator, schema: pa.Schema) -> Iterator:
     JSON values are serialized and map and blob columns take the table's types,
     which Arrow cannot infer from Python values.
     """
+    saw_empty_list = False
+    saw_data = False
     for batch in batches:
+        if isinstance(batch, list) and not batch:
+            saw_empty_list = True
+            continue
+        saw_data = True
         batch = _serialize_json_values(batch, schema)
         table = _rows_to_arrow(batch, schema)
         yield batch if table is None else table
+    if saw_empty_list and not saw_data:
+        yield schema.empty_table()
 
 
 async def _prepare_add_data(
@@ -3377,22 +3392,39 @@ class Table(ABC):
         metadata = (self.schema if schema is None else schema).metadata
         raw = (metadata or {}).get(b"embedding_functions")
         cached = self._embedding_functions_cache
+        registry = EmbeddingFunctionRegistry.get_instance()
         if cached is None or cached[0] != raw:
-            functions = EmbeddingFunctionRegistry.get_instance().parse_functions(
-                metadata
-            )
+            functions = registry.parse_functions(metadata)
             cached = self._embedding_functions_cache = (raw, functions)
+        else:
+            # The process can approve a blocked config later, so restore those
+            # again. Keep the others, since some load a model when created.
+            restored = {
+                column: config.model_copy(
+                    update={
+                        "function": registry._restore(
+                            config.function.function_name,
+                            config.function._original_args,
+                        )
+                    }
+                )
+                for column, config in cached[1].items()
+                if isinstance(config.function, UntrustedEmbeddingFunction)
+            }
+            if restored:
+                functions = {**cached[1], **restored}
+                cached = self._embedding_functions_cache = (raw, functions)
         return cached[1]
 
     @abstractmethod
-    def count_rows(self, filter: Optional[str] = None) -> int:
+    def count_rows(self, filter: Optional[Union[str, Expr]] = None) -> int:
         """
         Count the number of rows in the table.
 
         Parameters
         ----------
-        filter: str, optional
-            A SQL where clause to filter the rows to count.
+        filter: str or [Expr][lancedb.expr.Expr], optional
+            A SQL where clause or expression to filter the rows to count.
         """
         raise NotImplementedError("count_rows is not supported for this table type")
 
@@ -4312,6 +4344,9 @@ class Table(ABC):
 
             - pandas.DataFrame
 
+            - duckdb.DuckDBPyRelation, which is read fully into memory as a
+              pyarrow.Table before it is written
+
             - pyarrow.Table, pyarrow.RecordBatch, or pyarrow.RecordBatchReader
         mode: str
             The mode to use when writing the data. Valid values are
@@ -4726,7 +4761,7 @@ class Table(ABC):
             vector_column_name=vector_column_name,
         )
 
-        return LanceQueryBuilder.create(
+        return LanceQueryBuilder._create(
             self,
             query,
             query_type,
@@ -4735,6 +4770,7 @@ class Table(ABC):
             fts_columns=fts_columns or [],
             fast_search=fast_search,
             operator=operator,
+            schema=schema,
         )
 
     @abstractmethod
@@ -4811,6 +4847,8 @@ class Table(ABC):
         # Note: this is potentially a lot of memory copy if we're operating on large
         # batches :(
         num_offsets = len(offsets)
+        if num_offsets == 0:
+            return self.schema.empty_table()
         indices = list(range(num_offsets))
         permutation = sorted(indices, key=lambda idx: offsets[idx])
         permutation_inv = [0] * num_offsets
@@ -5736,6 +5774,19 @@ class Table(ABC):
             gpu_class=gpu_class,
             gpu_count=gpu_count,
         )
+
+    def refresh_columns(self, columns: Sequence[str]) -> Job[None]:
+        """Start one Enterprise job to fill missing or stale Function results.
+
+        The job refreshes selected prerequisites before the columns that depend
+        on them. Call `wait()` on the returned handle to wait for publication.
+
+        Examples
+        --------
+        >>> job = table.refresh_columns(["embedding", "category"])  # doctest: +SKIP
+        >>> job.wait()  # doctest: +SKIP
+        """
+        raise NotImplementedError("Batch Function refresh requires LanceDB Enterprise")
 
     @abstractmethod
     def refresh_column(
@@ -7516,7 +7567,7 @@ class LanceTable(Table):
         self._checkout_version = None
         self._branch = self.current_branch()
 
-    def count_rows(self, filter: Optional[str] = None) -> int:
+    def count_rows(self, filter: Optional[Union[str, Expr]] = None) -> int:
         return LOOP.run(self._table.count_rows(filter))
 
     def __repr__(self) -> str:
@@ -7525,8 +7576,25 @@ class LanceTable(Table):
     def __str__(self) -> str:
         return self.__repr__()
 
+    def _can_scan_directly(self) -> bool:
+        """Whether a plain scan can run on the direct sync Embedded path.
+
+        A closed table keeps its original error from the async path.
+        """
+        return (
+            self._table.is_open()
+            and self._table._inner._is_native()
+            and self._namespace_client is None
+            and not self._route_pushdown_to_rust
+        )
+
     def head(self, n=5) -> pa.Table:
         """Return the first n rows of the table."""
+        if self._can_scan_directly():
+            # Validate like AsyncTable.head: the sync limit accepts values that
+            # the async limit rejects.
+            n = _validate_u32_query_option(n, "limit")
+            return self.search().limit(n).to_arrow()
         return LOOP.run(self._table.head(n))
 
     def to_pandas(
@@ -7618,6 +7686,8 @@ class LanceTable(Table):
         ):
             return self._execute_query(Query()).read_all()
 
+        if self._can_scan_directly():
+            return self.search().to_arrow()
         return LOOP.run(self._table.to_arrow())
 
     def to_polars(self, batch_size=None) -> "pl.LazyFrame":
@@ -8299,6 +8369,7 @@ class LanceTable(Table):
             }
         else:
             tokenizer_configs = self.infer_tokenizer_configs(tokenizer_name)
+            tokenizer_configs["with_position"] = with_position
             tokenizer_configs["custom_stop_words"] = custom_stop_words
 
         config = FTS(
@@ -8591,8 +8662,8 @@ class LanceTable(Table):
                 DeprecationWarning,
                 stacklevel=2,
             )
-            if storage_options is None:
-                storage_options = {}
+            # Copy so that the caller's dict is not modified.
+            storage_options = dict(storage_options or {})
             storage_options["new_table_data_storage_version"] = data_storage_version
         if enable_v2_manifest_paths is not None:
             warnings.warn(
@@ -8601,8 +8672,7 @@ class LanceTable(Table):
                 DeprecationWarning,
                 stacklevel=2,
             )
-            if storage_options is None:
-                storage_options = {}
+            storage_options = dict(storage_options or {})
             storage_options["new_table_enable_v2_manifest_paths"] = str(
                 enable_v2_manifest_paths
             ).lower()
@@ -9279,6 +9349,8 @@ class LanceTable(Table):
         return LOOP.run(self._table.update_field_metadata(*updates))
 
     def drop_columns(self, columns: Iterable[str]) -> DropColumnsResult:
+        if not isinstance(columns, str):
+            columns = list(columns)
         return LOOP.run(self._table.drop_columns(columns))
 
     def set_unenforced_primary_key(self, columns: Union[str, Iterable[str]]) -> None:
@@ -9706,7 +9778,7 @@ def _handle_bad_list_vector_column(
         and pa.types.is_fixed_size_list(vec_arr.type)
         and vec_arr.type.list_size != expected_dim
     ):
-        vec_arr = pa.array(vec_arr.to_pylist(), type=pa.list_(vec_arr.type.value_type))
+        vec_arr = _rebuild_as_list_vectors(vec_arr, vec_arr.type.value_type)
         data = data.set_column(position, vector_column_name, vec_arr)
 
     if expected_value_type is not None and (
@@ -9714,7 +9786,7 @@ def _handle_bad_list_vector_column(
         or pa.types.is_integer(vec_arr.type.value_type)
         or pa.types.is_unsigned_integer(vec_arr.type.value_type)
     ):
-        vec_arr = pa.array(vec_arr.to_pylist(), type=pa.list_(expected_value_type))
+        vec_arr = _rebuild_as_list_vectors(vec_arr, expected_value_type)
         data = data.set_column(position, vector_column_name, vec_arr)
 
     if pa.types.is_floating(vec_arr.type.value_type):
@@ -9784,6 +9856,36 @@ def _handle_bad_list_vector_column(
     return data.set_column(position, vector_column_name, vec_arr)
 
 
+@lru_cache(maxsize=None)
+def _python_numbers_build_float16() -> bool:
+    try:
+        pa.array([0], type=pa.float16())
+    except (pa.ArrowTypeError, pa.ArrowNotImplementedError):
+        return False
+    return True
+
+
+def _rebuild_as_list_vectors(vectors: pa.Array, value_type: pa.DataType) -> pa.Array:
+    """Return ``vectors`` as ``list<value_type>``, rows and nulls unchanged.
+
+    The result equals ``pa.array(vectors.to_pylist(), type=pa.list_(value_type))``
+    without turning every element into a Python object. When Arrow has no cast
+    kernel (PyArrow 16 lacks some), or its safe cast rejects a value, the Python
+    rebuild runs instead so results and errors stay the same.
+    """
+    list_type = pa.list_(value_type)
+    # PyArrow 16 cannot build float16 from Python numbers and raises, where the
+    # cast would succeed. Keep the Python rebuild there so that error stays.
+    if not pa.types.is_float16(value_type) or _python_numbers_build_float16():
+        try:
+            return _cast_vector_array(vectors, list_type)
+        except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError):
+            # Only a missing kernel or a rejected value. Memory, capacity
+            # and cancellation errors propagate.
+            pass
+    return pa.array(vectors.to_pylist(), type=list_type)
+
+
 def _fill_bad_vector_values(
     arr: Union[pa.Array, pa.ChunkedArray],
     dim: int,
@@ -9825,16 +9927,20 @@ def has_nan_values(arr: Union[pa.ListArray, pa.ChunkedArray]) -> pa.BooleanArray
         values_has_nan = pc.is_nan(values)
     # Pandas represents NaN components as Arrow nulls. is_nan returns null
     # for these values, so count them as invalid before filtering parent indices.
-    values_has_nan = pc.fill_null(values_has_nan, True)
-    values_indices = pc.list_parent_indices(arr)
-    if arr.null_count:
-        # Match flatten(), which excludes child spans under null parent lists.
-        values_indices = pc.filter(
-            values_indices, pc.take(pc.is_valid(arr), values_indices)
-        )
-    has_nan_indices = pc.unique(pc.filter(values_indices, values_has_nan))
-    indices = pa.array(range(len(arr)), type=pa.uint32())
-    return pc.is_in(indices, has_nan_indices)
+    if values.null_count:
+        values_has_nan = pc.fill_null(values_has_nan, True)
+    mask = np.zeros(len(arr), dtype=bool)
+    # The parent indices hold one integer per element, so only build them when
+    # there is an invalid element to locate.
+    if pc.any(values_has_nan).as_py():
+        values_indices = pc.list_parent_indices(arr)
+        if arr.null_count:
+            # Match flatten(), which excludes child spans under null parent lists.
+            values_indices = pc.filter(
+                values_indices, pc.take(pc.is_valid(arr), values_indices)
+            )
+        mask[np.asarray(pc.filter(values_indices, values_has_nan))] = True
+    return pa.array(mask)
 
 
 def _is_list_like(data_type: pa.DataType) -> bool:
@@ -10431,16 +10537,16 @@ class AsyncTable:
         schema = await self.schema()
         return EmbeddingFunctionRegistry.get_instance().parse_functions(schema.metadata)
 
-    async def count_rows(self, filter: Optional[str] = None) -> int:
+    async def count_rows(self, filter: Optional[Union[str, Expr]] = None) -> int:
         """
         Count the number of rows in the table.
 
         Parameters
         ----------
-        filter: str, optional
-            A SQL where clause to filter the rows to count.
+        filter: str or [Expr][lancedb.expr.Expr], optional
+            A SQL where clause or expression to filter the rows to count.
         """
-        return await self._inner.count_rows(filter)
+        return await self._inner.count_rows(_filter_to_sql(filter))
 
     async def head(self, n=5) -> pa.Table:
         """
@@ -11183,6 +11289,9 @@ class AsyncTable:
 
             - pandas.DataFrame
 
+            - duckdb.DuckDBPyRelation, which is read fully into memory as a
+              pyarrow.Table before it is written
+
             - pyarrow.Table, pyarrow.RecordBatch, or pyarrow.RecordBatchReader
         mode: str
             The mode to use when writing the data. Valid values are
@@ -11511,9 +11620,21 @@ class AsyncTable:
             if vector_column_name is None and query_type == "auto":
                 return None, None
 
-            funcs = EmbeddingFunctionRegistry.get_instance().parse_functions(
-                schema.metadata
-            )
+            metadata = schema.metadata
+            if metadata is not None and (
+                b"embedding_functions" in metadata or "embedding_functions" in metadata
+            ):
+                loop = asyncio.get_running_loop()
+                # Restoring embedding functions can instantiate model wrappers
+                # and load weights, so run it on the dedicated embedding
+                # executor instead of blocking the event loop.
+                funcs = await loop.run_in_executor(
+                    embedding_executor(),
+                    EmbeddingFunctionRegistry.get_instance().parse_functions,
+                    metadata,
+                )
+            else:
+                funcs = {}
             func = _embedding_for_column(funcs, vector_column_name)
             if func is None and query_type != "auto":
                 error = ValueError(
@@ -11807,10 +11928,6 @@ class AsyncTable:
         async_query = self._sync_query_to_async(query)
         async_query._blob_row_id_prepared = query._blob_row_id_prepared
 
-        if query._stream_fts_batches and isinstance(async_query, AsyncFTSQuery):
-            return await async_query._stream_batches(
-                max_batch_length=batch_size, timeout=timeout
-            )
         return await async_query.to_batches(
             max_batch_length=batch_size, timeout=timeout
         )
@@ -12855,6 +12972,12 @@ class AsyncTable:
             RefreshColumnJobResult.from_json,
         )
 
+    async def refresh_columns(self, columns: Sequence[str]) -> AsyncJob[None]:
+        """Submit [Table.refresh_columns][lancedb.table.Table.refresh_columns]."""
+        if isinstance(columns, (str, bytes, bytearray)):
+            raise TypeError("columns must be a sequence of column names")
+        return AsyncJob(await self._inner.refresh_columns(list(columns)))
+
     async def alter_columns(
         self, *alterations: Iterable[dict[str, Any]]
     ) -> AlterColumnsResult:
@@ -12911,6 +13034,8 @@ class AsyncTable:
         columns : Iterable[str]
             The names of the columns to drop.
         """
+        if not isinstance(columns, str):
+            columns = list(columns)
         return await self._inner.drop_columns(columns)
 
     async def version(self) -> int:

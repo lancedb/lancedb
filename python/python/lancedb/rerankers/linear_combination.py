@@ -51,13 +51,29 @@ class LinearCombinationReranker(Reranker):
     def __init__(
         self, weight: float = 0.7, fill: float = 1.0, return_score="relevance"
     ):
-        if not 0 <= weight <= 1:
-            raise ValueError("weight must be between 0 and 1.")
-        if not math.isfinite(fill):
-            raise ValueError("fill must be finite")
-        super().__init__(return_score)
         self.weight = weight
         self.fill = fill
+        super().__init__(return_score)
+
+    @property
+    def weight(self):
+        return self._weight
+
+    @weight.setter
+    def weight(self, weight):
+        if not 0 <= weight <= 1:
+            raise ValueError("weight must be between 0 and 1.")
+        self._weight = weight
+
+    @property
+    def fill(self):
+        return self._fill
+
+    @fill.setter
+    def fill(self, fill):
+        if not math.isfinite(fill):
+            raise ValueError("fill must be finite")
+        self._fill = fill
 
     def __str__(self):
         return f"LinearCombinationReranker(weight={self.weight}, fill={self.fill})"

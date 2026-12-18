@@ -6,6 +6,7 @@
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
+import numpy as np
 import pyarrow as pa
 import pytest
 import pytest_asyncio
@@ -868,6 +869,29 @@ class TestExprIsin:
     def test_isin_filter(self, simple_table):
         result = simple_table.search().where(col("id").isin([1, 3, 5])).to_arrow()
         assert result.num_rows == 3
+
+
+@pytest.mark.parametrize(
+    "target, value, ids",
+    [
+        (col("id"), np.int64(3), [3]),
+        (col("id"), np.int32(3), [3]),
+        (col("score"), np.float32(1.5), [1]),
+        (col("id") == 3, np.bool_(True), [3]),
+    ],
+)
+def test_numpy_scalar_literal(simple_table, target, value, ids):
+    assert lit(value).to_sql() == lit(value.item()).to_sql()
+    result = simple_table.search().where(target == value).to_arrow()
+    assert result["id"].to_pylist() == ids
+
+
+def test_numpy_isin_and_unsupported_values(simple_table):
+    result = simple_table.search().where(col("id").isin(np.array([1, 3]))).to_arrow()
+    assert result["id"].to_pylist() == [1, 3]
+    for value in (np.timedelta64(3, "ns"), np.datetime64("2024-01-01"), np.array(3)):
+        with pytest.raises(TypeError, match="Unsupported literal type"):
+            lit(value)
 
 
 class TestExprBytesIntegration:

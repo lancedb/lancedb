@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import { Connection, LocalConnection } from "./connection.js";
+import { bindErrorTranslator } from "./errors";
 import {
   PermutationBuilder as NativePermutationBuilder,
   Table as NativeTable,
@@ -58,7 +59,7 @@ export class PermutationBuilder {
    * @hidden
    */
   constructor(inner: NativePermutationBuilder) {
-    this.inner = inner;
+    this.inner = bindErrorTranslator(inner);
   }
 
   /**

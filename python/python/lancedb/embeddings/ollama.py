@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 DEFAULT_OLLAMA_HOST = "http://localhost:11434"
 
 
-@register("ollama")
+@register("ollama", safe_to_restore=True)
 class OllamaEmbeddings(TextEmbeddingFunction):
     """
     An embedding function that uses Ollama
@@ -56,7 +56,10 @@ class OllamaEmbeddings(TextEmbeddingFunction):
             options=self.options,
             keep_alive=self.keep_alive,
         )
-        return response.embeddings
+        vectors = getattr(response, "embeddings", None)
+        if not isinstance(vectors, list):
+            raise ValueError("Ollama returned an invalid embeddings payload")
+        return vectors
 
     def generate_embeddings(
         self, texts: Union[List[str], np.ndarray]
@@ -87,6 +90,10 @@ class OllamaEmbeddings(TextEmbeddingFunction):
                     f"{len(valid_indices)} texts"
                 )
             for idx, embedding in zip(valid_indices, computed):
+                if not isinstance(embedding, list) or not embedding:
+                    raise ValueError(
+                        f"Ollama returned an empty or invalid embedding at index {idx}"
+                    )
                 embeddings[idx] = embedding
         return embeddings
 

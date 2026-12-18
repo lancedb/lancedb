@@ -1560,6 +1560,41 @@ def test_iter_single_row(mem_db):
     assert len(batches_skip) == 0
 
 
+def test_identity_iter_keeps_checked_out_rows_after_compaction(tmp_path):
+    db = connect(tmp_path)
+    writer = db.create_table("train", pa.table({"id": range(11)}))
+    writer.add(pa.table({"id": range(11, 23)}))
+    source = db.open_table("train")
+    source.checkout(writer.version)
+    reader = Permutation.identity(source).with_format("arrow")
+
+    writer.delete("id % 3 = 0")
+    writer.add(pa.table({"id": [23, 24]}))
+    writer.optimize()
+
+    batches = list(reader.iter(batch_size=5))
+    assert [batch.num_rows for batch in batches] == [5, 5, 5, 5, 3]
+    assert pa.Table.from_batches(batches)["id"].to_pylist() == list(range(23))
+    with pytest.raises(ValueError, match="Permutation was empty"):
+        list(reader.with_take(0).iter(batch_size=5))
+
+
+def test_identity_iter_resolves_payload_after_shared_checkout(tmp_path):
+    db = connect(tmp_path)
+    writer = db.create_table("train", pa.table({"id": range(40)}))
+    source = db.open_table("train")
+    source.checkout(writer.version)
+    batches = Permutation.identity(source).with_format("arrow").iter(batch_size=4)
+    assert next(batches)["id"].to_pylist() == [0, 1, 2, 3]
+
+    # The ID stream has started on the old version. Each payload batch still
+    # comes from the source handle's visible version, not the opening scan.
+    writer.delete("id >= 4")
+    source.checkout_latest()
+    with pytest.raises(ValueError, match="Base table returned no batches"):
+        next(batches)
+
+
 def test_identity_permutation(mem_db):
     tbl = mem_db.create_table(
         "test_table", pa.table({"id": range(10), "value": range(10)})

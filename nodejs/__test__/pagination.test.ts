@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { randomUUID } from "node:crypto";
 import * as tmp from "tmp";
 
 import {
+  Index,
   InvalidInputError,
   TimeoutError as LanceTimeoutError,
   MetadataCancelledError,
@@ -13,6 +15,77 @@ import {
   type Table,
   connect,
 } from "../lancedb";
+
+const conformanceTargets = ["embedded"];
+const testPort = process.env.LANCEDB_PAGINATION_TEST_PORT;
+if (testPort !== undefined) conformanceTargets.push("enterprise");
+
+it.each(conformanceTargets)(
+  "paginates scans and ordered filters on %s",
+  async (target) => {
+    const dir = tmp.dirSync({ unsafeCleanup: true });
+    const db =
+      target === "embedded"
+        ? await connect(dir.name)
+        : await connect("db://dev", {
+            apiKey: "sk_localtest",
+            region: "us-east-1",
+            hostOverride: `http://127.0.0.1:${Number(testPort)}`,
+          });
+    const name = `pagination_${randomUUID().replaceAll("-", "")}`;
+    const table = await db.createTable(name, [
+      { id: 1, tenant: 8, score: 1 },
+      { id: 2, tenant: 7, score: 20 },
+      { id: 3, tenant: 7, score: 10 },
+      { id: 4, tenant: 7, score: null },
+      { id: 5, tenant: 7, score: 20 },
+    ]);
+    try {
+      const firstScan = await table.query().select(["id"]).paginate(2).toPage();
+      expect(firstScan.toArray().map((row) => row.id)).toEqual([1, 2]);
+      expect(firstScan.hasMore).toBe(true);
+      const scan = await table
+        .query()
+        .select(["id"])
+        .paginate(3, { pageToken: firstScan.nextPageToken })
+        .toPage();
+      expect(scan.toArray().map((row) => row.id)).toEqual([3, 4, 5]);
+      expect(scan.nextPageToken).toBeUndefined();
+
+      // --8<-- [start:ordered]
+      let pageToken: string | undefined;
+      const pages: number[][] = [];
+      do {
+        const page = await table
+          .query()
+          .where("tenant = 7")
+          .orderBy({ columnName: "score", ascending: true, nullsFirst: false })
+          .select(["id"])
+          .paginate(2, { pageToken, maxResults: 3 })
+          .toPage();
+        pages.push(page.toArray().map((row) => row.id));
+        pageToken = page.nextPageToken;
+      } while (pageToken !== undefined);
+      // --8<-- [end:ordered]
+      expect(pages).toEqual([[3, 2], [5]]);
+
+      const capped = await table
+        .query()
+        .where("tenant = 7")
+        .select(["id"])
+        .paginate(10, { maxResults: 1 })
+        .toPage();
+      expect(capped.toArray().map((row) => row.id)).toEqual([2]);
+      expect(capped.hasMore).toBe(false);
+    } finally {
+      try {
+        await db.dropTable(name);
+      } finally {
+        dir.removeCallback();
+      }
+    }
+  },
+);
 
 describe("Cursor pagination", () => {
   let tmpDir: tmp.DirResult;
@@ -30,6 +103,37 @@ describe("Cursor pagination", () => {
 
   afterEach(() => {
     tmpDir.removeCallback();
+  });
+
+  it("returns every equal-score match across Embedded FTS pages", async () => {
+    const db = await connect(tmpDir.name);
+    const expectedIds = Array.from({ length: 12 }, (_, id) => id);
+    const documents = await db.createTable(
+      "documents",
+      expectedIds.map((id) => ({ id, text: "alpha" })),
+    );
+    await documents.createIndex("text", { config: Index.fts() });
+
+    let pageToken: string | undefined;
+    const ids: number[] = [];
+    const scores = new Set<number>();
+    for (const size of [5, 3, 4]) {
+      const page = await documents
+        .query()
+        .fullTextSearch("alpha", { columns: "text" })
+        .select(["id", "_score"])
+        .paginate(size, { pageToken })
+        .toPage();
+      const rows = page.toArray();
+      expect(rows).toHaveLength(size);
+      ids.push(...rows.map((row) => row.id));
+      for (const row of rows) scores.add(row._score);
+      pageToken = page.nextPageToken;
+      expect(page.hasMore).toBe(ids.length < expectedIds.length);
+    }
+    expect(pageToken).toBeUndefined();
+    expect(ids).toEqual(expectedIds);
+    expect([...scores]).toEqual([expect.any(Number)]);
   });
 
   it("emits nextPageToken on pages 1-2, undefined on page 3, and none on cancellation with default trackTotalHits", async () => {

@@ -16,7 +16,7 @@ from .registry import register
 from .utils import TEXT
 
 
-@register("huggingface")
+@register("huggingface", safe_to_restore=True)
 class TransformersEmbeddingFunction(EmbeddingFunction):
     """
     Mean-pooled hidden states from a model in the transformers library.
@@ -104,13 +104,13 @@ class TransformersEmbeddingFunction(EmbeddingFunction):
                 text, return_tensors="pt", padding=True, truncation=True
             ).to(self.device)
             with torch.no_grad():
-                emb = self._model(**encoding).last_hidden_state.mean(dim=1).squeeze()
+                emb = self._model(**encoding).last_hidden_state.mean(dim=1).squeeze(0)
             embedding.append(emb.tolist())
 
         return embedding
 
 
-@register("colbert")
+@register("colbert", safe_to_restore=True)
 class ColbertEmbeddings(TransformersEmbeddingFunction):
     """
     Deprecated alias for mean-pooled Transformer embeddings.

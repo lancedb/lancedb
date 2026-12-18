@@ -36,7 +36,7 @@ def _gemini_client():
     )
 
 
-@register("gemini-text")
+@register("gemini-text", safe_to_restore=True)
 class GeminiText(TextEmbeddingFunction):
     """
     An embedding function that uses Google's Gemini API. Requires GOOGLE_API_KEY to
@@ -226,7 +226,7 @@ class GeminiText(TextEmbeddingFunction):
         return _gemini_client()
 
 
-@register("gemini-multimodal")
+@register("gemini-multimodal", safe_to_restore=True)
 class GeminiMultimodal(EmbeddingFunction):
     """Embed text and binary media with the Gemini Embedding 2 API.
 

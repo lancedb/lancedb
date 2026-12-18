@@ -11,13 +11,14 @@ from lancedb.query import (
     AsyncVectorQuery,
     LanceHybridQueryBuilder,
     LanceQueryBuilder,
+    MatchQuery,
     _hybrid_sub_query_limit,
 )
 from lancedb.embeddings import get_registry
 from lancedb.embeddings.base import TextEmbeddingFunction
 from lancedb.embeddings.registry import EmbeddingFunctionConfig
 from lancedb.exceptions import PaginationUnsupportedError
-from lancedb.rerankers import LinearCombinationReranker
+from lancedb.rerankers import LinearCombinationReranker, MRRReranker
 from lancedb.rerankers.base import Reranker
 from lancedb.rerankers.rrf import RRFReranker
 import numpy as np
@@ -196,6 +197,70 @@ async def test_async_hybrid_query_preserves_row_id_request(
     assert "_rowid" in result.column_names
     assert result["_rowid"].equals(expected["_rowid"])
     assert result["text"].equals(expected["text"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "build_query",
+    [
+        pytest.param(
+            lambda table, vector, text, reranker: (
+                table.query().nearest_to_text(text).rerank(reranker).nearest_to(vector)
+            ),
+            id="rerank-on-fts-before-nearest-to",
+        ),
+        pytest.param(
+            lambda table, vector, text, reranker: (
+                table.vector_search(vector)
+                .rerank(reranker, query_string=text)
+                .nearest_to_text(text)
+            ),
+            id="rerank-on-vector-before-nearest-to-text-str",
+        ),
+        pytest.param(
+            lambda table, vector, text, reranker: (
+                table.vector_search(vector)
+                .rerank(reranker, query_string=text)
+                .nearest_to_text(MatchQuery(text, "text"))
+            ),
+            id="rerank-on-vector-before-nearest-to-text-fts-query",
+        ),
+    ],
+)
+async def test_async_hybrid_query_preserves_reranker(table: AsyncTable, build_query):
+    vector = [0.0, 0.4]
+    text = "dog"
+    reranker = LinearCombinationReranker(weight=0.9, return_score="all")
+
+    expected = await (
+        table.query()
+        .nearest_to(vector)
+        .nearest_to_text(text)
+        .rerank(reranker)
+        .limit(2)
+        .to_arrow()
+    )
+    query = build_query(table, vector, text, reranker).limit(2)
+    assert query._reranker is reranker
+
+    result = await query.to_arrow()
+    assert result.column_names == expected.column_names
+    assert "_distance" in result.column_names
+    assert "_score" in result.column_names
+    assert result.equals(expected)
+
+
+@pytest.mark.asyncio
+async def test_async_hybrid_query_defaults_to_rrf_when_reranker_cleared(
+    table: AsyncTable,
+):
+    q_from_fts = (
+        table.query().nearest_to_text("dog").rerank(None).nearest_to([0.0, 0.4])
+    )
+    assert isinstance(q_from_fts._reranker, RRFReranker)
+
+    q_from_vec = table.vector_search([0.0, 0.4]).rerank(None).nearest_to_text("dog")
+    assert isinstance(q_from_vec._reranker, RRFReranker)
 
 
 def test_hybrid_rerank_return_score_all_omits_unrequested_rowid(sync_table: Table):
@@ -1347,6 +1412,131 @@ async def test_async_hybrid_batch_restores_distances_per_query(normalize, contai
     }
 
 
+BATCHED_HYBRID_DOCS = [
+    {"id": 0, "text": "red apple", "vector": [0.0, 0.0]},
+    {"id": 1, "text": "green apple", "vector": [10.0, 10.0]},
+    {"id": 2, "text": "banana", "vector": [10.0, 10.1]},
+]
+BATCHED_HYBRID_RERANKERS = [
+    pytest.param(RRFReranker, id="rrf"),
+    pytest.param(LinearCombinationReranker, id="linear"),
+    pytest.param(MRRReranker, id="mrr"),
+]
+
+
+def _hits_per_query(hits):
+    per_query = {}
+    for hit in hits:
+        per_query.setdefault(hit["query_index"], []).append(hit["id"])
+    return per_query
+
+
+@pytest.mark.parametrize("reranker", BATCHED_HYBRID_RERANKERS)
+def test_hybrid_batch_fuses_each_query_vector(mem_db, reranker):
+    # Both text matches are fused with every query vector, not only the first.
+    table = mem_db.create_table("docs", BATCHED_HYBRID_DOCS)
+    table.create_index("text", config=FTS())
+
+    query = (
+        table.search(query_type="hybrid")
+        .vector([[0.0, 0.0], [10.0, 10.0]])
+        .text("apple")
+        .rerank(reranker())
+        .select(["id"])
+    )
+
+    per_query = _hits_per_query(query.limit(10).to_list())
+    assert sorted(per_query) == [0, 1]
+    assert per_query[0][0] == 0
+    assert per_query[1][0] == 1
+    assert sorted(per_query[0]) == sorted(per_query[1]) == [0, 1, 2]
+
+    # Like a batched vector search, the limit applies to each query.
+    per_query = _hits_per_query(query.limit(2).to_list())
+    assert {index: len(ids) for index, ids in per_query.items()} == {0: 2, 1: 2}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reranker", BATCHED_HYBRID_RERANKERS)
+async def test_async_hybrid_batch_fuses_each_query_vector(reranker):
+    conn = await lancedb.connect_async("memory://")
+    table = await conn.create_table("async_docs_batch_fused", BATCHED_HYBRID_DOCS)
+    await table.create_index("text", config=FTS())
+
+    hits = await (
+        table.vector_search([[0.0, 0.0], [10.0, 10.0]])
+        .nearest_to_text("apple")
+        .rerank(reranker())
+        .select(["id"])
+        .limit(10)
+        .to_list()
+    )
+
+    per_query = _hits_per_query(hits)
+    assert sorted(per_query) == [0, 1]
+    assert per_query[0][0] == 0
+    assert per_query[1][0] == 1
+
+
+EMPTY_VECTOR_LEG_DOCS = [
+    {"id": 0, "text": "apple", "vector": [0.0, 0.0]},
+    {"id": 1, "text": "apple", "vector": [10.0, 10.0]},
+]
+EMPTY_VECTOR_LEG_BATCHES = [
+    # The second query vector finds nothing within the distance range.
+    pytest.param([[0.0, 0.0], [100.0, 100.0]], {0: [0, 1], 1: [0, 1]}, id="partial"),
+    # No query vector finds anything, so only the text matches remain.
+    pytest.param([[100.0, 100.0], [200.0, 200.0]], {0: [0, 1], 1: [0, 1]}, id="all"),
+]
+
+
+@pytest.mark.parametrize("vectors,expected", EMPTY_VECTOR_LEG_BATCHES)
+@pytest.mark.parametrize("reranker", BATCHED_HYBRID_RERANKERS)
+def test_hybrid_batch_keeps_queries_without_vector_hits(
+    mem_db, reranker, vectors, expected
+):
+    table = mem_db.create_table("docs", EMPTY_VECTOR_LEG_DOCS)
+    table.create_index("text", config=FTS())
+
+    hits = (
+        table.search(query_type="hybrid")
+        .vector(vectors)
+        .text("apple")
+        .distance_range(upper_bound=1.0)
+        .rerank(reranker())
+        .select(["id"])
+        .limit(10)
+        .to_list()
+    )
+
+    per_query = _hits_per_query(hits)
+    assert {index: sorted(ids) for index, ids in per_query.items()} == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vectors,expected", EMPTY_VECTOR_LEG_BATCHES)
+@pytest.mark.parametrize("reranker", BATCHED_HYBRID_RERANKERS)
+async def test_async_hybrid_batch_keeps_queries_without_vector_hits(
+    reranker, vectors, expected
+):
+    conn = await lancedb.connect_async("memory://")
+    table = await conn.create_table("async_docs_empty_leg", EMPTY_VECTOR_LEG_DOCS)
+    await table.create_index("text", config=FTS())
+
+    hits = await (
+        table.vector_search(vectors)
+        .nearest_to_text("apple")
+        .distance_range(upper_bound=1.0)
+        .rerank(reranker())
+        .select(["id"])
+        .limit(10)
+        .to_list()
+    )
+
+    per_query = _hits_per_query(hits)
+    assert {index: sorted(ids) for index, ids in per_query.items()} == expected
+
+
 @pytest.mark.parametrize("payload", [[7], None])
 def test_hybrid_single_vector_ignores_user_query_index_column(mem_db, payload):
     from lancedb.rerankers import LinearCombinationReranker
@@ -1486,6 +1676,80 @@ def test_rank_gives_tied_scores_the_same_rank():
     assert ranked["_score"].to_pylist() == [2.5, 4.0, 2.5, 1.0]
     ranked = LanceHybridQueryBuilder._rank(table, "_score", ascending=False)
     assert ranked["_score"].to_pylist() == [2.5, 1.0, 2.5, 4.0]
+
+
+def _reference_rank(results: pa.Table, column: str, ascending: bool = True):
+    """The argsort plus unique implementation that `_rank` replaced."""
+    if len(results) == 0:
+        return results
+    values = results.column(column)
+    scores = values.drop_null().to_numpy() if values.null_count else values.to_numpy()
+    sort_indices = np.argsort(scores)
+    if not ascending:
+        sort_indices = sort_indices[::-1]
+    ranks = np.empty(len(scores))
+    ranks[sort_indices] = np.arange(len(scores)) + 1
+    _, groups, counts = np.unique(scores, return_inverse=True, return_counts=True)
+    ranks = (np.bincount(groups, weights=ranks) / counts)[groups]
+    ranked = pa.array(ranks, type=pa.float32())
+    if values.null_count:
+        ranked = pc.replace_with_mask(
+            pa.nulls(len(values), pa.float32()),
+            values.is_valid().combine_chunks(),
+            ranked,
+        )
+    return results.set_column(results.column_names.index(column), column, ranked)
+
+
+def _rank_parity_inputs():
+    rng = np.random.default_rng(7)
+    nan = float("nan")
+    yield "unique", pa.array([0.3, 0.1, 0.9, 0.5], pa.float32())
+    yield "single", pa.array([0.4], pa.float32())
+    yield "tied", pa.array([0.5, 0.9, 0.5, 0.1, 0.5, 0.9], pa.float32())
+    yield "all_equal", pa.array([1.0] * 5, pa.float32())
+    yield "nulls", pa.array([None, 2.0, 1.0, None, 2.0], pa.float32())
+    yield "all_null", pa.nulls(3, pa.float32())
+    yield "nan", pa.array([0.2, nan, 0.1, nan, 0.2], pa.float32())
+    yield "nan_and_null", pa.array([nan, None, 0.5, nan, 0.5], pa.float32())
+    yield "negative_zero", pa.array([0.0, -0.0, 1.0, -1.0], pa.float32())
+    yield "float64", pa.array([0.25, 0.75, 0.25, 0.5], pa.float64())
+    yield "chunked", pa.chunked_array([[None, 2.0], [1.0, None, 2.0]], pa.float32())
+    yield "random_unique", pa.array(rng.random(500), pa.float32())
+    yield "random_ties", pa.array(np.round(rng.random(500), 1), pa.float32())
+    # Many ties across a large input.
+    yield "large", pa.array(rng.integers(0, 3, 20_000).astype(np.float32))
+
+
+@pytest.mark.parametrize("ascending", [True, False])
+@pytest.mark.parametrize(
+    "values", [pytest.param(v, id=name) for name, v in _rank_parity_inputs()]
+)
+def test_rank_matches_reference_implementation(values, ascending):
+    table = pa.table({"_score": values})
+    ranked = LanceHybridQueryBuilder._rank(table, "_score", ascending=ascending)
+    expected = _reference_rank(table, "_score", ascending=ascending)
+    assert ranked["_score"].type == pa.float32()
+    assert ranked["_score"].to_pylist() == expected["_score"].to_pylist()
+
+
+@pytest.mark.parametrize("ascending", [True, False])
+def test_rank_leaves_empty_results_untouched(ascending):
+    table = pa.table({"_score": pa.array([], pa.float32())})
+    ranked = LanceHybridQueryBuilder._rank(table, "_score", ascending=ascending)
+    assert ranked is table
+
+
+@pytest.mark.parametrize("ascending", [True, False])
+def test_rank_sorts_scores_once(ascending):
+    table = pa.table({"_score": pa.array([0.5, 0.9, 0.5, 0.1], pa.float32())})
+    with (
+        mock.patch.object(np, "argsort", wraps=np.argsort) as argsort,
+        mock.patch.object(np, "unique", wraps=np.unique) as unique,
+    ):
+        LanceHybridQueryBuilder._rank(table, "_score", ascending=ascending)
+    assert argsort.call_count == 0
+    assert unique.call_count == 1
 
 
 def test_hybrid_query_rejects_query_with_vector(sync_table: Table):

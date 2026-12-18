@@ -14,6 +14,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 from lancedb.conftest import MockTextEmbeddingFunction  # noqa
+from lancedb.dependencies import _PANDAS_AVAILABLE
 from lancedb.embeddings import EmbeddingFunctionRegistry
 from lancedb.index import FTS
 from lancedb.pydantic import LanceModel, Vector
@@ -358,6 +359,53 @@ def test_linear_combination_rejects_non_finite_fill(fill):
         LinearCombinationReranker(fill=fill)
 
 
+@pytest.mark.parametrize("weight", [float("nan"), -0.1, 1.1])
+def test_linear_combination_rejects_invalid_weight_assignment(weight):
+    reranker = LinearCombinationReranker(weight=0.7)
+
+    with pytest.raises(ValueError, match="weight must be between 0 and 1"):
+        reranker.weight = weight
+
+    assert reranker.weight == 0.7
+
+
+@pytest.mark.parametrize("fill", [float("nan"), float("inf"), float("-inf")])
+def test_linear_combination_rejects_non_finite_fill_assignment(fill):
+    reranker = LinearCombinationReranker(fill=1.0)
+
+    with pytest.raises(ValueError, match="fill must be finite"):
+        reranker.fill = fill
+
+    assert reranker.fill == 1.0
+
+
+def test_linear_combination_accepts_valid_assignment_for_next_rerank():
+    vector_results = pa.table(
+        {
+            "_rowid": pa.array([1], pa.uint64()),
+            "_distance": pa.array([0.1], pa.float32()),
+            "text": ["vector hit"],
+        }
+    )
+    fts_results = pa.table(
+        {
+            "_rowid": pa.array([2], pa.uint64()),
+            "_score": pa.array([0.8], pa.float32()),
+            "text": ["fts hit"],
+        }
+    )
+    reranker = LinearCombinationReranker(weight=0.7, fill=1.0)
+
+    reranker.weight = 0.0
+    reranker.fill = 0.5
+    result = reranker.rerank_hybrid("query", vector_results, fts_results)
+
+    assert reranker.weight == 0.0
+    assert reranker.fill == 0.5
+    assert result["_rowid"].to_pylist() == [2, 1]
+    assert result["_relevance_score"].to_pylist() == pytest.approx([0.8, 0.5])
+
+
 @pytest.mark.parametrize("k", [float("nan"), float("inf"), float("-inf"), 0, -1])
 def test_rrf_rejects_invalid_k(k):
     with pytest.raises(ValueError, match="K must be finite and greater than 0"):
@@ -687,6 +735,32 @@ async def test_rrf_rejects_independent_vector_batches(tmp_path, asynchronous):
     result = await custom.to_arrow() if asynchronous else custom.to_arrow()
     assert result["_relevance_score"].to_pylist() == [1.0] * 4
 
+    class DroppingReranker(RRFReranker):
+        # The reranker contract allows returning rows without query_index.
+        def rerank_vector(self, query, results):
+            results = results.sort_by([("_distance", "ascending")])
+            return results.drop_columns(["query_index"]).append_column(
+                "_relevance_score", pa.array([1.0] * len(results), type=pa.float32())
+            )
+
+    # With an offset, each independent search skips its first row before
+    # reranking, so both keep rows 1 and 2 of their own list, also when the
+    # reranker drops query_index.
+    custom.offset(1)
+    for reranker in [CustomReranker(), DroppingReranker()]:
+        custom.rerank(reranker, query_string="dog")
+        for method in ["to_arrow", "to_batches"]:
+            result = getattr(custom, method)()
+            if asynchronous:
+                result = await result
+            if method == "to_batches":
+                batches = await result.read_all() if asynchronous else list(result)
+                result = pa.Table.from_batches(batches)
+            assert sorted(result["id"].to_pylist()) == [1, 1, 2, 2], method
+            if isinstance(reranker, CustomReranker):
+                hits = zip(result["query_index"].to_pylist(), result["id"].to_pylist())
+                assert sorted(hits) == [(0, 1), (0, 2), (1, 1), (1, 2)], method
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
@@ -750,6 +824,21 @@ def test_rrf_multivector_ranks_each_result_list():
     )
     assert scores[2] == pytest.approx(1 / 62 + 1 / 61)
     assert result["_rowid"].to_pylist() == [2, 1, 3]
+
+
+def test_rank_fusion_replaces_previous_score(mem_db):
+    table = mem_db.create_table(
+        "ranked", [{"vector": [1.0, 0.0]}, {"vector": [0.0, 1.0]}]
+    )
+    results = table.search([1.0, 0.0]).with_row_id(True).to_arrow()
+    rrf = RRFReranker(K=60)
+    first = rrf.rerank_vector("", results)
+    # Feed already reranked Arrow tables back into rank fusion.
+    for reranker, expected in ((rrf, 2 / 61), (MRRReranker(), 1.0)):
+        fused = reranker.rerank_multivector([first, first])
+        assert fused.column_names.count("_relevance_score") == 1
+        assert fused["_relevance_score"][0].as_py() == pytest.approx(expected)
+    assert first["_relevance_score"][0].as_py() == pytest.approx(1 / 61)
 
 
 @pytest.mark.parametrize(
@@ -2410,6 +2499,131 @@ def test_sort_by_relevance_score_without_rowid():
     assert sorted_tbl["text"].to_pylist() == ["high", "mid", "low"]
 
 
+@pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+@pytest.mark.parametrize("shared_rows", [0, 50, 100])
+def test_rank_fusion_copies_payloads_once(reranker_cls, return_score, shared_rows):
+    pool = pa.default_memory_pool()
+    if not hasattr(pool, "total_bytes_allocated"):
+        pytest.skip("needs the cumulative Arrow allocation counter")
+
+    def results(first_id, score):
+        ids = list(range(first_id, first_id + 100))
+        return pa.table(
+            {
+                "_rowid": pa.array(ids, pa.uint64()),
+                "payload": pa.array([b"x" * 4096] * 100, pa.binary(4096)),
+                score: pa.array([1.0] * 100, pa.float32()),
+            }
+        )
+
+    vector_results = results(0, "_distance")
+    fts_results = results(100 - shared_rows, "_score")
+    reranker = reranker_cls(return_score=return_score)
+
+    before = pool.total_bytes_allocated()
+    result = reranker.rerank_hybrid("query", vector_results, fts_results)
+    allocated = pool.total_bytes_allocated() - before
+
+    assert result.num_rows == 200 - shared_rows
+    # Arrow's take joins the chunks it is given, then gathers the output rows.
+    joined = vector_results.nbytes + fts_results.nbytes
+    if shared_rows == 100 and return_score == "relevance":
+        joined = 0  # No full-text row is kept, so there is nothing to join.
+    assert allocated < (joined + result.nbytes) * 1.1
+
+
+@pytest.mark.asyncio
+async def test_hybrid_query_rank_fusion_copies_payloads_once():
+    pool = pa.default_memory_pool()
+    if not hasattr(pool, "total_bytes_allocated"):
+        pytest.skip("needs the cumulative Arrow allocation counter")
+
+    class Counting(RRFReranker):
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            before = pool.total_bytes_allocated()
+            result = super().rerank_hybrid(query, vector_results, fts_results)
+            self.allocated = pool.total_bytes_allocated() - before
+            self.result_bytes = result.nbytes
+            return result
+
+    db = await lancedb.connect_async("memory://")
+    table = await db.create_table(
+        "docs",
+        [
+            {
+                "vector": [float(i), 0.0],
+                "text": "apple" if i >= 100 else "pear",
+                "payload": "x" * 1000,
+            }
+            for i in range(200)
+        ],
+    )
+    await table.create_index("text", config=FTS())
+    reranker = Counting()
+
+    result = await (
+        table.query()
+        .nearest_to([0.0, 0.0])
+        .nearest_to_text("apple")
+        .rerank(reranker)
+        .limit(100)
+        .to_arrow()
+    )
+
+    assert result.num_rows == 100
+    # About 3x when the merge and the sort each copy the payloads.
+    assert reranker.allocated < 2.5 * reranker.result_bytes
+
+
+@pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_rank_fusion_honors_merge_override(reranker_cls, return_score):
+    class MergeThenSort(reranker_cls):
+        def merge_results(self, vector_results, fts_results):
+            self.merged = True
+            return super().merge_results(vector_results, fts_results)
+
+        def _merge_and_keep_scores(self, vector_results, fts_results):
+            self.merged = True
+            return super()._merge_and_keep_scores(vector_results, fts_results)
+
+    def results(ids, score):
+        # Every row has its own payload and score, so picking another
+        # occurrence of a repeated ID changes the result.
+        return pa.table(
+            {
+                "_rowid": pa.array(ids, pa.uint64()),
+                "payload": [f"{score}{i}" for i in range(len(ids))],
+                score: pa.array(range(len(ids)), pa.float32()),
+            }
+        )
+
+    # IDs repeat within and across the lists, and 1 and 4 tie.
+    vector_results = results([4, 3, 4, 2, 3], "_distance")
+    # A score left by an earlier reranker is replaced, not repeated.
+    vector_results = vector_results.append_column(
+        "_relevance_score", pa.array([9.0] * 5, pa.float32())
+    )
+    fts_results = results([1, 3, 5, 3, 2, 5], "_score")
+    override = MergeThenSort(return_score=return_score)
+
+    expected = override.rerank_hybrid("query", vector_results, fts_results)
+    result = reranker_cls(return_score=return_score).rerank_hybrid(
+        "query", vector_results, fts_results
+    )
+
+    assert override.merged
+    assert result.column_names.count("_relevance_score") == 1
+    assert result.schema.equals(expected.schema, check_metadata=True)
+    assert result.equals(expected)
+    scores = dict(
+        zip(result["_rowid"].to_pylist(), result["_relevance_score"].to_pylist())
+    )
+    assert scores[1] == scores[4]
+    assert result["_rowid"].to_pylist().index(1) < result["_rowid"].to_pylist().index(4)
+
+
 def test_chained_rerankers_with_duplicate_relevance_score(mocker):
     from types import SimpleNamespace
 
@@ -2446,6 +2660,13 @@ def test_chained_rerankers_with_duplicate_relevance_score(mocker):
     # Row 20 has highest stage-2 score (0.9); rows 30 & 10 tie at 0.5 -> [10, 30].
     assert stage2["_rowid"].to_pylist() == [20, 10, 30]
     assert stage2.column_names.count("_relevance_score") == 2
+
+    stage3 = RRFReranker(return_score="all").rerank_vector("q", stage2)
+    assert stage3.column_names.count("_relevance_score") == 1
+    assert stage3["_rowid"].to_pylist() == [20, 10, 30]
+    assert stage3["_relevance_score"].to_pylist() == pytest.approx(
+        [1 / 61, 1 / 62, 1 / 63]
+    )
 
     # Empty-leg LinearCombinationReranker with a pre-existing `_relevance_score`.
     empty_fts = pa.table(
@@ -2556,6 +2777,38 @@ async def test_async_vector_query_rerank_preserves_query_and_validation_is_atomi
     plain_missing = await q_missing.to_arrow()
     assert r4.seen_queries == []
     assert "_relevance_score" not in plain_missing.column_names
+
+
+@pytest.mark.asyncio
+async def test_async_vector_query_rerank_none_clears_reranker_without_query_string(
+    tmp_path,
+):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table(
+        "docs",
+        [{"id": 1, "vector": [0.0, 1.0]}, {"id": 2, "vector": [1.0, 0.0]}],
+    )
+
+    # Disabling reranking with reranker=None must not require query_string.
+    plain = await table.vector_search([0.0, 1.0]).rerank(None).to_arrow()
+    assert "_relevance_score" not in plain.column_names
+    assert plain.column("id").to_pylist() == [1, 2]
+
+    # Calling rerank(None) after configuring a reranker disables reranking cleanly.
+    recorder = _RecordingVectorReranker()
+    cleared = (
+        await table.vector_search([0.0, 1.0])
+        .rerank(recorder, query_string="hello")
+        .rerank(None)
+        .to_arrow()
+    )
+    assert recorder.seen_queries == []
+    assert "_relevance_score" not in cleared.column_names
+    assert cleared.column("id").to_pylist() == [1, 2]
+
+    # Non-string query_string is still rejected even when reranker=None.
+    with pytest.raises(ValueError, match="string queries"):
+        table.vector_search([0.0, 1.0]).rerank(None, query_string=123)  # type: ignore[arg-type]
 
 
 def test_sync_vector_query_rerank_validation_is_atomic(tmp_path):
@@ -2760,3 +3013,208 @@ def test_reject_invalid_top_n_before_request(provider, top_n):
 def test_accept_valid_top_n(provider, top_n):
     reranker = provider(model_name="test", top_n=top_n)
     assert reranker.top_n == top_n
+
+
+@pytest.mark.parametrize(
+    "scores, message",
+    [
+        ([[0.1, 0.9], [0.5, 0.5]], "one score per document"),
+        ([0.1, float("nan")], "finite float32"),
+        ([0.1, 1e100], "finite float32"),
+        (["0.1", "0.9"], "finite float32"),
+        ([[0.1], [0.9]], None),
+    ],
+)
+def test_cross_encoder_requires_one_finite_score_per_document(
+    monkeypatch, scores, message
+):
+    monkeypatch.setattr(
+        "lancedb.rerankers.cross_encoder.attempt_import_or_raise",
+        lambda *_: MagicMock(),
+    )
+    reranker = CrossEncoderReranker(device="cpu")
+    reranker.__dict__["model"] = MagicMock(predict=MagicMock(return_value=scores))
+    candidates = pa.table({"text": ["a", None, "b"]})
+    if message is None:
+        result = reranker.rerank_vector("query", candidates)
+        assert result["text"].to_pylist() == ["b", "a"]
+        assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.1])
+    else:
+        with pytest.raises(ValueError, match=message):
+            reranker.rerank_vector("query", candidates)
+
+
+class _IdDescendingReranker(Reranker):
+    """Ranks candidates by descending id and records how many it saw."""
+
+    def __init__(self):
+        super().__init__()
+        self.seen = []
+
+    def _rerank(self, results: pa.Table) -> pa.Table:
+        self.seen.append(results.num_rows)
+        results = results.sort_by([("id", "descending")])
+        return results.append_column(
+            "_relevance_score", pc.cast(results["id"], pa.float32())
+        )
+
+    def rerank_hybrid(self, query, vector_results, fts_results):
+        raise NotImplementedError
+
+    def rerank_vector(self, query: str, vector_results: pa.Table) -> pa.Table:
+        return self._rerank(vector_results)
+
+    def rerank_fts(self, query: str, fts_results: pa.Table) -> pa.Table:
+        return self._rerank(fts_results)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("query_type", ["vector", "fts"])
+async def test_single_mode_rerank_applies_offset_after_rerank(
+    tmp_path, asynchronous, query_type
+):
+    # Retrieval ranks rows by id (nearest vector, most matching terms first);
+    # the reranker reverses that order.
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "docs",
+        [
+            {"id": i, "text": " ".join(["apple"] * (10 - i)), "vector": [i, 0.0]}
+            for i in range(10)
+        ],
+    )
+    table.create_index("text", config=FTS())
+    if asynchronous:
+        table = await (await lancedb.connect_async(tmp_path)).open_table("docs")
+
+    def build(limit=None, offset=None):
+        reranker = _IdDescendingReranker()
+        if asynchronous and query_type == "vector":
+            query = table.query().nearest_to([0.0, 0.0])
+        elif asynchronous:
+            query = table.query().nearest_to_text("apple")
+        elif query_type == "vector":
+            query = table.search([0.0, 0.0])
+        else:
+            query = table.search("apple", query_type="fts")
+        query = query.select(["id"])
+        if limit is not None:
+            query = query.limit(limit)
+        if offset is not None:
+            query = query.offset(offset)
+        if query_type == "vector":
+            query = query.rerank(reranker, query_string="apple")
+        else:
+            query = query.rerank(reranker)
+        return query, reranker
+
+    async def ids(query, method="to_arrow"):
+        result = getattr(query, method)()
+        if asynchronous:
+            result = await result
+        if method == "to_pandas":
+            return result["id"].tolist()
+        if method == "to_batches":
+            batches = await result.read_all() if asynchronous else list(result)
+            result = pa.Table.from_batches(batches)
+        return result["id"].to_pylist()
+
+    full, _ = build(limit=6)
+    assert await ids(full) == [5, 4, 3, 2, 1, 0]
+
+    # The reranker sees the skipped rows, and the page comes from its order.
+    page, reranker = build(limit=3, offset=3)
+    methods = ["to_arrow", "to_batches", "to_arrow"]
+    if _PANDAS_AVAILABLE:
+        methods.append("to_pandas")
+    for method in methods:
+        assert await ids(page, method) == [2, 1, 0], method
+    assert reranker.seen == [6] * len(methods)
+    request = page.to_query_object()
+    assert (request.limit, request.offset) == (3, 3)
+
+    # Without a limit, the default of 10 rows applies before the offset.
+    default_limit, reranker = build(offset=2)
+    assert await ids(default_limit) == [7, 6, 5, 4, 3, 2, 1, 0]
+    assert reranker.seen == [10]
+
+    # Without an offset the scan is unchanged.
+    first_page, reranker = build(limit=3, offset=0)
+    assert await ids(first_page) == [2, 1, 0]
+    assert reranker.seen == [3]
+
+    if asynchronous:
+        empty, reranker = build(limit=0, offset=3)
+        assert await ids(empty) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_rerank_offset_pages_multivector_search_as_one_list(
+    tmp_path, asynchronous
+):
+    # Several query vectors on a multivector column are one search with one
+    # result list, so the page applies to that list, even when the table has
+    # its own column named query_index.
+    values = [1, 0, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 0.6, 0.8, 0.8, 0.6]
+    tokens = pa.FixedSizeListArray.from_arrays(pa.array(values, pa.float32()), 2)
+    data = pa.table(
+        {
+            "id": [0, 1, 2, 3],
+            "vector": pa.ListArray.from_arrays([0, 2, 4, 6, 8], tokens),
+            "query_index": ["a", "b", "c", "d"],
+        }
+    )
+    vectors = [[1.0, 0.0], [0.0, 1.0]]
+    if asynchronous:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.create_table("docs", data)
+    else:
+        db = lancedb.connect(tmp_path)
+        table = db.create_table("docs", data)
+
+    async def ids(limit, offset=None):
+        if asynchronous:
+            query = table.query().nearest_to(vectors).column("vector")
+        else:
+            query = table.search(vectors, vector_column_name="vector")
+        query = query.distance_type("cosine").select(["id", "query_index"])
+        query = query.limit(limit)
+        if offset is not None:
+            query = query.offset(offset)
+        query = query.rerank(_IdDescendingReranker(), query_string="dog")
+        result = await query.to_arrow() if asynchronous else query.to_arrow()
+        return result["id"].to_pylist()
+
+    full = await ids(3)
+    assert len(full) == 3
+    assert await ids(2, offset=1) == full[1:]
+
+
+@pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_rank_fusion_honors_set_relevance_scores_override(reranker_cls, return_score):
+    class InvertScores(reranker_cls):
+        def _set_relevance_scores(self, table, scores):
+            assert isinstance(scores, pa.Array)
+            return super()._set_relevance_scores(table, pc.negate(scores))
+
+    vector = pa.table(
+        {
+            "_rowid": pa.array([1, 2], pa.uint64()),
+            "_distance": pa.array([0.1, 0.2], pa.float32()),
+        }
+    )
+    fts = pa.table(
+        {
+            "_rowid": pa.array([2, 3], pa.uint64()),
+            "_score": pa.array([0.9, 0.8], pa.float32()),
+        }
+    )
+    reranker = InvertScores(return_score=return_score)
+    ranked = reranker.rerank_hybrid("q", vector, fts)
+    scores = ranked["_relevance_score"].to_pylist()
+    # The override runs before sorting, so rows follow the negated scores.
+    assert all(score < 0 for score in scores)
+    assert scores == sorted(scores, reverse=True)

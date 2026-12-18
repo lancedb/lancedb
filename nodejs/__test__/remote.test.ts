@@ -81,25 +81,36 @@ class ConcurrentProvider extends HeaderProvider {
 
 async function withMockDatabase(
   listener: RequestListener,
-  callback: (db: Connection) => void,
+  callback: (db: Connection, hostOverride: string) => void,
   connectionOptions?: ConnectionOptions,
 ) {
   const server = http.createServer(listener);
-  server.listen(8000);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+  const address = server.address();
+  if (address === null || typeof address === "string") {
+    throw new Error("mock database server did not bind a TCP port");
+  }
+  const hostOverride = `http://127.0.0.1:${address.port}`;
 
   const db = await connect(
     "db://dev",
     Object.assign(
       {
         apiKey: "fake",
-        hostOverride: "http://localhost:8000",
+        hostOverride,
       },
       connectionOptions,
     ),
   );
 
   try {
-    await callback(db);
+    await callback(db, hostOverride);
   } finally {
     // `close()` alone leaves the port bound until keep-alive sockets drain, so
     // a single failing test would cascade into EADDRINUSE for every test after
@@ -112,6 +123,27 @@ async function withMockDatabase(
 }
 
 describe("remote connection", () => {
+  it("serves mock connections on an OS-assigned port", async () => {
+    const listen = jest.spyOn(http.Server.prototype, "listen");
+
+    try {
+      await withMockDatabase(
+        (_req, res) => {
+          res
+            .writeHead(200, { "Content-Type": "application/json" })
+            .end('{"tables":["mock_table"]}');
+        },
+        async (db) => {
+          expect(await db.tableNames()).toEqual(["mock_table"]);
+        },
+      );
+      expect(listen).toHaveBeenCalledTimes(1);
+      expect(listen).toHaveBeenCalledWith(0, "127.0.0.1", expect.any(Function));
+    } finally {
+      listen.mockRestore();
+    }
+  });
+
   it.each<{
     mode: string;
     configure?: (query: AutoQuery | Query | VectorQuery) => void;
@@ -2895,13 +2927,13 @@ describe("remote connection", () => {
           const body = JSON.stringify({ tables: [] });
           res.writeHead(200, { "Content-Type": "application/json" }).end(body);
         },
-        async () => {
+        async (_db, hostOverride) => {
           // Use actual header provider mechanism instead of extraHeaders
           const conn = await connect(
             "db://dev",
             {
               apiKey: "fake",
-              hostOverride: "http://localhost:8000",
+              hostOverride,
             },
             undefined, // session
             provider, // headerProvider
@@ -3039,13 +3071,13 @@ describe("remote connection", () => {
           const body = JSON.stringify({ tables: [] });
           res.writeHead(200, { "Content-Type": "application/json" }).end(body);
         },
-        async () => {
+        async (_db, hostOverride) => {
           // Use header provider with additional extraHeaders
           const conn = await connect(
             "db://dev",
             {
               apiKey: "fake",
-              hostOverride: "http://localhost:8000",
+              hostOverride,
               clientConfig: {
                 extraHeaders: {
                   "X-Extra-Header": "extra-value",
@@ -3091,7 +3123,7 @@ describe("remote connection", () => {
               .end(body);
           }
         },
-        async () => {
+        async (_db, hostOverride) => {
           // Create provider with static headers
           const provider = new StaticHeaderProvider({
             authorization: "Bearer test-token-123",
@@ -3103,7 +3135,7 @@ describe("remote connection", () => {
             "db://dev",
             {
               apiKey: "fake",
-              hostOverride: "http://localhost:8000",
+              hostOverride,
             },
             undefined, // session
             provider, // headerProvider
@@ -3134,7 +3166,7 @@ describe("remote connection", () => {
           const body = JSON.stringify({ tables: [] });
           res.writeHead(200, { "Content-Type": "application/json" }).end(body);
         },
-        async () => {
+        async (_db, hostOverride) => {
           // Create a JavaScript function that returns dynamic headers
           const getHeaders = async () => {
             requestId++;
@@ -3149,7 +3181,7 @@ describe("remote connection", () => {
             "db://dev",
             {
               apiKey: "fake",
-              hostOverride: "http://localhost:8000",
+              hostOverride,
             },
             undefined, // session
             getHeaders, // headerProvider
@@ -3175,7 +3207,7 @@ describe("remote connection", () => {
           const body = JSON.stringify({ tables: [] });
           res.writeHead(200, { "Content-Type": "application/json" }).end(body);
         },
-        async () => {
+        async (_db, hostOverride) => {
           // Simulate OAuth token fetcher
           const fetchToken = async () => {
             tokenVersion++;
@@ -3189,7 +3221,7 @@ describe("remote connection", () => {
             "db://dev",
             {
               apiKey: "fake",
-              hostOverride: "http://localhost:8000",
+              hostOverride,
             },
             undefined, // session
             fetchToken, // headerProvider

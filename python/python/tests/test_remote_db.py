@@ -40,6 +40,7 @@ from lancedb.graph import (
     PropertyGraph,
     PropertyGraphDescription,
 )
+from lancedb.expr import col
 from lancedb.functions import FunctionApplication, function
 from lancedb.query import (
     AsyncQuery,
@@ -51,6 +52,7 @@ from lancedb.query import (
 )
 from lancedb.index import BTree
 from lancedb.remote import ClientConfig, TimeoutConfig
+from lancedb.rerankers import Reranker
 from lancedb.remote.errors import (
     AlreadyExistsError,
     ConflictError,
@@ -942,6 +944,7 @@ def paginated_table_listing_handler(request):
 def test_remote_table_listing_defaults_and_zero_limit(namespace):
     names = [f"t{i:03}" for i in range(130)]
     with mock_lancedb_connection(paginated_table_listing_handler) as db:
+        assert list(db) == names
         assert db.table_names(namespace_path=namespace) == names
         assert db.table_names(limit=None, namespace_path=namespace) == names
         assert db.table_names(limit=0, namespace_path=namespace) == []
@@ -4655,6 +4658,34 @@ def query_test_handler(
     return handler
 
 
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.asyncio
+async def test_remote_count_rows_expr_filter(use_async):
+    predicates = []
+
+    def handler(request):
+        if request.path.endswith("/describe/"):
+            send_json(request, {"version": 1, "schema": {"fields": []}})
+        else:
+            assert request.path == "/v1/table/test/count_rows/"
+            body = request.rfile.read(int(request.headers["Content-Length"]))
+            predicates.append(json.loads(body)["predicate"])
+            send_json(request, 3)
+
+    filters = [col("userId") > 1, "userId > 2"]
+    if use_async:
+        async with mock_lancedb_connection_async(handler) as db:
+            table = await db.open_table("test")
+            for filter in filters:
+                assert await table.count_rows(filter) == 3
+    else:
+        with mock_lancedb_connection(handler) as db:
+            table = db.open_table("test")
+            for filter in filters:
+                assert table.count_rows(filter) == 3
+    assert predicates == ["(`userId` > 1)", "userId > 2"]
+
+
 @contextlib.contextmanager
 def query_test_table(query_handler, **options):
     with mock_lancedb_connection(query_test_handler(query_handler, **options)) as db:
@@ -5066,6 +5097,42 @@ def test_query_sync_interrupted_response_raises(abort, query_type):
     assert error.request_id == queries[0]["x-request-id"]
     assert error.is_transport_error is abort
     assert len(queries) == 1
+
+
+@pytest.mark.asyncio
+async def test_query_async_fts_batches_stream_and_cancel():
+    batch = pa.record_batch({"id": pa.array(range(45), pa.int32())})
+    head = _arrow_stream([batch])[:-8]
+    release = threading.Event()
+
+    def handler(request):
+        request.send_response(200)
+        if request.path == "/v1/table/test/query/":
+            request.send_header("Content-Type", "application/vnd.apache.arrow.stream")
+            request.end_headers()
+            request.wfile.write(head)
+            release.wait(10)
+        else:
+            id_field = {"name": "id", "type": {"type": "int32"}, "nullable": True}
+            request.send_header("Content-Type", "application/json")
+            request.end_headers()
+            body = {"version": 7, "schema": {"fields": [id_field]}}
+            request.wfile.write(json.dumps(body).encode())
+
+    async with mock_lancedb_connection_async(handler) as db:
+        try:
+            table = await db.open_table("test")
+            query = table.query().nearest_to_text("puppy")
+            reader = await asyncio.wait_for(query.to_batches(), 5)
+            first = await asyncio.wait_for(reader.__anext__(), 5)
+            assert first.num_rows == 45
+            # A cancelled read must not look like a clean end of the results.
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(reader.__anext__(), 0.2)
+            with pytest.raises(RuntimeError, match="cancelled"):
+                await reader.__anext__()
+        finally:
+            release.set()
 
 
 @pytest.mark.parametrize("sync_api", [False, True], ids=["async", "sync"])
@@ -5709,6 +5776,62 @@ def test_query_sync_hybrid():
         handler, vector_columns={"vector": 10}, embedding_functions=[config]
     ) as table:
         (table.search("puppy", query_type="hybrid").limit(42).to_list())
+
+
+class _IdDescendingReranker(Reranker):
+    def _rerank(self, results):
+        results = results.sort_by([("id", "descending")])
+        return results.append_column(
+            "_relevance_score", results["id"].cast(pa.float32())
+        )
+
+    def rerank_hybrid(self, query, vector_results, fts_results):
+        raise NotImplementedError
+
+    def rerank_vector(self, query, vector_results):
+        return self._rerank(vector_results)
+
+    def rerank_fts(self, query, fts_results):
+        return self._rerank(fts_results)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("query_type", ["vector", "fts"])
+async def test_query_rerank_offset_fetches_skipped_rows(asynchronous, query_type):
+    # The reranker has to see the rows before the page, so the request asks
+    # for limit + offset rows without an offset and the page is cut afterwards.
+    bodies = []
+
+    def handler(body):
+        bodies.append(body)
+        score = "_distance" if query_type == "vector" else "_score"
+        ids = list(range(body.get("offset", 0), body.get("offset", 0) + body["k"]))
+        return pa.table({"id": ids, score: [0.1 * i for i in ids]})
+
+    def build(table):
+        if query_type == "vector" and asynchronous:
+            query = table.query().nearest_to([0.0, 0.0, 0.0])
+        elif asynchronous:
+            query = table.query().nearest_to_text("puppy")
+        elif query_type == "vector":
+            query = table.search([0.0, 0.0, 0.0])
+        else:
+            query = table.search("puppy", query_type="fts")
+        query = query.limit(3).offset(3)
+        if query_type == "vector":
+            return query.rerank(_IdDescendingReranker(), query_string="puppy")
+        return query.rerank(_IdDescendingReranker())
+
+    if asynchronous:
+        async with mock_lancedb_connection_async(query_test_handler(handler)) as db:
+            result = await build(await db.open_table("test")).to_arrow()
+    else:
+        with query_test_table(handler) as table:
+            result = build(table).to_arrow()
+
+    assert [(body["k"], body.get("offset")) for body in bodies] == [(6, None)]
+    assert result["id"].to_pylist() == [2, 1, 0]
 
 
 @pytest.mark.asyncio

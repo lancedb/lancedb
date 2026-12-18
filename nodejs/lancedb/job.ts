@@ -5,6 +5,7 @@ import { writeFile } from "node:fs/promises";
 import { Table as ArrowTable, tableFromIPC } from "apache-arrow";
 import { decodeCleanupResult } from "./cleanup";
 import { decodeCompactionResult } from "./compaction";
+import { bindErrorTranslator } from "./errors";
 import type { JobFailureInfo, Job as NativeJob } from "./native";
 import { decodePrewarmDataResult } from "./prewarm";
 import {
@@ -137,7 +138,7 @@ export class Job<T = void> {
   private readonly resultDecoder?: (value: unknown) => T;
 
   constructor(inner: NativeJob, resultDecoder?: (value: unknown) => T) {
-    this.inner = inner;
+    this.inner = bindErrorTranslator(inner);
     this.resultDecoder =
       resultDecoder ??
       (inner.jobType === "prewarm_page_cache"

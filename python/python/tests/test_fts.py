@@ -23,6 +23,8 @@ from pathlib import Path
 import zipfile
 
 import lancedb as ldb
+from lancedb._lancedb import RecordBatchStream
+from lancedb.arrow import AsyncRecordBatchReader
 from lancedb.db import DBConnection
 from lancedb.index import FTS
 from lancedb.query import (
@@ -562,6 +564,10 @@ async def test_search_fts_phrase_query_async(async_table):
     with pytest.raises(Exception) as error:
         await async_table.query().nearest_to_text('"puppy runs"').to_list()
     assert "FTS(with_position=True)" in exception_output(error)
+    with pytest.raises(Exception) as error:
+        query = async_table.query().nearest_to_text('"puppy runs"')
+        await (await query.to_batches()).read_all()
+    assert "FTS(with_position=True)" in exception_output(error)
     await async_table.create_index("text", config=FTS(with_position=True))
     results = await async_table.query().nearest_to_text("puppy").limit(100).to_list()
     phrase_results = (
@@ -1033,6 +1039,32 @@ def test_tokenizer_name_accepts_standard_language_codes(
     table.create_fts_index("text", tokenizer_name=f"{language_code}_stem", replace=True)
 
     assert table.search(text, query_type="fts").to_list()[0]["id"] == 1
+
+
+def test_create_fts_index_preserves_with_position_with_tokenizer_name(tmp_path):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from lancedb.remote.table import RemoteTable
+
+    table = ldb.connect(tmp_path).create_table(
+        "phrase_docs", [{"id": 1, "text": "quick brown fox"}]
+    )
+    table.create_fts_index(
+        "text", tokenizer_name="en_stem", with_position=True, replace=True
+    )
+    results = table.search(PhraseQuery("quick brown", "text")).to_list()
+    assert [row["id"] for row in results] == [1]
+
+    # Verify RemoteTable.create_fts_index also forwards with_position=True.
+    remote = object.__new__(RemoteTable)
+    remote._table = MagicMock()
+    remote._table.create_index = AsyncMock(return_value=None)
+    remote.create_fts_index(
+        "text", tokenizer_name="en_stem", with_position=True, replace=True
+    )
+    remote._table.create_index.assert_awaited_once()
+    config = remote._table.create_index.call_args.kwargs["config"]
+    assert config.with_position is True
 
 
 def test_tokenize_uses_simple_index_tokenizer(mem_db: DBConnection):
@@ -2198,6 +2230,37 @@ def test_fts_phrase_count_positions(tmp_path, with_position, query):
         with pytest.raises(Exception) as error:
             search.count_rows()
         assert "FTS(with_position=True)" in exception_output(error)
+
+
+@pytest.mark.asyncio
+async def test_fts_to_batches_reads_on_demand_async(tmp_path, monkeypatch):
+    db = await ldb.connect_async(tmp_path)
+    table = await db.create_table(
+        "docs",
+        pa.table({"id": range(100), "text": ["puppy" + " x" * i for i in range(100)]}),
+    )
+    await table.create_index("text", config=FTS(with_position=False))
+    query = table.query().nearest_to_text("puppy").limit(100)
+    expected = await query.to_arrow()
+
+    native_reads = []
+    read = AsyncRecordBatchReader.__anext__
+
+    async def counting_read(reader):
+        batch = await read(reader)
+        if isinstance(reader._inner, RecordBatchStream):
+            native_reads.append(batch.num_rows)
+        return batch
+
+    monkeypatch.setattr(AsyncRecordBatchReader, "__anext__", counting_read)
+    reader = await query.to_batches(max_batch_length=10)
+    assert native_reads == []
+    batches = [await reader.__anext__()]
+    assert native_reads == [10]
+    batches += await reader.read_all()
+
+    assert [batch.num_rows for batch in batches] == [10] * 10
+    assert pa.Table.from_batches(batches, schema=reader.schema).equals(expected)
 
 
 @pytest.mark.asyncio

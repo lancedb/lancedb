@@ -26,9 +26,13 @@ where
         return Ok(Some(Zero::zero()));
     }
 
-    let dim = len_arr.as_primitive::<T>().value(0);
+    let prim = len_arr.as_primitive::<T>();
+    let Some(first_valid) = (0..prim.len()).find(|&i| prim.is_valid(i)) else {
+        return Ok(None);
+    };
+    let dim = prim.value(first_valid);
     let datum = PrimitiveArray::<T>::new_scalar(dim);
-    if bool_and(&eq(len_arr.as_primitive::<T>(), &datum)?) != Some(true) {
+    if bool_and(&eq(prim, &datum)?) != Some(true) {
         Ok(None)
     } else {
         Ok(Some(dim))
@@ -263,5 +267,65 @@ mod tests {
 
         let err = infer_vector_columns(reader, false).unwrap_err();
         assert!(err.to_string().contains("Column vector not found"));
+    }
+
+    #[test]
+    fn test_infer_dimension_skips_leading_nulls() {
+        use arrow_buffer::{NullBuffer, OffsetBuffer};
+
+        // Leading null followed by uniform vectors (List and LargeList).
+        let list = ListArray::from_iter_primitive::<Float32Type, _, _>(vec![
+            None,
+            Some(vec![Some(1.0), Some(2.0), Some(3.0), Some(4.0)]),
+            None,
+            Some(vec![Some(5.0), Some(6.0), Some(7.0), Some(8.0)]),
+        ]);
+        assert_eq!(infer_dimension::<Int32Type>(&list).unwrap(), Some(4));
+
+        let large_list = LargeListArray::from_iter_primitive::<Float32Type, _, _>(vec![
+            None,
+            Some(vec![Some(1.0), Some(2.0), Some(3.0), Some(4.0)]),
+            None,
+            Some(vec![Some(5.0), Some(6.0), Some(7.0), Some(8.0)]),
+        ]);
+        assert_eq!(infer_dimension::<Int64Type>(&large_list).unwrap(), Some(4));
+
+        // Leading null with non-empty masked backing slice (offsets [0, 2, 6]).
+        let masked_leading_null = ListArray::new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            OffsetBuffer::from_lengths([2, 4]),
+            Arc::new(Float32Array::from(vec![0.0; 6])),
+            Some(NullBuffer::from(vec![false, true])),
+        );
+        assert_eq!(
+            infer_dimension::<Int32Type>(&masked_leading_null).unwrap(),
+            Some(4)
+        );
+
+        // Leading null followed by mismatched vector lengths still returns None.
+        let mismatched = ListArray::from_iter_primitive::<Float32Type, _, _>(vec![
+            None,
+            Some(vec![Some(1.0), Some(2.0)]),
+            Some(vec![Some(3.0), Some(4.0), Some(5.0)]),
+        ]);
+        assert_eq!(infer_dimension::<Int32Type>(&mismatched).unwrap(), None);
+
+        // All-null list returns None.
+        let all_null = ListArray::from_iter_primitive::<Float32Type, _, _>(vec![
+            None::<Vec<Option<f32>>>,
+            None,
+        ]);
+        assert_eq!(infer_dimension::<Int32Type>(&all_null).unwrap(), None);
+
+        // End-to-end infer_vector_columns on batches with leading nulls.
+        let batch = RecordBatch::try_from_iter([
+            ("list_vec", Arc::new(list) as Arc<dyn Array>),
+            ("large_vec", Arc::new(large_list) as Arc<dyn Array>),
+        ])
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let mut cols = infer_vector_columns(reader, false).unwrap();
+        cols.sort();
+        assert_eq!(cols, vec!["large_vec", "list_vec"]);
     }
 }
