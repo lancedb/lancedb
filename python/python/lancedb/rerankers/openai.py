@@ -125,8 +125,8 @@ class OpenaiReranker(Reranker):
                 f"{len(docs)} documents"
             )
         scores = [scores_by_index[index] for index in range(len(docs))]
-        result_set = result_set.append_column(
-            "_relevance_score", pa.array(scores, type=pa.float32())
+        result_set = self._set_relevance_scores(
+            result_set, pa.array(scores, type=pa.float32())
         )
 
         return result_set

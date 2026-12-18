@@ -104,3 +104,76 @@ def test_cohere_rejects_invalid_top_n(top_n):
 def test_cohere_accepts_valid_top_n(top_n):
     reranker = CohereReranker(top_n=top_n)
     assert reranker.top_n == top_n
+
+
+def _score_candidates():
+    return pa.table(
+        {
+            "text": ["first", "second"],
+            "_rowid": pa.array([0, 1], type=pa.uint64()),
+            "_distance": pa.array([0.1, 0.2], type=pa.float32()),
+            "_score": pa.array([2.0, 1.0], type=pa.float32()),
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "method_name", ["rerank_vector", "rerank_fts", "rerank_hybrid"]
+)
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+@pytest.mark.parametrize(
+    "score",
+    [
+        pytest.param(float("nan"), id="nan"),
+        pytest.param(float("inf"), id="positive-infinity"),
+        pytest.param(float("-inf"), id="negative-infinity"),
+        pytest.param(1e39, id="float32-overflow"),
+        pytest.param(-1e39, id="negative-float32-overflow"),
+        pytest.param(10**1000, id="huge-integer"),
+        pytest.param(True, id="boolean"),
+        pytest.param(None, id="null"),
+        pytest.param("0.5", id="string"),
+    ],
+)
+def test_cohere_rejects_invalid_relevance_scores(
+    mock_cohere, method_name, return_score, score
+):
+    mock_cohere.client.rerank.return_value.results = [
+        SimpleNamespace(index=1, relevance_score=score)
+    ]
+    reranker = CohereReranker(api_key="test-key", return_score=return_score)
+    candidates = _score_candidates()
+
+    with pytest.raises(
+        ValueError, match="Cohere relevance_score must be a finite float32"
+    ):
+        if method_name == "rerank_hybrid":
+            reranker.rerank_hybrid("query", candidates, candidates)
+        else:
+            getattr(reranker, method_name)("query", candidates)
+
+
+@pytest.mark.parametrize(
+    "method_name", ["rerank_vector", "rerank_fts", "rerank_hybrid"]
+)
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+@pytest.mark.parametrize("score", [0, 1, 0.5, -0.5, 3.4028234663852886e38])
+def test_cohere_preserves_valid_relevance_scores(
+    mock_cohere, method_name, return_score, score
+):
+    mock_cohere.client.rerank.return_value.results = [
+        SimpleNamespace(index=1, relevance_score=score)
+    ]
+    reranker = CohereReranker(api_key="test-key", return_score=return_score)
+    candidates = _score_candidates()
+
+    if method_name == "rerank_hybrid":
+        result = reranker.rerank_hybrid("query", candidates, candidates)
+    else:
+        result = getattr(reranker, method_name)("query", candidates)
+
+    assert result["_rowid"].to_pylist() == [1]
+    assert result["_relevance_score"].type == pa.float32()
+    assert result["_relevance_score"].to_pylist() == pytest.approx([score])
+    assert ("_distance" in result.column_names) == (return_score == "all")
+    assert ("_score" in result.column_names) == (return_score == "all")

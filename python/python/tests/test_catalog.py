@@ -4,6 +4,7 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import timedelta
 import json
+import pickle
 import warnings
 
 import pytest
@@ -478,3 +479,103 @@ async def test_catalog_rejects_invalid_database_names_before_io(
                 if asynchronous:
                     await result
     assert requests == []
+
+
+def test_catalog_preserves_read_consistency_interval_across_serialization():
+    seen_min_timestamps = []
+
+    class StatefulHandler(BaseHTTPRequestHandler):
+        def handle_request(self):
+            self.close_connection = True
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            if self.path == "/v1/namespace/analytics/describe":
+                status, body = 200, {}
+            elif self.path == "/v1/namespace/created/create":
+                status, body = 204, None
+            elif self.path == "/v1/table/test/describe/":
+                status, body = (
+                    200,
+                    {
+                        "version": 1,
+                        "schema": {
+                            "fields": [
+                                {
+                                    "name": "id",
+                                    "type": {"type": "int64"},
+                                    "nullable": False,
+                                }
+                            ]
+                        },
+                    },
+                )
+            elif self.path == "/v1/table/test/count_rows/":
+                min_ts = self.headers.get("x-lancedb-min-timestamp")
+                seen_min_timestamps.append(min_ts)
+                status, body = 200, 2 if min_ts is not None else 1
+            else:
+                status, body = 404, {"error": f"unexpected {self.path}"}
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            if status != 204:
+                self.wfile.write(json.dumps(body).encode())
+
+        do_GET = handle_request
+        do_POST = handle_request
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), StatefulHandler) as server:
+        thread = start_server_thread(server, daemon=True)
+        try:
+            endpoint = f"http://127.0.0.1:{server.server_port}"
+            catalog = lancedb.connect_catalog(
+                endpoint,
+                api_key="secret",
+                read_consistency_interval=timedelta(0),
+            )
+            db = catalog.connect_database("analytics")
+            with pytest.raises(NotImplementedError):
+                _ = db.read_consistency_interval
+
+            raw = db.serialize()
+            parsed = json.loads(raw)
+            assert "read_consistency_interval_seconds" in parsed
+            assert parsed["read_consistency_interval_seconds"] == 0.0
+
+            restored = lancedb.deserialize_conn(raw)
+            assert restored.open_table("test").count_rows() == 2
+            assert len(seen_min_timestamps) == 1
+            assert seen_min_timestamps[0] is not None
+
+            seen_min_timestamps.clear()
+            worker_table = pickle.loads(pickle.dumps(db.open_table("test")))
+            assert worker_table.count_rows() == 2
+            assert len(seen_min_timestamps) == 1
+            assert seen_min_timestamps[0] is not None
+
+            created_db = catalog.create_database("created", exist_ok=True)
+            assert (
+                json.loads(created_db.serialize())["read_consistency_interval_seconds"]
+                == 0.0
+            )
+
+            # Existing OAuth serialization restriction remains enforced.
+            from lancedb.remote.db import RemoteDBConnection
+
+            oauth_conn = RemoteDBConnection._from_catalog(
+                db._conn,
+                "analytics",
+                endpoint,
+                "secret",
+                None,
+                object(),
+                None,
+                None,
+                read_consistency_interval=timedelta(0),
+            )
+            with pytest.raises(ValueError, match="OAuth"):
+                oauth_conn.serialize()
+        finally:
+            server.shutdown()
+            thread.join()

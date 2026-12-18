@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+"""LanceDB is the multimodal lakehouse for AI.
+
+Store, generate features, search, and curate the data that trains your models,
+all in tables built on the open Lance format. Start with ``lancedb.connect()``
+for the sync API or ``lancedb.connect_async()`` for the async API.
+"""
 
 import importlib
 import os
@@ -67,6 +73,8 @@ from .functions import (
     FunctionDryRunRowError as FunctionDryRunRowError,
     FunctionEnvironment as FunctionEnvironment,
     FunctionRegistrationRequest as FunctionRegistrationRequest,
+    FunctionErrorClassification as FunctionErrorClassification,
+    FunctionErrorRule as FunctionErrorRule,
     FunctionRetryPolicy as FunctionRetryPolicy,
     FunctionVersion as FunctionVersion,
     HuggingFaceModel as HuggingFaceModel,
@@ -559,6 +567,7 @@ def deserialize_conn(
             sql_host_override=parsed.get("sql_host_override"),
             client_config=parsed.get("client_config"),
             storage_options=storage_options,
+            read_consistency_interval=rci,
         )
     else:
         raise ValueError(f"Unknown connection_type: {connection_type}")

@@ -23,8 +23,10 @@ import { isBlobDescriptorField, isBlobField } from "./blob";
 import {
   InvalidInputError,
   TimeoutError as LanceTimeoutError,
+  NotSupportedError,
   UnsupportedMetadataError,
   bindErrorTranslator,
+  materializeLanceError,
 } from "./errors";
 import { Expr } from "./expr";
 import { type IvfPqOptions } from "./indices";
@@ -42,9 +44,13 @@ import {
   QueryResult,
   normalizeTrackTotalHits,
 } from "./query_result";
-import { RRFReranker, Reranker } from "./rerankers";
+import {
+  LinearCombinationReranker,
+  RRFReranker,
+  type Reranker,
+} from "./rerankers";
 
-export async function* RecordBatchIterator(
+async function* iterateRecordBatches(
   promisedInner: Promise<NativeBatchIterator>,
 ) {
   const inner = bindErrorTranslator(await promisedInner);
@@ -62,6 +68,15 @@ export async function* RecordBatchIterator(
 
     yield batches[0];
   }
+}
+
+export function RecordBatchIterator(
+  promisedInner: Promise<NativeBatchIterator>,
+) {
+  // Attach a rejection handler eagerly because the async generator body does
+  // not run until the caller begins iterating.
+  void promisedInner.catch(() => undefined);
+  return iterateRecordBatches(promisedInner);
 }
 
 /**
@@ -110,6 +125,14 @@ function blobProjectionSource(sql: string): string {
   );
   // The Blob lookup uses dots as separators and cannot distinguish literal dots.
   return parts.some((part) => part.includes(".")) ? sql : parts.join(".");
+}
+
+function selectsRowId(projection: [string, string][] | undefined): boolean {
+  return (
+    projection?.some(
+      ([output, source]) => output === "_rowid" && source.trim() === "_rowid",
+    ) ?? false
+  );
 }
 
 function blobSources(
@@ -570,6 +593,31 @@ function addQueryVectorToNative(
   }
 }
 
+function parseQueryDeadline(timeoutMs?: number): number | undefined {
+  if (timeoutMs === undefined) {
+    return undefined;
+  }
+  validateU32Integer(timeoutMs, "timeoutMs");
+  if (timeoutMs === 0) {
+    throw new LanceTimeoutError("Query timeout after 0 ms");
+  }
+  return Date.now() + timeoutMs;
+}
+
+function remainingQueryTimeoutMs(
+  deadlineMs: number | undefined,
+  timeoutMs: number | undefined,
+): number | undefined {
+  if (deadlineMs === undefined) {
+    return undefined;
+  }
+  const remainingMs = Math.max(0, Math.ceil(deadlineMs - Date.now()));
+  if (remainingMs === 0) {
+    throw new LanceTimeoutError(`Query timeout after ${timeoutMs} ms`);
+  }
+  return remainingMs;
+}
+
 const MAX_NODE_TIMEOUT_MS = 0x7fffffff;
 
 async function awaitWithDeadline<T>(
@@ -619,6 +667,32 @@ type PrepareQuery<T> = (
   deadlineMs?: number,
 ) => Promise<T>;
 
+const U64_MAX = 0xffff_ffff_ffff_ffffn;
+
+/**
+ * Check a scan memory bound before it reaches the native query. `null` and
+ * `undefined` reset the bound to the default.
+ */
+function scanMemoryBound(value: unknown, name: string): bigint | undefined {
+  if (value === null || value === undefined) {
+    return undefined;
+  }
+  const message = `${name} must be a positive safe integer or a positive u64 bigint, or null to use the default`;
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value <= 0) {
+      throw new RangeError(message);
+    }
+    return BigInt(value);
+  }
+  if (typeof value === "bigint") {
+    if (value <= 0n || value > U64_MAX) {
+      throw new RangeError(message);
+    }
+    return value;
+  }
+  throw new TypeError(message);
+}
+
 /** Common methods supported by all query types
  *
  * @see {@link Query}
@@ -641,6 +715,18 @@ export class QueryBase<
    * @hidden
    */
   protected blobContext?: QueryBlobContext;
+
+  /**
+   * Scan memory bounds this builder set (`true`) or reset (`false`).
+   * @hidden
+   */
+  protected scanMemoryBounds = new Map<string, boolean>();
+
+  /**
+   * The bounds of the builder this one prepares from, read at execution.
+   * @hidden
+   */
+  protected sourceScanMemoryBounds?: () => Set<string>;
 
   /**
    * @hidden
@@ -704,8 +790,20 @@ export class QueryBase<
   protected async getInner(
     trackTotalHits = false,
     deadlineMs?: number,
+    checkScanMemoryBounds = true,
   ): Promise<NativeQueryType> {
     if (this.deferred) {
+      // Rust rejects scan memory bounds on Enterprise tables, but preparing a
+      // deferred query reads the table schema first. Reject before that request.
+      if (
+        checkScanMemoryBounds &&
+        this.activeScanMemoryBounds().size > 0 &&
+        this.blobContext?.table.isNative() === false
+      ) {
+        throw new NotSupportedError(
+          "scan memory options (ioBufferSize, batchReadahead, fragmentReadahead, batchSizeBytes) are not supported on Enterprise tables; they apply only to Embedded scans",
+        );
+      }
       const calls = [...this.deferred.calls];
       const inner = bindErrorTranslator(
         await this.deferred.prepare(
@@ -801,7 +899,7 @@ export class QueryBase<
       const selected = [...columns];
       selectColumns(selected);
       projection = selected.map((column) => [column, column]);
-    } else if (columns instanceof Map) {
+    } else if (utilTypes.isMap(columns)) {
       projection = selectMapping(Array.from(columns.entries()));
     } else {
       projection = selectMapping(Object.entries(columns));
@@ -829,6 +927,129 @@ export class QueryBase<
   }
 
   /**
+   * Set the most bytes an Embedded scan buffers from storage before it waits
+   * for the reader to catch up.
+   *
+   * This bounds the storage I/O buffer only, not the memory of the whole
+   * process. The setting applies to `toArrow`, `toArray`, batch iteration,
+   * `toResult`, `toPage`, `explainPlan`, `analyzePlan` and `outputSchema`.
+   *
+   * Only Embedded base-table scans support it. On an Enterprise table the
+   * query fails with `NotSupportedError` before any request is sent. On
+   * a table with an RTE write spec the query fails the same way unless it
+   * calls `useRTE(false)` to scan the base table.
+   *
+   * @param size - A positive number of bytes, as a safe integer or a
+   *   `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the default.
+   * @example
+   * ```ts
+   * const rows = await table.query().ioBufferSize(32 * 1024 * 1024).toArray();
+   * ```
+   */
+  ioBufferSize(size: number | bigint | null | undefined): this {
+    const value = scanMemoryBound(size, "ioBufferSize");
+    this.noteScanMemoryBound("ioBufferSize", value);
+    this.doCall((inner: NativeQueryType) => inner.ioBufferSize(value));
+    return this;
+  }
+
+  /**
+   * Set how many batches an Embedded scan decodes ahead of the reader.
+   *
+   * Applies to the same calls and has the same limits as
+   * {@link QueryBase#ioBufferSize}.
+   *
+   * @param readahead - A positive number of batches, as a safe integer or a
+   *   `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the default.
+   */
+  batchReadahead(readahead: number | bigint | null | undefined): this {
+    const value = scanMemoryBound(readahead, "batchReadahead");
+    this.noteScanMemoryBound("batchReadahead", value);
+    this.doCall((inner: NativeQueryType) => inner.batchReadahead(value));
+    return this;
+  }
+
+  /**
+   * Set how many fragments an Embedded scan reads from storage at the same
+   * time.
+   *
+   * This also applies when the scan keeps storage order. Set it to `1` to
+   * read one fragment at a time. Applies to the same calls and has the same
+   * limits as {@link QueryBase#ioBufferSize}.
+   *
+   * @param readahead - A positive number of fragments, as a safe integer or
+   *   a `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the
+   *   default.
+   */
+  fragmentReadahead(readahead: number | bigint | null | undefined): this {
+    const value = scanMemoryBound(readahead, "fragmentReadahead");
+    this.noteScanMemoryBound("fragmentReadahead", value);
+    this.doCall((inner: NativeQueryType) => inner.fragmentReadahead(value));
+    return this;
+  }
+
+  /**
+   * Set a target size in bytes for each batch an Embedded scan reads.
+   *
+   * This is a soft target, not a hard cap. A scan still returns rows larger
+   * than the target, and tables written with Lance file format 2.0 ignore
+   * the setting and log a warning. The row limit from
+   * `maxBatchLength` still applies, and a batch ends at whichever limit it
+   * reaches first. Applies to the same calls and has the same limits as
+   * {@link QueryBase#ioBufferSize}.
+   *
+   * @param size - A positive number of bytes, as a safe integer or a
+   *   `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the default.
+   */
+  batchSizeBytes(size: number | bigint | null | undefined): this {
+    const value = scanMemoryBound(size, "batchSizeBytes");
+    this.noteScanMemoryBound("batchSizeBytes", value);
+    this.doCall((inner: NativeQueryType) => inner.batchSizeBytes(value));
+    return this;
+  }
+
+  private noteScanMemoryBound(name: string, value: bigint | undefined): void {
+    this.scanMemoryBounds.set(name, value !== undefined);
+  }
+
+  /**
+   * The bounds the native query will have: the source's current bounds, then
+   * this builder's own calls, in the order the native query replays them.
+   * @hidden
+   */
+  protected activeScanMemoryBounds(): Set<string> {
+    const active = new Set(this.sourceScanMemoryBounds?.());
+    for (const [name, set] of this.scanMemoryBounds) {
+      if (set) {
+        active.add(name);
+      } else {
+        active.delete(name);
+      }
+    }
+    return active;
+  }
+
+  /**
+   * @hidden
+   */
+  protected async prepareForExecution(
+    trackTotalHits: boolean,
+    timeoutMs?: number,
+  ): Promise<{ inner: NativeQueryType; remainingMs?: number }> {
+    const deadlineMs = parseQueryDeadline(timeoutMs);
+    const inner =
+      deadlineMs !== undefined
+        ? await awaitWithDeadline(
+            this.getInner(trackTotalHits, deadlineMs),
+            deadlineMs,
+            timeoutMs!,
+          )
+        : await this.getInner(trackTotalHits);
+    const remainingMs = remainingQueryTimeoutMs(deadlineMs, timeoutMs);
+    return { inner, remainingMs };
+  }
+
+  /**
    * @hidden
    */
   protected async nativeExecute(
@@ -836,13 +1057,11 @@ export class QueryBase<
     withRowId = false,
   ): Promise<NativeBatchIterator> {
     validateU32Integer(options?.maxBatchLength, "maxBatchLength");
-    validateU32Integer(options?.timeoutMs, "timeoutMs");
-    const inner = await this.getInner();
-    return inner.execute(
-      options?.maxBatchLength,
+    const { inner, remainingMs } = await this.prepareForExecution(
+      false,
       options?.timeoutMs,
-      withRowId,
     );
+    return inner.execute(options?.maxBatchLength, remainingMs, withRowId);
   }
 
   /**
@@ -876,32 +1095,12 @@ export class QueryBase<
       }
     }
     const [track, cap] = normalizeTrackTotalHits(options?.trackTotalHits);
-    const timeoutMs = options?.timeoutMs;
-    if (timeoutMs !== undefined) {
-      validateU32Integer(timeoutMs, "timeoutMs");
-      if (timeoutMs === 0) {
-        throw new LanceTimeoutError("Query timeout after 0 ms");
-      }
-    }
-    const deadlineMs =
-      timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
-    const query =
-      deadlineMs !== undefined
-        ? await awaitWithDeadline(
-            this.getInner(track, deadlineMs),
-            deadlineMs,
-            timeoutMs!,
-          )
-        : await this.getInner(track);
-    const remainingMs =
-      deadlineMs !== undefined
-        ? Math.max(0, Math.ceil(deadlineMs - Date.now()))
-        : undefined;
-    if (remainingMs === 0) {
-      throw new LanceTimeoutError(`Query timeout after ${timeoutMs} ms`);
-    }
+    const { inner, remainingMs } = await this.prepareForExecution(
+      track,
+      options?.timeoutMs,
+    );
     return new QueryResult(
-      await query.executeWithMetadata(track, cap, remainingMs),
+      await inner.executeWithMetadata(track, cap, remainingMs),
     );
   }
 
@@ -938,10 +1137,11 @@ export class QueryBase<
     if (context === undefined) {
       return this.collect(options, false);
     }
+    const keepRowId = context.withRowId || selectsRowId(context.projection);
     if (!context.table.isNative()) {
       // Request row IDs in the same query so newly added Blob columns can be
       // fetched without rerunning the query against a different snapshot.
-      const addRowId = !context.withRowId;
+      const addRowId = !keepRowId;
       const table = await this.collect(options, addRowId);
       const sources = projectedBlobSources(table.schema, context.projection);
       if (sources.length === 0) {
@@ -966,20 +1166,32 @@ export class QueryBase<
       );
       return readBlobBytes(table, sources, snapshot, addRowId);
     }
+    const timeoutMs = options?.timeoutMs;
+    const deadlineMs = parseQueryDeadline(timeoutMs);
+    const bounded = <T>(promise: Promise<T>): Promise<T> =>
+      deadlineMs !== undefined
+        ? awaitWithDeadline(promise, deadlineMs, timeoutMs!)
+        : promise;
+    const remainingOptions = (): Partial<QueryExecutionOptions> | undefined => {
+      const remainingMs = remainingQueryTimeoutMs(deadlineMs, timeoutMs);
+      return remainingMs === undefined
+        ? options
+        : { ...options, timeoutMs: remainingMs };
+    };
     for (let attempt = 1; ; attempt++) {
       // The snapshot pins the bytes. The query runs on the live table, so an
       // unchanged version afterwards proves it read the snapshot's version.
-      const snapshot = await context.table.querySnapshot();
-      const version = await snapshot.version();
+      const snapshot = await bounded(context.table.querySnapshot());
+      const version = await bounded(snapshot.version());
       const sources = blobSources(
-        await snapshot.blobColumns(),
+        await bounded(snapshot.blobColumns()),
         context.projection,
       );
       if (sources.length === 0) {
-        return this.collect(options, false);
+        return this.collect(remainingOptions(), false);
       }
-      const addRowId = !context.withRowId;
-      const table = await this.collect(options, addRowId);
+      const addRowId = !keepRowId;
+      const table = await this.collect(remainingOptions(), addRowId);
       if ((await context.table.version()) === version) {
         return readBlobBytes(table, sources, snapshot, addRowId);
       }
@@ -1218,32 +1430,12 @@ export class StandardQueryBase<
       }
     }
     const [track, cap] = normalizeTrackTotalHits(options?.trackTotalHits);
-    const timeoutMs = options?.timeoutMs;
-    if (timeoutMs !== undefined) {
-      validateU32Integer(timeoutMs, "timeoutMs");
-      if (timeoutMs === 0) {
-        throw new LanceTimeoutError("Query timeout after 0 ms");
-      }
-    }
-    const deadlineMs =
-      timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
-    const query =
-      deadlineMs !== undefined
-        ? await awaitWithDeadline(
-            this.getInner(track, deadlineMs),
-            deadlineMs,
-            timeoutMs!,
-          )
-        : await this.getInner(track);
-    const remainingMs =
-      deadlineMs !== undefined
-        ? Math.max(0, Math.ceil(deadlineMs - Date.now()))
-        : undefined;
-    if (remainingMs === 0) {
-      throw new LanceTimeoutError(`Query timeout after ${timeoutMs} ms`);
-    }
+    const { inner, remainingMs } = await this.prepareForExecution(
+      track,
+      options?.timeoutMs,
+    );
     const result = new QueryResult(
-      await query.executePageWithMetadata(track, cap, remainingMs),
+      await inner.executePageWithMetadata(track, cap, remainingMs),
     );
     const batches: RecordBatch[] = [];
     try {
@@ -1470,9 +1662,10 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
   protected override async getInner(
     trackTotalHits = false,
     deadlineMs?: number,
+    checkScanMemoryBounds = true,
   ): Promise<NativeVectorQuery> {
     if (trackTotalHits) throw unsupportedVectorMetadata();
-    return super.getInner(false, deadlineMs);
+    return super.getInner(false, deadlineMs, checkScanMemoryBounds);
   }
 
   /**
@@ -1539,6 +1732,49 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    */
   searchEffort(searchEffort: number | null): VectorQuery {
     this.doVectorCall((inner) => inner.searchEffort(searchEffort));
+    return this;
+  }
+
+  /**
+   * Set partition-search concurrency within each Embedded IVF index segment.
+   *
+   * The default, null, preserves Lance's default. 0 selects its automatic
+   * policy, which may choose sequential execution depending on the index. -1
+   * uses the CPU pool size, 1 searches partitions sequentially, and values
+   * greater than 1 enable partition-parallel search, capped by the execution
+   * CPU budget. Values below -1 are rejected.
+   *
+   * This controls how the selected IVF partitions are searched, not how many
+   * are probed. It does not set the thread count for a brute-force scan
+   * without an index. More concurrency may reduce latency but increase
+   * resource use. Separate index segments can run concurrently.
+   *
+   * LanceDB Enterprise, the shared batch IVF plan (used when searching several
+   * query vectors at once) and RTE vector search reject any explicit value,
+   * including 0, with a {@link NotSupportedError}. Leave the option unset, or
+   * pass null, to use their default scheduling.
+   *
+   * @example
+   * ```ts
+   * table.vectorSearch([0.1, 0.2]).queryParallelism(4).limit(10);
+   * ```
+   */
+  queryParallelism(parallelism: number | null): VectorQuery {
+    // Checked here because the native binding takes an i32 and would silently
+    // truncate a fraction or wrap a larger value.
+    if (
+      parallelism !== null &&
+      !(
+        Number.isInteger(parallelism) &&
+        parallelism >= -1 &&
+        parallelism <= 2147483647
+      )
+    ) {
+      throw new Error(
+        "queryParallelism must be null or an integer between -1 and 2147483647",
+      );
+    }
+    this.doVectorCall((inner) => inner.queryParallelism(parallelism));
     return this;
   }
 
@@ -1744,8 +1980,14 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
         (value) => ({ status: "fulfilled" as const, value }),
         (reason) => ({ status: "rejected" as const, reason }),
       );
-      const prepare = async () => {
-        const inner = await this.getInner();
+      const prepare: PrepareQuery<NativeVectorQuery> = async (
+        _trackTotalHits,
+        _hasPageToken,
+        deadlineMs,
+      ) => {
+        // The new query already checked the bounds, including ones set on
+        // this builder after this call, before it calls prepare.
+        const inner = await this.getInner(false, deadlineMs, false);
         const outcome = await settledVector;
         if (outcome.status === "rejected") {
           throw outcome.reason;
@@ -1755,10 +1997,14 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
       };
       // A string vector search may still need to call an embedding provider.
       // Keep that work behind the terminal operation even for batch queries.
-      return new VectorQuery(
-        this.deferred ? prepare : prepare(),
+      const query = new VectorQuery(
+        this.deferred ? prepare : prepare(false),
         this.blobContext,
       );
+      if (this.deferred) {
+        query.sourceScanMemoryBounds = () => this.activeScanMemoryBounds();
+      }
+      return query;
     } else {
       this.doVectorCall((inner) => addQueryVectorToNative(inner, vector));
       return this;
@@ -1820,9 +2066,11 @@ function nativeRerankerCallbacks(
           return fromRecordBatchToBuffer(await rerankFts(args.query, results));
         }
       : undefined,
-    // The built-in RRF reranker passes `_distance` and `_score` through, so the
-    // hybrid query reports their original values. Other rerankers keep their output.
-    reranker instanceof RRFReranker,
+    // Built-in fusion rerankers pass `_distance` and `_score` through when
+    // kept, so the hybrid query reports their original values. Other rerankers
+    // keep their output.
+    reranker instanceof RRFReranker ||
+      reranker instanceof LinearCombinationReranker,
     // Only the built-in RRF reranker itself, not a subclass, gets the default
     // hybrid candidate window. Other rerankers score every candidate they are
     // given, so they keep `limit + offset` per side.
@@ -2292,14 +2540,16 @@ export class MatchQuery implements FullTextQuery {
     }
     validateU32Integer(options?.maxExpansions, "maxExpansions");
     validateU32Integer(options?.prefixLength, "prefixLength");
-    this.inner = JsFullTextQuery.matchQuery(
-      query,
-      column,
-      options?.boost ?? 1.0,
-      fuzziness,
-      options?.maxExpansions ?? 50,
-      options?.operator ?? Operator.Or,
-      options?.prefixLength ?? 0,
+    this.inner = createNativeFullTextQuery(() =>
+      JsFullTextQuery.matchQuery(
+        query,
+        column,
+        options?.boost ?? 1.0,
+        fuzziness,
+        options?.maxExpansions ?? 50,
+        options?.operator ?? Operator.Or,
+        options?.prefixLength ?? 0,
+      ),
     );
   }
 
@@ -2321,7 +2571,9 @@ export class PhraseQuery implements FullTextQuery {
    */
   constructor(query: string, column: string, options?: { slop?: number }) {
     validateU32Integer(options?.slop, "slop");
-    this.inner = JsFullTextQuery.phraseQuery(query, column, options?.slop ?? 0);
+    this.inner = createNativeFullTextQuery(() =>
+      JsFullTextQuery.phraseQuery(query, column, options?.slop ?? 0),
+    );
   }
 
   queryType(): FullTextQueryType {
@@ -2350,10 +2602,12 @@ export class BoostQuery implements FullTextQuery {
       negativeBoost?: number;
     },
   ) {
-    this.inner = JsFullTextQuery.boostQuery(
-      positive.inner,
-      negative.inner,
-      options?.negativeBoost,
+    this.inner = createNativeFullTextQuery(() =>
+      JsFullTextQuery.boostQuery(
+        positive.inner,
+        negative.inner,
+        options?.negativeBoost,
+      ),
     );
   }
 
@@ -2382,11 +2636,13 @@ export class MultiMatchQuery implements FullTextQuery {
       operator?: Operator;
     },
   ) {
-    this.inner = JsFullTextQuery.multiMatchQuery(
-      query,
-      columns,
-      options?.boosts,
-      options?.operator ?? Operator.Or,
+    this.inner = createNativeFullTextQuery(() =>
+      JsFullTextQuery.multiMatchQuery(
+        query,
+        columns,
+        options?.boosts,
+        options?.operator ?? Operator.Or,
+      ),
     );
   }
 
@@ -2405,12 +2661,24 @@ export class BooleanQuery implements FullTextQuery {
    * Occur specifies whether the query must match, or should match.
    */
   constructor(queries: [Occur, FullTextQuery][]) {
-    this.inner = JsFullTextQuery.booleanQuery(
-      queries.map(([occur, query]) => [occur, query.inner]),
+    this.inner = createNativeFullTextQuery(() =>
+      JsFullTextQuery.booleanQuery(
+        queries.map(([occur, query]) => [occur, query.inner]),
+      ),
     );
   }
 
   queryType(): FullTextQueryType {
     return FullTextQueryType.Boolean;
+  }
+}
+
+function createNativeFullTextQuery(
+  build: () => JsFullTextQuery,
+): JsFullTextQuery {
+  try {
+    return build();
+  } catch (error) {
+    throw materializeLanceError(error);
   }
 }

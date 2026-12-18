@@ -36,6 +36,29 @@ def _gemini_client():
     )
 
 
+def _validate_finite_numeric_vector(
+    values: object, *, expected_dim: int, index: int, cast_float32: bool
+) -> np.ndarray:
+    raw = np.asarray(values)
+    if raw.shape != (expected_dim,):
+        raise ValueError(
+            f"Gemini returned shape {raw.shape} at index {index}, "
+            f"expected ({expected_dim},)"
+        )
+    if not np.issubdtype(raw.dtype, np.number) or np.issubdtype(
+        raw.dtype, np.complexfloating
+    ):
+        raise ValueError(
+            f"Gemini returned non-numeric embedding values at index {index}"
+        )
+    vector = np.asarray(raw, dtype=np.float32) if cast_float32 else raw
+    if not np.isfinite(vector).all():
+        raise ValueError(
+            f"Gemini returned non-finite embedding values at index {index}"
+        )
+    return vector
+
+
 @register("gemini-text", safe_to_restore=True)
 class GeminiText(TextEmbeddingFunction):
     """
@@ -190,17 +213,17 @@ class GeminiText(TextEmbeddingFunction):
                 values = (
                     None if embedding is None else getattr(embedding, "values", None)
                 )
-                vector = None if values is None else np.array(values)
-                if vector is None or vector.size == 0:
+                row_index = valid_indices[i + offset]
+                if values is None or np.asarray(values).size == 0:
                     raise ValueError(
-                        "Gemini returned missing embedding values at index "
-                        f"{valid_indices[i + offset]}"
+                        f"Gemini returned missing embedding values at index {row_index}"
                     )
-                if vector.shape != (self.ndims(),):
-                    raise ValueError(
-                        f"Gemini returned shape {vector.shape} at index "
-                        f"{valid_indices[i + offset]}, expected ({self.ndims()},)"
-                    )
+                vector = _validate_finite_numeric_vector(
+                    values,
+                    expected_dim=self.ndims(),
+                    index=row_index,
+                    cast_float32=False,
+                )
                 chunk_vectors.append(vector)
             embeddings.extend(chunk_vectors)
 
@@ -322,13 +345,12 @@ class GeminiMultimodal(EmbeddingFunction):
                     raise ValueError(
                         f"Gemini returned missing embedding values at index {index}"
                     )
-                vector = np.asarray(embedding_values, dtype=np.float32)
-                if vector.shape != (self.dim,):
-                    raise ValueError(
-                        f"Gemini returned an embedding with shape {vector.shape}; "
-                        f"expected ({self.dim},)"
-                    )
-                results[index] = vector
+                results[index] = _validate_finite_numeric_vector(
+                    embedding_values,
+                    expected_dim=self.dim,
+                    index=index,
+                    cast_float32=True,
+                )
         return results
 
     def compute_query_embeddings(self, query: str | bytes) -> list[np.ndarray]:

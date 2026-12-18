@@ -2,15 +2,16 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 use arrow::compute::{
+    concat_batches, filter_record_batch,
     kernels::numeric::{div, sub},
     max, min,
 };
 use arrow_array::{
-    Array, Float32Array, Int32Array, RecordBatch,
+    Array, BooleanArray, Float32Array, Int32Array, RecordBatch,
     cast::{AsArray, downcast_array},
     types::{Float32Type, Int32Type, UInt64Type},
 };
-use arrow_schema::{DataType, Field, Schema, SortOptions};
+use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef, SortOptions};
 use lance::dataset::ROW_ID;
 use lance_index::{scalar::inverted::SCORE_COL, vector::DIST_COL};
 use std::collections::HashMap;
@@ -132,6 +133,152 @@ fn scores_by_key(
     values
 }
 
+/// The `query_index` field of results that hold the rows of several independent
+/// query vectors, if `results` has one.
+pub fn query_index_field(results: &RecordBatch) -> Option<FieldRef> {
+    query_index_field_of(&results.schema())
+}
+
+/// The `query_index` field of `schema`, if it has one.
+pub fn query_index_field_of(schema: &Schema) -> Option<FieldRef> {
+    schema
+        .field_with_name(QUERY_INDEX)
+        .ok()
+        .filter(|field| field.data_type() == &DataType::Int32)
+        .map(|field| Arc::new(field.clone()))
+}
+
+/// The `query_index` field when `vec_results` holds the rows of several query
+/// vectors, which a hybrid search fuses with the full-text results one query
+/// vector at a time. The full-text search never runs several queries, but when
+/// it returns no batches its schema is built from the vector search's and can
+/// carry `query_index`; the returned full-text results drop that column.
+pub fn batched_query_index(
+    num_query_vectors: usize,
+    vec_results: &RecordBatch,
+    mut fts_results: RecordBatch,
+) -> (Option<FieldRef>, RecordBatch) {
+    let field = (num_query_vectors > 1)
+        .then(|| query_index_field(vec_results))
+        .flatten();
+    if field.is_some()
+        && let Ok(index) = fts_results.schema().index_of(QUERY_INDEX)
+    {
+        fts_results.remove_column(index);
+    }
+    (field, fts_results)
+}
+
+/// Prepend `query_index` to `schema` when it lacks it. A vector search that returns
+/// no batches has its schema rebuilt from the other leg, which loses the column.
+pub fn with_query_index_field(schema: SchemaRef, query_index: Option<FieldRef>) -> SchemaRef {
+    match query_index {
+        Some(field) if schema.field_with_name(QUERY_INDEX).is_err() => {
+            let fields = std::iter::once(field)
+                .chain(schema.fields().iter().cloned())
+                .collect::<Vec<_>>();
+            Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+        }
+        _ => schema,
+    }
+}
+
+/// The rows of `results` that belong to `query_index`, without the `query_index`
+/// column.
+pub fn rows_of_query(results: &RecordBatch, query_index: i32) -> Result<RecordBatch> {
+    let indices = results
+        .column_by_name(QUERY_INDEX)
+        .and_then(|column| column.as_primitive_opt::<Int32Type>())
+        .ok_or_else(|| Error::Runtime {
+            message: format!("expected an Int32 {QUERY_INDEX} column"),
+        })?;
+    let mask = indices
+        .iter()
+        .map(|value| Some(value == Some(query_index)))
+        .collect::<BooleanArray>();
+    let mut rows = filter_record_batch(results, &mask)?;
+    rows.remove_column(rows.schema().index_of(QUERY_INDEX)?);
+    Ok(rows)
+}
+
+/// Prepend a `query_index` column, holding `query_index` in every row, to `results`.
+pub fn with_query_index(
+    results: RecordBatch,
+    field: &FieldRef,
+    query_index: i32,
+) -> Result<RecordBatch> {
+    let schema = results.schema();
+    let fields = std::iter::once(field.clone())
+        .chain(schema.fields().iter().cloned())
+        .collect::<Vec<_>>();
+    let columns =
+        std::iter::once(Arc::new(Int32Array::from(vec![query_index; results.num_rows()])) as _)
+            .chain(results.columns().iter().cloned())
+            .collect::<Vec<_>>();
+    let schema = Schema::new_with_metadata(fields, schema.metadata().clone());
+    Ok(RecordBatch::try_new(Arc::new(schema), columns)?)
+}
+
+/// Concatenate the per-query pages of a batched hybrid search.
+///
+/// Every page must have the same columns, with the same names, types and order.
+/// `output_schema()` runs the reranker once, on empty inputs, so a reranker that
+/// returns different columns for different query vectors (for example the
+/// vector leg's `_distance` for one and the full-text leg's `_score` for
+/// another) would return a schema it did not report; such pages are rejected.
+/// A column is nullable in the result if it is nullable on any page, since
+/// restoring original scores makes a column nullable only on the pages where a
+/// search missed a row.
+pub fn concat_query_pages(pages: &[RecordBatch]) -> Result<RecordBatch> {
+    let Some(first) = pages.first() else {
+        return Err(Error::Runtime {
+            message: "a batched hybrid search needs at least one query vector".to_string(),
+        });
+    };
+    let first_schema = first.schema();
+    let columns_of = |schema: &Schema| {
+        schema
+            .fields()
+            .iter()
+            .map(|field| format!("{}: {}", field.name(), field.data_type()))
+            .collect::<Vec<_>>()
+    };
+    let first_columns = columns_of(&first_schema);
+    for page in &pages[1..] {
+        let columns = columns_of(&page.schema());
+        if columns != first_columns {
+            return Err(Error::Runtime {
+                message: format!(
+                    "the reranker returned different columns for different query vectors \
+                     in a batched hybrid search: [{}] and [{}]",
+                    first_columns.join(", "),
+                    columns.join(", ")
+                ),
+            });
+        }
+    }
+    let fields = first_schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            let nullable = pages
+                .iter()
+                .any(|page| page.schema().field(i).is_nullable());
+            Arc::new(field.as_ref().clone().with_nullable(nullable))
+        })
+        .collect::<Vec<_>>();
+    let schema = Arc::new(Schema::new_with_metadata(
+        fields,
+        first_schema.metadata().clone(),
+    ));
+    let pages = pages
+        .iter()
+        .map(|page| RecordBatch::try_new(schema.clone(), page.columns().to_vec()))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(concat_batches(&schema, &pages)?)
+}
+
 /// Converts results's score column to a rank.
 ///
 /// Expects the `column` argument to be type Float32 and will panic if it's not
@@ -236,13 +383,28 @@ pub fn with_field_name_replaced(schema: &Schema, target: &str, replacement: &str
     Schema::new(fields)
 }
 
-/// Normalize the scores column to have values between 0 and 1.
+/// Normalize the scores column to have values between 0 and 1, using 0 for ties.
 ///
 /// Expects the `column` argument to be type Float32 and will panic if it's not
 pub fn normalize_scores(
     results: RecordBatch,
     column: &str,
     invert: Option<bool>,
+) -> Result<RecordBatch> {
+    normalize_scores_with_tie(results, column, invert, 0.0)
+}
+
+/// Normalize the scores column to have values between 0 and 1.
+///
+/// When all non-null scores are equal, replaces them with `tie_value`. Nulls remain
+/// null. Inversion, when requested, is applied after normalization.
+///
+/// Expects the `column` argument to be type Float32 and will panic if it's not
+pub fn normalize_scores_with_tie(
+    results: RecordBatch,
+    column: &str,
+    invert: Option<bool>,
+    tie_value: f32,
 ) -> Result<RecordBatch> {
     let scores = results.column_by_name(column).ok_or(Error::InvalidInput {
         message: format!(
@@ -268,14 +430,17 @@ pub fn normalize_scores(
     // Scale nearly equal scores by their magnitude to avoid amplifying rounding
     // errors. The denominator must cover the full span when scores cross zero.
     let span = max - min;
-    let denominator = if span < 10e-5 {
-        span.max(min.abs()).max(max.abs())
+    if max == min {
+        scores = scores
+            .iter()
+            .map(|score| score.map(|_| tie_value))
+            .collect();
     } else {
-        span
-    };
-
-    // A zero denominator means every non-null score is already zero.
-    if denominator != 0.0 {
+        let denominator = if span < 10e-5 {
+            span.max(min.abs()).max(max.abs())
+        } else {
+            span
+        };
         let tmp = div(
             &sub(&scores, &Float32Array::new_scalar(min))?,
             &Float32Array::new_scalar(denominator),
@@ -551,6 +716,104 @@ mod test {
                 "{input:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_normalize_scores_with_tie_value() {
+        for input in [
+            vec![Some(2.1)],
+            vec![Some(2.1), Some(2.1), Some(2.1)],
+            vec![Some(0.0), Some(0.0), Some(0.0)],
+            vec![Some(2.1), None, Some(2.1)],
+        ] {
+            let batch = RecordBatch::try_from_iter([(
+                "score",
+                Arc::new(Float32Array::from(input.clone())) as ArrayRef,
+            )])
+            .unwrap();
+            let result = normalize_scores_with_tie(batch, "score", None, 1.0).unwrap();
+            let scores: Float32Array = downcast_array(result.column(0));
+            let expected = input
+                .iter()
+                .map(|score| score.map(|_| 1.0))
+                .collect::<Vec<_>>();
+            assert_eq!(scores.iter().collect::<Vec<_>>(), expected, "{input:?}");
+        }
+
+        let batch = RecordBatch::try_from_iter([(
+            "score",
+            Arc::new(Float32Array::from(vec![2.1, 2.1])) as ArrayRef,
+        )])
+        .unwrap();
+        let result = normalize_scores_with_tie(batch, "score", None, 0.0).unwrap();
+        let scores: Float32Array = downcast_array(result.column(0));
+        assert_eq!(scores.values().as_ref(), &[0.0, 0.0]);
+    }
+
+    #[test]
+    fn concat_query_pages_rejects_pages_with_different_columns() {
+        // A custom reranker can return the vector leg for one query vector and
+        // the full-text leg for another.
+        let vector_page = RecordBatch::try_from_iter([
+            (QUERY_INDEX, Arc::new(Int32Array::from(vec![0])) as ArrayRef),
+            (DIST_COL, Arc::new(Float32Array::from(vec![0.25]))),
+        ])
+        .unwrap();
+        let fts_page = RecordBatch::try_from_iter([
+            (QUERY_INDEX, Arc::new(Int32Array::from(vec![1])) as ArrayRef),
+            (SCORE_COL, Arc::new(Float32Array::from(vec![0.75]))),
+        ])
+        .unwrap();
+        let err = concat_query_pages(&[vector_page, fts_page]).unwrap_err();
+        assert!(err.to_string().contains("different columns"), "{err}");
+    }
+
+    #[test]
+    fn concat_query_pages_rejects_a_column_with_two_types() {
+        let page = |scores: ArrayRef| {
+            RecordBatch::try_from_iter([
+                (QUERY_INDEX, Arc::new(Int32Array::from(vec![0])) as ArrayRef),
+                (SCORE_COL, scores),
+            ])
+            .unwrap()
+        };
+        let pages = [
+            page(Arc::new(Float32Array::from(vec![0.5]))),
+            page(Arc::new(StringArray::from(vec!["0.5"]))),
+        ];
+        assert!(concat_query_pages(&pages).is_err());
+    }
+
+    #[test]
+    fn concat_query_pages_merges_nullability() {
+        let page = |nullable: bool| {
+            let schema = Schema::new(vec![Field::new(DIST_COL, DataType::Float32, nullable)]);
+            RecordBatch::try_new(
+                Arc::new(schema),
+                vec![Arc::new(Float32Array::from(vec![0.5])) as ArrayRef],
+            )
+            .unwrap()
+        };
+        let combined = concat_query_pages(&[page(false), page(true)]).unwrap();
+        assert!(combined.schema().field(0).is_nullable());
+        assert_eq!(combined.num_rows(), 2);
+    }
+
+    #[test]
+    fn batched_query_index_drops_query_index_from_an_empty_fts_leg() {
+        let vec_results = vector_hits(vec![0, 1], vec![0.1, 0.2]);
+        // An FTS leg with no batches gets its schema from the vector leg.
+        let fts_schema = with_field_name_replaced(&vec_results.schema(), DIST_COL, SCORE_COL);
+        let fts_results = RecordBatch::new_empty(Arc::new(fts_schema));
+
+        let (field, fts) = batched_query_index(2, &vec_results, fts_results.clone());
+        assert_eq!(field.unwrap().name(), QUERY_INDEX);
+        assert!(fts.schema().field_with_name(QUERY_INDEX).is_err());
+
+        // A single query vector is fused as before.
+        let (field, fts) = batched_query_index(1, &vec_results, fts_results);
+        assert!(field.is_none());
+        assert!(fts.schema().field_with_name(QUERY_INDEX).is_ok());
     }
 
     #[test]

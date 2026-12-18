@@ -2119,6 +2119,22 @@ def test_take_offsets(some_permutation: Permutation):
     assert len(result) == 3
 
 
+def test_take_offsets_window_does_not_reuse_full_split_cache(
+    some_permutation: Permutation,
+):
+    offsets = [104, 102, 104, 103]
+    expected = some_permutation.take_offsets(offsets)
+
+    window = some_permutation.with_skip(100).with_take(5)
+    assert window.take_offsets([4, 2, 4, 3]) == expected
+    with pytest.raises(RuntimeError, match="Expected option to have value"):
+        window.take_offsets([5])
+    with pytest.raises(RuntimeError, match="Expected option to have value"):
+        window.take_offsets([2**64 - 1])
+
+    assert some_permutation.take_offsets(offsets) == expected
+
+
 def test_take_offsets_empty_identity_permutation(mem_db):
     tbl = mem_db.create_table(
         "test_table", pa.table({"id": range(10), "value": range(10)})

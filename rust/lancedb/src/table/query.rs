@@ -186,9 +186,17 @@ pub(crate) async fn hybrid_base_snapshot(
     fts: &AnyQuery,
     vector: &AnyQuery,
 ) -> Result<Option<Arc<dyn super::BaseTable>>> {
-    // QueryTable does not accept a revision. Leave requests eligible for
-    // namespace execution on their existing routing path.
-    if allows_namespace_query(table, fts) || allows_namespace_query(table, vector) {
+    // QueryTable does not accept a revision. Only leave hybrid queries on the
+    // namespace pushdown path when both legs are eligible; if either leg falls
+    // back locally (for example, a binary vector column), pin both legs to one
+    // local snapshot so they cannot read different versions.
+    if resolve_namespace_query_admission(table, fts)
+        .await?
+        .is_some()
+        && resolve_namespace_query_admission(table, vector)
+            .await?
+            .is_some()
+    {
         return Ok(None);
     }
     let snapshot = table.dataset.new_query_snapshot().await?;
@@ -287,14 +295,15 @@ pub(crate) fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
         return true;
     }
 
-    // The namespace QueryTable request cannot represent approx_mode, search_effort,
-    // query_parallelism, use_rte, order_by, scan_in_order, use_scalar_index or
-    // row addresses.
+    // The namespace QueryTable request cannot represent Substrait filters,
+    // approx_mode, search_effort, query_parallelism, use_rte, order_by,
+    // scan_in_order, use_scalar_index or row addresses.
     // RTE read routing lives only in `create_plan`, so a pushed-down query would
     // return stale base-only data.
     // Dropping order_by changes the top-K rows, and dropping scan_in_order loses
     // the guarantee of manifest order.
-    if subquery_filter::predicate(query.base().filter.as_ref()).is_some()
+    if matches!(base.filter, Some(QueryFilter::Substrait(_)))
+        || subquery_filter::predicate(query.base().filter.as_ref()).is_some()
         || query.requests_row_address()
         || query.base().disable_namespace_pushdown
         || query.base().reranker.is_some()
@@ -3604,6 +3613,24 @@ mod tests {
             .collect();
         assert_eq!(plain_expr_actual_names, plain_expr_expected_names);
 
+        // Substrait filters are unsupported by QueryTable and must fall back locally.
+        let substrait_plain = AnyQuery::Query(QueryRequest {
+            filter: Some(QueryFilter::Substrait(vec![1, 2, 3].into())),
+            limit: Some(2),
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&substrait_plain));
+
+        let substrait_vector = AnyQuery::VectorQuery(VectorQueryRequest {
+            base: QueryRequest {
+                filter: Some(QueryFilter::Substrait(vec![1, 2, 3].into())),
+                limit: Some(2),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&substrait_vector));
+
         // fast_search metric mismatch preserves Embedded error diagnostic (#5169)
         emb_tbl
             .create_index(
@@ -3636,15 +3663,25 @@ mod tests {
             ));
         let bin_schema = Arc::new(arrow_schema::Schema::new(vec![
             arrow_schema::Field::new("id", DataType::Int32, false),
+            arrow_schema::Field::new("text", DataType::Utf8, false),
             arrow_schema::Field::new("vector", bin_vectors.data_type().clone(), false),
         ]));
         let bin_batch = RecordBatch::try_new(
             bin_schema,
-            vec![Arc::new(Int32Array::from(vec![10, 20])), bin_vectors],
+            vec![
+                Arc::new(Int32Array::from(vec![10, 20])),
+                Arc::new(StringArray::from(vec!["hello world", "goodbye world"])),
+                bin_vectors,
+            ],
         )
         .unwrap();
-        embedded
+        let bin_emb = embedded
             .create_table("bin_vec", bin_batch)
+            .execute()
+            .await
+            .unwrap();
+        bin_emb
+            .create_index(&["text"], Index::FTS(Default::default()))
             .execute()
             .await
             .unwrap();
@@ -3661,6 +3698,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(collect_i32(&bin_rows), vec![10]);
+
+        // Hybrid search with explicit reranker on a binary vector column must
+        // keep both legs on the same local snapshot (zero QueryTable calls).
+        let bin_ns_client = Arc::new(CountingNamespaceClient::default());
+        let mut bin_native = bin_push.as_native().unwrap().clone();
+        bin_native.namespace_client = Some(bin_ns_client.clone());
+        bin_native
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+        let bin_counted =
+            crate::Table::from(Arc::new(bin_native) as Arc<dyn crate::table::BaseTable>);
+        let hybrid_bin_rows = bin_counted
+            .vector_search(&[0.0_f32, 0.0])
+            .unwrap()
+            .distance_type(DistanceType::Hamming)
+            .full_text_search(crate::index::scalar::FullTextSearchQuery::new(
+                "hello".to_string(),
+            ))
+            .rerank(Arc::new(crate::rerankers::rrf::RRFReranker::default()))
+            .limit(1)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_i32(&hybrid_bin_rows), vec![10]);
+        assert_eq!(bin_ns_client.query_table_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -7486,5 +7551,102 @@ mod tests {
         }
         assert_eq!(total_rows, 2);
         assert!(result.metadata().unwrap().next_page_token.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_with_explicit_reranker_pushes_down_both_legs() {
+        use crate::index::Index;
+        use crate::index::scalar::FullTextSearchQuery;
+        use crate::query::{ExecutableQuery, QueryBase};
+        use crate::rerankers::rrf::RRFReranker;
+        use arrow_array::{FixedSizeListArray, Int32Array, StringArray, types::Float32Type};
+        use arrow_schema::{DataType, Field, Schema};
+        use lance_namespace_impls::DirectoryNamespaceBuilder;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CountingDirectoryNamespace {
+            inner: Arc<dyn LanceNamespace>,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl LanceNamespace for CountingDirectoryNamespace {
+            fn namespace_id(&self) -> String {
+                self.inner.namespace_id()
+            }
+
+            async fn query_table(
+                &self,
+                request: NsQueryTableRequest,
+            ) -> lance::Result<bytes::Bytes> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.query_table(request).await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let db = crate::connect(uri).execute().await.unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["hello world", "goodbye world"])),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        vec![
+                            Some(vec![Some(1.0_f32), Some(0.0)]),
+                            Some(vec![Some(0.0_f32), Some(1.0)]),
+                        ],
+                        2,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        let tbl = db.create_table("items", batch).execute().await.unwrap();
+        tbl.create_index(&["text"], Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let dir_ns: Arc<dyn LanceNamespace> =
+            Arc::new(DirectoryNamespaceBuilder::new(uri).build().await.unwrap());
+        let counting_ns = Arc::new(CountingDirectoryNamespace {
+            inner: dir_ns,
+            calls: AtomicUsize::new(0),
+        });
+        let mut native = tbl.as_native().unwrap().clone();
+        native.namespace_client = Some(counting_ns.clone());
+        native
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+        let push_tbl = crate::Table::from(Arc::new(native) as Arc<dyn crate::table::BaseTable>);
+
+        let batches = push_tbl
+            .query()
+            .nearest_to(&[1.0_f32, 0.0])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new("hello".to_string()))
+            .rerank(Arc::new(RRFReranker::default()))
+            .limit(2)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(!batches.is_empty());
+        assert_eq!(counting_ns.calls.load(Ordering::SeqCst), 2);
     }
 }

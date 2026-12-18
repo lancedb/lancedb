@@ -7,6 +7,7 @@ import asyncio
 import inspect
 import json
 import logging
+import threading
 import deprecation
 import warnings
 from abc import ABC, abstractmethod
@@ -40,14 +41,19 @@ from urllib.parse import urlparse
 
 from lancedb.scannable import (
     Scannable,
+    _check_no_added_children,
+    _has_list_view,
     _checked_batches,
+    _check_reader_batch_types,
     _dataset_scanner_kwargs,
     _duckdb_relation_to_arrow,
     _hf_batches,
     _is_duckdb_relation,
     _register_optional_converters,
+    _resolve_null_types,
     _table_from_batches,
     _to_scannable_for_append,
+    _without_list_views,
     to_scannable,
 )
 
@@ -125,6 +131,7 @@ from .functions import (
     FunctionErrors,
     AsyncFunctionErrors,
     FunctionProvenance,
+    FunctionErrorClassification,
     FunctionRetryPolicy,
     FunctionApplication,
     RefreshColumnResult as RefreshColumnJobResult,
@@ -190,8 +197,35 @@ def _should_push_down_query_table(
     return namespace_client is not None and "QueryTable" in pushdown_operations
 
 
+def _table_has_rte_spec_sync(table: Optional[AsyncTable]) -> bool:
+    if table is None:
+        return False
+    inner = getattr(table, "_inner", None)
+    if inner is None:
+        return False
+    has_rte_spec_sync = getattr(inner, "_has_rte_spec_sync", None)
+    if not callable(has_rte_spec_sync):
+        return False
+    return bool(has_rte_spec_sync())
+
+
+async def _table_has_rte_spec(table: Optional[AsyncTable]) -> bool:
+    if table is None:
+        return False
+    inner = getattr(table, "_inner", None)
+    if inner is None:
+        return False
+    has_rte_spec = getattr(inner, "_has_rte_spec", None)
+    if not callable(has_rte_spec):
+        return False
+    return bool(await has_rte_spec())
+
+
 def _requires_local_namespace_execution(
-    query: Query, table: Optional[AsyncTable] = None
+    query: Query,
+    table: Optional[AsyncTable] = None,
+    *,
+    check_rte_spec: bool = True,
 ) -> bool:
     from lancedb.query import FullTextQuery, _unsupported_namespace_fts_feature
 
@@ -218,6 +252,9 @@ def _requires_local_namespace_execution(
             and table._inner._is_native()
         )
         or query.search_effort is not None
+        # The request has no partition-concurrency field; dropping an explicit
+        # setting would silently fall back to the server's scheduling.
+        or query.query_parallelism is not None
         or query.approx_mode is not None
         # The namespace QueryTable request has no order_by field. Pushing a
         # nonempty ordering down would drop it and return the wrong top-K rows.
@@ -236,14 +273,21 @@ def _requires_local_namespace_execution(
         # Namespace QueryTable cannot represent non-default wand_factor values.
         # wand_factor=1.0 is equivalent to None and remains eligible for pushdown.
         or _fts_forces_local
-        # A hybrid vector subquery carries this sentinel when its FTS sibling
-        # requires local execution, ensuring both legs use the same snapshot.
+        # A hybrid subquery carries this sentinel when its sibling leg requires
+        # Embedded execution, ensuring both legs use the same snapshot.
         or query._force_local_namespace
         # Namespace QueryTable requests have no local scanner memory bound fields.
         or query.io_buffer_size is not None
         or query.batch_readahead is not None
         or query.fragment_readahead is not None
         or query.batch_size_bytes is not None
+        # Namespace QueryTable has no use_rte field, so keep explicit use_rte
+        # values and RTE-enabled tables on Embedded execution.
+        or query.use_rte is not None
+        # DirectoryNamespace sends k=limit and skips offset candidates,
+        # truncating single- and multi-vector pages when offset > 0.
+        or (query.vector is not None and (query.offset or 0) > 0)
+        or (check_rte_spec and _table_has_rte_spec_sync(table))
     )
 
 
@@ -1635,6 +1679,13 @@ def _iterator_to_reader(
         partial_merge=partial_merge,
     )
     schema = first.schema
+    resolved_nulls = False
+    if target_schema is not None and not defer_nulls:
+        resolved = _resolve_null_types(schema, target_schema)
+        if not resolved.equals(schema):
+            first = first.read_all().cast(resolved).to_reader()
+            schema = resolved
+            resolved_nulls = True
     buffered_tables: Optional[deque[pa.Table]] = None
     provisional_columns: set[str] = set()
     if defer_nulls and _has_provisional_overwrite_null(schema, overwrite_schema):
@@ -1667,6 +1718,13 @@ def _iterator_to_reader(
 
     def _cast_batch_table(table: pa.Table) -> pa.Table:
         try:
+            if resolved_nulls or (
+                not table.schema.equals(schema)
+                and any(_has_list_view(field.type) for field in table.schema)
+            ):
+                _check_no_added_children(table.schema, schema)
+            if resolved_nulls or not table.schema.equals(schema):
+                table = _without_list_views(table)
             if overwrite_schema is not None and not table.schema.equals(
                 schema, check_metadata=True
             ):
@@ -1736,6 +1794,72 @@ def _typed_batches(batches: Iterator, schema: pa.Schema) -> Iterator:
         yield schema.empty_table()
 
 
+class _EmbeddingFunctionCache:
+    """
+    Keeps restored embedding functions alive for the lifetime of a table.
+
+    Writes and queries share it, so repeated calls reuse one instance (and one
+    loaded model) per vector column. Functions are restored lazily, one column
+    at a time, so precomputed vectors never trigger a restore. An entry is
+    restored again when its configuration changed, when it was blocked as an
+    UntrustedEmbeddingFunction, when a variable it references was updated, or
+    when the registry was reset.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._entries: dict[str, EmbeddingFunction] = {}
+
+    @staticmethod
+    def _is_fresh(
+        registry: EmbeddingFunctionRegistry,
+        func: EmbeddingFunction,
+        name: str,
+        args: dict,
+    ) -> bool:
+        return (
+            func._registry_name == name
+            and func._original_args == args
+            and not isinstance(func, UntrustedEmbeddingFunction)
+            and func._registry_generation == registry._reset_generation
+            and all(
+                registry._variable_versions.get(variable) is token
+                for variable, token in func._registry_variable_tokens.items()
+            )
+        )
+
+    def resolve(
+        self,
+        vector_column: str,
+        name: str,
+        args: dict,
+        current: Optional[EmbeddingFunction] = None,
+    ) -> EmbeddingFunction:
+        """Return the function for a column, restoring it if it is stale.
+
+        `current` is a function restored elsewhere (such as a pinned snapshot's
+        seed) that is adopted when this cache has nothing for the column.
+        """
+        registry = EmbeddingFunctionRegistry.get_instance()
+        with self._lock:
+            func = self._entries.get(vector_column)
+            if func is None:
+                func = current
+            if func is not None and self._is_fresh(registry, func, name, args):
+                self._entries[vector_column] = func
+                return func
+            func = registry._restore(name, args)
+            self._entries[vector_column] = func
+            return func
+
+    def retain(self, vector_columns: Iterable[str]) -> None:
+        """Drop functions for columns that no longer have an embedding config."""
+        keep = set(vector_columns)
+        with self._lock:
+            for column in [c for c in self._entries if c not in keep]:
+                del self._entries[column]
+
+
 async def _prepare_add_data(
     data: DATA,
     schema: pa.Schema,
@@ -1744,11 +1868,16 @@ async def _prepare_add_data(
     fill_value: Optional[float],
     *,
     inherit_embeddings_on_overwrite: bool = True,
+    embedding_cache: Optional[_EmbeddingFunctionCache] = None,
 ) -> Scannable:
     if on_bad_vectors is None:
         on_bad_vectors = "error"
     if fill_value is None:
         fill_value = 0.0
+
+    if isinstance(data, list) and not data:
+        # An empty list carries no types, so take them from the table.
+        data = schema.empty_table()
 
     # _sanitize_data is an old code path, but we will use it until the
     # new code path is ready.
@@ -1802,6 +1931,7 @@ async def _prepare_add_data(
                 on_bad_vectors=on_bad_vectors,
                 fill_value=fill_value,
                 allow_subschema=True,
+                embedding_cache=embedding_cache,
             )
         elif isinstance(data, pa.RecordBatchReader):
             data = _into_pyarrow_reader(data, schema)
@@ -1894,6 +2024,7 @@ def _sanitize_data(
     allow_subschema: bool = False,
     partial_merge: bool = False,
     overwrite_schema: Optional[pa.Schema] = None,
+    embedding_cache: Optional[_EmbeddingFunctionCache] = None,
 ) -> pa.RecordBatchReader:
     """
     Handle input data, applying all standard transformations.
@@ -1924,6 +2055,9 @@ def _sanitize_data(
         existing JSON, map, and blob fields as type hints for Python input.
     metadata : Optional[dict], default None
         The embedding metadata to add to the schema.
+    embedding_cache : Optional[_EmbeddingFunctionCache], default None
+        Table-scoped cache of restored embedding functions. When omitted, each
+        call restores its own instances.
     on_bad_vectors : Literal["error", "drop", "fill", "null"], default "error"
         How to handle vectors with incorrect sizes, NaNs, or null elements.
     fill_value : float, default 0.0
@@ -1955,6 +2089,7 @@ def _sanitize_data(
         inherited_embeddings if inherited_embeddings is not None else target_schema,
         metadata=metadata,
         infer_schema=overwrite_schema is not None,
+        embedding_cache=embedding_cache,
     )
 
     # This happens before the cast so we can fix vector columns with
@@ -2098,8 +2233,9 @@ def _cast_to_target_schema(
         reader.schema, target_schema if extension_schema is None else extension_schema
     )
     if reader.schema.equals(target_schema, check_metadata=True):
-        # Fast path when the schemas are already the same
-        return reader
+        # The advertised stream schema matches; verify the actual batch types
+        # before passing the reader through without a cast.
+        return _check_reader_batch_types(reader)
 
     fields = _align_field_types(list(iter(reader.schema)), list(iter(target_schema)))
     reordered_schema = pa.schema(fields, metadata=target_schema.metadata)
@@ -2907,6 +3043,7 @@ def _append_vector_columns(
     *,
     metadata: Optional[dict] = None,
     infer_schema: bool = False,
+    embedding_cache: Optional[_EmbeddingFunctionCache] = None,
 ) -> pa.RecordBatchReader:
     """
     Use the embedding function to automatically embed the source columns and add the
@@ -2934,10 +3071,15 @@ def _append_vector_columns(
     def embedding_function(vector_column: str) -> EmbeddingFunction:
         if vector_column not in functions:
             config = active_functions[vector_column]
-            registry = EmbeddingFunctionRegistry.get_instance()
-            functions[vector_column] = registry._restore(
-                config["name"], config["model"]
-            )
+            if embedding_cache is not None:
+                functions[vector_column] = embedding_cache.resolve(
+                    vector_column, config["name"], config["model"]
+                )
+            else:
+                registry = EmbeddingFunctionRegistry.get_instance()
+                functions[vector_column] = registry._restore(
+                    config["name"], config["model"]
+                )
         return functions[vector_column]
 
     fields = list(reader.schema)
@@ -3414,6 +3556,17 @@ class Table(ABC):
     _embedding_functions_cache: (
         tuple[bytes | None, Dict[str, EmbeddingFunctionConfig]] | None
     ) = None
+    _own_embedding_function_cache: Optional[_EmbeddingFunctionCache] = None
+
+    @property
+    def _embedding_function_cache(self) -> _EmbeddingFunctionCache:
+        """Restored embedding functions, shared by writes and queries."""
+        table = getattr(self, "_table", None)
+        if isinstance(table, AsyncTable):
+            return table._embedding_function_cache
+        if self._own_embedding_function_cache is None:
+            self._own_embedding_function_cache = _EmbeddingFunctionCache()
+        return self._own_embedding_function_cache
 
     def _get_embedding_functions(
         self, schema: Optional[pa.Schema] = None
@@ -3421,25 +3574,30 @@ class Table(ABC):
         metadata = (self.schema if schema is None else schema).metadata
         raw = (metadata or {}).get(b"embedding_functions")
         cached = self._embedding_functions_cache
-        registry = EmbeddingFunctionRegistry.get_instance()
+        function_cache = self._embedding_function_cache
         if cached is None or cached[0] != raw:
-            functions = registry.parse_functions(metadata)
+            functions = {
+                obj["vector_column"]: EmbeddingFunctionConfig(
+                    vector_column=obj["vector_column"],
+                    source_column=obj["source_column"],
+                    function=function_cache.resolve(
+                        obj["vector_column"], obj["name"], obj["model"]
+                    ),
+                )
+                for obj in _parse_embedding_function_metadata(metadata)
+            }
+            function_cache.retain(functions)
             cached = self._embedding_functions_cache = (raw, functions)
         else:
-            # The process can approve a blocked config later, so restore those
-            # again. Keep the others, since some load a model when created.
-            restored = {
-                column: config.model_copy(
-                    update={
-                        "function": registry._restore(
-                            config.function.function_name,
-                            config.function._original_args,
-                        )
-                    }
+            # Re-check each cached function, keeping fresh models loaded.
+            restored = {}
+            for column, config in cached[1].items():
+                func = config.function
+                fresh = function_cache.resolve(
+                    column, func._registry_name, func._original_args, func
                 )
-                for column, config in cached[1].items()
-                if isinstance(config.function, UntrustedEmbeddingFunction)
-            }
+                if fresh is not func:
+                    restored[column] = config.model_copy(update={"function": fresh})
             if restored:
                 functions = {**cached[1], **restored}
                 cached = self._embedding_functions_cache = (raw, functions)
@@ -4943,12 +5101,16 @@ class Table(ABC):
         """
 
     def add_bases(self, bases: Any) -> None:
-        """Register storage bases on the latest version of an Embedded table.
+        """Register storage bases on the latest version of the table.
 
         Accepts one base or a sequence of bases. A URI string registers a
         non-root base with no name. ``BasePath`` objects, equivalent dictionaries,
         and ``lance.DatasetBasePath`` objects can specify a name or dataset-root
         layout. Lance assigns IDs for bases supplied without an ID.
+
+        On LanceDB Enterprise tables, dataset-root bases and explicit non-zero
+        IDs are rejected; each cloud prefix must be covered by an authorized
+        storage integration.
 
         Examples
         --------
@@ -4959,9 +5121,11 @@ class Table(ABC):
         )
 
     def list_bases(self) -> list[BasePath]:
-        """List registered bases and their IDs in the current Embedded checkout.
+        """List registered bases and their IDs in the current table checkout.
 
-        The result reflects the current snapshot. Ordering is unspecified.
+        The result reflects the current snapshot. On LanceDB Enterprise tables,
+        only external bases are returned (internal branch/clone/placement bases
+        are omitted). Ordering is unspecified.
 
         ```python
         for base in table.list_bases():
@@ -5063,9 +5227,13 @@ class Table(ABC):
         """Open lazy, seekable :class:`~lancedb._blob.BlobFile` handles.
 
         LanceDB Embedded supports both legacy blob v1 and blob v2 columns.
-        Prefer this over :meth:`fetch_blobs` for large payloads. ``row_ids`` is
-        a ``list[int]``, an integer Arrow array or chunked array, or a query
-        ``pyarrow.Table`` carrying row identity via ``_rowid`` or a
+        Use handles for large files or partial reads on demand. For batches of
+        small or medium blobs, use :meth:`fetch_blobs` for whole values or
+        :meth:`fetch_blob_ranges` for known byte ranges. Both batch methods
+        materialize the requested bytes in memory.
+
+        Pass ``row_ids`` as a ``list[int]``, an integer Arrow array or chunked
+        array, or a query ``pyarrow.Table`` carrying row identity via ``_rowid`` or a
         ``_lance_row_id`` field on the blob descriptor. Null blob values return
         ``None``. LanceDB Enterprise requires server version 0.5.0 or newer.
         ``buffer_size`` controls sequential read-ahead in bytes (default 512 KiB).
@@ -5087,8 +5255,9 @@ class Table(ABC):
         responses, and plain lists are read from the table's current snapshot.
         Partial snapshot metadata is rejected. A snapshot-bound handle fails
         explicitly when the serving node cannot echo the query snapshot
-        identity; the 0.5.0 floor covers the basic remote Blob API but not that
-        echo. Row positions are not row IDs: call
+        identity and version. The 0.5.0 floor covers the basic Enterprise Blob
+        API. Snapshot verification requires support on every serving node.
+        Row positions are not row IDs: call
         ``table.take_offsets(offsets, with_row_id=True)`` first and pass the
         resulting ``_rowid`` values.
         """
@@ -5834,6 +6003,7 @@ class Table(ABC):
         gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
+        error_classification: Optional[FunctionErrorClassification] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
         max_failed_rows: Optional[int] = None,
@@ -5912,6 +6082,10 @@ class Table(ABC):
             Nonnegative total GPU budget for Function workers without changing
             the other resource limits. Unspecified resources inherit column defaults,
             then Function defaults, then deployment defaults. LanceDB Enterprise only.
+        error_classification: FunctionErrorClassification, optional
+            Replace the Function version's classification with these rules.
+            An empty classification selects platform-managed defaults.
+            Mutually exclusive with `retry_policy`. LanceDB Enterprise only.
         retry_policy: FunctionRetryPolicy, optional
             Override retries of failed user-code calls. Only use when repeating
             partial work is safe. Set max_attempts=1 to disable retries.
@@ -5984,6 +6158,7 @@ class Table(ABC):
         gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
+        error_classification: Optional[FunctionErrorClassification] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
         max_failed_rows: Optional[int] = None,
@@ -6061,6 +6236,10 @@ class Table(ABC):
             Nonnegative total GPU budget for Function workers without changing
             the other resource limits. Unspecified resources inherit column defaults,
             then Function defaults, then deployment defaults. LanceDB Enterprise only.
+        error_classification: FunctionErrorClassification, optional
+            Replace the Function version's classification with these rules.
+            An empty classification selects platform-managed defaults.
+            Mutually exclusive with `retry_policy`. LanceDB Enterprise only.
         retry_policy: FunctionRetryPolicy, optional
             Override retries of failed user-code calls. Only use when repeating
             partial work is safe. Set max_attempts=1 to disable retries.
@@ -8809,6 +8988,12 @@ class LanceTable(Table):
             and not _requires_local_namespace_execution(query, self._table)
         )
 
+    def _execute_python_query_pushdown(self, query: Query) -> pa.RecordBatchReader:
+        from lancedb.namespace import _execute_server_side_query
+
+        table_id = self._namespace_path + [self.name]
+        return _execute_server_side_query(self._namespace_client, table_id, query)
+
     def _execute_query(
         self,
         query: Query,
@@ -8817,10 +9002,7 @@ class LanceTable(Table):
         timeout: Optional[timedelta] = None,
     ) -> pa.RecordBatchReader:
         if self._uses_python_query_pushdown(query):
-            from lancedb.namespace import _execute_server_side_query
-
-            table_id = self._namespace_path + [self.name]
-            return _execute_server_side_query(self._namespace_client, table_id, query)
+            return self._execute_python_query_pushdown(query)
 
         async_iter = LOOP.run(
             self._table._execute_query(query, batch_size=batch_size, timeout=timeout)
@@ -8864,7 +9046,7 @@ class LanceTable(Table):
     ) -> pa.Table:
         # Keep the Python namespace pushdown path, including its branch rule.
         if self._uses_python_query_pushdown(query):
-            return self._execute_query(query, timeout=timeout).read_all()
+            return self._execute_python_query_pushdown(query).read_all()
 
         async_query = self._table._sync_query_to_async(query)
         async_query._blob_row_id_prepared = query._blob_row_id_prepared
@@ -9185,6 +9367,7 @@ class LanceTable(Table):
         gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
+        error_classification: Optional[FunctionErrorClassification] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
         max_failed_rows: Optional[int] = None,
@@ -9217,6 +9400,7 @@ class LanceTable(Table):
                 gpu_class=gpu_class,
                 total_gpu_count=total_gpu_count,
                 retry_policy=retry_policy,
+                error_classification=error_classification,
                 error_policy=error_policy,
                 max_failed_fraction=max_failed_fraction,
                 max_failed_rows=max_failed_rows,
@@ -9251,6 +9435,7 @@ class LanceTable(Table):
         gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
+        error_classification: Optional[FunctionErrorClassification] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
         max_failed_rows: Optional[int] = None,
@@ -9285,6 +9470,7 @@ class LanceTable(Table):
                     gpu_class=gpu_class,
                     total_gpu_count=total_gpu_count,
                     retry_policy=retry_policy,
+                    error_classification=error_classification,
                     error_policy=error_policy,
                     max_failed_fraction=max_failed_fraction,
                     max_failed_rows=max_failed_rows,
@@ -10314,6 +10500,9 @@ class AsyncTable:
         self._allow_external_blob_outside_bases = allow_external_blob_outside_bases
         self._storage_options = dict(storage_options) if storage_options else None
         self._session = session
+        # Restored embedding functions live as long as this table, so repeated
+        # writes (and queries through LanceTable) reuse their loaded models.
+        self._embedding_function_cache = _EmbeddingFunctionCache()
 
     def _ensure_mutable(self):
         if hasattr(self._inner, "_ensure_mutable"):
@@ -10825,8 +11014,9 @@ class AsyncTable:
                 self._namespace_client, self._pushdown_operations
             )
             and not self._route_pushdown_to_rust
+            and not await _table_has_rte_spec(self)
         ):
-            tbl = (await self._execute_query(Query())).read_all()
+            tbl = self._execute_python_query_pushdown(Query()).read_all()
             if blob_mode == "descriptions":
                 tbl = strip_auto_row_ids(tbl, row_addressable_blob_v2_paths(schema))
             return tbl
@@ -11383,7 +11573,12 @@ class AsyncTable:
         """
         schema = await self.schema()
         data = await _prepare_add_data(
-            data, schema, mode or "append", on_bad_vectors, fill_value
+            data,
+            schema,
+            mode or "append",
+            on_bad_vectors,
+            fill_value,
+            embedding_cache=self._embedding_function_cache,
         )
         progress, owns = _normalize_progress(progress)
         try:
@@ -11916,6 +12111,8 @@ class AsyncTable:
                 async_query = async_query.nprobes(query.nprobes)
             if query.search_effort is not None:
                 async_query = async_query.search_effort(query.search_effort)
+            if query.query_parallelism is not None:
+                async_query = async_query.query_parallelism(query.query_parallelism)
             if query.minimum_nprobes is not None and query.maximum_nprobes is not None:
                 async_query = async_query.minimum_nprobes(
                     query.minimum_nprobes
@@ -11928,7 +12125,7 @@ class AsyncTable:
                 async_query = async_query.refine_factor(query.refine_factor)
             if query.vector_column:
                 async_query = async_query.column(query.vector_column)
-            if query.ef:
+            if query.ef is not None:
                 async_query = async_query.ef(query.ef)
             if query.approx_mode:
                 async_query = async_query.approx_mode(query.approx_mode)
@@ -11963,6 +12160,12 @@ class AsyncTable:
                 async_query._inner.ordered_results(False)
         return async_query
 
+    def _execute_python_query_pushdown(self, query: Query) -> pa.RecordBatchReader:
+        from lancedb.namespace import _execute_server_side_query
+
+        table_id = self._namespace_path + [self.name]
+        return _execute_server_side_query(self._namespace_client, table_id, query)
+
     async def _execute_query(
         self,
         query: Query,
@@ -11975,12 +12178,12 @@ class AsyncTable:
                 self._namespace_client, self._pushdown_operations
             )
             and not self._route_pushdown_to_rust
-            and not _requires_local_namespace_execution(query, self)
+            and not _requires_local_namespace_execution(
+                query, self, check_rte_spec=False
+            )
+            and not await _table_has_rte_spec(self)
         ):
-            from lancedb.namespace import _execute_server_side_query
-
-            table_id = self._namespace_path + [self.name]
-            return _execute_server_side_query(self._namespace_client, table_id, query)
+            return self._execute_python_query_pushdown(query)
 
         # The sync table calls into this method, so we need to map the
         # query to the async version of the query and run that here. This is only
@@ -12004,9 +12207,12 @@ class AsyncTable:
                 self._namespace_client, self._pushdown_operations
             )
             and not self._route_pushdown_to_rust
-            and not _requires_local_namespace_execution(query, self)
+            and not _requires_local_namespace_execution(
+                query, self, check_rte_spec=False
+            )
+            and not await _table_has_rte_spec(self)
         ):
-            return (await self._execute_query(query, timeout=timeout)).read_all()
+            return self._execute_python_query_pushdown(query).read_all()
 
         async_query = self._sync_query_to_async(query)
         async_query._blob_row_id_prepared = query._blob_row_id_prepared
@@ -12055,6 +12261,7 @@ class AsyncTable:
             fill_value=fill_value,
             allow_subschema=True,
             partial_merge=True,
+            embedding_cache=self._embedding_function_cache,
         )
         if isinstance(data, pa.Table):
             data = pa.RecordBatchReader.from_batches(data.schema, data.to_batches())
@@ -12434,7 +12641,7 @@ class AsyncTable:
         if isinstance(transforms, Mapping) and not is_columnar_mapping(transforms):
             return await self._inner.add_columns(list(transforms.items()))
         return await self._inner.add_columns_from_reader(
-            _into_pyarrow_reader(transforms)
+            _check_reader_batch_types(_into_pyarrow_reader(transforms))
         )
 
     async def refresh_column(
@@ -12453,6 +12660,7 @@ class AsyncTable:
         gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
+        error_classification: Optional[FunctionErrorClassification] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
         max_failed_rows: Optional[int] = None,
@@ -12531,6 +12739,10 @@ class AsyncTable:
             Nonnegative total GPU budget for Function workers without changing
             the other resource limits. Unspecified resources inherit column defaults,
             then Function defaults, then deployment defaults. LanceDB Enterprise only.
+        error_classification: FunctionErrorClassification, optional
+            Replace the Function version's classification with these rules.
+            An empty classification selects platform-managed defaults.
+            Mutually exclusive with `retry_policy`. LanceDB Enterprise only.
         retry_policy: FunctionRetryPolicy, optional
             Override retries of failed user-code calls. Only use when repeating
             partial work is safe. Set max_attempts=1 to disable retries.
@@ -12606,6 +12818,11 @@ class AsyncTable:
             retry_policy=None
             if retry_policy is None
             else FunctionRetryPolicy.model_validate(retry_policy).model_dump_json(),
+            error_classification=None
+            if error_classification is None
+            else FunctionErrorClassification.model_validate(
+                error_classification
+            ).model_dump_json(exclude_none=True),
             error_policy=error_policy,
             max_failed_fraction=max_failed_fraction,
             max_failed_rows=max_failed_rows,
@@ -12845,6 +13062,7 @@ class AsyncTable:
         gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
+        error_classification: Optional[FunctionErrorClassification] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
         max_failed_rows: Optional[int] = None,
@@ -12922,6 +13140,10 @@ class AsyncTable:
             Nonnegative total GPU budget for Function workers without changing
             the other resource limits. Unspecified resources inherit column defaults,
             then Function defaults, then deployment defaults. LanceDB Enterprise only.
+        error_classification: FunctionErrorClassification, optional
+            Replace the Function version's classification with these rules.
+            An empty classification selects platform-managed defaults.
+            Mutually exclusive with `retry_policy`. LanceDB Enterprise only.
         retry_policy: FunctionRetryPolicy, optional
             Override retries of failed user-code calls. Only use when repeating
             partial work is safe. Set max_attempts=1 to disable retries.
@@ -13014,6 +13236,11 @@ class AsyncTable:
                 retry_policy=None
                 if retry_policy is None
                 else FunctionRetryPolicy.model_validate(retry_policy).model_dump_json(),
+                error_classification=None
+                if error_classification is None
+                else FunctionErrorClassification.model_validate(
+                    error_classification
+                ).model_dump_json(exclude_none=True),
                 error_policy=error_policy,
                 max_failed_fraction=max_failed_fraction,
                 max_failed_rows=max_failed_rows,

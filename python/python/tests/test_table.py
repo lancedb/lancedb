@@ -902,6 +902,242 @@ def test_create_table_from_iterator_that_queries_table(mem_db: DBConnection):
     assert target.count_rows() == 10
 
 
+def test_iterator_with_all_null_first_batch_uses_table_types(mem_db: DBConnection):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("note", pa.string()),
+            pa.field("tags", pa.list_(pa.string())),
+            pa.field("meta", pa.struct([pa.field("a", pa.string())])),
+        ]
+    )
+
+    def batches(start):
+        # Every value in the first batch is null or empty, so it is inferred as
+        # null types. The table schema decides the types instead.
+        yield [{"id": start, "note": None, "tags": [], "meta": {"a": None}}]
+        yield [{"id": start + 1, "note": "hi", "tags": ["x"], "meta": {"a": "b"}}]
+
+    expected = [
+        {"id": 2, "note": None, "tags": [], "meta": {"a": None}},
+        {"id": 3, "note": "hi", "tags": ["x"], "meta": {"a": "b"}},
+    ]
+
+    table = mem_db.create_table("added", schema=schema)
+    table.add(batches(2))
+    assert table.to_arrow().to_pylist() == expected
+
+    table = mem_db.create_table("created", batches(2), schema=schema)
+    assert table.to_arrow().to_pylist() == expected
+
+    table = mem_db.create_table("merged", schema=schema)
+    table.merge_insert("id").when_not_matched_insert_all().execute(batches(2))
+    assert table.to_arrow().sort_by("id").to_pylist() == expected
+
+
+def test_iterator_null_struct_child_rejects_later_children(mem_db: DBConnection):
+    meta = pa.struct([pa.field("a", pa.string()), pa.field("b", pa.int64())])
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("note", pa.string()),
+            pa.field("meta", meta),
+        ]
+    )
+    second = {"id": 2, "note": "n", "meta": {"a": "x", "b": 2}}
+    # Only the first batch decides the stream schema. A child that appears in a
+    # later batch would be cast away, so the write fails instead.
+    cases = [
+        {"id": 1, "note": "n", "meta": {"a": None}},
+        # The null column is outside the struct that gains a child.
+        {"id": 1, "note": None, "meta": {"a": "x"}},
+    ]
+    for i, row in enumerate(cases):
+        table = mem_db.create_table(f"added_{i}", schema=schema)
+        with pytest.raises((ValueError, RuntimeError), match="not in the first batch"):
+            table.add(iter([[row], [second]]))
+        assert table.count_rows() == 0
+
+        with pytest.raises((ValueError, RuntimeError), match="not in the first batch"):
+            mem_db.create_table(f"created_{i}", iter([[row], [second]]), schema=schema)
+
+
+@pytest.mark.parametrize("operation", ["add", "create"])
+def test_iterator_rejects_child_growth_under_another_list_kind(
+    mem_db: DBConnection, operation
+):
+    a = pa.struct([("a", pa.string())])
+    ab = pa.struct([("a", pa.string()), ("b", pa.int64())])
+    schema = pa.schema([("note", pa.string()), ("items", pa.list_(a))])
+    first = pa.record_batch(
+        {"note": [None], "items": pa.array([[{"a": "seed"}]], type=pa.list_(a))}
+    )
+    second = pa.record_batch(
+        {
+            "note": ["hi"],
+            "items": pa.array([[{"a": "x", "b": 2}]], type=pa.large_list(ab)),
+        }
+    )
+    with pytest.raises((ValueError, RuntimeError), match="not in the first batch"):
+        if operation == "add":
+            table = mem_db.create_table("t", schema=schema)
+            table.add(iter([first, second]))
+        else:
+            mem_db.create_table("t", iter([first, second]), schema=schema)
+    if operation == "add":
+        assert table.count_rows() == 0
+
+
+@pytest.mark.parametrize("operation", ["add", "create"])
+def test_iterator_rejects_child_growth_in_a_map_key(mem_db: DBConnection, operation):
+    a = pa.struct([("a", pa.string())])
+    ab = pa.struct([("a", pa.string()), ("b", pa.int64())])
+    schema = pa.schema([("note", pa.string()), ("items", pa.map_(a, pa.int64()))])
+    first = pa.record_batch(
+        {
+            "note": [None],
+            "items": pa.array([[({"a": "seed"}, 1)]], type=pa.map_(a, pa.int64())),
+        }
+    )
+    second = pa.record_batch(
+        {
+            "note": ["hi"],
+            "items": pa.array(
+                [[({"a": "x", "b": 2}, 2)]], type=pa.map_(ab, pa.int64())
+            ),
+        }
+    )
+    with pytest.raises((ValueError, RuntimeError), match="not in the first batch"):
+        if operation == "add":
+            table = mem_db.create_table("t", schema=schema)
+            table.add(iter([first, second]))
+        else:
+            mem_db.create_table("t", iter([first, second]), schema=schema)
+    if operation == "add":
+        assert table.count_rows() == 0
+
+
+@pytest.mark.parametrize("operation", ["add", "create"])
+def test_iterator_rejects_duplicate_struct_children(mem_db: DBConnection, operation):
+    point = pa.struct([("x", pa.int64())])
+    schema = pa.schema([("note", pa.string()), ("point", point)])
+    first = pa.record_batch(
+        {"note": [None], "point": pa.StructArray.from_arrays([[0]], names=["x"])}
+    )
+    # The cast to the stream schema would keep only the first x.
+    second = pa.record_batch(
+        {
+            "note": ["n"],
+            "point": pa.StructArray.from_arrays([[1], [2]], names=["x", "x"]),
+        }
+    )
+    with pytest.raises((ValueError, RuntimeError), match="more than once"):
+        if operation == "add":
+            table = mem_db.create_table("t", schema=schema)
+            table.add(iter([first, second]))
+        else:
+            mem_db.create_table("t", iter([first, second]), schema=schema)
+    if operation == "add":
+        assert table.count_rows() == 0
+
+
+@pytest.mark.parametrize("operation", ["add", "create"])
+@pytest.mark.parametrize("view", [pa.list_view, pa.large_list_view])
+def test_iterator_keeps_list_view_values(mem_db: DBConnection, operation, view):
+    schema = pa.schema([("note", pa.string()), ("items", pa.list_(pa.int64()))])
+    first = pa.record_batch(
+        {"note": [None], "items": pa.array([[1]], type=pa.list_(pa.int64()))}
+    )
+    second = pa.record_batch(
+        {"note": ["hi"], "items": pa.array([[2, 3]], type=view(pa.int64()))}
+    )
+    if operation == "add":
+        table = mem_db.create_table("t", schema=schema)
+        table.add(iter([first, second]))
+    else:
+        table = mem_db.create_table("t", iter([first, second]), schema=schema)
+    assert table.to_arrow()["items"].to_pylist() == [[1], [2, 3]]
+
+
+@pytest.mark.parametrize("operation", ["add", "create", "merge"])
+@pytest.mark.parametrize("view", [pa.list_view, pa.large_list_view])
+def test_iterator_keeps_list_view_values_without_null_inference(
+    mem_db, operation, view
+):
+    schema = pa.schema([("id", pa.int64()), ("items", pa.list_(pa.int64()))])
+    first = pa.record_batch({"id": [1], "items": [[1]]})
+    second = pa.record_batch(
+        {"id": [2, 3], "items": pa.array([[2, 3], [4]], type=view(pa.int64()))}
+    )
+    if operation == "create":
+        table = mem_db.create_table("t", iter([first, second]), schema=schema)
+    else:
+        table = mem_db.create_table("t", schema=schema)
+        if operation == "add":
+            table.add(iter([first, second]))
+        else:
+            table.merge_insert("id").when_not_matched_insert_all().execute(
+                iter([first, second])
+            )
+    assert table.to_arrow().sort_by("id")["items"].to_pylist() == [[1], [2, 3], [4]]
+
+
+@pytest.mark.parametrize("view", [pa.list_view, pa.large_list_view])
+@pytest.mark.parametrize("operation", ["add", "create", "merge"])
+def test_list_view_batch_rejects_later_struct_child(mem_db, view, operation):
+    a = pa.struct([("a", pa.int64())])
+    ab = pa.struct([("a", pa.int64()), ("b", pa.int64())])
+    schema = pa.schema(
+        [("id", pa.int64()), ("items", pa.list_(pa.int64())), ("point", ab)]
+    )
+    first = pa.record_batch(
+        {"id": [1], "items": [[0]], "point": pa.array([{"a": 10}], type=a)}
+    )
+    second = pa.record_batch(
+        {
+            "id": [2, 3],
+            "items": pa.array([[1], [2]], type=view(pa.int64())),
+            "point": pa.array([{"a": 20, "b": 200}, {"a": 30, "b": 300}], type=ab),
+        }
+    )
+    with pytest.raises((ValueError, RuntimeError), match="not in the first batch"):
+        if operation == "create":
+            mem_db.create_table("t", iter([first, second]), schema=schema)
+        else:
+            table = mem_db.create_table("t", schema=schema)
+            if operation == "add":
+                table.add(iter([first, second]))
+            else:
+                table.merge_insert("id").when_not_matched_insert_all().execute(
+                    iter([first, second])
+                )
+    if operation != "create":
+        assert mem_db.open_table("t").count_rows() == 0
+
+
+@pytest.mark.parametrize("batches", [1, 2])
+def test_merge_insert_null_struct_child_keeps_omitted_children(
+    mem_db: DBConnection, batches
+):
+    meta = pa.struct([pa.field("a", pa.string()), pa.field("b", pa.int64())])
+    schema = pa.schema([pa.field("id", pa.int64()), pa.field("meta", meta)])
+    table = mem_db.create_table(
+        "t",
+        pa.Table.from_pylist(
+            [{"id": i, "meta": {"a": "old", "b": 42}} for i in range(2)],
+            schema=schema,
+        ),
+    )
+    rows = [{"id": i, "meta": {"a": None}} for i in range(2)]
+    source = iter([rows]) if batches == 1 else iter([rows[:1], rows[1:]])
+
+    table.merge_insert("id").when_matched_update_all().execute(source)
+
+    assert table.to_arrow().sort_by("id").to_pylist() == [
+        {"id": i, "meta": {"a": None, "b": 42}} for i in range(2)
+    ]
+
+
 def test_add_releases_arrow_buffers_without_gc(mem_db: DBConnection):
     """Regression test for https://github.com/lancedb/lancedb/issues/2512."""
     schema = pa.schema([pa.field("x", pa.int64())])
@@ -6127,6 +6363,37 @@ def test_append_checks_serialized_arrow_extension_parameters(mem_db):
     assert table.count_rows() == 0
 
 
+@pytest.mark.parametrize("operation", ["add", "create", "merge"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_reader_rejects_mismatched_batch_types(mem_db, operation, nested):
+    expected = pa.list_(pa.int64()) if nested else pa.int64()
+    actual = pa.list_(pa.float64()) if nested else pa.float64()
+    schema = pa.schema([("id", pa.int64()), ("value", expected)])
+    first = pa.RecordBatch.from_arrays(
+        [pa.array([1]), pa.array([[10]] if nested else [10], type=expected)],
+        schema=schema,
+    )
+    second = pa.record_batch(
+        {
+            "id": [2],
+            "value": pa.array([[1.5]] if nested else [1.5], type=actual),
+        }
+    )
+    reader = pa.RecordBatchReader.from_batches(schema, [first, second])
+
+    with pytest.raises((ValueError, RuntimeError), match="different field types"):
+        if operation == "create":
+            mem_db.create_table("t", reader, schema=schema)
+        else:
+            table = mem_db.create_table("t", schema=schema)
+            if operation == "add":
+                table.add(reader)
+            else:
+                table.merge_insert("id").when_not_matched_insert_all().execute(reader)
+    if operation != "create":
+        assert mem_db.open_table("t").count_rows() == 0
+
+
 def test_append_rejects_reordered_extension_fields_in_reader(mem_db):
     schema = pa.schema(
         [
@@ -9009,6 +9276,14 @@ async def test_sync_optimize_in_async(mem_db: DBConnection):
     assert opt_stats.prune is not None
 
 
+def test_optimize_stats_classes_are_importable():
+    from lancedb._lancedb import CompactionStats, OptimizeStats, RemovalStats
+
+    assert all(
+        isinstance(cls, type) for cls in (CompactionStats, RemovalStats, OptimizeStats)
+    )
+
+
 @pytest.mark.asyncio
 async def test_optimize(mem_db_async: AsyncConnection):
     table = await mem_db_async.create_table(
@@ -9497,6 +9772,31 @@ def test_create_table_empty_list_with_schema(mem_db: DBConnection):
     assert table.schema == schema
 
 
+def test_add_empty_list_uses_table_schema(mem_db: DBConnection):
+    schema = pa.schema(
+        [pa.field("vector", pa.list_(pa.float32(), 2)), pa.field("id", pa.int64())]
+    )
+    table = mem_db.create_table("test_add_empty_list", schema=schema)
+    table.add([{"vector": [1.0, 2.0], "id": 1}])
+
+    table.add([])
+    assert table.count_rows() == 1
+
+    table.add([], mode="overwrite")
+    assert table.count_rows() == 0
+    assert table.schema == schema
+
+
+@pytest.mark.asyncio
+async def test_add_empty_list_async(mem_db_async: AsyncConnection):
+    schema = pa.schema([pa.field("id", pa.int64())])
+    table = await mem_db_async.create_table("test_add_empty_list", schema=schema)
+    await table.add([{"id": 1}])
+
+    await table.add([])
+    assert await table.count_rows() == 1
+
+
 def test_create_table_empty_list_no_schema_error(mem_db: DBConnection):
     """Test that creating table with empty list and no schema raises error"""
     with pytest.raises(
@@ -9929,6 +10229,19 @@ def test_add_columns_reader_error_is_atomic(mem_db):
         table.add_columns(reader)
     assert table.version == version
     assert table.to_arrow().equals(before)
+
+
+def test_add_columns_reader_mismatched_type_is_atomic(mem_db):
+    table = mem_db.create_table("t", [{"id": 0}])
+    reader = pa.RecordBatchReader.from_batches(
+        pa.schema([("score", pa.int64())]),
+        [pa.record_batch({"score": [1.5]})],
+    )
+    version = table.version
+    with pytest.raises((ValueError, RuntimeError), match="different field types"):
+        table.add_columns(reader)
+    assert table.version == version
+    assert table.to_arrow().to_pylist() == [{"id": 0}]
 
 
 def test_add_columns_reader_collision_is_atomic(mem_db):

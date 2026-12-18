@@ -1656,6 +1656,7 @@ describe("remote connection", () => {
           includeQuarantined: true,
           functionVersion: "2",
           maxFailedFraction: 1,
+          errorClassification: {},
         });
         expect(job.id).toBe("refresh-1");
         expect(await job.wait()).toEqual({
@@ -1679,7 +1680,12 @@ describe("remote connection", () => {
           version: "3",
           recompute: "failed",
         });
-        await table.upgradeColumn("embedding", { version: "4" });
+        await table.upgradeColumn("embedding", {
+          version: "4",
+          errorClassification: {
+            retryable: [{ messageContains: "temporarily unavailable" }],
+          },
+        });
         await table.upgradeColumn("embedding", {
           version: "5",
           recompute: "none",
@@ -1734,7 +1740,8 @@ describe("remote connection", () => {
         JSON.parse(`{
         "column":"embedding", "retry_errors":true, "retry_job_id":"first",
         "retry_error_type":"ValueError", "include_quarantined":true,
-        "function_version":"2", "recompute":"failed", "max_failed_fraction":1
+        "function_version":"2", "recompute":"failed", "max_failed_fraction":1,
+        "error_classification":{"retryable":[],"non_retryable":[]}
       }`),
       ],
       ["/v1/jobs/wait", { ["job_id"]: "refresh-1", ["timeout_seconds"]: 20 }],
@@ -1751,7 +1758,21 @@ describe("remote connection", () => {
         probe,
         [
           "/v1/table/docs/backfill_column",
-          { column: "embedding", ["function_version"]: version, recompute },
+          {
+            column: "embedding",
+            ["function_version"]: version,
+            recompute,
+            ...(version === "4"
+              ? {
+                  ["error_classification"]: {
+                    retryable: [
+                      { ["message_contains"]: "temporarily unavailable" },
+                    ],
+                    ["non_retryable"]: [],
+                  },
+                }
+              : {}),
+          },
         ],
       ]),
       probe,
@@ -2103,7 +2124,7 @@ describe("remote connection", () => {
     ]);
   });
 
-  it("forwards structured Function refresh options and Node retry policy", async () => {
+  it("forwards structured Function refresh options and Node retry modes", async () => {
     const bodies: unknown[] = [];
     await withMockDatabase(
       (req, res) => {
@@ -2154,6 +2175,30 @@ describe("remote connection", () => {
           retryPolicy: { transient: true },
         });
         expect(job.id).toBe("j-structured");
+        const classification = {
+          nonRetryable: [{ exceptionType: "builtins.ValueError" }],
+        };
+        await table.refreshColumnAsync("embedding", {
+          errorClassification: classification,
+        });
+        await expect(
+          table.refreshColumnAsync("embedding", {
+            errorClassification: classification,
+            retryPolicy: { transient: true },
+          }),
+        ).rejects.toThrow(
+          "error_classification and retry_policy cannot be used together",
+        );
+        for (const invalid of [
+          [],
+          { retryable: [["builtins.RuntimeError", "temp"]] },
+        ]) {
+          await expect(
+            table.refreshColumnAsync("embedding", {
+              errorClassification: invalid as unknown as typeof classification,
+            }),
+          ).rejects.toThrow("invalid error_classification");
+        }
       },
     );
     expect(bodies).toEqual([
@@ -2183,6 +2228,13 @@ describe("remote connection", () => {
           ["error_codes"]: [],
           transient: true,
           ["honor_retry_after"]: true,
+        },
+      },
+      {
+        column: "embedding",
+        ["error_classification"]: {
+          retryable: [],
+          ["non_retryable"]: [{ ["exception_type"]: "builtins.ValueError" }],
         },
       },
     ]);

@@ -188,6 +188,7 @@ impl StorageOptionsProvider for LayeredStorageOptionsProvider {
 pub struct TableNamesBuilder {
     parent: Arc<dyn Database>,
     request: TableNamesRequest,
+    prefix: Option<String>,
 }
 
 impl TableNamesBuilder {
@@ -195,6 +196,7 @@ impl TableNamesBuilder {
         Self {
             parent,
             request: TableNamesRequest::default(),
+            prefix: None,
         }
     }
 
@@ -205,6 +207,32 @@ impl TableNamesBuilder {
     /// the last table name from the previous page.
     pub fn start_after(mut self, start_after: impl Into<String>) -> Self {
         self.request.start_after = Some(start_after.into());
+        self
+    }
+
+    /// If present, only return table names that start with the supplied prefix.
+    ///
+    /// An empty prefix matches all tables. Can be combined with
+    /// [`Self::start_after`] and [`Self::limit`] to paginate within matching
+    /// table names.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use lancedb::{Connection, Result};
+    /// # async fn list_prod_tables(conn: &Connection) -> Result<Vec<String>> {
+    /// let page = conn
+    ///     .table_names()
+    ///     .prefix("prod_")
+    ///     .start_after("prod_events")
+    ///     .limit(10)
+    ///     .execute()
+    ///     .await?;
+    /// # Ok(page)
+    /// # }
+    /// ```
+    pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = Some(prefix.into());
         self
     }
 
@@ -223,9 +251,11 @@ impl TableNamesBuilder {
     }
 
     /// Execute the table names operation
-    #[allow(deprecated)]
     pub async fn execute(self) -> Result<Vec<String>> {
-        self.parent.clone().table_names(self.request).await
+        self.parent
+            .clone()
+            .table_names_with_prefix(self.request, self.prefix.as_deref())
+            .await
     }
 }
 
@@ -977,6 +1007,22 @@ impl Connection {
     ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
         self.internal
             .create_function_async_with_result_stability(request, namespace_path, result_stability)
+            .await
+    }
+
+    /// Build and register a Function with optional version settings.
+    /// See [`Self::create_function_async`] for job and namespace semantics.
+    pub async fn create_function_async_with_options(
+        &self,
+        request: crate::function::FunctionRegistrationRequest,
+        namespace_path: &[String],
+        options: crate::function::FunctionRegistrationOptions,
+    ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
+        if let Some(classification) = &options.error_classification {
+            classification.validate_options(request.retry_policy.is_some())?;
+        }
+        self.internal
+            .create_function_async_with_options(request, namespace_path, options)
             .await
     }
 
@@ -3256,6 +3302,108 @@ mod tests {
         let tables = db.table_names().limit(7).execute().await.unwrap();
 
         assert_eq!(tables, names[..7]);
+    }
+
+    #[tokio::test]
+    async fn test_table_names_prefix() {
+        let tc = new_test_connection().await.unwrap();
+        let db = tc.connection;
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
+        for name in [
+            "alpha",
+            "prod",
+            "prod_events",
+            "prod_metrics",
+            "prod_users",
+            "staging_events",
+            "zeta",
+        ] {
+            db.create_empty_table(name, schema.clone())
+                .execute()
+                .await
+                .unwrap();
+        }
+
+        // Exact-match table name ("prod") is included alongside "prod_*" tables.
+        assert_eq!(
+            db.table_names().prefix("prod").execute().await.unwrap(),
+            vec!["prod", "prod_events", "prod_metrics", "prod_users"]
+        );
+        assert_eq!(
+            db.table_names().prefix("prod_").execute().await.unwrap(),
+            vec!["prod_events", "prod_metrics", "prod_users"]
+        );
+        // Empty prefix returns all tables.
+        assert_eq!(
+            db.table_names().prefix("").execute().await.unwrap(),
+            vec![
+                "alpha",
+                "prod",
+                "prod_events",
+                "prod_metrics",
+                "prod_users",
+                "staging_events",
+                "zeta",
+            ]
+        );
+        // Pagination with prefix + start_after + limit.
+        assert_eq!(
+            db.table_names()
+                .prefix("prod_")
+                .limit(2)
+                .execute()
+                .await
+                .unwrap(),
+            vec!["prod_events", "prod_metrics"]
+        );
+        assert_eq!(
+            db.table_names()
+                .prefix("prod_")
+                .start_after("prod_events")
+                .limit(2)
+                .execute()
+                .await
+                .unwrap(),
+            vec!["prod_metrics", "prod_users"]
+        );
+        // start_after lexicographically before prefix still returns matching prefix rows.
+        assert_eq!(
+            db.table_names()
+                .prefix("prod_")
+                .start_after("alpha")
+                .limit(1)
+                .execute()
+                .await
+                .unwrap(),
+            vec!["prod_events"]
+        );
+        // start_after strictly past prefix range returns empty.
+        assert!(
+            db.table_names()
+                .prefix("prod_")
+                .start_after("staging_events")
+                .execute()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.table_names()
+                .prefix("missing_")
+                .execute()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.table_names()
+                .prefix("prod_")
+                .limit(0)
+                .execute()
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

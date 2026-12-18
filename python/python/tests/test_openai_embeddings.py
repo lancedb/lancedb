@@ -8,7 +8,7 @@ import pytest
 
 from lancedb.embeddings import get_registry
 from lancedb.embeddings.openai import OpenAIEmbeddings
-from lancedb.embeddings.utils import MissingApiKeyError
+from lancedb.embeddings.utils import MissingApiKeyError, MissingEmbeddingConfigError
 
 
 @pytest.fixture
@@ -58,6 +58,39 @@ def test_openai_empty_admin_key_still_creates_client(
             model._openai_client
     else:
         assert model._openai_client is not None
+
+
+@pytest.mark.parametrize(
+    ("missing_setting", "message"),
+    [
+        ("AZURE_OPENAI_API_KEY", "credentials"),
+        ("OPENAI_API_VERSION", "api_version"),
+        ("AZURE_OPENAI_ENDPOINT", "azure_endpoint"),
+    ],
+)
+def test_azure_openai_missing_config_does_not_retry(
+    monkeypatch: pytest.MonkeyPatch, missing_setting: str, message: str
+) -> None:
+    pytest.importorskip("openai")
+    monkeypatch.delenv("AZURE_OPENAI_AD_TOKEN", raising=False)
+    for setting, value in {
+        "AZURE_OPENAI_API_KEY": "test-key",
+        "OPENAI_API_VERSION": "2024-10-21",
+        "AZURE_OPENAI_ENDPOINT": "https://example.invalid",
+    }.items():
+        if setting == missing_setting:
+            monkeypatch.delenv(setting, raising=False)
+        else:
+            monkeypatch.setenv(setting, value)
+    model = get_registry().get("openai").create(use_azure=True, max_retries=1)
+
+    with (
+        patch("time.sleep") as sleep,
+        pytest.raises(MissingEmbeddingConfigError, match=message),
+    ):
+        model.compute_source_embeddings_with_retry(["hello"])
+
+    sleep.assert_not_called()
 
 
 @pytest.mark.parametrize("dim", [0, -1, True, False])

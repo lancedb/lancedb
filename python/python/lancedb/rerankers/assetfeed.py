@@ -145,8 +145,8 @@ class AssetFeedReranker(Reranker):
 
         validate_document_indices(indices, len(result_set))
         result_set = result_set.take(indices)
-        result_set = result_set.append_column(
-            "_relevance_score", pa.array(scores, type=pa.float32())
+        result_set = self._set_relevance_scores(
+            result_set, pa.array(scores, type=pa.float32())
         )
         return self._sort_by_relevance_score(result_set)
 

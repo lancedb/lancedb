@@ -238,6 +238,9 @@ pub struct RefreshColumnOptions {
     /// Override the Function's default user-code retry policy. Enterprise only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_policy: Option<crate::function::FunctionRetryPolicy>,
+    /// Replace the registered Function's error classification for this refresh.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_classification: Option<crate::function::FunctionErrorClassification>,
     /// Action after user-code failure or retry exhaustion. Enterprise only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_policy: Option<crate::function::FunctionErrorPolicy>,
@@ -402,6 +405,15 @@ impl RefreshColumnOptions {
         self
     }
 
+    /// Use platform-managed retries with these rules for this refresh.
+    pub fn error_classification(
+        mut self,
+        classification: crate::function::FunctionErrorClassification,
+    ) -> Self {
+        self.error_classification = Some(classification);
+        self
+    }
+
     /// Select fail or skip after the retry policy is exhausted.
     pub fn error_policy(mut self, policy: crate::function::FunctionErrorPolicy) -> Self {
         self.error_policy = Some(policy);
@@ -480,6 +492,7 @@ impl RefreshColumnOptions {
             ("recompute", self.recompute.is_some()),
             ("where", self.where_clause.is_some()),
             ("retry_policy", self.retry_policy.is_some()),
+            ("error_classification", self.error_classification.is_some()),
             ("error_policy", self.error_policy.is_some()),
             ("max_failed_fraction", self.max_failed_fraction.is_some()),
             ("max_failed_rows", self.max_failed_rows.is_some()),
@@ -544,6 +557,9 @@ impl RefreshColumnOptions {
         }
         if let Some(policy) = &self.retry_policy {
             policy.validate()?;
+        }
+        if let Some(classification) = &self.error_classification {
+            classification.validate_options(self.retry_policy.is_some())?;
         }
         if self
             .max_failed_fraction
