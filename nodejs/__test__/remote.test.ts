@@ -287,8 +287,10 @@ describe("remote connection", () => {
           configure?.(hybridFromVector);
           // biome-ignore lint/style/useNamingConvention: server wire format
           const rowId = { with_row_id: true };
-          const hybridFts = { ...fts, ...rowId };
-          const hybridVector = { ...vector, ...rowId };
+          // With the default RRF reranker each hybrid side asks for at
+          // least 50 rows before fusion, whatever the limit.
+          const hybridFts = { ...fts, ...rowId, k: 50 };
+          const hybridVector = { ...vector, ...rowId, k: 50 };
           await verifyQuery(hybridFromVector, hybridFts, hybridVector);
 
           await verifyQuery(

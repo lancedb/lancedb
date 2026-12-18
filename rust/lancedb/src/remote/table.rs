@@ -8304,12 +8304,12 @@ mod tests {
                 actual,
                 [
                     json!({
-                        "k": 3, "prefilter": true, "vector": [], "version": null,
+                        "k": 50, "prefilter": true, "vector": [], "version": null,
                         "fast_search": enabled, "with_row_id": true,
                         "full_text_query": {"columns": [], "query": "puppy"},
                     }),
                     json!({
-                        "k": 3, "prefilter": true, "vector": [1.0, 2.0], "version": null,
+                        "k": 50, "prefilter": true, "vector": [1.0, 2.0], "version": null,
                         "fast_search": enabled, "with_row_id": true, "bypass_vector_index": true,
                         "lower_bound": null, "upper_bound": null, "ef": null, "refine_factor": null,
                     }),
@@ -10124,6 +10124,84 @@ mod tests {
             "hybrid with score auto-projection disabled failed: {:?}",
             result.err()
         );
+    }
+
+    /// With RRF, the default or an explicit `RRFReranker`, each side asks for
+    /// at least 50 rows, so a small limit does not change the fused ranking
+    /// (#4758). A custom reranker keeps `k = limit + offset`.
+    #[tokio::test]
+    async fn test_remote_hybrid_default_rrf_sends_rank_window_per_side() {
+        #[derive(Debug)]
+        struct Custom;
+
+        #[async_trait::async_trait]
+        impl crate::rerankers::Reranker for Custom {
+            async fn rerank_hybrid(
+                &self,
+                query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                crate::rerankers::rrf::RRFReranker::default()
+                    .rerank_hybrid(query, vector_results, fts_results)
+                    .await
+            }
+        }
+
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = bodies.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            let body = request_body_json(&request);
+            let is_fts = body.get("full_text_query").is_some_and(|v| !v.is_null());
+            recorded.lock().unwrap().push(body);
+            let batch = leg(
+                if is_fts { "_score" } else { "_distance" },
+                vec!["a", "b"],
+                true,
+            );
+            http::Response::builder()
+                .status(200)
+                .body(write_ipc_file(&batch))
+                .unwrap()
+        });
+
+        let rrf = || -> Arc<dyn crate::rerankers::Reranker> {
+            Arc::new(crate::rerankers::rrf::RRFReranker::default())
+        };
+        let custom = || -> Arc<dyn crate::rerankers::Reranker> { Arc::new(Custom) };
+        for (reranker, limit, offset, k) in [
+            (None, 1, 0, 50),
+            (None, 2, 1, 50),
+            (None, 60, 0, 60),
+            (None, 0, 0, 0),
+            (Some(rrf()), 1, 0, 50),
+            (Some(rrf()), 2, 1, 50),
+            (Some(custom()), 1, 0, 1),
+            (Some(custom()), 2, 1, 3),
+        ] {
+            bodies.lock().unwrap().clear();
+            let label = format!("{reranker:?}");
+            let mut query = hybrid(&table).limit(limit).offset(offset);
+            if let Some(reranker) = reranker {
+                query = query.rerank(reranker);
+            }
+            query
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let recorded = bodies.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            for body in recorded.iter() {
+                assert_eq!(
+                    body["k"],
+                    serde_json::json!(k),
+                    "reranker={label} limit({limit}).offset({offset}): {body}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -23670,8 +23748,8 @@ mod tests {
         });
 
         // Positive limit + positive offset: both legs must clear offset and ask for
-        // k = limit + offset, while the client slices [offset..offset+limit] and
-        // preserves snapshot metadata.
+        // the default RRF window, k = max(limit + offset, 50), while the client
+        // slices [offset..offset+limit] and preserves snapshot metadata.
         let paged = hybrid(&table)
             .limit(2)
             .offset(1)
@@ -23687,8 +23765,8 @@ mod tests {
             for body in recorded.iter() {
                 assert_eq!(
                     body["k"],
-                    serde_json::json!(3),
-                    "expected k=limit+offset: {body}"
+                    serde_json::json!(50),
+                    "expected k=max(limit+offset, 50): {body}"
                 );
                 assert!(
                     body.get("offset").is_none_or(serde_json::Value::is_null),
@@ -23765,8 +23843,9 @@ mod tests {
         let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
         let table = wal_refusing_table(bodies.clone());
 
-        // RTE fallback with positive limit + offset: retry legs expand k = limit + offset
-        // with offset cleared, and the client returns the sliced row with surrogate stripped.
+        // RTE fallback with positive limit + offset: retry legs expand to the default
+        // RRF window, k = max(limit + offset, 50), with offset cleared, and the
+        // client returns the sliced row with surrogate stripped.
         let results = hybrid(&table)
             .select(Select::columns(&["text"]))
             .limit(1)
@@ -23787,8 +23866,8 @@ mod tests {
             for body in asked_pk {
                 assert_eq!(
                     body["k"],
-                    serde_json::json!(2),
-                    "expected k=limit+offset: {body}"
+                    serde_json::json!(50),
+                    "expected k=max(limit+offset, 50): {body}"
                 );
                 assert!(
                     body.get("offset").is_none_or(serde_json::Value::is_null),
