@@ -75,9 +75,7 @@ class Reranker(ABC):
         """
         if len(results) > 0:
             return results
-        return results.append_column(
-            "_relevance_score", pa.array([], type=pa.float32())
-        )
+        return self._set_relevance_scores(results, pa.array([], type=pa.float32()))
 
     def rerank_fts(
         self,
