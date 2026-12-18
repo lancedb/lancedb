@@ -9677,6 +9677,31 @@ def test_create_table_empty_list_with_schema(mem_db: DBConnection):
     assert table.schema == schema
 
 
+def test_add_empty_list_uses_table_schema(mem_db: DBConnection):
+    schema = pa.schema(
+        [pa.field("vector", pa.list_(pa.float32(), 2)), pa.field("id", pa.int64())]
+    )
+    table = mem_db.create_table("test_add_empty_list", schema=schema)
+    table.add([{"vector": [1.0, 2.0], "id": 1}])
+
+    table.add([])
+    assert table.count_rows() == 1
+
+    table.add([], mode="overwrite")
+    assert table.count_rows() == 0
+    assert table.schema == schema
+
+
+@pytest.mark.asyncio
+async def test_add_empty_list_async(mem_db_async: AsyncConnection):
+    schema = pa.schema([pa.field("id", pa.int64())])
+    table = await mem_db_async.create_table("test_add_empty_list", schema=schema)
+    await table.add([{"id": 1}])
+
+    await table.add([])
+    assert await table.count_rows() == 1
+
+
 def test_create_table_empty_list_no_schema_error(mem_db: DBConnection):
     """Test that creating table with empty list and no schema raises error"""
     with pytest.raises(

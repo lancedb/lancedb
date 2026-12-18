@@ -1764,6 +1764,10 @@ async def _prepare_add_data(
     if fill_value is None:
         fill_value = 0.0
 
+    if isinstance(data, list) and not data:
+        # An empty list carries no types, so take them from the table.
+        data = schema.empty_table()
+
     # _sanitize_data is an old code path, but we will use it until the
     # new code path is ready.
     if mode == "overwrite":
