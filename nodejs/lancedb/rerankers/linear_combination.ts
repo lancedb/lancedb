@@ -67,30 +67,21 @@ export class LinearCombinationReranker {
     returnScore?: LinearCombinationReturnScore,
   ): Promise<LinearCombinationReranker>;
   public static async create(
-    weightOrOptions: number | LinearCombinationRerankerOptions = {},
+    weightOrOptions?: number | LinearCombinationRerankerOptions,
     fill?: number,
     returnScore?: LinearCombinationReturnScore,
   ): Promise<LinearCombinationReranker> {
-    let weight: number | undefined;
-    let resolvedFill: number | undefined;
-    let resolvedReturnScore: LinearCombinationReturnScore | undefined;
-
-    if (typeof weightOrOptions === "number") {
-      weight = weightOrOptions;
-      resolvedFill = fill;
-      resolvedReturnScore = returnScore;
-    } else if (weightOrOptions !== undefined) {
-      weight = weightOrOptions.weight;
-      resolvedFill = weightOrOptions.fill;
-      resolvedReturnScore = weightOrOptions.returnScore;
-    }
+    const options =
+      typeof weightOrOptions === "number" || weightOrOptions === undefined
+        ? { weight: weightOrOptions, fill, returnScore }
+        : weightOrOptions;
 
     try {
       return new LinearCombinationReranker(
         await NativeLinearCombinationReranker.tryNew(
-          weight,
-          resolvedFill,
-          resolvedReturnScore,
+          options.weight,
+          options.fill,
+          options.returnScore,
         ),
       );
     } catch (error) {

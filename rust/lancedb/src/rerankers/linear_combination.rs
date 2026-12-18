@@ -61,6 +61,34 @@ impl std::fmt::Display for ReturnScore {
 /// (`1 - fill` after inversion). Rows missing from the FTS leg receive
 /// `1 - fill` as their FTS score. Rows with an explicit null `_distance` or
 /// `_score` receive a null `_relevance_score` and sort after scored rows.
+///
+/// # Example
+///
+/// Run a hybrid query against a table with a vector column and a full-text index:
+///
+/// ```rust
+/// use std::sync::Arc;
+///
+/// use arrow_array::RecordBatch;
+/// use futures::TryStreamExt;
+/// use lance_index::scalar::FullTextSearchQuery;
+/// use lancedb::query::{ExecutableQuery, QueryBase};
+/// use lancedb::rerankers::linear_combination::{LinearCombinationReranker, ReturnScore};
+///
+/// async fn rerank(table: &lancedb::Table, vector: &[f32]) -> lancedb::Result<Vec<RecordBatch>> {
+///     let reranker = LinearCombinationReranker::try_new(0.7, 1.0, ReturnScore::All)?;
+///     table
+///         .query()
+///         .nearest_to(vector)?
+///         .full_text_search(FullTextSearchQuery::new("puppy".into()))
+///         .rerank(Arc::new(reranker))
+///         .limit(10)
+///         .execute()
+///         .await?
+///         .try_collect()
+///         .await
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct LinearCombinationReranker {
     weight: f32,

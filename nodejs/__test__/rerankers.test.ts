@@ -674,6 +674,29 @@ describe("LinearCombinationReranker", function () {
     expect(ftsScores[2]).toBeCloseTo(0.8, 5);
     expect(ftsScores[3]).toBeNull();
 
+    const defaultWeight = await LinearCombinationReranker.create(
+      undefined,
+      0.4,
+      "all",
+    );
+    const withDefaultWeight = await defaultWeight.rerankHybrid(
+      "query",
+      vec,
+      fts,
+    );
+    expect(withDefaultWeight.getChild("_distance")).not.toBeNull();
+    expect(withDefaultWeight.getChild("_score")).not.toBeNull();
+    expect(Array.from(withDefaultWeight.getChild("_rowid") ?? [])).toEqual([
+      1n,
+      4n,
+      2n,
+      3n,
+    ]);
+    expect(withDefaultWeight.getChild("_relevance_score")?.get(1)).toBeCloseTo(
+      0.66,
+      5,
+    );
+
     const hybridQuery = table
       .query()
       .nearestTo([0.1, 0.1])
