@@ -6809,6 +6809,7 @@ class AsyncQueryBase(object):
         self._blob_paths: tuple[str, ...] = ()
         # Set by the sync table path, which has already prepared blob row ids.
         self._blob_row_id_prepared = False
+        self._blob_query_snapshot_bound = False
         self._page_size: Optional[int] = None
         self._page_token: Optional[str] = None
         self._max_results: Optional[int] = None
@@ -7476,6 +7477,24 @@ class AsyncQueryBase(object):
             )
         return blob_sources
 
+    async def _with_blob_query_snapshot(self, blob_mode: BlobMode) -> Self:
+        if (
+            blob_mode != "bytes"
+            or self._blob_query_snapshot_bound
+            or self._table is None
+            or not self._table._inner._is_native()
+            or not _supports_blob_fetch(self._table, self._table._pushdown_operations)
+        ):
+            return self
+
+        # Keep the schema, result rows, and deferred blob reads on one snapshot.
+        query = copy(self)
+        query._table = copy(self._table)
+        query._table._inner = await self._table._inner._query_snapshot()
+        query._inner = self._inner._on_query_snapshot(query._table._inner)
+        query._blob_query_snapshot_bound = True
+        return query
+
     async def _prepare_blob_execution(
         self,
         blob_mode: BlobMode,
@@ -7486,18 +7505,8 @@ class AsyncQueryBase(object):
         # Lazy needs no mapping, and skipping it saves remote tables a request.
         if blob_mode == "lazy" or self._table is None:
             return self, {}, schema, has_blob_columns
-        query = self
-        if (
-            blob_mode == "bytes"
-            and self._table._inner._is_native()
-            and _supports_blob_fetch(self._table, self._table._pushdown_operations)
-        ):
-            # Rows are scanned now, but their blobs are fetched as batches are read.
-            # Bind both to the same read snapshot without changing this reusable query.
-            query = copy(self)
-            query._table = copy(self._table)
-            query._table._inner = await self._table._inner._query_snapshot()
-            query._inner = self._inner._on_query_snapshot(query._table._inner)
+        query = await self._with_blob_query_snapshot(blob_mode)
+        if query is not self:
             # Any precomputed schema belonged to the caller's live handle.
             schema = None
             has_blob_columns = None
@@ -7755,41 +7764,42 @@ class AsyncQueryBase(object):
                 flatten=flatten, timeout=timeout, blob_mode=blob_mode, **kwargs
             )
 
-        table_schema = await self._table.schema() if self._table is not None else None
+        query = await self._with_blob_query_snapshot(blob_mode)
+        table_schema = await query._table.schema() if query._table is not None else None
         has_blob_columns = table_schema is None or schema_has_blob_field(table_schema)
         if (
             has_blob_columns
-            and hasattr(self._inner, "output_schema")
-            and schema_has_blob_field(await self.output_schema())
+            and hasattr(query._inner, "output_schema")
+            and schema_has_blob_field(await query.output_schema())
         ):
             if (flatten is None or blob_mode != "lazy") and timeout is None:
-                df = await self._plain_scan_to_pandas(
+                df = await query._plain_scan_to_pandas(
                     blob_mode, flatten=flatten, _schema=table_schema, **kwargs
                 )
                 if df is not None:
                     return df
-            if self._needs_lance_scanner():
+            if query._needs_lance_scanner():
                 raise _unsupported_blob_pandas_error(
                     "this query shape cannot use Lance native pandas conversion"
                 )
 
         arrow_mode: BlobMode = "descriptions" if blob_mode == "lazy" else blob_mode
         validated_blob_sources: Optional[dict[str, str]] = None
-        if self._uses_builtin_to_arrow():
-            tbl, validated_blob_sources = await self._to_arrow_with_blob_sources(
+        if query._uses_builtin_to_arrow():
+            tbl, validated_blob_sources = await query._to_arrow_with_blob_sources(
                 timeout=timeout,
                 blob_mode=arrow_mode,
                 schema=table_schema,
                 has_blob_columns=has_blob_columns,
             )
-        elif not has_blob_columns and not _accepts_blob_mode(self.to_arrow):
+        elif not has_blob_columns and not _accepts_blob_mode(query.to_arrow):
             # Older subclasses may not accept blob_mode. Omit it when the table
             # has no blob columns, then still validate the actual result schema.
-            tbl = await self.to_arrow(timeout=timeout)
+            tbl = await query.to_arrow(timeout=timeout)
             if arrow_mode == "bytes":
                 reject_unmatched_blob_outputs(tbl.schema, {})
         else:
-            tbl = await self.to_arrow(timeout=timeout, blob_mode=arrow_mode)
+            tbl = await query.to_arrow(timeout=timeout, blob_mode=arrow_mode)
         if blob_mode == "lazy" and schema_has_blob_field(tbl.schema):
             if (
                 validated_blob_sources is not None
@@ -7799,7 +7809,7 @@ class AsyncQueryBase(object):
                 has_v2_source = bool(validated_blob_sources)
             else:
                 has_v2_source = bool(
-                    await self._validated_blob_sources(
+                    await query._validated_blob_sources(
                         "descriptions",
                         schema=table_schema if has_blob_columns else None,
                     )
