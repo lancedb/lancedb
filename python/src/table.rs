@@ -2208,6 +2208,14 @@ impl Table {
         })
     }
 
+    /// Preserve the original live-read context while pinning an Embedded query.
+    pub fn _query_snapshot(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            Ok(Self::new(inner.query_snapshot().await.infer_error()?))
+        })
+    }
+
     /// Return an independent handle pinned to the currently selected snapshot.
     pub fn _checkout_current(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();
