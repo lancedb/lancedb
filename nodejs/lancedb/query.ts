@@ -44,7 +44,11 @@ import {
   QueryResult,
   normalizeTrackTotalHits,
 } from "./query_result";
-import { RRFReranker, Reranker } from "./rerankers";
+import {
+  LinearCombinationReranker,
+  RRFReranker,
+  type Reranker,
+} from "./rerankers";
 
 async function* iterateRecordBatches(
   promisedInner: Promise<NativeBatchIterator>,
@@ -2062,9 +2066,11 @@ function nativeRerankerCallbacks(
           return fromRecordBatchToBuffer(await rerankFts(args.query, results));
         }
       : undefined,
-    // The built-in RRF reranker passes `_distance` and `_score` through, so the
-    // hybrid query reports their original values. Other rerankers keep their output.
-    reranker instanceof RRFReranker,
+    // Built-in fusion rerankers pass `_distance` and `_score` through when
+    // kept, so the hybrid query reports their original values. Other rerankers
+    // keep their output.
+    reranker instanceof RRFReranker ||
+      reranker instanceof LinearCombinationReranker,
     // Only the built-in RRF reranker itself, not a subclass, gets the default
     // hybrid candidate window. Other rerankers score every candidate they are
     // given, so they keep `limit + offset` per side.
