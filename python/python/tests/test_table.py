@@ -6363,6 +6363,37 @@ def test_append_checks_serialized_arrow_extension_parameters(mem_db):
     assert table.count_rows() == 0
 
 
+@pytest.mark.parametrize("operation", ["add", "create", "merge"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_reader_rejects_mismatched_batch_types(mem_db, operation, nested):
+    expected = pa.list_(pa.int64()) if nested else pa.int64()
+    actual = pa.list_(pa.float64()) if nested else pa.float64()
+    schema = pa.schema([("id", pa.int64()), ("value", expected)])
+    first = pa.RecordBatch.from_arrays(
+        [pa.array([1]), pa.array([[10]] if nested else [10], type=expected)],
+        schema=schema,
+    )
+    second = pa.record_batch(
+        {
+            "id": [2],
+            "value": pa.array([[1.5]] if nested else [1.5], type=actual),
+        }
+    )
+    reader = pa.RecordBatchReader.from_batches(schema, [first, second])
+
+    with pytest.raises((ValueError, RuntimeError), match="different field types"):
+        if operation == "create":
+            mem_db.create_table("t", reader, schema=schema)
+        else:
+            table = mem_db.create_table("t", schema=schema)
+            if operation == "add":
+                table.add(reader)
+            else:
+                table.merge_insert("id").when_not_matched_insert_all().execute(reader)
+    if operation != "create":
+        assert mem_db.open_table("t").count_rows() == 0
+
+
 def test_append_rejects_reordered_extension_fields_in_reader(mem_db):
     schema = pa.schema(
         [
@@ -10190,6 +10221,19 @@ def test_add_columns_reader_error_is_atomic(mem_db):
         table.add_columns(reader)
     assert table.version == version
     assert table.to_arrow().equals(before)
+
+
+def test_add_columns_reader_mismatched_type_is_atomic(mem_db):
+    table = mem_db.create_table("t", [{"id": 0}])
+    reader = pa.RecordBatchReader.from_batches(
+        pa.schema([("score", pa.int64())]),
+        [pa.record_batch({"score": [1.5]})],
+    )
+    version = table.version
+    with pytest.raises((ValueError, RuntimeError), match="different field types"):
+        table.add_columns(reader)
+    assert table.version == version
+    assert table.to_arrow().to_pylist() == [{"id": 0}]
 
 
 def test_add_columns_reader_collision_is_atomic(mem_db):
