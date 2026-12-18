@@ -677,8 +677,9 @@ function checkFixedSizeBinaryWidths(
     }
   } else if (DataType.isMap(type)) {
     const [key, item] = type.children[0].type.children;
-    const entries =
-      value instanceof Map ? Array.from(value) : Object.entries(value);
+    const entries = utilTypes.isMap(value)
+      ? Array.from(value)
+      : Object.entries(value);
     for (const [k, v] of entries) {
       checkFixedSizeBinaryWidths(k, key.type, column, row);
       checkFixedSizeBinaryWidths(v, item.type, column, row);
@@ -773,8 +774,9 @@ function checkListAndBoolValues(
   } else if (DataType.isMap(type)) {
     if (typeof value !== "object") return;
     const [key, item] = type.children[0].type.children;
-    const entries =
-      value instanceof Map ? Array.from(value) : Object.entries(value);
+    const entries = utilTypes.isMap(value)
+      ? Array.from(value)
+      : Object.entries(value);
     for (const [k, v] of entries) {
       checkListAndBoolValues(k, key.type, column, row);
       checkListAndBoolValues(v, item.type, column, row);
@@ -1313,10 +1315,10 @@ function isObject(value: unknown): value is Record<string, unknown> {
     typeof value === "object" &&
     value !== null &&
     !Array.isArray(value) &&
-    !(value instanceof RegExp) &&
-    !(value instanceof Date) &&
-    !(value instanceof Set) &&
-    !(value instanceof Map) &&
+    !utilTypes.isRegExp(value) &&
+    !utilTypes.isDate(value) &&
+    !utilTypes.isSet(value) &&
+    !utilTypes.isMap(value) &&
     !(value instanceof Buffer) &&
     !ArrayBuffer.isView(value)
   );
@@ -1556,7 +1558,7 @@ function makeDateVector(values: unknown[], type: Date_): Vector {
       continue;
     }
     let millis: number | bigint;
-    if (value instanceof Date) {
+    if (utilTypes.isDate(value)) {
       millis = value.getTime();
       if (Number.isNaN(millis)) {
         throw new Error("Cannot store an Invalid Date in a date column");
@@ -1644,7 +1646,7 @@ function makeSignedTimestampVector(
       validity.push(false);
       continue;
     }
-    if (value instanceof Date) {
+    if (utilTypes.isDate(value)) {
       const time = value.getTime();
       if (Number.isNaN(time)) {
         // Arrow 15 would store 1970-01-01; newer versions throw a BigInt
@@ -1823,14 +1825,16 @@ function numberConverter(
     const [key, item] = type.children[0].type.children;
     const convertKey = numberConverter(key.type);
     const convertItem = numberConverter(item.type);
-    if (convertKey === undefined && convertItem === undefined) {
-      return undefined;
-    }
     return (value) => {
-      if (!(value instanceof Map) && !isObject(value)) {
+      if (!utilTypes.isMap(value) && !isObject(value)) {
         return value;
       }
-      const entries = value instanceof Map ? value : Object.entries(value);
+      if (convertKey === undefined && convertItem === undefined) {
+        return utilTypes.isMap(value) && !(value instanceof Map)
+          ? new Map(value)
+          : value;
+      }
+      const entries = utilTypes.isMap(value) ? value : Object.entries(value);
       return new Map(
         Array.from(entries, ([k, v]) => [
           convertKey === undefined ? k : convertKey(k),

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-import { isDate } from "node:util/types";
+import { isDate, isMap } from "node:util/types";
 import {
   CleanupOptions,
   CleanupPlan,
@@ -2145,16 +2145,16 @@ export class LocalTable extends Table {
         } & Partial<UpdateOptions>),
     options?: Partial<UpdateOptions>,
   ): Promise<UpdateResult> {
-    const isMap = (obj: unknown): obj is Map<string, string> => {
-      return obj instanceof Map;
+    const isMapObject = (obj: unknown): obj is Map<string, string> => {
+      return isMap(obj);
     };
     const isValues =
-      !isMap(optsOrUpdates) &&
+      !isMapObject(optsOrUpdates) &&
       "values" in optsOrUpdates &&
       optsOrUpdates.values != null &&
       typeof optsOrUpdates.values !== "string";
     const isValuesSql =
-      !isMap(optsOrUpdates) &&
+      !isMapObject(optsOrUpdates) &&
       "valuesSql" in optsOrUpdates &&
       optsOrUpdates.valuesSql != null &&
       typeof optsOrUpdates.valuesSql !== "string";
@@ -2163,7 +2163,7 @@ export class LocalTable extends Table {
       throw new Error("Only one of 'values' or 'valuesSql' can be provided");
     }
     if (
-      !isMap(optsOrUpdates) &&
+      !isMapObject(optsOrUpdates) &&
       !isValues &&
       !isValuesSql &&
       (("values" in optsOrUpdates && optsOrUpdates.values == null) ||
@@ -2175,18 +2175,18 @@ export class LocalTable extends Table {
     let predicate;
     let columns: [string, string][];
     switch (true) {
-      case isMap(optsOrUpdates):
+      case isMapObject(optsOrUpdates):
         columns = Array.from(optsOrUpdates.entries());
         predicate = options?.where;
         break;
-      case isValues && isMap(optsOrUpdates.values):
+      case isValues && isMapObject(optsOrUpdates.values):
         columns = Array.from(optsOrUpdates.values.entries()).map(([k, v]) => [
           k,
           toSQL(v),
         ]);
         predicate = optsOrUpdates.where;
         break;
-      case isValues && !isMap(optsOrUpdates.values):
+      case isValues && !isMapObject(optsOrUpdates.values):
         columns = Object.entries(optsOrUpdates.values).map(([k, v]) => [
           k,
           toSQL(v),
@@ -2194,11 +2194,11 @@ export class LocalTable extends Table {
         predicate = optsOrUpdates.where;
         break;
 
-      case isValuesSql && isMap(optsOrUpdates.valuesSql):
+      case isValuesSql && isMapObject(optsOrUpdates.valuesSql):
         columns = Array.from(optsOrUpdates.valuesSql.entries());
         predicate = optsOrUpdates.where;
         break;
-      case isValuesSql && !isMap(optsOrUpdates.valuesSql):
+      case isValuesSql && !isMapObject(optsOrUpdates.valuesSql):
         columns = Object.entries(optsOrUpdates.valuesSql).map(([k, v]) => [
           k,
           v,

@@ -801,7 +801,7 @@ export class QueryBase<
       const selected = [...columns];
       selectColumns(selected);
       projection = selected.map((column) => [column, column]);
-    } else if (columns instanceof Map) {
+    } else if (utilTypes.isMap(columns)) {
       projection = selectMapping(Array.from(columns.entries()));
     } else {
       projection = selectMapping(Object.entries(columns));

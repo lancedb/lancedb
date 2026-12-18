@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { isDate, isMap, isRegExp, isSet } from "node:util/types";
 import {
   Binary,
   Bool,
@@ -237,7 +238,7 @@ class SchemaInferrer {
     if (typeof value === "boolean") {
       return new Bool();
     }
-    if (value instanceof Date) {
+    if (isDate(value)) {
       return new TimestampMillisecond();
     }
     if (value instanceof Buffer) {
@@ -528,10 +529,10 @@ function isUnsupportedObject(value: unknown): boolean {
   // Preserve the object types already passed through to Arrow. Other objects
   // must not disappear while walking struct fields.
   return !(
-    value instanceof RegExp ||
-    value instanceof Date ||
-    value instanceof Set ||
-    value instanceof Map ||
+    isRegExp(value) ||
+    isDate(value) ||
+    isSet(value) ||
+    isMap(value) ||
     Buffer.isBuffer(value) ||
     ArrayBuffer.isView(value)
   );
@@ -678,7 +679,7 @@ function assertKnownFields(
       return;
     }
     // Arrow also accepts a Map from field name to value as a struct.
-    const entries = value instanceof Map ? value : Object.entries(value);
+    const entries = isMap(value) ? value : Object.entries(value);
     for (const [name, child] of entries) {
       if (child === undefined) {
         continue;
@@ -702,7 +703,7 @@ function assertKnownFields(
   }
   if (DataType.isMap(type)) {
     let entries: [unknown, unknown][] = [];
-    if (value instanceof Map) {
+    if (isMap(value)) {
       entries = [...value];
     } else if (isRecord(value)) {
       entries = Object.entries(value);

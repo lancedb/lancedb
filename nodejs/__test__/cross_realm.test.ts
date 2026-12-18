@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The LanceDB Authors
+
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import * as vm from "node:vm";
+import {
+  DateDay,
+  Field,
+  Int32,
+  Int64,
+  Map_,
+  Schema,
+  Struct,
+  TimestampMillisecond,
+  Utf8,
+} from "apache-arrow";
+import { connect, makeArrowTable } from "../lancedb";
+
+describe("cross-realm Date and Map support", () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lancedb-cross-realm-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("infers schema and writes cross-realm Date values for Timestamp and DateDay columns", () => {
+    const crossRealmDate = vm.runInNewContext(
+      "new Date('2025-01-02T00:00:00.000Z')",
+    ) as Date;
+    expect(crossRealmDate instanceof Date).toBe(false);
+
+    // Schema inference
+    const inferred = makeArrowTable([{ ts: crossRealmDate }]);
+    expect(inferred.schema.fields[0].type).toBeInstanceOf(TimestampMillisecond);
+    expect(inferred.getChild("ts")?.get(0)).toBe(crossRealmDate.getTime());
+
+    // Explicit DateDay schema
+    const dateSchema = new Schema([new Field("d", new DateDay(), true)]);
+    const dateTable = makeArrowTable([{ d: crossRealmDate }], {
+      schema: dateSchema,
+    });
+    expect(dateTable.getChild("d")?.get(0)).toBe(crossRealmDate.getTime());
+
+    // Invalid cross-realm Date still triggers timestamp safety validation
+    const invalidCrossRealmDate = vm.runInNewContext(
+      "new Date('invalid')",
+    ) as Date;
+    expect(() =>
+      makeArrowTable([{ ts: invalidCrossRealmDate }], {
+        schema: new Schema([new Field("ts", new TimestampMillisecond(), true)]),
+      }),
+    ).toThrow("Cannot store an Invalid Date in a timestamp column");
+    expect(() =>
+      makeArrowTable([{ d: invalidCrossRealmDate }], {
+        schema: dateSchema,
+      }),
+    ).toThrow("Cannot store an Invalid Date in a date column");
+  });
+
+  it("preserves cross-realm Map entries in Arrow Map columns, query.select, and table.update", async () => {
+    const mapInt32Schema = new Schema([
+      new Field(
+        "m",
+        new Map_(
+          new Field(
+            "entries",
+            new Struct([
+              new Field("key", new Utf8(), false),
+              new Field("value", new Int32(), true),
+            ]),
+            false,
+          ),
+        ),
+        true,
+      ),
+    ]);
+    const crossRealmInt32Map = vm.runInNewContext(
+      "new Map([['a', 1], ['b', 2]])",
+    ) as Map<string, number>;
+    expect(crossRealmInt32Map instanceof Map).toBe(false);
+
+    const arrowInt32 = makeArrowTable([{ m: crossRealmInt32Map }], {
+      schema: mapInt32Schema,
+    });
+    expect(arrowInt32.getChild("m")?.get(0)?.toJSON()).toEqual({ a: 1, b: 2 });
+
+    const mapInt64Schema = new Schema([
+      new Field(
+        "m",
+        new Map_(
+          new Field(
+            "entries",
+            new Struct([
+              new Field("key", new Utf8(), false),
+              new Field("value", new Int64(), true),
+            ]),
+            false,
+          ),
+        ),
+        true,
+      ),
+    ]);
+    const crossRealmInt64Map = vm.runInNewContext(
+      "new Map([['k', 42]])",
+    ) as Map<string, number>;
+    const arrowInt64 = makeArrowTable([{ m: crossRealmInt64Map }], {
+      schema: mapInt64Schema,
+    });
+    expect(arrowInt64.getChild("m")?.get(0)?.toJSON()).toEqual({ k: 42n });
+
+    // QueryBase.select and LocalTable.update with cross-realm Maps
+    const db = await connect(tmpDir);
+    const table = await db.createTable("items", [
+      { id: 1, value: 10 },
+      { id: 2, value: 20 },
+    ]);
+
+    const selectMap = vm.runInNewContext(
+      "new Map([['aliased_id', 'id']])",
+    ) as Map<string, string>;
+    const selected = await table.query().select(selectMap).toArray();
+    expect(selected.map((row) => row.aliased_id).sort()).toEqual([1, 2]);
+
+    const updateValuesMap = vm.runInNewContext("new Map([['value', 99]])") as
+      | Map<string, number>
+      | Record<string, number>;
+    await table.update({ where: "id = 1", values: updateValuesMap });
+
+    const updateSqlMap = vm.runInNewContext(
+      "new Map([['value', 'value + 5']])",
+    ) as Map<string, string>;
+    await table.update(updateSqlMap, { where: "id = 2" });
+
+    const updated = await table.query().toArray();
+    updated.sort((a, b) => a.id - b.id);
+    expect(updated.map((r) => ({ id: r.id, value: r.value }))).toEqual([
+      { id: 1, value: 99 },
+      { id: 2, value: 25 },
+    ]);
+  });
+});
