@@ -2894,8 +2894,16 @@ export class LocalTable extends Table {
 
   async optimize(options?: Partial<OptimizeOptions>): Promise<OptimizeStats> {
     validateCompactionOptions(options?.compactionOptions);
+    const cleanupOlderThan = options?.cleanupOlderThan;
+    let cleanupOlderThanMs: number | undefined;
+    if (cleanupOlderThan !== undefined) {
+      cleanupOlderThanMs = cleanupOlderThan.getTime();
+      if (!Number.isFinite(cleanupOlderThanMs)) {
+        throw new Error("cleanupOlderThan is an invalid Date");
+      }
+    }
     return await this.inner.optimize(
-      options?.cleanupOlderThan?.getTime(),
+      cleanupOlderThanMs,
       options?.deleteUnverified,
       options?.compactionOptions,
     );
