@@ -5069,6 +5069,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_expr_filter_matches_its_sql_form_on_float32() {
+        use crate::expr::{col, expr_cast, expr_to_sql_string, lit};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let batch = arrow_array::record_batch!(("c", Float32, [0.1, 0.3, 0.9])).unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+
+        for (expr, expected) in [
+            (col("c").gt(lit(0.3)), 1),
+            (lit(0.3).lt(col("c")), 1),
+            (col("c").in_list(vec![lit(0.1), lit(0.3)], false), 2),
+            // An explicit cast still compares in Float64.
+            (expr_cast(col("c"), DataType::Float64).gt(lit(0.3)), 2),
+        ] {
+            let sql = expr_to_sql_string(&expr).unwrap();
+            for query in [
+                table.query().only_if(&sql),
+                table.query().only_if_expr(expr),
+            ] {
+                let stream = query.execute().await.unwrap();
+                let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+                let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+                assert_eq!(rows, expected, "{sql}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_mixed_filters_keep_backtick_column_names() {
         use crate::expr::{col, lit};
 

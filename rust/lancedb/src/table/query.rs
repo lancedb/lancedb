@@ -17,7 +17,7 @@ use super::datafusion::{
 };
 use crate::connection::NamespaceClientPushdownOperation;
 use crate::error::{Error, Result};
-use crate::expr::expr_to_sql_string;
+use crate::expr::{expr_to_sql_string, resolve_filter_expr};
 use crate::index::scalar::{FtsQuery, MatchQuery, Operator as FullTextOperator};
 use crate::query::{
     DEFAULT_TOP_K, MetadataRequest, PaginationError, QueryExecutionOptions, QueryFilter,
@@ -1187,7 +1187,7 @@ async fn configure_scanner(
                 scanner.filter_substrait(substrait)?;
             }
             QueryFilter::Datafusion(expr) => {
-                scanner.filter_expr(expr.clone());
+                scanner.filter_expr(resolve_filter_expr(expr, ds_ref.schema())?);
             }
         }
     }

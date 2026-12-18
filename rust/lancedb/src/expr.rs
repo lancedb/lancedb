@@ -27,6 +27,8 @@ use std::sync::Arc;
 use arrow_schema::DataType;
 use datafusion_expr::{Expr, ScalarUDF, expr_fn::cast};
 use datafusion_functions::string::expr_fn as string_expr_fn;
+use lance_core::datatypes::Schema;
+use lance_datafusion::logical_expr::resolve_expr;
 
 pub use datafusion_expr::lit;
 
@@ -92,6 +94,15 @@ pub fn func(name: impl AsRef<str>, args: Vec<Expr>) -> crate::Result<Expr> {
     Ok(Expr::ScalarFunction(
         datafusion_expr::expr::ScalarFunction::new_udf(udf.clone(), args),
     ))
+}
+
+/// Resolve a filter against the table schema, as Lance does for a SQL filter.
+///
+/// Literals take the type of the column they are compared with. Otherwise
+/// DataFusion widens a `Float32` column to compare it with a `Float64` literal,
+/// and `c > 0.3` matches a stored `0.3`.
+pub(crate) fn resolve_filter_expr(expr: &Expr, schema: &Schema) -> crate::Result<Expr> {
+    Ok(resolve_expr(expr, schema)?)
 }
 
 #[cfg(test)]
