@@ -5819,7 +5819,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
     ) -> pa.Table:
         # WAL-PK-FUSION: without the fallback, call _run_hybrid directly.
         return _wal_hybrid.with_pk_fallback(
-            lambda: self._run_hybrid(timeout=timeout, schema=schema),
+            lambda force_pk_fusion: self._run_hybrid(
+                timeout=timeout, schema=schema, force_pk_fusion=force_pk_fusion
+            ),
             self._table,
             fused=lambda: self._pk_fusion is not None,
             caller_requested_row_id=self._caller_requested_row_id,
@@ -5830,8 +5832,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         *,
         schema: Optional[pa.Schema],
         late_materialize: bool,
+        force_pk_fusion: bool = False,
     ) -> tuple[bool, bool]:
-        self._create_query_builders(schema=schema)
+        self._create_query_builders(schema=schema, force_pk_fusion=force_pk_fusion)
         fts_query, vector_query = self._fts_query, self._vector_query
         batched_vector_query = (
             _multivector_batch_dim(vector_query._execution_query_object().vector)
@@ -5851,9 +5854,12 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         timeout: Optional[timedelta] = None,
         schema: Optional[pa.Schema],
         late_materialize: bool = False,
+        force_pk_fusion: bool = False,
     ) -> pa.Table:
         late_materialize, batched_vector_query = self._prepare_hybrid_legs(
-            schema=schema, late_materialize=late_materialize
+            schema=schema,
+            late_materialize=late_materialize,
+            force_pk_fusion=force_pk_fusion,
         )
         fts_query, vector_query = self._fts_query, self._vector_query
         # Eager execution still needs the fusion key even when its plan does
@@ -6643,7 +6649,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         self._create_query_builders()
         return self._vector_query.output_schema()
 
-    def _create_query_builders(self, *, schema: Optional[pa.Schema] = None):
+    def _create_query_builders(
+        self, *, schema: Optional[pa.Schema] = None, force_pk_fusion: bool = False
+    ):
         """Set up and configure the vector and FTS query builders."""
         self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("this hybrid query")
@@ -6685,7 +6693,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         # WAL-PK-FUSION: without the fallback, select `self._columns` as is.
         self._pk_fusion = None
         columns = self._columns
-        if _wal_hybrid.pk_fusion_learned(self._table, self._use_rte):
+        if force_pk_fusion or _wal_hybrid.pk_fusion_learned(self._table, self._use_rte):
             pk_schema = schema if schema is not None else self._table.schema
             self._pk_fusion = _wal_hybrid.PkFusion.for_query(
                 pk_schema,
@@ -9521,6 +9529,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         self,
         *,
         schema: Optional[pa.Schema] = None,
+        force_pk_fusion: bool = False,
     ) -> Tuple["AsyncFTSQuery", "AsyncVectorQuery", int, int, Optional[pa.Schema]]:
         self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("this hybrid query")
@@ -9550,8 +9559,9 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         # WAL-PK-FUSION: without the fallback, keep only the two `with_row_id`
         # calls.
         self._pk_fusion = None
-        if self._table is not None and _wal_hybrid.pk_fusion_learned(
-            self._table, self._inner._use_rte()
+        if self._table is not None and (
+            force_pk_fusion
+            or _wal_hybrid.pk_fusion_learned(self._table, self._inner._use_rte())
         ):
             if schema is None:
                 schema = await self._table.schema()
@@ -9618,11 +9628,12 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         del prepare_blob_row_id
         # WAL-PK-FUSION: without the fallback, this body is `_run_hybrid`'s.
         return await _wal_hybrid.with_pk_fallback_async(
-            lambda: self._run_hybrid(
+            lambda force_pk_fusion: self._run_hybrid(
                 max_batch_length=max_batch_length,
                 timeout=timeout,
                 blob_sources=blob_sources,
                 schema=schema,
+                force_pk_fusion=force_pk_fusion,
             ),
             self._table,
             fused=lambda: self._pk_fusion is not None,
@@ -9636,6 +9647,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         timeout: Optional[timedelta] = None,
         blob_sources: Optional[dict[str, str]] = None,
         schema: Optional[pa.Schema] = None,
+        force_pk_fusion: bool = False,
     ) -> AsyncRecordBatchReader:
         (
             fts_query,
@@ -9643,7 +9655,9 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             limit,
             offset,
             schema,
-        ) = await self._create_child_queries_with_schema(schema=schema)
+        ) = await self._create_child_queries_with_schema(
+            schema=schema, force_pk_fusion=force_pk_fusion
+        )
         if limit == 0:
             # An empty page needs no candidates. Reject it before anything
             # runs, whatever the offset: building an empty result would need

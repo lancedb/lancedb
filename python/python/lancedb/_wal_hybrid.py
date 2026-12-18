@@ -261,14 +261,16 @@ def _check_refusal(error: Exception, *, fused: bool, caller_requested_row_id: bo
 
 
 def with_pk_fallback(
-    run: Callable[[], T],
+    run: Callable[[bool], T],
     table,
     *,
     fused: Callable[[], bool],
     caller_requested_row_id: bool,
 ) -> T:
-    """Run a hybrid query, retrying on the primary key if the table refuses
-    `_rowid`.
+    """Run a hybrid query, forcing primary-key fusion on a retry.
+
+    `run(False)` uses the usual routing, including any learned hint.
+    `run(True)` uses the primary key even if the table did not store the hint.
 
     `_rowid` is asked for first rather than paying a round trip up front to
     find out: only an RTE table refuses, and the refusal has to be handled
@@ -277,18 +279,19 @@ def with_pk_fallback(
     planned. `fused` reports whether the attempt already used the key.
     """
     try:
-        return run()
+        return run(False)
     except Exception as e:
         _check_refusal(
             e, fused=fused(), caller_requested_row_id=caller_requested_row_id
         )
-        # Learned, so this retry and later queries go straight to the key.
+        # Remember it for later queries when supported. The current retry must
+        # use the key even when the table does not remember the refusal.
         table._note_hybrid_pk_fusion()
-        return run()
+        return run(True)
 
 
 async def with_pk_fallback_async(
-    run: Callable[[], Awaitable[T]],
+    run: Callable[[bool], Awaitable[T]],
     table,
     *,
     fused: Callable[[], bool],
@@ -296,10 +299,10 @@ async def with_pk_fallback_async(
 ) -> T:
     """The async form of `with_pk_fallback`."""
     try:
-        return await run()
+        return await run(False)
     except Exception as e:
         _check_refusal(
             e, fused=fused(), caller_requested_row_id=caller_requested_row_id
         )
         table._note_hybrid_pk_fusion()
-        return await run()
+        return await run(True)
