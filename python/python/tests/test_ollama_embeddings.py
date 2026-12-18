@@ -209,3 +209,50 @@ def test_ollama_rejects_missing_embedding_values(monkeypatch, payload):
     monkeypatch.setattr(type(func), "_ollama_client", property(lambda self: client))
     with pytest.raises(ValueError, match="Ollama returned .*embedding"):
         func.generate_embeddings(["first", None, "last"])
+
+
+def test_ollama_ndims_reuses_generated_embeddings(ollama_embeddings):
+    function, requests = ollama_embeddings
+    assert function.compute_source_embeddings(["hello"]) == [[0.0, 5.0]]
+    assert function.ndims() == 2
+    assert function.ndims() == 2
+    assert len(requests) == 1
+
+
+def test_ollama_ndims_probes_once(ollama_embeddings):
+    function, requests = ollama_embeddings
+    assert function.ndims() == 2
+    assert function.ndims() == 2
+    assert len(requests) == 1
+
+
+def test_ollama_rejects_inconsistent_embedding_widths(ollama_embeddings, monkeypatch):
+    function, _ = ollama_embeddings
+    monkeypatch.setattr(
+        type(function), "_compute_embedding", lambda self, texts: [[1.0], [2.0, 3.0]]
+    )
+    with pytest.raises(ValueError, match="index 1.*2 dimensions, expected 1"):
+        function.compute_source_embeddings(["a", "b"])
+
+    monkeypatch.setattr(
+        type(function), "_compute_embedding", lambda self, texts: [[1.0, 2.0]]
+    )
+    assert function.ndims() == 2
+    monkeypatch.setattr(
+        type(function), "_compute_embedding", lambda self, texts: [[1.0]]
+    )
+    with pytest.raises(ValueError, match="1 dimensions, expected 2"):
+        function.compute_query_embeddings("query")
+
+
+def test_ollama_ndims_probes_again_when_options_change(ollama_embeddings, monkeypatch):
+    function, _ = ollama_embeddings
+    monkeypatch.setattr(
+        type(function),
+        "_compute_embedding",
+        lambda self, texts: [[1.0] * self.options["num_ctx"] for _ in texts],
+    )
+    function.options["num_ctx"] = 2
+    assert function.ndims() == 2
+    function.options["num_ctx"] = 3
+    assert function.ndims() == 3
