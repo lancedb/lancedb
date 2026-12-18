@@ -1399,7 +1399,10 @@ fn is_row_id_expr_identity(expr: &datafusion_expr::Expr) -> bool {
     )
 }
 
-fn alias_non_identity_row_id_projection(select: &mut Select) -> Option<String> {
+fn alias_non_identity_row_id_projection(
+    select: &mut Select,
+    reserved: &[String],
+) -> Option<String> {
     let has_non_identity_alias = match select {
         Select::Dynamic(pairs) => pairs
             .iter()
@@ -1418,7 +1421,9 @@ fn alias_non_identity_row_id_projection(select: &mut Select) -> Option<String> {
         Select::All | Select::Columns(_) => unreachable!(),
     };
     let mut alias = "__lancedb_hybrid_row_id".to_string();
-    while existing_names.iter().any(|name| *name == alias) {
+    while existing_names.iter().any(|name| *name == alias)
+        || reserved.iter().any(|name| name == &alias)
+    {
         alias.push('_');
     }
     match select {
@@ -2548,10 +2553,15 @@ impl VectorQuery {
         let mut vector_query = self.clone();
         // If a Dynamic or Expr projection aliases a non-`_rowid` expression to
         // `_rowid`, rename it temporarily so `with_row_id` (or WAL PK fusion)
-        // supplies real fusion IDs without colliding with the user alias.
-        let row_id_alias = alias_non_identity_row_id_projection(&mut fts_query.request.select);
+        // supplies real fusion IDs without colliding with the user alias or
+        // any primary-key column injected by WAL PK fusion.
+        let reserved = pk_fusion
+            .as_ref()
+            .map_or(&[][..], wal_fusion::PkFusion::columns);
+        let row_id_alias =
+            alias_non_identity_row_id_projection(&mut fts_query.request.select, reserved);
         if row_id_alias.is_some() {
-            alias_non_identity_row_id_projection(&mut vector_query.request.base.select);
+            alias_non_identity_row_id_projection(&mut vector_query.request.base.select, reserved);
         }
         // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
         match &pk_fusion {
@@ -2765,9 +2775,13 @@ impl VectorQuery {
         fts_query.request = self.request.base.clone();
         fts_query.request.reranker = None;
         let mut vector_query = self.clone();
-        let row_id_alias = alias_non_identity_row_id_projection(&mut fts_query.request.select);
+        let reserved = pk_fusion
+            .as_ref()
+            .map_or(&[][..], wal_fusion::PkFusion::columns);
+        let row_id_alias =
+            alias_non_identity_row_id_projection(&mut fts_query.request.select, reserved);
         if row_id_alias.is_some() {
-            alias_non_identity_row_id_projection(&mut vector_query.request.base.select);
+            alias_non_identity_row_id_projection(&mut vector_query.request.base.select, reserved);
         }
         // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
         match &pk_fusion {
@@ -7497,6 +7511,13 @@ mod tests {
                 .as_primitive::<arrow_array::types::Int64Type>();
             assert_eq!(row_ids.values(), &[0_i64, 0_i64]);
         }
+
+        // 5. Temporary `_rowid` alias avoids colliding with reserved RTE fusion-key names.
+        let mut colliding_select =
+            Select::dynamic(&[("text", "text"), (ROW_ID, "CAST(0 AS BIGINT)")]);
+        let reserved_pk = vec!["__lancedb_hybrid_row_id".to_string()];
+        let chosen = alias_non_identity_row_id_projection(&mut colliding_select, &reserved_pk);
+        assert_eq!(chosen.as_deref(), Some("__lancedb_hybrid_row_id_"));
     }
 
     // TODO: Implement a good FTS test data generator in lance_datagen.

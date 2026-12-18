@@ -158,6 +158,11 @@ impl PkFusion {
         Ok(Self { columns, injected })
     }
 
+    /// The primary-key column names that fusion reads and may inject into each leg.
+    pub(super) fn columns(&self) -> &[String] {
+        &self.columns
+    }
+
     /// Make a leg return the key columns, in place of the `_rowid` an RTE
     /// table would refuse.
     pub(super) fn prepare_leg(&self, select: &mut Select) {
