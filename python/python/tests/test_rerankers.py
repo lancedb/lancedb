@@ -34,6 +34,7 @@ from lancedb.rerankers import (
     WatsonxReranker,
 )
 from lancedb.query import (
+    AsyncVectorQuery,
     BooleanQuery,
     BoostQuery,
     CombinedFieldsQuery,
@@ -766,6 +767,76 @@ async def test_rrf_rejects_independent_vector_batches(tmp_path, asynchronous):
             if isinstance(reranker, CustomReranker):
                 hits = zip(result["query_index"].to_pylist(), result["id"].to_pylist())
                 assert sorted(hits) == [(0, 1), (0, 2), (1, 1), (1, 2)], method
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_reranked_vector_batch_offset_shares_flat_scan(
+    tmp_path, asynchronous, monkeypatch
+):
+    rows = [{"id": index, "vector": [float(index), 0.0]} for index in range(4)]
+    vectors = [[0.0, 0.0], [3.0, 0.0]]
+    if asynchronous:
+        db = await lancedb.connect_async(tmp_path)
+        query = (await db.create_table("docs", rows)).query().nearest_to(vectors)
+    else:
+        query = lancedb.connect(tmp_path).create_table("docs", rows).search(vectors)
+    query = query.limit(1).offset(1)
+    query = query.rerank(_RecordingVectorReranker(), query_string="dog")
+
+    executed = []
+    execution_inner = AsyncVectorQuery._execution_inner
+
+    def capture(self, *args):
+        executed.append(execution_inner(self, *args))
+        return executed[-1]
+
+    monkeypatch.setattr(AsyncVectorQuery, "_execution_inner", capture)
+
+    # An Embedded batch fetches limit + offset rows of each search with no
+    # offset, so its query vectors keep sharing one flat scan.
+    for method in ["to_arrow", "to_batches"]:
+        executed.clear()
+        result = getattr(query, method)()
+        if asynchronous:
+            result = await result
+        if method == "to_batches":
+            batches = await result.read_all() if asynchronous else list(result)
+            result = pa.Table.from_batches(batches)
+        assert sorted(result["id"].to_pylist()) == [1, 2], method
+        plan = await executed[-1].explain_plan(True)
+        assert "KNNVectorDistance: queries=2" in plan, method
+        assert "UnionExec" not in plan, method
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_reranked_vector_batch_offset_rejects_mixed_dimensions(
+    tmp_path, asynchronous
+):
+    data = pa.table(
+        {
+            "id": [0, 1],
+            "v2": pa.array([[0.0, 0.0], [1.0, 0.0]], pa.list_(pa.float32(), 2)),
+            "v3": pa.array(
+                [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], pa.list_(pa.float32(), 3)
+            ),
+        }
+    )
+    vectors = [[0.0, 0.0], [0.0, 0.0, 0.0]]
+    if asynchronous:
+        db = await lancedb.connect_async(tmp_path)
+        query = (await db.create_table("docs", data)).query().nearest_to(vectors)
+    else:
+        query = lancedb.connect(tmp_path).create_table("docs", data).search(vectors)
+    query = query.limit(2).offset(1)
+    query = query.rerank(_RecordingVectorReranker(), query_string="dog")
+
+    for method in ["to_arrow", "to_batches"]:
+        with pytest.raises(ValueError, match="query vector at index 1 has dimension"):
+            result = getattr(query, method)()
+            if asynchronous:
+                await result
 
 
 @pytest.mark.asyncio
