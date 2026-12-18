@@ -238,17 +238,30 @@ fn current_multi_thread_handle() -> Result<Handle> {
 /// Converts a JSON value expected to be an array of numbers into `Vec<f32>`.
 ///
 /// Returns a typed [`Error::Runtime`] (rather than panicking) when the value is
-/// not an array or contains a non-numeric element, so malformed provider
-/// responses degrade gracefully.
+/// not a non-empty array of numbers or a number is non-finite after conversion
+/// to `f32`, so malformed provider responses degrade gracefully.
 fn json_array_to_f32(value: &Value, field: &str) -> Result<Vec<f32>> {
     let arr = value.as_array().ok_or_else(|| Error::Runtime {
         message: format!("Missing or non-array '{field}' field in Bedrock response"),
     })?;
+    if arr.is_empty() {
+        return Err(Error::Runtime {
+            message: format!("Empty '{field}' array in Bedrock response"),
+        });
+    }
     arr.iter()
         .map(|v| {
-            v.as_f64().map(|f| f as f32).ok_or_else(|| Error::Runtime {
+            let value = v.as_f64().ok_or_else(|| Error::Runtime {
                 message: format!("Non-numeric value in Bedrock '{field}' embedding: {v}"),
-            })
+            })? as f32;
+            if !value.is_finite() {
+                return Err(Error::Runtime {
+                    message: format!(
+                        "Non-finite value in Bedrock '{field}' embedding after f32 conversion: {v}"
+                    ),
+                });
+            }
+            Ok(value)
         })
         .collect()
 }
@@ -313,6 +326,26 @@ mod tests {
         let v = json!([1.0, "not-a-number", 3.0]);
         let err = json_array_to_f32(&v, "embedding").unwrap_err();
         assert!(matches!(err, Error::Runtime { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn json_array_to_f32_rejects_empty_array() {
+        let err = json_array_to_f32(&json!([]), "embedding").unwrap_err();
+        assert!(
+            matches!(err, Error::Runtime { ref message } if message.contains("'embedding'")),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn json_array_to_f32_rejects_values_out_of_f32_range() {
+        for value in [1e39, -1e39] {
+            let err = json_array_to_f32(&json!([value]), "embedding").unwrap_err();
+            assert!(
+                matches!(err, Error::Runtime { ref message } if message.contains("'embedding'")),
+                "got {err:?}"
+            );
+        }
     }
 
     #[test]
