@@ -2888,9 +2888,29 @@ function withMergedDictionaries(
     )[];
     const big = (indices.bitWidth as number) === 64;
     for (let i = 0; i < data.length; i++) {
-      // A null slot can hold any index, even one past the dictionary.
-      const index = remap[Number(old[i])] ?? 0;
-      values[i] = big ? BigInt(index) : index;
+      if (!data.getValid(i)) {
+        // A null slot can hold any index, even one past the dictionary.
+        values[i] = big ? 0n : 0;
+        continue;
+      }
+      const raw = old[i];
+      const mapped =
+        typeof raw === "bigint"
+          ? raw >= 0n && raw < BigInt(remap.length)
+            ? remap[Number(raw)]
+            : undefined
+          : typeof raw === "number" &&
+              Number.isInteger(raw) &&
+              raw >= 0 &&
+              raw < remap.length
+            ? remap[raw]
+            : undefined;
+      if (mapped === undefined) {
+        throw new RangeError(
+          `Invalid dictionary index ${String(raw)} at row ${i} for a ${type} dictionary of length ${remap.length}.`,
+        );
+      }
+      values[i] = big ? BigInt(mapped) : mapped;
     }
     return new DataCtor(
       data.type,

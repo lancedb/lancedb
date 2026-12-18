@@ -796,6 +796,60 @@ describe.each(MAJORS)("apache-arrow %s", (major) => {
     },
   );
 
+  it("rejects out-of-range dictionary indices on valid slots while keeping null placeholders", () => {
+    const utf8 = new arrow.Utf8();
+    const words = (list: string[]) => arrow.vectorFromArray(list, utf8);
+    const i32 = new arrow.Dictionary(utf8, new arrow.Int32());
+    for (const bad of [-1, 1]) {
+      const invalid = dictionaryTable(i32, [
+        { values: words(["a"]), indices: new Int32Array([0]) },
+        { values: words(["b"]), indices: new Int32Array([bad]) },
+      ]);
+      expect(() => sdk.shareDictionaries(invalid)).toThrow(RangeError);
+    }
+    const i64 = new arrow.Dictionary(utf8, new arrow.Int64() as never);
+    for (const bad of [-1n, 1n << 60n]) {
+      const invalid = dictionaryTable(i64, [
+        { values: words(["a"]), indices: new BigInt64Array([0n]) },
+        { values: words(["b"]), indices: new BigInt64Array([bad]) },
+      ]);
+      expect(() => sdk.shareDictionaries(invalid)).toThrow(RangeError);
+    }
+    const withNulls = dictionaryTable(i32, [
+      { values: words(["a"]), indices: new Int32Array([0]) },
+      {
+        values: words(["b"]),
+        indices: new Int32Array([99, -1, 0]),
+        nullBitmap: new Uint8Array([0b100]),
+        nullCount: 2,
+      },
+    ]);
+    const slicedOk = new arrow.Table(withNulls.schema, [
+      withNulls.batches[0],
+      withNulls.batches[1].slice(1, 3),
+    ]);
+    const shared = sdk.shareDictionaries(slicedOk);
+    const roundtrip = arrow.tableFromIPC(
+      arrow.RecordBatchFileWriter.writeAll(shared).toUint8Array(true),
+    );
+    expect([...roundtrip.getChild("v")!]).toEqual(["a", null, "b"]);
+
+    const badSliceSource = dictionaryTable(i32, [
+      { values: words(["a"]), indices: new Int32Array([0]) },
+      {
+        values: words(["b"]),
+        indices: new Int32Array([0, -1]),
+        nullBitmap: new Uint8Array([0b10]),
+        nullCount: 1,
+      },
+    ]);
+    const slicedBad = new arrow.Table(badSliceSource.schema, [
+      badSliceSource.batches[0],
+      badSliceSource.batches[1].slice(1, 2),
+    ]);
+    expect(() => sdk.shareDictionaries(slicedBad)).toThrow(RangeError);
+  });
+
   itArrow21("keeps record batch metadata", () => {
     const words = (list: string[]) =>
       arrow.vectorFromArray(list, new arrow.Utf8());
