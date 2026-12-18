@@ -6,6 +6,7 @@ import json
 import types
 from typing import (
     Dict,
+    Iterator,
     Mapping,
     Optional,
     Set,
@@ -28,6 +29,17 @@ from .base import (
 
 
 _MetadataKeyT = TypeVar("_MetadataKeyT", bound=Union[bytes, str])
+
+
+def _variable_names(value: object) -> Iterator[str]:
+    if isinstance(value, str) and value.startswith("$var:"):
+        yield value[5:].split(":", maxsplit=1)[0]
+    elif isinstance(value, dict):
+        for child in value.values():
+            yield from _variable_names(child)
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            yield from _variable_names(child)
 
 
 class _StoredEmbeddingFunction(TypedDict):
@@ -175,6 +187,7 @@ class EmbeddingFunctionRegistry:
         # can add settings that load or contact something new.
         self._safe_to_restore: Set[str] = set()
         self._variables = {}
+        self._variable_versions: dict[str, object] = {}
         self._secret_variables: Set[str] = set()
         # Revision is a str, None for the default branch, or _ANY_REVISION.
         self._allowed_remote_code: Set[Tuple[str, object]] = set()
@@ -232,6 +245,7 @@ class EmbeddingFunctionRegistry:
         self._functions = {}
         self._safe_to_restore = set()
         self._variables = {}
+        self._variable_versions = {}
         self._secret_variables = set()
         self._allowed_remote_code = set()
         self._allowed_endpoints = set()
@@ -309,6 +323,10 @@ class EmbeddingFunctionRegistry:
         the table controls `args`, so settings that run model code or send data
         elsewhere must already be trusted by this process.
         """
+        variable_tokens = {
+            variable_name: self._variable_versions.get(variable_name)
+            for variable_name in _variable_names(args)
+        }
         try:
             cls = self.get(name)
         except KeyError:
@@ -340,6 +358,8 @@ class EmbeddingFunctionRegistry:
                 ),
             )
             func._original_args = args
+            func._registry_name = name
+            func._registry_variable_tokens = variable_tokens
             return func
         if inspectable:
             # Unresolved sensitive values stand in for the real ones, so
@@ -400,6 +420,8 @@ class EmbeddingFunctionRegistry:
                 resolved["trust_remote_code"] = public["trust_remote_code"]
             func = cls(**resolved)
         func._original_args = args
+        func._registry_name = name
+        func._registry_variable_tokens = variable_tokens
         return func
 
     def _function_approved(self, name: str, args: dict) -> bool:
@@ -555,11 +577,18 @@ class EmbeddingFunctionRegistry:
         """
         if ":" in name:
             raise ValueError("Variable names cannot contain colons")
+        changed = (
+            name not in self._variables
+            or self._variables[name] != value
+            or (name in self._secret_variables) != secret
+        )
         self._variables[name] = value
         if secret:
             self._secret_variables.add(name)
         else:
             self._secret_variables.discard(name)
+        if changed:
+            self._variable_versions[name] = object()
 
     def get_var(self, name: str) -> str:
         """

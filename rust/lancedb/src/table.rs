@@ -7,13 +7,11 @@ use crate::blob::{BlobDescriptor, BlobFile};
 use arrow_array::LargeBinaryArray;
 use arrow_schema::SchemaRef;
 use chrono::{DateTime, Utc};
-use datafusion_expr::Expr;
 pub use lance::dataset::ColumnAlteration;
 pub use lance::dataset::NewColumnTransform;
 pub use lance::dataset::ReadParams;
 pub use lance::dataset::Version;
 pub use lance::dataset::VersionTransaction;
-use lance::dataset::WriteParams;
 use lance::dataset::cleanup::RemovalStats;
 pub use lance::dataset::mem_wal::MemIndexRegistry;
 /// The traits a memtable index plugin implements; see [`MemIndexRegistry`].
@@ -63,6 +61,7 @@ pub mod merge;
 mod namespace_pushdown;
 mod native;
 pub mod optimize;
+mod options;
 mod staged_write;
 mod stats;
 pub use optimize::CompactionResult;
@@ -111,6 +110,7 @@ pub use optimize::{
     CompactionMode, CompactionOptions, CompactionOverrides, IndexRemapMode, OptimizeAction,
     OptimizeStats,
 };
+pub use options::{Filter, Predicate, WriteOptions};
 pub use refresh::{
     FunctionRefreshPlanningConfig, FunctionRefreshPodResources, FunctionWorkerResourceBudget,
     RefreshColumnOptions, RefreshColumnResult,
@@ -174,80 +174,6 @@ pub(crate) fn map_namespace_lance_error(err: lance::Error, table_name: &str) -> 
             message: format!("Namespace error: {}", source),
         },
         other => other.into(),
-    }
-}
-
-/// Describes what happens when a vector either contains NaN or
-/// does not have enough values
-#[derive(Clone, Debug, Default)]
-#[allow(dead_code)] // https://github.com/lancedb/lancedb/issues/992
-enum BadVectorHandling {
-    /// An error is returned
-    #[default]
-    Error,
-    /// The offending row is dropped
-    Drop,
-    /// The invalid/missing items are replaced by fill_value
-    Fill(f32),
-    /// The invalid items are replaced by NULL
-    None,
-}
-
-/// Options to use when writing data
-#[derive(Clone, Debug, Default)]
-pub struct WriteOptions {
-    // Coming soon: https://github.com/lancedb/lancedb/issues/992
-    // /// What behavior to take if the data contains invalid vectors
-    // pub on_bad_vectors: BadVectorHandling,
-    /// Advanced parameters that can be used to customize writes.
-    ///
-    /// For [`Table::add`], requesting overwrite through either
-    /// [`AddDataBuilder::mode`] (`AddDataMode::Overwrite`) or
-    /// [`WriteParams::mode`] (`WriteMode::Overwrite`) overwrites the table;
-    /// otherwise `add` appends, including when `WriteParams::mode` is left at
-    /// its default (`WriteMode::Create`).
-    ///
-    /// In LanceDB Enterprise, `add` returns [`Error::NotSupported`] when
-    /// `max_rows_per_file`, `max_rows_per_group`, or `max_bytes_per_file` is
-    /// non-default, because the remote insert protocol only transmits the write mode.
-    pub lance_write_params: Option<WriteParams>,
-}
-
-/// Filters that can be used to limit the rows returned by a query
-pub enum Filter {
-    /// A SQL filter string
-    Sql(String),
-    /// A Datafusion logical expression
-    Datafusion(Expr),
-}
-
-/// A predicate for filtering rows in delete operations.
-///
-/// Accepts either a SQL string or a DataFusion [`Expr`]. Use the [`From`]
-/// implementations to convert from `&str` or `&Expr` automatically.
-/// See [`Table::delete`] for usage examples.
-pub enum Predicate<'a> {
-    /// A SQL predicate string
-    String(&'a str),
-    /// A DataFusion logical expression
-    Expr(&'a Expr),
-}
-
-impl<'a> From<&'a str> for Predicate<'a> {
-    fn from(s: &'a str) -> Self {
-        Predicate::String(s)
-    }
-}
-
-impl<'a> From<&'a String> for Predicate<'a> {
-    fn from(s: &'a String) -> Self {
-        Predicate::String(s.as_str())
-    }
-}
-
-impl<'a> From<&'a Expr> for Predicate<'a> {
-    fn from(e: &'a Expr) -> Self {
-        Predicate::Expr(e)
     }
 }
 

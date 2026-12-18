@@ -106,6 +106,8 @@ class EmbeddingFunction(BaseModel, ABC):
     max_concurrency: int = Field(default=1, ge=1)
     _ndims: int = PrivateAttr()
     _original_args: dict = PrivateAttr()
+    _registry_name: str = PrivateAttr()
+    _registry_variable_tokens: dict[str, object] = PrivateAttr(default_factory=dict)
 
     @classmethod
     def create(cls, **kwargs):

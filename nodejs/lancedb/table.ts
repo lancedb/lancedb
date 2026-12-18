@@ -61,7 +61,7 @@ import {
   decodeRefreshColumnJobResult,
   readFailedRows,
 } from "./function_recovery";
-import { IndexOptions } from "./indices";
+import { IndexBuildProgressEvent, IndexOptions } from "./indices";
 import { Job } from "./job";
 import { validateNonNegativeInteger } from "./materialized_view";
 import { MergeInsertBuilder } from "./merge";
@@ -78,6 +78,7 @@ import {
   FunctionProvenance,
   FunctionProvenanceOptions,
   FunctionQuarantineOptions,
+  IndexBuildProgressInfo,
   IndexConfig,
   IndexStatistics,
   JobFailureInfo,
@@ -1354,6 +1355,22 @@ export abstract class Table {
   ): Promise<Job>;
 
   /**
+   * Resume a failed Function refresh on this table's current branch.
+   * Requires a LanceDB Enterprise server that supports job recovery.
+   * The server can reject the request if replay would be unsafe.
+   *
+   * @returns The successor job. Call its `wait()` method for the refresh result.
+   * @example
+   * ```ts
+   * const job = await table.resumeRefresh(failedJobId);
+   * const result = await job.wait();
+   * ```
+   */
+  async resumeRefresh(_jobId: string): Promise<Job<RefreshColumnJobResult>> {
+    throw new Error("resuming a Function refresh requires LanceDB Enterprise");
+  }
+
+  /**
    * List the per-row errors recorded by Function refreshes on this table.
    *
    * On LanceDB Enterprise with workflow version 1 or later, the default
@@ -2077,6 +2094,38 @@ function predicateToSql<T extends string | undefined>(
   return predicate instanceof Expr ? predicate.toSql() : predicate;
 }
 
+// The callback runs from a napi threadsafe function, where an uncaught
+// exception would crash the process, so errors are reported and dropped.
+function wrapIndexProgress(
+  progress: IndexOptions["progress"],
+  method: "createIndex" | "createIndexAsync",
+): ((event: IndexBuildProgressInfo) => void) | undefined {
+  if (progress === undefined || progress === null) {
+    return undefined;
+  }
+  if (typeof progress !== "function") {
+    throw new TypeError("progress must be a function");
+  }
+  const reportError = (error: unknown) => {
+    try {
+      console.warn(`Table.${method} progress callback threw:`, error);
+    } catch {
+      // A failing logger must not stop the build or crash the process.
+    }
+  };
+  return (event) => {
+    try {
+      // The native event names its stage event with a plain string.
+      const result: unknown = progress(event as IndexBuildProgressEvent);
+      if (result !== undefined) {
+        void Promise.resolve(result).catch(reportError);
+      }
+    } catch (e) {
+      reportError(e);
+    }
+  };
+}
+
 export class LocalTable extends Table {
   private readonly inner: _NativeTable;
 
@@ -2261,6 +2310,7 @@ export class LocalTable extends Table {
       options?.name,
       options?.train,
       options?.existOk,
+      wrapIndexProgress(options?.progress, "createIndex"),
     );
   }
 
@@ -2285,6 +2335,7 @@ export class LocalTable extends Table {
         options?.name,
         options?.train,
         options?.existOk,
+        wrapIndexProgress(options?.progress, "createIndexAsync"),
       ),
     );
   }
@@ -2602,6 +2653,15 @@ export class LocalTable extends Table {
     options?: RefreshColumnOptions,
   ): Promise<Job> {
     return new Job(await this.inner.refreshColumnAsync(column, options));
+  }
+
+  override async resumeRefresh(
+    jobId: string,
+  ): Promise<Job<RefreshColumnJobResult>> {
+    return new Job(
+      await this.inner.resumeRefresh(jobId),
+      decodeRefreshColumnJobResult,
+    );
   }
 
   async functionErrors(

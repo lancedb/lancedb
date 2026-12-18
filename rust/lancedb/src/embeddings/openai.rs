@@ -86,12 +86,15 @@ pub struct OpenAIEmbeddingFunction {
 impl std::fmt::Debug for OpenAIEmbeddingFunction {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         // let's be safe and not print the full API key
-        let creds_display = if self.api_key.len() > 6 {
-            format!(
-                "{}***{}",
-                &self.api_key[0..2],
-                &self.api_key[self.api_key.len() - 4..]
-            )
+        let char_count = self.api_key.chars().count();
+        let creds_display = if char_count > 6 {
+            let prefix = self.api_key.chars().take(2).collect::<String>();
+            let suffix = self
+                .api_key
+                .chars()
+                .skip(char_count - 4)
+                .collect::<String>();
+            format!("{prefix}***{suffix}")
         } else {
             "[INVALID]".to_string()
         };
@@ -389,6 +392,21 @@ mod tests {
         assert!(
             matches!(err, Error::Runtime { message } if message.contains("index 0 has width 1") && message.contains("expected 2"))
         );
+    }
+
+    #[test]
+    fn debug_masks_unicode_api_keys() {
+        for (api_key, expected) in [
+            ("🔥abcdef", "api_key: \"🔥a***cdef\""),
+            ("\u{201c}sk-abc123\u{201d}", "api_key: \"“s***123”\""),
+            ("sk-abcdefgh", "api_key: \"sk***efgh\""),
+            ("short!", "api_key: \"[INVALID]\""),
+        ] {
+            let function = OpenAIEmbeddingFunction::new(api_key);
+            let rendered = format!("{function:?}");
+            assert!(rendered.contains(expected), "{rendered}");
+            assert!(!rendered.contains(api_key), "{rendered}");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -67,6 +67,55 @@ server-side cleanup, or a native connection with direct dataset access.
 
 ***
 
+### progress()?
+
+```ts
+optional progress: (event) => void;
+```
+
+Callback for LanceDB Embedded index builds.
+
+Each stage of the build reports a `start` event, `progress` events, and a
+`complete` event. Counts and units that are not known are unset. Updates
+and completion keep the stage's known total and unit, and completion
+includes the most recently reported count.
+
+The build waits for the callback to return on each event, so every event
+arrives before `createIndex` resolves, or before the job from
+`createIndexAsync` finishes waiting. If the callback returns a promise,
+the build does not wait for it to settle. With this option set,
+`createIndexAsync` keeps the Node.js event loop alive until the build
+ends.
+
+When you build an index from a worker thread with this option set, keep
+the worker alive until the build finishes. If the worker is terminated
+while an event is waiting to be delivered, the build may never finish.
+
+If the callback throws or returns a rejected promise, the error is logged
+with `console.warn` and the build continues.
+
+LanceDB Enterprise tables reject this option. To track an Enterprise
+build, use [Table.createIndexAsync](../classes/Table.md#createindexasync) and wait on its job.
+
+#### Parameters
+
+* **event**: [`IndexBuildProgressEvent`](IndexBuildProgressEvent.md)
+
+#### Returns
+
+`void`
+
+#### Example
+
+```ts
+await table.createIndex("vector", {
+  config: Index.ivfPq(),
+  progress: (event) => console.log(event.stage, event.event, event.completed, event.total),
+});
+```
+
+***
+
 ### replace?
 
 ```ts
