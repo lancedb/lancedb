@@ -808,6 +808,7 @@ pub struct RemoteTable<S: HttpSend = Sender> {
     blob_ranges_supported: Arc<AtomicBool>,
     // Only a successful describe can opt into presigned direct Blob reads.
     blob_locations_supported: Arc<AtomicBool>,
+    blob_metadata_retry_at: Arc<Mutex<Option<tokio::time::Instant>>>,
     // WAL-PK-FUSION: delete, with its initializers below.
     wal_pk_fusion: PkFusionMemory,
     freshness: Arc<Mutex<FreshnessState>>,
@@ -1143,6 +1144,7 @@ impl<S: HttpSend> RemoteTable<S> {
             schema_cache: BackgroundCache::new(SCHEMA_CACHE_TTL, SCHEMA_CACHE_REFRESH_WINDOW),
             blob_ranges_supported: Arc::new(AtomicBool::new(false)),
             blob_locations_supported: Arc::new(AtomicBool::new(false)),
+            blob_metadata_retry_at: Default::default(),
             wal_pk_fusion: PkFusionMemory::default(),
             freshness: Arc::new(Mutex::new(FreshnessState::default())),
             branch: None,
@@ -1214,6 +1216,7 @@ impl<S: HttpSend> RemoteTable<S> {
             schema_cache: BackgroundCache::new(SCHEMA_CACHE_TTL, SCHEMA_CACHE_REFRESH_WINDOW),
             blob_ranges_supported: self.blob_ranges_supported.clone(),
             blob_locations_supported: self.blob_locations_supported.clone(),
+            blob_metadata_retry_at: self.blob_metadata_retry_at.clone(),
             wal_pk_fusion: PkFusionMemory::default(),
             freshness: Arc::new(Mutex::new(FreshnessState::default())),
             branch,
@@ -2962,6 +2965,7 @@ mod test_utils {
                 schema_cache: BackgroundCache::new(SCHEMA_CACHE_TTL, SCHEMA_CACHE_REFRESH_WINDOW),
                 blob_ranges_supported: Arc::new(AtomicBool::new(false)),
                 blob_locations_supported: Arc::new(AtomicBool::new(false)),
+                blob_metadata_retry_at: Default::default(),
                 wal_pk_fusion: PkFusionMemory::default(),
                 freshness: Arc::new(Mutex::new(FreshnessState::default())),
                 branch: None,
@@ -2992,6 +2996,7 @@ mod test_utils {
                 schema_cache: BackgroundCache::new(SCHEMA_CACHE_TTL, SCHEMA_CACHE_REFRESH_WINDOW),
                 blob_ranges_supported: Arc::new(AtomicBool::new(false)),
                 blob_locations_supported: Arc::new(AtomicBool::new(false)),
+                blob_metadata_retry_at: Default::default(),
                 wal_pk_fusion: PkFusionMemory::default(),
                 freshness: Arc::new(Mutex::new(FreshnessState::default())),
                 branch: None,
@@ -3031,6 +3036,7 @@ mod test_utils {
                 schema_cache: BackgroundCache::new(SCHEMA_CACHE_TTL, SCHEMA_CACHE_REFRESH_WINDOW),
                 blob_ranges_supported: Arc::new(AtomicBool::new(false)),
                 blob_locations_supported: Arc::new(AtomicBool::new(false)),
+                blob_metadata_retry_at: Default::default(),
                 wal_pk_fusion: PkFusionMemory::default(),
                 freshness: Arc::new(Mutex::new(FreshnessState::default())),
                 branch: None,
@@ -8918,6 +8924,10 @@ mod tests {
                 "/v1/table/my_table/describe/" => {
                     schema_describe_response(&schema).map(|body| body.into_bytes())
                 }
+                "/v1/table/my_table/blob_locations/" => http::Response::builder()
+                    .status(404)
+                    .body(Vec::new())
+                    .unwrap(),
                 "/v1/table/my_table/query/" => http::Response::builder()
                     .status(200)
                     .header(CONTENT_TYPE, ARROW_STREAM_CONTENT_TYPE)

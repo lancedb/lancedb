@@ -178,10 +178,17 @@ impl Table {
 
     /// Open lazy [`BlobFile`] handles for the given row ids.
     ///
-    /// Native tables support both legacy blob v1 and blob v2 columns.
+    /// Use handles for large files or partial reads on demand. For batches of
+    /// small or medium blobs, use [`Self::fetch_blobs`] for whole values or
+    /// [`Self::fetch_blob_ranges`] for known byte ranges. Both batch methods
+    /// materialize the requested bytes in memory.
+    ///
+    /// Embedded tables support both legacy blob v1 and blob v2 columns.
     /// Same length and order as `row_ids`. Null rows are `None`. Bytes are not
     /// read from disk until a call to [`BlobFile::read`].
-    /// Remote blob requests share a connection-wide concurrency limit. Set
+    /// On Enterprise, when the descriptor query returns a snapshot, every
+    /// subsequent request to LanceDB must verify its version and identity.
+    /// Enterprise blob requests share a connection-wide concurrency limit. Set
     /// `ClientConfig::blob_request_concurrency` or the
     /// `LANCE_CLIENT_BLOB_REQUEST_CONCURRENCY` environment variable to tune it.
     ///
