@@ -1767,6 +1767,9 @@ LanceDB Enterprise it is the server's backfill job.
     `planningWorkers` and `maxExecutorProcessesPerWorker` size registered
     Function refreshes. `retryPolicy` overrides user-code retries only when
     repeating partial work is safe; set `maxAttempts: 1` to disable retries.
+    `errorClassification` replaces the version's retry eligibility rules for
+    this refresh. Use it with platform-managed retries. It is mutually
+    exclusive with `retryPolicy`.
     `maxConcurrency` overrides the registered default for this logical
     execution only and is a positive integer; it is not an account-wide
     quota. `totalCpuMillis`, `totalMemoryBytes`, and `totalGpuCount` override
