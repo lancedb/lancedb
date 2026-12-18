@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING, Awaitable, Callable, List, Optional, Tuple, Ty
 import pyarrow as pa
 
 from ._blob import blob_v2_projection_sources
-from .expr import Expr, col
 
 if TYPE_CHECKING:
     from .types import QueryProjection
@@ -114,16 +113,6 @@ def _is_wal_row_id_refusal(error: BaseException) -> bool:
 _INTERNAL_PK_PREFIX = "__lancedb_wal_pk_"
 
 
-def _quote_sql_identifier(name: str) -> str:
-    """Quote a column name as a Lance SQL identifier (backticks).
-
-    Lance's SQL dialect delimits identifiers with backticks; double quotes
-    parse as string literals rather than column references.
-    """
-    escaped = name.replace("`", "``")
-    return f"`{escaped}`"
-
-
 def _allocate_pk_alias(reserved: set[str]) -> str:
     """Return an internal column alias not present in `reserved`."""
     index = 0
@@ -153,7 +142,6 @@ def _with_pk_columns(columns, pk_columns: List[str]):
     if isinstance(columns, (list, tuple)) and isinstance(columns[0], (list, tuple)):
         columns = dict(columns)
     if isinstance(columns, dict):
-        use_expr = all(isinstance(v, Expr) for v in columns.values())
         reserved = set(columns) | set(pk_columns) | {"_rowid"}
         result = dict(columns)
         injected: List[str] = []
@@ -164,7 +152,12 @@ def _with_pk_columns(columns, pk_columns: List[str]):
             else:
                 alias = c
                 reserved.add(alias)
-            result[alias] = col(c) if use_expr else _quote_sql_identifier(c)
+            # Lance's planner checks literal field names against the schema
+            # before parsing SQL, so raw `c` unambiguously resolves even
+            # special names (keywords, hyphens, mixed case) without colliding
+            # with a sibling column literally named `` `c` `` (unlike backtick
+            # quoting or `col(c)` after SQL serialization).
+            result[alias] = c
             injected.append(alias)
             stamp_columns.append(alias)
         return result, injected, stamp_columns

@@ -293,18 +293,10 @@ async def test_wal_hybrid_composite_pk_shadow_and_special_names(
         assert sorted(res.column("t").to_pylist()) == ["alpha one", "alpha two"]
 
 
-def test_wal_hybrid_quotes_injected_sql_identifiers_with_backticks():
-    cases = [
-        ("id", "`id`"),
-        ("userId", "`userId`"),
-        ("order", "`order`"),
-        ("doc-id", "`doc-id`"),
-        ('doc"id', '`doc"id`'),
-        ("with`tick", "`with``tick`"),
-    ]
-    for pk_name, expected_sql in cases:
+def test_wal_hybrid_injects_raw_pk_names_without_quoting():
+    for pk_name in ("id", "userId", "order", "doc-id", 'doc"id', "with`tick"):
         cols, injected, stamp = _with_pk_columns({"t": "text"}, [pk_name])
-        assert cols == {"t": "text", pk_name: expected_sql}
+        assert cols == {"t": "text", pk_name: pk_name}
         assert injected == stamp == [pk_name]
     cols, injected, stamp = _with_pk_columns(
         [("id", "category"), ("__lancedb_wal_pk_0", "text")], ["id"]
@@ -312,9 +304,90 @@ def test_wal_hybrid_quotes_injected_sql_identifiers_with_backticks():
     assert cols == {
         "id": "category",
         "__lancedb_wal_pk_0": "text",
-        "__lancedb_wal_pk_1": "`id`",
+        "__lancedb_wal_pk_1": "id",
     }
     assert injected == stamp == ["__lancedb_wal_pk_1"]
+
+
+@pytest.mark.parametrize("pk_name", ["id", "order"])
+@pytest.mark.parametrize(
+    ("proj_kind", "shadowed"),
+    [
+        ("dynamic", False),
+        ("expr", False),
+        ("dynamic_shadow", True),
+        ("expr_shadow", True),
+    ],
+)
+def test_sync_wal_hybrid_injected_pk_ignores_backtick_named_sibling(
+    tmp_path, monkeypatch, pk_name, proj_kind, shadowed
+):
+    sibling = f"`{pk_name}`"
+    data = _alias_pk_data(pk_name).append_column(sibling, pa.array(["same", "same"]))
+    table = lancedb.connect(tmp_path).create_table("collision_sync", data)
+    table.create_index("text", config=FTS(with_position=True))
+    _refuse_sync_row_id(monkeypatch, table)
+    projections = {
+        "dynamic": ({"t": "text"}, ["t"]),
+        "expr": ({"t": col("text")}, ["t"]),
+        "dynamic_shadow": ({pk_name: "category", "t": "text"}, [pk_name, "t"]),
+        "expr_shadow": ({pk_name: col("category"), "t": col("text")}, [pk_name, "t"]),
+    }
+    projection, expected_cols = projections[proj_kind]
+    res = (
+        table.search(query_type="hybrid", fts_columns=["text"])
+        .vector([1.0, 0.0])
+        .text("alpha")
+        .select(projection)
+        .limit(5)
+        .to_arrow()
+    )
+    assert res.num_rows == 2
+    assert res.column_names == [*expected_cols, "_relevance_score"]
+    assert sorted(res.column("t").to_pylist()) == ["alpha one", "alpha two"]
+    if shadowed:
+        assert res.column(pk_name).to_pylist() == ["same", "same"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pk_name", ["id", "order"])
+@pytest.mark.parametrize(
+    ("proj_kind", "shadowed"),
+    [
+        ("dynamic", False),
+        ("expr", False),
+        ("dynamic_shadow", True),
+        ("expr_shadow", True),
+    ],
+)
+async def test_async_wal_hybrid_injected_pk_ignores_backtick_named_sibling(
+    tmp_path, monkeypatch, pk_name, proj_kind, shadowed
+):
+    sibling = f"`{pk_name}`"
+    data = _alias_pk_data(pk_name).append_column(sibling, pa.array(["same", "same"]))
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("collision_async", data)
+    await table.create_index("text", config=FTS(with_position=True))
+    _refuse_async_row_id(monkeypatch, table)
+    projections = {
+        "dynamic": ({"t": "text"}, ["t"]),
+        "expr": ({"t": col("text")}, ["t"]),
+        "dynamic_shadow": ({pk_name: "category", "t": "text"}, [pk_name, "t"]),
+        "expr_shadow": ({pk_name: col("category"), "t": col("text")}, [pk_name, "t"]),
+    }
+    projection, expected_cols = projections[proj_kind]
+    res = (
+        await table.vector_search([1.0, 0.0])
+        .nearest_to_text("alpha")
+        .select(projection)
+        .limit(5)
+        .to_arrow()
+    )
+    assert res.num_rows == 2
+    assert res.column_names == [*expected_cols, "_relevance_score"]
+    assert sorted(res.column("t").to_pylist()) == ["alpha one", "alpha two"]
+    if shadowed:
+        assert res.column(pk_name).to_pylist() == ["same", "same"]
 
 
 def test_wal_hybrid_expr_injection_and_empty_results():
@@ -323,7 +396,9 @@ def test_wal_hybrid_expr_injection_and_empty_results():
     assert builder._pk_fusion.injected == ["__lancedb_wal_pk_0"]
     assert builder._pk_fusion.stamp_columns == ["__lancedb_wal_pk_0"]
     for leg in (builder._vector_query, builder._fts_query):
-        assert all(isinstance(v, Expr) for v in leg._columns.values())
+        assert isinstance(leg._columns["id"], Expr)
+        assert isinstance(leg._columns["text"], Expr)
+        assert leg._columns["__lancedb_wal_pk_0"] == "id"
 
     def empty(score_col: str) -> pa.Table:
         return pa.table(
