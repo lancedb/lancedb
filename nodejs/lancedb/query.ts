@@ -2578,6 +2578,8 @@ export class Query extends StandardQueryBase<NativeQuery> {
    * Find the nearest vectors to the given query vector.
    *
    * This converts the query from a plain query to a vector query.
+   * The returned builder starts with the options set on this query, even if
+   * the vector is provided as a promise.
    *
    * This method will attempt to convert the input to the query vector
    * expected by the embedding model.  If the input cannot be converted
@@ -2613,26 +2615,21 @@ export class Query extends StandardQueryBase<NativeQuery> {
    */
   nearestTo(vector: IntoVector): VectorQuery {
     const inner = this.inner;
-    let vectorQuery: VectorQuery;
-    if (inner instanceof Promise) {
-      const nativeQuery = inner.then(async (resolvedInner) =>
-        nearestToNative(resolvedInner, await vector),
-      );
-      vectorQuery = new VectorQuery(nativeQuery, this.blobContext);
-    } else if (utilTypes.isPromise(vector)) {
-      vectorQuery = new VectorQuery(
-        Promise.resolve(vector).then((resolvedVector) =>
-          nearestToNative(inner, resolvedVector),
+    if (inner instanceof Promise || utilTypes.isPromise(vector)) {
+      // Capture the parent before waiting for the vector. Subsequent changes to
+      // the parent should not affect this branch, just as with an immediate vector.
+      const snapshot =
+        inner instanceof Promise
+          ? inner.then((query) => query.cloneQuery())
+          : inner.cloneQuery();
+      return new VectorQuery(
+        Promise.all([snapshot, vector]).then(([query, resolvedVector]) =>
+          nearestToNative(query, resolvedVector),
         ),
         this.blobContext,
       );
-    } else {
-      vectorQuery = new VectorQuery(
-        nearestToNative(inner, vector),
-        this.blobContext,
-      );
     }
-    return vectorQuery;
+    return new VectorQuery(nearestToNative(inner, vector), this.blobContext);
   }
 
   /**

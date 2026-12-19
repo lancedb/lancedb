@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Optional
 
 import lancedb
+import numpy as np
 import pyarrow as pa
 import pytest
 from lancedb.embeddings import CohereEmbeddingFunction, get_registry
@@ -534,3 +535,22 @@ def test_cohere_rejects_invalid_vector_values(monkeypatch, vector, api, method):
         )
     with pytest.raises(ValueError, match=f"{api} returned an invalid vector"):
         getattr(func, method)("hello")
+
+
+@pytest.mark.parametrize("texts", [["hello"], np.array("hello"), "hello"])
+@pytest.mark.parametrize("input_type", [None, "search_query"])
+def test_cohere_v1_direct_generation_uses_source_input_type(
+    monkeypatch, texts, input_type
+):
+    calls = []
+
+    def embed(*, texts, model, input_type):
+        calls.append((texts, input_type))
+        return SimpleNamespace(embeddings=[[1.0, 2.0] for _ in texts])
+
+    monkeypatch.setattr(CohereEmbeddingFunction, "_init_client", lambda self: None)
+    monkeypatch.setattr(CohereEmbeddingFunction, "client", SimpleNamespace(embed=embed))
+    func = get_registry().get("cohere").create(source_input_type="classification")
+    kwargs = {} if input_type is None else {"input_type": input_type}
+    assert func.generate_embeddings(texts, **kwargs) == [[1.0, 2.0]]
+    assert calls == [(["hello"], input_type or "classification")]

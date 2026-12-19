@@ -2390,6 +2390,31 @@ def test_ollama_embeddings_pickle():
     assert "_ollama_client" not in restored.__dict__
 
 
+def test_open_clip_transfers_text_tokens_once(monkeypatch):
+    from lancedb.embeddings import open_clip
+
+    monkeypatch.setattr(
+        open_clip,
+        "attempt_import_or_raise",
+        lambda _: SimpleNamespace(no_grad=nullcontext),
+    )
+    provider = open_clip.OpenClipEmbeddings.model_construct(
+        device="cuda", normalize=False
+    )
+    tokens = MagicMock()
+    provider._tokenizer = MagicMock(return_value=tokens)
+    provider._model = MagicMock()
+    provider._model.encode_text.return_value.cpu.return_value.numpy.return_value = (
+        np.array([[1.0, 2.0]])
+    )
+
+    np.testing.assert_array_equal(
+        provider.compute_query_embeddings("hello"), [[1.0, 2.0]]
+    )
+    tokens.to.assert_called_once_with("cuda")
+    provider._model.encode_text.assert_called_once_with(tokens.to.return_value)
+
+
 def test_open_clip_opens_percent_encoded_file_uri(tmp_path):
     """OpenCLIP should decode local file URIs before opening them."""
     Image = pytest.importorskip("PIL.Image")
@@ -3141,3 +3166,53 @@ def test_imagebind_rejects_misaligned_model_output(
         )
         with pytest.raises(ValueError, match="ImageBind returned embedding shape"):
             getattr(fake_imagebind, method)(sources[encoder])
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_query_embeddings"]
+)
+def test_imagebind_nonfinite_vector(fake_imagebind, monkeypatch, value, method):
+    monkeypatch.setattr(
+        type(fake_imagebind),
+        "generate_audio_embeddings",
+        lambda self, inputs: np.array([[1.0, 2.0], [value, 3.0]]),
+    )
+    with pytest.raises(ValueError, match="ImageBind.*non-finite.*audio"):
+        getattr(fake_imagebind, method)(["a.wav", None, "text", "b.wav"])
+
+
+@pytest.mark.parametrize("modality", ["text", "image"])
+@pytest.mark.parametrize("normalize", [False, True])
+def test_openclip_nonfinite_features(monkeypatch, modality, normalize):
+    from lancedb.embeddings import open_clip
+
+    class Features(np.ndarray):
+        def norm(self, *, dim, keepdim):
+            return np.linalg.norm(self, axis=dim, keepdims=keepdim)
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return np.asarray(self)
+
+    monkeypatch.setattr(
+        open_clip,
+        "attempt_import_or_raise",
+        lambda _: SimpleNamespace(no_grad=nullcontext),
+    )
+    provider = open_clip.OpenClipEmbeddings.model_construct(normalize=normalize)
+    provider._tokenizer = MagicMock()
+    provider._model = MagicMock()
+    features = np.array([[0.0, 0.0 if normalize else np.inf]]).view(Features)
+    provider._model.encode_text.return_value = features
+    provider._model.encode_image.return_value = features
+    with (
+        np.errstate(invalid="ignore"),
+        pytest.raises(ValueError, match="OpenCLIP.*non-finite"),
+    ):
+        if modality == "text":
+            provider.generate_text_embeddings("hello")
+        else:
+            provider._encode_and_normalize_image(MagicMock())

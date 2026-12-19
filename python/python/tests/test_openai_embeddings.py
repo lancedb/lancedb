@@ -206,3 +206,18 @@ def test_openai_query_rejects_empty_embedding_response(
 
     with pytest.raises(ValueError, match="OpenAI returned 0 embeddings for 1 texts"):
         model.compute_query_embeddings("hello")
+
+
+@pytest.mark.parametrize(
+    "update, expected",
+    [
+        ({"dim": 256}, 256),
+        ({"name": "text-embedding-3-large"}, 3072),
+    ],
+)
+def test_openai_copied_dimensions(update, expected):
+    original = get_registry().get("openai").create(name="text-embedding-3-small")
+    assert original.ndims() == 1536
+    copied = original.model_copy(update=update)
+    assert copied.ndims() == expected
+    assert original.ndims() == 1536

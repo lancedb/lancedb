@@ -91,9 +91,13 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             )
             self.pooling_strategy = None
 
-        if self.pooling_strategy == "lambda" and self.pooling_func is None:
+        if self.pooling_strategy not in (None, "hierarchical", "lambda"):
             raise ValueError(
-                "pooling_func must be provided when pooling_strategy is 'lambda'"
+                "pooling_strategy must be 'hierarchical', 'lambda' or None"
+            )
+        if self.pooling_strategy == "lambda" and not callable(self.pooling_func):
+            raise ValueError(
+                "pooling_func must be callable when pooling_strategy is 'lambda'"
             )
 
         device = self.device
@@ -110,9 +114,13 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             dtype = "float32"  # Avoid NaNs on MPS
 
         load_model = self._load_model
+        # Mutable pooling callables and BitsAndBytesConfig cannot always
+        # serve as lru_cache keys.
+        try:
+            hash(self.pooling_func)
+        except TypeError:
+            load_model = self._load_model.__wrapped__
         if self.quantization_config is not None:
-            # BitsAndBytesConfig is mutable and unhashable. Load it without
-            # using it as an lru_cache key; keep caching unquantized models.
             load_model = self._load_model.__wrapped__
 
         (

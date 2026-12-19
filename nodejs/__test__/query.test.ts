@@ -325,6 +325,95 @@ describe("Query outputSchema", () => {
   });
 });
 
+describe("nearestTo with a promised vector", () => {
+  let tmpDir: tmp.DirResult;
+  let table: Table;
+
+  beforeEach(async () => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(tmpDir.name);
+    table = await db.createTable(
+      "vectors",
+      ["a", "b", "c", "d", "e"].map((label, id) => ({
+        id,
+        label,
+        vector: [id + 1, 0],
+      })),
+    );
+  });
+
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it("takes the parent configuration before an already-resolved vector is unwrapped", async () => {
+    const parent = table.query().where("id < 4").select(["label"]).limit(2);
+    const immediate = parent.nearestTo([1, 0]);
+    const promised = parent.nearestTo(Promise.resolve([1, 0]));
+
+    parent.where("id >= 2").select(["id"]).limit(1);
+    const later = parent.nearestTo(Promise.resolve(new Float32Array([1, 0])));
+
+    expect((await immediate.toArray()).map((row) => row.label)).toEqual([
+      "a",
+      "b",
+    ]);
+    expect(
+      (await later.outputSchema()).fields.map((field) => field.name),
+    ).toEqual(["id", "_distance"]);
+    expect((await later.toArray()).map((row) => Number(row.id))).toEqual([2]);
+
+    expect(
+      (await promised.outputSchema()).fields.map((field) => field.name),
+    ).toEqual(["label", "_distance"]);
+    expect((await promised.toArray()).map((row) => row.label)).toEqual([
+      "a",
+      "b",
+    ]);
+  });
+
+  it("keeps a pending vector branch and its sibling independent of parent changes", async () => {
+    let resolveVector!: (vector: Float32Array) => void;
+    const vector = new Promise<Float32Array>((resolve) => {
+      resolveVector = resolve;
+    });
+    const parent = table.query().where("id < 5").select(["label"]).limit(4);
+    const branch = parent
+      .nearestTo(vector)
+      .where("id >= 1")
+      .select(["id", "label"])
+      .limit(2)
+      .offset(1);
+    const sibling = parent.nearestTo(vector).limit(1);
+
+    const rows = branch.toArray();
+    parent.where("id = 3").select(["id"]).limit(1).offset(1);
+    resolveVector(new Float32Array([1, 0]));
+
+    expect((await rows).map((row) => [Number(row.id), row.label])).toEqual([
+      [2, "c"],
+      [3, "d"],
+    ]);
+    expect((await sibling.toArray()).map((row) => row.label)).toEqual(["a"]);
+    expect(await parent.toArray()).toEqual([]);
+  });
+
+  it("retains the inherited cursor page size at the time of branching", async () => {
+    const parent = table.query().select(["label"]).paginate(2);
+    const immediate = parent.nearestTo([1, 0]);
+    const promised = parent.nearestTo(Promise.resolve([1, 0]));
+    parent.paginate(1);
+
+    expect(
+      (await immediate.toPage()).toArray().map((row) => row.label),
+    ).toEqual(["a", "b"]);
+    expect((await parent.toPage()).toArray()).toHaveLength(1);
+    expect((await promised.toPage()).toArray().map((row) => row.label)).toEqual(
+      ["a", "b"],
+    );
+  });
+});
+
 describe("vectorSearch with promised additional vectors", () => {
   let tmpDir: tmp.DirResult;
   let table: Table;

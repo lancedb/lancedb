@@ -89,12 +89,9 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
         torch = attempt_import_or_raise("torch")
         text = self.sanitize_input(text)
         text = self._tokenizer(text)
-        text.to(self.device)
         with torch.no_grad():
             text_features = self._model.encode_text(text.to(self.device))
-            if self.normalize:
-                text_features /= text_features.norm(dim=-1, keepdim=True)
-            return text_features.cpu().numpy().squeeze()
+            return self._feature_vector(text_features)
 
     def sanitize_input(
         self, images: Union[IMAGES, os.PathLike[str], "PIL.Image.Image"]
@@ -196,6 +193,12 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
         encode a single image tensor and optionally normalize the output
         """
         image_features = self._model.encode_image(image_tensor.to(self.device))
+        return self._feature_vector(image_features)
+
+    def _feature_vector(self, features: "torch.Tensor") -> np.ndarray:
         if self.normalize:
-            image_features /= image_features.norm(dim=-1, keepdim=True)
-        return image_features.cpu().numpy().squeeze()
+            features /= features.norm(dim=-1, keepdim=True)
+        vector = features.cpu().numpy().squeeze()
+        if not np.isfinite(vector).all():
+            raise ValueError("OpenCLIP returned a non-finite feature vector")
+        return vector

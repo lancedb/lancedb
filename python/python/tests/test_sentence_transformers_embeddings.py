@@ -460,3 +460,30 @@ def test_sentence_transformers_null_only_queries_do_not_load_model(monkeypatch, 
     )
     func = SentenceTransformerEmbeddings(max_retries=0)
     assert getattr(func, method)([None, None]) == [None, None]
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        np.array([1.0, 2.0]),
+        np.empty((1, 0)),
+        np.ones((2, 2)),
+        np.array([[True, False]]),
+        np.array([["1", "2"]]),
+        np.array([[float("nan"), 1.0]]),
+        np.array([[float("inf"), 1.0]]),
+    ],
+)
+@pytest.mark.parametrize(
+    "method",
+    ["generate_embeddings", "compute_source_embeddings", "compute_query_embeddings"],
+)
+def test_sentence_transformers_rejects_invalid_model_output(
+    monkeypatch, result, method
+):
+    model = FakeSentenceTransformer()
+    monkeypatch.setattr(model, "encode", lambda *args, **kwargs: result)
+    use_model(monkeypatch, model)
+    func = SentenceTransformerEmbeddings(max_retries=0)
+    with pytest.raises(ValueError, match="SentenceTransformer.*returned"):
+        getattr(func, method)(["text"])

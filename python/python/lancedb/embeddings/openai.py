@@ -97,7 +97,7 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
             "text-embedding-3-small",
         ]
 
-    @cached_property
+    @property
     def _ndims(self):
         if self.name == "text-embedding-ada-002":
             return 1536

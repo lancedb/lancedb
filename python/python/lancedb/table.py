@@ -3360,8 +3360,10 @@ def _table_path(base: str, table_name: str) -> str:
     Removes any weird schemes (such as "s3+ddb") and drops any query params.
     """
     uri = _table_uri(base, table_name)
-    # Parse as URL
     parsed = urlparse(uri)
+    if not parsed.scheme:
+        # A question mark in a plain filesystem path is part of the name.
+        return uri
     # If scheme is s3+ddb, convert to s3
     if parsed.scheme == "s3+ddb":
         parsed = parsed._replace(scheme="s3")
