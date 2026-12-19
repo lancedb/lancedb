@@ -18,6 +18,8 @@ LanceDB registers the OpenAI embeddings function in the registry by default, as 
 | `azure_endpoint` | `str` | `AZURE_OPENAI_ENDPOINT` | Azure resource root when `use_azure=True`. Set either `azure_endpoint` or `base_url`. |
 | `api_version` | `str` | `OPENAI_API_VERSION` | Azure OpenAI API version when `use_azure=True`. |
 
+If the API returns a malformed embedding vector (such as an empty vector or one with non-numeric or non-finite values), LanceDB raises an error before applying `on_bad_vectors`, even when it is set to `"null"` or `"drop"`.
+
 Set your OpenAI API key before running the example:
 
 <CodeGroup>
