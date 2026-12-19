@@ -76,6 +76,14 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
             raise ValueError("dim must be an integer, not bool")
         return value
 
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if update and hasattr(self, "_original_args"):
+            # Keep variable references intact and never serialize client credentials.
+            shape = {k: update[k] for k in ("name", "dim") if k in update}
+            copied._original_args = {**copied._original_args, **shape}
+        return copied
+
     def ndims(self):
         return self._ndims
 

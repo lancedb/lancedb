@@ -182,3 +182,27 @@ def test_openai_copied_dimensions(update, expected):
     copied = original.model_copy(update=update)
     assert copied.ndims() == expected
     assert original.ndims() == 1536
+
+
+@pytest.mark.parametrize("update", [{"dim": 256}, {"name": "text-embedding-3-large"}])
+def test_openai_schema_copy(update):
+    from lancedb.pydantic import LanceModel, Vector
+
+    original = get_registry().get("openai").create(name="text-embedding-3-small")
+    copied = original.model_copy(update=update)
+
+    class Row(LanceModel):
+        text: str = copied.SourceField()
+        vector: Vector(copied.ndims()) = copied.VectorField()
+
+    schema = Row.to_arrow_schema()
+    restored = get_registry().parse_functions(schema.metadata)["vector"].function
+    assert restored.ndims() == schema.field("vector").type.list_size
+    assert restored.name == copied.name
+    assert original.safe_model_dump() == {"name": "text-embedding-3-small"}
+
+
+def test_openai_copy_keeps_unrelated_fields_out_of_metadata():
+    original = OpenAIEmbeddings.create(name="text-embedding-3-small")
+    copied = original.model_copy(update={"dim": 256, "api_key": "test-only"})
+    assert copied.safe_model_dump() == {"name": "text-embedding-3-small", "dim": 256}
