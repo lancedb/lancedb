@@ -1885,3 +1885,15 @@ def test_namespace_client_namespace_connection(tmp_path):
     # namespace_id() is a Rust debug string, which escapes the backslashes
     # in Windows paths.
     assert str(tmp_path).replace("\\", "\\\\") in ns_client.namespace_id()
+
+
+def test_from_inner_wraps_native_connection_in_async_connection(tmp_path):
+    db = lancedb.connect(tmp_path)
+    db.create_table("test", [{"id": 1}])
+
+    reconstructed = lancedb.db.LanceDBConnection.from_inner(db._inner, None)
+    assert isinstance(reconstructed._conn, lancedb.AsyncConnection)
+    assert reconstructed._inner is db._inner
+    assert list(reconstructed.list_tables()) == ["test"]
+    with pytest.warns(DeprecationWarning, match="table_names"):
+        assert reconstructed.table_names() == ["test"]
