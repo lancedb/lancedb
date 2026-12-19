@@ -442,6 +442,44 @@ async def test_async_search_reuses_the_tables_embedding_functions(two_column_mod
     assert sorted(two_column_models.loaded) == ["org/model-a", "org/model-b"]
 
 
+@pytest.mark.asyncio
+async def test_concurrent_cold_search_does_not_block_event_loop(
+    two_column_models, monkeypatch
+):
+    import asyncio
+    import threading
+    import time
+
+    db = await lancedb.connect_async("memory://")
+    table = await two_column_models.create_async_table(db)
+    entered, release = threading.Event(), threading.Event()
+    original = get_registry()._restore
+
+    def slow_restore(*args):
+        entered.set()
+        assert release.wait(5)
+        return original(*args)
+
+    monkeypatch.setattr(get_registry(), "_restore", slow_restore)
+    first = asyncio.create_task(table.search("hello", vector_column_name="vector_a"))
+    assert await asyncio.to_thread(entered.wait, 5)
+    timer = threading.Timer(0.5, release.set)
+    timer.start()
+    try:
+        started = time.monotonic()
+        second = asyncio.create_task(
+            table.search("again", vector_column_name="vector_a")
+        )
+        await asyncio.sleep(0.05)
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+        await asyncio.gather(first, second)
+        timer.cancel()
+    assert elapsed < 0.2
+    assert two_column_models.loaded == ["org/model-a"]
+
+
 @pytest.mark.parametrize(
     "method", ["compute_query_embeddings", "compute_query_embeddings_with_retry"]
 )

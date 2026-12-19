@@ -11960,27 +11960,29 @@ class AsyncTable:
                 obj["vector_column"]: obj
                 for obj in _parse_embedding_function_metadata(metadata)
             }
-            self._embedding_function_cache.retain(configs)
             matched = _embedding_for_column(configs, vector_column_name)
-            if matched is not None:
-                loop = asyncio.get_running_loop()
-                # Restoring embedding functions can instantiate model wrappers
-                # and load weights, so run it on the dedicated embedding
-                # executor instead of blocking the event loop.
-                function = await loop.run_in_executor(
-                    embedding_executor(),
-                    self._embedding_function_cache.resolve,
+
+            def resolve_embedding() -> Optional[EmbeddingFunctionConfig]:
+                self._embedding_function_cache.retain(configs)
+                if matched is None:
+                    return None
+                function = self._embedding_function_cache.resolve(
                     matched["vector_column"],
                     matched["name"],
                     matched["model"],
                 )
-                func: Optional[EmbeddingFunctionConfig] = EmbeddingFunctionConfig(
+                return EmbeddingFunctionConfig(
                     vector_column=matched["vector_column"],
                     source_column=matched["source_column"],
                     function=function,
                 )
-            else:
-                func = None
+
+            loop = asyncio.get_running_loop()
+            # Restoring embedding functions (and pruning the shared cache) can
+            # wait on the cache lock while another search or write loads
+            # weights, so run both on the dedicated embedding executor instead
+            # of blocking the event loop.
+            func = await loop.run_in_executor(embedding_executor(), resolve_embedding)
             if func is None and query_type != "auto":
                 error = ValueError(
                     f"Column '{vector_column_name}' has no registered "
