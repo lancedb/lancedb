@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import copy
-from functools import cached_property
 from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Union
 
 import numpy as np
@@ -133,8 +132,12 @@ class OllamaEmbeddings(TextEmbeddingFunction):
     def __setstate__(self, state: dict[str, Any]) -> None:
         super().__setstate__(state)
 
-    @cached_property
+    @property
     def _ollama_client(self) -> "ollama.Client":
-        ollama = attempt_import_or_raise("ollama")
-        # ToDo explore ollama.AsyncClient
-        return ollama.Client(host=self.host, **(self.ollama_client_kwargs or {}))
+        cached = self.__dict__.get("_ollama_client")
+        if cached is None or cached[0] != self.host:
+            ollama = attempt_import_or_raise("ollama")
+            client = ollama.Client(host=self.host, **(self.ollama_client_kwargs or {}))
+            cached = (self.host, client)
+            self.__dict__["_ollama_client"] = cached
+        return cached[1]
