@@ -315,3 +315,35 @@ def test_empty_gemini_text_query_does_not_import_sdk(monkeypatch, method):
     monkeypatch.setitem(sys.modules, "google.genai.types", None)
     func = get_registry().get("gemini-text").create(max_retries=0)
     assert getattr(func, method)("") == [None]
+
+
+@pytest.mark.parametrize("scale", [1e300, 1e-300, 0.5])
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_query_embeddings"]
+)
+def test_gemini_normalizes_extreme_finite_vectors(
+    fake_genai, monkeypatch, scale, method
+):
+    func = GeminiText(dim=2, normalize=True, max_retries=0)
+    monkeypatch.setattr(
+        func.client.models,
+        "embed_content",
+        lambda **kwargs: SimpleNamespace(
+            embeddings=[SimpleNamespace(values=[3 * scale, 4 * scale])]
+        ),
+    )
+    result = getattr(func, method)("a")[0]
+    np.testing.assert_allclose(result, [0.6, 0.8])
+    assert np.linalg.norm(result) == pytest.approx(1.0)
+
+
+def test_gemini_normalization_preserves_zero_vector(fake_genai, monkeypatch):
+    func = GeminiText(dim=2, normalize=True, max_retries=0)
+    monkeypatch.setattr(
+        func.client.models,
+        "embed_content",
+        lambda **kwargs: SimpleNamespace(
+            embeddings=[SimpleNamespace(values=[0.0, 0.0])]
+        ),
+    )
+    np.testing.assert_array_equal(func.compute_source_embeddings("a")[0], [0.0, 0.0])

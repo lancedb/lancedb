@@ -278,8 +278,13 @@ class GeminiText(TextEmbeddingFunction):
 
     @staticmethod
     def _l2_normalize(vector: np.ndarray) -> np.ndarray:
-        norm = np.linalg.norm(vector)
-        return vector / norm if norm > 0 else vector
+        # Scale before squaring to avoid overflow or underflow in the norm.
+        values = vector if vector.dtype.kind == "f" else vector.astype(np.float64)
+        scale = np.max(np.abs(values))
+        if scale == 0:
+            return vector
+        scaled = values / scale
+        return scaled / np.linalg.norm(scaled)
 
     @cached_property
     def client(self):
