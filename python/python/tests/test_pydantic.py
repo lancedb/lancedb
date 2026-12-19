@@ -2661,3 +2661,31 @@ async def test_to_pydantic_forbidden_extras_respect_disabled_aliases(
     expected = 0.0 if validate_by_alias else 9.0
     assert result.distance == expected
     assert async_result.distance == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True])
+async def test_to_pydantic_rejects_duplicate_arrow_map_keys(
+    mem_db, mem_db_async, nested
+):
+    map_type = pa.map_(pa.string(), pa.int64())
+    entries = [("key", 1), ("key", 2)]
+    if nested:
+
+        class Row(LanceModel):
+            tags: list[dict[str, int]]
+
+        data = pa.table({"tags": pa.array([[entries]], type=pa.list_(map_type))})
+    else:
+
+        class Row(LanceModel):
+            tags: dict[str, int]
+
+        data = pa.table({"tags": pa.array([entries], type=map_type)})
+    table = mem_db.create_table("duplicate_map", data)
+    async_table = await mem_db_async.create_table("duplicate_map", data)
+    assert table.search().to_arrow().to_pylist() == data.to_pylist()
+    with pytest.raises(ValueError, match="duplicate map key"):
+        table.search().to_pydantic(Row)
+    with pytest.raises(ValueError, match="duplicate map key"):
+        await async_table.query().to_pydantic(Row)
