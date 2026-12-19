@@ -553,9 +553,12 @@ def test_nested_blob_to_pandas_bytes(tmp_path):
     assert table.search().select({"b": "info.blob"}).to_pandas(blob_mode="bytes")[
         "b"
     ].tolist() == [b"hello", None, None]
-    assert table.search().select([]).to_pandas(blob_mode="bytes")["info"].tolist() == (
-        table.search().select([]).to_arrow(blob_mode="bytes")["info"].to_pylist()
-    )
+    empty_df = table.search().select([]).to_pandas(blob_mode="bytes")
+    empty_arrow = table.search().select([]).to_arrow(blob_mode="bytes")
+    assert list(empty_df.columns) == []
+    assert len(empty_df) == 3
+    assert empty_arrow.column_names == []
+    assert empty_arrow.num_rows == 3
 
 
 def test_to_arrow_and_to_list_blob_mode(tmp_path):
@@ -588,10 +591,10 @@ def test_to_arrow_and_to_list_blob_mode(tmp_path):
         {"x.y": expected[1]},
         {"x.y": expected[2]},
     ]
-    assert [
-        row["info"] for row in table.search().select([]).to_list(blob_mode="bytes")
-    ] == expected
-    assert "_rowid" not in table.search().select([]).to_arrow().column_names
+    assert table.search().select([]).to_list(blob_mode="bytes") == [{}, {}, {}]
+    empty_default = table.search().select([]).to_arrow()
+    assert empty_default.column_names == []
+    assert empty_default.num_rows == 3
     # A flat non-blob column named like the nested blob path keeps its values.
     shadowed = table.search().select({"info": "info", "info.blob": "id"})
     assert [row["info.blob"] for row in shadowed.to_list()] == [0, 1, 2]
@@ -5683,3 +5686,83 @@ async def test_async_query_blob_snapshot_does_not_leak_active_row_id():
     assert "_lance_row_id" in lazy_tbl.schema.field("image").type.names
     assert sorted(lazy_tbl["id"].to_pylist()) == [1, 2]
     assert "_rowid" not in (await query.output_schema()).names
+
+
+@pytest.mark.parametrize("projection", [[], {}])
+def test_empty_projection_with_unselected_blob_column(tmp_path, projection):
+    from lancedb.integrations.pyarrow import PyarrowDatasetAdapter
+
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("text", pa.string()),
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+            lancedb.blob("image"),
+        ]
+    )
+    table = lancedb.connect(tmp_path).create_table("items", schema=schema)
+    table.add(
+        [
+            {"id": 1, "text": "hello world", "vector": [1.0, 0.0], "image": b"alpha"},
+            {"id": 2, "text": "goodbye world", "vector": [0.0, 1.0], "image": b"beta"},
+        ]
+    )
+    table.create_index("text", config=FTS(with_position=False))
+
+    # Plain scan: eager and batch reads return zero columns with no leaked _rowid.
+    plain = table.search().select(projection)
+    eager_plain = plain.to_arrow()
+    assert eager_plain.column_names == []
+    assert eager_plain.num_rows == 2
+    with plain.to_batches() as reader:
+        batched_plain = reader.read_all()
+    assert batched_plain.column_names == []
+    assert batched_plain.num_rows == 2
+
+    # Vector, FTS, and hybrid queries also keep only generated score columns.
+    vec = table.search([1.0, 0.0]).select(projection)
+    assert vec.to_arrow().column_names == ["_distance"]
+    with vec.to_batches() as reader:
+        assert reader.read_all().column_names == ["_distance"]
+
+    fts = table.search("world", query_type="fts").select(projection)
+    assert fts.to_arrow().column_names == ["_score"]
+    with fts.to_batches() as reader:
+        assert reader.read_all().column_names == ["_score"]
+
+    hybrid = (
+        table.search(query_type="hybrid")
+        .vector([1.0, 0.0])
+        .text("world")
+        .select(projection)
+    )
+    assert hybrid.to_arrow().column_names == ["_relevance_score"]
+
+    # PyarrowDatasetAdapter must not leak _rowid on empty column projections.
+    if isinstance(projection, list):
+        adapter = PyarrowDatasetAdapter(table)
+        adapter_tbl = adapter.to_table(columns=projection)
+        assert adapter_tbl.column_names == []
+        assert adapter_tbl.num_rows == 2
+        assert adapter.scanner(columns=projection).projected_schema == pa.schema([])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("projection", [[], {}])
+async def test_async_empty_projection_with_unselected_blob_column(tmp_path, projection):
+    db = await lancedb.connect_async(tmp_path)
+    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
+    table = await db.create_table("items", schema=schema)
+    await table.add([{"id": 1, "image": b"hello"}])
+
+    query = table.query().select(projection)
+    eager = await query.to_arrow()
+    assert eager.column_names == []
+    assert eager.num_rows == 1
+
+    reader = await query.to_batches()
+    batches = await reader.read_all()
+    assert reader.schema == pa.schema([])
+    batched = pa.Table.from_batches(batches, schema=reader.schema)
+    assert batched.column_names == []
+    assert batched.num_rows == 1

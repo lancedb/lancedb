@@ -1348,8 +1348,7 @@ def _validate_projection_dict(columns: Mapping[str, Union[str, Expr]]) -> None:
 
 
 def _projection_to_scanner_kwargs(columns: QueryProjection) -> Dict[str, Any]:
-    # An empty projection selects all columns.
-    if not columns:
+    if columns is None:
         return {}
     if isinstance(columns, list):
         if all(isinstance(column, str) for column in columns):
@@ -3572,6 +3571,11 @@ class LanceQueryBuilder(ABC):
             Or a dictionary of column names to SQL expressions or
             :class:`~lancedb.expr.Expr` objects.
             All columns are fetched if ``select()`` is not called.
+            Passing an empty list ``[]`` or empty dictionary ``{}`` selects no
+            user columns (returning a zero-column result for plain scans, or
+            only query-generated columns such as ``_distance``, ``_score``, or
+            ``_relevance_score`` for search queries). To fetch all columns,
+            omit ``select()`` instead of passing ``[]`` or ``{}``.
             A list is copied, so changing it after this call does not change
             the query's projection; call ``select()`` again with the new list
             instead.
@@ -5987,7 +5991,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             return None
 
         schema = pinned.schema
-        columns = self._columns or schema.names
+        columns = schema.names if self._columns is None else self._columns
         if (
             set(columns) & _GENERATED_COLUMNS
             or len(set(columns)) != len(columns)
@@ -6199,7 +6203,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
     ) -> pa.Table:
         row_ids = ranked["_rowid"].to_pylist()
         take = self._table.take_row_ids(row_ids, with_row_id=True)
-        if self._columns:
+        if self._columns is not None:
             take.select(self._columns)
         if self._use_rte is False:
             take.use_rte(False)
@@ -7037,7 +7041,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
                 caller_requested_row_id=self._caller_requested_row_id,
             )
             columns = self._pk_fusion.inject(columns)
-        if columns:
+        if columns is not None:
             self._vector_query.select(columns)
             self._fts_query.select(columns)
         # An Expr has no truth value (it raises on bool()), so test for it
