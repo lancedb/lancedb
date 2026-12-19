@@ -222,3 +222,13 @@ def test_colpali_invalid_pooling_settings(model_loading, strategy, kwargs):
             **kwargs,
         )
     model_class.from_pretrained.assert_not_called()
+
+
+@pytest.mark.parametrize("factor", [0, -1])
+def test_colpali_bad_factor(model_loading, factor):
+    _, model_class = model_loading
+    with pytest.raises(ValueError, match="pool_factor"):
+        colpali.ColPaliEmbeddings(
+            model_name="vidore/colpali-v1.3", device="cpu", pool_factor=factor
+        )
+    model_class.from_pretrained.assert_not_called()
