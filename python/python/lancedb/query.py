@@ -5762,7 +5762,7 @@ def _empty_hybrid_results(
         [vector_results.schema, fts_results.schema],
     )
     empty = combined_schema.empty_table()
-    empty = empty.append_column("_relevance_score", pa.array([], type=pa.float32()))
+    empty = Reranker._set_relevance_scores(empty, pa.array([], type=pa.float32()))
     if not with_row_ids and "_rowid" in empty.column_names:
         empty = empty.drop(["_rowid"])
     # Match the columns a non-empty result has for this reranker. Call the
