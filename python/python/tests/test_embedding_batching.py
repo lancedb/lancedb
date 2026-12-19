@@ -1188,3 +1188,19 @@ def test_masked_text_scalar():
     result = provider.compute_source_embeddings(np.ma.array("hidden", mask=True))
     assert result == [None]
     assert calls == []
+
+
+@pytest.mark.parametrize("provider", ["open-clip", "siglip"])
+def test_masked_image_rows(provider, monkeypatch):
+    func = get_registry().get(provider).model_construct(batch_size=1, max_retries=0)
+    calls = []
+
+    def encode(self, image):
+        calls.append(image)
+        return [1.0]
+
+    monkeypatch.setattr(type(func), "generate_image_embedding", encode)
+    assert func.compute_source_embeddings(np.ma.array(b"hidden", mask=True)) == [None]
+    images = np.ma.array([b"visible", b"hidden"], mask=[False, True])
+    assert func.compute_source_embeddings_with_retry(images) == [[1.0], None]
+    assert calls == [b"visible"]
