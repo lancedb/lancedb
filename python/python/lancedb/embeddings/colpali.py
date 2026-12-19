@@ -7,8 +7,10 @@ from logging import warning
 from typing import List, Union, Optional, Any, Callable, Tuple
 from urllib.error import HTTPError
 from urllib.parse import urlparse
+from urllib.request import url2pathname
 import numpy as np
 import io
+import os
 import warnings
 from pydantic import Field
 
@@ -302,7 +304,8 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         try:
             for image in images:
                 if isinstance(image, str):
-                    if urlparse(image).scheme in ("http", "https"):
+                    parsed = urlparse(image)
+                    if parsed.scheme in ("http", "https"):
                         image_bytes = self._fetch_image_url(image)
                         with (
                             io.BytesIO(image_bytes) as stream,
@@ -310,7 +313,17 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
                         ):
                             pil_images.append(im.copy())
                     else:
-                        with PIL_Image.open(image) as im:
+                        path = image
+                        if parsed.scheme == "file":
+                            uri_path = parsed.path
+                            if parsed.netloc and parsed.netloc.lower() != "localhost":
+                                if os.name != "nt":
+                                    raise ValueError(
+                                        "file URI authority must be localhost on POSIX"
+                                    )
+                                uri_path = f"//{parsed.netloc}{uri_path}"
+                            path = url2pathname(uri_path)
+                        with PIL_Image.open(path) as im:
                             pil_images.append(im.copy())
                 elif isinstance(image, bytes):
                     with io.BytesIO(image) as stream, PIL_Image.open(stream) as im:
