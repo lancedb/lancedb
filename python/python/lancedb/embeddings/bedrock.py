@@ -328,7 +328,8 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
             to Bedrock (which rejects empty ``inputText``); their entry is None.
         """
         values = [
-            None if isinstance(text, str) and not text else text for text in texts
+            None if isinstance(text, str) and not text else text
+            for text in self.sanitize_input(texts)
         ]
         failed = threading.Event()
         if self.name.split(".")[0] == "cohere":
