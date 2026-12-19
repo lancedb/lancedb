@@ -834,6 +834,13 @@ def _is_arrow_ready(values: Any) -> bool:
     return True
 
 
+def _hashable_map_key(value: Any) -> Any:
+    """Keep list-like Arrow map keys hashable, including nested lists."""
+    if isinstance(value, (list, tuple)):
+        return tuple(_hashable_map_key(item) for item in value)
+    return value
+
+
 def _model_value_to_arrow_compatible(value: Any) -> Any:
     # model_dump() keeps Enum members, and Arrow cannot convert a member of a
     # plain Enum (one without a str or int mixin). Write its value instead,
@@ -858,7 +865,9 @@ def _model_value_to_arrow_compatible(value: Any) -> Any:
     if isinstance(value, dict):
         # Keys of dict fields, which are stored as maps, need the same conversion.
         return {
-            _model_value_to_arrow_compatible(k): _model_value_to_arrow_compatible(v)
+            _hashable_map_key(_model_value_to_arrow_compatible(k)): (
+                _model_value_to_arrow_compatible(v)
+            )
             for k, v in value.items()
         }
     if isinstance(value, list):
