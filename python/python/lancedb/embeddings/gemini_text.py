@@ -54,8 +54,11 @@ def _validate_finite_numeric_vector(
             f"Gemini returned shape {raw.shape} at index {index}, "
             f"expected ({expected_dim},)"
         )
-    if not np.issubdtype(raw.dtype, np.number) or np.issubdtype(
-        raw.dtype, np.complexfloating
+    # NumPy promotes booleans in mixed lists to numbers and treats timedeltas
+    # as integers. Neither represents a real embedding coordinate.
+    if raw.dtype.kind not in "iuf" or (
+        not isinstance(values, np.ndarray)
+        and any(isinstance(value, (bool, np.bool_)) for value in values)
     ):
         raise ValueError(
             f"Gemini returned non-numeric embedding values at index {index}"
