@@ -2629,3 +2629,35 @@ def test_model_to_dict_converts_values_regardless_of_annotation(row):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         assert repr(model_to_dict(row)) == repr(converted)
+
+
+@pytest.mark.skipif(
+    Version(pydantic.VERSION) < Version("2.11"),
+    reason="validate_by_alias requires pydantic>=2.11",
+)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("validate_by_alias", [False, True])
+async def test_to_pydantic_forbidden_extras_respect_disabled_aliases(
+    mem_db, mem_db_async, validate_by_alias
+):
+    class Item(LanceModel):
+        model_config = pydantic.ConfigDict(
+            extra="forbid", validate_by_name=True, validate_by_alias=validate_by_alias
+        )
+        id: int
+        vector: Vector(2)
+        distance: float = Field(default=9.0, alias="_distance")
+
+    data = pa.table(
+        {"id": [1], "vector": pa.array([[1.0, 2.0]], type=pa.list_(pa.float32(), 2))}
+    )
+    tbl = mem_db.create_table("alias_metadata", data=data)
+    async_tbl = await mem_db_async.create_table("alias_metadata", data=data)
+
+    [result] = tbl.search([1.0, 2.0]).limit(1).to_pydantic(Item)
+    [async_result] = (
+        await async_tbl.vector_search([1.0, 2.0]).limit(1).to_pydantic(Item)
+    )
+    expected = 0.0 if validate_by_alias else 9.0
+    assert result.distance == expected
+    assert async_result.distance == expected
