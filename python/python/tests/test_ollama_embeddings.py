@@ -31,6 +31,8 @@ def ollama_embeddings():
             embeddings = embeddings[:-1]
         elif body["model"] == "long-reply":
             embeddings.append([0.0, 0.0])
+        elif body["model"] == "nonfinite-reply":
+            embeddings[0][0] = "NaN"
         return httpx.Response(200, json={"embeddings": embeddings})
 
     function = (
@@ -256,3 +258,33 @@ def test_ollama_ndims_probes_again_when_options_change(ollama_embeddings, monkey
     assert function.ndims() == 2
     function.options["num_ctx"] = 3
     assert function.ndims() == 3
+
+
+@pytest.mark.parametrize(
+    "vector",
+    [[None], [True], ["bad"], [float("nan")], [float("inf")], [-float("inf")], [[1.0]]],
+)
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_query_embeddings"]
+)
+def test_ollama_rejects_invalid_vector_components(monkeypatch, vector, method):
+    func = get_registry().get("ollama").create(max_retries=0)
+    monkeypatch.setattr(type(func), "_compute_embedding", lambda self, texts: [vector])
+
+    with pytest.raises(ValueError, match="invalid embedding at index 0"):
+        getattr(func, method)("hello")
+    assert "_dimension_cache" not in func.__dict__
+
+    monkeypatch.setattr(
+        type(func), "_compute_embedding", lambda self, texts: [[1.0, 2.0]]
+    )
+    assert getattr(func, method)("hello") == [[1.0, 2.0]]
+    assert func.ndims() == 2
+
+
+def test_ollama_rejects_nonfinite_sdk_response(ollama_embeddings):
+    function, requests = ollama_embeddings
+    function.name = "nonfinite-reply"
+    with pytest.raises(ValueError, match="invalid embedding at index 0"):
+        function.compute_query_embeddings("hello")
+    assert len(requests) == 1
