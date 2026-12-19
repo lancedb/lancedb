@@ -7,7 +7,6 @@ import os
 import urllib.parse as urlparse
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
-from urllib.request import url2pathname
 
 import numpy as np
 import pyarrow as pa
@@ -16,7 +15,7 @@ from pydantic import Field, PrivateAttr
 from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
 from .registry import register
-from .utils import IMAGES
+from .utils import IMAGES, _file_uri_to_path
 
 if TYPE_CHECKING:
     import PIL
@@ -182,7 +181,7 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
             if not parsed.scheme:
                 return PIL_Image.open(image)
             if parsed.scheme == "file":
-                return PIL_Image.open(url2pathname(parsed.path))
+                return PIL_Image.open(_file_uri_to_path(parsed))
             if parsed.scheme in ("http", "https"):
                 return PIL_Image.open(io.BytesIO(self._fetch_image_url(image)))
             raise NotImplementedError(
