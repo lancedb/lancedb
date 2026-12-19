@@ -1609,6 +1609,9 @@ impl Database for ListingDatabase {
                 .drop_table(name, namespace_path)
                 .await;
         }
+        // The name becomes a path under the database root and is removed recursively,
+        // so a name that could escape its directory must be refused before the drop.
+        validate_table_name(name)?;
         self.drop_tables(vec![name.to_string()]).await
     }
 
@@ -2171,6 +2174,29 @@ mod tests {
                 "opening {name:?} did not report an invalid table name"
             );
         }
+    }
+
+    /// Dropping a table under an invalid name is refused too. The name is joined onto
+    /// the database root and removed recursively, so `bad/name` or an empty name would
+    /// otherwise reach a directory outside the table it names.
+    #[tokio::test]
+    async fn test_drop_table_rejects_invalid_names() {
+        let (tempdir, db) = setup_database().await;
+        let traversed = tempdir.path().join("bad").join("name.lance");
+        let root_lance = tempdir.path().join(".lance");
+        create_dir_all(&traversed).unwrap();
+        create_dir_all(&root_lance).unwrap();
+
+        for name in INVALID_TABLE_NAMES {
+            let result = db.drop_table(name, &[]).await;
+
+            assert!(
+                matches!(result, Err(Error::InvalidTableName { .. })),
+                "dropping {name:?} did not report an invalid table name"
+            );
+        }
+        assert!(traversed.exists(), "a drop escaped into a subdirectory");
+        assert!(root_lance.exists(), "a drop removed the root .lance dir");
     }
 
     /// A connection made to a dataset path cannot also be a database directory. The
