@@ -1044,12 +1044,13 @@ def _model_value_to_arrow_compatible(value: Any) -> Any:
             value = list(value)
     if isinstance(value, dict):
         # Keys of dict fields, which are stored as maps, need the same conversion.
-        return {
-            _hashable_map_key(_model_value_to_arrow_compatible(k)): (
-                _model_value_to_arrow_compatible(v)
-            )
-            for k, v in value.items()
-        }
+        result = {}
+        for key, item in value.items():
+            key = _hashable_map_key(_model_value_to_arrow_compatible(key))
+            if key in result:
+                raise ValueError("Cannot write a duplicate map key after conversion")
+            result[key] = _model_value_to_arrow_compatible(item)
+        return result
     if isinstance(value, list):
         if type(value) is list and _ARROW_READY_TYPES.issuperset(map(type, value)):
             return value
