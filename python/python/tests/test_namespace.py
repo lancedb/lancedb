@@ -4076,7 +4076,7 @@ def test_branch_vector_offset_not_pushed_down_short(tmp_path):
             {"id": 3, "vector": [2.0, 0.0]},
         ],
     )
-    branch = table.branches.create("exp", from_version=1)
+    table.branches.create("exp", from_version=1)
     ns = _RecordingDirectoryNamespace(tmp_path)
     pushed_db = LanceNamespaceDBConnection(
         ns, namespace_client_pushdown_operations=["QueryTable"]
@@ -4158,9 +4158,7 @@ def test_live_branch_hybrid_commit_between_legs_stays_pinned(tmp_path):
             if not committed:
                 committed.append(True)
                 # Land a commit on the branch after the first leg read.
-                branch.add(
-                    [{"id": 3, "vector": [0.1, 0.1], "text": "hello late"}]
-                )
+                branch.add([{"id": 3, "vector": [0.1, 0.1], "text": "hello late"}])
             return data
 
     pushed_db = LanceNamespaceDBConnection(

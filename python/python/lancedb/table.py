@@ -320,9 +320,17 @@ def _cheapest_count_column(schema: pa.Schema) -> Optional[str]:
     """
 
     def width(data_type: pa.DataType) -> int:
-        if pa.types.is_boolean(data_type) or pa.types.is_int8(data_type) or pa.types.is_uint8(data_type):
+        if (
+            pa.types.is_boolean(data_type)
+            or pa.types.is_int8(data_type)
+            or pa.types.is_uint8(data_type)
+        ):
             return 1
-        if pa.types.is_int16(data_type) or pa.types.is_uint16(data_type) or pa.types.is_float16(data_type):
+        if (
+            pa.types.is_int16(data_type)
+            or pa.types.is_uint16(data_type)
+            or pa.types.is_float16(data_type)
+        ):
             return 2
         if (
             pa.types.is_int32(data_type)

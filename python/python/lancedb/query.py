@@ -6097,7 +6097,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         if table is None:
             return
         operations = getattr(table, "_pushdown_operations", None)
-        if not isinstance(operations, (set, frozenset)) or "QueryTable" not in operations:
+        if (
+            not isinstance(operations, (set, frozenset))
+            or "QueryTable" not in operations
+        ):
             return
         if getattr(table, "_checkout_version", None) is not None:
             return
