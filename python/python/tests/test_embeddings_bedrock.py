@@ -808,3 +808,23 @@ def test_bedrock_direct_generate_embeddings_accepts_scalar_numpy(model_name, val
     else:
         assert vectors == [None]
         assert client.calls == []
+
+
+@pytest.mark.parametrize("override", [None, "search_query"])
+def test_direct_bedrock_source_mode(override):
+    func = (
+        get_registry()
+        .get("bedrock-text")
+        .create(
+            name="cohere.embed-english-v3",
+            source_input_type="classification",
+            batch_size=1,
+        )
+    )
+    client = _CohereBatchBedrockClient(ndims=2)
+    func.__dict__["client"] = client
+    kwargs = {"input_type": override} if override else {}
+    func.generate_embeddings(["one", None, "two"], **kwargs)
+    assert [call["input_type"] for call in client.calls] == [
+        override or "classification"
+    ] * 2
