@@ -3399,6 +3399,10 @@ class LanceQueryBuilder(ABC):
         uses aliases needs ``populate_by_name=True`` (or ``validate_by_name=True``)
         in its ``model_config`` to be read back.
 
+        Arrow maps with duplicate keys raise ``ValueError`` when converted
+        to dictionaries. Resolve duplicate keys before converting to models,
+        or use ``to_arrow()`` to preserve every map entry.
+
         Parameters
         ----------
         model: Type[LanceModel]
@@ -8404,6 +8408,10 @@ class AsyncQueryBase(object):
         Nested models are stored under their field names. A nested model that
         uses aliases needs ``populate_by_name=True`` (or ``validate_by_name=True``)
         in its ``model_config`` to be read back.
+
+        Arrow maps with duplicate keys raise ``ValueError`` when converted
+        to dictionaries. Resolve duplicate keys before converting to models,
+        or use ``to_arrow()`` to preserve every map entry.
 
         Parameters
         ----------
