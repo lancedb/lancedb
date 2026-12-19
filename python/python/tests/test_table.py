@@ -4252,6 +4252,41 @@ def test_bad_vector_scan_skips_parent_indices_for_clean_vectors(
     assert calls
 
 
+@pytest.mark.parametrize("force_legacy", [False, True], ids=["installed", "fallback"])
+def test_create_float16_vectors_uses_supported_nan_kernel(
+    mem_db: DBConnection, monkeypatch, force_legacy
+):
+    is_nan = table_module.pc.is_nan
+    expected_type = pa.float16()
+    if force_legacy:
+        monkeypatch.setattr(table_module, "_float16_is_nan_supported", lambda: False)
+        expected_type = pa.float32()
+    else:
+        try:
+            is_nan(pa.array(np.empty(0, dtype=np.float16)))
+        except pa.ArrowNotImplementedError:
+            expected_type = pa.float32()
+
+    scanned_types = []
+
+    def track_is_nan(values):
+        # Skip the one-time kernel capability probe.
+        if len(values):
+            scanned_types.append(values.type)
+        return is_nan(values)
+
+    monkeypatch.setattr(table_module.pc, "is_nan", track_is_nan)
+    values = pa.array(
+        np.array([1, 2, -0.0, 4, 5, 6, np.inf, -np.inf], dtype=np.float16)
+    )
+    vectors = pa.FixedSizeListArray.from_arrays(values, 2).slice(1)
+    data = pa.table({"vector": vectors})
+    table = mem_db.create_table("fp16", data.to_reader(max_chunksize=2))
+
+    assert table.to_arrow().equals(data)
+    assert scanned_types == [expected_type, expected_type]
+
+
 def test_add_with_nans(mem_db: DBConnection):
     schema = pa.schema(
         [
