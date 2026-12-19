@@ -616,7 +616,15 @@ def _(value: pa.TimestampScalar):
     if not value.is_valid:
         return value_to_sql(None)
     if value.type.unit != "ns":
-        return value_to_sql(value.as_py())
+        try:
+            timestamp = value.as_py()
+        except OverflowError:
+            # Only bypass Python for out-of-range dates. A numeric cast
+            # truncates negative fractions toward zero at lower precision.
+            unit = _ARROW_TIME_UNITS[value.type.unit]
+            tz = 'Some("UTC")' if value.type.tz is not None else "None"
+            return f"arrow_cast({value.value}, 'Timestamp({unit}, {tz})')"
+        return value_to_sql(timestamp)
     # Arrow can format nanoseconds directly, without a pandas Timestamp.
     # Use UTC for zoned values so the literal preserves the instant.
     timestamp = (
