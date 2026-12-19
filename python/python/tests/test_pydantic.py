@@ -3680,7 +3680,7 @@ async def test_map_validation_sources(mem_db, mem_db_async, shape, collision):
         class Row(LanceModel):
             model_config = pydantic.ConfigDict(extra="allow")
             id: int
-            __pydantic_extra__: dict[str, dict[frozenset[int], str]] = Field(init=False)
+            __pydantic_extra__: dict[str, dict[frozenset[int], str]]
 
         data = pa.table({"id": [1], "stored": pa.array([pairs], type=map_type)})
     else:
@@ -3776,7 +3776,9 @@ async def test_effective_structured_map_alias(mem_db, mem_db_async, shape, colli
             raw = [raw]
             struct_type = pa.list_(struct_type)
     elif shape == "type_alias":
-        annotation = TypeAliasType("ChildAlias", Child)
+        annotation = TypeAliasType("Children", list[Child])
+        raw = [raw]
+        struct_type = pa.list_(struct_type)
     elif shape == "annotated_list":
         annotation = list[Annotated[Child, Field(description="item")]]
         raw = [raw]
