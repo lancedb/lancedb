@@ -203,3 +203,22 @@ def test_colpali_accepts_unhashable_pooling_callable(model_loading):
 
     LambdaTokenPooler.assert_called_once_with(pool_func=pool)
     assert provider._token_pooler is LambdaTokenPooler.return_value
+
+
+@pytest.mark.parametrize(
+    "strategy, kwargs",
+    [
+        ("hierarchial", {}),
+        ("lambda", {"pooling_func": 42}),
+    ],
+)
+def test_colpali_invalid_pooling_settings(model_loading, strategy, kwargs):
+    _, model_class = model_loading
+    with pytest.raises(ValueError, match="pooling_"):
+        colpali.ColPaliEmbeddings(
+            model_name="vidore/colpali-v1.3",
+            device="cpu",
+            pooling_strategy=strategy,
+            **kwargs,
+        )
+    model_class.from_pretrained.assert_not_called()
