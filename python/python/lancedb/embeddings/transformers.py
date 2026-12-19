@@ -110,7 +110,12 @@ class TransformersEmbeddingFunction(EmbeddingFunction):
                 raise ValueError(
                     f"Pooled embedding shape {tuple(emb.shape)}, expected {expected}"
                 )
-            embedding.append(emb.tolist())
+            vector = emb.tolist()
+            if not np.isfinite(vector).all():
+                raise ValueError(
+                    "Transformer returned non-finite pooled embedding values"
+                )
+            embedding.append(vector)
 
         return embedding
 
