@@ -392,3 +392,14 @@ def test_update_string_column_rejects_uuid(mem_db):
     with pytest.raises(ValueError, match="Utf8"):
         table.update(values={"id": UUIDS[0]})
     assert table.to_arrow()["id"].to_pylist() == ["a"]
+
+
+@pytest.mark.parametrize("dtype,scale", [(pa.date32(), 1), (pa.date64(), 86400000)])
+@pytest.mark.parametrize("days", [-800000, 4000000])
+def test_update_arrow_date_outside_python_range(mem_db, dtype, scale, days):
+    table = mem_db.create_table("dates", pa.table({"d": pa.array([0], type=dtype)}))
+    value = pa.scalar(days * scale, type=dtype)
+    table.update(values={"d": value})
+    assert table.to_arrow()["d"][0].value == value.value
+    table.update(values={"d": pa.scalar(None, type=dtype)})
+    assert table.to_arrow()["d"].null_count == 1
