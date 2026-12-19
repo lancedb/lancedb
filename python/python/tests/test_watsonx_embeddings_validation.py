@@ -122,7 +122,7 @@ def test_missing_credentials_are_not_retried(env, error, match):
             "lancedb.embeddings.watsonx.attempt_import_or_raise",
             side_effect=fake_import,
         ),
-        patch("time.sleep") as sleep,
+        patch("lancedb.embeddings.utils._wait_for_retry") as sleep,
         pytest.raises(error, match=match),
     ):
         func.compute_source_embeddings_with_retry(["hello"])
