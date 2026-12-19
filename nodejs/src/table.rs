@@ -12,9 +12,9 @@ use lancedb::table::{
     AddDataMode, ColumnAlteration as LanceColumnAlteration, DeltaRef as LanceDbDeltaRef,
     FieldMetadataUpdate as LanceFieldMetadataUpdate, FtsToken as LanceDbFtsToken,
     FunctionRefreshPlanningConfig as LanceFunctionRefreshPlanningConfig,
-    FunctionRefreshPodResources as LanceFunctionRefreshPodResources, NaNVectorBehavior,
-    NewColumnTransform, Ref, StagedWrite as LanceDbStagedWrite, Table as LanceDbTable,
-    TableDelta as LanceDbTableDelta, Transaction as LanceDbTransaction,
+    FunctionRefreshPodResources as LanceFunctionRefreshPodResources, NewColumnTransform, Ref,
+    StagedWrite as LanceDbStagedWrite, Table as LanceDbTable, TableDelta as LanceDbTableDelta,
+    Transaction as LanceDbTransaction,
 };
 use napi::Env;
 use napi::bindgen_prelude::*;
@@ -1683,7 +1683,7 @@ impl Table {
     pub fn merge_insert(&self, on: Vec<String>) -> napi::Result<NativeMergeInsertBuilder> {
         let on: Vec<_> = on.iter().map(String::as_str).collect();
         let mut builder = self.inner_ref()?.merge_insert(on.as_slice());
-        builder.on_nan_vectors(NaNVectorBehavior::Keep);
+        builder.keep_bad_vector_values();
         Ok(builder.into())
     }
 

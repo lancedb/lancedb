@@ -560,7 +560,8 @@ impl Table {
     /// present. Safe schema conversions (such as lossless numeric widening,
     /// string/binary normalization, JSON/blob coercion, and list-to-vector
     /// casting) run automatically, and NaN or null vector elements are
-    /// rejected unless overridden with [`MergeInsertBuilder::on_nan_vectors`].
+    /// rejected unless overridden with [`MergeInsertBuilder::on_bad_vector_values`]
+    /// or [`MergeInsertBuilder::keep_bad_vector_values`].
     ///
     /// # Arguments
     ///

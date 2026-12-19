@@ -19,11 +19,23 @@ use crate::data::scannable::{IntoScannable, Scannable, scannable_with_partial_em
 use crate::embeddings::EmbeddingRegistry;
 use crate::error::{Error, Result};
 
-use super::{BaseTable, NaNVectorBehavior, NativeTable};
+use super::{BadVectorValueHandling, BaseTable, NativeTable};
 
 pub(crate) mod lsm;
 
 pub const DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES: usize = 64 * 1024 * 1024;
+
+pub(crate) fn apply_merge_bad_vector_handling(
+    plan: Arc<dyn datafusion_physical_plan::ExecutionPlan>,
+    handling: Option<BadVectorValueHandling>,
+) -> Result<Arc<dyn datafusion_physical_plan::ExecutionPlan>> {
+    match handling {
+        Some(handling) => {
+            super::datafusion::bad_vector_values::handle_bad_vector_values(plan, handling)
+        }
+        None => Ok(plan),
+    }
+}
 
 enum PreparedMergeSource {
     Provider(Arc<dyn TableProvider>),
@@ -36,14 +48,14 @@ struct MergeCastProvider {
     inner: Arc<dyn TableProvider>,
     table_schema: arrow_schema::SchemaRef,
     output_schema: arrow_schema::SchemaRef,
-    on_nan_vectors: NaNVectorBehavior,
+    on_bad_vector_values: Option<BadVectorValueHandling>,
 }
 
 impl MergeCastProvider {
     fn try_new(
         inner: Arc<dyn TableProvider>,
         table_schema: arrow_schema::SchemaRef,
-        on_nan_vectors: NaNVectorBehavior,
+        on_bad_vector_values: Option<BadVectorValueHandling>,
     ) -> Result<Self> {
         let source_schema = inner.schema();
         validate_merge_source_fields(source_schema.fields(), table_schema.fields(), "")?;
@@ -56,7 +68,7 @@ impl MergeCastProvider {
             inner,
             table_schema,
             output_schema,
-            on_nan_vectors,
+            on_bad_vector_values,
         })
     }
 }
@@ -82,12 +94,8 @@ impl TableProvider for MergeCastProvider {
         let plan =
             super::datafusion::cast::cast_to_table_schema_for_merge(plan, &self.table_schema)
                 .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
-        let plan = if matches!(self.on_nan_vectors, NaNVectorBehavior::Error) {
-            super::datafusion::reject_nan::reject_nan_vectors(plan)
-                .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?
-        } else {
-            plan
-        };
+        let plan = apply_merge_bad_vector_handling(plan, self.on_bad_vector_values)
+            .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
         super::datafusion::scannable_exec::apply_projection(plan, projection)
     }
 }
@@ -95,29 +103,25 @@ impl TableProvider for MergeCastProvider {
 fn wrap_prepared_source_with_cast(
     prepared: PreparedMergeSource,
     table_schema: arrow_schema::SchemaRef,
-    on_nan_vectors: NaNVectorBehavior,
+    on_bad_vector_values: Option<BadVectorValueHandling>,
 ) -> Result<PreparedMergeSource> {
     match prepared {
         PreparedMergeSource::Provider(provider) => Ok(PreparedMergeSource::Provider(Arc::new(
-            MergeCastProvider::try_new(provider, table_schema, on_nan_vectors)?,
+            MergeCastProvider::try_new(provider, table_schema, on_bad_vector_values)?,
         ))),
         PreparedMergeSource::Batches(batches) => {
             let provider = Arc::new(super::datafusion::scannable_exec::ScannableProvider::new(
                 Box::new(batches),
             ));
             Ok(PreparedMergeSource::Provider(Arc::new(
-                MergeCastProvider::try_new(provider, table_schema, on_nan_vectors)?,
+                MergeCastProvider::try_new(provider, table_schema, on_bad_vector_values)?,
             )))
         }
         PreparedMergeSource::Stream(stream) => {
             let plan = Arc::new(lance_datafusion::exec::OneShotExec::new(stream));
             let plan =
                 super::datafusion::cast::cast_to_table_schema_for_merge(plan, &table_schema)?;
-            let plan = if matches!(on_nan_vectors, NaNVectorBehavior::Error) {
-                super::datafusion::reject_nan::reject_nan_vectors(plan)?
-            } else {
-                plan
-            };
+            let plan = apply_merge_bad_vector_handling(plan, on_bad_vector_values)?;
             Ok(PreparedMergeSource::Stream(
                 datafusion_physical_plan::execute_stream(
                     plan,
@@ -257,7 +261,7 @@ pub struct MergeInsertBuilder {
     pub(crate) source_collect_threshold_bytes: usize,
     pub(crate) allow_external_blob_outside_bases: bool,
     pub(crate) embedding_registry: Option<Arc<dyn EmbeddingRegistry>>,
-    pub(crate) on_nan_vectors: NaNVectorBehavior,
+    pub(crate) on_bad_vector_values: Option<BadVectorValueHandling>,
 }
 
 impl MergeInsertBuilder {
@@ -282,7 +286,7 @@ impl MergeInsertBuilder {
             source_collect_threshold_bytes: DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             allow_external_blob_outside_bases: false,
             embedding_registry,
-            on_nan_vectors: NaNVectorBehavior::default(),
+            on_bad_vector_values: Some(BadVectorValueHandling::Error),
         }
     }
 
@@ -291,14 +295,20 @@ impl MergeInsertBuilder {
         self
     }
 
-    /// Configure how to handle NaN values and null elements in vector columns.
+    /// Configure how NaN values and null elements in vector columns are handled.
     ///
     /// By default, vectors containing NaN values or null elements are rejected
-    /// with an error. Whole null vectors are allowed. Setting this to
-    /// [`NaNVectorBehavior::Keep`] allows NaN values and null elements to be
-    /// written without indexing or searchability.
-    pub fn on_nan_vectors(&mut self, behavior: NaNVectorBehavior) -> &mut Self {
-        self.on_nan_vectors = behavior;
+    /// with an error ([`BadVectorValueHandling::Error`]). Whole null vectors are
+    /// always allowed.
+    pub fn on_bad_vector_values(&mut self, handling: BadVectorValueHandling) -> &mut Self {
+        self.on_bad_vector_values = Some(handling);
+        self
+    }
+
+    /// Allow NaN values and null elements inside vector columns to be written
+    /// as-is without indexing or searchability.
+    pub fn keep_bad_vector_values(&mut self) -> &mut Self {
+        self.on_bad_vector_values = None;
         self
     }
 
@@ -603,7 +613,7 @@ pub(crate) async fn execute_merge_insert(
         &table_definition,
         params.embedding_registry.as_ref(),
     )?;
-    let on_nan_vectors = params.on_nan_vectors;
+    let on_bad_vector_values = params.on_bad_vector_values;
     match lsm::lsm_dispatch_decision(table, &params).await? {
         lsm::LsmDispatch::Lsm(plan) => {
             // Apply safe schema casts, partial embeddings, and NaN vector checks
@@ -613,11 +623,7 @@ pub(crate) async fn execute_merge_insert(
             );
             let exec_plan =
                 super::datafusion::cast::cast_to_table_schema_for_merge(exec_plan, &schema)?;
-            let exec_plan = if matches!(on_nan_vectors, NaNVectorBehavior::Error) {
-                super::datafusion::reject_nan::reject_nan_vectors(exec_plan)?
-            } else {
-                exec_plan
-            };
+            let exec_plan = apply_merge_bad_vector_handling(exec_plan, on_bad_vector_values)?;
             let source = datafusion_physical_plan::execute_stream(
                 exec_plan,
                 Arc::new(datafusion_execution::TaskContext::default()),
@@ -646,7 +652,7 @@ pub(crate) async fn execute_merge_insert(
         prepare_merge_source(new_data, params.source_collect_threshold_bytes),
     )
     .await?;
-    let prepared = wrap_prepared_source_with_cast(prepared, schema.clone(), on_nan_vectors)?;
+    let prepared = wrap_prepared_source_with_cast(prepared, schema.clone(), on_bad_vector_values)?;
 
     let dataset = table.dataset.get().await?;
     let on = params.on.clone();
@@ -1304,9 +1310,7 @@ mod tests {
         )
         .unwrap();
         let mut merge = table.merge_insert(&["id"]);
-        merge
-            .on_nan_vectors(crate::table::NaNVectorBehavior::Keep)
-            .when_not_matched_insert_all();
+        merge.keep_bad_vector_values().when_not_matched_insert_all();
         let res = merge
             .execute(Box::new(RecordBatchIterator::new(
                 [Ok(nan_batch)],
@@ -1904,7 +1908,7 @@ mod tests {
         let cast_provider = super::MergeCastProvider::try_new(
             rescannable,
             table_schema.clone(),
-            crate::table::NaNVectorBehavior::Error,
+            Some(crate::table::BadVectorValueHandling::Error),
         )
         .unwrap();
         assert!(lance_arrow::json::is_arrow_json_field(
@@ -1941,7 +1945,7 @@ mod tests {
         let prepared = super::wrap_prepared_source_with_cast(
             prepared,
             table_schema.clone(),
-            crate::table::NaNVectorBehavior::Error,
+            Some(crate::table::BadVectorValueHandling::Error),
         )
         .unwrap();
         let super::PreparedMergeSource::Stream(stream) = prepared else {
@@ -1964,7 +1968,7 @@ mod tests {
         let empty_prepared = super::wrap_prepared_source_with_cast(
             empty_prepared,
             table_schema,
-            crate::table::NaNVectorBehavior::Error,
+            Some(crate::table::BadVectorValueHandling::Error),
         )
         .unwrap();
         let super::PreparedMergeSource::Provider(empty_provider) = empty_prepared else {
