@@ -33,6 +33,8 @@ from typing import (
     Type,
     TypeVar,
     Union,
+    get_args,
+    get_type_hints,
     runtime_checkable,
 )
 
@@ -41,8 +43,9 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pydantic
+from pydantic.fields import FieldInfo
 from pydantic_core import PydanticUndefined
-from typing_extensions import Annotated
+from typing_extensions import Annotated, is_typeddict
 
 from lancedb._lancedb import (
     _parse_field_path,
@@ -58,7 +61,7 @@ from .embeddings.registry import _embedding_for_column
 from .exceptions import PaginationUnsupportedError, UnsupportedMetadata
 from .query_result import AsyncQueryResult, QueryPage, QueryResult, _track_total_hits
 from .expr import Expr
-from .pydantic import _hashable_map_key
+from .pydantic import _hashable_map_key, _unwrap_optional_annotation
 from .rerankers.base import Reranker
 from .rerankers.rrf import RRFReranker
 from .rerankers.util import check_reranker_result
@@ -270,36 +273,77 @@ def _maps_to_dicts(value: Any, arrow_type: pa.DataType) -> Any:
     return value
 
 
-def _check_map_keys(raw: Any, parsed: Any) -> None:
+def _check_struct_fields(raw, parsed, fields, config):
+    """Match each output to the input path Pydantic actually read."""
+    for name, field in fields.items():
+        if isinstance(parsed, Mapping) and name not in parsed:
+            continue
+        alias = field.validation_alias or field.alias
+        choices = ()
+        if alias is not None and config.get("validate_by_alias", True):
+            choices = _alias_choices(alias)
+        if not choices or config.get(
+            "validate_by_name", config.get("populate_by_name", False)
+        ):
+            choices = (*choices, name)
+        for choice in choices:
+            if _has_alias_value(choice, raw):
+                value = (
+                    choice.search_dict_for_path(raw)
+                    if isinstance(choice, pydantic.AliasPath)
+                    else raw[choice]
+                )
+                item = (
+                    parsed[name]
+                    if isinstance(parsed, Mapping)
+                    else getattr(parsed, name)
+                )
+                _check_map_keys(value, item, field.annotation)
+                break
+
+
+def _check_map_keys(raw: Any, parsed: Any, annotation=None) -> None:
     """Check each reader after validation, when its key coercions are known."""
+    if not isinstance(raw, (dict, list)):
+        return
+    annotation = _unwrap_optional_annotation(annotation) or annotation
     if isinstance(parsed, pydantic.RootModel):
-        _check_map_keys(raw, parsed.root)
+        _check_map_keys(raw, parsed.root, type(parsed).model_fields["root"].annotation)
     elif isinstance(parsed, pydantic.BaseModel) and isinstance(raw, dict):
         model = type(parsed)
-        config = model.model_config
-        for name, field in model.model_fields.items():
-            alias = field.validation_alias or field.alias
-            choices = ()
-            if alias is not None and config.get("validate_by_alias", True):
-                choices = _alias_choices(alias)
-            if not choices or config.get(
-                "validate_by_name", config.get("populate_by_name", False)
-            ):
-                choices = (*choices, name)
-            for choice in choices:
-                if _has_alias_value(choice, raw):
-                    value = (
-                        choice.search_dict_for_path(raw)
-                        if isinstance(choice, pydantic.AliasPath)
-                        else raw[choice]
-                    )
-                    _check_map_keys(value, getattr(parsed, name))
-                    break
+        _check_struct_fields(raw, parsed, model.model_fields, model.model_config)
+        for name, item in (parsed.model_extra or {}).items():
+            if name in raw:
+                _check_map_keys(raw[name], item)
     elif isinstance(raw, dict) and dataclasses.is_dataclass(parsed):
-        _check_map_keys(
-            raw, {f.name: getattr(parsed, f.name) for f in dataclasses.fields(parsed)}
+        cls = type(parsed)
+        fields = getattr(cls, "__pydantic_fields__", None)
+        if fields is None:
+            fields = {
+                f.name: FieldInfo.from_annotation(f.type)
+                for f in dataclasses.fields(parsed)
+            }
+        _check_struct_fields(
+            raw, parsed, fields, getattr(cls, "__pydantic_config__", {})
         )
+    elif (
+        isinstance(raw, dict)
+        and isinstance(parsed, Mapping)
+        and is_typeddict(annotation)
+    ):
+        fields = {
+            name: FieldInfo.from_annotation(hint)
+            for name, hint in get_type_hints(annotation, include_extras=True).items()
+        }
+        _check_struct_fields(
+            raw, parsed, fields, getattr(annotation, "__pydantic_config__", {})
+        )
+        for name in parsed.keys() - fields.keys():
+            if name in raw:
+                _check_map_keys(raw[name], parsed[name])
     elif isinstance(raw, dict) and isinstance(parsed, Mapping):
+        args = get_args(annotation)
+        item_type = args[1] if len(args) == 2 else None
         if len(parsed) < len(raw) and any(isinstance(k, tuple) for k in raw):
             raise ValueError(
                 "Cannot convert Arrow map with a duplicate map key to a dict"
@@ -308,10 +352,10 @@ def _check_map_keys(raw: Any, parsed: Any) -> None:
         # position for maps whose keys changed type during validation.
         if parsed.keys() <= raw.keys():
             for key, item in parsed.items():
-                _check_map_keys(raw[key], item)
+                _check_map_keys(raw[key], item, item_type)
         elif len(raw) == len(parsed) and not all(isinstance(k, str) for k in raw):
             for value, item in zip(raw.values(), parsed.values()):
-                _check_map_keys(value, item)
+                _check_map_keys(value, item, item_type)
         else:
             for key in raw.keys() & parsed.keys():
                 _check_map_keys(raw[key], parsed[key])
@@ -320,8 +364,9 @@ def _check_map_keys(raw: Any, parsed: Any) -> None:
     elif isinstance(raw, list) and isinstance(parsed, AbcSequence):
         if len(raw) != len(parsed):
             _reject_unchecked_map(raw)
+        args = get_args(annotation)
         for value, item in zip(raw, parsed):
-            _check_map_keys(value, item)
+            _check_map_keys(value, item, args[0] if args else None)
     else:
         _reject_unchecked_map(raw)
 
