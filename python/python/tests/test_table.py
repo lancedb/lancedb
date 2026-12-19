@@ -10143,6 +10143,13 @@ def test_table_uri(tmp_path):
     assert table.uri == str(tmp_path / "my_table.lance")
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows disallows ? in file names")
+def test_to_lance_literal_question_mark(tmp_path):
+    db = lancedb.connect(tmp_path / "data?local")
+    table = db.create_table("items", data=[{"x": 1}])
+    assert table.to_lance().to_table().to_pylist() == [{"x": 1}]
+
+
 def test_sanitize_data_metadata_not_stripped():
     """Regression test: dict.update() returns None, so assigning its result
     would silently replace metadata with None, causing with_metadata(None)
