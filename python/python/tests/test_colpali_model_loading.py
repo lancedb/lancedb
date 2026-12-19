@@ -303,3 +303,15 @@ def test_colpali_rejects_unpaired_masks(monkeypatch, vectors, masks):
     mask = np.ones((masks, 2), dtype=bool).view(Mask)
     with pytest.raises(ValueError, match="attention mask"):
         provider._process_embeddings(np.ones((vectors, 2, 3)).view(Features), mask)
+
+
+def test_colpali_invalid_weight_dtype(model_loading):
+    _, model_class = model_loading
+    options = dict(
+        model_name="vidore/colpali-v1.3", device="cpu", pooling_strategy=None
+    )
+    with pytest.raises(ValueError, match="dtype"):
+        colpali.ColPaliEmbeddings(**options, dtype="float61")
+    model_class.from_pretrained.assert_not_called()
+    for dtype in ("float16", "float32", "float64", "bfloat16"):
+        assert colpali.ColPaliEmbeddings(**options, dtype=dtype).dtype == dtype
