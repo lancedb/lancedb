@@ -570,3 +570,10 @@ def test_cohere_v1_consistent_width(monkeypatch, batch_size):
         None,
         [1.0, 1.0],
     ]
+
+
+def test_cohere_rejects_boolean_dimension():
+    settings = dict(name="deployment", base_url="https://example.com", api_key="key")
+    with pytest.raises(ValueError, match="output_dimension"):
+        CohereEmbeddingFunction(**settings, output_dimension=True)
+    assert CohereEmbeddingFunction(**settings, output_dimension=1).ndims() == 1
