@@ -77,6 +77,22 @@ class PylateEmbeddings(EmbeddingFunction):
     document_length: Optional[int] = None
     _model: Any = PrivateAttr(default=None)
 
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        # Only settings passed to ColBERT require a new encoder.
+        if update and not update.keys().isdisjoint(
+            {
+                "name",
+                "device",
+                "trust_remote_code",
+                "revision",
+                "query_length",
+                "document_length",
+            }
+        ):
+            copied._model = None
+        return copied
+
     @property
     def embedding_model(self):
         """Load and cache the PyLate model for this embedding function."""
