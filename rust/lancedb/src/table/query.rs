@@ -34,6 +34,7 @@ use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::projection::ProjectionExec;
 use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::union::UnionExec;
+use futures::TryStreamExt;
 use lance::dataset::mem_wal::DatasetMemWalExt;
 use lance::dataset::scanner::DatasetRecordBatchStream;
 use lance::dataset::scanner::Scanner;
@@ -47,7 +48,7 @@ use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
-    QueryTableRequest as NsQueryTableRequest, QueryTableRequestColumns,
+    CountTableRowsRequest, QueryTableRequest as NsQueryTableRequest, QueryTableRequestColumns,
     QueryTableRequestFullTextQuery, QueryTableRequestVector, StringFtsQuery, StructuredFtsQuery,
 };
 use roaring::RoaringBitmap;
@@ -150,11 +151,12 @@ pub async fn execute_query(
     }
     options.validate_scan_memory_bounds()?;
     let query = query.canonicalized()?;
-    // QueryTable pushdown runs the query server-side, but only on the main
-    // branch: the namespace request carries no branch yet, so a branch handle
-    // must fall through to local execution. Explicit local scan memory bounds
-    // also require local Embedded execution because NsQueryTableRequest has no
-    // scanner memory fields.
+    // QueryTable pushdown runs the query server-side. The request carries
+    // the handle's branch and explicitly pinned version (see
+    // `convert_to_namespace_query`), so branch and checked-out handles are
+    // authorized and read server-side on the selected snapshot. Explicit
+    // local scan memory bounds still require local Embedded execution
+    // because NsQueryTableRequest has no scanner memory fields.
     if !options.has_scan_memory_bounds()
         && let Some(admission) = resolve_namespace_query_admission(table, query.as_ref()).await?
         && let Some(ref namespace_client) = table.namespace_client
@@ -176,13 +178,33 @@ struct NamespaceQueryAdmission {
 }
 
 fn allows_namespace_query(table: &NativeTable, query: &AnyQuery) -> bool {
-    table.pushdown_operations.contains(&NamespaceClientPushdownOperation::QueryTable)
+    // Branch and pinned-version handles are admitted: the outgoing request
+    // carries `branch` and the explicitly pinned `version`, so the server
+    // authorizes and reads the selected snapshot. Live handles send no
+    // version and read the branch's latest.
+    table
+        .pushdown_operations
+        .contains(&NamespaceClientPushdownOperation::QueryTable)
         && table.namespace_client.is_some()
-        && table.dataset.current_branch().is_none()
-        // NsQueryTableRequest has no version field, so a pushed-down query would
-        // read latest and ignore the pin.
-        && table.dataset.time_travel_version().is_none()
         && !requires_local_namespace_execution(query)
+}
+
+/// A sibling table handle pinned to `version` on the handle's current
+/// branch, so namespace requests built from it carry that version
+/// selector and read one snapshot server-side.
+pub(crate) async fn pinned_namespace_table(
+    table: &NativeTable,
+    version: u64,
+) -> Result<NativeTable> {
+    let (branch, current) = table.dataset.snapshot_selectors();
+    if current == Some(version) {
+        return Ok(table.clone());
+    }
+    let wrapper = table.dataset.new_snapshot(None).await?;
+    wrapper
+        .as_time_travel(lance::dataset::refs::Ref::Version(branch, Some(version)))
+        .await?;
+    Ok(table.with_dataset(wrapper))
 }
 
 pub(crate) async fn hybrid_base_snapshot(
@@ -190,10 +212,10 @@ pub(crate) async fn hybrid_base_snapshot(
     fts: &AnyQuery,
     vector: &AnyQuery,
 ) -> Result<Option<Arc<dyn super::BaseTable>>> {
-    // QueryTable does not accept a revision. Only leave hybrid queries on the
-    // namespace pushdown path when both legs are eligible; if either leg falls
-    // back locally (for example, a binary vector column), pin both legs to one
-    // local snapshot so they cannot read different versions.
+    // Only leave hybrid queries on the namespace pushdown path when both
+    // legs are eligible; if either leg falls back locally (for example, a
+    // binary vector column), pin both legs to one local snapshot below so
+    // they cannot read different versions.
     if resolve_namespace_query_admission(table, fts)
         .await?
         .is_some()
@@ -201,7 +223,18 @@ pub(crate) async fn hybrid_base_snapshot(
             .await?
             .is_some()
     {
-        return Ok(None);
+        // Both legs push down. A checked-out handle already pins both
+        // requests to its version. A live handle would send two unpinned
+        // requests, and a commit between the FTS and vector reads could
+        // mix generations in one result, so pin the resolved version:
+        // both requests then carry the same branch/version selectors and
+        // read one snapshot server-side.
+        if table.dataset.snapshot_selectors().1.is_some() {
+            return Ok(None);
+        }
+        let pinned = table
+            .with_dataset(table.dataset.new_snapshot(None).await?);
+        return Ok(Some(Arc::new(pinned)));
     }
     let snapshot = table.dataset.new_query_snapshot().await?;
     // A dataset snapshot does not freeze live RTE memtables. This only
@@ -1771,8 +1804,11 @@ async fn execute_namespace_query(
     let mut table_id = table.namespace.clone();
     table_id.push(table.name.clone());
 
-    // Convert AnyQuery to namespace QueryTableRequest
-    let mut ns_request = convert_to_namespace_query(query)?;
+    // Convert AnyQuery to namespace QueryTableRequest, carrying the
+    // handle's branch and explicitly pinned version so the server reads
+    // the selected snapshot.
+    let (branch, version) = namespace_snapshot_selectors(table)?;
+    let mut ns_request = convert_to_namespace_query(query, branch, version)?;
     if ns_request.vector_column.is_none() {
         ns_request.vector_column = resolved_vector_column;
     }
@@ -1808,6 +1844,137 @@ async fn execute_namespace_query(
         (None, _) => inner,
     };
     Ok(DatasetRecordBatchStream::new(inner))
+}
+
+/// Whether a namespace error means the scalar count operation is not
+/// implemented by this server, so counting may fall back to a
+/// payload-free QueryTable count. Authorization and other errors are
+/// not fallback-eligible: they propagate.
+fn count_not_implemented(error: &lance::Error) -> bool {
+    match error {
+        lance::Error::NotSupported { .. } => true,
+        // Language-bridge clients surface an unimplemented Python
+        // `count_table_rows` as an IO error carrying the Python
+        // exception text.
+        lance::Error::IO { source, .. } => {
+            let message = source.to_string();
+            message.contains("count_table_rows")
+                && (message.contains("NotImplementedError")
+                    || message.contains("not implemented")
+                    || message.contains("has no attribute"))
+        }
+        _ => false,
+    }
+}
+
+/// The narrowest column to project for a QueryTable count fallback, so
+/// the response scales with the cheapest column instead of the widest
+/// payload. Fixed-width scalars rank by byte width; variable-width and
+/// nested types rank last.
+fn cheapest_count_column(schema: &arrow_schema::Schema) -> Option<String> {
+    fn width(data_type: &arrow_schema::DataType) -> u64 {
+        use arrow_schema::DataType;
+        match data_type {
+            DataType::Boolean | DataType::Int8 | DataType::UInt8 => 1,
+            DataType::Int16 | DataType::UInt16 | DataType::Float16 => 2,
+            DataType::Int32 | DataType::UInt32 | DataType::Float32 | DataType::Date32 => 4,
+            DataType::Int64
+            | DataType::UInt64
+            | DataType::Float64
+            | DataType::Date64
+            | DataType::Timestamp(_, _)
+            | DataType::Time64(_) => 8,
+            DataType::Time32(_) => 4,
+            DataType::Decimal128(_, _) => 16,
+            DataType::Decimal256(_, _) => 32,
+            DataType::FixedSizeBinary(n) => (*n).max(0) as u64,
+            DataType::FixedSizeList(field, n) => {
+                width(field.data_type()).saturating_mul((*n).max(0) as u64)
+            }
+            _ => u64::MAX / 2,
+        }
+    }
+    schema
+        .fields()
+        .iter()
+        .enumerate()
+        .min_by_key(|(index, field)| (width(field.data_type()), *index))
+        .map(|(_, field)| field.name().clone())
+}
+
+/// Count rows through the namespace server when the table is admitted
+/// for namespace execution. Returns `None` when pushdown does not
+/// apply (not configured, or the filter requires Embedded execution),
+/// leaving the caller on the Embedded count path. Namespace errors
+/// propagate.
+///
+/// The count uses the scalar `count_table_rows` operation with the
+/// handle's branch/pinned-version selectors and the filter as its
+/// predicate, so the response is O(1) and the server authorizes the
+/// count on the selected snapshot. Servers that do not implement the
+/// operation fall back to a QueryTable count projecting only the
+/// cheapest column, whose response does not scale with payload width.
+pub(crate) async fn count_rows_via_namespace(
+    table: &NativeTable,
+    filter: Option<&str>,
+) -> Result<Option<usize>> {
+    let query = AnyQuery::Query(QueryRequest {
+        filter: filter.map(|sql| QueryFilter::Sql(sql.to_string())),
+        ..Default::default()
+    });
+    let Some(admission) = resolve_namespace_query_admission(table, &query).await? else {
+        return Ok(None);
+    };
+    let Some(namespace_client) = table.namespace_client.clone() else {
+        return Ok(None);
+    };
+    let (branch, version) = namespace_snapshot_selectors(table)?;
+    let mut table_id = table.namespace.clone();
+    table_id.push(table.name.clone());
+    let request = CountTableRowsRequest {
+        id: Some(table_id),
+        version,
+        branch,
+        predicate: filter.map(|sql| sql.to_string()),
+        ..Default::default()
+    };
+    match namespace_client.count_table_rows(request).await {
+        Ok(count) => {
+            let count = usize::try_from(count).map_err(|_| Error::Runtime {
+                message: format!("namespace count_table_rows returned negative count {count}"),
+            })?;
+            return Ok(Some(count));
+        }
+        Err(error) if count_not_implemented(&error) => {}
+        Err(error) => {
+            return Err(Error::Runtime {
+                message: format!("Failed to execute server-side count: {error}"),
+            });
+        }
+    }
+    let dataset = table.dataset.get().await?;
+    let arrow_schema = arrow_schema::Schema::from(dataset.schema());
+    let Some(column) = cheapest_count_column(&arrow_schema) else {
+        return Ok(None);
+    };
+    let query = AnyQuery::Query(QueryRequest {
+        filter: filter.map(|sql| QueryFilter::Sql(sql.to_string())),
+        select: Select::Columns(vec![column]),
+        ..Default::default()
+    });
+    let mut stream = execute_namespace_query(
+        table,
+        namespace_client,
+        &query,
+        admission.resolved_vector_column,
+        QueryExecutionOptions::default(),
+    )
+    .await?;
+    let mut count = 0_usize;
+    while let Some(batch) = stream.try_next().await? {
+        count += batch.num_rows();
+    }
+    Ok(Some(count))
 }
 
 fn unsupported_namespace_fts_feature(query: &FtsQuery) -> Option<&'static str> {
@@ -1897,8 +2064,38 @@ fn namespace_fts_query(fts: &FullTextSearchQuery) -> Result<Box<QueryTableReques
     }
 }
 
+/// The (branch, pinned version) selectors for a table handle.
+///
+/// `branch` is the visible snapshot's branch (`None` selects main
+/// server-side); `version` is set only for an explicitly checked-out
+/// version, so live handles read the branch's latest. Sampled atomically
+/// from the dataset wrapper so a concurrent checkout cannot tear the pair.
+fn namespace_snapshot_selectors(table: &NativeTable) -> Result<(Option<String>, Option<i64>)> {
+    let (branch, version) = table.dataset.snapshot_selectors();
+    let version = version
+        .map(|version| {
+            i64::try_from(version).map_err(|_| Error::NotSupported {
+                message: format!(
+                    "namespace QueryTable does not support version {version} above {}; execute the query locally",
+                    i64::MAX
+                ),
+            })
+        })
+        .transpose()?;
+    Ok((branch, version))
+}
+
 /// Convert an AnyQuery to the namespace QueryTableRequest format.
-fn convert_to_namespace_query(query: &AnyQuery) -> Result<NsQueryTableRequest> {
+///
+/// `branch` and `version` are the querying handle's snapshot selectors:
+/// `branch` selects the branch server-side (`None` means main) and
+/// `version` pins an explicitly checked-out version (`None` reads the
+/// branch's latest).
+fn convert_to_namespace_query(
+    query: &AnyQuery,
+    branch: Option<String>,
+    version: Option<i64>,
+) -> Result<NsQueryTableRequest> {
     query.base().check_filter()?;
     // The namespace QueryTable serializer cannot represent wand_factor.
     // The default value (1.0) is equivalent to None, so it is safe to push down.
@@ -2027,6 +2224,8 @@ fn convert_to_namespace_query(query: &AnyQuery) -> Result<NsQueryTableRequest> {
                 with_row_id: Some(vq.base.with_row_id),
                 bypass_vector_index: Some(!vq.use_index),
                 full_text_query,
+                branch,
+                version,
                 ..Default::default()
             })
         }
@@ -2100,6 +2299,8 @@ fn convert_to_namespace_query(query: &AnyQuery) -> Result<NsQueryTableRequest> {
                 with_row_id: Some(q.with_row_id),
                 bypass_vector_index: Some(true), // No vector index for plain queries
                 full_text_query,
+                branch,
+                version,
                 ..Default::default()
             })
         }
@@ -2447,6 +2648,41 @@ mod tests {
     }
 
     #[test]
+    fn test_convert_to_namespace_query_carries_branch_and_version() {
+        // Live main handle: no selectors, server reads main's latest.
+        let plain = AnyQuery::Query(QueryRequest::default());
+        let request = convert_to_namespace_query(&plain, None, None).unwrap();
+        assert_eq!(request.branch, None);
+        assert_eq!(request.version, None);
+
+        // Live branch handle: branch only, version stays unset.
+        let request = convert_to_namespace_query(&plain, Some("exp".to_string()), None).unwrap();
+        assert_eq!(request.branch, Some("exp".to_string()));
+        assert_eq!(request.version, None);
+
+        // Pinned branch handle: both selectors.
+        let request = convert_to_namespace_query(&plain, Some("exp".to_string()), Some(7)).unwrap();
+        assert_eq!(request.branch, Some("exp".to_string()));
+        assert_eq!(request.version, Some(7));
+
+        // Pinned main handle: version only.
+        let request = convert_to_namespace_query(&plain, None, Some(3)).unwrap();
+        assert_eq!(request.branch, None);
+        assert_eq!(request.version, Some(3));
+
+        // Vector queries carry the selectors too.
+        let query_vector = Arc::new(Float32Array::from(vec![1.0, 2.0]));
+        let vector = AnyQuery::VectorQuery(VectorQueryRequest {
+            query_vector: vec![query_vector as Arc<dyn Array>],
+            ..Default::default()
+        });
+        let request =
+            convert_to_namespace_query(&vector, Some("exp".to_string()), Some(2)).unwrap();
+        assert_eq!(request.branch, Some("exp".to_string()));
+        assert_eq!(request.version, Some(2));
+    }
+
+    #[test]
     fn test_convert_to_namespace_query_vector() {
         let query_vector = Arc::new(Float32Array::from(vec![1.0, 2.0, 3.0, 4.0]));
 
@@ -2467,7 +2703,7 @@ mod tests {
 
         let any_query = AnyQuery::VectorQuery(vq);
 
-        let ns_request = convert_to_namespace_query(&any_query).unwrap();
+        let ns_request = convert_to_namespace_query(&any_query, None, None).unwrap();
 
         assert_eq!(ns_request.k, 10);
         assert_eq!(ns_request.offset, Some(5));
@@ -2504,7 +2740,7 @@ mod tests {
             });
             assert!(requires_local_namespace_execution(&effort_query));
             assert!(matches!(
-                convert_to_namespace_query(&effort_query),
+                convert_to_namespace_query(&effort_query, None, None),
                 Err(Error::NotSupported { message }) if message.contains("search_effort")
             ));
         }
@@ -2516,7 +2752,7 @@ mod tests {
                 ..Default::default()
             });
             assert!(requires_local_namespace_execution(&query));
-            assert!(matches!(convert_to_namespace_query(&query),
+            assert!(matches!(convert_to_namespace_query(&query, None, None),
                 Err(Error::NotSupported { message }) if message.contains("query_parallelism")));
         }
         let nprobes_query = AnyQuery::VectorQuery(VectorQueryRequest {
@@ -2526,7 +2762,9 @@ mod tests {
         });
         assert!(!requires_local_namespace_execution(&nprobes_query));
         assert_eq!(
-            convert_to_namespace_query(&nprobes_query).unwrap().nprobes,
+            convert_to_namespace_query(&nprobes_query, None, None)
+                .unwrap()
+                .nprobes,
             Some(20)
         );
 
@@ -2536,7 +2774,7 @@ mod tests {
             ..Default::default()
         });
         assert!(!requires_local_namespace_execution(&minimum_query));
-        let request = convert_to_namespace_query(&minimum_query).unwrap();
+        let request = convert_to_namespace_query(&minimum_query, None, None).unwrap();
         assert_eq!(request.minimum_nprobes, Some(5));
         assert_eq!(request.maximum_nprobes, None);
 
@@ -2546,7 +2784,7 @@ mod tests {
             ..Default::default()
         });
         assert!(!requires_local_namespace_execution(&maximum_query));
-        let request = convert_to_namespace_query(&maximum_query).unwrap();
+        let request = convert_to_namespace_query(&maximum_query, None, None).unwrap();
         assert_eq!(request.minimum_nprobes, None);
         assert_eq!(request.maximum_nprobes, Some(10));
 
@@ -2558,7 +2796,7 @@ mod tests {
             ..Default::default()
         });
         assert!(!requires_local_namespace_execution(&exact_query));
-        let request = convert_to_namespace_query(&exact_query).unwrap();
+        let request = convert_to_namespace_query(&exact_query, None, None).unwrap();
         assert_eq!(request.nprobes, Some(8));
         assert_eq!(request.minimum_nprobes, Some(20));
         assert_eq!(request.maximum_nprobes, Some(20));
@@ -2569,7 +2807,7 @@ mod tests {
             maximum_nprobes: Some(0),
             ..Default::default()
         });
-        let request = convert_to_namespace_query(&explicitly_unbounded_query).unwrap();
+        let request = convert_to_namespace_query(&explicitly_unbounded_query, None, None).unwrap();
         assert_eq!(request.nprobes, Some(8));
         assert_eq!(request.maximum_nprobes, Some(0));
     }
@@ -2598,7 +2836,7 @@ mod tests {
             ..Default::default()
         });
         assert!(!requires_local_namespace_execution(&wand_1_0_query));
-        assert!(convert_to_namespace_query(&wand_1_0_query).is_ok());
+        assert!(convert_to_namespace_query(&wand_1_0_query, None, None).is_ok());
 
         let default_hybrid = AnyQuery::VectorQuery(VectorQueryRequest {
             query_vector: vec![Arc::new(Float32Array::from(vec![1.0, 2.0]))],
@@ -2611,7 +2849,7 @@ mod tests {
             ..Default::default()
         });
         assert!(!requires_local_namespace_execution(&default_hybrid));
-        assert!(convert_to_namespace_query(&default_hybrid).is_ok());
+        assert!(convert_to_namespace_query(&default_hybrid, None, None).is_ok());
 
         let wand_hybrid = AnyQuery::VectorQuery(VectorQueryRequest {
             query_vector: vec![Arc::new(Float32Array::from(vec![1.0, 2.0]))],
@@ -2632,14 +2870,14 @@ mod tests {
             ..Default::default()
         });
         assert!(!requires_local_namespace_execution(&wand_1_0_hybrid));
-        assert!(convert_to_namespace_query(&wand_1_0_hybrid).is_ok());
+        assert!(convert_to_namespace_query(&wand_1_0_hybrid, None, None).is_ok());
 
         assert!(matches!(
-            convert_to_namespace_query(&wand_query),
+            convert_to_namespace_query(&wand_query, None, None),
             Err(Error::NotSupported { message }) if message.contains("wand_factor")
         ));
         assert!(matches!(
-            convert_to_namespace_query(&wand_hybrid),
+            convert_to_namespace_query(&wand_hybrid, None, None),
             Err(Error::NotSupported { message }) if message.contains("wand_factor")
         ));
     }
@@ -2654,7 +2892,7 @@ mod tests {
         });
         assert!(requires_local_namespace_execution(&fts_limit_query));
         assert!(matches!(
-            convert_to_namespace_query(&fts_limit_query),
+            convert_to_namespace_query(&fts_limit_query, None, None),
             Err(Error::NotSupported { message }) if message.contains("FullTextSearchQuery.limit")
         ));
 
@@ -2668,7 +2906,7 @@ mod tests {
         });
         assert!(requires_local_namespace_execution(&fts_limit_hybrid));
         assert!(matches!(
-            convert_to_namespace_query(&fts_limit_hybrid),
+            convert_to_namespace_query(&fts_limit_hybrid, None, None),
             Err(Error::NotSupported { message }) if message.contains("FullTextSearchQuery.limit")
         ));
 
@@ -2743,7 +2981,7 @@ mod tests {
             );
             assert!(
                 matches!(
-                    convert_to_namespace_query(&query),
+                    convert_to_namespace_query(&query, None, None),
                     Err(Error::NotSupported { message }) if message.contains(expected_feature)
                 ),
                 "expected NotSupported mentioning {expected_feature}"
@@ -2764,7 +3002,7 @@ mod tests {
 
         let any_query = AnyQuery::Query(q);
 
-        let ns_request = convert_to_namespace_query(&any_query).unwrap();
+        let ns_request = convert_to_namespace_query(&any_query, None, None).unwrap();
 
         assert_eq!(ns_request.k, 20);
         assert_eq!(ns_request.offset, Some(5));
@@ -2787,7 +3025,7 @@ mod tests {
     fn test_convert_to_namespace_query_plain_query_without_limit() {
         let any_query = AnyQuery::Query(QueryRequest::default());
 
-        let ns_request = convert_to_namespace_query(&any_query).unwrap();
+        let ns_request = convert_to_namespace_query(&any_query, None, None).unwrap();
 
         assert_eq!(ns_request.k, i32::MAX);
     }
@@ -2799,7 +3037,7 @@ mod tests {
             ..Default::default()
         });
 
-        let ns_request = convert_to_namespace_query(&any_query).unwrap();
+        let ns_request = convert_to_namespace_query(&any_query, None, None).unwrap();
 
         assert_eq!(ns_request.k, 10);
     }
@@ -2812,7 +3050,7 @@ mod tests {
             ..Default::default()
         });
 
-        let ns_request = convert_to_namespace_query(&any_query).unwrap();
+        let ns_request = convert_to_namespace_query(&any_query, None, None).unwrap();
 
         assert_eq!(ns_request.k, 10);
     }
@@ -2826,7 +3064,7 @@ mod tests {
             ..Default::default()
         });
 
-        let ns_request = convert_to_namespace_query(&any_query).unwrap();
+        let ns_request = convert_to_namespace_query(&any_query, None, None).unwrap();
 
         assert_eq!(ns_request.k, i32::MAX);
     }
@@ -2835,7 +3073,7 @@ mod tests {
     fn test_convert_to_namespace_query_fast_search_override() {
         let unset_plain = AnyQuery::Query(QueryRequest::default());
         assert_eq!(
-            convert_to_namespace_query(&unset_plain)
+            convert_to_namespace_query(&unset_plain, None, None)
                 .unwrap()
                 .fast_search,
             None
@@ -2844,7 +3082,7 @@ mod tests {
         let mut enabled_plain = QueryRequest::default();
         enabled_plain.set_fast_search(true);
         assert_eq!(
-            convert_to_namespace_query(&AnyQuery::Query(enabled_plain))
+            convert_to_namespace_query(&AnyQuery::Query(enabled_plain), None, None)
                 .unwrap()
                 .fast_search,
             Some(true)
@@ -2853,7 +3091,7 @@ mod tests {
         let mut disabled_plain = QueryRequest::default();
         disabled_plain.set_fast_search(false);
         assert_eq!(
-            convert_to_namespace_query(&AnyQuery::Query(disabled_plain))
+            convert_to_namespace_query(&AnyQuery::Query(disabled_plain), None, None)
                 .unwrap()
                 .fast_search,
             Some(false)
@@ -2865,7 +3103,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            convert_to_namespace_query(&unset_vector)
+            convert_to_namespace_query(&unset_vector, None, None)
                 .unwrap()
                 .fast_search,
             None
@@ -2877,7 +3115,7 @@ mod tests {
         };
         disabled_vector.base.set_fast_search(false);
         assert_eq!(
-            convert_to_namespace_query(&AnyQuery::VectorQuery(disabled_vector))
+            convert_to_namespace_query(&AnyQuery::VectorQuery(disabled_vector), None, None)
                 .unwrap()
                 .fast_search,
             Some(false)
@@ -2897,10 +3135,14 @@ mod tests {
             )
             .with_columns(&columns)
             .unwrap();
-            let request = convert_to_namespace_query(&AnyQuery::Query(QueryRequest {
-                full_text_search: Some(fts),
-                ..Default::default()
-            }))
+            let request = convert_to_namespace_query(
+                &AnyQuery::Query(QueryRequest {
+                    full_text_search: Some(fts),
+                    ..Default::default()
+                }),
+                None,
+                None,
+            )
             .unwrap();
             assert_eq!(request.k, i32::MAX);
             let full_text_query = request.full_text_query.unwrap();
@@ -3902,8 +4144,41 @@ mod tests {
         assert_eq!(bin_ns_client.query_table_calls.load(Ordering::SeqCst), 0);
     }
 
+    #[derive(Debug, Default)]
+    struct RecordingNamespaceClient {
+        query_table_calls: AtomicUsize,
+        last_request: std::sync::Mutex<Option<NsQueryTableRequest>>,
+        response: std::sync::Mutex<Option<RecordBatch>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LanceNamespace for RecordingNamespaceClient {
+        fn namespace_id(&self) -> String {
+            "recording".to_string()
+        }
+
+        async fn query_table(&self, request: NsQueryTableRequest) -> lance::Result<bytes::Bytes> {
+            self.query_table_calls.fetch_add(1, Ordering::SeqCst);
+            *self.last_request.lock().unwrap() = Some(request);
+            let batch = self
+                .response
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("recording client needs a canned response");
+            let mut buf = Vec::new();
+            {
+                let mut writer =
+                    arrow_ipc::writer::FileWriter::try_new(&mut buf, batch.schema_ref()).unwrap();
+                writer.write(&batch).unwrap();
+                writer.finish().unwrap();
+            }
+            Ok(bytes::Bytes::from(buf))
+        }
+    }
+
     #[tokio::test]
-    async fn test_execute_query_pinned_snapshot_with_namespace_pushdown_runs_locally() {
+    async fn test_execute_query_pinned_snapshot_pushes_down_with_version() {
         use crate::connect;
         use arrow_array::{Int32Array, RecordBatch};
         use arrow_schema::{DataType, Field, Schema};
@@ -3911,17 +4186,20 @@ mod tests {
         let conn = connect("memory://").execute().await.unwrap();
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
         let batch = RecordBatch::try_new(
-            schema,
+            schema.clone(),
             vec![Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5]))],
         )
         .unwrap();
         let table = conn
-            .create_table("test_pinned_namespace_fallback", vec![batch])
+            .create_table("test_pinned_namespace_pushdown", vec![batch])
             .execute()
             .await
             .unwrap();
 
-        let namespace_client = Arc::new(CountingNamespaceClient::default());
+        let namespace_client = Arc::new(RecordingNamespaceClient::default());
+        *namespace_client.response.lock().unwrap() = Some(
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![4, 5]))]).unwrap(),
+        );
         let mut native_table = table.as_native().unwrap().clone();
         native_table.namespace_client = Some(namespace_client.clone());
         native_table
@@ -3930,7 +4208,7 @@ mod tests {
 
         let snapshot = native_table.checkout_current().await.unwrap();
         let snapshot = snapshot.as_any().downcast_ref::<NativeTable>().unwrap();
-        assert!(snapshot.dataset.time_travel_version().is_some());
+        assert_eq!(snapshot.dataset.time_travel_version(), Some(1));
 
         let query = AnyQuery::Query(QueryRequest {
             filter: Some(QueryFilter::Sql("id > 3".to_string())),
@@ -3945,7 +4223,72 @@ mod tests {
             batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
             2
         );
-        assert_eq!(namespace_client.query_table_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(namespace_client.query_table_calls.load(Ordering::SeqCst), 1);
+        let request = namespace_client
+            .last_request
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert_eq!(request.branch, None);
+        assert_eq!(request.version, Some(1));
+        assert_eq!(request.filter, Some("id > 3".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_execute_query_branch_pushes_down_with_branch() {
+        use crate::connect;
+        use arrow_array::{Int32Array, RecordBatch};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![10]))])
+                .unwrap();
+        let table = conn
+            .create_table("test_branch_namespace_pushdown", vec![batch])
+            .execute()
+            .await
+            .unwrap();
+
+        let namespace_client = Arc::new(RecordingNamespaceClient::default());
+        *namespace_client.response.lock().unwrap() = Some(
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![10, 99]))]).unwrap(),
+        );
+        let mut native_table = table.as_native().unwrap().clone();
+        native_table.namespace_client = Some(namespace_client.clone());
+        native_table
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+
+        let branch = native_table
+            .create_branch("exp", lance::dataset::refs::Ref::Version(None, None))
+            .await
+            .unwrap();
+        let branch = branch.as_any().downcast_ref::<NativeTable>().unwrap();
+        assert_eq!(branch.dataset.current_branch(), Some("exp".to_string()));
+        assert_eq!(branch.dataset.time_travel_version(), None);
+
+        let query = AnyQuery::Query(QueryRequest::default());
+        let stream = execute_query(branch, &query, QueryExecutionOptions::default())
+            .await
+            .unwrap();
+        let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            2
+        );
+        assert_eq!(namespace_client.query_table_calls.load(Ordering::SeqCst), 1);
+        let request = namespace_client
+            .last_request
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert_eq!(request.branch, Some("exp".to_string()));
+        assert_eq!(request.version, None);
     }
 
     #[tokio::test]
@@ -4156,29 +4499,37 @@ mod tests {
         let query_vector = Arc::new(Float32Array::from(vec![1.0, 2.0])) as ArrayRef;
 
         // Boundary value i32::MAX fits cleanly in both plain and vector requests.
-        let max_plain = convert_to_namespace_query(&AnyQuery::Query(QueryRequest {
-            limit: Some(i32::MAX as usize),
-            offset: Some(i32::MAX as usize),
-            ..Default::default()
-        }))
+        let max_plain = convert_to_namespace_query(
+            &AnyQuery::Query(QueryRequest {
+                limit: Some(i32::MAX as usize),
+                offset: Some(i32::MAX as usize),
+                ..Default::default()
+            }),
+            None,
+            None,
+        )
         .unwrap();
         assert_eq!(max_plain.k, i32::MAX);
         assert_eq!(max_plain.offset, Some(i32::MAX));
 
-        let max_vector = convert_to_namespace_query(&AnyQuery::VectorQuery(VectorQueryRequest {
-            base: QueryRequest {
-                limit: Some(i32::MAX as usize),
-                offset: Some(i32::MAX as usize),
+        let max_vector = convert_to_namespace_query(
+            &AnyQuery::VectorQuery(VectorQueryRequest {
+                base: QueryRequest {
+                    limit: Some(i32::MAX as usize),
+                    offset: Some(i32::MAX as usize),
+                    ..Default::default()
+                },
+                query_vector: vec![query_vector.clone()],
+                nprobes: Some(i32::MAX as usize),
+                minimum_nprobes: Some(i32::MAX as usize),
+                maximum_nprobes: Some(i32::MAX as usize),
+                ef: Some(i32::MAX as usize),
+                refine_factor: Some(i32::MAX as u32),
                 ..Default::default()
-            },
-            query_vector: vec![query_vector.clone()],
-            nprobes: Some(i32::MAX as usize),
-            minimum_nprobes: Some(i32::MAX as usize),
-            maximum_nprobes: Some(i32::MAX as usize),
-            ef: Some(i32::MAX as usize),
-            refine_factor: Some(i32::MAX as u32),
-            ..Default::default()
-        }))
+            }),
+            None,
+            None,
+        )
         .unwrap();
         assert_eq!(max_vector.k, i32::MAX);
         assert_eq!(max_vector.offset, Some(i32::MAX));
@@ -4273,7 +4624,7 @@ mod tests {
                 requires_local_namespace_execution(&query),
                 "expected local fallback for overflowing {field}"
             );
-            let err = convert_to_namespace_query(&query)
+            let err = convert_to_namespace_query(&query, None, None)
                 .expect_err(&format!("overflowing {field} must be rejected"));
             assert!(
                 matches!(err, Error::NotSupported { .. }),
@@ -7823,4 +8174,287 @@ mod tests {
         assert!(!batches.is_empty());
         assert_eq!(counting_ns.calls.load(Ordering::SeqCst), 2);
     }
+    #[tokio::test]
+    async fn test_count_rows_via_namespace_projects_no_payload_columns() {
+        use arrow_array::{BinaryArray, Int32Array};
+        use arrow_schema::{DataType, Field, Schema};
+        use lance_namespace_impls::DirectoryNamespaceBuilder;
+        use std::sync::Mutex;
+
+        #[derive(Debug)]
+        struct RecordingNamespace {
+            inner: Arc<dyn LanceNamespace>,
+            requests: Mutex<Vec<NsQueryTableRequest>>,
+            response_sizes: Mutex<Vec<usize>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LanceNamespace for RecordingNamespace {
+            fn namespace_id(&self) -> String {
+                self.inner.namespace_id()
+            }
+
+            async fn count_table_rows(
+                &self,
+                request: CountTableRowsRequest,
+            ) -> lance::Result<i64> {
+                self.inner.count_table_rows(request).await
+            }
+
+            async fn query_table(
+                &self,
+                request: NsQueryTableRequest,
+            ) -> lance::Result<bytes::Bytes> {
+                self.requests.lock().unwrap().push(request.clone());
+                let data = self.inner.query_table(request).await?;
+                self.response_sizes.lock().unwrap().push(data.len());
+                Ok(data)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let db = crate::connect(uri).execute().await.unwrap();
+        let payloads: Vec<Vec<u8>> = (0..16u8).map(|i| vec![i; 1024 * 1024]).collect();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("payload", DataType::Binary, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from((0..16).collect::<Vec<_>>())),
+                Arc::new(BinaryArray::from_iter_values(
+                    payloads.iter().map(|p| p.as_slice()),
+                )),
+            ],
+        )
+        .unwrap();
+        let tbl = db.create_table("items", batch).execute().await.unwrap();
+
+        let dir_ns: Arc<dyn LanceNamespace> =
+            Arc::new(DirectoryNamespaceBuilder::new(uri).build().await.unwrap());
+        let recording = Arc::new(RecordingNamespace {
+            inner: dir_ns,
+            requests: Mutex::new(Vec::new()),
+            response_sizes: Mutex::new(Vec::new()),
+        });
+        let mut native = tbl.as_native().unwrap().clone();
+        native.namespace_client = Some(recording.clone());
+        native
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+
+        let count = count_rows_via_namespace(&native, None).await.unwrap();
+        assert_eq!(count, Some(16));
+        let filtered = count_rows_via_namespace(&native, Some("id >= 8"))
+            .await
+            .unwrap();
+        assert_eq!(filtered, Some(8));
+
+        // DirectoryNamespace implements the scalar count, so no
+        // QueryTable request (and no payload bytes) cross the wire.
+        assert!(
+            recording.requests.lock().unwrap().is_empty(),
+            "scalar count must not fall back to QueryTable"
+        );
+        assert!(recording.response_sizes.lock().unwrap().is_empty());
+    }
+
+
+    #[tokio::test]
+    async fn test_count_rows_falls_back_to_cheapest_column_without_scalar_count() {
+        use arrow_array::{BinaryArray, Int32Array};
+        use arrow_schema::{DataType, Field, Schema};
+        use lance_namespace_impls::DirectoryNamespaceBuilder;
+        use std::sync::Mutex;
+
+        // Delegates query_table but leaves count_table_rows at the
+        // trait default (NotSupported), exercising the fallback.
+        #[derive(Debug)]
+        struct QueryOnlyNamespace {
+            inner: Arc<dyn LanceNamespace>,
+            requests: Mutex<Vec<NsQueryTableRequest>>,
+            response_sizes: Mutex<Vec<usize>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LanceNamespace for QueryOnlyNamespace {
+            fn namespace_id(&self) -> String {
+                self.inner.namespace_id()
+            }
+
+            async fn query_table(
+                &self,
+                request: NsQueryTableRequest,
+            ) -> lance::Result<bytes::Bytes> {
+                self.requests.lock().unwrap().push(request.clone());
+                let data = self.inner.query_table(request).await?;
+                self.response_sizes.lock().unwrap().push(data.len());
+                Ok(data)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let db = crate::connect(uri).execute().await.unwrap();
+        let payloads: Vec<Vec<u8>> = (0..16u8).map(|i| vec![i; 1024 * 1024]).collect();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("payload", DataType::Binary, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from((0..16).collect::<Vec<_>>())),
+                Arc::new(BinaryArray::from_iter_values(
+                    payloads.iter().map(|p| p.as_slice()),
+                )),
+            ],
+        )
+        .unwrap();
+        let tbl = db.create_table("items", batch).execute().await.unwrap();
+
+        let dir_ns: Arc<dyn LanceNamespace> =
+            Arc::new(DirectoryNamespaceBuilder::new(uri).build().await.unwrap());
+        let recording = Arc::new(QueryOnlyNamespace {
+            inner: dir_ns,
+            requests: Mutex::new(Vec::new()),
+            response_sizes: Mutex::new(Vec::new()),
+        });
+        let mut native = tbl.as_native().unwrap().clone();
+        native.namespace_client = Some(recording.clone());
+        native
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+
+        let count = count_rows_via_namespace(&native, None).await.unwrap();
+        assert_eq!(count, Some(16));
+
+        let requests = recording.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let columns = requests[0]
+            .columns
+            .as_ref()
+            .and_then(|c| c.column_names.as_ref())
+            .expect("fallback count carries an explicit projection");
+        assert_eq!(columns, &vec!["id".to_string()]);
+        for size in recording.response_sizes.lock().unwrap().iter() {
+            assert!(*size < 1024 * 1024, "count response was {size} bytes");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_live_branch_hybrid_legs_carry_one_pinned_version() {
+        use crate::index::Index;
+        use crate::index::scalar::FullTextSearchQuery;
+        use crate::query::{ExecutableQuery, QueryBase};
+        use crate::rerankers::rrf::RRFReranker;
+        use arrow_array::{FixedSizeListArray, Int32Array, StringArray, types::Float32Type};
+        use arrow_schema::{DataType, Field, Schema};
+        use lance_namespace_impls::DirectoryNamespaceBuilder;
+        use std::sync::Mutex;
+
+        #[derive(Debug)]
+        struct RecordingNamespace {
+            inner: Arc<dyn LanceNamespace>,
+            requests: Mutex<Vec<NsQueryTableRequest>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LanceNamespace for RecordingNamespace {
+            fn namespace_id(&self) -> String {
+                self.inner.namespace_id()
+            }
+
+            async fn query_table(
+                &self,
+                request: NsQueryTableRequest,
+            ) -> lance::Result<bytes::Bytes> {
+                self.requests.lock().unwrap().push(request.clone());
+                self.inner.query_table(request).await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let db = crate::connect(uri).execute().await.unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["hello world", "hello there"])),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        vec![
+                            Some(vec![Some(1.0_f32), Some(0.0)]),
+                            Some(vec![Some(0.0_f32), Some(1.0)]),
+                        ],
+                        2,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        let tbl = db.create_table("items", batch).execute().await.unwrap();
+        tbl.create_index(&["text"], Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+        let version = tbl.version().await.unwrap();
+        let branch_tbl = tbl
+            .create_branch("exp", lance::dataset::refs::Ref::VersionNumber(version))
+            .await
+            .unwrap();
+        let branch_version = branch_tbl.version().await.unwrap();
+
+        let dir_ns: Arc<dyn LanceNamespace> =
+            Arc::new(DirectoryNamespaceBuilder::new(uri).build().await.unwrap());
+        let recording = Arc::new(RecordingNamespace {
+            inner: dir_ns,
+            requests: Mutex::new(Vec::new()),
+        });
+        let mut native = branch_tbl.as_native().unwrap().clone();
+        native.namespace_client = Some(recording.clone());
+        native
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+        let push_tbl = crate::Table::from(Arc::new(native) as Arc<dyn crate::table::BaseTable>);
+
+        let batches = push_tbl
+            .query()
+            .nearest_to(&[1.0_f32, 0.0])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new("hello".to_string()))
+            .rerank(Arc::new(RRFReranker::default()))
+            .limit(2)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(!batches.is_empty());
+
+        let requests = recording.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "both hybrid legs push down");
+        for request in requests.iter() {
+            assert_eq!(request.branch.as_deref(), Some("exp"));
+            assert_eq!(
+                request.version,
+                Some(branch_version as i64),
+                "live-branch hybrid legs must carry one pinned version"
+            );
+        }
+    }
+
 }

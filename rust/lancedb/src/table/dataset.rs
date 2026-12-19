@@ -366,6 +366,18 @@ impl DatasetConsistencyWrapper {
             .flatten()
     }
 
+    /// The (branch, pinned version) selectors of the visible snapshot,
+    /// sampled under one lock so a concurrent checkout on a shared clone
+    /// cannot tear the pair. `branch` is the snapshot manifest's branch
+    /// (`None` = main); `version` follows `time_travel_version` semantics.
+    pub fn snapshot_selectors(&self) -> (Option<String>, Option<u64>) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let version = (!state.query_snapshot)
+            .then_some(state.pinned_version)
+            .flatten();
+        (state.dataset.manifest().branch.clone(), version)
+    }
+
     /// Convert into a wrapper in latest version mode.
     pub async fn as_latest(&self) -> Result<()> {
         let (dataset, tracking_branch, tracking_branch_identifier) = {

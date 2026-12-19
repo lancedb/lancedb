@@ -45,6 +45,7 @@ from typing_extensions import Annotated
 
 from lancedb._lancedb import (
     _parse_field_path,
+    _pin_hybrid_snapshot,
     _share_hybrid_subquery_filter,
     _uses_sql_subquery_filter,
     fts_query_to_json,
@@ -1176,6 +1177,29 @@ def _blob_bytes_without_snapshot_error() -> NotImplementedError:
 def _is_remote_query_table(table: Any) -> bool:
     async_table = getattr(table, "_table", table)
     return not async_table._inner._is_native()
+
+
+def _plain_scan_bypasses_querytable_pushdown(table: Any) -> bool:
+    """Whether a direct dataset scan would bypass QueryTable pushdown.
+
+    True when QueryTable pushdown is configured (Python client or
+    Rust-routed) and the handle is scoped to a branch or pinned to a
+    version: the scan would read that snapshot in Embedded instead of
+    letting the namespace server authorize and execute the query with the
+    handle's selectors. Callers return ``None`` so the normal query path
+    dispatches instead.
+    """
+    if table is None:
+        return False
+    if "QueryTable" not in (getattr(table, "_pushdown_operations", None) or set()):
+        return False
+    if getattr(table, "_namespace_client", None) is None and not getattr(
+        table, "_route_pushdown_to_rust", False
+    ):
+        return False
+    branch = table.current_branch() if hasattr(table, "current_branch") else None
+    version = getattr(table, "_checkout_version", None)
+    return branch is not None or version is not None
 
 
 def _ensure_hybrid_query_parallelism_supported(
@@ -2455,6 +2479,9 @@ class Query(pydantic.BaseModel):
     # Internal: forces namespace-backed queries to execute against the local
     # embedded table instead of using QueryTable pushdown.
     _force_local_namespace: bool = pydantic.PrivateAttr(default=False)
+    # Internal: hybrid legs pin both namespace requests to one resolved
+    # version so a commit between the leg reads cannot mix generations.
+    _namespace_pinned_version: Optional[int] = pydantic.PrivateAttr(default=None)
 
     # Internal: tracks whether limit()/offset() was called explicitly by the user
     # (independent of implicit defaults like _limit = 10 on search builders).
@@ -4333,6 +4360,8 @@ class LanceQueryBuilder(ABC):
         query = self._execution_query_object()
         if not _query_is_plain_scan(query):
             return None
+        if _plain_scan_bypasses_querytable_pushdown(self._table):
+            return None
         schema = self._table.schema if _schema is None else _schema
         blob_sources = (
             blob_projection_sources(
@@ -4486,6 +4515,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         self._str_query = str_query
         self._fast_search = fast_search
         self._force_local_namespace = False
+        self._namespace_pinned_version: Optional[int] = None
 
     def metric(self, metric: Literal["l2", "cosine", "dot"]) -> LanceVectorQueryBuilder:
         """Set the distance metric to use.
@@ -4948,6 +4978,8 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         # Preserve the local-execution requirement when converting to a Query.
         if self._force_local_namespace:
             query._force_local_namespace = True
+        if self._namespace_pinned_version is not None:
+            query._namespace_pinned_version = self._namespace_pinned_version
         return self._attach_pagination(query)
 
     def to_query_object(self) -> Query:
@@ -5176,6 +5208,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         self._fts_columns = fts_columns
         self._wand_factor = None
         self._force_local_namespace = False
+        self._namespace_pinned_version: Optional[int] = None
 
     def _force_local_namespace_execution(self) -> "LanceFtsQueryBuilder":
         """Mark this FTS query to always execute locally (never namespace pushdown).
@@ -5337,6 +5370,8 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         )
         if self._force_local_namespace:
             query._force_local_namespace = True
+        if self._namespace_pinned_version is not None:
+            query._namespace_pinned_version = self._namespace_pinned_version
         return self._attach_pagination(query)
 
     def output_schema(self) -> pa.Schema:
@@ -6119,7 +6154,39 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         if late_materialize:
             fts_query.select(["_score"]).with_row_id(True)
             vector_query.select(["_distance"]).with_row_id(True)
+        self._pin_hybrid_legs_to_one_snapshot(fts_query, vector_query)
         return late_materialize, batched_vector_query
+
+    def _pin_hybrid_legs_to_one_snapshot(
+        self,
+        fts_query: "LanceFtsQueryBuilder",
+        vector_query: "LanceVectorQueryBuilder",
+    ) -> None:
+        """Pin both legs' namespace requests to one resolved version.
+
+        When both legs push down on a live handle, each request would
+        otherwise read the branch's latest at its own moment, and a
+        commit between the FTS and vector reads could mix generations
+        in one result. A checked-out handle already pins both requests.
+        Legs forced local need no pin: they share the local snapshot
+        handling of the Embedded path.
+        """
+        table = self._table
+        if table is None:
+            return
+        operations = getattr(table, "_pushdown_operations", None)
+        if (
+            not isinstance(operations, (set, frozenset))
+            or "QueryTable" not in operations
+        ):
+            return
+        if getattr(table, "_checkout_version", None) is not None:
+            return
+        if fts_query._force_local_namespace or vector_query._force_local_namespace:
+            return
+        version = table.version
+        fts_query._namespace_pinned_version = version
+        vector_query._namespace_pinned_version = version
 
     def _run_hybrid(
         self,
@@ -8286,6 +8353,8 @@ class AsyncQueryBase(object):
     ) -> Optional["pd.DataFrame"]:
         if self._table is None:
             return None
+        if _plain_scan_bypasses_querytable_pushdown(self._table):
+            return None
 
         query = self.to_query_object()
         if not _query_is_plain_scan(query):
@@ -8484,6 +8553,11 @@ class AsyncQueryBase(object):
         """
         self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("analyze_plan()")
+        if self._table is not None:
+            # analyze_plan executes in Embedded; on a branch or pinned
+            # handle with QueryTable pushdown configured that would bypass
+            # server authorization (the protocol has no analysis operation).
+            self._table._ensure_analyze_plan_allowed()
         return await self._inner.analyze_plan(distributed_metrics)
 
 
@@ -9073,6 +9147,21 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         """
         self._ensure_scan_memory_bounds_supported()
         self._ensure_fragment_constraints_supported("count_rows()")
+        if self._table is not None:
+            # Count through QueryTable pushdown when it applies, so the
+            # server authorizes the count on the handle's branch/pinned
+            # snapshot. Counting ignores limit and offset.
+            query = self.to_query_object()
+            query.limit = 2**31 - 1
+            query.offset = None
+            # Counting needs only the match count: project the score
+            # column alone so the response does not scale with payload
+            # width (mirrors the Rust FTS count projection).
+            query.columns = ["_score"]
+            query.with_row_id = False
+            if self._table._uses_python_query_pushdown(query):
+                reader = await self._table._execute_query(query)
+                return sum(batch.num_rows for batch in reader)
         try:
             return await self._inner.count_rows()
         except Exception as error:
@@ -9850,6 +9939,9 @@ async def _execute_hybrid_subquery_legs(
     *,
     schema: Optional[pa.Schema] = None,
 ) -> tuple[pa.Table, pa.Table]:
+    # Pin both legs to one snapshot before either reads: the resolved
+    # branch version when both push down, otherwise one local snapshot.
+    fts._inner, vector._inner = await _pin_hybrid_snapshot(fts._inner, vector._inner)
     fts._inner, vector._inner = await _share_hybrid_subquery_filter(
         fts._inner, vector._inner
     )
@@ -10186,6 +10278,12 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
                 fts_query, vec_query, timeout, schema=schema
             )
         else:
+            # Pin both legs to one snapshot before either reads: the
+            # resolved branch version when both push down, otherwise
+            # one local snapshot.
+            fts_query._inner, vec_query._inner = await _pin_hybrid_snapshot(
+                fts_query._inner, vec_query._inner
+            )
             fts_results, vector_results = await asyncio.gather(
                 _execute_hybrid_leg_arrow(fts_query, timeout, schema),
                 _execute_hybrid_leg_arrow(vec_query, timeout, schema),

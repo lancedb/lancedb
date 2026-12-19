@@ -6,6 +6,7 @@
 import tempfile
 import shutil
 import importlib
+import re
 import asyncio
 import pickle
 import warnings
@@ -458,15 +459,39 @@ def _ipc_file(table: pa.Table = PUSHDOWN_DATA) -> bytes:
     return sink.getvalue().to_pybytes()
 
 
+class _FakeNativeInner:
+    def _is_native(self):
+        return True
+
+
 class _FailingSyncInner:
     name = "hist"
 
+    def __init__(self, branch=None, version=2):
+        self._branch = branch
+        self._version = version
+        self._inner = _FakeNativeInner()
+
     def current_branch(self):
-        # The pushdown gate only routes server-side when on the default branch.
-        return None
+        return self._branch
+
+    def is_open(self):
+        return True
 
     async def schema(self):
         return PUSHDOWN_DATA.schema
+
+    async def version(self):
+        return self._version
+
+    async def checkout(self, version):
+        self._version = version
+
+    async def checkout_latest(self):
+        self._version = 2
+
+    async def _analyze_plan(self, query, **kwargs):
+        return "embedded plan"
 
     async def to_arrow(self):
         raise RuntimeError("direct table to_arrow should not be used")
@@ -476,11 +501,39 @@ class _FailingSyncInner:
 
 
 class _FailingAsyncInner:
+    def __init__(self, branch=None, version=2):
+        self._branch = branch
+        self._version = version
+
     def name(self):
         return "hist"
 
+    def current_branch(self):
+        return self._branch
+
     async def schema(self):
         return PUSHDOWN_DATA.schema
+
+    async def version(self):
+        return self._version
+
+    async def checkout(self, version):
+        self._version = version
+
+    async def checkout_as_of(self, timestamp):
+        self._version = 1
+
+    async def checkout_latest(self):
+        self._version = 2
+
+    async def restore(self, version=None):
+        self._version = 2
+
+    async def _checkout_current(self):
+        return _FailingAsyncInner(branch=self._branch, version=self._version)
+
+    async def count_rows(self, filter=None):
+        raise AssertionError("local count_rows should not be used")
 
     def query(self):
         raise AssertionError("direct async query should not be used")
@@ -505,6 +558,92 @@ def _namespace_lance_table(namespace_client: _NamespaceClient) -> LanceTable:
         pushdown_operations={"QueryTable"},
         route_pushdown_to_rust=False,
         _async=inner,
+    )
+
+
+# Snapshot rows keyed by (branch, version). Main v1 holds only id 10 while
+# main v2 adds id 20, so a read that drops the pinned version is visible in
+# the returned rows, not just in the outgoing request.
+_SNAPSHOT_ROWS = {
+    (None, 1): [10],
+    (None, 2): [10, 20],
+    ("exp", 1): [10, 99],
+    ("exp", 2): [10, 99, 100],
+}
+_SNAPSHOT_LATEST = {None: 2, "exp": 2}
+
+
+class _SnapshotNamespaceClient:
+    """Namespace client that honors QueryTable branch/version selectors."""
+
+    def __init__(self):
+        self.requests = []
+
+    def query_table(self, request):
+        self.requests.append(request)
+        branch = request.branch
+        version = request.version
+        if version is None:
+            version = _SNAPSHOT_LATEST[branch]
+        ids = list(_SNAPSHOT_ROWS[(branch, version)])
+        if request.filter is not None:
+            match = re.fullmatch(r"id\s*(>=|<=|>|<|=)\s*(\d+)", request.filter.strip())
+            assert match is not None, f"unsupported test filter {request.filter!r}"
+            op, value = match.group(1), int(match.group(2))
+            ops = {
+                ">": lambda x: x > value,
+                "<": lambda x: x < value,
+                ">=": lambda x: x >= value,
+                "<=": lambda x: x <= value,
+                "=": lambda x: x == value,
+            }
+            ids = [i for i in ids if ops[op](i)]
+        if request.offset:
+            ids = ids[request.offset :]
+        if request.k is not None and request.k < 2**31 - 1:
+            ids = ids[: request.k]
+        return _ipc_file(
+            pa.table(
+                {
+                    "id": pa.array(ids, pa.int64()),
+                    "text": pa.array([f"row-{i}" for i in ids]),
+                }
+            )
+        )
+
+
+class _DenyingNamespaceClient:
+    def __init__(self):
+        self.requests = []
+
+    def query_table(self, request):
+        self.requests.append(request)
+        raise PermissionError("namespace denied the query")
+
+
+def _snapshot_lance_table(client, *, branch=None, checkout_version=None) -> LanceTable:
+    inner = _FailingSyncInner(branch=branch)
+    table = LanceTable(
+        Mock(),
+        inner.name,
+        namespace_path=["geneva"],
+        namespace_client=client,
+        pushdown_operations={"QueryTable"},
+        route_pushdown_to_rust=False,
+        _async=inner,
+    )
+    table._checkout_version = checkout_version
+    return table
+
+
+def _snapshot_async_table(client, *, branch=None, checkout_version=None) -> AsyncTable:
+    return AsyncTable(
+        _FailingAsyncInner(branch=branch),
+        namespace_path=["geneva"],
+        namespace_client=client,
+        pushdown_operations={"QueryTable"},
+        route_pushdown_to_rust=False,
+        checkout_version=checkout_version,
     )
 
 
@@ -2396,6 +2535,305 @@ class AttributeAccessNamespace(LanceNamespace):
         return self._inner.describe_table(request)
 
 
+class TestQueryTableBranchVersionSelectors:
+    """Branch and pinned-version handles push down with their selectors.
+
+    Each case asserts both the outgoing QueryTable selectors and the rows
+    returned, so dropping either selector fails the test.
+    """
+
+    @pytest.mark.parametrize(
+        ("branch", "checkout_version", "expected_ids"),
+        [
+            (None, None, [10, 20]),
+            ("exp", None, [10, 99, 100]),
+            ("exp", 1, [10, 99]),
+            (None, 1, [10]),
+        ],
+    )
+    def test_sync_search_carries_selectors(
+        self, branch, checkout_version, expected_ids
+    ):
+        client = _SnapshotNamespaceClient()
+        table = _snapshot_lance_table(
+            client, branch=branch, checkout_version=checkout_version
+        )
+
+        result = table.search().to_arrow()
+
+        assert result.column("id").to_pylist() == expected_ids
+        assert len(client.requests) == 1
+        assert client.requests[0].branch == branch
+        assert client.requests[0].version == checkout_version
+
+    @pytest.mark.parametrize(
+        ("branch", "checkout_version", "expected_ids"),
+        [
+            (None, None, [10, 20]),
+            ("exp", None, [10, 99, 100]),
+            ("exp", 1, [10, 99]),
+            (None, 1, [10]),
+        ],
+    )
+    def test_sync_to_arrow_carries_selectors(
+        self, branch, checkout_version, expected_ids
+    ):
+        client = _SnapshotNamespaceClient()
+        table = _snapshot_lance_table(
+            client, branch=branch, checkout_version=checkout_version
+        )
+
+        result = table.to_arrow()
+
+        assert result.column("id").to_pylist() == expected_ids
+        assert len(client.requests) == 1
+        assert client.requests[0].branch == branch
+        assert client.requests[0].version == checkout_version
+
+    def test_sync_checkout_then_checkout_latest(self):
+        client = _SnapshotNamespaceClient()
+        table = _snapshot_lance_table(client)
+
+        table.checkout(1)
+        assert table.to_arrow().column("id").to_pylist() == [10]
+        assert client.requests[-1].version == 1
+
+        table.checkout_latest()
+        assert table.to_arrow().column("id").to_pylist() == [10, 20]
+        assert client.requests[-1].version is None
+
+    def test_sync_count_rows_carries_selectors(self):
+        client = _SnapshotNamespaceClient()
+        table = _snapshot_lance_table(client, branch="exp", checkout_version=1)
+
+        assert table.count_rows() == 2
+        assert table.count_rows("id > 50") == 1
+        assert [r.branch for r in client.requests] == ["exp", "exp"]
+        assert [r.version for r in client.requests] == [1, 1]
+        assert client.requests[1].filter == "id > 50"
+
+    def test_sync_head_carries_selectors(self):
+        client = _SnapshotNamespaceClient()
+        table = _snapshot_lance_table(client, branch="exp")
+
+        assert table.head(2).column("id").to_pylist() == [10, 99]
+        assert client.requests[0].branch == "exp"
+        assert client.requests[0].version is None
+        assert client.requests[0].k == 2
+
+    def test_sync_namespace_error_propagates(self):
+        client = _DenyingNamespaceClient()
+        table = _snapshot_lance_table(client, branch="exp", checkout_version=1)
+
+        # The Embedded fallback would raise RuntimeError from the fake
+        # inner; a namespace denial must surface as-is instead.
+        with pytest.raises(PermissionError, match="namespace denied"):
+            table.to_arrow()
+        assert len(client.requests) == 1
+
+    def test_sync_analyze_plan_fails_clearly_on_branch(self):
+        client = _SnapshotNamespaceClient()
+        table = _snapshot_lance_table(client, branch="exp")
+
+        with pytest.raises(ValueError, match="analyze_plan"):
+            table.search().analyze_plan()
+        assert client.requests == []
+
+    def test_sync_analyze_plan_fails_clearly_when_pinned(self):
+        client = _SnapshotNamespaceClient()
+        table = _snapshot_lance_table(client, checkout_version=1)
+
+        with pytest.raises(ValueError, match="analyze_plan"):
+            table.search().analyze_plan()
+
+    def test_sync_analyze_plan_allowed_on_live_main(self):
+        client = _SnapshotNamespaceClient()
+        table = _snapshot_lance_table(client)
+
+        assert table.search().analyze_plan() == "embedded plan"
+
+    def test_sync_use_rte_query_stays_embedded(self):
+        client = _SnapshotNamespaceClient()
+        table = _snapshot_lance_table(client, branch="exp")
+
+        query = table.search().to_query_object()
+        query.use_rte = True
+        with pytest.raises(RuntimeError, match="local execution reached"):
+            table._execute_query(query)
+        assert client.requests == []
+
+    def test_sync_zero_limit_query_stays_embedded(self):
+        client = _SnapshotNamespaceClient()
+        table = _snapshot_lance_table(client)
+
+        with pytest.raises(RuntimeError, match="local execution reached"):
+            table._execute_query(Query(limit=0))
+        assert client.requests == []
+
+
+class TestAsyncQueryTableBranchVersionSelectors:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("branch", "checkout_version", "expected_ids"),
+        [
+            (None, None, [10, 20]),
+            ("exp", None, [10, 99, 100]),
+            ("exp", 1, [10, 99]),
+            (None, 1, [10]),
+        ],
+    )
+    async def test_async_to_arrow_carries_selectors(
+        self, branch, checkout_version, expected_ids
+    ):
+        client = _SnapshotNamespaceClient()
+        table = _snapshot_async_table(
+            client, branch=branch, checkout_version=checkout_version
+        )
+
+        result = await table.to_arrow()
+
+        assert result.column("id").to_pylist() == expected_ids
+        assert len(client.requests) == 1
+        assert client.requests[0].branch == branch
+        assert client.requests[0].version == checkout_version
+
+    @pytest.mark.asyncio
+    async def test_async_checkout_tracking(self):
+        client = _SnapshotNamespaceClient()
+        table = _snapshot_async_table(client)
+
+        await table.checkout(1)
+        assert (await table.to_arrow()).column("id").to_pylist() == [10]
+        assert client.requests[-1].version == 1
+
+        await table.checkout_latest()
+        assert (await table.to_arrow()).column("id").to_pylist() == [10, 20]
+        assert client.requests[-1].version is None
+
+    @pytest.mark.asyncio
+    async def test_async_checkout_current_preserves_context_and_pin(self):
+        client = _SnapshotNamespaceClient()
+        table = _snapshot_async_table(client, branch="exp")
+
+        pinned = await table._checkout_current()
+
+        assert pinned._namespace_client is client
+        assert pinned._pushdown_operations == {"QueryTable"}
+        assert pinned._checkout_version == 2
+        result = await pinned.to_arrow()
+        assert result.column("id").to_pylist() == [10, 99, 100]
+        assert client.requests[0].branch == "exp"
+        assert client.requests[0].version == 2
+
+    @pytest.mark.asyncio
+    async def test_async_count_rows_and_head_carry_selectors(self):
+        client = _SnapshotNamespaceClient()
+        table = _snapshot_async_table(client, branch="exp", checkout_version=1)
+
+        assert await table.count_rows() == 2
+        assert (await table.head(1)).column("id").to_pylist() == [10]
+        assert [r.branch for r in client.requests] == ["exp", "exp"]
+        assert [r.version for r in client.requests] == [1, 1]
+
+    @pytest.mark.asyncio
+    async def test_async_namespace_error_propagates(self):
+        client = _DenyingNamespaceClient()
+        table = _snapshot_async_table(client, branch="exp")
+
+        with pytest.raises(PermissionError, match="namespace denied"):
+            await table.to_arrow()
+        assert len(client.requests) == 1
+
+    @pytest.mark.asyncio
+    async def test_async_analyze_plan_fails_clearly_on_branch(self):
+        client = _SnapshotNamespaceClient()
+        table = _snapshot_async_table(client, branch="exp")
+
+        with pytest.raises(ValueError, match="analyze_plan"):
+            await table._analyze_plan(Query())
+        assert client.requests == []
+
+
+def test_querytable_selectors_end_to_end(tmp_path):
+    """A selector-honoring namespace serves branch/pinned snapshots.
+
+    The namespace delegates to a real table, resolving the request's
+    branch and version against it, so the returned rows prove the
+    selectors reached the server.
+    """
+    source = lancedb.connect(tmp_path).create_table(
+        "t", data=[{"id": 10, "text": "row-10"}]
+    )
+    source.add([{"id": 20, "text": "row-20"}])
+    branch = source.branches.create("exp", from_version=1)
+    branch.add([{"id": 99, "text": "row-99"}])
+
+    class SnapshotNamespace(LanceNamespace):
+        def __init__(self):
+            self.requests = []
+
+        def namespace_id(self):
+            return f"snapshot-selectors:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            self.requests.append(request)
+            handle = source
+            if request.branch is not None:
+                handle = source.branches.checkout(request.branch, request.version)
+            elif request.version is not None:
+                handle = source.branches.checkout("main", request.version)
+            query = handle.search()
+            if request.filter is not None:
+                query = query.where(request.filter)
+            return _ipc_file(query.to_arrow())
+
+    namespace = SnapshotNamespace()
+    db = LanceNamespaceDBConnection(
+        namespace, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    table = db.open_table("t")
+
+    assert table.search().to_arrow().column("id").to_pylist() == [10, 20]
+    assert namespace.requests[-1].branch is None
+    assert namespace.requests[-1].version is None
+
+    table.checkout(1)
+    assert table.search().to_arrow().column("id").to_pylist() == [10]
+    assert namespace.requests[-1].version == 1
+    table.checkout_latest()
+
+    exp = table.branches.checkout("exp")
+    assert exp.search().to_arrow().column("id").to_pylist() == [10, 99]
+    assert namespace.requests[-1].branch == "exp"
+    assert namespace.requests[-1].version is None
+
+    exp_pinned = table.branches.checkout("exp", 1)
+    assert exp_pinned.search().to_arrow().column("id").to_pylist() == [10]
+    assert namespace.requests[-1].branch == "exp"
+    assert namespace.requests[-1].version == 1
+
+
+def test_branch_and_pinned_reads_without_pushdown(tmp_path):
+    """Pushdown-disabled control: Embedded branch/pinned reads still work."""
+    table = lancedb.connect(tmp_path).create_table(
+        "t", data=[{"id": 10, "text": "row-10"}]
+    )
+    table.add([{"id": 20, "text": "row-20"}])
+    branch = table.branches.create("exp", from_version=1)
+    branch.add([{"id": 99, "text": "row-99"}])
+
+    assert branch.search().to_arrow().column("id").to_pylist() == [10, 99]
+    assert table.branches.checkout("exp", 1).search().to_arrow().column(
+        "id"
+    ).to_pylist() == [10]
+    table.checkout(1)
+    assert table.search().to_arrow().column("id").to_pylist() == [10]
+    assert table.count_rows() == 1
+
+
 def test_namespace_pushdown_expr_filter(tmp_path):
     from lancedb.expr import col
 
@@ -2463,11 +2901,13 @@ def test_query_result_uses_custom_namespace_route(tmp_path):
     empty = table.search("dog", query_type="fts").limit(0)
     with empty.to_result() as result:
         assert sum(batch.num_rows for batch in result) == 0
-    assert namespace.requests[-1].k == 0
+    # A zero limit executes in Embedded: DirectoryNamespace::query_table
+    # treats k = 0 as unbounded, so dispatching it would return rows.
+    assert len(namespace.requests) == 2
     for builder in (query, empty):
         with pytest.raises(UnsupportedMetadata):
             builder.to_result(track_total_hits=True)
-    assert len(namespace.requests) == 3
+    assert len(namespace.requests) == 2
 
 
 @pytest.mark.parametrize(("batch_size", "expected_sizes"), [(0, [5]), (2, [2, 2, 1])])
@@ -3527,3 +3967,214 @@ def test_namespace_pushdown_sync_execute_arrow_probes_rte_once(tmp_path):
     assert sorted(result["id"].to_pylist()) == [1, 2]
     assert probes == 1
     assert len(calls) == 1
+
+
+class _RecordingDirectoryNamespace(LanceNamespace):
+    """DirectoryNamespace delegate recording requests and response sizes."""
+
+    def __init__(self, root, table_name="t"):
+        from lance.namespace import DirectoryNamespace
+
+        self.root = Path(root)
+        self.table_name = table_name
+        self.backend = DirectoryNamespace(root=str(root), manifest_enabled="false")
+        self.requests = []
+        self.response_sizes = []
+
+    def namespace_id(self):
+        return f"recording:{self.root}"
+
+    def describe_table(self, request):
+        return DescribeTableResponse(
+            location=str(self.root / f"{self.table_name}.lance")
+        )
+
+    def query_table(self, request):
+        self.requests.append(request)
+        data = self.backend.query_table(request).data
+        self.response_sizes.append(len(data))
+        return data
+
+    def count_table_rows(self, request):
+        return self.backend.count_table_rows(request)
+
+
+def test_namespace_count_rows_does_not_transfer_payloads(tmp_path):
+    """count_rows must not download payload columns (gatekeeper #5038)."""
+    pytest.importorskip("lance.namespace")
+    lancedb.connect(tmp_path).create_table(
+        "t", [{"id": i, "payload": bytes([i]) * 1024 * 1024} for i in range(16)]
+    )
+    ns = _RecordingDirectoryNamespace(tmp_path)
+    db = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    table = db.open_table("t")
+
+    assert table.count_rows() == 16
+    assert table.count_rows("id >= 8") == 8
+    # Scalar counts cross no QueryTable payload; any fallback request
+    # projects only the cheapest column.
+    for request, size in zip(ns.requests, ns.response_sizes):
+        assert size < 1024 * 1024
+        assert request.columns is not None
+        assert request.columns.column_names == ["id"]
+
+
+@pytest.mark.asyncio
+async def test_async_namespace_count_rows_does_not_transfer_payloads(tmp_path):
+    pytest.importorskip("lance.namespace")
+    lancedb.connect(tmp_path).create_table(
+        "t", [{"id": i, "payload": bytes([i]) * 1024 * 1024} for i in range(16)]
+    )
+    ns = _RecordingDirectoryNamespace(tmp_path)
+    db = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    table = db.open_table("t")._table
+
+    assert await table.count_rows() == 16
+    for request, size in zip(ns.requests, ns.response_sizes):
+        assert size < 1024 * 1024
+        assert request.columns is not None
+        assert request.columns.column_names == ["id"]
+
+
+def test_namespace_fts_count_does_not_transfer_payloads(tmp_path):
+    pytest.importorskip("lance.namespace")
+    table = lancedb.connect(tmp_path).create_table(
+        "t",
+        [
+            {"id": i, "text": "gripper", "payload": bytes([i]) * 256 * 1024}
+            for i in range(8)
+        ],
+    )
+    table.create_index("text", config=FTS())
+    ns = _RecordingDirectoryNamespace(tmp_path)
+    db = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    pushed = db.open_table("t")
+
+    assert pushed.search("gripper", query_type="fts").count_rows() == 8
+    assert ns.requests
+    for request, size in zip(ns.requests, ns.response_sizes):
+        assert size < 256 * 1024
+        columns = request.columns.column_names if request.columns else None
+        assert columns == ["_score"]
+
+
+def test_branch_vector_offset_not_pushed_down_short(tmp_path):
+    """Branch vector limit(2).offset(1) must return a full page of 2."""
+    pytest.importorskip("lance.namespace")
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "t",
+        [
+            {"id": 1, "vector": [0.0, 0.0]},
+            {"id": 2, "vector": [1.0, 0.0]},
+            {"id": 3, "vector": [2.0, 0.0]},
+        ],
+    )
+    table.branches.create("exp", from_version=1)
+    ns = _RecordingDirectoryNamespace(tmp_path)
+    pushed_db = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    pushed_branch = pushed_db.open_table("t", branch="exp")
+
+    result = pushed_branch.search([0.0, 0.0]).limit(2).offset(1).to_arrow()
+    assert result["id"].to_pylist() == [2, 3]
+    # The offset page must not be served by a k=limit namespace request.
+    for request in ns.requests:
+        assert not (request.k == 2 and request.offset)
+
+
+def test_live_branch_hybrid_legs_share_one_snapshot(tmp_path):
+    """Both pushed hybrid legs must carry one pinned branch version."""
+    pytest.importorskip("lance.namespace")
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "t",
+        [
+            {"id": 1, "vector": [0.0, 0.0], "text": "hello world"},
+            {"id": 2, "vector": [1.0, 1.0], "text": "hello there"},
+            {"id": 3, "vector": [2.0, 2.0], "text": "hello again"},
+        ],
+    )
+    table.create_index("text", config=FTS())
+    branch = table.branches.create("exp", from_version=table.version)
+    branch_version = branch.version
+
+    ns = _RecordingDirectoryNamespace(tmp_path)
+    pushed_db = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    pushed_branch = pushed_db.open_table("t", branch="exp")
+
+    result = (
+        pushed_branch.search(query_type="hybrid")
+        .vector([0.0, 0.0])
+        .text("hello")
+        .limit(3)
+        .to_arrow()
+    )
+    assert set(result["id"].to_pylist()) == {1, 2, 3}
+    assert len(ns.requests) == 2
+    for request in ns.requests:
+        assert request.branch == "exp"
+        assert request.version == branch_version
+
+
+def test_live_branch_hybrid_commit_between_legs_stays_pinned(tmp_path):
+    """A commit landing between the leg reads must not enter the result."""
+    pytest.importorskip("lance.namespace")
+    from lance.namespace import DirectoryNamespace
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "t",
+        [
+            {"id": 1, "vector": [0.0, 0.0], "text": "hello world"},
+            {"id": 2, "vector": [1.0, 1.0], "text": "hello there"},
+        ],
+    )
+    table.create_index("text", config=FTS())
+    branch = table.branches.create("exp", from_version=table.version)
+    backend = DirectoryNamespace(root=str(tmp_path), manifest_enabled="false")
+    requests = []
+    committed = []
+
+    class CommittingNamespace(LanceNamespace):
+        def namespace_id(self):
+            return f"committing:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            requests.append(request)
+            data = backend.query_table(request).data
+            if not committed:
+                committed.append(True)
+                # Land a commit on the branch after the first leg read.
+                branch.add([{"id": 3, "vector": [0.1, 0.1], "text": "hello late"}])
+            return data
+
+    pushed_db = LanceNamespaceDBConnection(
+        CommittingNamespace(), namespace_client_pushdown_operations=["QueryTable"]
+    )
+    pushed_branch = pushed_db.open_table("t", branch="exp")
+
+    result = (
+        pushed_branch.search(query_type="hybrid")
+        .vector([0.0, 0.0])
+        .text("hello")
+        .limit(3)
+        .to_arrow()
+    )
+    assert committed, "the between-legs commit must actually land"
+    assert 3 not in result["id"].to_pylist()
+    versions = {request.version for request in requests}
+    assert len(versions) == 1
+    assert versions != {None}

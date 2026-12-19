@@ -181,6 +181,7 @@ pub fn _lancedb(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_uses_sql_subquery_filter, m)?)?;
     m.add_function(wrap_pyfunction!(arrow::_validate_arrow_extensions, m)?)?;
     m.add_function(wrap_pyfunction!(query::_share_hybrid_subquery_filter, m)?)?;
+    m.add_function(wrap_pyfunction!(query::_pin_hybrid_snapshot, m)?)?;
     m.add_class::<Query>()?;
     m.add_class::<query_result::NativeQueryResult>()?;
     m.add_class::<FTSQuery>()?;
