@@ -19,6 +19,7 @@ from enum import Enum
 from functools import singledispatch
 from typing import Tuple, Union, Optional, Any, List
 from urllib.parse import urlparse
+from uuid import UUID
 
 import numpy as np
 import pyarrow as pa
@@ -498,6 +499,13 @@ def _(value: Union[bytes, bytearray, memoryview]):
     """
     # bytes() copies a memoryview's raw buffer, as Arrow binary ingestion does.
     return f"X'{binascii.hexlify(bytes(value)).decode()}'"
+
+
+@value_to_sql.register(UUID)
+def _(value: UUID):
+    # Ingestion stores a UUID as FixedSizeBinary(16). The cast makes a string column
+    # raise instead of storing the raw bytes as text.
+    return f"arrow_cast({value_to_sql(value.bytes)}, 'FixedSizeBinary(16)')"
 
 
 @value_to_sql.register(int)

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 from datetime import date, datetime, timedelta
+from uuid import UUID
 
 import lancedb
 import numpy as np
@@ -318,3 +319,41 @@ async def test_update_numpy_timestamp_matches_arrow_ingestion_async(
     expected = (await table.to_arrow())["time"].cast(pa.int64()).to_pylist()
     await table.update({"time": value})
     assert (await table.to_arrow())["time"].cast(pa.int64()).to_pylist() == expected
+
+
+UUIDS = [UUID(int=1), UUID(int=2), UUID(int=3)]
+UUID_TYPES = [pa.binary(16)]
+if hasattr(pa, "uuid"):  # added in pyarrow 18
+    UUID_TYPES.append(pa.uuid())
+
+
+@pytest.mark.parametrize("dtype", UUID_TYPES, ids=str)
+def test_update_uuid(mem_db, dtype):
+    old, other, new = UUIDS
+    ids = pa.array([old.bytes, other.bytes], type=dtype)
+    table = mem_db.create_table("ids", pa.table({"id": ids}))
+    table.update(where="id = X'" + old.hex + "'", values={"id": new})
+    assert table.to_arrow()["id"].to_pylist() == (
+        pa.array([other.bytes, new.bytes], type=dtype).to_pylist()
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dtype", UUID_TYPES, ids=str)
+async def test_update_uuid_async(tmp_path, dtype):
+    old, _, new = UUIDS
+    db = await lancedb.connect_async(tmp_path)
+    ids = pa.array([old.bytes], type=dtype)
+    table = await db.create_table("ids", pa.table({"id": ids}))
+    await table.update({"id": new})
+    assert (await table.to_arrow())["id"].to_pylist() == (
+        pa.array([new.bytes], type=dtype).to_pylist()
+    )
+
+
+def test_update_string_column_rejects_uuid(mem_db):
+    # These bytes are valid UTF-8, so a plain binary literal would be stored as text.
+    table = mem_db.create_table("ids", pa.table({"id": ["a"]}))
+    with pytest.raises(ValueError, match="Utf8"):
+        table.update(values={"id": UUIDS[0]})
+    assert table.to_arrow()["id"].to_pylist() == ["a"]
