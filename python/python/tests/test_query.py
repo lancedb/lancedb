@@ -1504,6 +1504,20 @@ async def test_order_by_hybrid_async_is_explicitly_unsupported(
             await hybrid.explain_plan()
         assert (await hybrid.order_by(None).to_arrow()).num_rows == 2
 
+    # An ordering cleared before the query became hybrid leaves nothing behind
+    # in either leg: it runs and returns the same rows as a never-ordered query.
+    expected = (
+        await table_async.query().nearest_to([1.0, 2.0]).nearest_to_text("a").to_arrow()
+    )["id"].to_pylist()
+    cleared = (
+        table_async.query()
+        .order_by("id")
+        .order_by(None)
+        .nearest_to([1.0, 2.0])
+        .nearest_to_text("a")
+    )
+    assert (await cleared.to_arrow())["id"].to_pylist() == expected
+
 
 def test_query_builder(table):
     rs = (
