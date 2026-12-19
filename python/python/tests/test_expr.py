@@ -948,6 +948,17 @@ class TestExprDatetimeTimezoneIntegration:
         assert len(result) == 1
         assert result[0]["id"] == 1
 
+    @pytest.mark.parametrize(
+        "ts", [datetime.max, datetime.max.replace(tzinfo=timezone.utc)]
+    )
+    def test_lit_preserves_last_microsecond(self, tmp_path, ts):
+        db = lancedb.connect(str(tmp_path))
+        table = db.create_table(
+            "t", [{"ts": ts - timedelta(microseconds=1)}, {"ts": ts}]
+        )
+        result = table.search().where(col("ts") == lit(ts)).to_list()
+        assert result == [{"ts": ts}]
+
     def test_both_same_timezone_match(self, tmp_path):
         """Table UTC + lit UTC for the same instant must match."""
         db = lancedb.connect(str(tmp_path / "utc"))
