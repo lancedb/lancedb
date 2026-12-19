@@ -2648,18 +2648,21 @@ impl VectorQuery {
             .map_or(&[][..], wal_fusion::PkFusion::columns);
         let row_id_alias =
             alias_non_identity_row_id_projection(&mut fts_query.request.select, reserved);
-        if row_id_alias.is_some() {
-            alias_non_identity_row_id_projection(&mut vector_query.request.base.select, reserved);
-        }
         // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
         match &pk_fusion {
             None => {
+                if row_id_alias.is_some() {
+                    alias_non_identity_row_id_projection(
+                        &mut vector_query.request.base.select,
+                        reserved,
+                    );
+                }
                 fts_query = fts_query.with_row_id();
                 vector_query = vector_query.with_row_id();
             }
             Some(pk_fusion) => {
-                pk_fusion.prepare_leg(&mut fts_query.request.select);
-                pk_fusion.prepare_leg(&mut vector_query.request.base.select);
+                pk_fusion.prepare_leg(&mut fts_query.request.select)?;
+                vector_query.request.base.select = fts_query.request.select.clone();
             }
         }
 
@@ -2936,18 +2939,21 @@ impl VectorQuery {
             .map_or(&[][..], wal_fusion::PkFusion::columns);
         let row_id_alias =
             alias_non_identity_row_id_projection(&mut fts_query.request.select, reserved);
-        if row_id_alias.is_some() {
-            alias_non_identity_row_id_projection(&mut vector_query.request.base.select, reserved);
-        }
         // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
         match &pk_fusion {
             None => {
+                if row_id_alias.is_some() {
+                    alias_non_identity_row_id_projection(
+                        &mut vector_query.request.base.select,
+                        reserved,
+                    );
+                }
                 fts_query = fts_query.with_row_id();
                 vector_query = vector_query.with_row_id();
             }
             Some(pk_fusion) => {
-                pk_fusion.prepare_leg(&mut fts_query.request.select);
-                pk_fusion.prepare_leg(&mut vector_query.request.base.select);
+                pk_fusion.prepare_leg(&mut fts_query.request.select)?;
+                vector_query.request.base.select = fts_query.request.select.clone();
             }
         }
 
