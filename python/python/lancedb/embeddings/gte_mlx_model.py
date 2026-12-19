@@ -147,7 +147,7 @@ class Model:
         self.model.load_weights(f"{model_path}/model.npz")
         self.tokenizer = BertTokenizer.from_pretrained("thenlper/gte-large")
 
-    def run(self, input_text: List[str]) -> np.ndarray:
+    def run(self, input_text: List[str], *, normalize: bool = True) -> np.ndarray:
         tokens = self.tokenizer(input_text, return_tensors="np", padding=True)
         tokens = {key: mx.array(v) for key, v in tokens.items()}
 
@@ -156,8 +156,9 @@ class Model:
         embeddings = average_pool(
             last_hidden_state, tokens["attention_mask"].astype(mx.float32)
         )
-        norms = mx.linalg.norm(embeddings, ord=2, axis=1)[..., None]
-        norms = mx.where(norms == 0, mx.array(1.0, dtype=norms.dtype), norms)
-        embeddings = embeddings / norms
+        if normalize:
+            norms = mx.linalg.norm(embeddings, ord=2, axis=1)[..., None]
+            norms = mx.where(norms == 0, mx.array(1.0, dtype=norms.dtype), norms)
+            embeddings = embeddings / norms
 
         return np.array(embeddings.astype(mx.float32))

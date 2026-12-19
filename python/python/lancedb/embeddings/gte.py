@@ -30,8 +30,8 @@ class GteEmbeddings(TextEmbeddingFunction):
         The name of the model to use.
     device : str, default "cpu"
         Sets the device type for the model.
-    normalize : str, default "True"
-        Controls normalize param in encode function for the transformer.
+    normalize : bool, default True
+        Normalize embeddings to unit length on both backends.
     mlx : bool, default False
         Controls which model to use. False for gte-large,True for the mlx version.
 
@@ -110,7 +110,7 @@ class GteEmbeddings(TextEmbeddingFunction):
         if not inputs:
             return []
         if self.mlx is True:
-            return self.embedding_model.run(inputs).tolist()
+            return self.embedding_model.run(inputs, normalize=self.normalize).tolist()
 
         return self.embedding_model.encode(
             inputs,
