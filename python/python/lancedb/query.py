@@ -297,11 +297,13 @@ def _unread_generated_columns(model: type[T], columns: List[str]) -> set[str]:
     """
     if model.model_config.get("extra") != "forbid":
         return set()
-    read = set(model.model_fields) | {
-        _top_level_alias_key(alias)
-        for field in model.model_fields.values()
-        for alias in _alias_choices(field.validation_alias or field.alias)
-    }
+    read = set(model.model_fields)
+    if model.model_config.get("validate_by_alias", True) is not False:
+        read.update(
+            _top_level_alias_key(alias)
+            for field in model.model_fields.values()
+            for alias in _alias_choices(field.validation_alias or field.alias)
+        )
     return (_GENERATED_COLUMNS & set(columns)) - read
 
 
