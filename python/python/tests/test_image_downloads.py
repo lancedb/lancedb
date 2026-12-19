@@ -409,7 +409,9 @@ def test_local_images_still_work_when_downloads_disabled(
             assert image.size == (4, 4)
 
 
-@pytest.mark.parametrize("cls", [OpenClipEmbeddings, SigLipEmbeddings])
+@pytest.mark.parametrize(
+    "cls", [OpenClipEmbeddings, SigLipEmbeddings, ColPaliEmbeddings]
+)
 @pytest.mark.parametrize(
     ("filename", "as_uri"),
     [
@@ -446,7 +448,7 @@ def test_image_paths_and_file_uris_preserve_special_characters(
     image_path.write_bytes(image_bytes)
     source = image_path.as_uri() if as_uri else str(image_path)
 
-    with provider._to_pil(source) as image:
+    with prepare_image(provider, source) as image:
         assert image.size == (4, 4)
 
 
