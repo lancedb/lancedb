@@ -273,6 +273,12 @@ def test_gemini_text_checks_vector_shape_before_normalization(
         ([0.1, float("inf")], "non-finite embedding values at index 3"),
         ([0.1, float("-inf")], "non-finite embedding values at index 3"),
         ([True, False], "non-numeric embedding values at index 3"),
+        ([True, 0.2], "non-numeric embedding values at index 3"),
+        ([np.bool_(False), 1], "non-numeric embedding values at index 3"),
+        (
+            np.array([1, 2], dtype="timedelta64[s]"),
+            "non-numeric embedding values at index 3",
+        ),
         (["0.1", "0.2"], "non-numeric embedding values at index 3"),
     ],
 )
