@@ -7556,3 +7556,20 @@ def test_sync_queries_preserve_empty_select_projection(mem_db, empty_projection)
         assert projection == {"id": "id"}
     else:
         assert projection == ["id"]
+
+
+@pytest.mark.parametrize("large", [False, True])
+@pytest.mark.parametrize("chunked", [False, True])
+def test_search_arrow_list_view_batch(mem_db, large, chunked):
+    vectors = pa.array([[1, 2], [3, 4], [5, 6]], type=pa.list_(pa.float32(), 2))
+    table = mem_db.create_table("items", pa.table({"id": [1, 2, 3], "vector": vectors}))
+    cls = pa.LargeListViewArray if large else pa.ListViewArray
+    queries = cls.from_arrays(
+        [2, 4, 0], [2, 2, 2], pa.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    ).slice(1)
+    if chunked:
+        queries = pa.chunked_array([queries.slice(0, 1), queries.slice(1)])
+    rows = table.search(queries).limit(1).to_list()
+    assert sorted((r["query_index"], r["id"]) for r in rows) == [(0, 3), (1, 1)]
+    with pytest.raises(ValueError, match="must not be empty"):
+        table.search(cls.from_arrays([0], [0], pa.array([1.0]))).to_list()

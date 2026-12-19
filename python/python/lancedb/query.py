@@ -70,6 +70,7 @@ from .schema import (
 from .util import (
     _VECTOR_QUERY_TYPES,
     _is_nested_vector_element,
+    _is_variable_vector_list,
     _unwrap_rank1_tensor_type,
     _validate_query_vector,
     add_note,
@@ -745,7 +746,9 @@ def _1d_vector_to_arrow(vec: Any, *, _copy_writable: bool = True) -> pa.Array:
 
 
 def _arrow_list_to_vectors(
-    arr: Union[pa.ListArray, pa.LargeListArray],
+    arr: Union[
+        pa.ListArray, pa.LargeListArray, pa.ListViewArray, pa.LargeListViewArray
+    ],
 ) -> List[pa.Array]:
     if len(arr) == 0:
         raise ValueError("Query vector must not be empty")
@@ -753,6 +756,11 @@ def _arrow_list_to_vectors(
         raise ValueError("Invalid input, Query vectors must be non-null")
     if _is_nested_arrow_type(arr.values.type):
         raise ValueError("Query vector must be a 1D or 2D array")
+    if isinstance(arr, (pa.ListViewArray, pa.LargeListViewArray)):
+        # Offsets can be out of order and ranges can overlap.
+        if any(len(row) == 0 for row in arr):
+            raise ValueError("Query vector must not be empty")
+        return [_coerce_non_numeric_arrow_vector(row.values) for row in arr]
     offsets = arr.offsets.to_numpy(zero_copy_only=False)
     lengths = offsets[1:] - offsets[:-1]
     if np.any(lengths == 0):
@@ -806,9 +814,7 @@ def _query_vector_to_arrow(
                 )
                 return pa.FixedSizeListArray.from_arrays(_cast_to_float32(flat), dim)
             return query_vector
-        if pa.types.is_list(query_vector.type) or pa.types.is_large_list(
-            query_vector.type
-        ):
+        if _is_variable_vector_list(query_vector.type):
             return _arrow_list_to_vectors(query_vector)
         if _is_nested_arrow_type(query_vector.type):
             raise ValueError("Query vector must be a 1D or 2D array")
@@ -884,6 +890,11 @@ def _arrow_vector_to_json_list(arr: pa.Array) -> List[Any]:
     ):
         arr = arr.storage
     dtype = arr.type
+    if pa.types.is_list_view(dtype) or pa.types.is_large_list_view(dtype):
+        return [
+            _arrow_vector_to_json_list(row.values) if row.is_valid else None
+            for row in arr
+        ]
     if pa.types.is_float16(dtype):
         arr = arr.cast(pa.float32())
     elif pa.types.is_fixed_size_list(dtype) and pa.types.is_float16(dtype.value_type):
@@ -921,7 +932,7 @@ def _multivector_batch_dim(vectors: Any) -> Optional[int]:
         dtype = _unwrap_rank1_tensor_type(vectors.type)
         if pa.types.is_fixed_size_list(dtype):
             return dtype.list_size
-        if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+        if _is_variable_vector_list(dtype):
             first = vectors[0]
             return len(first) if first.is_valid else None
         return None
