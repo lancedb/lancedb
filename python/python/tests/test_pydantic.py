@@ -3055,7 +3055,15 @@ async def test_map_validation_sources(mem_db, mem_db_async, shape, collision):
 @pytest.mark.parametrize("collision", [True, False])
 @pytest.mark.parametrize(
     "shape",
-    ["union", "type_alias", "annotated_list", "alias_generator", "dataclass_metadata"],
+    [
+        "union",
+        "tagged_union",
+        "deque",
+        "type_alias",
+        "annotated_list",
+        "alias_generator",
+        "dataclass_metadata",
+    ],
 )
 async def test_effective_structured_map_alias(mem_db, mem_db_async, shape, collision):
     import dataclasses
@@ -3075,6 +3083,27 @@ async def test_effective_structured_map_alias(mem_db, mem_db_async, shape, colli
     }
     if shape == "union":
         annotation = Union[Child, str]
+    elif shape in ("tagged_union", "deque"):
+        from collections import deque
+        from typing import Literal
+
+        class Tagged(Child):
+            kind: Literal["a"]
+            info: Annotated[
+                dict[str, int], Field(default_factory=lambda: {"x": 0, "y": 0})
+            ]
+
+        class Other(TypedDict):
+            kind: Literal["b"]
+
+        struct_type = pa.struct([*struct_type, ("kind", pa.string())])
+        raw["kind"] = "a"
+        if shape == "tagged_union":
+            annotation = Annotated[Union[Tagged, Other], Field(discriminator="kind")]
+        else:
+            annotation = deque[Tagged]
+            raw = [raw]
+            struct_type = pa.list_(struct_type)
     elif shape == "type_alias":
         annotation = TypeAliasType("ChildAlias", Child)
     elif shape == "annotated_list":
@@ -3112,3 +3141,28 @@ async def test_effective_structured_map_alias(mem_db, mem_db_async, shape, colli
         assert table.search().to_pydantic(Row) == await async_table.query().to_pydantic(
             Row
         )
+
+
+@pytest.mark.asyncio
+async def test_dataclass_union_map_reader(mem_db, mem_db_async):
+    from dataclasses import dataclass, field
+    from typing import Union
+
+    @dataclass
+    class Integers:
+        integers: dict[str, int] = field(metadata={"alias": "payload"})
+
+    @dataclass
+    class Strings:
+        strings: dict[str, str] = field(metadata={"alias": "payload"})
+
+    class Row(LanceModel):
+        child: Union[Integers, Strings]
+
+    child = pa.struct([("payload", pa.map_(pa.string(), pa.string()))])
+    data = pa.table({"child": pa.array([{"payload": [("a", "text")]}], type=child)})
+    expected = [Row(child=Strings(strings={"a": "text"}))]
+    table = mem_db.create_table("selected_reader", data)
+    async_table = await mem_db_async.create_table("selected_reader", data)
+    assert table.search().to_pydantic(Row) == expected
+    assert await async_table.query().to_pydantic(Row) == expected
