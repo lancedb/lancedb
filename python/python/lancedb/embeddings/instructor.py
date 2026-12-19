@@ -187,12 +187,16 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
         """
         if instruction is None:
             instruction = self.source_instruction
-        pairs = [
-            (text[0], text[1])
-            if isinstance(text, (list, tuple))
-            else (instruction, text)
-            for text in texts
-        ]
+        pairs = []
+        for text in texts:
+            if isinstance(text, (list, tuple)):
+                if len(text) != 2 or not all(isinstance(part, str) for part in text):
+                    raise ValueError("Pairs must contain instruction and text strings")
+                pairs.append((text[0], text[1]))
+            else:
+                pairs.append((instruction, text))
+        if not pairs:
+            return []
         model = self.get_model()
         embeddings = [None] * len(pairs)
         # sentence-transformers takes one prompt per call, so the texts of each
