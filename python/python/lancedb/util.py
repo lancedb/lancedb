@@ -12,6 +12,7 @@ import pathlib
 import re
 import sys
 import warnings
+from collections.abc import Sequence
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
@@ -316,12 +317,25 @@ def _unwrap_rank1_tensor_type(dtype: pa.DataType) -> pa.DataType:
     return dtype
 
 
+_VECTOR_QUERY_TYPES = (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
+
+
+def _is_nested_vector_element(value: Any) -> bool:
+    if isinstance(value, _VECTOR_QUERY_TYPES):
+        return True
+    if isinstance(value, (str, bytes, bytearray, int, float, np.generic)):
+        return False
+    return isinstance(value, Sequence) or (
+        _check_for_pandas(value) and getattr(value, "ndim", None) == 1
+    )
+
+
 def _validate_query_vector(query: Any) -> None:
     """Reject empty vector inputs before vector-column inference or execution."""
     if isinstance(query, (list, tuple)):
         if not query:
             raise ValueError("Query vector must not be empty")
-        if isinstance(query[0], (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)):
+        if _is_nested_vector_element(query[0]):
             for item in query:
                 _validate_query_vector(item)
         return
@@ -332,9 +346,7 @@ def _validate_query_vector(query: Any) -> None:
             query.dtype == object
             and query.ndim == 1
             and len(query) > 0
-            and isinstance(
-                query[0], (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
-            )
+            and _is_nested_vector_element(query[0])
         ):
             for item in query:
                 _validate_query_vector(item)
@@ -350,6 +362,14 @@ def _validate_query_vector(query: Any) -> None:
 
             if pc.any(pc.equal(pc.list_value_length(query), 0)).as_py():
                 raise ValueError("Query vector must not be empty")
+    elif _is_nested_vector_element(query):
+        try:
+            size = len(query)
+        except (TypeError, ValueError):
+            # Leave invalid or released memoryviews for execution.
+            return
+        if size == 0:
+            raise ValueError("Query vector must not be empty")
 
 
 def _query_vector_dim(query: Optional[Any]) -> Optional[int]:
@@ -364,6 +384,8 @@ def _query_vector_dim(query: Optional[Any]) -> Optional[int]:
                 return first.shape[-1] if first.ndim > 0 else None
             if isinstance(first, (list, tuple, pa.Array, pa.ChunkedArray)):
                 return _query_vector_dim(first)
+            if _is_nested_vector_element(first):
+                return len(first)
         return query.shape[-1]
     if isinstance(query, (pa.Array, pa.ChunkedArray)):
         if len(query) == 0:
@@ -379,7 +401,7 @@ def _query_vector_dim(query: Optional[Any]) -> Optional[int]:
         first = query[0]
         if isinstance(first, np.ndarray):
             return first.shape[-1] if first.ndim > 0 else None
-        if isinstance(first, (list, tuple, pa.Array, pa.ChunkedArray)):
+        if _is_nested_vector_element(first):
             return len(first)
         return len(query)
     return None

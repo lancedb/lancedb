@@ -68,6 +68,8 @@ from .schema import (
     type_contains_map,
 )
 from .util import (
+    _VECTOR_QUERY_TYPES,
+    _is_nested_vector_element,
     _unwrap_rank1_tensor_type,
     _validate_query_vector,
     add_note,
@@ -390,8 +392,6 @@ def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:
 
 
 AnalyzePlanDistributedMetrics = Literal["aggregate", "per_worker", "full"]
-_VECTOR_QUERY_TYPES = (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
-_NESTED_VECTOR_ELEMENT_TYPES = (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
 
 
 def _is_nested_arrow_type(dtype: pa.DataType) -> bool:
@@ -605,7 +605,7 @@ def _snapshot_lazy_vector(
             vec.dtype == object
             and vec.ndim == 1
             and vec.size > 0
-            and isinstance(vec[0], _NESTED_VECTOR_ELEMENT_TYPES)
+            and _is_nested_vector_element(vec[0])
         ):
             copied_obj = np.empty(len(vec), dtype=object)
             for i, item in enumerate(vec):
@@ -625,11 +625,11 @@ def _snapshot_lazy_vector(
     if isinstance(vec, list):
         if not vec:
             return []
-        if isinstance(vec[0], _NESTED_VECTOR_ELEMENT_TYPES):
+        if _is_nested_vector_element(vec[0]):
             return [_snapshot_lazy_vector(item, _depth=_depth + 1) for item in vec]
         return list(vec)
     if isinstance(vec, tuple):
-        if vec and isinstance(vec[0], _NESTED_VECTOR_ELEMENT_TYPES):
+        if vec and _is_nested_vector_element(vec[0]):
             return tuple(_snapshot_lazy_vector(item, _depth=_depth + 1) for item in vec)
         return vec
     if (_depth == 1 or _snapshot_top_level_external) and not isinstance(
@@ -693,13 +693,10 @@ def _snapshot_lazy_vector(
         if isinstance(vec, AbcSequence):
             if _depth == 0 and (
                 not vec
-                or isinstance(vec[0], _NESTED_VECTOR_ELEMENT_TYPES)
+                or _is_nested_vector_element(vec[0])
                 or (
                     vec[0] is None
-                    and any(
-                        isinstance(v, _NESTED_VECTOR_ELEMENT_TYPES)
-                        for v in islice(vec, 1, None)
-                    )
+                    and any(_is_nested_vector_element(v) for v in islice(vec, 1, None))
                 )
             ):
                 return vec
@@ -830,11 +827,10 @@ def _query_vector_to_arrow(
             if query_vector.dtype == object:
                 first = query_vector[0]
                 if first is None and any(
-                    isinstance(v, _NESTED_VECTOR_ELEMENT_TYPES)
-                    for v in query_vector[1:]
+                    _is_nested_vector_element(v) for v in query_vector[1:]
                 ):
                     raise ValueError("Invalid input, Query vectors must be non-null")
-                if isinstance(first, _NESTED_VECTOR_ELEMENT_TYPES):
+                if _is_nested_vector_element(first):
                     return _convert_nested_sequence(
                         query_vector, reject_empty=reject_empty
                     )
@@ -864,10 +860,10 @@ def _query_vector_to_arrow(
             return pa.array([], type=pa.float32())
         first = query_vector[0]
         if first is None and any(
-            isinstance(v, _NESTED_VECTOR_ELEMENT_TYPES) for v in query_vector[1:]
+            _is_nested_vector_element(v) for v in query_vector[1:]
         ):
             raise ValueError("Invalid input, Query vectors must be non-null")
-        if isinstance(first, _NESTED_VECTOR_ELEMENT_TYPES):
+        if _is_nested_vector_element(first):
             if isinstance(query_vector, list) and all(
                 isinstance(item, pa.Array)
                 and not isinstance(item, pa.ExtensionArray)
@@ -909,12 +905,12 @@ def _query_vector_to_pylist(vec: Any) -> Any:
             vec.dtype == object
             and vec.ndim == 1
             and len(vec) > 0
-            and isinstance(vec[0], _NESTED_VECTOR_ELEMENT_TYPES)
+            and _is_nested_vector_element(vec[0])
         ):
             return [_query_vector_to_pylist(v) for v in vec]
         return vec.tolist()
     if isinstance(vec, (list, tuple)):
-        if vec and isinstance(vec[0], _NESTED_VECTOR_ELEMENT_TYPES):
+        if vec and _is_nested_vector_element(vec[0]):
             return [_query_vector_to_pylist(v) for v in vec]
         return list(vec)
     return vec

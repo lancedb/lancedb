@@ -5964,6 +5964,38 @@ async def test_vector_dispatch_multivector_rrf_hybrid_fts_and_embeddings(tmp_pat
         assert len(res) >= 1
 
 
+def test_mixed_query_batch_infers_dimension_from_first_vector(mem_db):
+    from array import array
+    from collections import deque
+
+    import pandas as pd
+
+    table = mem_db.create_table(
+        "mixed_vectors",
+        pa.table(
+            {
+                "id": [1, 2],
+                "a": pa.array([[1, 0], [0, 1]], pa.list_(pa.float32(), 2)),
+                "b": pa.array([[1, 0, 0], [0, 1, 0]], pa.list_(pa.float32(), 3)),
+            }
+        ),
+    )
+    # Three queries, each with two components. The batch length is not the dimension.
+    values = array("f", [1, 0])
+    for first in (
+        values,
+        memoryview(values),
+        deque(values),
+        pd.Series(values),
+        pd.array(values),
+    ):
+        result = table.search([first, [0.0, 1.0], [1.0, 0.0]]).limit(1).to_arrow()
+        assert result.sort_by("query_index")["id"].to_pylist() == [1, 2, 1]
+
+    with pytest.raises(ValueError, match="Query vector must not be empty"):
+        table.search([memoryview(values)[:0], values])
+
+
 @pytest.mark.asyncio
 async def test_query_snapshots_writable_inputs_and_preserves_readonly_zero_copy(
     mem_db, mem_db_async, tmp_path
