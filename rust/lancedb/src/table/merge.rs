@@ -19,7 +19,7 @@ use crate::data::scannable::{IntoScannable, Scannable, scannable_with_partial_em
 use crate::embeddings::EmbeddingRegistry;
 use crate::error::{Error, Result};
 
-use super::{BaseTable, NativeTable};
+use super::{BaseTable, NaNVectorBehavior, NativeTable};
 
 pub(crate) mod lsm;
 
@@ -36,12 +36,14 @@ struct MergeCastProvider {
     inner: Arc<dyn TableProvider>,
     table_schema: arrow_schema::SchemaRef,
     output_schema: arrow_schema::SchemaRef,
+    on_nan_vectors: NaNVectorBehavior,
 }
 
 impl MergeCastProvider {
     fn try_new(
         inner: Arc<dyn TableProvider>,
         table_schema: arrow_schema::SchemaRef,
+        on_nan_vectors: NaNVectorBehavior,
     ) -> Result<Self> {
         let source_schema = inner.schema();
         validate_merge_source_fields(source_schema.fields(), table_schema.fields(), "")?;
@@ -49,11 +51,12 @@ impl MergeCastProvider {
             source_schema,
         ));
         let output_schema =
-            super::datafusion::cast::cast_to_table_schema(empty, &table_schema)?.schema();
+            super::datafusion::cast::cast_to_table_schema_for_merge(empty, &table_schema)?.schema();
         Ok(Self {
             inner,
             table_schema,
             output_schema,
+            on_nan_vectors,
         })
     }
 }
@@ -76,10 +79,15 @@ impl TableProvider for MergeCastProvider {
         limit: Option<usize>,
     ) -> datafusion_common::Result<Arc<dyn datafusion_physical_plan::ExecutionPlan>> {
         let plan = self.inner.scan(state, None, filters, limit).await?;
-        let plan = super::datafusion::cast::cast_to_table_schema(plan, &self.table_schema)
-            .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
-        let plan = super::datafusion::reject_nan::reject_nan_vectors(plan)
-            .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
+        let plan =
+            super::datafusion::cast::cast_to_table_schema_for_merge(plan, &self.table_schema)
+                .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
+        let plan = if matches!(self.on_nan_vectors, NaNVectorBehavior::Error) {
+            super::datafusion::reject_nan::reject_nan_vectors(plan)
+                .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?
+        } else {
+            plan
+        };
         super::datafusion::scannable_exec::apply_projection(plan, projection)
     }
 }
@@ -87,23 +95,29 @@ impl TableProvider for MergeCastProvider {
 fn wrap_prepared_source_with_cast(
     prepared: PreparedMergeSource,
     table_schema: arrow_schema::SchemaRef,
+    on_nan_vectors: NaNVectorBehavior,
 ) -> Result<PreparedMergeSource> {
     match prepared {
         PreparedMergeSource::Provider(provider) => Ok(PreparedMergeSource::Provider(Arc::new(
-            MergeCastProvider::try_new(provider, table_schema)?,
+            MergeCastProvider::try_new(provider, table_schema, on_nan_vectors)?,
         ))),
         PreparedMergeSource::Batches(batches) => {
             let provider = Arc::new(super::datafusion::scannable_exec::ScannableProvider::new(
                 Box::new(batches),
             ));
             Ok(PreparedMergeSource::Provider(Arc::new(
-                MergeCastProvider::try_new(provider, table_schema)?,
+                MergeCastProvider::try_new(provider, table_schema, on_nan_vectors)?,
             )))
         }
         PreparedMergeSource::Stream(stream) => {
             let plan = Arc::new(lance_datafusion::exec::OneShotExec::new(stream));
-            let plan = super::datafusion::cast::cast_to_table_schema(plan, &table_schema)?;
-            let plan = super::datafusion::reject_nan::reject_nan_vectors(plan)?;
+            let plan =
+                super::datafusion::cast::cast_to_table_schema_for_merge(plan, &table_schema)?;
+            let plan = if matches!(on_nan_vectors, NaNVectorBehavior::Error) {
+                super::datafusion::reject_nan::reject_nan_vectors(plan)?
+            } else {
+                plan
+            };
             Ok(PreparedMergeSource::Stream(
                 datafusion_physical_plan::execute_stream(
                     plan,
@@ -243,6 +257,7 @@ pub struct MergeInsertBuilder {
     pub(crate) source_collect_threshold_bytes: usize,
     pub(crate) allow_external_blob_outside_bases: bool,
     pub(crate) embedding_registry: Option<Arc<dyn EmbeddingRegistry>>,
+    pub(crate) on_nan_vectors: NaNVectorBehavior,
 }
 
 impl MergeInsertBuilder {
@@ -267,11 +282,23 @@ impl MergeInsertBuilder {
             source_collect_threshold_bytes: DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             allow_external_blob_outside_bases: false,
             embedding_registry,
+            on_nan_vectors: NaNVectorBehavior::default(),
         }
     }
 
     pub(super) fn with_default_source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
         self.source_collect_threshold_bytes = bytes;
+        self
+    }
+
+    /// Configure how to handle NaN values and null elements in vector columns.
+    ///
+    /// By default, vectors containing NaN values or null elements are rejected
+    /// with an error. Whole null vectors are allowed. Setting this to
+    /// [`NaNVectorBehavior::Keep`] allows NaN values and null elements to be
+    /// written without indexing or searchability.
+    pub fn on_nan_vectors(&mut self, behavior: NaNVectorBehavior) -> &mut Self {
+        self.on_nan_vectors = behavior;
         self
     }
 
@@ -576,24 +603,21 @@ pub(crate) async fn execute_merge_insert(
         &table_definition,
         params.embedding_registry.as_ref(),
     )?;
+    let on_nan_vectors = params.on_nan_vectors;
     match lsm::lsm_dispatch_decision(table, &params).await? {
         lsm::LsmDispatch::Lsm(plan) => {
-            // Preserve the existing LSM cast behavior while still applying
-            // partial embeddings and NaN vector checks.
+            // Apply safe schema casts, partial embeddings, and NaN vector checks
+            // before LSM validation while leaving lossy scalar mismatches uncast.
             let exec_plan: Arc<dyn datafusion_physical_plan::ExecutionPlan> = Arc::new(
                 super::datafusion::scannable_exec::ScannableExec::new(new_data, None),
             );
-            let exec_plan = if crate::blob::has_blob_columns(&schema)
-                || schema
-                    .fields()
-                    .iter()
-                    .any(|field| lance_arrow::json::has_json_fields(field))
-            {
-                super::datafusion::cast::cast_to_table_schema(exec_plan, &schema)?
+            let exec_plan =
+                super::datafusion::cast::cast_to_table_schema_for_merge(exec_plan, &schema)?;
+            let exec_plan = if matches!(on_nan_vectors, NaNVectorBehavior::Error) {
+                super::datafusion::reject_nan::reject_nan_vectors(exec_plan)?
             } else {
                 exec_plan
             };
-            let exec_plan = super::datafusion::reject_nan::reject_nan_vectors(exec_plan)?;
             let source = datafusion_physical_plan::execute_stream(
                 exec_plan,
                 Arc::new(datafusion_execution::TaskContext::default()),
@@ -622,7 +646,7 @@ pub(crate) async fn execute_merge_insert(
         prepare_merge_source(new_data, params.source_collect_threshold_bytes),
     )
     .await?;
-    let prepared = wrap_prepared_source_with_cast(prepared, schema.clone())?;
+    let prepared = wrap_prepared_source_with_cast(prepared, schema.clone(), on_nan_vectors)?;
 
     let dataset = table.dataset.get().await?;
     let on = params.on.clone();
@@ -1226,6 +1250,166 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_merge_insert_keeps_nan_with_behavior_and_rejects_lossy_numeric_cast() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                true,
+            ),
+        ]));
+        let initial = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        Arc::new(Field::new("item", DataType::Float32, true)),
+                        2,
+                        Arc::new(arrow_array::Float32Array::from(vec![1.0, 2.0])),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let table = db
+            .create_table("merge_test", initial)
+            .execute()
+            .await
+            .unwrap();
+
+        // Explicit Keep allows NaN vector elements through merge_insert
+        let nan_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![2])),
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        Arc::new(Field::new("item", DataType::Float32, true)),
+                        2,
+                        Arc::new(arrow_array::Float32Array::from(vec![1.0, f32::NAN])),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .on_nan_vectors(crate::table::NaNVectorBehavior::Keep)
+            .when_not_matched_insert_all();
+        let res = merge
+            .execute(Box::new(RecordBatchIterator::new(
+                [Ok(nan_batch)],
+                schema.clone(),
+            )))
+            .await
+            .unwrap();
+        assert_eq!(res.num_inserted_rows, 1);
+
+        // Lossy Float64 -> Int32 scalar conversion is rejected instead of truncating
+        let float_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Float64, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                true,
+            ),
+        ]));
+        let float_batch = RecordBatch::try_new(
+            float_schema.clone(),
+            vec![
+                Arc::new(arrow_array::Float64Array::from(vec![1.5])),
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        Arc::new(Field::new("item", DataType::Float32, true)),
+                        2,
+                        Arc::new(arrow_array::Float32Array::from(vec![3.0, 4.0])),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let mut merge = table.merge_insert(&["id"]);
+        merge.when_matched_update_all(None);
+        let err = merge
+            .execute(Box::new(RecordBatchIterator::new(
+                [Ok(float_batch)],
+                float_schema,
+            )))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("should have type int32 but type was double"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_merge_insert_standard_and_rte_numeric_widening_parity() {
+        for rte in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = connect(dir.path().to_str().unwrap())
+                .execute()
+                .await
+                .unwrap();
+            let initial =
+                arrow_array::record_batch!(("id", Int64, [1]), ("value", Int64, [10])).unwrap();
+            let schema = Arc::new(Schema::new(
+                initial
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|f| f.as_ref().clone().with_nullable(false))
+                    .collect::<Vec<_>>(),
+            ));
+            let initial = RecordBatch::try_new(schema, initial.columns().to_vec()).unwrap();
+            let table = db.create_table("t", initial).execute().await.unwrap();
+            table.set_unenforced_primary_key(["id"]).await.unwrap();
+            if rte {
+                table
+                    .enable_rte(crate::table::RTEWriteSpec::unsharded())
+                    .await
+                    .unwrap();
+            }
+            let input =
+                arrow_array::record_batch!(("id", Int32, [2]), ("value", Int32, [20])).unwrap();
+            let mut merge = table.merge_insert(&["id"]);
+            merge
+                .when_matched_update_all(None)
+                .when_not_matched_insert_all();
+            use crate::query::ExecutableQuery;
+            let res = merge.execute(input).await.unwrap();
+            assert_eq!(res.num_rows, 1);
+            let batches: Vec<RecordBatch> = table
+                .query()
+                .execute()
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+            assert_eq!(total_rows, 2);
+            if rte {
+                table.close_rte_writers().await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_merge_insert_fixed_size_list_above_u32_child_count() {
         // Arrow's FixedSizeList take kernel uses u32 child indices. Previously,
         // delete-by-source materialized the target payload in a full outer join,
@@ -1717,8 +1901,12 @@ mod tests {
                 b2.clone(),
             ])),
         );
-        let cast_provider =
-            super::MergeCastProvider::try_new(rescannable, table_schema.clone()).unwrap();
+        let cast_provider = super::MergeCastProvider::try_new(
+            rescannable,
+            table_schema.clone(),
+            crate::table::NaNVectorBehavior::Error,
+        )
+        .unwrap();
         assert!(lance_arrow::json::is_arrow_json_field(
             cast_provider.schema().field_with_name("payload").unwrap()
         ));
@@ -1750,8 +1938,12 @@ mod tests {
         let prepared = super::prepare_merge_source(Box::new(reader), threshold)
             .await
             .unwrap();
-        let prepared =
-            super::wrap_prepared_source_with_cast(prepared, table_schema.clone()).unwrap();
+        let prepared = super::wrap_prepared_source_with_cast(
+            prepared,
+            table_schema.clone(),
+            crate::table::NaNVectorBehavior::Error,
+        )
+        .unwrap();
         let super::PreparedMergeSource::Stream(stream) = prepared else {
             panic!("expected PreparedMergeSource::Stream");
         };
@@ -1769,8 +1961,12 @@ mod tests {
         let empty_prepared = super::prepare_merge_source(Box::new(empty_reader), 1024)
             .await
             .unwrap();
-        let empty_prepared =
-            super::wrap_prepared_source_with_cast(empty_prepared, table_schema).unwrap();
+        let empty_prepared = super::wrap_prepared_source_with_cast(
+            empty_prepared,
+            table_schema,
+            crate::table::NaNVectorBehavior::Error,
+        )
+        .unwrap();
         let super::PreparedMergeSource::Provider(empty_provider) = empty_prepared else {
             panic!("expected PreparedMergeSource::Provider");
         };

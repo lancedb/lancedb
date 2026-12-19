@@ -5037,6 +5037,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         }
 
         let timeout = params.timeout;
+        let on_nan_vectors = params.on_nan_vectors;
         let embedding_registry = params.embedding_registry.clone();
         let client = self.client.with_retries(params.retries);
         let query = MergeInsertRequest::try_from(params)?;
@@ -5086,11 +5087,15 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let input: Arc<dyn ExecutionPlan> =
             Arc::new(crate::table::datafusion::scannable_exec::ScannableExec::new(source, None));
         let input = if has_table_fields {
-            crate::table::datafusion::cast::cast_to_table_schema(input, table_schema)?
+            crate::table::datafusion::cast::cast_to_table_schema_for_merge(input, table_schema)?
         } else {
             input
         };
-        let input = crate::table::datafusion::reject_nan::reject_nan_vectors(input)?;
+        let input = if matches!(on_nan_vectors, crate::table::NaNVectorBehavior::Error) {
+            crate::table::datafusion::reject_nan::reject_nan_vectors(input)?
+        } else {
+            input
+        };
         let freshness_request = self.snapshot_freshness_headers();
 
         let mut merge: Arc<dyn ExecutionPlan> = Arc::new(

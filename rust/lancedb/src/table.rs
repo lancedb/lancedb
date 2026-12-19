@@ -551,6 +551,13 @@ impl Table {
     /// operation.  This is because updated rows will be deleted from the
     /// dataset and then reinserted at the end with the new values.
     ///
+    /// Registered embeddings are computed automatically for destination vector
+    /// columns omitted from the source input when their source column is
+    /// present. Safe schema conversions (such as lossless numeric widening,
+    /// string/binary normalization, JSON/blob coercion, and list-to-vector
+    /// casting) run automatically, and NaN or null vector elements are
+    /// rejected unless overridden with [`MergeInsertBuilder::on_nan_vectors`].
+    ///
     /// # Arguments
     ///
     /// * `on` One or more columns to join on.  This is how records from the
