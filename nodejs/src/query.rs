@@ -217,6 +217,14 @@ impl Query {
         }
     }
 
+    #[napi]
+    pub fn clone_query(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            scan_memory: self.scan_memory,
+        }
+    }
+
     // We cannot call this r#where because NAPI gets confused by the r#
     #[napi]
     pub fn only_if(&mut self, predicate: String) {
