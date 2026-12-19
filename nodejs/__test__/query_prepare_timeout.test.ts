@@ -92,6 +92,9 @@ function makeFakeTable(options: {
         return this;
       },
       column: noop,
+      onQuerySnapshot() {
+        return this;
+      },
       distanceType: noop,
       addQueryVector: noop,
       addQueryVectorRaw: noop,

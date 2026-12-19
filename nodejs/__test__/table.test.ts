@@ -58,6 +58,7 @@ import {
 } from "../lancedb/embedding";
 import { type FtsOptions, Index, type IndexOptions } from "../lancedb/indices";
 import {
+  type Table as NativeTable,
   experimentalFunctionsEnabled,
   tokenize as nativeTokenize,
 } from "../lancedb/native";
@@ -5297,60 +5298,32 @@ describe("when dealing with blob columns", () => {
   });
 
   it.each([false, true])(
-    "reruns the query when the table changes before the version check (nested: %s)",
+    "keeps a joined row and blob on the starting snapshot across an update (nested: %s)",
     async (nested) => {
       const { table, native, update } = await openVersionedBlobTable(nested);
-      const liveVersion = native.version.bind(native);
-      native.version = async () => {
-        native.version = liveVersion;
-        await update(2n, "new");
-        return liveVersion();
-      };
-      const [row] = await table.query().toArray({ blobMode: "bytes" });
-      expect(row.generation).toBe(2n);
-      expect(Buffer.from(nested ? row.info.image : row.image).toString()).toBe(
-        "new",
-      );
-    },
-  );
-
-  it.each([false, true])(
-    "reads bytes from the query's version when a write lands before the fetch (nested: %s)",
-    async (nested) => {
-      const { table, native, update } = await openVersionedBlobTable(nested);
-      const liveVersion = native.version.bind(native);
-      native.version = async () => {
-        native.version = liveVersion;
-        const version = await liveVersion();
-        await update(2n, "new");
-        return version;
-      };
-      const [row] = await table.query().toArray({ blobMode: "bytes" });
-      expect(row.generation).toBe(1n);
-      expect(Buffer.from(nested ? row.info.image : row.image).toString()).toBe(
-        "old",
-      );
-    },
-  );
-
-  it.each([false, true])(
-    "fails when the table changes during every attempt (nested: %s)",
-    async (nested) => {
-      const { table, native, update } = await openVersionedBlobTable(nested);
-      const liveVersion = native.version.bind(native);
-      let generation = 1n;
-      native.version = async () => {
-        generation += 1n;
-        await update(generation, `generation ${generation}`);
-        return liveVersion();
-      };
+      const querySnapshot = native.querySnapshot.bind(native);
+      const snapshotSpy = jest
+        .spyOn(native, "querySnapshot")
+        .mockImplementationOnce(async () => {
+          const snapshot = await querySnapshot();
+          await update(2n, "new");
+          return snapshot;
+        });
       try {
-        await expect(
-          table.query().toArray({ blobMode: "bytes" }),
-        ).rejects.toThrow(/changed during each of 3 attempts/);
-        expect(generation).toBe(4n);
+        const query = table.query();
+        const [before] = await query.toArray({ blobMode: "bytes" });
+        expect(before.generation).toBe(1n);
+        expect(
+          Buffer.from(nested ? before.info.image : before.image).toString(),
+        ).toBe("old");
+
+        const [after] = await query.toArray({ blobMode: "bytes" });
+        expect(after.generation).toBe(2n);
+        expect(
+          Buffer.from(nested ? after.info.image : after.image).toString(),
+        ).toBe("new");
       } finally {
-        native.version = liveVersion;
+        snapshotSpy.mockRestore();
       }
     },
   );
@@ -5661,9 +5634,7 @@ describe("when dealing with blob columns", () => {
       ],
       { schema },
     );
-    const native = (
-      table as unknown as { inner: { version: () => Promise<number> } }
-    ).inner;
+    const native = (table as unknown as { inner: NativeTable }).inner;
     const update = async (generation: bigint, image: string) => {
       await table
         .mergeInsert("id")
