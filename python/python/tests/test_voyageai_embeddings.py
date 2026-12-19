@@ -490,3 +490,42 @@ def test_voyageai_scalar_image_source(method):
     image = np.array(_png(2, 2), dtype=object)
     assert getattr(func, method)(image) == [[0.0]]
     assert _batch_sizes(client) == [1]
+
+
+@pytest.mark.parametrize(
+    "name", ["voyage-3", "voyage-multimodal-3", "voyage-context-3"]
+)
+@pytest.mark.parametrize("query", [False, True])
+@pytest.mark.parametrize(
+    "vector",
+    [[], [float("nan")], [float("inf")], [-float("inf")], [True], [None], ["0.5"], 0.5],
+)
+def test_voyageai_rejects_invalid_embedding_vectors(monkeypatch, name, query, vector):
+    from lancedb.embeddings import voyageai
+
+    client = MagicMock()
+    monkeypatch.setattr(voyageai.VoyageAIEmbeddingFunction, "client", client)
+    client.tokenize.return_value = [[1]]
+    response = SimpleNamespace(embeddings=[vector])
+    client.embed.return_value = response
+    client.multimodal_embed.return_value = response
+    client.contextualized_embed.return_value = SimpleNamespace(results=[response])
+    func = get_registry().get("voyageai").create(name=name)
+    with pytest.raises(ValueError, match="VoyageAI returned an invalid embedding"):
+        if query:
+            func.compute_query_embeddings("text")
+        else:
+            func.compute_source_embeddings(["text"])
+
+
+@pytest.mark.parametrize("vector", [[1, -2], [0.5, 0.0]])
+def test_voyageai_accepts_valid_numeric_vectors(monkeypatch, vector):
+    from lancedb.embeddings import voyageai
+
+    client = MagicMock()
+    monkeypatch.setattr(voyageai.VoyageAIEmbeddingFunction, "client", client)
+    client.tokenize.return_value = [[1]]
+    client.embed.return_value = SimpleNamespace(embeddings=[vector])
+    model = get_registry().get("voyageai").create(name="voyage-3")
+    assert model.compute_source_embeddings(["text"]) == [vector]
+    assert model.compute_query_embeddings("text") == [vector]
