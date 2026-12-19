@@ -9396,6 +9396,51 @@ def test_remote_input_error_metadata_crosses_native_boundary(
     assert str(error) == "original diagnostic"
 
 
+@pytest.mark.parametrize("sync_api", [False, True])
+@pytest.mark.asyncio
+async def test_remote_invalid_input_is_value_error(sync_api):
+    from lancedb.remote import errors
+
+    message = (
+        "Bad request: InvalidArgument: Invalid input, Schema error: "
+        "No field named nope. Valid fields are id."
+    )
+    request_ids = []
+
+    def handler(request):
+        if request.path == "/v1/table/test/describe/":
+            request.send_response(200)
+            request.send_header("Content-Type", "application/json")
+            request.end_headers()
+            request.wfile.write(
+                b'{"version": 1, "schema": {"fields": [{"name": "id", '
+                b'"type": {"type": "int64"}, "nullable": false}]}}'
+            )
+            return
+        assert request.path == "/v1/table/test/count_rows/"
+        request_ids.append(request.headers["x-request-id"])
+        request.send_response(400)
+        request.send_header("Content-Type", "application/json")
+        request.end_headers()
+        request.wfile.write(json.dumps({"code": 13, "error": message}).encode())
+
+    with pytest.raises(ValueError) as exc_info:
+        if sync_api:
+            with mock_lancedb_connection(handler) as db:
+                db.open_table("test").count_rows("nope > 3")
+        else:
+            async with mock_lancedb_connection_async(handler) as db:
+                await (await db.open_table("test")).count_rows("nope > 3")
+
+    error = exc_info.value
+    assert isinstance(error, errors.InvalidInputError)
+    assert isinstance(error, HttpError)
+    assert error.request_id == request_ids[-1]
+    assert error.status_code == 400
+    assert error.error_code == "invalid_input"
+    assert str(error) == message
+
+
 def _create_table_handler(request):
     if request.path == "/v1/table/test/create/?mode=create":
         request.send_response(200)

@@ -1339,11 +1339,12 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
             }
             let source = match response_text {
                 Some(response_text) => HttpErrorSource::new(
+                    status,
                     format!("{}: {}", status, response_text),
                     Some(&response_text),
                     metadata,
                 ),
-                None => HttpErrorSource::new(status.to_string(), None, metadata),
+                None => HttpErrorSource::new(status, status.to_string(), None, metadata),
             };
             Err(Error::Http {
                 source: Box::new(source),
@@ -1650,6 +1651,59 @@ mod tests {
             .unwrap_err();
         assert!(error.http_error_details().is_none());
         assert!(error.to_string().contains(&body));
+    }
+
+    #[tokio::test]
+    async fn check_response_reports_invalid_input_code() {
+        use crate::remote::client::test_utils::client_with_handler;
+
+        let client =
+            client_with_handler(|_| http::Response::builder().status(400).body("").unwrap());
+        let message = "Bad request: Invalid input, Schema error: No field named nope";
+        let invalid_input = serde_json::json!({"code": 13, "error": message});
+        let cases = [
+            (400, invalid_input.clone(), None, Some("invalid_input")),
+            // An explicit error code takes precedence.
+            (
+                400,
+                invalid_input.clone(),
+                Some("column_not_found"),
+                Some("column_not_found"),
+            ),
+            // Other codes, and code 13 with another status, stay generic.
+            (
+                400,
+                serde_json::json!({"code": 4, "error": message}),
+                None,
+                None,
+            ),
+            (500, invalid_input, None, None),
+        ];
+
+        for (status, body, header, expected) in cases {
+            let body = body.to_string();
+            let mut response = http::Response::builder().status(status);
+            if let Some(header) = header {
+                response = response.header("x-lancedb-error-code", header);
+            }
+            let response = response.body(body.clone()).unwrap().into();
+
+            let error = client
+                .check_response("request-1", response)
+                .await
+                .unwrap_err();
+            let error_code = error.remote_error_metadata().unwrap().error_code.as_deref();
+            assert_eq!(error_code, expected, "{error}");
+            assert_eq!(error.status_code().map(|s| s.as_u16()), Some(status));
+            if expected.is_some() {
+                assert_eq!(
+                    error.to_string(),
+                    format!("Http error: (request_id=request-1) {message}")
+                );
+            } else {
+                assert!(error.to_string().contains(&body), "{error}");
+            }
+        }
     }
 
     #[tokio::test]
