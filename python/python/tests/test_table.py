@@ -10258,16 +10258,18 @@ async def test_async_search_parses_embedding_functions_off_loop(
         text: str = func.SourceField()
         vector: Vector(func.ndims()) = func.VectorField()
 
-    table = await mem_db_async.create_table(
-        f"embed_parse_executor_{query_type}", schema=Schema
-    )
+    table_name = f"embed_parse_executor_{query_type}"
+    table = await mem_db_async.create_table(table_name, schema=Schema)
     await table.add([{"text": "hello world"}])
 
+    # Open a fresh table handle so search() restores the embedding function
+    # instead of reusing the instance already cached by table.add().
+    reopened = await mem_db_async.open_table(table_name)
     init_threads.clear()
     loop_ident = threading.get_ident()
 
     rows = (
-        await (await table.search("a query string", query_type=query_type))
+        await (await reopened.search("a query string", query_type=query_type))
         .limit(1)
         .to_list()
     )
@@ -10278,10 +10280,22 @@ async def test_async_search_parses_embedding_functions_off_loop(
     assert ident != loop_ident
     assert name.startswith("lancedb-embedding")
 
+    # A second search on the same handle reuses the cached function.
+    init_threads.clear()
+    rows = (
+        await (await reopened.search("a query string", query_type=query_type))
+        .limit(1)
+        .to_list()
+    )
+    assert len(rows) == 1
+    assert init_threads == []
+
+    # Open another fresh handle to verify restoration failures propagate off-loop.
+    failing = await mem_db_async.open_table(table_name)
     init_threads.clear()
     fail_init = True
     with pytest.raises(RuntimeError, match="boom during embedding init"):
-        await table.search("a query string", query_type=query_type)
+        await failing.search("a query string", query_type=query_type)
     assert len(init_threads) == 1
     assert init_threads[0][0] != loop_ident
     assert init_threads[0][1].startswith("lancedb-embedding")
