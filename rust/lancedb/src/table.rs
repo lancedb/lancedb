@@ -111,7 +111,7 @@ pub use refresh::{
 pub use rte::RTEWriteSpec;
 pub use rte_stats::{MemtableStats, RTEStats, SsTableStats, TableShardStats};
 pub use schema_evolution::{
-    AddColumnsResult, AlterColumnsResult, DropColumnsResult, FieldMetadataUpdate,
+    AddColumnsResult, AlterColumnsResult, DropColumnsResult, FieldMetadataUpdate, MetadataUpdate,
     UpdateFieldMetadataResult,
 };
 #[doc(hidden)]
@@ -836,6 +836,39 @@ impl Table {
         updates: &[FieldMetadataUpdate],
     ) -> Result<UpdateFieldMetadataResult> {
         self.inner.update_field_metadata(updates).await
+    }
+
+    /// Get the table's custom metadata map.
+    pub async fn metadata(&self) -> Result<HashMap<String, String>> {
+        self.inner.metadata().await
+    }
+
+    /// Get the table's configuration map.
+    pub async fn config(&self) -> Result<HashMap<String, String>> {
+        self.inner.config().await
+    }
+
+    /// Get the table's Arrow schema metadata map.
+    pub async fn schema_metadata(&self) -> Result<HashMap<String, String>> {
+        Ok(self.schema().await?.metadata().clone())
+    }
+
+    /// Update the table's custom metadata map.
+    pub async fn update_metadata(&self, update: MetadataUpdate) -> Result<HashMap<String, String>> {
+        self.inner.update_metadata(update).await
+    }
+
+    /// Update the table's configuration map.
+    pub async fn update_config(&self, update: MetadataUpdate) -> Result<HashMap<String, String>> {
+        self.inner.update_config(update).await
+    }
+
+    /// Update the table's Arrow schema metadata map.
+    pub async fn update_schema_metadata(
+        &self,
+        update: MetadataUpdate,
+    ) -> Result<HashMap<String, String>> {
+        self.inner.update_schema_metadata(update).await
     }
 
     /// Remove columns from the table.
