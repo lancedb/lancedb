@@ -144,7 +144,10 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
             features = getattr(features, "pooler_output", features)
         if self.normalize:
             features = features / features.norm(dim=-1, keepdim=True)
-        return features.cpu().detach().numpy().squeeze()
+        vector = features.cpu().detach().numpy().squeeze()
+        if not np.isfinite(vector).all():
+            raise ValueError("SigLIP returned a non-finite feature vector")
+        return vector
 
     def _to_pil(self, image: Union[str, bytes, "PIL.Image.Image"]):
         PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
