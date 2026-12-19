@@ -7,6 +7,7 @@ These tests verify model registration and configuration without requiring API ca
 """
 
 import io
+from types import SimpleNamespace
 
 import numpy as np
 import pyarrow as pa
@@ -343,6 +344,22 @@ def test_multimodal_source_embeddings_accept_ndarray():
         func.compute_source_embeddings(np.array([["first"], ["second"]]))
 
 
+@pytest.mark.parametrize(
+    "model", ["voyage-3", "voyage-context-3", "voyage-multimodal-3"]
+)
+@pytest.mark.parametrize(
+    "inputs",
+    [[], np.array([], dtype=str), pa.array([], type=pa.string())],
+    ids=["list", "numpy", "arrow"],
+)
+def test_empty_voyageai_batches_do_not_initialize_client(model, inputs):
+    func = get_registry().get("voyageai").create(name=model)
+    with patch.object(
+        type(func), "_get_client", side_effect=AssertionError("client initialized")
+    ):
+        assert func.compute_source_embeddings(inputs) == []
+
+
 @pytest.mark.parametrize("count", [1, 3])
 @pytest.mark.parametrize("multimodal", [False, True])
 def test_voyageai_checks_each_response_before_combining_batches(
@@ -370,3 +387,145 @@ def test_voyageai_checks_each_response_before_combining_batches(
     ):
         func.compute_source_embeddings(inputs)
     request.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "name,method",
+    [
+        ("voyage-3", "embed"),
+        ("voyage-multimodal-3", "multimodal_embed"),
+    ],
+)
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_voyage_query_checks_response_count(monkeypatch, name, method, count):
+    from lancedb.embeddings import voyageai
+
+    client = MagicMock()
+    monkeypatch.setattr(voyageai.VoyageAIEmbeddingFunction, "client", client)
+    getattr(client, method).return_value = SimpleNamespace(embeddings=[[0.5]] * count)
+    func = get_registry().get("voyageai").create(name=name)
+    if count == 1:
+        assert func.compute_query_embeddings("query") == [[0.5]]
+    else:
+        with pytest.raises(ValueError, match=f"VoyageAI returned {count} embeddings"):
+            func.compute_query_embeddings("query")
+
+
+@pytest.mark.parametrize("query", [False, True])
+@pytest.mark.parametrize("count", [0, 2])
+def test_voyage_contextual_checks_each_document_count(monkeypatch, query, count):
+    from lancedb.embeddings import voyageai
+
+    client = MagicMock()
+    monkeypatch.setattr(voyageai.VoyageAIEmbeddingFunction, "client", client)
+    client.tokenize.return_value = [[1]]
+    client.contextualized_embed.return_value = SimpleNamespace(
+        results=[SimpleNamespace(embeddings=[[0.5]] * count)]
+    )
+    func = get_registry().get("voyageai").create(name="voyage-context-3")
+    with pytest.raises(ValueError, match=f"VoyageAI returned {count} embeddings"):
+        if query:
+            func.compute_query_embeddings("query")
+        else:
+            func.compute_source_embeddings(["document"])
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_voyage_contextual_query_checks_document_count(monkeypatch, count):
+    from lancedb.embeddings import voyageai
+
+    client = MagicMock()
+    monkeypatch.setattr(voyageai.VoyageAIEmbeddingFunction, "client", client)
+    client.contextualized_embed.return_value = SimpleNamespace(
+        results=[SimpleNamespace(embeddings=[[0.5]])] * count
+    )
+    func = get_registry().get("voyageai").create(name="voyage-context-3")
+    with pytest.raises(ValueError, match=f"VoyageAI returned {count} embeddings"):
+        func.compute_query_embeddings("query")
+
+
+@pytest.mark.parametrize("model_name", ["voyage-3", "voyage-multimodal-3.5"])
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_source_embeddings_with_retry"]
+)
+@pytest.mark.parametrize("value", ["hello", None])
+def test_voyageai_numpy_scalar_source(model_name, method, value):
+    from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
+
+    client = MagicMock()
+    client.tokenize.return_value = [[1]]
+    client.embed.return_value.embeddings = [[0.1, 0.2]]
+    client.multimodal_embed.return_value.embeddings = [[0.1, 0.2]]
+    VoyageAIEmbeddingFunction.client = client
+    func = get_registry().get("voyageai").create(name=model_name, max_retries=0)
+
+    result = getattr(func, method)(np.array(value, dtype=object))
+    if value is None:
+        assert result == [None]
+        client.tokenize.assert_not_called()
+        client.embed.assert_not_called()
+        client.multimodal_embed.assert_not_called()
+    else:
+        assert result == [[0.1, 0.2]]
+        if model_name == "voyage-3":
+            client.embed.assert_called_once_with(
+                texts=["hello"], model=model_name, input_type="document"
+            )
+        else:
+            client.multimodal_embed.assert_called_once_with(
+                inputs=[{"content": [{"type": "text", "text": "hello"}]}],
+                model=model_name,
+                input_type="document",
+            )
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_source_embeddings_with_retry"]
+)
+def test_voyageai_scalar_image_source(method):
+    client = _multimodal_client()
+    func = (
+        get_registry().get("voyageai").create(name="voyage-multimodal-3", max_retries=0)
+    )
+    image = np.array(_png(2, 2), dtype=object)
+    assert getattr(func, method)(image) == [[0.0]]
+    assert _batch_sizes(client) == [1]
+
+
+@pytest.mark.parametrize(
+    "name", ["voyage-3", "voyage-multimodal-3", "voyage-context-3"]
+)
+@pytest.mark.parametrize("query", [False, True])
+@pytest.mark.parametrize(
+    "vector",
+    [[], [float("nan")], [float("inf")], [-float("inf")], [True], [None], ["0.5"], 0.5],
+)
+def test_voyageai_rejects_invalid_embedding_vectors(monkeypatch, name, query, vector):
+    from lancedb.embeddings import voyageai
+
+    client = MagicMock()
+    monkeypatch.setattr(voyageai.VoyageAIEmbeddingFunction, "client", client)
+    client.tokenize.return_value = [[1]]
+    response = SimpleNamespace(embeddings=[vector])
+    client.embed.return_value = response
+    client.multimodal_embed.return_value = response
+    client.contextualized_embed.return_value = SimpleNamespace(results=[response])
+    func = get_registry().get("voyageai").create(name=name)
+    with pytest.raises(ValueError, match="VoyageAI returned an invalid embedding"):
+        if query:
+            func.compute_query_embeddings("text")
+        else:
+            func.compute_source_embeddings(["text"])
+
+
+@pytest.mark.parametrize("vector", [[1, -2], [0.5, 0.0]])
+def test_voyageai_accepts_valid_numeric_vectors(monkeypatch, vector):
+    from lancedb.embeddings import voyageai
+
+    client = MagicMock()
+    monkeypatch.setattr(voyageai.VoyageAIEmbeddingFunction, "client", client)
+    client.tokenize.return_value = [[1]]
+    client.embed.return_value = SimpleNamespace(embeddings=[vector])
+    model = get_registry().get("voyageai").create(name="voyage-3")
+    assert model.compute_source_embeddings(["text"]) == [vector]
+    assert model.compute_query_embeddings("text") == [vector]

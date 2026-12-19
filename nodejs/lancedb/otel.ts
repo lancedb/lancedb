@@ -2,13 +2,14 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import {
-  type Attributes,
+  type BatchObservableResult,
   type MeterProvider,
-  type ObservableResult,
+  type Observable,
   metrics,
 } from "@opentelemetry/api";
 
 import {
+  type MetricPoint,
   lancedbMetricsCatalog,
   registerLancedbMetricsRecorder,
   snapshotLancedbMetrics,
@@ -59,77 +60,62 @@ export function instrumentLanceDbMetrics(
   const provider = meterProvider ?? metrics.getMeterProvider();
   const meter = provider.getMeter("lancedb");
 
-  const scalarCallback = (metricName: string) => (result: ObservableResult) => {
-    for (const point of snapshotLancedbMetrics()) {
-      if (point.name === metricName && point.value != null) {
-        result.observe(point.value, point.attributes);
-      }
-    }
-  };
-
-  const bucketCallback = (metricName: string) => (result: ObservableResult) => {
-    for (const point of snapshotLancedbMetrics()) {
-      if (point.name !== metricName || point.buckets == null) {
-        continue;
-      }
-      for (const bucket of point.buckets) {
-        const attributes: Attributes = {
-          ...point.attributes,
-          le: bucket.le,
-        };
-        result.observe(bucket.cumulativeCount, attributes);
-      }
-    }
-  };
-
-  const fieldCallback =
-    (metricName: string, field: "count" | "sum") =>
-    (result: ObservableResult) => {
-      for (const point of snapshotLancedbMetrics()) {
-        if (point.name !== metricName) {
-          continue;
-        }
-        const value = point[field];
-        if (value != null) {
-          result.observe(value, point.attributes);
-        }
-      }
-    };
+  const observables: Observable[] = [];
+  const observePoint = new Map<
+    string,
+    (result: BatchObservableResult, point: MetricPoint) => void
+  >();
 
   for (const desc of lancedbMetricsCatalog()) {
     const unit = desc.unit ?? "";
-    if (desc.kind === "counter") {
-      const counter = meter.createObservableCounter(desc.name, {
-        unit,
-        description: desc.description,
+    const options = { unit, description: desc.description };
+    if (desc.kind === "counter" || desc.kind === "gauge") {
+      const instrument =
+        desc.kind === "counter"
+          ? meter.createObservableCounter(desc.name, options)
+          : meter.createObservableGauge(desc.name, options);
+      observables.push(instrument);
+      observePoint.set(desc.name, (result, point) => {
+        if (point.value != null) {
+          result.observe(instrument, point.value, point.attributes);
+        }
       });
-      counter.addCallback(scalarCallback(desc.name));
-    } else if (desc.kind === "gauge") {
-      const gauge = meter.createObservableGauge(desc.name, {
-        unit,
-        description: desc.description,
-      });
-      gauge.addCallback(scalarCallback(desc.name));
     } else if (desc.kind === "histogram") {
-      // `_bucket` and `_count` observe cumulative sample counts, not the
-      // histogram's measured quantity, so they are unitless; only `_sum`
-      // carries the histogram's unit.
+      // Only the sum carries the measured quantity's unit.
       const bucket = meter.createObservableCounter(`${desc.name}_bucket`, {
         description: `${desc.description} (cumulative buckets)`,
       });
-      bucket.addCallback(bucketCallback(desc.name));
-
       const count = meter.createObservableCounter(`${desc.name}_count`, {
         description: `${desc.description} (count)`,
       });
-      count.addCallback(fieldCallback(desc.name, "count"));
-
       const sum = meter.createObservableCounter(`${desc.name}_sum`, {
         unit,
         description: `${desc.description} (sum)`,
       });
-      sum.addCallback(fieldCallback(desc.name, "sum"));
+      observables.push(bucket, count, sum);
+      observePoint.set(desc.name, (result, point) => {
+        for (const entry of point.buckets ?? []) {
+          result.observe(bucket, entry.cumulativeCount, {
+            ...point.attributes,
+            le: entry.le,
+          });
+        }
+        if (point.count != null) {
+          result.observe(count, point.count, point.attributes);
+        }
+        if (point.sum != null) {
+          result.observe(sum, point.sum, point.attributes);
+        }
+      });
     }
+  }
+
+  if (observables.length > 0) {
+    meter.addBatchObservableCallback((result) => {
+      for (const point of snapshotLancedbMetrics()) {
+        observePoint.get(point.name)?.(result, point);
+      }
+    }, observables);
   }
 
   instrumented = true;

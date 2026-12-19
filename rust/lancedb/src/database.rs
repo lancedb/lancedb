@@ -14,11 +14,13 @@
 //!  * Tables may be managed by a database system (e.g. Postgres)
 //!  * A custom table implementation (e.g. remote table, etc.) may be used
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
+use arrow_schema::Schema;
 use lance::dataset::ReadParams;
 use lance_io::object_store::ObjectStoreParams;
 use lance_namespace::LanceNamespace;
@@ -27,6 +29,7 @@ use lance_namespace::models::{
     DescribeNamespaceResponse, DropNamespaceRequest, DropNamespaceResponse, ListNamespacesRequest,
     ListNamespacesResponse, ListTablesRequest, ListTablesResponse,
 };
+use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 
 use crate::data::scannable::Scannable;
 use crate::docs::DocLink;
@@ -47,6 +50,13 @@ pub(crate) mod read_freshness;
 
 pub trait DatabaseOptions {
     fn serialize_into_map(&self, map: &mut HashMap<String, String>);
+}
+
+/// Returns `true` when `start_after` is strictly past every possible string
+/// starting with `prefix`, so an ascending lexicographical listing can return
+/// empty without querying the backend.
+pub(crate) fn prefix_past_start_after(prefix: &str, start_after: Option<&str>) -> bool {
+    start_after.is_some_and(|start_after| !start_after.starts_with(prefix) && start_after > prefix)
 }
 
 /// A request to list names of tables in the database (deprecated, use ListTablesRequest)
@@ -527,6 +537,10 @@ pub trait Database:
 {
     /// Get the uri of the database
     fn uri(&self) -> &str;
+    /// Return the connection's shared Lance session, if any.
+    fn session(&self) -> Option<Arc<lance::session::Session>> {
+        None
+    }
     /// Get the read consistency of the database
     async fn read_consistency(&self) -> Result<ReadConsistency>;
     /// List immediate child namespace names in the given namespace
@@ -552,6 +566,37 @@ pub trait Database:
     /// Use `list_tables` instead for pagination support
     #[deprecated(note = "Use list_tables instead")]
     async fn table_names(&self, request: TableNamesRequest) -> Result<Vec<String>>;
+    /// List the names of tables in the database, optionally filtering to names
+    /// starting with `prefix`.
+    ///
+    /// An empty prefix (`Some("")`) is treated the same as `None`.
+    #[allow(deprecated)]
+    async fn table_names_with_prefix(
+        &self,
+        request: TableNamesRequest,
+        prefix: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let Some(prefix) = prefix.filter(|p| !p.is_empty()) else {
+            return self.table_names(request).await;
+        };
+        if request.limit == Some(0)
+            || prefix_past_start_after(prefix, request.start_after.as_deref())
+        {
+            return Ok(Vec::new());
+        }
+        let limit = request.limit;
+        let mut names = self
+            .table_names(TableNamesRequest {
+                limit: None,
+                ..request
+            })
+            .await?;
+        names.retain(|name| name.starts_with(prefix));
+        if let Some(limit) = limit {
+            names.truncate(limit as usize);
+        }
+        Ok(names)
+    }
     /// List tables in the database with pagination support
     async fn list_tables(&self, request: ListTablesRequest) -> Result<ListTablesResponse>;
     /// Create a table in the database
@@ -585,6 +630,36 @@ pub trait Database:
         }
         self.create_function_async(request, namespace_path).await
     }
+
+    /// Submit a Function creation job with optional version settings.
+    async fn create_function_async_with_options(
+        &self,
+        request: crate::function::FunctionRegistrationRequest,
+        namespace_path: &[String],
+        options: crate::function::FunctionRegistrationOptions,
+    ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
+        if options.error_classification.is_some() {
+            return function_catalog_not_supported();
+        }
+        self.create_function_async_with_result_stability(
+            request,
+            namespace_path,
+            options.result_stability,
+        )
+        .await
+    }
+
+    #[doc(hidden)]
+    async fn create_checkout_function_async(
+        &self,
+        _request: crate::function::FunctionRegistrationRequest,
+        _namespace_path: &[String],
+        _options: crate::function::FunctionRegistrationOptions,
+        _checkout: crate::function::FunctionCheckoutLock,
+    ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
+        function_catalog_not_supported()
+    }
+
     /// List the operator-configured GPU classes available to Function workers.
     async fn list_gpu_classes(&self) -> Result<Vec<GpuClass>> {
         gpu_class_catalog_not_supported()
@@ -1017,6 +1092,22 @@ pub trait Database:
     /// This is useful for Python bindings where we want to return a Python
     /// namespace object rather than a Rust trait object.
     async fn namespace_client_config(&self) -> Result<(String, HashMap<String, String>)>;
+}
+
+/// Inherit the committed Managed Blob policy when an exist-ok request omits it.
+fn inherit_managed_blob_policy<'a>(requested: &'a Schema, existing: &Schema) -> Cow<'a, Schema> {
+    if let (None, Some(policy)) = (
+        requested.metadata().get(MANAGED_BLOBS_META_KEY),
+        existing.metadata().get(MANAGED_BLOBS_META_KEY),
+    ) {
+        let mut schema = requested.clone();
+        schema
+            .metadata
+            .insert(MANAGED_BLOBS_META_KEY.to_owned(), policy.clone());
+        Cow::Owned(schema)
+    } else {
+        Cow::Borrowed(requested)
+    }
 }
 
 /// Build base-store grants for idempotent `create_table(..., exist_ok=True)` retries.

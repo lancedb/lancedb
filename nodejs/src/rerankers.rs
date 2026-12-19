@@ -28,6 +28,7 @@ pub struct Reranker {
     output_schema: Option<RerankFn<Buffer>>,
     rerank_fts: Option<RerankFn<RerankFtsCallbackArgs>>,
     restore_original_scores: bool,
+    use_default_hybrid_rank_window: bool,
 }
 
 impl Reranker {
@@ -37,6 +38,7 @@ impl Reranker {
         output_schema: Option<Function<Buffer, Promise<Buffer>>>,
         rerank_fts: Option<Function<RerankFtsCallbackArgs, Promise<Buffer>>>,
         restore_original_scores: bool,
+        use_default_hybrid_rank_window: bool,
     ) -> napi::Result<Self> {
         let rerank_hybrid = rerank_hybrid
             .build_threadsafe_function()
@@ -57,6 +59,7 @@ impl Reranker {
             output_schema,
             rerank_fts,
             restore_original_scores,
+            use_default_hybrid_rank_window,
         })
     }
 }
@@ -65,6 +68,10 @@ impl Reranker {
 impl LanceDBReranker for Reranker {
     fn restore_original_scores(&self) -> bool {
         self.restore_original_scores
+    }
+
+    fn use_default_hybrid_rank_window(&self) -> bool {
+        self.use_default_hybrid_rank_window
     }
 
     async fn output_schema(&self, input: &SchemaRef) -> lancedb::Result<Option<SchemaRef>> {
@@ -253,6 +260,66 @@ impl RRFReranker {
             .await
             .default_error()?;
         record_batch_to_buffer(result).default_error()
+    }
+
+    #[napi]
+    pub async fn rerank_hybrid(
+        &self,
+        query: String,
+        vec_results: Buffer,
+        fts_results: Buffer,
+    ) -> Result<Buffer> {
+        let vec_results = buffer_to_record_batch(vec_results).default_error()?;
+        let fts_results = buffer_to_record_batch(fts_results).default_error()?;
+        let result = self
+            .inner
+            .rerank_hybrid(&query, vec_results, fts_results)
+            .await
+            .default_error()?;
+        record_batch_to_buffer(result).default_error()
+    }
+}
+
+/// Wrapper around rust LinearCombinationReranker
+#[napi]
+pub struct LinearCombinationReranker {
+    inner: lancedb::rerankers::linear_combination::LinearCombinationReranker,
+}
+
+#[napi]
+impl LinearCombinationReranker {
+    #[napi]
+    pub async fn try_new(
+        weight: Option<f64>,
+        fill: Option<f64>,
+        return_score: Option<String>,
+    ) -> Result<Self> {
+        let weight = weight.unwrap_or(0.7);
+        let fill = fill.unwrap_or(1.0);
+        if !weight.is_finite() || !(0.0..=1.0).contains(&weight) {
+            return Err(Error::InvalidInput {
+                message: format!("weight must be between 0 and 1, got {weight}"),
+            })
+            .default_error();
+        }
+        let fill_f32 = fill as f32;
+        if !fill.is_finite() || !fill_f32.is_finite() {
+            return Err(Error::InvalidInput {
+                message: format!("fill must be finite, got {fill}"),
+            })
+            .default_error();
+        }
+        let return_score = match return_score {
+            Some(value) => value.parse().default_error()?,
+            None => lancedb::rerankers::linear_combination::ReturnScore::Relevance,
+        };
+        let inner = lancedb::rerankers::linear_combination::LinearCombinationReranker::try_new(
+            weight as f32,
+            fill_f32,
+            return_score,
+        )
+        .default_error()?;
+        Ok(Self { inner })
     }
 
     #[napi]

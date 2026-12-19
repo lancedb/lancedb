@@ -12,8 +12,15 @@ import {
   tableFromArrays,
 } from "apache-arrow";
 import * as tmp from "tmp";
-import { Connection, Index, Table, connect, makeArrowTable } from "../lancedb";
-import { RRFReranker } from "../lancedb/rerankers";
+import {
+  Connection,
+  Index,
+  Table,
+  TimeoutError,
+  connect,
+  makeArrowTable,
+} from "../lancedb";
+import { LinearCombinationReranker, RRFReranker } from "../lancedb/rerankers";
 import { sanitizeTable } from "../lancedb/sanitize";
 import { latestArrow } from "./arrow_versions";
 
@@ -498,7 +505,7 @@ describe("rerankers", function () {
 
     try {
       await expect(query.toArrow({ timeoutMs: 500 })).rejects.toThrow(
-        "Query timeout after 500 ms",
+        TimeoutError,
       );
       expect(rerankVector).toHaveBeenCalledTimes(1);
       expect(rerankHybrid).not.toHaveBeenCalled();
@@ -592,6 +599,175 @@ db.close();
 
         resolve();
       });
+    });
+  });
+});
+
+describe("LinearCombinationReranker", function () {
+  let tmpDir: tmp.DirResult;
+  let conn: Connection;
+  let table: Table;
+
+  beforeEach(async () => {
+    tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    conn = await connect(tmpDir.name);
+    table = await conn.createTable("mytable", [
+      { vector: [0.1, 0.1], text: "dog" },
+      { vector: [0.2, 0.2], text: "cat" },
+    ]);
+    await table.createIndex("text", {
+      config: Index.fts(),
+      replace: true,
+    });
+  });
+
+  afterEach(() => {
+    tmpDir.removeCallback();
+  });
+
+  it("validates weight, fill, and returnScore", async () => {
+    for (const weight of [-0.1, 1.1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(
+        LinearCombinationReranker.create({ weight }),
+      ).rejects.toThrow(/weight/);
+    }
+    for (const fill of [Number.NaN, Number.POSITIVE_INFINITY, 1e40]) {
+      await expect(LinearCombinationReranker.create({ fill })).rejects.toThrow(
+        /fill/,
+      );
+    }
+    await expect(
+      LinearCombinationReranker.create({
+        returnScore: "invalid" as "relevance",
+      }),
+    ).rejects.toThrow(/return_score/);
+  });
+
+  it("combines normalized scores and supports returnScore relevance vs all", async () => {
+    const vec = tableFromArrays({
+      _rowid: new BigUint64Array([1n, 2n, 3n]),
+      _distance: new Float32Array([0.0, 0.5, 0.9]),
+      name: ["a", "b", "c"],
+    }).batches[0];
+    const fts = tableFromArrays({
+      _rowid: new BigUint64Array([1n, 4n]),
+      _score: new Float32Array([1.0, 0.8]),
+      name: ["a", "d"],
+    }).batches[0];
+
+    const reranker = await LinearCombinationReranker.create();
+    const relevanceOnly = await reranker.rerankHybrid("query", vec, fts);
+    expect(relevanceOnly.getChild("_distance")).toBeNull();
+    expect(relevanceOnly.getChild("_score")).toBeNull();
+    expect(
+      Array.from(relevanceOnly.getChild("_rowid")?.toArray() ?? []),
+    ).toEqual([1n, 2n, 4n, 3n]);
+    const scores = relevanceOnly.getChild("_relevance_score")?.toArray();
+    expect(scores?.[0]).toBeCloseTo(1.0, 5);
+    expect(scores?.[1]).toBeCloseTo(0.35, 5);
+    expect(scores?.[2]).toBeCloseTo(0.24, 5);
+    expect(scores?.[3]).toBeCloseTo(0.07, 5);
+
+    const allScores = await LinearCombinationReranker.create(0.7, 1.0, "all");
+    const withAll = await allScores.rerankHybrid("query", vec, fts);
+    const distances = Array.from(withAll.getChild("_distance") ?? []);
+    expect(distances[0]).toBe(0);
+    expect(distances[1]).toBe(0.5);
+    expect(distances[2]).toBeNull();
+    expect(distances[3]).toBeCloseTo(0.9, 5);
+    const ftsScores = Array.from(withAll.getChild("_score") ?? []);
+    expect(ftsScores[0]).toBe(1);
+    expect(ftsScores[1]).toBeNull();
+    expect(ftsScores[2]).toBeCloseTo(0.8, 5);
+    expect(ftsScores[3]).toBeNull();
+
+    const defaultWeight = await LinearCombinationReranker.create(
+      undefined,
+      0.4,
+      "all",
+    );
+    const withDefaultWeight = await defaultWeight.rerankHybrid(
+      "query",
+      vec,
+      fts,
+    );
+    expect(withDefaultWeight.getChild("_distance")).not.toBeNull();
+    expect(withDefaultWeight.getChild("_score")).not.toBeNull();
+    expect(Array.from(withDefaultWeight.getChild("_rowid") ?? [])).toEqual([
+      1n,
+      4n,
+      2n,
+      3n,
+    ]);
+    expect(withDefaultWeight.getChild("_relevance_score")?.get(1)).toBeCloseTo(
+      0.66,
+      5,
+    );
+
+    const hybridQuery = table
+      .query()
+      .nearestTo([0.1, 0.1])
+      .fullTextSearch("dog")
+      .rerank(reranker);
+    const outputSchema = await hybridQuery.outputSchema();
+    expect(outputSchema.fields.map((field) => field.name)).toEqual([
+      "vector",
+      "text",
+      "_relevance_score",
+    ]);
+    const hybridArrow = await hybridQuery.toArrow();
+    expect(hybridArrow.schema.fields).toEqual(outputSchema.fields);
+
+    const allOutputSchema = await table
+      .query()
+      .nearestTo([0.1, 0.1])
+      .fullTextSearch("dog")
+      .rerank(allScores)
+      .outputSchema();
+    expect(allOutputSchema.fields.map((field) => field.name)).toEqual([
+      "vector",
+      "text",
+      "_distance",
+      "_score",
+      "_relevance_score",
+    ]);
+  });
+
+  it("runs hybrid search and restores original scores when returnScore is all", async () => {
+    const byText = (rows: Record<string, unknown>[], column: string) =>
+      Object.fromEntries(rows.map((row) => [row.text, row[column] ?? null]));
+    const distances = byText(
+      await table.query().nearestTo([0.1, 0.1]).toArray(),
+      "_distance",
+    );
+    const ftsScores = byText(
+      await table.query().fullTextSearch("dog").toArray(),
+      "_score",
+    );
+
+    const relRows = await table
+      .query()
+      .nearestTo([0.1, 0.1])
+      .fullTextSearch("dog")
+      .rerank(await LinearCombinationReranker.create())
+      .toArray();
+    expect(relRows[0].text).toBe("dog");
+    expect(relRows[0]._relevance_score).toBeGreaterThan(
+      relRows[1]._relevance_score,
+    );
+    expect("_distance" in relRows[0]).toBe(false);
+    expect("_score" in relRows[0]).toBe(false);
+
+    const allRows = await table
+      .query()
+      .nearestTo([0.1, 0.1])
+      .fullTextSearch("dog")
+      .rerank(await LinearCombinationReranker.create({ returnScore: "all" }))
+      .toArray();
+    expect(byText(allRows, "_distance")).toEqual(distances);
+    expect(byText(allRows, "_score")).toEqual({
+      dog: ftsScores.dog,
+      cat: null,
     });
   });
 });

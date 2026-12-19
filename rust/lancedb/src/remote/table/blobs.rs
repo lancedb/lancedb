@@ -49,6 +49,8 @@ const MAX_FETCH_BLOB_RANGE_BYTES: u64 = 64 * 1024 * 1024;
 // Refresh shortly before expiry so a request does not start with a URL that
 // expires while it is being signed and sent.
 const BLOB_PRESIGN_REFRESH_SKEW: Duration = Duration::from_secs(30);
+// Retry after a rolling upgrade without probing an older node on every open.
+const BLOB_METADATA_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const DIRECT_RANGE_PART_SIZE: usize = 16 * 1024 * 1024;
 
 fn is_blob_locations_unavailable(error: &Error) -> bool {
@@ -238,7 +240,7 @@ impl<S: HttpSend> BlobRangeRequester for TableBlobRangeRequester<S> {
         {
             check_query_snapshot_response(self.expected_query_snapshot.as_deref(), &response)?;
             if self.require_version_echo {
-                let expected = version.expect("a positional Blob range has a pinned version");
+                let expected = version.expect("a guarded Blob range has a pinned version");
                 let actual = blob_response_version(&response, &request_id)?;
                 if actual != expected {
                     return Err(Error::Http {
@@ -1003,47 +1005,12 @@ impl<S: HttpSend> BlobLocationsContext<S> {
                     error
                 }
             })?;
-        check_query_snapshot_response(self.expected_query_snapshot.as_deref(), &response)?;
-
-        let version = response
-            .headers()
-            .get(&VERSION_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|version| *version != 0)
-            .ok_or_else(|| Error::Http {
-                source: "blob_locations response has no valid x-lancedb-version".into(),
-                request_id: request_id.clone(),
-                status_code: None,
-            })?;
-        if let Some(expected) = self.version
-            && expected != version
-        {
-            return Err(Error::Http {
-                source: format!(
-                    "blob_locations resolved version {version}, expected pinned version {expected}"
-                )
-                .into(),
-                request_id,
-                status_code: None,
-            });
-        }
-        let identity = match &self.expected_query_snapshot {
-            Some(expected) => Some(expected.clone()),
-            None => Some(
-                response
-                    .headers()
-                    .get(QUERY_SNAPSHOT_HEADER)
-                    .and_then(|value| value.to_str().ok())
-                    .filter(|value| valid_query_snapshot_identity(value))
-                    .map(str::to_owned)
-                    .ok_or_else(|| Error::NotSupported {
-                        message:
-                            "Blob locations require a snapshot identity; upgrade every serving node"
-                                .into(),
-                    })?,
-            ),
-        };
+        let (version, identity) = blob_location_snapshot(
+            &response,
+            &request_id,
+            self.version,
+            self.expected_query_snapshot.as_deref(),
+        )?;
 
         let body = response.text().await.err_to_http(request_id.clone())?;
         let parsed: BlobLocationsBody =
@@ -1105,16 +1072,55 @@ impl<S: HttpSend> BlobLocationsContext<S> {
             "blob_locations resolved rows={} version={} identity={} elapsed_ms={:.3}",
             row_ids.len(),
             version,
-            identity.as_deref().unwrap_or(""),
+            identity,
             started.elapsed().as_secs_f64() * 1000.0
         );
         Ok(ResolvedBlobLocations {
             sources: parsed.sources.into_iter().map(Arc::new).collect(),
             items: parsed.items,
             version,
-            identity,
+            identity: Some(identity),
         })
     }
+}
+
+fn blob_location_snapshot(
+    response: &Response,
+    request_id: &str,
+    expected_version: Option<u64>,
+    expected_identity: Option<&str>,
+) -> Result<(u64, String)> {
+    check_query_snapshot_response(expected_identity, response)?;
+    let version = response
+        .headers()
+        .get(&VERSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|version| *version > 0)
+        .ok_or_else(|| Error::Http {
+            source: "blob_locations response has no valid x-lancedb-version".into(),
+            request_id: request_id.into(),
+            status_code: None,
+        })?;
+    if let Some(expected) = expected_version
+        && expected != version
+    {
+        return Err(Error::Http {
+            source: format!(
+                "blob_locations resolved version {version}, expected pinned version {expected}"
+            )
+            .into(),
+            request_id: request_id.into(),
+            status_code: None,
+        });
+    }
+    let identity = query_response_snapshot(response.headers())
+        .1
+        .ok_or_else(|| Error::NotSupported {
+            message: "Blob locations require a snapshot identity; upgrade every serving node"
+                .into(),
+        })?;
+    Ok((version, identity.to_owned()))
 }
 
 fn decode_inline_data(data_base64: &str, expected_size: u64) -> Result<Bytes> {
@@ -2494,11 +2500,8 @@ impl<S: HttpSend> RemoteTable<S> {
 
     /// Open seekable handles for `row_ids`.
     ///
-    /// Descriptors for the requested rows come from one `_rowid` take query per
-    /// [`MAX_FETCH_BLOBS_ROW_IDS`] unique row ids, all read at one exact table
-    /// version. Each handle is sized from its descriptor and reads that
-    /// version. Only external blobs whose descriptor records no size are
-    /// probed, because their length is the whole object's.
+    /// Resolve sizes in bounded batches at one snapshot. Presigning needs the
+    /// descriptor's storage kind, while proxy handles need only a length.
     pub(super) async fn fetch_blob_files_impl(
         &self,
         column: &str,
@@ -2583,27 +2586,7 @@ impl<S: HttpSend> RemoteTable<S> {
             .send_blob_descriptor_query(&query, snapshot.read, snapshot.identity.as_deref())
             .await?;
         if response.status().is_success() {
-            check_query_snapshot_response(snapshot.identity.as_deref(), &response)?;
-            let (Some(version), Some(identity)) = query_response_snapshot(response.headers())
-            else {
-                return Err(Error::NotSupported {
-                    message: "take_blob_files requires x-lancedb-query-version and x-lancedb-query-snapshot on native Enterprise Blob queries. Upgrade every serving node and ensure the gateway forwards both headers. Proxied data sources and Realtime/MemWAL tables are unsupported.".into(),
-                });
-            };
-            if let Some(expected) = snapshot.read.version
-                && version != expected
-            {
-                return Err(Error::Http {
-                    source: format!(
-                        "blob descriptor take read version {version}, expected pinned version {expected}"
-                    )
-                    .into(),
-                    request_id,
-                    status_code: None,
-                });
-            }
-            snapshot.read.version = Some(version);
-            snapshot.identity.get_or_insert_with(|| identity.to_owned());
+            snapshot.pin_query(&response, &request_id, "take_blob_files")?;
         }
         let mut stream = self.read_arrow_response(&request_id, response).await?;
         let invalid_response = |message: String| Error::Http {
@@ -2653,7 +2636,7 @@ impl<S: HttpSend> RemoteTable<S> {
         &self,
         column: &str,
         row_ids: &[u64],
-        use_direct: bool,
+        allow_locations: bool,
         read_snapshot: Option<ReadSnapshot>,
         identity: Option<String>,
     ) -> Result<Vec<Option<BlobFile>>> {
@@ -2664,31 +2647,33 @@ impl<S: HttpSend> RemoteTable<S> {
         }
         self.ensure_blob_files_supported()?;
 
-        let mut read_snapshot = match read_snapshot {
-            Some(read_snapshot) => read_snapshot,
-            None => self.snapshot_read_state().await,
+        let mut snapshot = BlobFileSnapshot {
+            read: match read_snapshot {
+                Some(read) => read,
+                None => self.snapshot_read_state().await,
+            },
+            identity: identity.or_else(|| self.expected_query_snapshot.clone()),
+            require_version_echo: false,
         };
-        let mut identity = identity.or_else(|| self.expected_query_snapshot.clone());
-        let use_locations = use_direct && self.blob_locations_supported.load(Ordering::Relaxed);
+        let presign = allow_locations && self.blob_locations_supported.load(Ordering::Relaxed);
+        // Only ordinary file opens can skip the descriptor query. Direct
+        // reads need storage kinds, and legacy range reads keep their protocol.
+        let metadata_only = allow_locations
+            && !presign
+            && read_snapshot.is_none()
+            && self
+                .blob_metadata_retry_at
+                .lock()
+                .unwrap()
+                .is_none_or(|retry_at| tokio::time::Instant::now() >= retry_at);
         let sizes = match self
-            .take_blob_descriptor_sizes(
-                column,
-                row_ids,
-                &mut read_snapshot,
-                &mut identity,
-                use_locations,
-            )
+            .fetch_blob_sizes(column, row_ids, &mut snapshot, metadata_only)
             .await
         {
             Ok(sizes) => sizes,
             Err(error) => return Err(self.explain_list_blob_bad_request(column, error).await),
         };
-        let snapshot = BlobFileSnapshot {
-            read: read_snapshot,
-            identity,
-            require_version_echo: false,
-        };
-        self.open_blob_files_from_sizes(column, row_ids, sizes, snapshot, use_locations)
+        self.open_blob_files_from_sizes(column, row_ids, sizes, snapshot, presign)
             .await
     }
 
@@ -2764,7 +2749,7 @@ impl<S: HttpSend> RemoteTable<S> {
             }
             match sizes[row_id] {
                 DescriptorSize::Null => files.push(None),
-                DescriptorSize::Known { size, .. } => {
+                DescriptorSize::Known { size, .. } | DescriptorSize::Proxy(size) => {
                     let requester = self.blob_file_range_requester(column, *row_id, &snapshot);
                     files.push(Some(RemoteBlobFile::new(requester, size, version).into()));
                 }
@@ -3053,53 +3038,143 @@ impl<S: HttpSend> RemoteTable<S> {
         }
     }
 
-    /// Read the blob descriptor of every unique row in `row_ids`.
-    ///
-    /// Pins `read_snapshot` to the version the first take read, so later chunks
-    /// and the returned handles all see one table version.
-    async fn take_blob_descriptor_sizes(
+    /// A missing marker means a legacy resolver answered. Never deserialize
+    /// its sources as locations or insert them into the direct-read cache.
+    async fn resolve_blob_sizes(
         &self,
         column: &str,
         row_ids: &[u64],
-        read_snapshot: &mut ReadSnapshot,
-        identity: &mut Option<String>,
-        capture_identity: bool,
+        snapshot: &mut BlobFileSnapshot,
+    ) -> Result<Option<Vec<Option<u64>>>> {
+        // Legacy servers require top-level row_ids. Omitting it prevents them
+        // from accidentally signing URLs when they ignore the new field.
+        let mut request = self
+            .client
+            .post(&format!("/v1/table/{}/blob_locations/", self.identifier))
+            .json(&serde_json::json!({
+                "column": column,
+                "version": snapshot.read.version,
+                "branch": self.branch,
+                "metadata_only": {"row_ids": row_ids},
+            }));
+        if let Some(identity) = &snapshot.identity {
+            request = request.header(QUERY_SNAPSHOT_HEADER, identity);
+        }
+        let freshness = snapshot.read.freshness;
+        let _permit = self
+            .client
+            .blob_request_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("blob request semaphore is never closed");
+        let (request_id, response) = self
+            .client
+            .send_with_retry(freshness.apply(request), None, true)
+            .await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let response = match self.client.check_response(&request_id, response).await {
+            Ok(response) => response,
+            Err(Error::Http {
+                source,
+                status_code: Some(StatusCode::BAD_REQUEST),
+                ..
+            }) if source.to_string().contains("missing field `row_ids`") => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        #[derive(Deserialize)]
+        struct Metadata {
+            #[serde(default)]
+            metadata_only: bool,
+            #[serde(default)]
+            sizes: Vec<Option<u64>>,
+        }
+        // Discard unmarked responses before applying their headers to this read.
+        let pin = blob_location_snapshot(
+            &response,
+            &request_id,
+            snapshot.read.version,
+            snapshot.identity.as_deref(),
+        );
+        let body = response.bytes().await.err_to_http(request_id.clone())?;
+        let invalid = |message: String| Error::Http {
+            source: message.into(),
+            request_id: request_id.clone(),
+            status_code: None,
+        };
+        let metadata: Metadata = serde_json::from_slice(&body)
+            .map_err(|_| invalid("invalid blob_locations metadata response".into()))?;
+        if !metadata.metadata_only {
+            return Ok(None);
+        }
+        if metadata.sizes.len() != row_ids.len() {
+            return Err(invalid(format!(
+                "blob_locations returned {} sizes for {} row ids",
+                metadata.sizes.len(),
+                row_ids.len()
+            )));
+        }
+        let (version, identity) = pin?;
+        snapshot.read.version = Some(version);
+        snapshot.identity = Some(identity);
+        snapshot.require_version_echo = true;
+        freshness.observe_version(&self.freshness, version);
+        Ok(Some(metadata.sizes))
+    }
+
+    /// Read the blob size of every unique row in `row_ids`.
+    ///
+    /// Keep the first snapshot across chunks, including a switch from the
+    /// metadata route to descriptor queries during a rolling upgrade.
+    async fn fetch_blob_sizes(
+        &self,
+        column: &str,
+        row_ids: &[u64],
+        snapshot: &mut BlobFileSnapshot,
+        mut metadata_only: bool,
     ) -> Result<HashMap<u64, DescriptorSize>> {
         let mut unique_row_ids = row_ids.to_vec();
         unique_row_ids.sort_unstable();
         unique_row_ids.dedup();
 
         let mut sizes = HashMap::with_capacity(unique_row_ids.len());
-        for chunk in unique_row_ids.chunks(MAX_FETCH_BLOBS_ROW_IDS) {
-            let (mut chunk_sizes, response_version) = self
-                .take_blob_descriptor_chunk(
-                    column,
-                    chunk,
-                    *read_snapshot,
-                    identity,
-                    capture_identity,
-                )
-                .await?;
-            if read_snapshot.version.is_none() {
-                match response_version {
-                    Some(version) => read_snapshot.version = Some(version),
-                    None => {
-                        // A server that does not report its read version may have read
-                        // an older version than a describe now returns, so the take is
-                        // repeated at the described version.
-                        read_snapshot.version =
-                            Some(self.describe_read_snapshot(*read_snapshot).await?.version);
-                        (chunk_sizes, _) = self
-                            .take_blob_descriptor_chunk(
-                                column,
-                                chunk,
-                                *read_snapshot,
-                                identity,
-                                capture_identity,
-                            )
-                            .await?;
-                    }
+        for (index, chunk) in unique_row_ids.chunks(MAX_FETCH_BLOBS_ROW_IDS).enumerate() {
+            if metadata_only {
+                if let Some(lengths) = self.resolve_blob_sizes(column, chunk, snapshot).await? {
+                    sizes.extend(
+                        chunk.iter().copied().zip(
+                            lengths.into_iter().map(|size| {
+                                size.map_or(DescriptorSize::Null, DescriptorSize::Proxy)
+                            }),
+                        ),
+                    );
+                    continue;
                 }
+                // Remember only the unsupported operation, never a response or snapshot.
+                *self.blob_metadata_retry_at.lock().unwrap() =
+                    Some(tokio::time::Instant::now() + BLOB_METADATA_RETRY_INTERVAL);
+                metadata_only = false;
+            }
+            let legacy_chunk_seen = index > 0 && snapshot.identity.is_none();
+            let mut chunk_sizes = self
+                .take_blob_descriptor_chunk(column, chunk, snapshot)
+                .await?;
+            if snapshot.read.version.is_none() {
+                // A legacy server may have read an older version than describe
+                // returns now. Repeat the take pinned to the described version.
+                snapshot.read.version =
+                    Some(self.describe_read_snapshot(snapshot.read).await?.version);
+                chunk_sizes = self
+                    .take_blob_descriptor_chunk(column, chunk, snapshot)
+                    .await?;
+            }
+            if legacy_chunk_seen && snapshot.identity.is_some() {
+                // A later identity cannot authenticate rows from an earlier legacy node.
+                return Err(Error::NotSupported {
+                    message: "Blob descriptor queries returned inconsistent snapshot metadata across chunks".into(),
+                });
             }
             sizes.extend(chunk_sizes);
         }
@@ -3121,16 +3196,12 @@ impl<S: HttpSend> RemoteTable<S> {
         Ok(sizes)
     }
 
-    /// Take one chunk of descriptors, also returning the version the server
-    /// reported reading.
     async fn take_blob_descriptor_chunk(
         &self,
         column: &str,
         row_ids: &[u64],
-        read_snapshot: ReadSnapshot,
-        identity: &mut Option<String>,
-        capture_identity: bool,
-    ) -> Result<(HashMap<u64, DescriptorSize>, Option<u64>)> {
+        snapshot: &mut BlobFileSnapshot,
+    ) -> Result<HashMap<u64, DescriptorSize>> {
         let query = AnyQuery::Query(QueryRequest {
             filter: Some(QueryFilter::Datafusion(
                 col(ROW_ID).in_list(row_ids.iter().map(|id| lit(*id)).collect(), false),
@@ -3142,39 +3213,23 @@ impl<S: HttpSend> RemoteTable<S> {
             ..Default::default()
         });
         let (request_id, response) = self
-            .send_blob_descriptor_query(&query, read_snapshot, identity.as_deref())
+            .send_blob_descriptor_query(&query, snapshot.read, snapshot.identity.as_deref())
             .await?;
         if response.status().is_success() {
-            check_query_snapshot_response(identity.as_deref(), &response)?;
-        }
-        let response_version = response
-            .headers()
-            .get(&VERSION_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse().ok());
-        if let (Some(expected), Some(actual)) = (read_snapshot.version, response_version)
-            && expected != actual
-        {
-            return Err(Error::Http {
-                source: format!(
-                    "blob descriptor take read version {actual}, expected pinned version {expected}"
-                )
-                .into(),
-                request_id,
-                status_code: None,
-            });
-        }
-        if capture_identity
-            && identity.is_none()
-            && response.status().is_success()
-            && (response_version.is_some() || read_snapshot.version.is_some())
-        {
-            *identity = response
-                .headers()
-                .get(QUERY_SNAPSHOT_HEADER)
+            let headers = response.headers();
+            if snapshot.identity.is_some()
+                || headers.contains_key(QUERY_SNAPSHOT_HEADER)
+                || headers.contains_key(&super::QUERY_VERSION_HEADER)
+            {
+                snapshot.pin_query(&response, &request_id, "fetch_blob_files")?;
+            } else if let Some(version) = headers
+                .get(&VERSION_HEADER)
                 .and_then(|value| value.to_str().ok())
-                .filter(|value| valid_query_snapshot_identity(value))
-                .map(str::to_owned);
+                .and_then(|value| value.parse().ok())
+            {
+                // Only legacy row-ID queries use the freshness watermark.
+                snapshot.pin_version(version, &request_id)?;
+            }
         }
         let mut stream = self.read_arrow_response(&request_id, response).await?;
 
@@ -3221,7 +3276,7 @@ impl<S: HttpSend> RemoteTable<S> {
                 sizes.insert(*row_id, size);
             }
         }
-        Ok((sizes, response_version))
+        Ok(sizes)
     }
 
     async fn send_blob_descriptor_query(
@@ -3381,14 +3436,47 @@ impl<S: HttpSend> RemoteTable<S> {
 struct BlobFileSnapshot {
     read: ReadSnapshot,
     identity: Option<String>,
-    // Offset-based handles require verification on every Enterprise route.
+    // Legacy row-ID queries lack the snapshot and metadata-only probe contract.
     require_version_echo: bool,
+}
+
+impl BlobFileSnapshot {
+    fn pin_query(&mut self, response: &Response, request_id: &str, operation: &str) -> Result<()> {
+        check_query_snapshot_response(self.identity.as_deref(), response)?;
+        let (Some(version), Some(identity)) = query_response_snapshot(response.headers()) else {
+            return Err(Error::NotSupported {
+                message: format!(
+                    "{operation} requires x-lancedb-query-version and x-lancedb-query-snapshot on native Enterprise Blob queries. The snapshot must have a verifiable commit identity. Ensure every serving node supports both headers and the gateway forwards them. Proxied data sources and Realtime/MemWAL tables are unsupported."
+                ),
+            });
+        };
+        self.pin_version(version, request_id)?;
+        self.identity.get_or_insert_with(|| identity.to_owned());
+        self.require_version_echo = true;
+        Ok(())
+    }
+
+    fn pin_version(&mut self, version: u64, request_id: &str) -> Result<()> {
+        if let Some(expected) = self.read.version
+            && version != expected
+        {
+            return Err(Error::Http {
+                source: format!("blob descriptor take read version {version}, expected pinned version {expected}").into(),
+                request_id: request_id.into(),
+                status_code: None,
+            });
+        }
+        self.read.version = Some(version);
+        Ok(())
+    }
 }
 
 /// What a blob v2 descriptor says about a row's size.
 #[derive(Debug, Clone, Copy)]
 enum DescriptorSize {
     Null,
+    /// The metadata-only route resolves lengths without returning storage kinds.
+    Proxy(u64),
     Known {
         kind: BlobKind,
         size: u64,
@@ -3999,11 +4087,240 @@ mod tests {
         (body, offsets)
     }
 
-    fn assert_offset_blob_byte_pin(request: &Request) {
+    fn legacy_blob_locations(request: &Request) -> Option<http::Response<Vec<u8>>> {
+        if !request.url().path().ends_with("/blob_locations/") {
+            return None;
+        }
+        let body: serde_json::Value =
+            serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert!(body["metadata_only"]["row_ids"].is_array());
+        assert!(body.get("row_ids").is_none());
+        Some(
+            http::Response::builder()
+                .status(404)
+                .body(Vec::new())
+                .unwrap(),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn legacy_blob_metadata_probe_recovers_after_upgrade() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let table = RemoteTable::new_mock(
+            "my_table".into(),
+            move |request| match observed.fetch_add(1, Ordering::SeqCst) {
+                0 => legacy_blob_locations(&request).unwrap(),
+                1 | 2 => {
+                    assert!(request.url().path().ends_with("/query/"));
+                    offset_descriptor_response(
+                        &[(0, 10, Some((BlobKind::Packed, 4)))],
+                        Some(7),
+                        Some(SNAPSHOT_A),
+                    )
+                }
+                3 => {
+                    assert!(request.url().path().ends_with("/blob_locations/"));
+                    http::Response::builder()
+                        .header(VERSION_HEADER, "7")
+                        .header(QUERY_SNAPSHOT_HEADER, SNAPSHOT_A)
+                        .body(br#"{"metadata_only":true,"sizes":[5]}"#.to_vec())
+                        .unwrap()
+                }
+                _ => panic!("unexpected extra metadata request"),
+            },
+            Some(Version::new(1, 16, 0)),
+        );
+        for expected in [4, 4, 5] {
+            if expected == 5 {
+                tokio::time::advance(BLOB_METADATA_RETRY_INTERVAL).await;
+            }
+            let files = table.fetch_blob_files("image", &[10]).await.unwrap();
+            assert_eq!(files[0].as_ref().unwrap().size(), expected);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    fn assert_blob_byte_pin(request: &Request) {
         assert_eq!(request.headers()[QUERY_SNAPSHOT_HEADER], SNAPSHOT_A);
         let selector = request.url().query_pairs().collect::<HashMap<_, _>>();
         assert_eq!(selector["version"], "7");
         assert_eq!(selector["branch"], "training");
+    }
+
+    #[rstest::rstest]
+    #[case::metadata(200, r#"{"metadata_only":true,"sizes":[4]}"#, 2)]
+    #[case::old_request(400, "missing field `row_ids` at line 1 column 95", 3)]
+    #[case::old_route(404, "", 3)]
+    #[case::old_locations(200, r#"{"sources":[{"url":"https://objects.example/ignored"}],"items":[{"kind":"presigned","source_index":0,"offset":0,"size":99}],"sizes":[99]}"#, 3)]
+    #[tokio::test]
+    async fn remote_blob_files_pin_metadata_and_fallback_across_chunks(
+        #[case] status: u16,
+        #[case] body: &'static str,
+        #[case] expected_calls: usize,
+    ) {
+        let last = MAX_FETCH_BLOBS_ROW_IDS as u64;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let captured = calls.clone();
+        let mut table = RemoteTable::new_mock(
+            "my_table".into(),
+            move |request| {
+                let path = request.url().path();
+                if path.ends_with("/bytes") {
+                    assert_blob_byte_pin(&request);
+                    assert_eq!(path, format!("/v1/table/my_table/blob/image/{last}/bytes"));
+                    let mut response = range_response(&request, b"abcd");
+                    response
+                        .headers_mut()
+                        .insert(VERSION_HEADER, "7".parse().unwrap());
+                    response
+                        .headers_mut()
+                        .insert(QUERY_SNAPSHOT_HEADER, SNAPSHOT_A.parse().unwrap());
+                    return response;
+                }
+                let selection: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+                let call = captured.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(selection["branch"], "training");
+                if call > 0 {
+                    assert_eq!(selection["version"], 7);
+                    assert_eq!(request.headers()[QUERY_SNAPSHOT_HEADER], SNAPSHOT_A);
+                }
+                if path.ends_with("/query/") {
+                    assert_eq!(call, 2);
+                    assert_eq!(
+                        filter_row_ids(selection["filter"].as_str().unwrap()),
+                        [last]
+                    );
+                    return offset_descriptor_response(
+                        &[(0, last, Some((BlobKind::Packed, 4)))],
+                        Some(7),
+                        Some(SNAPSHOT_A),
+                    );
+                }
+                assert_eq!(path, "/v1/table/my_table/blob_locations/");
+                assert_eq!(selection["column"], "image");
+                assert!(selection.get("row_ids").is_none());
+                let ids = &selection["metadata_only"]["row_ids"];
+                let response = http::Response::builder()
+                    .header(VERSION_HEADER, "7")
+                    .header(QUERY_SNAPSHOT_HEADER, SNAPSHOT_A);
+                if call == 0 {
+                    assert!(selection["version"].is_null());
+                    assert!(!request.headers().contains_key(QUERY_SNAPSHOT_HEADER));
+                    assert_eq!(ids, &serde_json::json!((0..last).collect::<Vec<_>>()));
+                    let mut sizes = vec![None; MAX_FETCH_BLOBS_ROW_IDS];
+                    sizes[1] = Some(0);
+                    return response
+                        .body(
+                            serde_json::to_vec(
+                                &serde_json::json!({"metadata_only":true,"sizes":sizes}),
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap();
+                }
+                assert_eq!(call, 1);
+                assert_eq!(ids, &serde_json::json!([last]));
+                // An unmarked legacy body and its headers must both be ignored.
+                let response = if expected_calls == 3 {
+                    http::Response::builder()
+                        .header(VERSION_HEADER, "9")
+                        .header(QUERY_SNAPSHOT_HEADER, SNAPSHOT_B)
+                } else {
+                    response
+                };
+                response
+                    .status(status)
+                    .body(body.as_bytes().to_vec())
+                    .unwrap()
+            },
+            Some(Version::new(1, 16, 0)),
+        );
+        table.branch = Some("training".into());
+        let rows = std::iter::once(last).chain(0..=last).collect::<Vec<_>>();
+        let files = table.fetch_blob_files("image", &rows).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+        assert_eq!(files.len(), rows.len());
+        assert_eq!(files[0].as_ref().unwrap().size(), 4);
+        assert!(files[1].is_none());
+        assert_eq!(files[2].as_ref().unwrap().size(), 0);
+        assert_eq!(
+            files
+                .last()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .read_range(1..3)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"bc"
+        );
+    }
+
+    const NULL_SIZE: &str = r#"{"metadata_only":true,"sizes":[null]}"#;
+
+    #[rstest::rstest]
+    #[case::forbidden(403, "access denied", Some(7), Some(SNAPSHOT_A), "access denied")]
+    #[case::missing_row(
+        400,
+        "row id 10 does not exist",
+        Some(7),
+        Some(SNAPSHOT_A),
+        "does not exist"
+    )]
+    #[case::unavailable(
+        503,
+        "storage unavailable",
+        Some(7),
+        Some(SNAPSHOT_A),
+        "storage unavailable"
+    )]
+    #[case::short(
+        200,
+        r#"{"metadata_only":true,"sizes":[]}"#,
+        Some(7),
+        Some(SNAPSHOT_A),
+        "0 sizes for 1 row"
+    )]
+    #[case::missing_version(200, NULL_SIZE, None, Some(SNAPSHOT_A), "x-lancedb-version")]
+    #[case::wrong_version(200, NULL_SIZE, Some(8), Some(SNAPSHOT_A), "expected pinned version 7")]
+    #[case::missing_identity(200, NULL_SIZE, Some(7), None, "did not verify")]
+    #[case::wrong_identity(200, NULL_SIZE, Some(7), Some(SNAPSHOT_B), "did not verify")]
+    #[tokio::test]
+    async fn remote_blob_files_reject_metadata_errors_without_fallback(
+        #[case] status: u16,
+        #[case] body: &'static str,
+        #[case] version: Option<u64>,
+        #[case] identity: Option<&'static str>,
+        #[case] expected: &str,
+    ) {
+        let table = RemoteTable::new_mock(
+            "my_table".into(),
+            move |request| {
+                assert_eq!(request.url().path(), "/v1/table/my_table/blob_locations/");
+                assert_eq!(request.headers()[QUERY_SNAPSHOT_HEADER], SNAPSHOT_A);
+                let selection: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+                assert_eq!(selection["version"], 7);
+                let mut response = http::Response::builder().status(status);
+                if let Some(version) = version {
+                    response = response.header(VERSION_HEADER, version.to_string());
+                }
+                if let Some(identity) = identity {
+                    response = response.header(QUERY_SNAPSHOT_HEADER, identity);
+                }
+                response.body(body.as_bytes().to_vec()).unwrap()
+            },
+            Some(Version::new(1, 16, 0)),
+        );
+        let pinned = table
+            .query_snapshot_with_identity(7, SNAPSHOT_A)
+            .await
+            .unwrap();
+        let error = pinned.fetch_blob_files("image", &[10]).await.unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
     }
 
     #[tokio::test]
@@ -4041,7 +4358,7 @@ mod tests {
                         .collect::<Vec<_>>();
                     return offset_descriptor_response(&rows, Some(7), Some(SNAPSHOT_A));
                 }
-                assert_offset_blob_byte_pin(&request);
+                assert_blob_byte_pin(&request);
                 let path = request.url().path();
                 match *request.method() {
                     http::Method::HEAD => {
@@ -4153,6 +4470,9 @@ mod tests {
     async fn remote_fetch_blob_files_supports_nested_struct_and_preserves_null_parents() {
         let table =
             crate::Table::new_with_handler_version("my_table", Version::new(1, 16, 0), |request| {
+                if let Some(response) = legacy_blob_locations(&request) {
+                    return response;
+                }
                 let path = request.url().path();
                 if path == "/v1/table/my_table/describe/" {
                     return http::Response::builder()
@@ -4183,7 +4503,7 @@ mod tests {
                     (ROW_ID, Arc::new(UInt64Array::from(vec![10, 20, 30]))),
                 ])
                 .unwrap();
-                offset_descriptor_batch_response(&batch, Some(7), None)
+                offset_descriptor_batch_response(&batch, Some(7), Some(SNAPSHOT_A))
             });
 
         let files = table
@@ -4199,9 +4519,12 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::row_ids(false)]
+    #[case::offsets(true)]
     #[tokio::test]
-    async fn remote_take_blob_files_requires_the_same_snapshot_on_each_chunk() {
-        let offsets = (0..=1024).collect::<Vec<_>>();
+    async fn remote_blob_files_require_the_same_snapshot_on_each_chunk(#[case] by_offset: bool) {
+        let selection = (0..=MAX_FETCH_BLOBS_ROW_IDS as u64).collect::<Vec<_>>();
         for (chunk_to_change, version, identity, expected) in [
             (
                 0,
@@ -4210,6 +4533,16 @@ mod tests {
                 "requires x-lancedb-query-version",
             ),
             (0, Some(7), None, "requires x-lancedb-query-version"),
+            (
+                0,
+                None,
+                None,
+                if by_offset {
+                    "requires x-lancedb-query-version"
+                } else {
+                    "inconsistent snapshot metadata"
+                },
+            ),
             (
                 1,
                 None,
@@ -4228,22 +4561,50 @@ mod tests {
             let table = RemoteTable::new_mock(
                 "my_table".into(),
                 move |request| {
-                    let (_, offsets) = offset_query_request(&request);
-                    let chunk = usize::from(offsets[0] != 0);
-                    let rows = offsets
+                    if let Some(response) = legacy_blob_locations(&request) {
+                        return response;
+                    }
+                    let (body, selected) = if by_offset {
+                        offset_query_request(&request)
+                    } else {
+                        let body: serde_json::Value =
+                            serde_json::from_slice(request.body().unwrap().as_bytes().unwrap())
+                                .unwrap();
+                        let ids = filter_row_ids(body["filter"].as_str().unwrap());
+                        (body, ids)
+                    };
+                    let chunk = usize::from(selected[0] != 0);
+                    if chunk == 1 {
+                        assert_eq!(body["version"], 7);
+                        if chunk_to_change == 1 {
+                            assert_eq!(request.headers()[QUERY_SNAPSHOT_HEADER], SNAPSHOT_A);
+                        }
+                    }
+                    let rows = selected
                         .into_iter()
-                        .map(|offset| (offset, offset + 100, None))
+                        .map(|value| (value, if by_offset { value + 100 } else { value }, None))
                         .collect::<Vec<_>>();
                     let (version, identity) = if chunk == chunk_to_change {
                         (version, identity)
                     } else {
                         (Some(7), Some(SNAPSHOT_A))
                     };
-                    offset_descriptor_response(&rows, version, identity)
+                    let mut response = offset_descriptor_response(&rows, version, identity);
+                    if version.is_none() && identity.is_none() {
+                        response
+                            .headers_mut()
+                            .insert(VERSION_HEADER, "7".parse().unwrap());
+                    }
+                    response
                 },
                 Some(Version::new(1, 16, 0)),
             );
-            let error = table.take_blob_files("image", &offsets).await.unwrap_err();
+            let error = if by_offset {
+                table.take_blob_files("image", &selection).await
+            } else {
+                table.fetch_blob_files("image", &selection).await
+            }
+            .unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
         }
     }
@@ -4290,35 +4651,56 @@ mod tests {
         assert!(error.to_string().contains("MemWAL fresh tier"), "{error}");
     }
 
+    #[rstest::rstest]
+    #[case::row_ids(false)]
+    #[case::offsets(true)]
     #[tokio::test]
-    async fn remote_take_blob_files_checks_snapshot_echo_on_head_and_proxy_reads() {
+    async fn remote_blob_files_check_snapshot_echo_on_head_and_proxy_reads(
+        #[case] by_offset: bool,
+    ) {
         for (kind, version, identity, expected) in [
-            (BlobKind::External, None, SNAPSHOT_A, "x-lancedb-version"),
+            (
+                BlobKind::External,
+                None,
+                Some(SNAPSHOT_A),
+                "x-lancedb-version",
+            ),
             (
                 BlobKind::External,
                 Some(7),
-                SNAPSHOT_B,
+                Some(SNAPSHOT_B),
                 "did not verify the query snapshot",
             ),
             (
                 BlobKind::Packed,
                 Some(8),
-                SNAPSHOT_A,
+                Some(SNAPSHOT_A),
                 "expected pinned version 7",
             ),
             (
                 BlobKind::Packed,
                 Some(7),
-                SNAPSHOT_B,
+                Some(SNAPSHOT_B),
+                "did not verify the query snapshot",
+            ),
+            (
+                BlobKind::Packed,
+                Some(7),
+                None,
                 "did not verify the query snapshot",
             ),
         ] {
             let mut table = RemoteTable::new_mock(
                 "my_table".into(),
                 move |request| {
+                    if let Some(response) = legacy_blob_locations(&request) {
+                        return response;
+                    }
                     if request.url().path().ends_with("/query/") {
-                        let (body, _) = offset_query_request(&request);
-                        assert_eq!(body["version"], 7);
+                        if by_offset {
+                            let (body, _) = offset_query_request(&request);
+                            assert_eq!(body["version"], 7);
+                        }
                         let size = if kind == BlobKind::External { 0 } else { 4 };
                         return offset_descriptor_response(
                             &[(0, 10, Some((kind, size)))],
@@ -4326,7 +4708,7 @@ mod tests {
                             Some(SNAPSHOT_A),
                         );
                     }
-                    assert_offset_blob_byte_pin(&request);
+                    assert_blob_byte_pin(&request);
                     assert_eq!(
                         request.url().path(),
                         "/v1/table/my_table/blob/image/10/bytes"
@@ -4341,9 +4723,11 @@ mod tests {
                         assert_eq!(request.method(), http::Method::GET);
                         range_response(&request, b"abcd")
                     };
-                    response
-                        .headers_mut()
-                        .insert(QUERY_SNAPSHOT_HEADER, identity.parse().unwrap());
+                    if let Some(identity) = identity {
+                        response
+                            .headers_mut()
+                            .insert(QUERY_SNAPSHOT_HEADER, identity.parse().unwrap());
+                    }
                     if let Some(version) = version {
                         response
                             .headers_mut()
@@ -4354,8 +4738,12 @@ mod tests {
                 Some(Version::new(1, 16, 0)),
             );
             table.branch = Some("training".into());
-            *table.version.write().await = Some(7);
-            let files = table.take_blob_files("image", &[0]).await;
+            let files = if by_offset {
+                *table.version.write().await = Some(7);
+                table.take_blob_files("image", &[0]).await
+            } else {
+                table.fetch_blob_files("image", &[10]).await
+            };
             let error = if kind == BlobKind::External {
                 files.unwrap_err().to_string()
             } else {
@@ -4431,7 +4819,7 @@ mod tests {
                     request.url().path(),
                     "/v1/table/my_table/blob/image/30/bytes"
                 );
-                assert_offset_blob_byte_pin(&request);
+                assert_blob_byte_pin(&request);
                 assert_eq!(request.headers()[header::RANGE], "bytes=1-2");
                 let mut response = range_response(&request, b"ABCD");
                 response
@@ -4478,6 +4866,9 @@ mod tests {
         let table = RemoteTable::new_mock(
             "my_table".to_string(),
             move |request| {
+                if let Some(response) = legacy_blob_locations(&request) {
+                    return response;
+                }
                 let path = request.url().path().to_string();
                 if path == "/v1/table/my_table/query/" {
                     let body: serde_json::Value =
@@ -4823,6 +5214,9 @@ mod tests {
             let table = RemoteTable::new_mock(
                 "my_table".to_string(),
                 move |request| {
+                    if let Some(response) = legacy_blob_locations(&request) {
+                        return response;
+                    }
                     let path = request.url().path().to_string();
                     if path == "/v1/table/my_table/query/" {
                         // Row 20 is NULL and row 40 is empty, so an unverified
@@ -5066,6 +5460,9 @@ mod tests {
         let table = RemoteTable::new_mock(
             "my_table".to_string(),
             |request| {
+                if let Some(response) = legacy_blob_locations(&request) {
+                    return response;
+                }
                 assert_eq!(request.url().path(), "/v1/table/my_table/query/");
                 let batch = RecordBatch::try_from_iter([
                     (
@@ -6298,7 +6695,7 @@ mod tests {
                         drop(writer);
                         return http::Response::builder()
                             .status(200)
-                            .header(VERSION_HEADER, "7")
+                            .header(super::super::QUERY_VERSION_HEADER, "7")
                             .header(QUERY_SNAPSHOT_HEADER, SNAPSHOT_A)
                             .body(body)
                             .unwrap();
@@ -7411,7 +7808,7 @@ mod tests {
         drop(writer);
         http::Response::builder()
             .status(200)
-            .header(VERSION_HEADER, version.to_string())
+            .header(super::super::QUERY_VERSION_HEADER, version.to_string())
             .header(QUERY_SNAPSHOT_HEADER, SNAPSHOT_A)
             .body(body)
             .unwrap()

@@ -288,7 +288,7 @@ impl TableProvider for BoundedDatasetProvider {
 }
 
 /// Leave ordinary SQL filters to Lance, including literals containing SQL keywords.
-pub(super) fn predicate(filter: Option<&QueryFilter>) -> Option<Expr> {
+pub fn predicate(filter: Option<&QueryFilter>) -> Option<Expr> {
     let Some(QueryFilter::Sql(sql)) = filter else {
         return None;
     };
@@ -636,7 +636,7 @@ impl PreparedSubquery {
 pub(super) struct SubqueryPrefilterExec {
     eligibility: Arc<PreparedSubquery>,
     scanner: Scanner,
-    plan_options: super::ScannerPlanOptions,
+    query_parallelism: Option<i32>,
     preview: Arc<dyn ExecutionPlan>,
     properties: Arc<PlanProperties>,
 }
@@ -645,7 +645,7 @@ impl SubqueryPrefilterExec {
     pub(super) fn new(
         eligibility: Arc<PreparedSubquery>,
         scanner: Scanner,
-        plan_options: super::ScannerPlanOptions,
+        query_parallelism: Option<i32>,
         preview: Arc<dyn ExecutionPlan>,
     ) -> Self {
         let properties = Arc::new(PlanProperties::new(
@@ -657,7 +657,7 @@ impl SubqueryPrefilterExec {
         Self {
             eligibility,
             scanner,
-            plan_options,
+            query_parallelism,
             preview,
             properties,
         }
@@ -728,14 +728,14 @@ impl ExecutionPlan for SubqueryPrefilterExec {
         }
         let eligibility = self.eligibility.clone();
         let mut scanner = self.scanner.clone();
-        let plan_options = self.plan_options;
+        let query_parallelism = self.query_parallelism;
         let stream = stream::once(async move {
             let mask = eligibility.row_mask().await?;
             scanner.with_row_id_prefilter((*mask).clone());
             let plan = super::create_scanner_plan(
-                &mut scanner,
+                &scanner,
                 eligibility.dataset.schema(),
-                plan_options,
+                query_parallelism,
             )
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))?;

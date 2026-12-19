@@ -5,7 +5,6 @@
 
 use std::collections::HashSet;
 use std::fs::create_dir_all;
-use std::path::Path;
 use std::{collections::HashMap, sync::Arc};
 
 use lance::dataset::refs::Ref;
@@ -293,11 +292,10 @@ const LANCE_EXTENSION: &str = "lance";
 /// The table a listed child directory holds, or `None` if it is not a table at all.
 ///
 /// Only directories are considered, so a loose object named like a table is not one.
-fn table_name(location: &object_store::path::Path, dir_suffix: &str) -> Option<String> {
+fn table_name<'a>(location: &'a object_store::path::Path, dir_suffix: &str) -> Option<&'a str> {
     location
         .filename()?
         .strip_suffix(dir_suffix)
-        .map(String::from)
         .filter(|name| !name.is_empty())
 }
 const ENGINE: &str = "engine";
@@ -674,22 +672,35 @@ impl ListingDatabase {
 
     /// Try to create a local directory to store the lancedb dataset
     fn try_create_dir(path: &str) -> core::result::Result<(), std::io::Error> {
-        // Strip file:// or file:/ scheme if present to get the actual filesystem path
-        // Note: file:///path becomes file:/path after url.to_string(), so we need to handle both
-        let fs_path = if let Some(stripped) = path.strip_prefix("file://") {
-            // file:///path or file://host/path format
-            stripped
-        } else if let Some(stripped) = path.strip_prefix("file:") {
-            // file:/path format (from url.to_string() on file:///path)
-            // The path after "file:" should already start with "/" for absolute paths
-            stripped
-        } else {
-            path
-        };
+        let local_path = url::Url::parse(path)
+            .ok()
+            .filter(|url| url.scheme() == "file")
+            .and_then(|url| url.to_file_path().ok())
+            .unwrap_or_else(|| {
+                // Strip file:// or file:/ scheme if present to get the actual filesystem path
+                // Note: file:///path becomes file:/path after url.to_string(), so we need to handle both
+                let fs_path = if let Some(stripped) = path.strip_prefix("file://") {
+                    stripped
+                } else if let Some(stripped) = path.strip_prefix("file:") {
+                    stripped
+                } else {
+                    path
+                };
+                #[cfg(windows)]
+                let fs_path = if fs_path.len() >= 3
+                    && fs_path.starts_with('/')
+                    && fs_path.as_bytes()[1].is_ascii_alphabetic()
+                    && fs_path.as_bytes()[2] == b':'
+                {
+                    &fs_path[1..]
+                } else {
+                    fs_path
+                };
+                std::path::PathBuf::from(fs_path)
+            });
 
-        let path = Path::new(fs_path);
-        if !path.try_exists()? {
-            create_dir_all(path)?;
+        if !local_path.try_exists()? {
+            create_dir_all(&local_path)?;
         }
         Ok(())
     }
@@ -902,10 +913,11 @@ impl ListingDatabase {
                 };
 
                 let table_schema = table.schema().await?;
+                let data_schema = super::inherit_managed_blob_policy(data_schema, &table_schema);
                 // Lance doesn't store every Arrow detail (such as the name and nullability of a
                 // fixed-size list's child), so also accept a schema that it stores as this one.
-                let matches = table_schema.as_ref() == data_schema
-                    || lance::datatypes::Schema::try_from(data_schema)
+                let matches = table_schema.as_ref() == data_schema.as_ref()
+                    || lance::datatypes::Schema::try_from(data_schema.as_ref())
                         .is_ok_and(|schema| arrow_schema::Schema::from(&schema) == *table_schema);
 
                 if !matches {
@@ -985,18 +997,17 @@ impl ListingDatabase {
         // Some ReadParams are exposed in the OpenTableBuilder, but we also
         // let the user provide their own ReadParams.
         //
-        // If we have a user provided ReadParams use that
-        // If we don't then start with the default ReadParams and customize it with
-        // the options from the OpenTableBuilder
-        let mut read_params = request.lance_read_params.unwrap_or_else(|| {
-            let mut default_params = ReadParams::default();
-            if let Some(index_cache_size) = request.index_cache_size {
-                #[allow(deprecated)]
-                default_params.index_cache_size(index_cache_size as usize);
-            }
-            default_params
-        });
-        read_params.session(self.session.clone());
+        // Explicit `lance_read_params` cache/session overrides take precedence,
+        // while `index_cache_size` still applies when `lance_read_params` was
+        // only initialized for storage options or other unrelated settings.
+        let mut read_params = crate::table::read_params::resolve_open_table_read_params(
+            request.lance_read_params,
+            request.index_cache_size,
+        );
+        crate::table::read_params::apply_session_to_read_params(
+            &mut read_params,
+            self.session.clone(),
+        );
 
         let native_table = match NativeTable::open_at_snapshot_with_base_store_params(
             &table_uri,
@@ -1041,6 +1052,10 @@ impl Database for ListingDatabase {
         &self.uri
     }
 
+    fn session(&self) -> Option<Arc<lance::session::Session>> {
+        Some(self.session.clone())
+    }
+
     async fn read_consistency(&self) -> Result<ReadConsistency> {
         if let Some(interval) = self.read_consistency_interval {
             if interval.is_zero() {
@@ -1073,8 +1088,28 @@ impl Database for ListingDatabase {
 
     #[allow(deprecated)]
     async fn table_names(&self, request: TableNamesRequest) -> Result<Vec<String>> {
+        self.table_names_with_prefix(request, None).await
+    }
+
+    async fn table_names_with_prefix(
+        &self,
+        request: TableNamesRequest,
+        prefix: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let prefix = prefix.filter(|p| !p.is_empty());
+        if request.limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        if let Some(prefix) = prefix
+            && crate::database::prefix_past_start_after(prefix, request.start_after.as_deref())
+        {
+            return Ok(Vec::new());
+        }
         if !request.namespace_path.is_empty() {
-            return self.namespace_database().table_names(request).await;
+            return self
+                .namespace_database()
+                .table_names_with_prefix(request, prefix)
+                .await;
         }
         // Only child directories can be tables, the same rule `list_tables` lists by: a
         // loose object named like a table is not one, and a name handed back for it is a
@@ -1088,15 +1123,16 @@ impl Database for ListingDatabase {
             .common_prefixes
             .iter()
             .filter_map(|location| table_name(location, &dir_suffix))
+            .filter(|name| prefix.is_none_or(|p| name.starts_with(p)))
+            .filter(|name| {
+                request
+                    .start_after
+                    .as_deref()
+                    .is_none_or(|start_after| *name > start_after)
+            })
+            .map(String::from)
             .collect::<Vec<String>>();
         f.sort();
-        if let Some(start_after) = request.start_after {
-            let index = f
-                .iter()
-                .position(|name| name.as_str() > start_after.as_str())
-                .unwrap_or(f.len());
-            f.drain(0..index);
-        }
         if let Some(limit) = request.limit {
             f.truncate(limit as usize);
         }
@@ -1156,7 +1192,7 @@ impl Database for ListingDatabase {
                     .result
                     .common_prefixes
                     .iter()
-                    .filter_map(|location| table_name(location, &dir_suffix)),
+                    .filter_map(|location| table_name(location, &dir_suffix).map(String::from)),
             );
             // Children that are not tables leave the page short of the limit, so keep
             // going until the page is full or the database runs out.
@@ -2537,6 +2573,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn test_open_table_follows_hugging_face_symlinks() {
+        use std::path::Path;
+
         let (tempdir, db) = setup_database().await;
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
         db.create_table(CreateTableRequest {
@@ -3766,6 +3804,16 @@ mod tests {
         assert_eq!(table_uri, format!("{}/test.lance?foo=bar", uri));
     }
 
+    #[test]
+    fn test_try_create_dir_handles_file_uri() {
+        let tmp_dir = tempdir().unwrap();
+        let target = tmp_dir.path().join("db with spaces");
+        let file_uri = url::Url::from_file_path(&target).unwrap();
+        ListingDatabase::try_create_dir(file_uri.as_str()).unwrap();
+        assert!(target.is_dir());
+        assert!(!tmp_dir.path().join("db%20with%20spaces").exists());
+    }
+
     #[tokio::test]
     async fn test_namespace_client() {
         let (_tempdir, db) = setup_database().await;
@@ -4982,5 +5030,88 @@ mod tests {
                 "child namespace table must inherit data_storage_version (use_url_uri={use_url_uri})"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_open_table_index_cache_size_with_storage_options() {
+        let tmp_dir = tempdir().unwrap();
+        let uri = tmp_dir.path().to_str().unwrap();
+
+        let db = crate::connect(uri)
+            .storage_option("custom_test_option", "1")
+            .execute()
+            .await
+            .unwrap();
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1]))]).unwrap();
+        db.create_table("items", batch).execute().await.unwrap();
+
+        // Connection-level storage options populate `request.lance_read_params`
+        // before resolving `ReadParams`; `index_cache_size` must still apply.
+        let disabled = db
+            .open_table("items")
+            .index_cache_size(0)
+            .execute()
+            .await
+            .unwrap();
+        let disabled_diag = disabled
+            .as_native()
+            .unwrap()
+            .dataset
+            .get()
+            .await
+            .unwrap()
+            .session()
+            .cache_diagnostics();
+        assert_eq!(disabled_diag.index.backend.capacity_bytes, Some(0));
+        assert_eq!(disabled_diag.index.backend.enabled, Some(false));
+
+        // Table-level storage options also initialize `lance_read_params`.
+        let mut expected_params = ReadParams::default();
+        #[allow(deprecated)]
+        expected_params.index_cache_size(2);
+        let sized = db
+            .open_table("items")
+            .storage_option("table_opt", "true")
+            .index_cache_size(2)
+            .execute()
+            .await
+            .unwrap();
+        let sized_diag = sized
+            .as_native()
+            .unwrap()
+            .dataset
+            .get()
+            .await
+            .unwrap()
+            .session()
+            .cache_diagnostics();
+        assert_eq!(
+            sized_diag.index.backend.capacity_bytes,
+            Some(expected_params.index_cache_size_bytes as u64)
+        );
+
+        // Explicit `lance_read_params` index cache override still takes precedence.
+        let mut explicit_params = ReadParams::default();
+        explicit_params.index_cache_size_bytes(4096);
+        let explicit = db
+            .open_table("items")
+            .lance_read_params(explicit_params)
+            .index_cache_size(0)
+            .execute()
+            .await
+            .unwrap();
+        let explicit_diag = explicit
+            .as_native()
+            .unwrap()
+            .dataset
+            .get()
+            .await
+            .unwrap()
+            .session()
+            .cache_diagnostics();
+        assert_eq!(explicit_diag.index.backend.capacity_bytes, Some(4096));
     }
 }

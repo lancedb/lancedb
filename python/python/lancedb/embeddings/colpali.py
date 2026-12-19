@@ -4,12 +4,15 @@
 
 from functools import lru_cache
 from logging import warning
-from typing import List, Union, Optional, Any, Callable
+from typing import List, Union, Optional, Any, Callable, Tuple
 from urllib.error import HTTPError
 from urllib.parse import urlparse
+from urllib.request import url2pathname
 import numpy as np
 import io
+import os
 import warnings
+from pydantic import Field
 
 from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
@@ -17,7 +20,7 @@ from .registry import register
 from .utils import TEXT, IMAGES, _ImageDownloadError, is_flash_attn_2_available
 
 
-@register("colpali")
+@register("colpali", safe_to_restore=True)
 class ColPaliEmbeddings(ImageEmbeddingFunction):
     """
     An embedding function that uses the ColPali engine for
@@ -68,7 +71,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
     pooling_func: Optional[Any] = None
     pool_factor: int = 2
     quantization_config: Optional[Any] = None
-    batch_size: int = 2
+    batch_size: int = Field(default=2, gt=0)
     offload_folder: Optional[str] = None
 
     _model = None
@@ -106,18 +109,28 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         if device == "mps" and dtype == "bfloat16":
             dtype = "float32"  # Avoid NaNs on MPS
 
+        load_model = self._load_model
+        if self.quantization_config is not None:
+            # BitsAndBytesConfig is mutable and unhashable. Load it without
+            # using it as an lru_cache key; keep caching unquantized models.
+            load_model = self._load_model.__wrapped__
+
         (
             self._model,
             self._processor,
             self._token_pooler,
-        ) = self._load_model(
+        ) = load_model(
             self.model_name,
             dtype,
             device,
             self.pooling_strategy,
             self.pooling_func,
             self.quantization_config,
+            self.offload_folder,
         )
+
+    def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
+        return [] if self._uses_default("model_name") else [(self.model_name, None)]
 
     @staticmethod
     @lru_cache(maxsize=1)
@@ -128,6 +141,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         pooling_strategy: Optional[str],
         pooling_func: Optional[Callable],
         quantization_config: Optional[Any],
+        offload_folder: Optional[str] = None,
     ):
         """
         Initialize and cache the ColPali model, processor, and token pooler.
@@ -177,6 +191,14 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         if model_class is None:
             raise ValueError(f"Unsupported model: {model_name}")
 
+        model_kwargs = {}
+        if quantization_config is not None:
+            # Place quantized weights while loading; casting them afterwards
+            # is not supported by Transformers' bitsandbytes integration.
+            model_kwargs["device_map"] = {"": device}
+        if offload_folder is not None:
+            model_kwargs["offload_folder"] = offload_folder
+
         model = model_class.from_pretrained(
             model_name,
             torch_dtype=torch_dtype,
@@ -187,9 +209,11 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             if is_flash_attn_2_available()
             else None,
             low_cpu_mem_usage=True,
+            **model_kwargs,
         ).eval()
-        model = model.to(device)
-        model = model.to(torch_dtype)  # Force cast after moving to device
+        if quantization_config is None:
+            model = model.to(device)
+            model = model.to(torch_dtype)  # Force cast after moving to device
         processor = processor_class.from_pretrained(model_name)
 
         token_pooler = None
@@ -268,7 +292,12 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
     def sanitize_input(self, images: IMAGES):
         if isinstance(images, bytes):
             return [images]
-        return super().sanitize_input(images)
+        images = super().sanitize_input(images)
+        if not isinstance(images, (list, tuple, np.ndarray)):
+            PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
+            if isinstance(images, PIL_Image.Image):
+                return [images]
+        return images
 
     def _prepare_images(self, images: IMAGES) -> List:
         """
@@ -280,14 +309,30 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         try:
             for image in images:
                 if isinstance(image, str):
-                    if urlparse(image).scheme in ("http", "https"):
+                    parsed = urlparse(image)
+                    if parsed.scheme in ("http", "https"):
                         image_bytes = self._fetch_image_url(image)
-                        pil_images.append(PIL_Image.open(io.BytesIO(image_bytes)))
+                        with (
+                            io.BytesIO(image_bytes) as stream,
+                            PIL_Image.open(stream) as im,
+                        ):
+                            pil_images.append(im.copy())
                     else:
-                        with PIL_Image.open(image) as im:
+                        path = image
+                        if parsed.scheme == "file":
+                            uri_path = parsed.path
+                            if parsed.netloc and parsed.netloc.lower() != "localhost":
+                                if os.name != "nt":
+                                    raise ValueError(
+                                        "file URI authority must be localhost on POSIX"
+                                    )
+                                uri_path = f"//{parsed.netloc}{uri_path}"
+                            path = url2pathname(uri_path)
+                        with PIL_Image.open(path) as im:
                             pil_images.append(im.copy())
                 elif isinstance(image, bytes):
-                    pil_images.append(PIL_Image.open(io.BytesIO(image)))
+                    with io.BytesIO(image) as stream, PIL_Image.open(stream) as im:
+                        pil_images.append(im.copy())
                 else:
                     # Assume it's a PIL Image; will raise if invalid
                     pil_images.append(image)
@@ -332,21 +377,36 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             raise ValueError(
                 "Query must be a string, image to image search is not supported"
             )
-        return self.generate_text_embeddings([query])
+        embeddings = self.generate_text_embeddings([query])
+        if len(embeddings) != 1:
+            raise ValueError(
+                f"{type(self).__name__} returned {len(embeddings)} embeddings "
+                "for 1 inputs"
+            )
+        return embeddings
 
     def compute_source_embeddings(
         self, images: IMAGES, *args, **kwargs
     ) -> List[Optional[List[List[float]]]]:
         """
-        Compute embeddings for a batch of source images. Null rows get a null
+        Compute embeddings for a single source image or a batch. Null rows get a null
         embedding.
 
         Parameters
         ----------
-        images : Union[str, bytes, List, pa.Array, pa.ChunkedArray, np.ndarray]
-            Batch of images (paths, URLs, bytes, or PIL Images).
+        images : str, bytes, PIL.Image.Image, list, Arrow array, or NumPy array
+            A single image or a batch of images (paths, URLs, bytes, or PIL images).
+            Apache Arrow arrays and chunked arrays are supported.
         """
         images = self.sanitize_input(images)
         valid = [image for image in images if image is not None]
-        rows = iter(self.generate_image_embeddings(valid))
+        if not valid:
+            return [None] * len(images)
+        embeddings = self.generate_image_embeddings(valid)
+        if len(embeddings) != len(valid):
+            raise ValueError(
+                f"{type(self).__name__} returned {len(embeddings)} embeddings "
+                f"for {len(valid)} inputs"
+            )
+        rows = iter(embeddings)
         return [None if image is None else next(rows) for image in images]

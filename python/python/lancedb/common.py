@@ -11,6 +11,7 @@ import pyarrow as pa
 import pyarrow.dataset
 
 from .dependencies import _check_for_pandas, pandas as pd
+from .scannable import _duckdb_relation_to_arrow, _is_duckdb_relation
 
 COLUMNAR_ARRAY = Union[np.ndarray, pa.Array, pa.ChunkedArray]
 COLUMNAR_MAPPING = Mapping[str, COLUMNAR_ARRAY]
@@ -35,6 +36,9 @@ class Credential(str):
     def __str__(self) -> str:
         return "********"
 
+    def __format__(self, format_spec: str) -> str:
+        return format(str(self), format_spec)
+
 
 def sanitize_uri(uri: URI) -> str:
     return str(uri)
@@ -55,17 +59,32 @@ def _casting_recordbatch_iter(
     for batch in input_iter:
         if not isinstance(batch, pa.RecordBatch):
             raise TypeError(f"Expected RecordBatch, got {type(batch)}")
-        if batch.schema != schema:
+        if not batch.schema.equals(schema, check_metadata=True):
             try:
                 # RecordBatch doesn't have a cast method, but table does.
-                batch = pa.Table.from_batches([batch]).cast(schema).to_batches()[0]
-            except pa.lib.ArrowInvalid:
+                table = pa.Table.from_batches([batch]).cast(schema)
+            except (
+                pa.ArrowInvalid,
+                pa.ArrowNotImplementedError,
+                pa.ArrowTypeError,
+            ):
                 raise ValueError(
                     f"Input RecordBatch iterator yielded a batch with schema that "
                     f"does not match the expected schema.\nExpected:\n{schema}\n"
                     f"Got:\n{batch.schema}"
                 )
-        yield batch
+            batches = table.to_batches()
+            if batches:
+                yield from batches
+            else:
+                # Casting a zero-row batch yields no batches, so build an empty
+                # batch for the target schema instead.
+                yield pa.RecordBatch.from_arrays(
+                    [pa.nulls(0, type=field.type) for field in schema],
+                    schema=schema,
+                )
+        else:
+            yield batch
 
 
 def data_to_reader(
@@ -95,6 +114,8 @@ def data_to_reader(
         and data.__class__.__name__ == "DataFrame"
     ):
         return data.to_arrow().to_reader()
+    elif _is_duckdb_relation(data):
+        return _duckdb_relation_to_arrow(data).to_reader()
     # for other iterables, assume they are of type Iterable[RecordBatch]
     elif isinstance(data, Iterable):
         if schema is not None:
@@ -108,7 +129,7 @@ def data_to_reader(
         raise TypeError(
             f"Unknown data type {type(data)}. "
             "Supported types: list of dicts, pandas DataFrame, polars DataFrame, "
-            "pyarrow Table/RecordBatch, or Pydantic models. "
+            "DuckDB relation, pyarrow Table/RecordBatch, or Pydantic models. "
             "See https://docs.lancedb.com/tables/ for examples."
         )
 
@@ -123,11 +144,19 @@ def validate_schema(schema: pa.Schema):
 
 def _validate_metadata(metadata: dict):
     """
-    Make sure the metadata values are valid utf8 (can be nested)
+    Make sure the metadata keys and values are valid utf8 (can be nested)
 
     Raises ValueError if not valid utf8
     """
     for k, v in metadata.items():
+        if isinstance(k, bytes):
+            try:
+                k.decode("utf8")
+            except UnicodeDecodeError:
+                raise ValueError(
+                    f"Metadata key {k!r} is not valid utf8. "
+                    "Consider base64 encode for generic binary metadata."
+                )
         if isinstance(v, bytes):
             try:
                 v.decode("utf8")

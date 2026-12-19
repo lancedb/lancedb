@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+"""LanceDB is the multimodal lakehouse for AI.
+
+Store, generate features, search, and curate the data that trains your models,
+all in tables built on the open Lance format. Start with ``lancedb.connect()``
+for the sync API or ``lancedb.connect_async()`` for the async API.
+"""
 
 import importlib
 import os
@@ -35,7 +41,12 @@ from ._lancedb import RTEWriteSpec
 from ._lancedb import tokenize as _tokenize
 from .common import URI, sanitize_uri
 from urllib.parse import urlparse
-from .db import AsyncConnection, DBConnection, LanceDBConnection
+from .db import (
+    AsyncConnection,
+    DBConnection,
+    LanceDBConnection,
+    _normalize_local_uri,
+)
 from .remote import ClientConfig
 from .remote.db import RemoteDBConnection
 from .expr import Expr, col, lit, func
@@ -45,6 +56,7 @@ from .job import AsyncJob, Job, JobState
 from .sql import AsyncQuery as AsyncSqlQuery
 from .sql import Query as SqlQuery
 from .sql import QueryDescription
+from ._function_checkout import CheckoutProject as CheckoutProject
 from .functions import (
     FunctionErrors as FunctionErrors,
     AsyncFunctionErrors as AsyncFunctionErrors,
@@ -62,6 +74,8 @@ from .functions import (
     FunctionDryRunRowError as FunctionDryRunRowError,
     FunctionEnvironment as FunctionEnvironment,
     FunctionRegistrationRequest as FunctionRegistrationRequest,
+    FunctionErrorClassification as FunctionErrorClassification,
+    FunctionErrorRule as FunctionErrorRule,
     FunctionRetryPolicy as FunctionRetryPolicy,
     FunctionVersion as FunctionVersion,
     HuggingFaceModel as HuggingFaceModel,
@@ -195,8 +209,10 @@ def connect(
     Parameters
     ----------
     uri: str or Path, optional
-        The uri of the database. When ``namespace_client_impl`` is provided you may
-        omit ``uri`` and connect through a namespace client instead.
+        The uri of the database. Explicit ``file:`` URIs are percent-decoded,
+        while percent sequences in plain filesystem paths stay literal. When
+        ``namespace_client_impl`` is provided you may omit ``uri`` and connect
+        through a namespace client instead.
     api_key: str, optional
         If presented, connect to LanceDB Enterprise or LanceDB Cloud (legacy).
         Otherwise, connect to a database on file system or cloud storage.
@@ -552,6 +568,7 @@ def deserialize_conn(
             sql_host_override=parsed.get("sql_host_override"),
             client_config=parsed.get("client_config"),
             storage_options=storage_options,
+            read_consistency_interval=rci,
         )
     else:
         raise ValueError(f"Unknown connection_type: {connection_type}")
@@ -577,7 +594,8 @@ async def connect_async(
     Parameters
     ----------
     uri: str or Path
-        The uri of the database.
+        The uri of the database. Explicit ``file:`` URIs are percent-decoded,
+        while percent sequences in plain filesystem paths stay literal.
     api_key: str, optional
         If present, connect to LanceDB Enterprise or LanceDB Cloud (legacy).
         Otherwise, connect to a database on file system or cloud storage.
@@ -673,9 +691,10 @@ async def connect_async(
 
     _check_s3_bucket_with_dots(str(uri), storage_options)
 
+    normalized_uri, _ = _normalize_local_uri(uri)
     return AsyncConnection(
         await lancedb_connect(
-            sanitize_uri(uri),
+            sanitize_uri(normalized_uri),
             api_key,
             region,
             host_override,
@@ -714,6 +733,7 @@ __all__ = [
     "AsyncLanceNamespaceDBConnection",
     "AsyncTable",
     "AsyncStagedWrite",
+    "CheckoutProject",
     "StagedWrite",
     "CompactionOptions",
     "FtsToken",

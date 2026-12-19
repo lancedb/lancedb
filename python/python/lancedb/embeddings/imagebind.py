@@ -7,7 +7,6 @@ from functools import cached_property
 from typing import List, Optional, Union
 
 import numpy as np
-import pyarrow as pa
 from pydantic import ConfigDict
 
 from ..util import attempt_import_or_raise
@@ -16,7 +15,7 @@ from .registry import register
 from .utils import AUDIO, IMAGES, TEXT
 
 
-@register("imagebind")
+@register("imagebind", safe_to_restore=True)
 class ImageBindEmbeddings(EmbeddingFunction):
     """
     An embedding function that uses the ImageBind API
@@ -67,23 +66,17 @@ class ImageBindEmbeddings(EmbeddingFunction):
         return self._ndims
 
     def compute_query_embeddings(
-        self, query: Union[str], *args, **kwargs
-    ) -> List[np.ndarray]:
+        self, query: TEXT, *args, **kwargs
+    ) -> List[Optional[np.ndarray]]:
         """
-        Compute the embeddings for a given user query
+        Compute one embedding per query in input order.
 
         Parameters
         ----------
-        query : Union[str]
-            The query to embed. A query can be either text, image paths or audio paths.
+        query : TEXT
+            A single query or a batch of text, image paths, and audio paths.
         """
-        query = self.sanitize_input(query)
-        if query[0].lower().endswith(self._audio_extensions):
-            return [self.generate_audio_embeddings(query)]
-        elif query[0].lower().endswith(self._image_extensions):
-            return [self.generate_image_embeddings(query)]
-        else:
-            return [self.generate_text_embeddings(query)]
+        return self.compute_source_embeddings(query)
 
     def generate_image_embeddings(self, image: IMAGES) -> np.ndarray:
         torch = attempt_import_or_raise("torch")
@@ -156,7 +149,15 @@ class ImageBindEmbeddings(EmbeddingFunction):
             else:
                 vectors = self.generate_text_embeddings(values)
             # The encoder squeezes a single row into one flat vector.
-            for i, vector in zip(indices, vectors.reshape(len(indices), -1)):
+            expected_shape = (len(indices), self.ndims())
+            if len(indices) == 1 and vectors.shape == (expected_shape[1],):
+                vectors = vectors.reshape(expected_shape)
+            if vectors.shape != expected_shape:
+                raise ValueError(
+                    f"ImageBind returned embedding shape {vectors.shape} for "
+                    f"{modality} inputs; expected {expected_shape}"
+                )
+            for i, vector in zip(indices, vectors):
                 embeddings[i] = vector
         return embeddings
 
@@ -166,13 +167,9 @@ class ImageBindEmbeddings(EmbeddingFunction):
         """
         Sanitize the input to the embedding function.
         """
-        if isinstance(input, (str, bytes)):
-            input = [input]
-        elif isinstance(input, pa.Array):
-            input = input.to_pylist()
-        elif isinstance(input, pa.ChunkedArray):
-            input = input.combine_chunks().to_pylist()
-        return input
+        if isinstance(input, bytes):
+            return [input]
+        return super().sanitize_input(input)
 
     def get_embedding_model(self):
         """

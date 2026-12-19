@@ -133,6 +133,15 @@ class _CountingInnerProxy:
         self.totals["execute"] += 1
         return await self._inner.execute(*args, **kwargs)
 
+    def _on_query_snapshot(self, snapshot):
+        proxy = _CountingInnerProxy(
+            self._inner._on_query_snapshot(snapshot),
+            totals=self.totals,
+            wrap_children=self._wrap_children,
+        )
+        proxy.batch_sizes = self.batch_sizes
+        return proxy
+
     async def execute_to_reader(self, max_batch_length, timeout):
         reader = await self._inner.execute_to_reader(max_batch_length, timeout)
         batches = list(reader)

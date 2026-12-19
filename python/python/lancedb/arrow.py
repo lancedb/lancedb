@@ -74,6 +74,11 @@ class AsyncRecordBatchReader:
     async def __anext__(self) -> pa.RecordBatch:
         return await self._inner.__anext__()
 
+    async def _close(self) -> None:
+        close = getattr(self._inner, "aclose", None)
+        if close is not None:
+            await close()
+
     @staticmethod
     async def _async_iter_from_table(
         table: pa.Table, max_batch_length: Optional[int] = None
@@ -84,7 +89,8 @@ class AsyncRecordBatchReader:
         This is useful when you have a Table that you want to iterate
         over asynchronously
         """
-        batches = table.to_batches(max_chunksize=max_batch_length)
+        max_chunksize = None if max_batch_length == 0 else max_batch_length
+        batches = table.to_batches(max_chunksize=max_chunksize)
         for batch in batches:
             yield batch
 

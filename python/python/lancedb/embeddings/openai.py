@@ -2,20 +2,22 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 from functools import cached_property
-from typing import TYPE_CHECKING, List, Optional, Union
+from typing import TYPE_CHECKING, Any, List, Optional, Union
 import logging
+import math
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
+from .utils import MissingApiKeyError, MissingEmbeddingConfigError
 
 if TYPE_CHECKING:
     import numpy as np
 
 
-@register("openai")
+@register("openai", safe_to_restore=True)
 class OpenAIEmbeddings(TextEmbeddingFunction):
     """
     An embedding function that uses the OpenAI API
@@ -27,19 +29,21 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
 
     Notes
     -----
-    If you're running an Ollama server locally,
-    you can just override the `base_url` parameter
-    and provide the Ollama embedding model you want
-    to use (https://ollama.com/library):
+    To use a local Ollama embedding model through the OpenAI adapter, point
+    `base_url` to Ollama's OpenAI-compatible API. The OpenAI SDK needs an
+    API key value, and a local Ollama server ignores that value.
+    See https://docs.ollama.com/api/openai-compatibility.
 
     ```python
     from lancedb.embeddings import get_registry
-    openai = get_registry().get("openai")
-    embedding_function = openai.create(
+    registry = get_registry()
+    registry.set_var("ollama_api_key", "ollama")
+    embedding_function = registry.get("openai").create(
         name="<ollama-embedding-model-name>",
-        base_url="http://localhost:11434",
+        base_url="http://localhost:11434/v1",
+        api_key="$var:ollama_api_key",
         dim=768,  # the model's embedding dimension; required for unlisted names
-        )
+    )
     ```
 
     For Azure OpenAI, set `use_azure=True` and use the deployment name as
@@ -50,7 +54,7 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
     """
 
     name: str = "text-embedding-ada-002"
-    dim: Optional[int] = None
+    dim: Optional[int] = Field(default=None, gt=0)
     # The API takes at most 2048 inputs per request. Data is sent in requests of
     # this many texts, and `max_concurrency` of them can be in flight at once.
     # Lower it for deployments with a smaller limit.
@@ -64,6 +68,13 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
     use_azure: bool = False
     azure_endpoint: Optional[str] = None
     api_version: Optional[str] = None
+
+    @field_validator("dim", mode="before")
+    @classmethod
+    def _reject_bool_dim(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("dim must be an integer, not bool")
+        return value
 
     def ndims(self):
         return self._ndims
@@ -115,6 +126,7 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
         texts: list[str] or np.ndarray (of str)
             The texts to embed
         """
+        texts = self.sanitize_input(texts)
         valid_texts = []
         valid_indices = []
         for idx, text in enumerate(texts):
@@ -138,6 +150,8 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
                 kwargs["extra_body"] = {"dimensions": self.dim}
 
             rs = self._openai_client.embeddings.create(**kwargs)
+            if rs.data is None:
+                raise ValueError("OpenAI response is missing data")
             embeddings = {}
             for item in rs.data:
                 index = item.index
@@ -150,7 +164,24 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
                     raise ValueError(
                         f"OpenAI returned a duplicate embedding index: {index}"
                     )
-                embeddings[row_index] = item.embedding
+                if item.embedding is None:
+                    raise ValueError(
+                        f"OpenAI returned a missing embedding at index {index}"
+                    )
+                vector = item.embedding
+                if (
+                    not isinstance(vector, list)
+                    or not vector
+                    or any(
+                        type(value) not in (int, float)
+                        or not -math.inf < value < math.inf
+                        for value in vector
+                    )
+                ):
+                    raise ValueError(
+                        f"OpenAI returned an invalid embedding at index {index}"
+                    )
+                embeddings[row_index] = vector
             return embeddings
 
         def embed_or_split(texts_batch, indices_batch):
@@ -206,6 +237,14 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
                 kwargs["azure_endpoint"] = self.azure_endpoint.rstrip("/")
             if self.api_version is not None:
                 kwargs["api_version"] = self.api_version
-            return openai.AzureOpenAI(**kwargs)
-        else:
+            try:
+                return openai.AzureOpenAI(**kwargs)
+            except (openai.OpenAIError, ValueError) as exc:
+                raise MissingEmbeddingConfigError(str(exc)) from exc
+
+        try:
             return openai.OpenAI(**kwargs)
+        except openai.OpenAIError as e:
+            # The client only fails here when credentials are missing, which
+            # retrying cannot fix.
+            raise MissingApiKeyError(str(e)) from e

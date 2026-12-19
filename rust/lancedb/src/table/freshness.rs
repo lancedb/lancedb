@@ -552,13 +552,16 @@ fn dataset_root(dataset: &Dataset) -> Result<Path> {
     Ok(dataset.branch_location().find_main()?.path)
 }
 
+#[cfg(test)]
 fn sidecar_path(dataset: &Dataset, digest: &str) -> Result<Path> {
-    Ok(dataset_root(dataset)?
-        .join(SIDECAR_DIR)
-        .join(format!("{digest}.sig")))
+    computed_path(dataset, &format!("{digest}.sig"))
 }
 
-fn is_sha256_hex(value: &str) -> bool {
+fn computed_path(dataset: &Dataset, filename: &str) -> Result<Path> {
+    Ok(dataset_root(dataset)?.join(SIDECAR_DIR).join(filename))
+}
+
+pub(super) fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
@@ -820,28 +823,43 @@ async fn write_sidecar(dataset: &Dataset, state: &FreshnessState) -> Result<Stri
 }
 
 async fn write_sidecar_bytes(dataset: &Dataset, bytes: Vec<u8>) -> Result<String> {
-    let digest = digest_of(&bytes);
-    store(dataset)
-        .await?
-        .put(&sidecar_path(dataset, &digest)?, &bytes)
-        .await?;
+    let digest = write_computed_object(dataset, &bytes, "sig").await?;
     Ok(format!("{SIDECAR_REF}{digest}"))
+}
+
+pub(super) async fn write_computed_object(
+    dataset: &Dataset,
+    bytes: &[u8],
+    extension: &str,
+) -> Result<String> {
+    let digest = digest_of(bytes);
+    let path = computed_path(dataset, &format!("{digest}.{extension}"))?;
+    store(dataset).await?.put(&path, bytes).await?;
+    Ok(digest)
 }
 
 /// A sidecar is read from the table's own directory, then through the bases a
 /// shallow clone reads its data from, where the source stamped it. A copy
 /// found through a base is put in the table's own directory so it outlives
 /// the source's pruning; a failed copy only costs the next lookup.
-async fn read_sidecar_bytes(dataset: &Dataset, digest: &str) -> Result<bytes::Bytes> {
-    let own = sidecar_path(dataset, digest)?;
+pub(super) async fn read_computed_object(
+    dataset: &Dataset,
+    digest: &str,
+    extension: &str,
+) -> Result<bytes::Bytes> {
+    if !is_sha256_hex(digest) {
+        return Err(invalid("invalid computed sidecar digest".into()));
+    }
+    let filename = format!("{digest}.{extension}");
+    let own = computed_path(dataset, &filename)?;
     let store = store(dataset).await?;
     let bytes = match store.read_one_all(&own).await {
         Ok(bytes) => bytes,
         Err(error) if error.is_not_found() => {
-            let bytes = read_sidecar_through_bases(dataset, digest).await?;
+            let bytes = read_sidecar_through_bases(dataset, &filename).await?;
             if let Err(error) = store.put(&own, &bytes).await {
                 log::warn!(
-                    "computed column freshness sidecar {digest} could not be copied to {own}: {error}"
+                    "computed column sidecar {filename} could not be copied to {own}: {error}"
                 );
             }
             bytes
@@ -850,17 +868,17 @@ async fn read_sidecar_bytes(dataset: &Dataset, digest: &str) -> Result<bytes::By
     };
     if digest_of(&bytes) != digest {
         return Err(invalid(format!(
-            "freshness sidecar {digest} does not match its digest"
+            "computed sidecar {filename} does not match its digest"
         )));
     }
     Ok(bytes)
 }
 
 async fn read_sidecar(dataset: &Dataset, digest: &str) -> Result<FreshnessState> {
-    decode_sidecar(&read_sidecar_bytes(dataset, digest).await?)
+    decode_sidecar(&read_computed_object(dataset, digest, "sig").await?)
 }
 
-async fn read_sidecar_through_bases(dataset: &Dataset, digest: &str) -> Result<bytes::Bytes> {
+async fn read_sidecar_through_bases(dataset: &Dataset, filename: &str) -> Result<bytes::Bytes> {
     let registry = dataset.session().store_registry();
     for base in dataset.manifest().base_paths.values() {
         if !base.is_dataset_root {
@@ -875,7 +893,7 @@ async fn read_sidecar_through_bases(dataset: &Dataset, digest: &str) -> Result<b
             .map_or(0, |branch| 1 + branch.split('/').count());
         let count = path.parts().count();
         let root = Path::from_iter(path.parts().take(count.saturating_sub(below_root)));
-        let location = root.join(SIDECAR_DIR).join(format!("{digest}.sig"));
+        let location = root.join(SIDECAR_DIR).join(filename);
         match dataset
             .object_store(Some(base.id))
             .await?
@@ -888,11 +906,11 @@ async fn read_sidecar_through_bases(dataset: &Dataset, digest: &str) -> Result<b
         }
     }
     Err(invalid(format!(
-        "freshness sidecar {digest} is in neither the table's directory nor a base's"
+        "computed sidecar {filename} is in neither the table's directory nor a base's"
     )))
 }
 
-/// Remove freshness sidecars that no version still present references,
+/// Remove freshness and provenance sidecars that no retained version references,
 /// the counterpart of lance's version cleanup for `_computed/`, with the
 /// same protection for objects still being published: a sidecar is put
 /// before the commit that references it, so one younger than
@@ -923,7 +941,7 @@ pub async fn prune_sidecars(dataset: &Dataset, delete_unverified: bool) -> Resul
                 object
                     .location
                     .filename()
-                    .and_then(|name| name.strip_suffix(".sig"))
+                    .filter(|name| name.ends_with(".sig") || name.ends_with(".prov"))
                     .map(str::to_string)
             })
             .collect(),
@@ -933,14 +951,14 @@ pub async fn prune_sidecars(dataset: &Dataset, delete_unverified: bool) -> Resul
         return Ok(0);
     }
     let mut referenced = HashSet::new();
-    referenced_digests(dataset, &mut referenced).await?;
+    referenced_objects(dataset, &mut referenced).await?;
     for branch in dataset.list_branches().await?.keys() {
-        referenced_digests(&dataset.checkout_branch(branch).await?, &mut referenced).await?;
+        referenced_objects(&dataset.checkout_branch(branch).await?, &mut referenced).await?;
     }
     let mut removed = 0;
-    for digest in present {
-        if !referenced.contains(&digest) {
-            store.delete(&sidecar_path(dataset, &digest)?).await?;
+    for filename in present {
+        if !referenced.contains(&filename) {
+            store.delete(&computed_path(dataset, &filename)?).await?;
             removed += 1;
         }
     }
@@ -948,7 +966,7 @@ pub async fn prune_sidecars(dataset: &Dataset, delete_unverified: bool) -> Resul
 }
 
 /// The sidecars every retained version of `dataset` references.
-async fn referenced_digests(dataset: &Dataset, into: &mut HashSet<String>) -> Result<()> {
+async fn referenced_objects(dataset: &Dataset, into: &mut HashSet<String>) -> Result<()> {
     for version in dataset.versions().await? {
         let at = dataset.checkout_version(version.version).await?;
         for field in at.schema().fields_pre_order() {
@@ -958,8 +976,11 @@ async fn referenced_digests(dataset: &Dataset, into: &mut HashSet<String>) -> Re
                     .get(key)
                     .and_then(|value| value.strip_prefix(SIDECAR_REF))
                 {
-                    into.insert(digest.to_string());
+                    into.insert(format!("{digest}.sig"));
                 }
+            }
+            if let Some(reference) = field.metadata.get(super::function_provenance::METADATA_KEY) {
+                super::function_provenance::mark_referenced(&at, reference, into).await?;
             }
         }
     }

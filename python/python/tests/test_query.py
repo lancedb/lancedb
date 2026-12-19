@@ -13,12 +13,14 @@ import warnings
 
 import lancedb
 from lancedb.arrow import AsyncRecordBatchReader
+from lancedb.conftest import MockTextEmbeddingFunction
 from lancedb.db import AsyncConnection
+from lancedb.embeddings import EmbeddingFunctionConfig
 from lancedb.embeddings.base import TextEmbeddingFunction
 from lancedb.embeddings.registry import get_registry, register
 from lancedb.expr import col
 from lancedb.index import BTree, FTS, IvfFlat, IvfPq
-from lancedb.rerankers import RRFReranker, Reranker
+from lancedb.rerankers import LinearCombinationReranker, RRFReranker, Reranker
 import lancedb.pydantic
 import numpy as np
 import pandas.testing as tm
@@ -1046,6 +1048,17 @@ def test_order_by_plain_query(mem_db):
     ]
 
 
+def test_order_by_copies_column_ordering(mem_db):
+    table = mem_db.create_table("ordering_snapshot", [{"id": 2}, {"id": 1}])
+    ordering = ColumnOrdering(column_name="id")
+    query = table.search().order_by(ordering)
+
+    assert [row["id"] for row in query.to_list()] == [1, 2]
+    ordering.ascending = False
+    assert [row["id"] for row in query.to_list()] == [1, 2]
+    assert [row["id"] for row in table.search().order_by(ordering).to_list()] == [2, 1]
+
+
 @pytest.mark.asyncio
 async def test_order_by_async_query(mem_db_async: AsyncConnection):
     table = await mem_db_async.create_table(
@@ -1473,6 +1486,19 @@ def test_query_builder(table):
     )
     assert rs[0]["id"] == 1
     assert all(np.array(rs[0]["vector"]) == [1, 2])
+
+
+def test_query_builder_iteration(table):
+    query = table.search([0, 0]).limit(2).select(["id"])
+    assert isinstance(query, LanceVectorQueryBuilder)
+    assert [row["id"] for row in query] == [1, 2]
+    assert [row["id"] for row in query] == [row["id"] for row in query.to_list()]
+
+    scan = table.search().where("id = 2").select(["id"])
+    assert list(scan) == [{"id": 2}]
+
+    take = table.take_offsets([1]).select(["id"])
+    assert list(take) == [{"id": 2}]
 
 
 def test_query_multiple_vectors(table):
@@ -3477,6 +3503,79 @@ def test_sync_query_prepares_schema_once_per_execution(tmp_path, monkeypatch):
     assert "_rowid" not in after.column_names
 
 
+def test_sync_text_query_reuses_schema_for_embedding_lookup(tmp_path, monkeypatch):
+    # With strong consistency each schema read refreshes the table, so the
+    # embedding lookup reuses the schema the same step already read.
+    db = lancedb.connect(tmp_path, read_consistency_interval=timedelta(0))
+    func = MockTextEmbeddingFunction.create()
+
+    class Doc(LanceModel):
+        text: str = func.SourceField()
+        vector: Vector(func.ndims()) = func.VectorField()
+
+    table = db.create_table("test", schema=Doc)
+    table.add([{"text": "hello world"}, {"text": "goodbye moon"}])
+    table.create_index("text", config=FTS())
+
+    calls = 0
+    original = AsyncTable._schema_sync
+
+    def counted(self):
+        nonlocal calls
+        calls += 1
+        return original(self)
+
+    monkeypatch.setattr(AsyncTable, "_schema_sync", counted)
+
+    for query_type in ("auto", "vector"):
+        calls = 0
+        builder = table.search("hello world", query_type=query_type)
+        # One read infers the vector column and finds its embedding function.
+        assert calls == 1
+        calls = 0
+        assert builder.limit(1).to_list()[0]["text"] == "hello world"
+        assert calls == 1
+
+    # Default fusion runs on a pinned snapshot; a custom reranker runs on the
+    # live table. Either way execution embeds the text with the schema it read.
+    for reranker in (None, LinearCombinationReranker()):
+        hybrid = table.search("hello world", query_type="hybrid").limit(1)
+        if reranker is not None:
+            hybrid = hybrid.rerank(reranker)
+        calls = 0
+        assert hybrid.to_list()[0]["text"] == "hello world"
+        assert calls == 1
+
+    # A subclass that overrides embedding_functions keeps its own lookup.
+    monkeypatch.undo()
+    plain = db.create_table(
+        "plain",
+        pa.table(
+            {
+                "text": ["hello world", "goodbye moon"],
+                "vector": pa.array(
+                    func.compute_source_embeddings(["hello world", "goodbye moon"]),
+                    pa.list_(pa.float32(), func.ndims()),
+                ),
+            }
+        ),
+    )
+    plain.create_index("text", config=FTS())
+    config = EmbeddingFunctionConfig(
+        source_column="text", vector_column="vector", function=func
+    )
+
+    class CustomTable(LanceTable):
+        @property
+        def embedding_functions(self):
+            return {"vector": config}
+
+    plain.__class__ = CustomTable
+    for query_type in ("vector", "hybrid"):
+        results = plain.search("hello world", query_type=query_type).limit(1)
+        assert results.to_list()[0]["text"] == "hello world"
+
+
 @pytest.mark.asyncio
 async def test_query_schema_async(tmp_path):
     db = await lancedb.connect_async(tmp_path)
@@ -3778,6 +3877,24 @@ def test_getitems_rejects_missing_offsets(tmp_path):
 
     with pytest.raises(pa.ArrowIndexError, match="out of bounds"):
         table.__getitems__([0, 99])
+
+
+def test_getitems_empty_offsets(tmp_path):
+    db = lancedb.connect(tmp_path)
+    schema = pa.schema(
+        [pa.field("idx", pa.int64(), nullable=False), pa.field("name", pa.string())],
+        metadata={b"k": b"v"},
+    )
+    table = db.create_table(
+        "test", pa.table({"idx": [0, 1], "name": ["a", "b"]}, schema=schema)
+    )
+    empty_table = db.create_table("empty", schema=schema)
+
+    for tbl in (table, empty_table):
+        for offsets in ([], (), range(0), np.array([], dtype=np.int64)):
+            result = tbl.__getitems__(offsets)
+            assert result.num_rows == 0
+            assert result.schema.equals(schema, check_metadata=True)
 
 
 @pytest.mark.asyncio
@@ -5085,6 +5202,190 @@ async def test_query_vector_validation_and_json_roundtrip(mem_db, mem_db_async):
             Query(vector=invalid)
 
 
+def test_query_json_roundtrip_with_expressions(mem_db):
+    from lancedb import col
+    from lancedb.query import Query
+
+    table = mem_db.create_table("expr_json", [{"id": 1}, {"id": 2}])
+    predicate = col("id") > 1
+    projection = col("id") + 1
+    builder = table.search().where(predicate).select({"next_id": projection})
+    query = builder.to_query_object()
+
+    assert query.model_dump()["filter"] is predicate
+    assert query.model_dump()["columns"]["next_id"] is projection
+
+    restored = Query.model_validate_json(query.model_dump_json())
+    assert restored.filter == predicate.to_sql()
+    assert restored.columns == {"next_id": projection.to_sql()}
+    assert table._execute_query(restored).read_all().to_pylist() == builder.to_list()
+
+    pairs = Query(columns=[("next_id", projection), ("id", "id")])
+    restored_pairs = Query.model_validate_json(pairs.model_dump_json())
+    assert restored_pairs.columns == [("next_id", projection.to_sql()), ("id", "id")]
+
+
+@pytest.mark.asyncio
+async def test_full_text_search_query_serializes_concrete_subclasses(mem_db_async):
+    import json
+
+    import pydantic
+
+    from lancedb.query import (
+        BooleanQuery,
+        BoostQuery,
+        CombinedFieldsQuery,
+        FullTextOperator,
+        FullTextSearchQuery,
+        MatchQuery,
+        MultiMatchQuery,
+        Occur,
+        PhraseQuery,
+    )
+
+    match_q = MatchQuery("hello", "text", boost=2.0, fuzziness=1)
+    dumped = FullTextSearchQuery(query=match_q).model_dump()
+    assert dumped["query"]["query"] == "hello"
+    assert dumped["query"]["column"] == "text"
+    assert dumped["query"]["boost"] == 2.0
+    assert dumped["query"]["fuzziness"] == 1
+
+    nested_boost = FullTextSearchQuery(
+        query=BoostQuery(
+            MatchQuery("alpha", "text"),
+            PhraseQuery("beta gamma", "text", slop=1),
+            negative_boost=0.25,
+        )
+    )
+    boost_json = json.loads(nested_boost.model_dump_json())
+    assert boost_json["query"]["positive"]["query"] == "alpha"
+    assert boost_json["query"]["negative"]["query"] == "beta gamma"
+    assert boost_json["query"]["negative"]["slop"] == 1
+    assert boost_json["query"]["negative_boost"] == 0.25
+
+    nested_bool = FullTextSearchQuery(
+        query=BooleanQuery(
+            [
+                (Occur.MUST, MultiMatchQuery("foo", ["title", "body"])),
+                (
+                    Occur.SHOULD,
+                    CombinedFieldsQuery("bar", ["title", "body"], boosts=[2.0, 1.0]),
+                ),
+            ]
+        )
+    )
+    bool_json = json.loads(nested_bool.model_dump_json())
+    assert len(bool_json["query"]["queries"]) == 2
+    assert bool_json["query"]["queries"][0][1]["query"] == "foo"
+    assert bool_json["query"]["queries"][0][1]["columns"] == ["title", "body"]
+    assert bool_json["query"]["queries"][1][1]["query"] == "bar"
+    assert bool_json["query"]["queries"][1][1]["boosts"] == [2.0, 1.0]
+
+    # Plain string queries and existing validation stay intact.
+    plain = FullTextSearchQuery(query="hello", operator=FullTextOperator.AND)
+    assert json.loads(plain.model_dump_json())["query"] == "hello"
+    with pytest.raises(pydantic.ValidationError):
+        FullTextSearchQuery(query=match_q, operator=FullTextOperator.AND)
+    with pytest.raises(pydantic.ValidationError):
+        FullTextSearchQuery(query=123)  # type: ignore[arg-type]
+
+    # AsyncFTSQuery.to_query_object() serializes the underlying MatchQuery fields.
+    tbl = await mem_db_async.create_table(
+        "fts_serialize", [{"id": 1, "text": "hello world"}]
+    )
+    query_obj = tbl.query().nearest_to_text("hello", columns=["text"]).to_query_object()
+    query_json = json.loads(query_obj.model_dump_json())
+    assert query_json["full_text_query"]["query"]["query"] == "hello"
+    assert query_json["full_text_query"]["query"]["column"] == "text"
+
+    for original in (
+        FullTextSearchQuery(query=match_q),
+        nested_boost,
+        nested_bool,
+        plain,
+    ):
+        restored = FullTextSearchQuery.model_validate_json(original.model_dump_json())
+        assert restored == original
+    restored_query = Query.model_validate_json(query_obj.model_dump_json())
+    assert restored_query.full_text_query == query_obj.full_text_query
+
+    del dumped["query"]["query_type"]
+    assert FullTextSearchQuery.model_validate(dumped).query == match_q
+    with pytest.raises(pydantic.ValidationError, match="requires a query_type"):
+        FullTextSearchQuery.model_validate(
+            {"query": {"query": "foo", "columns": ["title", "body"]}}
+        )
+    with pytest.raises(pydantic.ValidationError, match="Unknown full-text query type"):
+        FullTextSearchQuery.model_validate({"query": {"query_type": "unknown"}})
+
+
+def test_sync_chained_where_terminates_sql_line_comments(mem_db):
+    from lancedb.expr import col, lit
+
+    rows = [
+        {"id": 1, "tenant": "a", "status": "ok", "role": "user", "vector": [1.0, 0.0]},
+        {
+            "id": 2,
+            "tenant": "a",
+            "status": "bad",
+            "role": "admin",
+            "vector": [0.9, 0.1],
+        },
+        {
+            "id": 3,
+            "tenant": "b",
+            "status": "bad",
+            "role": "admin",
+            "vector": [0.8, 0.2],
+        },
+        {"id": 4, "tenant": "b", "status": "ok", "role": "user", "vector": [0.0, 1.0]},
+    ]
+    tbl = mem_db.create_table("comment_filters", rows)
+
+    # Trailing `--` in lhs or rhs must not swallow closing `)`.
+    res = tbl.search().where("id >= 1 -- lower").where("id <= 2").to_list()
+    assert sorted(r["id"] for r in res) == [1, 2]
+
+    res = tbl.search().where("id >= 2").where("id <= 3 -- upper").to_list()
+    assert sorted(r["id"] for r in res) == [2, 3]
+
+    # Trailing `--` in lhs must not comment out `) AND (<line1>` in a multiline rhs
+    # and turn the conjunction into an OR across tenants.
+    res = (
+        tbl.search()
+        .where("tenant = 'a' -- tenant guard")
+        .where("status = 'ok'\nOR role = 'admin'")
+        .to_list()
+    )
+    assert sorted(r["id"] for r in res) == [1, 2]
+
+    # Mixed SQL + Expr filters with trailing `--` work in both orders.
+    res = (
+        tbl.search()
+        .where("id = 1 -- filter")
+        .where(col("tenant") == lit("a"))
+        .to_list()
+    )
+    assert [r["id"] for r in res] == [1]
+
+    res = (
+        tbl.search()
+        .where(col("tenant") == lit("a"))
+        .where("id = 2 -- filter")
+        .to_list()
+    )
+    assert [r["id"] for r in res] == [2]
+
+    # Vector query builder uses the same _combine_where path.
+    res = (
+        tbl.search([1.0, 0.0])
+        .where("tenant = 'a' -- tenant guard")
+        .where("status = 'ok'\nOR role = 'admin'")
+        .to_list()
+    )
+    assert sorted(r["id"] for r in res) == [1, 2]
+
+
 @pytest.mark.asyncio
 async def test_vector_dispatch_zero_copy_public_api_and_scanner(
     mem_db, mem_db_async, monkeypatch
@@ -6180,8 +6481,9 @@ async def test_query_snapshots_writable_inputs_and_preserves_readonly_zero_copy(
             0.0,
         ]
         hq.to_arrow()
-        assert len(rec.vector_results_list) == 1
-        assert _query_index_hits(rec.vector_results_list[0])[1] == 1
+        # The reranker runs once per query vector; the second is the snapshot.
+        assert len(rec.vector_results_list) == 2
+        assert rec.vector_results_list[1]["id"].to_pylist()[0] == 1
 
     # 4. Async vector_search & hybrid nearest_to_text().nearest_to()
     def _async_1d_cases():
@@ -7108,3 +7410,62 @@ def test_use_scalar_index_false_with_fast_search_includes_unindexed_rows():
     assert query().to_arrow().num_rows == 50
     assert query().use_scalar_index(False).to_arrow().num_rows == 150
     assert table.search().where("id >= 50").to_arrow().num_rows == 150
+    assert query().use_scalar_index(False).to_arrow().num_rows == 150
+    assert table.search().where("id >= 50").to_arrow().num_rows == 150
+
+
+def test_sync_vector_and_hybrid_queries_preserve_zero_ef_and_refine_factor():
+    from lancedb.index import HnswSq
+
+    db = lancedb.connect("memory://")
+    table = db.create_table(
+        "items",
+        pa.table(
+            {
+                "id": list(range(32)),
+                "text": [f"hello doc {i}" for i in range(32)],
+                "vector": pa.array(
+                    [[float(i), 1.0] for i in range(32)],
+                    type=pa.list_(pa.float32(), 2),
+                ),
+            }
+        ),
+    )
+
+    vec_req = table.search([1.0, 1.0]).ef(0).refine_factor(0).to_query_object()
+    assert vec_req.ef == 0
+    assert vec_req.refine_factor == 0
+    async_vec_req = table._table._sync_query_to_async(vec_req).to_query_object()
+    assert async_vec_req.ef == 0
+    assert async_vec_req.refine_factor == 0
+
+    hybrid = (
+        table.search(query_type="hybrid")
+        .vector([1.0, 1.0])
+        .text("hello")
+        .ef(0)
+        .refine_factor(0)
+    )
+    hybrid._create_query_builders()
+    child_vec_req = hybrid._vector_query.to_query_object()
+    assert child_vec_req.ef == 0
+    assert child_vec_req.refine_factor == 0
+    async_child_vec_req = table._table._sync_query_to_async(
+        child_vec_req
+    ).to_query_object()
+    assert async_child_vec_req.ef == 0
+    assert async_child_vec_req.refine_factor == 0
+
+    table.create_index("vector", config=HnswSq(num_partitions=1))
+    table.create_index("text", config=FTS())
+
+    with pytest.raises(ValueError, match="ef"):
+        table.search([1.0, 1.0]).ef(0).limit(2).to_arrow()
+    with pytest.raises(ValueError, match="ef"):
+        table.search(query_type="hybrid").vector([1.0, 1.0]).text("hello").ef(0).limit(
+            2
+        ).to_arrow()
+    with pytest.raises(ValueError, match="Refine factor"):
+        table.search(query_type="hybrid").vector([1.0, 1.0]).text(
+            "hello"
+        ).refine_factor(0).limit(2).to_arrow()

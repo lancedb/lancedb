@@ -172,6 +172,7 @@ they cannot be compared with the existing ones.
 ### From an Arrow Table {#from-an-arrow-table}
 You can also create LanceDB tables directly from Arrow tables.
 Rust uses an Arrow `RecordBatchReader` for the same Arrow-native ingest flow.
+In Python, you can also pass a DuckDB relation (`duckdb.DuckDBPyRelation`); it is read fully into memory as a PyArrow Table before ingestion.
 
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">

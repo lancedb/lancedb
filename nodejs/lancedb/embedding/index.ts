@@ -13,6 +13,7 @@ import {
 
 type OpenAIModule = typeof import("./openai");
 type TransformersModule = typeof import("./transformers");
+type VoyageAIModule = typeof import("./voyageai");
 
 export {
   FieldOptions,
@@ -40,12 +41,21 @@ export type {
 } from "./registry";
 
 function initializeBuiltInProviders() {
-  const { OpenAIEmbeddingFunction } = require("./openai") as OpenAIModule;
-  const { TransformersEmbeddingFunction } =
-    require("./transformers") as TransformersModule;
-
-  registerBuiltIn("openai", OpenAIEmbeddingFunction);
-  registerBuiltIn("huggingface", TransformersEmbeddingFunction);
+  const registry = getGlobalRegistry();
+  if (!registry.get("openai")) {
+    const { OpenAIEmbeddingFunction } = require("./openai") as OpenAIModule;
+    registerBuiltIn("openai", OpenAIEmbeddingFunction);
+  }
+  if (!registry.get("huggingface")) {
+    const { TransformersEmbeddingFunction } =
+      require("./transformers") as TransformersModule;
+    registerBuiltIn("huggingface", TransformersEmbeddingFunction);
+  }
+  if (!registry.get("voyageai")) {
+    const { VoyageAIEmbeddingFunction } =
+      require("./voyageai") as VoyageAIModule;
+    registerBuiltIn("voyageai", VoyageAIEmbeddingFunction);
+  }
 }
 
 /**
@@ -103,14 +113,16 @@ export function LanceSchema(
       arrowFields.push(new Field(key, sanitizeType(value), true));
     }
   });
-  const configs: Partial<EmbeddingFunctionConfig>[] = [];
+  const configs: EmbeddingFunctionConfig[] = [];
   for (const [func, { sourceColumns, vectorColumns }] of embeddingFunctions) {
-    if (sourceColumns.length <= 1) {
+    if (sourceColumns.length === 0) {
+      // A vectorField without a bound sourceField cannot produce a valid embedding config.
+      continue;
+    }
+    if (sourceColumns.length === 1) {
       const sourceColumn = sourceColumns[0];
       if (vectorColumns.length === 0) {
-        if (sourceColumn !== undefined) {
-          configs.push({ sourceColumn, function: func });
-        }
+        configs.push({ sourceColumn, function: func });
       } else {
         for (const vectorColumn of vectorColumns) {
           configs.push({ sourceColumn, vectorColumn, function: func });
@@ -130,10 +142,18 @@ export function LanceSchema(
       );
     }
   }
+  const seenVectorColumns = new Set<string>();
+  for (const config of configs) {
+    const vectorColumn = config.vectorColumn ?? "vector";
+    if (seenVectorColumns.has(vectorColumn)) {
+      throw new Error(
+        `Multiple embedding configs claim vector column "${vectorColumn}"`,
+      );
+    }
+    seenVectorColumns.add(vectorColumn);
+  }
   const registry = getRegistry();
-  const metadata = registry.getTableMetadata(
-    configs as EmbeddingFunctionConfig[],
-  );
+  const metadata = registry.getTableMetadata(configs);
   const schema = new Schema(arrowFields, metadata);
   return schema;
 }

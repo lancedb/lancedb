@@ -633,7 +633,16 @@ mod tests {
     use futures::TryStreamExt;
     use lance::blob::blob_field as blob;
     use lance_arrow::FieldExt;
+    use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
     use std::collections::HashMap;
+
+    fn embedded_blob_schema(input: &Schema) -> Schema {
+        let mut expected = input.clone();
+        expected
+            .metadata
+            .insert(MANAGED_BLOBS_META_KEY.to_owned(), "true".into());
+        expected
+    }
 
     fn wide_blob_field(name: &str) -> Field {
         Field::new(
@@ -1587,7 +1596,10 @@ mod tests {
                 let (version, before) = snapshot.as_ref().unwrap();
                 assert_eq!(table.version().await.unwrap(), *version);
                 assert_eq!(table.count_rows(None).await.unwrap(), 1);
-                assert_eq!(table.schema().await.unwrap(), schema);
+                assert_eq!(
+                    *table.schema().await.unwrap(),
+                    embedded_blob_schema(&schema)
+                );
                 let batches = table
                     .query()
                     .execute()
@@ -1753,7 +1765,10 @@ mod tests {
         } else {
             assert_eq!(table.version().await.unwrap(), version.unwrap());
             assert_eq!(table.count_rows(None).await.unwrap(), 1);
-            assert_eq!(table.schema().await.unwrap(), schema);
+            assert_eq!(
+                *table.schema().await.unwrap(),
+                embedded_blob_schema(&schema)
+            );
         }
 
         // A declared sibling must survive normalization in every layout direction.
@@ -1801,7 +1816,10 @@ mod tests {
             );
         } else {
             assert_eq!(table.count_rows(None).await.unwrap(), 2);
-            assert_eq!(table.schema().await.unwrap(), schema);
+            assert_eq!(
+                *table.schema().await.unwrap(),
+                embedded_blob_schema(&schema)
+            );
             let batches = table
                 .query()
                 .execute()
@@ -1924,7 +1942,10 @@ mod tests {
             let (version, before) = snapshot.unwrap();
             assert_eq!(table.version().await.unwrap(), version);
             assert_eq!(table.count_rows(None).await.unwrap(), 1);
-            assert_eq!(table.schema().await.unwrap(), schema);
+            assert_eq!(
+                *table.schema().await.unwrap(),
+                embedded_blob_schema(&schema)
+            );
             let batches = table
                 .query()
                 .execute()
@@ -2018,7 +2039,10 @@ mod tests {
                         .unwrap();
                 assert_eq!(batches, vec![expected]);
             } else {
-                assert_eq!(table.schema().await.unwrap(), schema);
+                assert_eq!(
+                    *table.schema().await.unwrap(),
+                    embedded_blob_schema(&schema)
+                );
                 assert_eq!(table.count_rows(None).await.unwrap(), count);
                 let batches = table
                     .query()
@@ -2180,7 +2204,10 @@ mod tests {
                     .unwrap();
             assert_eq!(batches, vec![expected]);
         } else {
-            assert_eq!(table.schema().await.unwrap(), schema);
+            assert_eq!(
+                *table.schema().await.unwrap(),
+                embedded_blob_schema(&schema)
+            );
             assert_eq!(table.count_rows(None).await.unwrap(), 2);
             // Read the stored nested descriptors as well as the row count.
             table

@@ -2,30 +2,27 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
-import concurrent.futures
 import io
 import os
 import urllib.parse as urlparse
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, List, Optional, Union
-from urllib.request import url2pathname
+from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
 import numpy as np
 import pyarrow as pa
-from pydantic import PrivateAttr
-from tqdm import tqdm
+from pydantic import Field, PrivateAttr
 
 from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
 from .registry import register
-from .utils import IMAGES
+from .utils import IMAGES, _file_uri_to_path
 
 if TYPE_CHECKING:
     import PIL
     import torch
 
 
-@register("open-clip")
+@register("open-clip", safe_to_restore=True)
 class OpenClipEmbeddings(ImageEmbeddingFunction):
     """
     An embedding function that uses the OpenClip API
@@ -37,7 +34,7 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
     name: str = "ViT-B-32"
     pretrained: str = "laion2b_s34b_b79k"
     device: str = "cpu"
-    batch_size: int = 64
+    batch_size: int = Field(default=64, gt=0)
     normalize: bool = True
     _model = PrivateAttr()
     _preprocess = PrivateAttr()
@@ -56,6 +53,13 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
         self._model, self._preprocess = model, preprocess
         self._tokenizer = open_clip.get_tokenizer(self.name)
         self._ndims = None
+
+    def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
+        # `pretrained` picks the checkpoint, which may be any URL, so it stands
+        # in for the revision.
+        if self._uses_default("name", "pretrained"):
+            return []
+        return [(self.name, self.pretrained)]
 
     def ndims(self):
         if self._ndims is None:
@@ -92,49 +96,52 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
                 text_features /= text_features.norm(dim=-1, keepdim=True)
             return text_features.cpu().numpy().squeeze()
 
-    def sanitize_input(self, images: IMAGES) -> Union[List[bytes], np.ndarray]:
+    def sanitize_input(
+        self, images: Union[IMAGES, os.PathLike[str], "PIL.Image.Image"]
+    ) -> Union[List[bytes], np.ndarray]:
         """
         Sanitize the input to the embedding function.
         """
-        if isinstance(images, (str, bytes)):
+        if isinstance(images, (str, bytes, os.PathLike)):
             images = [images]
         elif isinstance(images, pa.Array):
             images = images.to_pylist()
         elif isinstance(images, pa.ChunkedArray):
             images = images.combine_chunks().to_pylist()
+        elif not isinstance(images, (list, np.ndarray)):
+            PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
+            if isinstance(images, PIL_Image.Image):
+                images = [images]
         return images
 
     def compute_source_embeddings(
-        self, images: IMAGES, *args, **kwargs
+        self,
+        images: Union[IMAGES, os.PathLike[str], "PIL.Image.Image"],
+        *args,
+        **kwargs,
     ) -> List[Optional[np.array]]:
         """
         Get the embeddings for the given images
         """
-        images = self.sanitize_input(images)
-        embeddings = []
-        for i in range(0, len(images), self.batch_size):
-            j = min(i + self.batch_size, len(images))
-            batch = images[i:j]
-            embeddings.extend(self._parallel_get(batch))
-        return embeddings
+        return self._embed_images_in_batches(
+            images,
+            self.generate_image_embedding,
+            batch_size=self.batch_size,
+            max_retries=0,
+        )
 
-    def _parallel_get(
-        self, images: Union[List[str], List[bytes]]
-    ) -> List[Optional[np.ndarray]]:
-        """
-        Issue concurrent requests to retrieve the image data
-        """
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            # A null row has no embedding; don't try to load it as an image.
-            futures = [
-                None
-                if image is None
-                else executor.submit(self.generate_image_embedding, image)
-                for image in images
-            ]
-            return [
-                None if future is None else future.result() for future in tqdm(futures)
-            ]
+    def compute_source_embeddings_with_retry(
+        self,
+        images: Union[IMAGES, os.PathLike[str], "PIL.Image.Image"],
+        *args,
+        **kwargs,
+    ) -> List[Optional[np.array]]:
+        return self._embed_images_in_batches(
+            images,
+            self.generate_image_embedding,
+            batch_size=self.batch_size,
+            max_retries=self.max_retries,
+        )
 
     def generate_image_embedding(
         self, image: Union[str, bytes, os.PathLike[str], "PIL.Image.Image"]
@@ -174,7 +181,7 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
             if not parsed.scheme:
                 return PIL_Image.open(image)
             if parsed.scheme == "file":
-                return PIL_Image.open(url2pathname(parsed.path))
+                return PIL_Image.open(_file_uri_to_path(parsed))
             if parsed.scheme in ("http", "https"):
                 return PIL_Image.open(io.BytesIO(self._fetch_image_url(image)))
             raise NotImplementedError(

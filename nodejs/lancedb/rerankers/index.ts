@@ -3,6 +3,7 @@
 
 import { RecordBatch, Schema } from "apache-arrow";
 
+export * from "./linear_combination";
 export * from "./rrf";
 
 /** Reranks vector, full-text, or hybrid search results. */

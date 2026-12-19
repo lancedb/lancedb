@@ -1040,6 +1040,7 @@ class TestNamespaceConnection:
         assert db.table_exists(["test_ns", "test_table"]) is True
         assert db.table_exists(["test_ns", "missing"]) is False
         assert "test_table" not in db
+        assert list(db) == ["root_table"]
         assert "test_table" in db.table_names(namespace_path=["test_ns"])
         assert "test_table" in db.list_tables(namespace_path=["test_ns"]).tables
 
@@ -1568,6 +1569,21 @@ class TestAsyncNamespaceConnection:
         # Initially no tables in root
         table_names = await db.table_names()
         assert len(list(table_names)) == 0
+
+    async def test_close(self):
+        db = lancedb.connect_namespace_async("dir", {"root": self.temp_dir})
+        assert db.is_open()
+        assert db.close() is None
+        assert not db.is_open()
+        assert db.close() is None
+        with pytest.raises(RuntimeError, match="Connection is closed"):
+            await db.create_table("test", [{"id": 1}])
+
+        async with lancedb.connect_namespace_async(
+            "dir", {"root": self.temp_dir}
+        ) as db:
+            assert db.is_open()
+        assert not db.is_open()
 
     async def test_list_materialized_views(self):
         db = lancedb.connect_namespace_async("dir", {"root": self.temp_dir})
@@ -2901,6 +2917,118 @@ def test_query_table_pushdown_serializes_structured_fts_queries(tmp_path):
 
 
 @pytest.mark.parametrize(
+    "option,value",
+    [("search_effort", 0.5), ("approx_mode", "fast"), ("fast_search", True)],
+)
+@pytest.mark.parametrize("builtin", [False, True])
+def test_namespace_hybrid_vector_fallback_keeps_consistent_snapshot(
+    tmp_path, option, value, builtin
+):
+    pytest.importorskip("lance.namespace")
+    from lance.namespace import DirectoryNamespace
+    from lancedb.index import FTS
+
+    db = lancedb.connect(tmp_path)
+    original = db.create_table("t", [{"id": 1, "vector": [0.0, 0.0], "text": "hello"}])
+    original.create_index("text", config=FTS())
+    backend = DirectoryNamespace(root=str(tmp_path), manifest_enabled="false")
+    calls = []
+
+    class Namespace(LanceNamespace):
+        def namespace_id(self):
+            return f"vector-fallback:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            calls.append(request)
+            return backend.query_table(request).data
+
+    if builtin:
+        table = lancedb.connect_namespace(
+            "dir",
+            {"root": str(tmp_path), "manifest_enabled": "false"},
+            namespace_client_pushdown_operations=["QueryTable"],
+        ).open_table("t")
+    else:
+        table = LanceNamespaceDBConnection(
+            Namespace(), namespace_client_pushdown_operations=["QueryTable"]
+        ).open_table("t")
+    assert table.count_rows() == 1
+
+    replacement = db.create_table(
+        "t", [{"id": 2, "vector": [100.0, 100.0], "text": "hello"}], mode="overwrite"
+    )
+    replacement.create_index("text", config=FTS())
+
+    query = table.search(query_type="hybrid").vector([0.0, 0.0]).text("hello")
+    query = getattr(query, option)(value)
+    assert set(query.to_arrow()["id"].to_pylist()) == {1}
+    assert set(query.to_batches().read_all()["id"].to_pylist()) == {1}
+    assert calls == []
+
+
+@pytest.mark.parametrize("dtype", [pa.float16(), pa.float64(), pa.float32()])
+@pytest.mark.parametrize("builtin", [False, True])
+def test_namespace_hybrid_vector_type_snapshot(tmp_path, dtype, builtin):
+    pytest.importorskip("lance.namespace")
+    from lance.namespace import DirectoryNamespace
+    from lancedb.index import FTS
+
+    db = lancedb.connect(tmp_path)
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("vector", pa.list_(dtype, 2)),
+            ("text", pa.string()),
+        ]
+    )
+    original = db.create_table(
+        "t", [{"id": 1, "vector": [0.0, 0.0], "text": "hello"}], schema=schema
+    )
+    original.create_index("text", config=FTS())
+    calls = []
+    if builtin:
+        table = lancedb.connect_namespace(
+            "dir",
+            {"root": str(tmp_path), "manifest_enabled": "false"},
+            namespace_client_pushdown_operations=["QueryTable"],
+        ).open_table("t")
+    else:
+        backend = DirectoryNamespace(root=str(tmp_path), manifest_enabled="false")
+
+        class Namespace(LanceNamespace):
+            def namespace_id(self):
+                return f"vector-type:{tmp_path}"
+
+            def describe_table(self, request):
+                return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+            def query_table(self, request):
+                calls.append(request)
+                return backend.query_table(request).data
+
+        table = LanceNamespaceDBConnection(
+            Namespace(), namespace_client_pushdown_operations=["QueryTable"]
+        ).open_table("t")
+    assert table.count_rows() == 1
+    replacement = db.create_table(
+        "t",
+        [{"id": 2, "vector": [100.0, 100.0], "text": "hello"}],
+        schema=schema,
+        mode="overwrite",
+    )
+    replacement.create_index("text", config=FTS())
+    query = table.search(query_type="hybrid").vector([0.0, 0.0]).text("hello")
+    expected = {2} if not builtin or dtype == pa.float32() else {1}
+    assert set(query.to_arrow()["id"].to_pylist()) == expected
+    assert set(query.to_batches().read_all()["id"].to_pylist()) == expected
+    if not builtin:
+        assert len(calls) == 4
+
+
+@pytest.mark.parametrize(
     "case",
     ["combined_fields", "auto_fuzziness", "document_granularity"],
 )
@@ -3030,6 +3158,71 @@ async def test_async_namespace_hybrid_fts_fallback_keeps_consistent_snapshot(
     assert set(result["id"].to_pylist()) == {1}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_namespace_reranked_vector_batch_offset_pages_each_search(
+    tmp_path, asynchronous
+):
+    pytest.importorskip("lance.namespace")
+    from lance.namespace import DirectoryNamespace
+    from lancedb.rerankers import RRFReranker
+
+    db = lancedb.connect(tmp_path)
+    db.create_table(
+        "t",
+        [{"id": i, "vector": [x, 0.0]} for i, x in enumerate([0.0, 1.0, 3.0, 4.0])],
+    )
+    backend = DirectoryNamespace(root=str(tmp_path), manifest_enabled="false")
+    pushdown_calls = 0
+
+    class ForwardingNamespace(LanceNamespace):
+        def namespace_id(self):
+            return f"reranked-batch:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            nonlocal pushdown_calls
+            pushdown_calls += 1
+            return backend.query_table(request).data
+
+    class ConstantReranker(RRFReranker):
+        def rerank_vector(self, query, results):
+            return results.append_column(
+                "_relevance_score", pa.array([1.0] * len(results), type=pa.float32())
+            )
+
+    vectors = [[0.0, 0.0], [4.0, 0.0]]
+    if asynchronous:
+        connection = lancedb.AsyncLanceNamespaceDBConnection(
+            ForwardingNamespace(), namespace_client_pushdown_operations=["QueryTable"]
+        )
+        query = (await connection.open_table("t")).query().nearest_to(vectors)
+    else:
+        connection = LanceNamespaceDBConnection(
+            ForwardingNamespace(), namespace_client_pushdown_operations=["QueryTable"]
+        )
+        query = connection.open_table("t").search(vectors)
+    query = query.select(["id"]).limit(2).offset(1)
+    query = query.rerank(ConstantReranker(), query_string="dog")
+
+    # DirectoryNamespace rejects a positive offset with several query vectors,
+    # so the batch is pushed down without one and each search skips its first
+    # row before reranking.
+    for method in ["to_arrow", "to_batches"]:
+        pushdown_calls = 0
+        result = getattr(query, method)()
+        if asynchronous:
+            result = await result
+        if method == "to_batches":
+            batches = await result.read_all() if asynchronous else list(result)
+            result = pa.Table.from_batches(batches)
+        assert pushdown_calls == 1, method
+        hits = zip(result["query_index"].to_pylist(), result["id"].to_pylist())
+        assert sorted(hits) == [(0, 1), (0, 2), (1, 1), (1, 2)], method
+
+
 def test_sync_namespace_create_table_mode_exist_ok_and_case_insensitive(tmp_path):
     db = lancedb.connect_namespace("dir", {"root": str(tmp_path)})
 
@@ -3099,3 +3292,238 @@ async def test_async_namespace_create_table_mode_exist_ok_and_case_insensitive(
         await db.create_table("items", [{"id": 3}], mode="invalid")
     with pytest.raises(TypeError, match="mode must be a str or None"):
         await db.create_table("items", [{"id": 3}], mode=123)
+
+
+def _forwarding_pushdown_namespace(tmp_path, table_name, namespace_id, calls):
+    from lance.namespace import DirectoryNamespace
+
+    backend = DirectoryNamespace(root=str(tmp_path), manifest_enabled="false")
+
+    class ForwardingNamespace(LanceNamespace):
+        def namespace_id(self):
+            return namespace_id
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / f"{table_name}.lance"))
+
+        def query_table(self, request):
+            calls.append(request)
+            return backend.query_table(request).data
+
+    return ForwardingNamespace()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_namespace_pushdown_use_rte_true_on_non_rte_table_errors(
+    tmp_path, asynchronous
+):
+    pytest.importorskip("lance.namespace")
+
+    lancedb.connect(tmp_path).create_table("t", [{"id": 1, "vector": [0.0, 0.0]}])
+    calls = []
+    ns = _forwarding_pushdown_namespace(tmp_path, "t", f"rte-missing:{tmp_path}", calls)
+
+    if asynchronous:
+        adb = lancedb.AsyncLanceNamespaceDBConnection(
+            ns, namespace_client_pushdown_operations=["QueryTable"]
+        )
+        table = await adb.open_table("t")
+        with pytest.raises(ValueError, match="use_rte"):
+            await table._execute_arrow(Query(use_rte=True))
+    else:
+        db = LanceNamespaceDBConnection(
+            ns, namespace_client_pushdown_operations=["QueryTable"]
+        )
+        table = db.open_table("t")
+        with pytest.raises(ValueError, match="use_rte"):
+            table.search().use_rte(True).to_arrow()
+    assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_namespace_pushdown_rte_table_executes_locally(tmp_path, asynchronous):
+    pytest.importorskip("lance.namespace")
+
+    schema = pa.schema(
+        [
+            pa.field(
+                "id",
+                pa.string(),
+                nullable=False,
+                metadata={b"lance-schema:unenforced-primary-key:position": b"1"},
+            ),
+            pa.field("value", pa.int64()),
+        ]
+    )
+    local_tbl = lancedb.connect(tmp_path).create_table(
+        "t",
+        pa.table({"id": ["base1", "base2"], "value": [1, 2]}, schema=schema),
+    )
+    local_tbl.enable_rte(lancedb.RTEWriteSpec.unsharded())
+    fresh = pa.table({"id": ["fresh"], "value": [3]}, schema=schema)
+
+    calls = []
+    ns = _forwarding_pushdown_namespace(tmp_path, "t", f"rte-enabled:{tmp_path}", calls)
+
+    if asynchronous:
+        adb = lancedb.AsyncLanceNamespaceDBConnection(
+            ns, namespace_client_pushdown_operations=["QueryTable"]
+        )
+        table = await adb.open_table("t")
+        await (
+            table.merge_insert([])
+            .when_matched_update_all()
+            .when_not_matched_insert_all()
+            .execute(fresh)
+        )
+        default_tbl = await table._execute_arrow(Query())
+        arrow_tbl = await table.to_arrow()
+        base_tbl = await table._execute_arrow(Query(use_rte=False))
+    else:
+        db = LanceNamespaceDBConnection(
+            ns, namespace_client_pushdown_operations=["QueryTable"]
+        )
+        table = db.open_table("t")
+        (
+            table.merge_insert([])
+            .when_matched_update_all()
+            .when_not_matched_insert_all()
+            .execute(fresh)
+        )
+        default_tbl = table.search().to_arrow()
+        arrow_tbl = table.to_arrow()
+        base_tbl = table.search().use_rte(False).to_arrow()
+
+    assert calls == []
+    assert set(default_tbl["id"].to_pylist()) == {"base1", "base2", "fresh"}
+    assert set(arrow_tbl["id"].to_pylist()) == {"base1", "base2", "fresh"}
+    assert set(base_tbl["id"].to_pylist()) == {"base1", "base2"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "vectors,expected",
+    [
+        ([0.0, 0.0], [1, 2]),
+        ([[0.0, 0.0], [4.0, 0.0]], [(0, 1), (0, 2), (1, 1), (1, 2)]),
+    ],
+    ids=["single_vector", "multi_vector"],
+)
+async def test_namespace_pushdown_vector_offset_executes_locally(
+    tmp_path, asynchronous, vectors, expected
+):
+    pytest.importorskip("lance.namespace")
+
+    lancedb.connect(tmp_path).create_table(
+        "t",
+        [{"id": i, "vector": [x, 0.0]} for i, x in enumerate([0.0, 1.0, 3.0, 4.0])],
+    )
+    calls = []
+    ns = _forwarding_pushdown_namespace(tmp_path, "t", f"vec-offset:{tmp_path}", calls)
+
+    if asynchronous:
+        adb = lancedb.AsyncLanceNamespaceDBConnection(
+            ns, namespace_client_pushdown_operations=["QueryTable"]
+        )
+        table = await adb.open_table("t")
+        result = await table._execute_arrow(
+            Query(vector=vectors, columns=["id"], limit=2, offset=1)
+        )
+    else:
+        db = LanceNamespaceDBConnection(
+            ns, namespace_client_pushdown_operations=["QueryTable"]
+        )
+        table = db.open_table("t")
+        result = table.search(vectors).select(["id"]).limit(2).offset(1).to_arrow()
+
+    assert calls == []
+    if isinstance(vectors[0], list):
+        hits = zip(result["query_index"].to_pylist(), result["id"].to_pylist())
+        assert sorted(hits) == expected
+    else:
+        assert result["id"].to_pylist() == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "entry",
+    ["to_arrow", "to_arrow_descriptions", "execute_arrow"],
+)
+async def test_namespace_pushdown_async_arrow_probes_rte_once(tmp_path, entry):
+    pytest.importorskip("lance.namespace")
+
+    lancedb.connect(tmp_path).create_table("t", [{"id": 1}, {"id": 2}])
+    calls = []
+    ns = _forwarding_pushdown_namespace(
+        tmp_path, "t", f"rte-once-async:{tmp_path}", calls
+    )
+    adb = lancedb.AsyncLanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    table = await adb.open_table("t")
+    real_inner = table._inner
+    probes = 0
+
+    class FlippingInner:
+        def __getattr__(self, name):
+            return getattr(real_inner, name)
+
+        async def _has_rte_spec(self):
+            nonlocal probes
+            probes += 1
+            return probes > 1
+
+    table._inner = FlippingInner()
+
+    if entry == "to_arrow":
+        result = await table.to_arrow()
+    elif entry == "to_arrow_descriptions":
+        result = await table.to_arrow(blob_mode="descriptions")
+    else:
+        result = await table._execute_arrow(Query())
+
+    if hasattr(result, "close"):
+        result.close()
+        pytest.fail(f"{entry} returned an unawaited coroutine: {result!r}")
+
+    assert isinstance(result, pa.Table)
+    assert sorted(result["id"].to_pylist()) == [1, 2]
+    assert probes == 1
+    assert len(calls) == 1
+
+
+def test_namespace_pushdown_sync_execute_arrow_probes_rte_once(tmp_path):
+    pytest.importorskip("lance.namespace")
+
+    lancedb.connect(tmp_path).create_table("t", [{"id": 1}, {"id": 2}])
+    calls = []
+    ns = _forwarding_pushdown_namespace(
+        tmp_path, "t", f"rte-once-sync:{tmp_path}", calls
+    )
+    db = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    table = db.open_table("t")
+    real_inner = table._table._inner
+    probes = 0
+
+    class CountingInner:
+        def __getattr__(self, name):
+            return getattr(real_inner, name)
+
+        def _has_rte_spec_sync(self):
+            nonlocal probes
+            probes += 1
+            return False
+
+    table._table._inner = CountingInner()
+
+    result = table._execute_arrow(Query())
+
+    assert isinstance(result, pa.Table)
+    assert sorted(result["id"].to_pylist()) == [1, 2]
+    assert probes == 1
+    assert len(calls) == 1

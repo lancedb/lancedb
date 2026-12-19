@@ -155,7 +155,7 @@ test("table creation snippets (async)", async () => {
       mode: "overwrite",
     });
 
-    console.log(await db.tableNames());
+    for await (const name of db.listTables()) console.log(name);
 
     const openedTable = await db.openTable("test_table_open");
     // --8<-- [end:open_existing_table]

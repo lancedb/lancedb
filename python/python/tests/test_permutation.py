@@ -396,6 +396,93 @@ def test_persisted_plan_pickle_reopens_in_spawned_process(tmp_path):
     assert sorted(ids) == list(range(12))
 
 
+def test_in_memory_permutation_pickle_preserves_row_after_delete(mem_db):
+    import pickle
+
+    table = mem_db.create_table("base", pa.table({"id": [10, 20, 30, 40]}))
+    table.delete("id = 10")
+    plan = permutation_builder(table).filter("id = 20").execute()
+    permutation = Permutation.from_tables(table, plan)
+
+    assert permutation[0] == {"id": 20}
+    assert pickle.loads(pickle.dumps(permutation))[0] == {"id": 20}
+
+
+def test_in_memory_permutation_pickle_preserves_snapshot_and_plan_order(mem_db):
+    import pickle
+
+    table = mem_db.create_table("base", pa.table({"id": [10, 20, 30, 40]}))
+    table.add(pa.table({"id": [50, 60]}))
+    table.delete("id = 10")
+    plan = permutation_builder(table).filter("id IN (20, 40, 60)").execute()
+    partition = Permutation.from_tables(table, plan).select_columns(["id", "_rowid"])
+    expected = partition.take_offsets([2, 0, 2, 1])
+    assert [row["id"] for row in expected] == [60, 20, 60, 40]
+    assert expected[0]["_rowid"] != expected[1]["_rowid"]
+
+    # Serialize after the live table has moved to a different snapshot.
+    table.delete("id = 20")
+    table.add(pa.table({"id": [99]}))
+    restored = pickle.loads(pickle.dumps(partition))
+    assert restored.take_offsets([2, 0, 2, 1]) == expected
+    assert restored[0] == expected[1]
+    assert restored.select_columns({"source": "_rowid + 7"}).take_offsets([2, 0]) == [
+        {"source": expected[0]["_rowid"] + 7},
+        {"source": expected[1]["_rowid"] + 7},
+    ]
+    assert [row for batch in restored.iter(2) for row in batch] == [
+        expected[1],
+        expected[3],
+        expected[0],
+    ]
+
+
+def test_in_memory_permutation_pickle_preserves_duplicate_plan_entries(mem_db):
+    import pickle
+
+    table = mem_db.create_table("base", pa.table({"id": [10, 20, 30, 40]}))
+    table.delete("id = 10")
+    table.add(pa.table({"id": [50, 60]}))
+    plan = permutation_builder(table).bootstrap_sample(20, fixed=1, seed=42).execute()
+    permutation = Permutation.from_tables(table, plan)
+    offsets = list(range(20))
+    expected = permutation.take_offsets(offsets)
+    assert len(expected) == 20
+    assert len({row["id"] for row in expected}) < 20
+    restored = pickle.loads(pickle.dumps(permutation))
+    assert restored.take_offsets(offsets) == expected
+    assert [row for batch in restored.iter(10) for row in batch] == expected
+
+
+def test_in_memory_permutation_pickle_in_spawned_process(mem_db):
+    import multiprocessing as mp
+    import pickle
+
+    table = mem_db.create_table("base", pa.table({"id": [10, 20, 30, 40]}))
+    table.delete("id = 10")
+    table.add(pa.table({"id": [50, 60]}))
+    plan = permutation_builder(table).filter("id IN (20, 60)").execute()
+    permutation = Permutation.from_tables(table, plan)
+    payload = pickle.dumps(permutation)
+
+    context = mp.get_context("spawn")
+    output = context.Queue()
+    process = context.Process(
+        target=_read_permutation_in_spawned_process, args=(payload, output)
+    )
+    process.start()
+    try:
+        assert output.get(timeout=20) == [20, 60]
+    finally:
+        if process.is_alive():
+            process.join(timeout=5)
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=5)
+
+    assert process.exitcode == 0
+
+
 def test_old_permutation_pickle_state_still_round_trips(tmp_path):
     db = connect(tmp_path)
     tbl = db.create_table("base", pa.table({"id": range(20)}))
@@ -1560,6 +1647,41 @@ def test_iter_single_row(mem_db):
     assert len(batches_skip) == 0
 
 
+def test_identity_iter_keeps_checked_out_rows_after_compaction(tmp_path):
+    db = connect(tmp_path)
+    writer = db.create_table("train", pa.table({"id": range(11)}))
+    writer.add(pa.table({"id": range(11, 23)}))
+    source = db.open_table("train")
+    source.checkout(writer.version)
+    reader = Permutation.identity(source).with_format("arrow")
+
+    writer.delete("id % 3 = 0")
+    writer.add(pa.table({"id": [23, 24]}))
+    writer.optimize()
+
+    batches = list(reader.iter(batch_size=5))
+    assert [batch.num_rows for batch in batches] == [5, 5, 5, 5, 3]
+    assert pa.Table.from_batches(batches)["id"].to_pylist() == list(range(23))
+    with pytest.raises(ValueError, match="Permutation was empty"):
+        list(reader.with_take(0).iter(batch_size=5))
+
+
+def test_identity_iter_resolves_payload_after_shared_checkout(tmp_path):
+    db = connect(tmp_path)
+    writer = db.create_table("train", pa.table({"id": range(40)}))
+    source = db.open_table("train")
+    source.checkout(writer.version)
+    batches = Permutation.identity(source).with_format("arrow").iter(batch_size=4)
+    assert next(batches)["id"].to_pylist() == [0, 1, 2, 3]
+
+    # The ID stream has started on the old version. Each payload batch still
+    # comes from the source handle's visible version, not the opening scan.
+    writer.delete("id >= 4")
+    source.checkout_latest()
+    with pytest.raises(ValueError, match="Base table returned no batches"):
+        next(batches)
+
+
 def test_identity_permutation(mem_db):
     tbl = mem_db.create_table(
         "test_table", pa.table({"id": range(10), "value": range(10)})
@@ -2082,6 +2204,22 @@ def test_take_offsets(some_permutation: Permutation):
     assert "id" in result[0]
     assert "value" in result[0]
     assert len(result) == 3
+
+
+def test_take_offsets_window_does_not_reuse_full_split_cache(
+    some_permutation: Permutation,
+):
+    offsets = [104, 102, 104, 103]
+    expected = some_permutation.take_offsets(offsets)
+
+    window = some_permutation.with_skip(100).with_take(5)
+    assert window.take_offsets([4, 2, 4, 3]) == expected
+    with pytest.raises(RuntimeError, match="Expected option to have value"):
+        window.take_offsets([5])
+    with pytest.raises(RuntimeError, match="Expected option to have value"):
+        window.take_offsets([2**64 - 1])
+
+    assert some_permutation.take_offsets(offsets) == expected
 
 
 def test_take_offsets_empty_identity_permutation(mem_db):
@@ -2649,3 +2787,39 @@ def test_permutation_builder_forwards_use_scalar_index_to_scan():
 
         permutation_builder(table).filter("id >= 2").execute()
         assert len(server.scans) == 1
+
+
+def test_with_format_polars_is_picklable(tmp_path):
+    import pickle
+
+    pl = pytest.importorskip("polars")
+
+    db = connect(tmp_path)
+    tbl = db.create_table("items", pa.table({"id": [1, 2, 3]}))
+    perm = Permutation.identity(tbl).with_format("polars")
+
+    restored = pickle.loads(pickle.dumps(perm))
+    batches = list(restored.iter(2))
+    assert len(batches) == 2
+    assert all(isinstance(batch, pl.DataFrame) for batch in batches)
+    assert [v for batch in batches for v in batch["id"].to_list()] == [1, 2, 3]
+
+    # Direct callers of the zero-argument Transforms.arrow2polars() factory
+    # also receive a picklable converter.
+    converter = pickle.loads(pickle.dumps(Transforms.arrow2polars()))
+    df = converter(pa.record_batch([pa.array([10, 20])], names=["id"]))
+    assert isinstance(df, pl.DataFrame)
+    assert df["id"].to_list() == [10, 20]
+
+
+def test_with_format_polars_missing_dependency_raises_eagerly(tmp_path, monkeypatch):
+    import sys
+
+    db = connect(tmp_path)
+    tbl = db.create_table("items", pa.table({"id": [1]}))
+    monkeypatch.setitem(sys.modules, "polars", None)
+
+    with pytest.raises(ModuleNotFoundError):
+        Transforms.arrow2polars()
+    with pytest.raises(ModuleNotFoundError):
+        Permutation.identity(tbl).with_format("polars")

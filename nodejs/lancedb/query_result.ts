@@ -136,7 +136,11 @@ export class QueryResult implements AsyncIterableIterator<RecordBatch> {
       const failure = materializeLanceError(error);
       this.failure ??=
         failure instanceof Error ? failure : new Error(String(failure));
-      await this.native.close();
+      try {
+        await this.native.close();
+      } catch {
+        // preserve primary failure
+      }
       throw this.failure;
     } finally {
       this.reading = false;

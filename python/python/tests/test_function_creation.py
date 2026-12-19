@@ -27,6 +27,54 @@ def _stored_function_version():
     return json.loads(fixture.read_text())
 
 
+class Scale:
+    def __init__(self, factor: float, offset: int = 0):
+        self.factor = factor
+        self.offset = offset
+
+    def __call__(self, value: float) -> float:
+        return self.factor * value + self.offset
+
+
+def test_fixed_initialization_round_trips_through_flight_sql():
+    flight = pytest.importorskip("pyarrow.flight")
+    stored = _stored_function_version()
+    definition = function(Scale, name=stored["name"], init={"factor": 0.5})
+
+    class FunctionServer(flight.FlightServerBase):
+        def do_get(self, context, ticket):
+            if b"CREATE FUNCTION" in ticket.ticket:
+                _, marker, body = ticket.ticket.partition(b" FROM '{")
+                assert marker
+                request, _ = json.JSONDecoder().raw_decode("{" + body.decode())
+                stored["signature"] = request["signature"]
+                result = pa.table({"definition": [json.dumps(stored)]})
+            else:
+                assert b"DESCRIBE FUNCTION" in ticket.ticket
+                result = pa.table({"description": [json.dumps(stored)]})
+                result = result.replace_schema_metadata(
+                    {b"lancedb.describe.format": b"json"}
+                )
+            return flight.RecordBatchStream(result)
+
+    with FunctionServer("grpc://127.0.0.1:0") as server:
+        db = lancedb.connect(
+            "db://analytics",
+            api_key="test-key",
+            host_override="http://127.0.0.1:1",
+            sql_host_override=f"grpc://127.0.0.1:{server.port}",
+        )
+        created = db.create_function(definition)
+        fetched = db.get_function(stored["name"], version=created.version)
+
+    assert (
+        created.signature
+        == fetched.signature
+        == definition.registration_request.signature
+    )
+    assert fetched(value=lancedb.col("x"), offset=3).initialization == {"offset": 3}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["sync", "sync_job", "async_job"])
 @pytest.mark.parametrize("exist_ok", [None, False, True])

@@ -8,6 +8,7 @@ import {
   LocalConnection,
   cleanseStorageOptions,
 } from "./connection";
+import { materializeLanceError } from "./errors";
 
 import {
   type ConnectNamespaceOptions,
@@ -119,6 +120,7 @@ export {
   DescribeNamespaceResponse,
   RenameTableOptions,
 } from "./connection";
+export { LanceReadParams, LanceWriteParams } from "./connection_params";
 
 export type {
   FunctionErrorRowsOptions,
@@ -184,6 +186,7 @@ export {
 
 export {
   Index,
+  IndexBuildProgressEvent,
   IndexOptions,
   IvfPqOptions,
   IvfRqOptions,
@@ -204,6 +207,7 @@ export {
   TableDelta,
   TableDeltaReader,
   TableDeltaTransaction,
+  VersionTransaction,
   DeltaVersion,
   FunctionColumnAutoRefreshStatus,
   FunctionColumnLastRefreshJob,
@@ -582,11 +586,16 @@ export async function connect(
     }
   }
 
-  const nativeConn = await LanceDbConnection.new(
-    uri,
-    finalOptions,
-    nativeProvider,
-  );
+  // Keep the await in a direct try/catch rather than a closure so V8 does not
+  // promote `nativeProvider` into the shared lexical context held by
+  // `NativeJsHeaderProvider`'s ThreadsafeFunction callback (which would form
+  // an uncollectable GC cycle and keep the Node event loop alive).
+  let nativeConn: LanceDbConnection;
+  try {
+    nativeConn = await LanceDbConnection.new(uri, finalOptions, nativeProvider);
+  } catch (error) {
+    throw materializeLanceError(error);
+  }
   return new LocalConnection(nativeConn);
 }
 
@@ -775,11 +784,16 @@ export async function connectNamespace(
     storageOptions: cleanseStorageOptions(options?.storageOptions),
   };
 
-  const nativeConn = await LanceDbConnection.newWithNamespace(
-    implName,
-    properties,
-    finalOptions,
-  );
+  let nativeConn: LanceDbConnection;
+  try {
+    nativeConn = await LanceDbConnection.newWithNamespace(
+      implName,
+      properties,
+      finalOptions,
+    );
+  } catch (error) {
+    throw materializeLanceError(error);
+  }
   return new LocalConnection(nativeConn);
 }
 

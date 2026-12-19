@@ -198,6 +198,17 @@ pub fn validate_pagination_request(query: &AnyQuery) -> Result<Option<ValidatedP
                 .to_string(),
         });
     }
+    if base.scan_in_order == Some(true) && matches!(query, AnyQuery::VectorQuery(_)) {
+        return Err(Error::InvalidInput {
+            message: "scan_in_order(true) cannot be combined with vector search cursor pagination"
+                .to_string(),
+        });
+    }
+    if crate::table::query::subquery_filter::predicate(base.filter.as_ref()).is_some() {
+        return Err(Error::pagination_unsupported(
+            "subquery filters are not supported with cursor pagination",
+        ));
+    }
 
     let page_token = pagination
         .page_token
@@ -212,10 +223,44 @@ pub fn validate_pagination_request(query: &AnyQuery) -> Result<Option<ValidatedP
         }));
     }
 
-    if matches!(query, AnyQuery::VectorQuery(_)) {
-        return Err(Error::pagination_unsupported(
-            "vector and hybrid search cursor pagination is not supported",
-        ));
+    if let AnyQuery::VectorQuery(vq) = query {
+        if base.full_text_search.is_some() {
+            return Err(Error::pagination_unsupported(
+                "hybrid search cursor pagination is not supported",
+            ));
+        }
+        if vq.query_vector.len() != 1 {
+            return Err(Error::pagination_unsupported(
+                "vector search cursor pagination requires a single query vector (multi-vector and batch vector queries are not supported)",
+            ));
+        }
+        let vector = &vq.query_vector[0];
+        if vector.is_empty() {
+            return Err(Error::InvalidInput {
+                message: "query vector must not be empty".to_string(),
+            });
+        }
+        if vector.null_count() > 0 {
+            return Err(Error::InvalidInput {
+                message: "query vector must not contain null values".to_string(),
+            });
+        }
+        if base
+            .order_by
+            .as_ref()
+            .is_some_and(|order_by| !order_by.is_empty())
+        {
+            return Err(Error::pagination_unsupported(
+                "order_by cannot be combined with vector search cursor pagination",
+            ));
+        }
+        vq.validate_search_effort()?;
+        vq.validate_query_parallelism()?;
+        if vq.query_parallelism.is_some() {
+            return Err(Error::pagination_unsupported(
+                "query_parallelism is not supported with cursor pagination",
+            ));
+        }
     }
     if base.has_take() {
         return Err(Error::pagination_unsupported(

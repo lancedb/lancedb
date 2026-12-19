@@ -11,7 +11,7 @@ surrogate `_rowid` built from the table's primary key instead.
 This is a stopgap until RTE supports `_rowid`, and everything it needs lives
 here so it can be removed in one pass:
 
-1. Delete this file and `tests/test_wal_hybrid.py`.
+1. Delete this file and `tests/test_wal_hybrid*.py`.
 2. Run `grep -rn WAL-PK-FUSION python/ rust/` and follow the note at each
    marker; the Rust side has its own copy in
    `rust/lancedb/src/query/wal_fusion.rs`.
@@ -37,6 +37,28 @@ T = TypeVar("T")
 _PK_MARKER = b"lance-schema:unenforced-primary-key"
 _PK_POSITION_MARKER = b"lance-schema:unenforced-primary-key:position"
 _TRUTHY = {"1", "true", "on", "yes", "y"}
+_U32_MAX = 0xFFFF_FFFF
+
+
+def _parse_pk_position(raw: Optional[bytes]) -> Optional[int]:
+    """Parse a 1-based primary-key position like Rust `str::parse::<u32>()`."""
+    if raw is None:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if text.startswith("+"):
+        text = text[1:]
+    if not (text and text.isascii() and text.isdigit()):
+        return None
+    stripped = text.lstrip("0")
+    if not stripped:
+        return 0
+    if len(stripped) > 10:
+        return None
+    pos = int(stripped)
+    return pos if pos <= _U32_MAX else None
 
 
 def _pk_columns(schema: pa.Schema) -> List[str]:
@@ -49,15 +71,16 @@ def _pk_columns(schema: pa.Schema) -> List[str]:
     keyed = []
     for index, field in enumerate(schema):
         metadata = field.metadata or {}
-        position = metadata.get(_PK_POSITION_MARKER)
-        if position is not None:
-            try:
-                position = int(position)
-            except ValueError:
-                position = None
+        position = _parse_pk_position(metadata.get(_PK_POSITION_MARKER))
         if position is None:
             legacy = metadata.get(_PK_MARKER)
-            if legacy is None or legacy.decode().lower() not in _TRUTHY:
+            if legacy is None:
+                continue
+            try:
+                legacy_text = legacy.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if legacy_text.lower() not in _TRUTHY:
                 continue
             position = 0
         keyed.append((position == 0, position, index, field.name))
@@ -87,23 +110,59 @@ def _is_wal_row_id_refusal(error: BaseException) -> bool:
     return _WAL_ROW_ID_REFUSAL in str(error)
 
 
-def _with_pk_columns(columns, pk_columns: List[str]):
-    """Add the key columns a projection is missing.
+_INTERNAL_PK_PREFIX = "__lancedb_wal_pk_"
 
-    Returns the projection to use and the columns added, which the caller drops
-    from the output again so an injected key never reaches a caller who did not
-    select it.
+
+def _allocate_pk_alias(reserved: set[str]) -> str:
+    """Return an internal column alias not present in `reserved`."""
+    index = 0
+    while True:
+        candidate = f"{_INTERNAL_PK_PREFIX}{index}"
+        if candidate not in reserved:
+            reserved.add(candidate)
+            return candidate
+        index += 1
+
+
+def _with_pk_columns(columns, pk_columns: List[str]):
+    """Add the key columns a projection needs for surrogate row-id fusion.
+
+    Returns ``(projection, injected, stamp_columns)``:
+
+    - ``projection`` is the projection to send to both search legs.
+    - ``injected`` lists the output names added by this helper so the caller
+      drops only those columns and preserves caller aliases verbatim.
+    - ``stamp_columns`` lists the projected output names holding the real
+      primary key values, in key order, for `_stamp_surrogate_row_ids`.
     """
     if not columns:
         # Every non-system column, the key among them.
-        return columns, []
+        return columns, [], list(pk_columns)
     # `PyQueryRequest.select` reports a dynamic projection as (name, sql) pairs.
     if isinstance(columns, (list, tuple)) and isinstance(columns[0], (list, tuple)):
         columns = dict(columns)
-    missing = [c for c in pk_columns if c not in columns]
     if isinstance(columns, dict):
-        return {**columns, **{c: c for c in missing}}, missing
-    return list(columns) + missing, missing
+        reserved = set(columns) | set(pk_columns) | {"_rowid"}
+        result = dict(columns)
+        injected: List[str] = []
+        stamp_columns: List[str] = []
+        for c in pk_columns:
+            if c in columns:
+                alias = _allocate_pk_alias(reserved)
+            else:
+                alias = c
+                reserved.add(alias)
+            # Lance's planner checks literal field names against the schema
+            # before parsing SQL, so raw `c` unambiguously resolves even
+            # special names (keywords, hyphens, mixed case) without colliding
+            # with a sibling column literally named `` `c` `` (unlike backtick
+            # quoting or `col(c)` after SQL serialization).
+            result[alias] = c
+            injected.append(alias)
+            stamp_columns.append(alias)
+        return result, injected, stamp_columns
+    missing = [c for c in pk_columns if c not in columns]
+    return list(columns) + missing, missing, list(pk_columns)
 
 
 def _stamp_surrogate_row_ids(
@@ -170,9 +229,13 @@ class PkFusion:
 
     def __init__(self, pk_columns: List[str]):
         self.pk_columns = pk_columns
-        # Key columns the caller did not select, added to the projection so the
-        # surrogate can be built and dropped again before returning.
+        # Key columns (or internal aliases for shadowed keys) added to the
+        # projection so the surrogate can be built and dropped again before
+        # returning.
         self.injected: List[str] = []
+        # Projected output names holding the real primary key values, in key
+        # order, hashed by `stamp`.
+        self.stamp_columns: List[str] = list(pk_columns)
 
     @classmethod
     def for_query(
@@ -200,7 +263,9 @@ class PkFusion:
     def inject(self, columns):
         """`columns` with the key columns it is missing, to project in place of
         the `_rowid` an RTE table would refuse."""
-        columns, self.injected = _with_pk_columns(columns, self.pk_columns)
+        columns, self.injected, self.stamp_columns = _with_pk_columns(
+            columns, self.pk_columns
+        )
         return columns
 
     def stamp(
@@ -210,7 +275,7 @@ class PkFusion:
         # Vector first: `merge_results` concatenates in that order and keeps
         # the first occurrence, so first-seen ids preserve its tie break.
         vector_results, fts_results = _stamp_surrogate_row_ids(
-            [vector_results, fts_results], self.pk_columns
+            [vector_results, fts_results], self.stamp_columns
         )
         return vector_results, fts_results
 
@@ -238,14 +303,16 @@ def _check_refusal(error: Exception, *, fused: bool, caller_requested_row_id: bo
 
 
 def with_pk_fallback(
-    run: Callable[[], T],
+    run: Callable[[bool], T],
     table,
     *,
     fused: Callable[[], bool],
     caller_requested_row_id: bool,
 ) -> T:
-    """Run a hybrid query, retrying on the primary key if the table refuses
-    `_rowid`.
+    """Run a hybrid query, forcing primary-key fusion on a retry.
+
+    `run(False)` uses the usual routing, including any learned hint.
+    `run(True)` uses the primary key even if the table did not store the hint.
 
     `_rowid` is asked for first rather than paying a round trip up front to
     find out: only an RTE table refuses, and the refusal has to be handled
@@ -254,18 +321,19 @@ def with_pk_fallback(
     planned. `fused` reports whether the attempt already used the key.
     """
     try:
-        return run()
+        return run(False)
     except Exception as e:
         _check_refusal(
             e, fused=fused(), caller_requested_row_id=caller_requested_row_id
         )
-        # Learned, so this retry and later queries go straight to the key.
+        # Remember it for later queries when supported. The current retry must
+        # use the key even when the table does not remember the refusal.
         table._note_hybrid_pk_fusion()
-        return run()
+        return run(True)
 
 
 async def with_pk_fallback_async(
-    run: Callable[[], Awaitable[T]],
+    run: Callable[[bool], Awaitable[T]],
     table,
     *,
     fused: Callable[[], bool],
@@ -273,10 +341,10 @@ async def with_pk_fallback_async(
 ) -> T:
     """The async form of `with_pk_fallback`."""
     try:
-        return await run()
+        return await run(False)
     except Exception as e:
         _check_refusal(
             e, fused=fused(), caller_requested_row_id=caller_requested_row_id
         )
         table._note_hybrid_pk_fusion()
-        return await run()
+        return await run(True)

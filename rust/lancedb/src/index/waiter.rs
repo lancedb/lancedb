@@ -5,11 +5,49 @@ use crate::Error;
 use crate::error::Result;
 use crate::table::BaseTable;
 use log::debug;
-use std::time::{Duration, Instant};
-use tokio::time::sleep;
+use std::time::Duration;
+use tokio::time::{Instant, sleep};
 
 const DEFAULT_SLEEP_MS: u64 = 1000;
 pub(crate) const MAX_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
+
+fn validate_wait_timeout(timeout: Duration) -> Result<()> {
+    if timeout > MAX_WAIT {
+        return Err(Error::InvalidInput {
+            message: format!("timeout must be less than {:?}", MAX_WAIT),
+        });
+    }
+    Ok(())
+}
+
+async fn sleep_until_next_poll(start: Instant, timeout: Duration) -> bool {
+    let Some(remaining_timeout) = timeout.checked_sub(start.elapsed()) else {
+        return false;
+    };
+    if remaining_timeout.is_zero() {
+        return false;
+    }
+    sleep(Duration::from_millis(DEFAULT_SLEEP_MS).min(remaining_timeout)).await;
+    true
+}
+
+async fn log_timeout_diagnostics(
+    table: &dyn BaseTable,
+    index_names: &[&str],
+    timeout: Duration,
+) -> Result<()> {
+    for &r in index_names {
+        let stats = table.index_stats(r).await?;
+        match stats {
+            Some(s) => debug!(
+                "index '{}' not fully indexed after {:?}. stats: {:?}",
+                r, timeout, s
+            ),
+            None => debug!("index '{}' not found after {:?}", r, timeout),
+        }
+    }
+    Ok(())
+}
 
 /// Poll the table using list_indices() and index_stats() until all of the indices have 0 un-indexed rows.
 /// Will return Error::Timeout if the columns are not fully indexed within the timeout.
@@ -18,10 +56,9 @@ pub async fn wait_for_index(
     index_names: &[&str],
     timeout: Duration,
 ) -> Result<()> {
-    if timeout > MAX_WAIT {
-        return Err(Error::InvalidInput {
-            message: format!("timeout must be less than {:?}", MAX_WAIT),
-        });
+    validate_wait_timeout(timeout)?;
+    if index_names.is_empty() {
+        return Ok(());
     }
     let start = Instant::now();
     let mut remaining = index_names.to_vec();
@@ -65,20 +102,12 @@ pub async fn wait_for_index(
         if remaining.is_empty() {
             return Ok(());
         }
-        sleep(Duration::from_millis(DEFAULT_SLEEP_MS)).await;
-    }
-
-    // debug log index diagnostics
-    for &r in &remaining {
-        let stats = table.index_stats(r.as_ref()).await?;
-        match stats {
-            Some(s) => debug!(
-                "index '{}' not fully indexed after {:?}. stats: {:?}",
-                r, timeout, s
-            ),
-            None => debug!("index '{}' not found after {:?}", r, timeout),
+        if !sleep_until_next_poll(start, timeout).await {
+            break;
         }
     }
+
+    log_timeout_diagnostics(table, &remaining, timeout).await?;
 
     Err(Error::Timeout {
         message: format!(
@@ -100,11 +129,7 @@ pub(crate) async fn wait_for_any_index(
     candidate_names: &[&str],
     timeout: Duration,
 ) -> Result<()> {
-    if timeout > MAX_WAIT {
-        return Err(Error::InvalidInput {
-            message: format!("timeout must be less than {:?}", MAX_WAIT),
-        });
-    }
+    validate_wait_timeout(timeout)?;
     if candidate_names.is_empty() {
         return Ok(());
     }
@@ -140,19 +165,12 @@ pub(crate) async fn wait_for_any_index(
             }
         }
 
-        sleep(Duration::from_millis(DEFAULT_SLEEP_MS)).await;
-    }
-
-    for &r in candidate_names {
-        let stats = table.index_stats(r).await?;
-        match stats {
-            Some(s) => debug!(
-                "index '{}' not fully indexed after {:?}. stats: {:?}",
-                r, timeout, s
-            ),
-            None => debug!("index '{}' not found after {:?}", r, timeout),
+        if !sleep_until_next_poll(start, timeout).await {
+            break;
         }
     }
+
+    log_timeout_diagnostics(table, candidate_names, timeout).await?;
 
     Err(Error::Timeout {
         message: format!(
@@ -160,4 +178,411 @@ pub(crate) async fn wait_for_any_index(
             candidate_names, timeout
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::{IndexBuilder, IndexConfig, IndexStatistics, IndexType};
+    use crate::job::Job;
+    use crate::query::QueryExecutionOptions;
+    use crate::table::merge::MergeInsertBuilder;
+    use crate::table::optimize::{OptimizeAction, OptimizeStats};
+    use crate::table::schema_evolution::{AddColumnsResult, AlterColumnsResult, DropColumnsResult};
+    use crate::table::{
+        AddDataBuilder, AddResult, AnyQuery, BranchContents, ColumnAlteration,
+        DatasetRecordBatchStream, DeleteResult, Filter, MergeResult, NewColumnTransform, Predicate,
+        TableDefinition, TableStatistics, Tags, UpdateBuilder, UpdateResult, Version,
+    };
+    use arrow_schema::{DataType, Field, Schema, SchemaRef};
+    use datafusion_physical_plan::ExecutionPlan;
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug)]
+    struct MockWaiterTable {
+        indices: Vec<IndexConfig>,
+        unindexed_counts: Mutex<VecDeque<Option<usize>>>,
+        list_calls: AtomicUsize,
+        stats_calls: AtomicUsize,
+    }
+
+    impl MockWaiterTable {
+        fn with_unindexed_counts(counts: Vec<Option<usize>>) -> Self {
+            let indices = vec![IndexConfig {
+                name: "idx".to_string(),
+                index_type: IndexType::BTree,
+                columns: vec!["id".to_string()],
+                index_uuid: None,
+                type_url: None,
+                created_at: None,
+                num_indexed_rows: None,
+                num_unindexed_rows: None,
+                size_bytes: None,
+                num_segments: None,
+                index_version: None,
+                index_details: None,
+            }];
+            Self {
+                indices,
+                unindexed_counts: Mutex::new(counts.into()),
+                list_calls: AtomicUsize::new(0),
+                stats_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn list_call_count(&self) -> usize {
+            self.list_calls.load(Ordering::SeqCst)
+        }
+
+        fn stats_call_count(&self) -> usize {
+            self.stats_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl std::fmt::Display for MockWaiterTable {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "MockWaiterTable")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BaseTable for MockWaiterTable {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn name(&self) -> &str {
+            "mock_waiter"
+        }
+
+        fn namespace(&self) -> &[String] {
+            &[]
+        }
+
+        fn id(&self) -> &str {
+            "mock_waiter"
+        }
+
+        async fn schema(&self) -> Result<SchemaRef> {
+            unreachable!("schema not used in waiter tests")
+        }
+
+        async fn query_snapshot(&self) -> Result<Arc<dyn BaseTable>> {
+            unreachable!("query_snapshot not used in waiter tests")
+        }
+
+        async fn count_rows(&self, _filter: Option<Filter>) -> Result<usize> {
+            unreachable!("count_rows not used in waiter tests")
+        }
+
+        async fn create_plan(
+            &self,
+            _query: &AnyQuery,
+            _options: QueryExecutionOptions,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            unreachable!("create_plan not used in waiter tests")
+        }
+
+        async fn query(
+            &self,
+            _query: &AnyQuery,
+            _options: QueryExecutionOptions,
+        ) -> Result<DatasetRecordBatchStream> {
+            unreachable!("query not used in waiter tests")
+        }
+
+        async fn analyze_plan(
+            &self,
+            _query: &AnyQuery,
+            _options: QueryExecutionOptions,
+        ) -> Result<String> {
+            unreachable!("analyze_plan not used in waiter tests")
+        }
+
+        async fn add(&self, _add: AddDataBuilder) -> Result<AddResult> {
+            unreachable!("add not used in waiter tests")
+        }
+
+        async fn delete(&self, _predicate: Predicate<'_>) -> Result<DeleteResult> {
+            unreachable!("delete not used in waiter tests")
+        }
+
+        async fn update(&self, _update: UpdateBuilder) -> Result<UpdateResult> {
+            unreachable!("update not used in waiter tests")
+        }
+
+        async fn create_index(&self, _index: IndexBuilder) -> Result<()> {
+            unreachable!("create_index not used in waiter tests")
+        }
+
+        async fn create_index_async(&self, _index: IndexBuilder) -> Result<Job> {
+            unreachable!("create_index_async not used in waiter tests")
+        }
+
+        async fn list_indices(&self) -> Result<Vec<IndexConfig>> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.indices.clone())
+        }
+
+        async fn drop_index(&self, _name: &str) -> Result<()> {
+            unreachable!("drop_index not used in waiter tests")
+        }
+
+        async fn prewarm_index(&self, _name: &str) -> Result<()> {
+            unreachable!("prewarm_index not used in waiter tests")
+        }
+
+        async fn prewarm_data(&self, _columns: Option<Vec<String>>) -> Result<()> {
+            unreachable!("prewarm_data not used in waiter tests")
+        }
+
+        async fn index_stats(&self, _index_name: &str) -> Result<Option<IndexStatistics>> {
+            self.stats_calls.fetch_add(1, Ordering::SeqCst);
+            let mut counts = self.unindexed_counts.lock().unwrap();
+            let count = if counts.len() > 1 {
+                counts.pop_front().flatten()
+            } else {
+                counts.front().copied().flatten()
+            };
+            Ok(count.map(|num_unindexed_rows| IndexStatistics {
+                num_indexed_rows: 10,
+                num_unindexed_rows,
+                index_type: IndexType::BTree,
+                distance_type: None,
+                num_indices: None,
+            }))
+        }
+
+        async fn merge_insert(
+            &self,
+            _params: MergeInsertBuilder,
+            _new_data: Box<dyn crate::data::scannable::Scannable>,
+        ) -> Result<MergeResult> {
+            unreachable!("merge_insert not used in waiter tests")
+        }
+
+        async fn tags(&self) -> Result<Box<dyn Tags + '_>> {
+            unreachable!("tags not used in waiter tests")
+        }
+
+        async fn optimize(&self, _action: OptimizeAction) -> Result<OptimizeStats> {
+            unreachable!("optimize not used in waiter tests")
+        }
+
+        async fn add_columns(
+            &self,
+            _transforms: NewColumnTransform,
+            _read_columns: Option<Vec<String>>,
+        ) -> Result<AddColumnsResult> {
+            unreachable!("add_columns not used in waiter tests")
+        }
+
+        async fn alter_columns(
+            &self,
+            _alterations: &[ColumnAlteration],
+        ) -> Result<AlterColumnsResult> {
+            unreachable!("alter_columns not used in waiter tests")
+        }
+
+        async fn drop_columns(&self, _columns: &[&str]) -> Result<DropColumnsResult> {
+            unreachable!("drop_columns not used in waiter tests")
+        }
+
+        async fn version(&self) -> Result<u64> {
+            unreachable!("version not used in waiter tests")
+        }
+
+        async fn checkout(&self, _version: u64) -> Result<()> {
+            unreachable!("checkout not used in waiter tests")
+        }
+
+        async fn checkout_tag(&self, _tag: &str) -> Result<()> {
+            unreachable!("checkout_tag not used in waiter tests")
+        }
+
+        async fn checkout_latest(&self) -> Result<()> {
+            unreachable!("checkout_latest not used in waiter tests")
+        }
+
+        async fn restore(&self) -> Result<()> {
+            unreachable!("restore not used in waiter tests")
+        }
+
+        async fn list_versions(&self) -> Result<Vec<Version>> {
+            unreachable!("list_versions not used in waiter tests")
+        }
+
+        async fn create_branch(
+            &self,
+            _name: &str,
+            _from: lance::dataset::refs::Ref,
+        ) -> Result<Arc<dyn BaseTable>> {
+            unreachable!("create_branch not used in waiter tests")
+        }
+
+        async fn checkout_branch(&self, _name: &str) -> Result<Arc<dyn BaseTable>> {
+            unreachable!("checkout_branch not used in waiter tests")
+        }
+
+        async fn list_branches(&self) -> Result<HashMap<String, BranchContents>> {
+            unreachable!("list_branches not used in waiter tests")
+        }
+
+        async fn delete_branch(&self, _name: &str) -> Result<()> {
+            unreachable!("delete_branch not used in waiter tests")
+        }
+
+        fn current_branch(&self) -> Option<String> {
+            None
+        }
+
+        async fn table_definition(&self) -> Result<TableDefinition> {
+            unreachable!("table_definition not used in waiter tests")
+        }
+
+        async fn uri(&self) -> Result<String> {
+            unreachable!("uri not used in waiter tests")
+        }
+
+        async fn storage_options(&self) -> Option<HashMap<String, String>> {
+            None
+        }
+
+        async fn initial_storage_options(&self) -> Option<HashMap<String, String>> {
+            None
+        }
+
+        async fn latest_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
+            Ok(None)
+        }
+
+        async fn wait_for_index(&self, index_names: &[&str], timeout: Duration) -> Result<()> {
+            wait_for_index(self, index_names, timeout).await
+        }
+
+        async fn stats(&self) -> Result<TableStatistics> {
+            unreachable!("stats not used in waiter tests")
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_index_empty_names_returns_ok_without_polling() {
+        let table = MockWaiterTable::with_unindexed_counts(vec![Some(5)]);
+
+        wait_for_index(&table, &[], Duration::ZERO).await.unwrap();
+        wait_for_index(&table, &[], Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(table.list_call_count(), 0);
+        assert_eq!(table.stats_call_count(), 0);
+
+        let err = wait_for_index(&table, &[], MAX_WAIT + Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert_eq!(table.list_call_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_index_zero_timeout_with_names_returns_timeout() {
+        let table = MockWaiterTable::with_unindexed_counts(vec![Some(5)]);
+        let started = Instant::now();
+
+        let err = wait_for_index(&table, &["idx"], Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Timeout { .. }));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(table.list_call_count(), 0);
+        assert_eq!(table.stats_call_count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_index_caps_short_and_multipoll_sleeps_to_timeout() {
+        let short_table = MockWaiterTable::with_unindexed_counts(vec![Some(5)]);
+        let started = Instant::now();
+        let err = wait_for_index(&short_table, &["idx"], Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Timeout { .. }));
+        assert_eq!(started.elapsed(), Duration::from_millis(50));
+        assert_eq!(short_table.list_call_count(), 1);
+
+        let multi_table = MockWaiterTable::with_unindexed_counts(vec![Some(5)]);
+        let started = Instant::now();
+        let err = wait_for_index(&multi_table, &["idx"], Duration::from_millis(1500))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Timeout { .. }));
+        assert_eq!(started.elapsed(), Duration::from_millis(1500));
+        assert_eq!(multi_table.list_call_count(), 2);
+
+        let ready_short_table = MockWaiterTable::with_unindexed_counts(vec![Some(0)]);
+        let started = Instant::now();
+        wait_for_index(&ready_short_table, &["idx"], Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(ready_short_table.list_call_count(), 1);
+
+        let ready_table = MockWaiterTable::with_unindexed_counts(vec![Some(5), Some(0)]);
+        let started = Instant::now();
+        wait_for_index(&ready_table, &["idx"], Duration::from_millis(1500))
+            .await
+            .unwrap();
+        assert_eq!(started.elapsed(), Duration::from_millis(DEFAULT_SLEEP_MS));
+        assert_eq!(ready_table.list_call_count(), 2);
+    }
+
+    #[cfg(feature = "remote")]
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_any_index_caps_short_and_multipoll_sleeps_to_timeout() {
+        let short_table = MockWaiterTable::with_unindexed_counts(vec![Some(5)]);
+        let started = Instant::now();
+        let err = wait_for_any_index(&short_table, &["idx"], Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Timeout { .. }));
+        assert_eq!(started.elapsed(), Duration::from_millis(50));
+        assert_eq!(short_table.list_call_count(), 1);
+
+        let multi_table = MockWaiterTable::with_unindexed_counts(vec![Some(5)]);
+        let started = Instant::now();
+        let err = wait_for_any_index(&multi_table, &["idx"], Duration::from_millis(1500))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Timeout { .. }));
+        assert_eq!(started.elapsed(), Duration::from_millis(1500));
+        assert_eq!(multi_table.list_call_count(), 2);
+
+        let ready_short_table = MockWaiterTable::with_unindexed_counts(vec![Some(0)]);
+        let started = Instant::now();
+        wait_for_any_index(&ready_short_table, &["idx"], Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(ready_short_table.list_call_count(), 1);
+
+        let ready_table = MockWaiterTable::with_unindexed_counts(vec![Some(5), Some(0)]);
+        let started = Instant::now();
+        wait_for_any_index(&ready_table, &["idx"], Duration::from_millis(1500))
+            .await
+            .unwrap();
+        assert_eq!(started.elapsed(), Duration::from_millis(DEFAULT_SLEEP_MS));
+        assert_eq!(ready_table.list_call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn embedded_table_wait_for_index_empty_zero_timeout_succeeds() {
+        let conn = crate::connect("memory://").execute().await.unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let table = conn
+            .create_empty_table("empty_wait_test", schema)
+            .execute()
+            .await
+            .unwrap();
+        table.wait_for_index(&[], Duration::ZERO).await.unwrap();
+    }
 }
