@@ -5927,6 +5927,53 @@ describe("when dealing with tags", () => {
     await tagsManager.create("nullable", null);
     expect(await tagsManager.getVersion("nullable")).toBe(1);
   });
+
+  it("handles concurrent tag operations on distinct tags", async () => {
+    const conn = await connect(tmpDir.name, {
+      readConsistencyInterval: 0,
+    });
+    const table = await conn.createTable("my_table", [{ id: 1 }]);
+    await table.add([{ id: 2 }]);
+    await table.add([{ id: 3 }]);
+    const tagsManager = await table.tags();
+    await tagsManager.create("base", 1);
+
+    // Run mutating calls (explicit and omitted version) concurrently with
+    // readers on the same native Tags handle.
+    const [, , duringCreate, baseVersion] = await Promise.all([
+      tagsManager.create("v1", 2),
+      tagsManager.create("current"),
+      tagsManager.list(),
+      tagsManager.getVersion("base"),
+    ]);
+    expect(baseVersion).toBe(1);
+    expect(duringCreate["base"].version).toBe(1);
+    if (duringCreate["v1"] !== undefined) {
+      expect(duringCreate["v1"].version).toBe(2);
+    }
+    if (duringCreate["current"] !== undefined) {
+      expect(duringCreate["current"].version).toBe(3);
+    }
+
+    const afterCreate = await tagsManager.list();
+    expect(afterCreate["base"].version).toBe(1);
+    expect(afterCreate["v1"].version).toBe(2);
+    expect(afterCreate["current"].version).toBe(3);
+
+    // Avoid racing list() against delete(), which can hit a separate
+    // enumerate-then-read NotFound error in Lance.
+    const [, , stillBase] = await Promise.all([
+      tagsManager.update("v1", 3),
+      tagsManager.delete("current"),
+      tagsManager.getVersion("base"),
+    ]);
+    expect(stillBase).toBe(1);
+
+    const afterMutate = await tagsManager.list();
+    expect(Object.keys(afterMutate).sort()).toEqual(["base", "v1"]);
+    expect(afterMutate["base"].version).toBe(1);
+    expect(afterMutate["v1"].version).toBe(3);
+  });
 });
 
 describe("query option validation", () => {
