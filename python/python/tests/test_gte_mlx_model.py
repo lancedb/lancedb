@@ -234,6 +234,15 @@ def test_bert_modules_call_super_init(
     assert isinstance(bert.embeddings, gte_mlx_module.nn.Module)
 
 
+def test_pool_ignores_nonfinite_padding(gte_mlx_module):
+    hidden = np.array(
+        [[[1.0, 2.0], [np.nan, np.inf]], [[np.nan, np.nan], [np.nan, np.nan]]]
+    )
+    mask = np.array([[1.0, 0.0], [0.0, 0.0]])
+    pooled = gte_mlx_module.average_pool(hidden, mask)
+    np.testing.assert_array_equal(pooled, [[1.0, 2.0], [0.0, 0.0]])
+
+
 def test_average_pool_clamps_zero_attention_mask(gte_mlx_module: Any):
     mx = gte_mlx_module.mx
     hidden = np.array(
