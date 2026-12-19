@@ -478,15 +478,23 @@ Returns once the passes are *dispatched*, not once they finish — watch
 abstract countRows(filter?): Promise<number>
 ```
 
-Count the total number of rows in the dataset.
+Count the rows in the dataset.
 
 #### Parameters
 
-* **filter?**: `string`
+* **filter?**: `string` \| [`Expr`](Expr.md)
+    An optional SQL filter or an expression built with `col`.
+    Only rows that satisfy it are counted.
 
 #### Returns
 
 `Promise`&lt;`number`&gt;
+
+#### Example
+
+```ts
+await table.countRows(col("firstName").eq("Alice"));
+```
 
 ***
 
@@ -631,7 +639,8 @@ Delete the rows that satisfy the predicate.
 
 #### Parameters
 
-* **predicate**: `string`
+* **predicate**: `string` \| [`Expr`](Expr.md)
+    An SQL filter or an expression built with `col`.
 
 #### Returns
 
@@ -639,6 +648,12 @@ Delete the rows that satisfy the predicate.
 
 A promise that resolves to an object
 containing the new version number of the table
+
+#### Example
+
+```ts
+await table.delete(col("firstName").eq("Alice"));
+```
 
 ***
 
