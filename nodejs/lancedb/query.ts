@@ -167,6 +167,7 @@ async function readBlobBytes(
   sources: BlobSource[],
   snapshot: NativeTable,
   dropRowId: boolean,
+  bound: <T>(run: () => Promise<T>) => Promise<T> = (run) => run(),
 ): Promise<ArrowTable> {
   const rowIdColumn = table.getChild("_rowid");
   if (table.numRows > 0 && rowIdColumn === null) {
@@ -192,7 +193,9 @@ async function readBlobBytes(
       continue;
     }
     const values =
-      rowIds.length === 0 ? [] : await snapshot.fetchBlobs(source, rowIds);
+      rowIds.length === 0
+        ? []
+        : await bound(() => snapshot.fetchBlobs(source, rowIds));
     replacements.set(
       field,
       values.map((value) => value ?? null),
@@ -1154,11 +1157,26 @@ export class QueryBase<
       return this.collect(options, false);
     }
     const keepRowId = context.withRowId || selectsRowId(context.projection);
+    const timeoutMs = options?.timeoutMs;
+    const deadlineMs = parseQueryDeadline(timeoutMs);
+    const bounded = <T>(run: () => Promise<T>): Promise<T> => {
+      if (deadlineMs === undefined) {
+        return run();
+      }
+      remainingQueryTimeoutMs(deadlineMs, timeoutMs);
+      return awaitWithDeadline(run(), deadlineMs, timeoutMs!);
+    };
+    const remainingOptions = (): Partial<QueryExecutionOptions> | undefined => {
+      const remainingMs = remainingQueryTimeoutMs(deadlineMs, timeoutMs);
+      return remainingMs === undefined
+        ? options
+        : { ...options, timeoutMs: remainingMs };
+    };
     if (!context.table.isNative()) {
       // Request row IDs in the same query so newly added Blob columns can be
       // fetched without rerunning the query against a different snapshot.
       const addRowId = !keepRowId;
-      const table = await this.collect(options, addRowId);
+      const table = await this.collect(remainingOptions(), addRowId);
       const sources = projectedBlobSources(table.schema, context.projection);
       if (sources.length === 0) {
         return addRowId
@@ -1176,31 +1194,18 @@ export class QueryBase<
           'blobMode "bytes" requires a trustworthy query snapshot: missing, invalid, or inconsistent x-lancedb-query-version or x-lancedb-query-snapshot. Upgrade every serving node, or use blobMode "descriptions".',
         );
       }
-      const snapshot = await context.table.querySnapshotWithIdentity(
-        version,
-        identity,
+      const snapshot = await bounded(() =>
+        context.table.querySnapshotWithIdentity(version, identity),
       );
-      return readBlobBytes(table, sources, snapshot, addRowId);
+      return readBlobBytes(table, sources, snapshot, addRowId, bounded);
     }
-    const timeoutMs = options?.timeoutMs;
-    const deadlineMs = parseQueryDeadline(timeoutMs);
-    const bounded = <T>(promise: Promise<T>): Promise<T> =>
-      deadlineMs !== undefined
-        ? awaitWithDeadline(promise, deadlineMs, timeoutMs!)
-        : promise;
-    const remainingOptions = (): Partial<QueryExecutionOptions> | undefined => {
-      const remainingMs = remainingQueryTimeoutMs(deadlineMs, timeoutMs);
-      return remainingMs === undefined
-        ? options
-        : { ...options, timeoutMs: remainingMs };
-    };
     for (let attempt = 1; ; attempt++) {
       // The snapshot pins the bytes. The query runs on the live table, so an
       // unchanged version afterwards proves it read the snapshot's version.
-      const snapshot = await bounded(context.table.querySnapshot());
-      const version = await bounded(snapshot.version());
+      const snapshot = await bounded(() => context.table.querySnapshot());
+      const version = await bounded(() => snapshot.version());
       const sources = blobSources(
-        await bounded(snapshot.blobColumns()),
+        await bounded(() => snapshot.blobColumns()),
         context.projection,
       );
       if (sources.length === 0) {
@@ -1208,8 +1213,8 @@ export class QueryBase<
       }
       const addRowId = !keepRowId;
       const table = await this.collect(remainingOptions(), addRowId);
-      if ((await context.table.version()) === version) {
-        return readBlobBytes(table, sources, snapshot, addRowId);
+      if ((await bounded(() => context.table.version())) === version) {
+        return readBlobBytes(table, sources, snapshot, addRowId, bounded);
       }
       if (attempt === BLOB_BYTES_ATTEMPTS) {
         throw new Error(
