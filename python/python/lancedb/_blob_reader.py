@@ -73,7 +73,9 @@ class BlobReader(io.RawIOBase):
                     unit, span = (response.headers.get("Content-Range") or "").split()
                     bounds, total = span.split("/")
                     start, end = bounds.split("-")
-                    if unit != "bytes" or tuple(map(int, (start, end, total))) != (
+                    if unit.lower() != "bytes" or tuple(
+                        map(int, (start, end, total))
+                    ) != (
                         offset,
                         offset + length - 1,
                         size,
