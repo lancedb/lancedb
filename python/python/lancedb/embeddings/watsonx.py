@@ -173,6 +173,11 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
                     f"Invalid watsonx response at embedding index {i}. "
                     "Expected a non-empty list of finite numbers."
                 )
+            if len(embedding) != len(embeddings[0]):
+                raise ValueError(
+                    f"Invalid watsonx embedding width at index {i}: "
+                    f"expected {len(embeddings[0])}, got {len(embedding)}"
+                )
         return embeddings
 
     @cached_property
