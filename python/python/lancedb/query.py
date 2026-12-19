@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import inspect
 import json
 import math
@@ -301,16 +302,47 @@ def _check_map_keys(raw: Any, parsed: Any) -> None:
                     )
                     _check_map_keys(value, getattr(parsed, name))
                     break
-    elif isinstance(raw, dict) and isinstance(parsed, dict):
+    elif isinstance(raw, dict) and dataclasses.is_dataclass(parsed):
+        _check_map_keys(
+            raw, {f.name: getattr(parsed, f.name) for f in dataclasses.fields(parsed)}
+        )
+    elif isinstance(raw, dict) and isinstance(parsed, Mapping):
         if len(parsed) < len(raw) and any(isinstance(k, tuple) for k in raw):
             raise ValueError(
                 "Cannot convert Arrow map with a duplicate map key to a dict"
             )
-        for value, item in zip(raw.values(), parsed.values()):
-            _check_map_keys(value, item)
-    elif isinstance(raw, list) and isinstance(parsed, (tuple, list)):
+        # TypedDict can project and reorder struct fields. Only pair by
+        # position for maps whose keys changed type during validation.
+        if parsed.keys() <= raw.keys():
+            for key, item in parsed.items():
+                _check_map_keys(raw[key], item)
+        elif len(raw) == len(parsed) and not all(isinstance(k, str) for k in raw):
+            for value, item in zip(raw.values(), parsed.values()):
+                _check_map_keys(value, item)
+        else:
+            for key in raw.keys() & parsed.keys():
+                _check_map_keys(raw[key], parsed[key])
+            for key in raw.keys() - parsed.keys():
+                _reject_unchecked_map(raw[key])
+    elif isinstance(raw, list) and isinstance(parsed, AbcSequence):
+        if len(raw) != len(parsed):
+            _reject_unchecked_map(raw)
         for value, item in zip(raw, parsed):
             _check_map_keys(value, item)
+    else:
+        _reject_unchecked_map(raw)
+
+
+def _reject_unchecked_map(value: Any) -> None:
+    """Do not silently accept a lossy conversion through an unknown container."""
+    if isinstance(value, dict):
+        if any(isinstance(key, tuple) for key in value):
+            raise ValueError("Cannot check for a duplicate map key after validation")
+        for item in value.values():
+            _reject_unchecked_map(item)
+    elif isinstance(value, list):
+        for item in value:
+            _reject_unchecked_map(item)
 
 
 def _table_to_models(model: type[T], table: pa.Table) -> List[T]:

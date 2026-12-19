@@ -3594,3 +3594,72 @@ def test_shared_map_alias_preserves_order(mem_db):
     row = mem_db.create_table("shared", data).search().to_pydantic(Row)[0]
     assert row.ordered == {(2, 1): "a"}
     assert row.unordered == {frozenset({1, 2}): "a"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["projected", "reordered", "dataclass", "deque"])
+@pytest.mark.parametrize("collision", [True, False])
+async def test_nested_map_readers(mem_db, mem_db_async, shape, collision):
+    from collections import deque
+    from dataclasses import dataclass
+    from typing_extensions import TypedDict
+
+    values = [([1, 2], "a"), ([2, 1] if collision else [3], "b")]
+    map_type = pa.map_(pa.list_(pa.int64()), pa.string())
+    if shape == "deque":
+
+        class Row(LanceModel):
+            child: deque[dict[frozenset[int], str]]
+
+        column = pa.array([[values]], type=pa.list_(map_type))
+    else:
+        if shape == "dataclass":
+
+            @dataclass
+            class Child:
+                values: dict[frozenset[int], str]
+        elif shape == "projected":
+
+            class Child(TypedDict):
+                values: dict[frozenset[int], str]
+        else:
+
+            class Child(TypedDict):
+                values: dict[frozenset[int], str]
+                counter: int
+
+        class Row(LanceModel):
+            child: Child
+
+        column = pa.array(
+            [{"counter": 1, "values": values}],
+            type=pa.struct([("counter", pa.int64()), ("values", map_type)]),
+        )
+    data = pa.table({"child": column})
+    table = mem_db.create_table("nested_maps", data)
+    async_table = await mem_db_async.create_table("nested_maps", data)
+    if collision:
+        with pytest.raises(ValueError, match="duplicate map key"):
+            table.search().to_pydantic(Row)
+        with pytest.raises(ValueError, match="duplicate map key"):
+            await async_table.query().to_pydantic(Row)
+    else:
+        expected = {frozenset({1, 2}): "a", frozenset({3}): "b"}
+        child = [expected] if shape == "deque" else {"counter": 1, "values": expected}
+        assert table.search().to_pydantic(Row) == [Row(child=child)]
+        assert await async_table.query().to_pydantic(Row) == [Row(child=child)]
+
+
+def test_unverifiable_map_container(mem_db):
+    from typing import Iterable
+
+    class Row(LanceModel):
+        children: Iterable[dict[frozenset[int], str]]
+
+    column = pa.array(
+        [[[([1, 2], "a"), ([2, 1], "b")]]],
+        type=pa.list_(pa.map_(pa.list_(pa.int64()), pa.string())),
+    )
+    table = mem_db.create_table("lazy_maps", pa.table({"children": column}))
+    with pytest.raises(ValueError, match="duplicate map key"):
+        table.search().to_pydantic(Row)
