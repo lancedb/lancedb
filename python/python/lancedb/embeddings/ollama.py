@@ -99,7 +99,14 @@ class OllamaEmbeddings(TextEmbeddingFunction):
                 cached[1] if cached is not None and cached[0] == config else None
             )
             for idx, embedding in zip(valid_indices, computed):
-                if not isinstance(embedding, list) or not embedding:
+                if (
+                    not isinstance(embedding, list)
+                    or not embedding
+                    or any(
+                        type(value) not in (int, float) or not -np.inf < value < np.inf
+                        for value in embedding
+                    )
+                ):
                     raise ValueError(
                         f"Ollama returned an empty or invalid embedding at index {idx}"
                     )
