@@ -204,3 +204,30 @@ def test_watsonx_direct_generation_accepts_single_text(texts):
     mock_client.embed_documents.side_effect = lambda texts: [[0.5, 1.0] for _ in texts]
     assert func.generate_embeddings(texts) == [[0.5, 1.0]]
     mock_client.embed_documents.assert_called_once_with(texts=["hello"])
+
+
+def test_watsonx_model_switch():
+    _, foundation, _, fake_import = _mock_watsonx_sdk()
+    first = "ibm/slate-30m-english-rtrvr-v2"
+    second = "intfloat/multilingual-e5-large"
+    provider = WatsonxEmbeddings(name=first, api_key="test", project_id="project")
+    with patch(
+        "lancedb.embeddings.watsonx.attempt_import_or_raise", side_effect=fake_import
+    ):
+        assert provider.ndims() == 384
+        original = provider._watsonx_client
+        copied = provider.model_copy(update={"name": second})
+        assert copied.ndims() == 1024
+        _ = copied._watsonx_client
+        assert provider._watsonx_client is original
+        assert [c.kwargs["model_id"] for c in foundation.Embeddings.call_args_list] == [
+            first,
+            second,
+        ]
+
+
+def test_watsonx_copy_preserves_model_id_in_metadata():
+    original = WatsonxEmbeddings.create(name="ibm/slate-30m-english-rtrvr-v2")
+    copied = original.model_copy(update={"name": "intfloat/multilingual-e5-large"})
+    assert copied.safe_model_dump() == {"name": copied.name}
+    assert original.safe_model_dump() == {"name": original.name}
