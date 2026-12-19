@@ -2050,7 +2050,9 @@ async function embedMissingRows<T>(
       }
     }
   } else {
-    inputs = source.toArray() as T[];
+    // Iterate over logical Arrow values. toArray() can expose raw storage
+    // (e.g. Float16 bits) and lose nulls for numeric columns.
+    inputs = Array.from(source);
   }
 
   const vectors = await embedding.computeSourceEmbeddings(inputs);
