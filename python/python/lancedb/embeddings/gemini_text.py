@@ -10,7 +10,7 @@ from typing import List, Optional, Union
 
 import numpy as np
 import pyarrow as pa
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, field_validator
 
 from ..util import attempt_import_or_raise
 from .base import EmbeddingFunction, TextEmbeddingFunction, _slice_bounds
@@ -138,15 +138,22 @@ class GeminiText(TextEmbeddingFunction):
     """
 
     name: str = "gemini-embedding-001"
-    dim: Optional[int] = None
+    dim: Optional[int] = Field(default=None, gt=0)
     query_task_type: str = "retrieval_query"
     source_task_type: str = "retrieval_document"
     normalize: bool = False
 
     model_config = ConfigDict(ignored_types=(cached_property,))
 
+    @field_validator("dim", mode="before")
+    @classmethod
+    def _reject_bool_dim(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("dim must be an integer, not bool")
+        return value
+
     def ndims(self):
-        if self.dim:
+        if self.dim is not None:
             return self.dim
         # TODO: fix hardcoding
         return 768
