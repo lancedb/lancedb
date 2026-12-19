@@ -7198,6 +7198,7 @@ class AsyncQueryBase(object):
         self._fragments = None
         self._fragment_ids = None
         self._with_row_id = None
+        self._select_projection: QueryProjection = None
         self._blob_auto_row_id = False
         self._blob_auto_row_id_active = 0
         self._blob_paths: tuple[str, ...] = ()
@@ -7375,6 +7376,7 @@ class AsyncQueryBase(object):
         query._fragments = self._fragments
         query._fragment_ids = self._fragment_ids
         query._with_row_id = self._with_row_id
+        query._select_projection = self._select_projection
         query._with_row_address = self._with_row_address
         query._page_size = self._page_size
         query._page_token = self._page_token
@@ -7383,6 +7385,11 @@ class AsyncQueryBase(object):
         query._explicit_offset = self._explicit_offset
         self._copy_scan_memory_bounds_to(query)
         return query
+
+    def _query_projection(self) -> QueryProjection:
+        if self._select_projection is not None:
+            return self._select_projection
+        return _inner_query_projection(self._inner)
 
     def _blob_auto_row_id_enabled(self) -> bool:
         return self._blob_auto_row_id
@@ -7425,7 +7432,7 @@ class AsyncQueryBase(object):
             self._blob_paths = ()
             return False
 
-        projection = _inner_query_projection(self._inner)
+        projection = self._query_projection()
         self._blob_auto_row_id = blob_auto_row_id_for_scan(
             schema,
             projection,
@@ -7452,7 +7459,7 @@ class AsyncQueryBase(object):
             self._blob_paths = ()
             return False
 
-        projection = _inner_query_projection(self._inner)
+        projection = self._query_projection()
         self._blob_auto_row_id = blob_auto_row_id_for_scan(
             schema,
             projection,
@@ -7525,6 +7532,7 @@ class AsyncQueryBase(object):
         """
         if isinstance(columns, list) and all(isinstance(c, str) for c in columns):
             self._inner.select_columns(columns)
+            self._select_projection = list(columns)
         elif isinstance(columns, Mapping):
             _validate_projection_dict(columns)
             if (
@@ -7540,6 +7548,7 @@ class AsyncQueryBase(object):
                         for k, v in columns.items()
                     ]
                 )
+            self._select_projection = dict(columns)
         else:
             raise TypeError("columns must be a list of column names or a dict")
         if self._blob_auto_row_id_active == 0 and (
@@ -7894,7 +7903,7 @@ class AsyncQueryBase(object):
             schema = await self._table.schema()
         if not schema_has_blob_field(schema):
             return {}
-        projection = _inner_query_projection(self._inner)
+        projection = self._query_projection()
         blob_sources = blob_projection_sources(
             schema,
             projection,
@@ -10028,9 +10037,11 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         fts_query = self._copy_scan_memory_bounds_to(
             AsyncFTSQuery(self._inner.to_fts_query(), self._table)
         )
+        fts_query._select_projection = self._select_projection
         vec_query = self._copy_scan_memory_bounds_to(
             AsyncVectorQuery(self._inner.to_vector_query(), self._table)
         )
+        vec_query._select_projection = self._select_projection
 
         # A non-default wand_factor forces the FTS leg to execute locally.
         # Force the vector leg local as well so both legs use the same
@@ -10059,7 +10070,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
                 schema = await self._table.schema()
             self._pk_fusion = _wal_hybrid.PkFusion.for_query(
                 schema,
-                _inner_query_projection(self._inner),
+                self._query_projection(),
                 caller_requested_row_id=self._user_requested_row_id(),
             )
         if self._pk_fusion is None:
@@ -10165,7 +10176,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             if schema is None:
                 schema = await self._table.schema()
             if schema_has_blob_field(schema):
-                projection = _inner_query_projection(fts_query._inner)
+                projection = fts_query._query_projection()
                 blob_auto_row_id = blob_auto_row_id or blob_auto_row_id_for_scan(
                     schema, projection, with_row_id=self._with_row_id
                 )

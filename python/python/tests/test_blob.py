@@ -968,6 +968,60 @@ async def test_async_typed_blob_projection_preserves_source_column():
 
 
 @pytest.mark.asyncio
+async def test_async_mixed_and_take_expr_blob_projection_preserves_column_names():
+    db = await lancedb.connect_async("memory:///typed_blob_mixed_and_take")
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            lancedb.blob("BlobData"),
+            lancedb.blob("my blob"),
+        ]
+    )
+    table = await db.create_table("mixed_and_take", schema=schema)
+    await table.add([{"id": 1, "BlobData": b"alpha", "my blob": b"beta"}])
+
+    # Mixed Expr + str dict falls back to dynamic SQL in the inner query,
+    # while blob projection tracking must still recognize Expr column names
+    # (including mixed-case and space-containing column names).
+    mixed_lazy = (
+        await table.query()
+        .select({"id": "id", "a": col("BlobData"), "b": col("my blob")})
+        .to_arrow()
+    )
+    assert "_lance_row_id" in mixed_lazy.schema.field("a").type.names
+    assert "_lance_row_id" in mixed_lazy.schema.field("b").type.names
+    assert (await table.fetch_blobs("BlobData", mixed_lazy)).to_pylist() == [b"alpha"]
+    assert (await table.fetch_blobs("my blob", mixed_lazy)).to_pylist() == [b"beta"]
+
+    mixed_bytes = (
+        await table.query()
+        .select({"id": "id", "a": col("BlobData"), "b": col("my blob")})
+        .to_arrow(blob_mode="bytes")
+    )
+    assert mixed_bytes["a"].to_pylist() == [b"alpha"]
+    assert mixed_bytes["b"].to_pylist() == [b"beta"]
+
+    # AsyncTakeQuery has no select_expr on its inner Rust query, so even an
+    # all-Expr dict takes the dynamic SQL fallback.
+    take_lazy = (
+        await table.take_offsets([0])
+        .select({"a": col("BlobData"), "b": col("my blob")})
+        .to_arrow()
+    )
+    assert "_lance_row_id" in take_lazy.schema.field("a").type.names
+    assert "_lance_row_id" in take_lazy.schema.field("b").type.names
+    assert (await table.fetch_blobs("BlobData", take_lazy)).to_pylist() == [b"alpha"]
+
+    take_bytes = (
+        await table.take_offsets([0])
+        .select({"a": col("BlobData"), "b": col("my blob")})
+        .to_arrow(blob_mode="bytes")
+    )
+    assert take_bytes["a"].to_pylist() == [b"alpha"]
+    assert take_bytes["b"].to_pylist() == [b"beta"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("shape", ["scan", "hybrid"])
 async def test_async_bytes_mode_rejects_blob_spelling_it_cannot_match(shape):
     db = await lancedb.connect_async("memory:///")
