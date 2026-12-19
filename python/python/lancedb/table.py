@@ -10237,15 +10237,25 @@ def _fill_bad_vector_values(
     return filled.cast(arr.type)
 
 
+@lru_cache(maxsize=None)
+def _float16_is_nan_supported() -> bool:
+    # PyArrow added the half-float kernel in 21. LanceDB also supports older
+    # releases, so probe once without allocating a converted copy of the data.
+    values = pa.array(np.empty(0, dtype=np.float16))
+    try:
+        pc.is_nan(values)
+    except pa.ArrowNotImplementedError:
+        return False
+    return True
+
+
 def has_nan_values(arr: Union[pa.ListArray, pa.ChunkedArray]) -> pa.BooleanArray:
     """Find vectors with NaN or null components, including pandas-converted NaNs."""
     if isinstance(arr, pa.ChunkedArray):
         values = pa.chunked_array([chunk.flatten() for chunk in arr.chunks])
     else:
         values = arr.flatten()
-    if pa.types.is_float16(values.type):
-        # is_nan isn't yet implemented for f16, so we cast to f32
-        # https://github.com/apache/arrow/issues/45083
+    if pa.types.is_float16(values.type) and not _float16_is_nan_supported():
         values_has_nan = pc.is_nan(values.cast(pa.float32()))
     elif pa.types.is_floating(values.type):
         values_has_nan = pc.is_nan(values)
