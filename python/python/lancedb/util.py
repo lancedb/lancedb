@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.fs as pa_fs
 import pydantic
 
@@ -1098,6 +1099,41 @@ def batch_to_tensor(batch: pa.RecordBatch):
     return torch.stack([tensor for _, tensor in columns], dim=0)
 
 
+def _check_torch_row_nullable_integer_precision(batch: pa.RecordBatch) -> None:
+    # A null in an integer column promotes the whole row to float64 for NaN.
+    # Check the other scalar integer columns as well: they share that dtype.
+    if not any(
+        column.null_count and pa.types.is_integer(column.type)
+        for column in batch.columns
+    ):
+        return
+
+    # Smaller integers are always exact, as are all values in this interval.
+    # Beyond it, some values are still exact, so check only the outliers.
+    exact_limit = 1 << 53
+    for field, column in zip(batch.schema, batch.columns):
+        if not pa.types.is_integer(field.type) or field.type.bit_width < 64:
+            continue
+        bounds = pc.min_max(column).as_py()
+        low, high = bounds["min"], bounds["max"]
+        if low is None or (-exact_limit <= low and high <= exact_limit):
+            continue
+        # Use same-type scalars so the bounds test itself remains integer-exact.
+        outliers = pc.greater(column, pa.scalar(exact_limit, type=field.type))
+        if pa.types.is_signed_integer(field.type):
+            outliers = pc.or_(
+                outliers, pc.less(column, pa.scalar(-exact_limit, type=field.type))
+            )
+        for scalar in column.filter(outliers):
+            value = scalar.as_py()
+            if int(float(value)) != value:
+                raise ValueError(
+                    f"Cannot use 'torch_row': column `{field.name}` cannot be "
+                    "converted to float64 for nullable integers without losing "
+                    'precision. Use with_format("arrow") to retain exact values.'
+                )
+
+
 def batch_to_tensor_rows(batch: pa.RecordBatch):
     """
     Convert a PyArrow RecordBatch to a list of PyTorch Tensors, one per row.
@@ -1110,7 +1146,9 @@ def batch_to_tensor_rows(batch: pa.RecordBatch):
     Fails if torch is not installed.
     Fails if a column's data type is not supported by PyTorch.
     Nulls in ordinary integer or floating scalar columns become ``NaN``.
-    Nulls in nested fixed-size-list or tensor columns are rejected.
+    Reject scalar integer values that would lose precision when a null integer
+    promotes the row to float64. Nulls in nested fixed-size-list or tensor
+    columns are rejected.
 
     Parameters
     ----------
@@ -1129,6 +1167,7 @@ def batch_to_tensor_rows(batch: pa.RecordBatch):
     if not columns:
         return [torch.empty((0,)) for _ in range(batch.num_rows)]
 
+    _check_torch_row_nullable_integer_precision(batch)
     dtype = columns[0][1].dtype
     for _, tensor in columns[1:]:
         dtype = torch.promote_types(dtype, tensor.dtype)
