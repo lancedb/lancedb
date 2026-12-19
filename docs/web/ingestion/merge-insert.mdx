@@ -272,10 +272,22 @@ for the distinction between retryable failures and an unknown commit outcome.
 
 ### Embeddings and expression predicates {#advanced}
 
-When a table uses an [embedding definition](/embedding), behavior depends on
-which source and vector fields the incoming records provide. Do not assume a
-partial metadata update recomputes embeddings. Inspect the resulting vector
-when changing the input used to generate it.
+When a table uses a registered [embedding definition](/embedding), merge calculates an embedding
+when the input includes the source column and omits its vector column. A supplied vector is used
+as input, and an update that omits both columns leaves the existing embedding unchanged.
+
+- Rust rejects vectors with NaN or null elements by default. Use `on_bad_vector_values` to
+  choose how to handle them, or `keep_bad_vector_values()` to pass them through. The `Drop`
+  policy removes invalid source rows before matching. With `when_not_matched_by_source_delete`
+  enabled, a target row whose only matching source row was dropped can be deleted.
+- Python defaults to `on_bad_vectors="error"` and also accepts `"drop"`, `"null"`, and
+  `"fill"` for invalid input vectors.
+- TypeScript checks vector dimensions and passes NaN and null elements through this
+  merge validation stage. Clean vector components before writing data intended for search.
+
+Supply merge keys and values in the target scalar types. Merge can widen compatible numeric
+types before matching. Round or truncate fractional values explicitly before constructing
+integer columns, and parse numeric strings into numbers before merging.
 
 Rust's `when_matched_update_all_expr` and
 `when_not_matched_by_source_delete_expr` accept DataFusion expressions for

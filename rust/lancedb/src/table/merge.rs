@@ -300,6 +300,10 @@ impl MergeInsertBuilder {
     /// By default, vectors containing NaN values or null elements are rejected
     /// with an error ([`BadVectorValueHandling::Error`]). Whole null vectors are
     /// always allowed.
+    ///
+    /// [`BadVectorValueHandling::Drop`] removes invalid source rows before
+    /// matching. With [`Self::when_not_matched_by_source_delete`] enabled,
+    /// target rows whose only match was dropped can be deleted.
     pub fn on_bad_vector_values(&mut self, handling: BadVectorValueHandling) -> &mut Self {
         self.on_bad_vector_values = Some(handling);
         self
