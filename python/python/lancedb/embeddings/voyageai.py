@@ -408,13 +408,15 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             result = client.contextualized_embed(
                 inputs=[[query]], model=self.name, input_type="query", **kwargs
             )
-            return self._contextual_embeddings([query], result)
+            embeddings = self._contextual_embeddings([query], result)
+            self._validate_embeddings([query], embeddings)
+            return embeddings
         else:
             result = client.embed(
                 texts=[query], model=self.name, input_type="query", **kwargs
             )
 
-        self._check_batch_size([query], result.embeddings)
+        self._validate_embeddings([query], result.embeddings)
         return [result.embeddings[0]]
 
     def compute_source_embeddings(
@@ -540,7 +542,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
                 input_type="document",
                 **multimodal_kwargs,
             )
-            self._check_batch_size(batch, result.embeddings)
+            self._validate_embeddings(batch, result.embeddings)
             return list(result.embeddings)
 
         return self._run_slices(bounds, embed_slice, failed)
@@ -729,6 +731,21 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
                 f"for {len(batch)} inputs"
             )
 
+    def _validate_embeddings(self, batch, embeddings):
+        self._check_batch_size(batch, embeddings)
+        for index, vector in enumerate(embeddings):
+            if (
+                not isinstance(vector, list)
+                or not vector
+                or any(
+                    type(value) not in (int, float) or not -np.inf < value < np.inf
+                    for value in vector
+                )
+            ):
+                raise ValueError(
+                    f"VoyageAI returned an invalid embedding at index {index}"
+                )
+
     def _embed_with_batching(
         self,
         client,
@@ -778,7 +795,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         def embed_slice(start: int, stop: int) -> list:
             batch = batches[start]
             batch_embeddings = embed_fn(batch)
-            self._check_batch_size(batch, batch_embeddings)
+            self._validate_embeddings(batch, batch_embeddings)
             return list(batch_embeddings)
 
         bounds = [(i, i + 1) for i in range(len(batches))]
