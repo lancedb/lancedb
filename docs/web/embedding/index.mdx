@@ -259,10 +259,23 @@ for each embedding function you want applied during ingest.
 
 ### Multiple embedding pairs with Pydantic {#multiple-embedding-pairs-with-pydantic}
 
-In a Python `LanceModel`, use the same embedding function instance for one `SourceField()` and one
-`VectorField()`. Create a separate instance for each pair, even when the two instances use the same
-model and settings. To embed several inputs together, combine them into a single source field before
-ingestion.
+In a Python `LanceModel`, you can create a separate embedding function instance for each
+`SourceField()` and `VectorField()` pair, as in the example below. If you reuse one instance,
+LanceDB infers the pairs from the fields that use it.
+
+- With one source field, LanceDB uses that source for every vector field.
+- With multiple sources, LanceDB pairs the first source with the first vector, the second source
+  with the second vector, and so on in declaration order. For example, if you declare `title` before
+  `description`, declare `title_vector` before `description_vector`. Field names don't affect the
+  pairing. If the counts differ, LanceDB raises `ValueError`.
+
+To choose a different pairing, pass a list of `EmbeddingFunctionConfig` objects to
+`db.create_table(..., embedding_functions=...)`. These mappings take precedence over inference.
+To embed several inputs together, combine them into a single source field before ingestion.
+
+Existing tables keep their stored mappings when you reopen them. If several sources map to the
+same vector column, LanceDB warns you when it generates vectors for that column and uses the
+last source in the table metadata.
 
 Install the example's dependencies with `pip install lancedb sentence-transformers`. The first run
 downloads the model if it is absent from the cache.

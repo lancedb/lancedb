@@ -1289,6 +1289,7 @@ def _into_pyarrow_reader(
     data,
     schema: Optional[pa.Schema] = None,
     *,
+    embedding_metadata: Optional[dict] = None,
     overwrite_schema: Optional[pa.Schema] = None,
     resolve_null_hints: bool = True,
     partial_merge: bool = False,
@@ -1321,7 +1322,7 @@ def _into_pyarrow_reader(
 
         # convert to list of dict if data is a bunch of LanceModels
         if isinstance(data[0], LanceModel):
-            model_schema = data[0].__class__.to_arrow_schema()
+            model_schema = _model_to_arrow_schema(type(data[0]), embedding_metadata)
             # Arrow matches keys to the field names used by _pydantic_model_to_fields.
             data = [model_to_dict(d, by_alias=False) for d in data]
             data = _serialize_json_values(data, schema or model_schema)
@@ -1370,7 +1371,11 @@ def _into_pyarrow_reader(
         return _duckdb_relation_to_arrow(data).to_reader()
     elif isinstance(data, Iterable) and not isinstance(data, str):
         return _iterator_to_reader(
-            data, schema, overwrite_schema=overwrite_schema, partial_merge=partial_merge
+            data,
+            schema,
+            embedding_metadata=embedding_metadata,
+            overwrite_schema=overwrite_schema,
+            partial_merge=partial_merge,
         )
     else:
         raise TypeError(
@@ -1683,6 +1688,7 @@ def _iterator_to_reader(
     data: Iterable,
     schema: Optional[pa.Schema] = None,
     *,
+    embedding_metadata: Optional[dict] = None,
     overwrite_schema: Optional[pa.Schema] = None,
     partial_merge: bool = False,
 ) -> pa.RecordBatchReader:
@@ -1702,6 +1708,7 @@ def _iterator_to_reader(
     first = _into_pyarrow_reader(
         first_batch,
         target_schema,
+        embedding_metadata=embedding_metadata,
         overwrite_schema=overwrite_schema,
         resolve_null_hints=not defer_nulls,
         partial_merge=partial_merge,
@@ -1732,6 +1739,7 @@ def _iterator_to_reader(
             next_table = _into_pyarrow_reader(
                 next_batch,
                 target_schema,
+                embedding_metadata=embedding_metadata,
                 overwrite_schema=overwrite_schema,
                 resolve_null_hints=False,
             ).read_all()
@@ -1793,6 +1801,7 @@ def _iterator_to_reader(
             table: pa.Table = _into_pyarrow_reader(
                 batch,
                 target_schema,
+                embedding_metadata=embedding_metadata,
                 overwrite_schema=overwrite_schema,
                 resolve_null_hints=not defer_nulls,
                 partial_merge=partial_merge,
@@ -2100,6 +2109,7 @@ def _sanitize_data(
     reader = _into_pyarrow_reader(
         data,
         target_schema,
+        embedding_metadata=metadata,
         overwrite_schema=overwrite_schema,
         partial_merge=partial_merge,
     )
@@ -3035,6 +3045,17 @@ def _infer_subschema(
     return fields
 
 
+def _model_to_arrow_schema(
+    model: type[LanceModel], embedding_metadata: Optional[dict]
+) -> pa.Schema:
+    if b"embedding_functions" in _merge_metadata(embedding_metadata):
+        from .pydantic import pydantic_to_schema
+
+        # The caller has already supplied the source and vector mappings.
+        return pydantic_to_schema(model)
+    return model.to_arrow_schema()
+
+
 def sanitize_create_table(
     data,
     schema: Union[pa.Schema, LanceModel],
@@ -3045,10 +3066,7 @@ def sanitize_create_table(
     overwrite_schema: Optional[pa.Schema] = None,
 ):
     if inspect.isclass(schema) and issubclass(schema, LanceModel):
-        # convert LanceModel to pyarrow schema
-        # note that it's possible this contains
-        # embedding function metadata already
-        schema: pa.Schema = schema.to_arrow_schema()
+        schema = _model_to_arrow_schema(schema, metadata)
 
     if data is not None:
         if metadata is None and schema is not None:
@@ -3132,10 +3150,17 @@ def _append_vector_columns(
         metadata = _merge_metadata(reader.schema.metadata, metadata)
     else:
         metadata = _merge_metadata(schema.metadata, metadata)
-    configs = {
-        config["vector_column"]: config
-        for config in _parse_embedding_function_metadata(metadata)
-    }
+    configs = {}
+    conflicting_sources = set()
+    for config in _parse_embedding_function_metadata(metadata):
+        vector = config["vector_column"]
+        previous = configs.get(vector)
+        if (
+            previous is not None
+            and previous["source_column"] != config["source_column"]
+        ):
+            conflicting_sources.add(vector)
+        configs[vector] = config
     active_functions = {
         vector_column: config
         for vector_column, config in configs.items()
@@ -3234,6 +3259,15 @@ def _append_vector_columns(
                             )
                     continue
                 if vectors is None or vectors.null_count:
+                    if vector_column in conflicting_sources:
+                        warnings.warn(
+                            f"Multiple source columns map to {vector_column!r} in "
+                            "the table's embedding metadata. Using the last source "
+                            f"column, {config['source_column']!r}.",
+                            UserWarning,
+                            stacklevel=2,
+                        )
+                        conflicting_sources.remove(vector_column)
                     func = embedding_function(vector_column)
                     source = batch[config["source_column"]]
                     missing_rows = None
