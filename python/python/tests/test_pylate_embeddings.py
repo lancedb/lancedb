@@ -225,3 +225,15 @@ def test_pylate_preserves_empty_token_matrix(fake_pylate, monkeypatch):
         func.embedding_model, "encode", lambda texts, **kwargs: [np.empty((0, 2))]
     )
     assert func.compute_source_embeddings(["alpha"]) == [[]]
+
+
+def test_pylate_copy_reloads_encoder(fake_pylate):
+    original = PylateEmbeddings.create(query_length=16)
+    loaded = original.embedding_model
+    copied = original.model_copy(update={"query_length": 32, "revision": "v2"})
+    assert len(fake_pylate.loads) == 1
+    copied.compute_query_embeddings("alpha")
+    assert fake_pylate.loads[-1]["query_length"] == 32
+    assert fake_pylate.loads[-1]["revision"] == "v2"
+    assert original.embedding_model is loaded
+    assert original.model_copy(update={"batch_size": 2}).embedding_model is loaded
