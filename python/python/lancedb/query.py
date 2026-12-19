@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import inspect
 import json
 import math
@@ -33,8 +32,6 @@ from typing import (
     Type,
     TypeVar,
     Union,
-    get_args,
-    get_type_hints,
     runtime_checkable,
 )
 
@@ -43,9 +40,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pydantic
-from pydantic.fields import FieldInfo
 from pydantic_core import PydanticUndefined
-from typing_extensions import Annotated, is_typeddict
+from typing_extensions import Annotated
 
 from lancedb._lancedb import (
     _parse_field_path,
@@ -62,7 +58,9 @@ from .embeddings.registry import _embedding_for_column
 from .exceptions import PaginationUnsupportedError, UnsupportedMetadata
 from .query_result import AsyncQueryResult, QueryPage, QueryResult, _track_total_hits
 from .expr import Expr
-from .pydantic import _hashable_map_key, _unwrap_optional_annotation
+from .pydantic import (
+    _hashable_map_key,
+)
 from .rerankers.base import Reranker
 from .rerankers.rrf import RRFReranker
 from .rerankers.util import check_reranker_result
@@ -280,100 +278,108 @@ def _maps_to_dicts(value: Any, arrow_type: pa.DataType) -> Any:
     return value
 
 
-def _check_struct_fields(raw, parsed, fields, config):
-    """Match each output to the input path Pydantic actually read."""
+def _check_struct_fields(raw, parsed, fields, config, definitions):
+    """Follow Pydantic's compiled validation paths, including generated aliases."""
     for name, field in fields.items():
         if isinstance(parsed, Mapping) and name not in parsed:
             continue
-        alias = field.validation_alias or field.alias
-        choices = ()
+        alias = field.get("validation_alias")
+        paths = []
         if alias is not None and config.get("validate_by_alias", True):
-            choices = _alias_choices(alias)
-        if not choices or config.get(
+            if isinstance(alias, str):
+                paths = [[alias]]
+            else:
+                paths = alias if isinstance(alias[0], list) else [alias]
+        if not paths or config.get(
             "validate_by_name", config.get("populate_by_name", False)
         ):
-            choices = (*choices, name)
-        for choice in choices:
-            if _has_alias_value(choice, raw):
-                value = (
-                    choice.search_dict_for_path(raw)
-                    if isinstance(choice, pydantic.AliasPath)
-                    else raw[choice]
-                )
+            paths = [*paths, [name]]
+        for path in paths:
+            value = pydantic.AliasPath(*path).search_dict_for_path(raw)
+            if value is not PydanticUndefined:
                 item = (
                     parsed[name]
                     if isinstance(parsed, Mapping)
                     else getattr(parsed, name)
                 )
-                _check_map_keys(value, item, field.annotation)
+                _check_map_keys(value, item, field["schema"], definitions)
                 break
 
 
-def _check_map_keys(raw: Any, parsed: Any, annotation=None) -> None:
+def _check_map_keys(raw, parsed, schema, definitions):
     """Check each reader after validation, when its key coercions are known."""
     if not isinstance(raw, (dict, list)):
         return
-    annotation = _unwrap_optional_annotation(annotation) or annotation
-    if isinstance(parsed, pydantic.RootModel):
-        _check_map_keys(raw, parsed.root, type(parsed).model_fields["root"].annotation)
-    elif isinstance(parsed, pydantic.BaseModel) and isinstance(raw, dict):
-        model = type(parsed)
-        _check_struct_fields(raw, parsed, model.model_fields, model.model_config)
-        for name, item in (parsed.model_extra or {}).items():
-            if name in raw:
-                _check_map_keys(raw[name], item)
-    elif isinstance(raw, dict) and dataclasses.is_dataclass(parsed):
-        cls = type(parsed)
-        fields = getattr(cls, "__pydantic_fields__", None)
-        if fields is None:
-            fields = {
-                f.name: FieldInfo.from_annotation(f.type)
-                for f in dataclasses.fields(parsed)
-            }
-        _check_struct_fields(
-            raw, parsed, fields, getattr(cls, "__pydantic_config__", {})
+    kind = schema.get("type")
+    if kind == "definitions":
+        definitions = {**definitions, **{d["ref"]: d for d in schema["definitions"]}}
+        return _check_map_keys(raw, parsed, schema["schema"], definitions)
+    if kind == "definition-ref":
+        return _check_map_keys(
+            raw, parsed, definitions[schema["schema_ref"]], definitions
         )
-    elif (
-        isinstance(raw, dict)
-        and isinstance(parsed, Mapping)
-        and is_typeddict(annotation)
+    if kind in (
+        "nullable",
+        "default",
+        "function-after",
+        "function-before",
+        "function-wrap",
     ):
-        fields = {
-            name: FieldInfo.from_annotation(hint)
-            for name, hint in get_type_hints(annotation, include_extras=True).items()
-        }
-        _check_struct_fields(
-            raw, parsed, fields, getattr(annotation, "__pydantic_config__", {})
+        return _check_map_keys(raw, parsed, schema["schema"], definitions)
+    if kind == "union" and isinstance(parsed, pydantic.BaseModel):
+        return _check_map_keys(
+            raw, parsed, type(parsed).__pydantic_core_schema__, definitions
         )
-        for name in parsed.keys() - fields.keys():
+    if kind == "union":
+        # TypedDict outputs lose their concrete type. Do not guess between
+        # multiple structured readers when a collision could go unnoticed.
+        for choice in schema["choices"]:
+            choice = choice[0] if isinstance(choice, tuple) else choice
+            if choice["type"] not in ("str", "int", "float", "bool", "none"):
+                _check_map_keys(raw, parsed, choice, definitions)
+        return
+    if kind == "model" and isinstance(parsed, pydantic.RootModel):
+        return _check_map_keys(raw, parsed.root, schema["schema"], definitions)
+    if kind in ("model", "dataclass", "typed-dict") and isinstance(raw, dict):
+        inner = schema if kind == "typed-dict" else schema["schema"]
+        while "schema" in inner and "fields" not in inner:
+            inner = inner["schema"]
+        fields = inner.get("fields")
+        if fields is None:
+            return _reject_unchecked_map(raw)
+        if isinstance(fields, list):
+            fields = {f["name"]: f for f in fields if not f.get("init_only")}
+        _check_struct_fields(raw, parsed, fields, schema.get("config", {}), definitions)
+        extras = {}
+        if isinstance(parsed, pydantic.BaseModel):
+            extras = parsed.model_extra or {}
+        elif isinstance(parsed, Mapping):
+            extras = {k: parsed[k] for k in parsed.keys() - fields.keys()}
+        for name, item in extras.items():
             if name in raw:
-                _check_map_keys(raw[name], parsed[name])
+                _check_map_keys(
+                    raw[name], item, inner.get("extras_schema", {}), definitions
+                )
     elif isinstance(raw, dict) and isinstance(parsed, Mapping):
-        args = get_args(annotation)
-        item_type = args[1] if len(args) == 2 else None
         if len(parsed) < len(raw) and any(isinstance(k, tuple) for k in raw):
             raise ValueError(
                 "Cannot convert Arrow map with a duplicate map key to a dict"
             )
-        # TypedDict can project and reorder struct fields. Only pair by
-        # position for maps whose keys changed type during validation.
-        if parsed.keys() <= raw.keys():
-            for key, item in parsed.items():
-                _check_map_keys(raw[key], item, item_type)
-        elif len(raw) == len(parsed) and not all(isinstance(k, str) for k in raw):
-            for value, item in zip(raw.values(), parsed.values()):
-                _check_map_keys(value, item, item_type)
-        else:
-            for key in raw.keys() & parsed.keys():
-                _check_map_keys(raw[key], parsed[key])
-            for key in raw.keys() - parsed.keys():
-                _reject_unchecked_map(raw[key])
+        if len(raw) != len(parsed):
+            return _reject_unchecked_map(raw)
+        for value, item in zip(raw.values(), parsed.values()):
+            _check_map_keys(value, item, schema.get("values_schema", {}), definitions)
     elif isinstance(raw, list) and isinstance(parsed, AbcSequence):
         if len(raw) != len(parsed):
-            _reject_unchecked_map(raw)
-        args = get_args(annotation)
-        for value, item in zip(raw, parsed):
-            _check_map_keys(value, item, args[0] if args else None)
+            return _reject_unchecked_map(raw)
+        items = schema.get("items_schema", {})
+        for i, (value, item) in enumerate(zip(raw, parsed)):
+            child = (
+                items[min(i, len(items) - 1)]
+                if isinstance(items, list) and items
+                else items
+            )
+            _check_map_keys(value, item, child or {}, definitions)
     else:
         _reject_unchecked_map(raw)
 
@@ -400,7 +406,7 @@ def _table_to_models(model: type[T], table: pa.Table) -> List[T]:
     models = _rows_to_models(model, rows)
     if map_fields:
         for row, instance in zip(rows, models):
-            _check_map_keys(row, instance)
+            _check_map_keys(row, instance, model.__pydantic_core_schema__, {})
     return models
 
 
