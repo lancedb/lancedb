@@ -1026,6 +1026,19 @@ impl Connection {
             .await
     }
 
+    #[doc(hidden)]
+    pub async fn create_checkout_function_async(
+        &self,
+        request: crate::function::FunctionRegistrationRequest,
+        namespace_path: &[String],
+        options: crate::function::FunctionRegistrationOptions,
+        checkout: crate::function::FunctionCheckoutLock,
+    ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
+        self.internal
+            .create_checkout_function_async(request, namespace_path, options, checkout)
+            .await
+    }
+
     /// Look up one exact immutable Function version in the remote catalog.
     ///
     /// Both the logical name and server-assigned version id are required.

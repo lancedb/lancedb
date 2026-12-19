@@ -924,7 +924,19 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
         validate_function_name(&request.name)?;
         validate_namespace(namespace_path)?;
         self.sql_client()?
-            .register_function(request, namespace_path, options)
+            .register_function(request, namespace_path, options, None)
+            .await
+    }
+
+    async fn create_checkout_function_async(
+        &self,
+        request: FunctionRegistrationRequest,
+        namespace_path: &[String],
+        options: FunctionRegistrationOptions,
+        checkout: crate::function::FunctionCheckoutLock,
+    ) -> Result<Job<FunctionVersion>> {
+        self.sql_client()?
+            .register_function(request, namespace_path, options, Some(checkout))
             .await
     }
 
