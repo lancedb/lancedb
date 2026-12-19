@@ -97,8 +97,6 @@ export interface QueryBlobContext {
   projection?: [string, string][];
 }
 
-const BLOB_BYTES_ATTEMPTS = 3;
-
 interface BlobSource {
   // Output names are literal: an alias containing dots is still one field.
   output: string;
@@ -167,7 +165,7 @@ async function readBlobBytes(
   sources: BlobSource[],
   snapshot: NativeTable,
   dropRowId: boolean,
-  bound: <T>(run: () => Promise<T>) => Promise<T> = (run) => run(),
+  bound: <T>(run: () => Promise<T>) => Promise<T>,
 ): Promise<ArrowTable> {
   const rowIdColumn = table.getChild("_rowid");
   if (table.numRows > 0 && rowIdColumn === null) {
@@ -353,7 +351,8 @@ export interface QueryExecutionOptions {
    * The rows and bytes come from the same snapshot. Remote queries require
    * authoritative query version and snapshot identity headers, verified again
    * by the blob response. Older servers can still return `"descriptions"`.
-   * Local queries retry up to three times if the table changes while they run.
+   * Embedded queries pin one snapshot for the whole read. Switching the table
+   * handle to another snapshot does not change a query already in progress.
    *
    * @example
    * ```ts
@@ -675,6 +674,7 @@ type PrepareQuery<T> = (
   pagination?: PreparePaginationContext,
   deadlineMs?: number,
   targetVectorColumn?: string,
+  snapshot?: NativeTable,
 ) => Promise<T>;
 
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
@@ -809,6 +809,7 @@ export class QueryBase<
     deadlineMs?: number,
     checkScanMemoryBounds = true,
     targetVectorColumn?: string,
+    snapshot?: NativeTable,
   ): Promise<NativeQueryType> {
     if (this.deferred) {
       // Rust rejects scan memory bounds on Enterprise tables, but preparing a
@@ -829,6 +830,7 @@ export class QueryBase<
           this.getPaginationContext(),
           deadlineMs,
           targetVectorColumn ?? this.getTargetVectorColumn(),
+          snapshot,
         ),
       );
       for (const call of calls) call(inner);
@@ -1054,16 +1056,20 @@ export class QueryBase<
   protected async prepareForExecution(
     trackTotalHits: boolean,
     timeoutMs?: number,
+    snapshot?: NativeTable,
+    deadlineMs = parseQueryDeadline(timeoutMs),
   ): Promise<{ inner: NativeQueryType; remainingMs?: number }> {
-    const deadlineMs = parseQueryDeadline(timeoutMs);
+    const preparing = this.getInner(
+      trackTotalHits,
+      deadlineMs,
+      true,
+      undefined,
+      snapshot,
+    );
     const inner =
       deadlineMs !== undefined
-        ? await awaitWithDeadline(
-            this.getInner(trackTotalHits, deadlineMs),
-            deadlineMs,
-            timeoutMs!,
-          )
-        : await this.getInner(trackTotalHits);
+        ? await awaitWithDeadline(preparing, deadlineMs, timeoutMs!)
+        : await preparing;
     const remainingMs = remainingQueryTimeoutMs(deadlineMs, timeoutMs);
     return { inner, remainingMs };
   }
@@ -1074,13 +1080,22 @@ export class QueryBase<
   protected async nativeExecute(
     options?: Partial<QueryExecutionOptions>,
     withRowId = false,
+    snapshot?: NativeTable,
+    deadlineMs?: number,
   ): Promise<NativeBatchIterator> {
     validateU32Integer(options?.maxBatchLength, "maxBatchLength");
     const { inner, remainingMs } = await this.prepareForExecution(
       false,
       options?.timeoutMs,
+      snapshot,
+      deadlineMs,
     );
-    return inner.execute(options?.maxBatchLength, remainingMs, withRowId);
+    // Rebind a copy so this builder can still be reused on the live table.
+    const query =
+      snapshot === undefined
+        ? inner
+        : bindErrorTranslator(inner.onQuerySnapshot(snapshot));
+    return query.execute(options?.maxBatchLength, remainingMs, withRowId);
   }
 
   /**
@@ -1166,17 +1181,13 @@ export class QueryBase<
       remainingQueryTimeoutMs(deadlineMs, timeoutMs);
       return awaitWithDeadline(run(), deadlineMs, timeoutMs!);
     };
-    const remainingOptions = (): Partial<QueryExecutionOptions> | undefined => {
-      const remainingMs = remainingQueryTimeoutMs(deadlineMs, timeoutMs);
-      return remainingMs === undefined
-        ? options
-        : { ...options, timeoutMs: remainingMs };
-    };
     if (!context.table.isNative()) {
       // Request row IDs in the same query so newly added Blob columns can be
       // fetched without rerunning the query against a different snapshot.
       const addRowId = !keepRowId;
-      const table = await this.collect(remainingOptions(), addRowId);
+      const table = await bounded(() =>
+        this.collect(options, addRowId, undefined, deadlineMs),
+      );
       const sources = projectedBlobSources(table.schema, context.projection);
       if (sources.length === 0) {
         return addRowId
@@ -1199,37 +1210,36 @@ export class QueryBase<
       );
       return readBlobBytes(table, sources, snapshot, addRowId, bounded);
     }
-    for (let attempt = 1; ; attempt++) {
-      // The snapshot pins the bytes. The query runs on the live table, so an
-      // unchanged version afterwards proves it read the snapshot's version.
-      const snapshot = await bounded(() => context.table.querySnapshot());
-      const version = await bounded(() => snapshot.version());
-      const sources = blobSources(
-        await bounded(() => snapshot.blobColumns()),
-        context.projection,
-      );
-      if (sources.length === 0) {
-        return this.collect(remainingOptions(), false);
-      }
-      const addRowId = !keepRowId;
-      const table = await this.collect(remainingOptions(), addRowId);
-      if ((await bounded(() => context.table.version())) === version) {
-        return readBlobBytes(table, sources, snapshot, addRowId, bounded);
-      }
-      if (attempt === BLOB_BYTES_ATTEMPTS) {
-        throw new Error(
-          `blobMode "bytes": the table changed during each of ${BLOB_BYTES_ATTEMPTS} attempts to read it`,
-        );
-      }
-    }
+    // A numeric version is not unique across branches, and the live handle
+    // can change even between version checks. Run on the snapshot we fetch
+    // bytes from instead of trying to infer what the query read afterwards.
+    const snapshot = await bounded(() => context.table.querySnapshot());
+    const sources = blobSources(
+      await bounded(() => snapshot.blobColumns()),
+      context.projection,
+    );
+    const addRowId = sources.length > 0 && !keepRowId;
+    const table = await bounded(() =>
+      this.collect(options, addRowId, snapshot, deadlineMs),
+    );
+    return sources.length === 0
+      ? table
+      : readBlobBytes(table, sources, snapshot, addRowId, bounded);
   }
 
   private async collect(
     options: Partial<QueryExecutionOptions> | undefined,
     withRowId: boolean,
+    snapshot?: NativeTable,
+    deadlineMs?: number,
   ): Promise<ArrowTable> {
     const batches = [];
-    const iterator = this.nativeExecute(options, withRowId);
+    const iterator = this.nativeExecute(
+      options,
+      withRowId,
+      snapshot,
+      deadlineMs,
+    );
     for await (const batch of RecordBatchIterator(iterator)) {
       batches.push(batch);
     }
@@ -1702,6 +1712,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
     deadlineMs?: number,
     checkScanMemoryBounds = true,
     targetVectorColumn?: string,
+    snapshot?: NativeTable,
   ): Promise<NativeVectorQuery> {
     if (trackTotalHits) throw unsupportedVectorMetadata();
     if (this.hasMultipleQueryVectors && this.paginationConfigured) {
@@ -1715,6 +1726,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
       deadlineMs,
       checkScanMemoryBounds,
       targetVectorColumn,
+      snapshot,
     );
   }
 
@@ -2036,6 +2048,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
         _hasPageToken,
         deadlineMs,
         targetVectorColumn,
+        snapshot,
       ) => {
         if (this.paginationConfigured) {
           throw new PaginationError(
@@ -2050,6 +2063,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
           deadlineMs,
           false,
           targetVectorColumn,
+          snapshot,
         );
         const outcome = await settledVector;
         if (outcome.status === "rejected") {
@@ -2247,13 +2261,14 @@ function createPreparationDeadlineCheck(deadlineMs?: number): () => void {
 async function snapshotEmbeddingRoute(
   table: NativeTable,
   checkDeadline: () => void,
+  snapshot?: NativeTable,
 ): Promise<{ table: NativeTable; embeddingMetadata: string | undefined }> {
-  const snapshot = await table.querySnapshot();
+  const pinned = snapshot ?? (await table.querySnapshot());
   checkDeadline();
-  const schema = tableFromIPC(await snapshot.schema()).schema;
+  const schema = tableFromIPC(await pinned.schema()).schema;
   checkDeadline();
   return {
-    table: snapshot,
+    table: pinned,
     embeddingMetadata: schema.metadata.get("embedding_functions"),
   };
 }
@@ -2323,11 +2338,13 @@ export function createAutoQuery(
 ): AutoQuery {
   const getCachedEmbedding = createEmbeddingCache();
 
-  const createInner = async (
-    trackTotalHits: boolean,
-    pagination?: PreparePaginationContext,
-    deadlineMs?: number,
-  ): Promise<NativeQuery | NativeVectorQuery> => {
+  const createInner: PrepareQuery<NativeQuery | NativeVectorQuery> = async (
+    trackTotalHits,
+    pagination,
+    deadlineMs,
+    _targetVectorColumn,
+    snapshot,
+  ) => {
     const checkDeadline = createPreparationDeadlineCheck(deadlineMs);
     if (trackTotalHits && !table.isNative()) {
       throw new UnsupportedMetadataError(
@@ -2378,7 +2395,7 @@ export function createAutoQuery(
         code: "invalid_token",
       });
     }
-    const route = await snapshotEmbeddingRoute(table, checkDeadline);
+    const route = await snapshotEmbeddingRoute(table, checkDeadline, snapshot);
     if (route.embeddingMetadata === undefined) {
       const inner = route.table.query();
       inner.fullTextSearch({ query, columns });
@@ -2425,7 +2442,7 @@ export function createEmbeddingQuery(
 ): VectorQuery {
   const getCachedEmbedding = createEmbeddingCache();
   return new VectorQuery(
-    async (_trackTotalHits, pagination, deadlineMs, targetColumn) => {
+    async (_trackTotalHits, pagination, deadlineMs, targetColumn, snapshot) => {
       const checkDeadline = createPreparationDeadlineCheck(deadlineMs);
       checkDeadline();
       if (pagination?.isPaginated && !table.isNative()) {
@@ -2475,7 +2492,11 @@ export function createEmbeddingQuery(
         checkDeadline();
         return nearestToEmbedding(table.query(), resolved);
       }
-      const route = await snapshotEmbeddingRoute(table, checkDeadline);
+      const route = await snapshotEmbeddingRoute(
+        table,
+        checkDeadline,
+        snapshot,
+      );
       if (route.embeddingMetadata === undefined) {
         throw new Error("No embedding functions are defined in the table");
       }

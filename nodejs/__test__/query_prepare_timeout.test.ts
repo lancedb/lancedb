@@ -92,6 +92,9 @@ function makeFakeTable(options: {
         return this;
       },
       column: noop,
+      onQuerySnapshot() {
+        return this;
+      },
       distanceType: noop,
       addQueryVector: noop,
       addQueryVectorRaw: noop,
@@ -685,7 +688,7 @@ describe("query preparation timeout enforcement", () => {
     expect(recordedTimeouts[0]!).toBeLessThan(950);
   });
 
-  it("enforces timeoutMs on post-collect version, fetchBlobs, and Enterprise blobMode bytes", async () => {
+  it("enforces one deadline across Blob bytes collection and payload lookup", async () => {
     const blobField = new arrow.Field(
       "image",
       new arrow.Struct([
@@ -731,24 +734,35 @@ describe("query preparation timeout enforcement", () => {
 
     const makeBlobFakeTable = (opts: {
       isNative: boolean;
-      postCollectVersionGate?: Promise<void>;
       fetchBlobsGate?: Promise<void>;
       snapshotIdentityGate?: Promise<void>;
+      onCollectComplete?: () => void;
+      onIdentityComplete?: () => void;
     }) => {
       const batchBuffer = makeBlobBatchBuffer(!opts.isNative);
       let versionCalls = 0;
+      let snapshotCalls = 0;
+      let querySnapshotBindings = 0;
       let executeCalls = 0;
       let fetchBlobsCalls = 0;
       let identityCalls = 0;
 
       const makeFakeInner = () => ({
+        onQuerySnapshot(pinned: NativeTable) {
+          expect(pinned).toBe(snapshot);
+          querySnapshotBindings += 1;
+          return this;
+        },
         execute() {
           executeCalls += 1;
           let sent = false;
           return Promise.resolve({
             schema: () => batchBuffer,
             next: async () => {
-              if (sent) return null;
+              if (sent) {
+                opts.onCollectComplete?.();
+                return null;
+              }
               sent = true;
               return batchBuffer;
             },
@@ -756,8 +770,12 @@ describe("query preparation timeout enforcement", () => {
         },
       });
 
+      const version = async () => {
+        versionCalls += 1;
+        return 1n;
+      };
       const snapshot = {
-        version: async () => 1n,
+        version,
         blobColumns: async () => ["image"],
         fetchBlobs: async () => {
           fetchBlobsCalls += 1;
@@ -770,52 +788,52 @@ describe("query preparation timeout enforcement", () => {
 
       const table = {
         isNative: () => opts.isNative,
-        querySnapshot: async () => snapshot,
+        querySnapshot: async () => {
+          snapshotCalls += 1;
+          return snapshot;
+        },
         querySnapshotWithIdentity: async () => {
           identityCalls += 1;
           if (opts.snapshotIdentityGate) {
             await opts.snapshotIdentityGate;
           }
+          await Promise.resolve();
+          opts.onIdentityComplete?.();
           return snapshot;
         },
-        version: async () => {
-          versionCalls += 1;
-          if (opts.postCollectVersionGate) {
-            await opts.postCollectVersionGate;
-          }
-          return 1n;
-        },
+        version,
       };
 
       return {
         table: table as unknown as NativeTable,
         makeFakeInner,
         getVersionCalls: () => versionCalls,
+        getSnapshotCalls: () => snapshotCalls,
+        getQuerySnapshotBindings: () => querySnapshotBindings,
         getExecuteCalls: () => executeCalls,
         getFetchBlobsCalls: () => fetchBlobsCalls,
         getIdentityCalls: () => identityCalls,
       };
     };
 
-    // 1. Embedded post-collect table.version() is bounded by timeoutMs.
-    const versionGate = createDeferred<void>();
-    pendingReleases.push(() => versionGate.resolve());
-    const slowVersionFake = makeBlobFakeTable({
-      isNative: true,
-      postCollectVersionGate: versionGate.promise,
-    });
-    const slowVersionQuery = new VectorQuery(
-      async () => slowVersionFake.makeFakeInner() as never,
-      { table: slowVersionFake.table, withRowId: false },
+    // 1. Embedded binds the query and payload reads to the same snapshot
+    //    without looking up a numeric version (before or after collecting).
+    const embeddedFake = makeBlobFakeTable({ isNative: true });
+    const embeddedQuery = new VectorQuery(
+      async () => embeddedFake.makeFakeInner() as never,
+      { table: embeddedFake.table, withRowId: false },
     );
-    const versionStart = Date.now();
-    await expect(
-      slowVersionQuery.toArrow({ blobMode: "bytes", timeoutMs: 30 }),
-    ).rejects.toThrow(LanceTimeoutError);
-    expect(Date.now() - versionStart).toBeLessThan(1500);
-    expect(slowVersionFake.getVersionCalls()).toBe(1);
-    expect(slowVersionFake.getFetchBlobsCalls()).toBe(0);
-    versionGate.resolve();
+    const embeddedRows = await embeddedQuery.toArrow({
+      blobMode: "bytes",
+      timeoutMs: 1000,
+    });
+    expect(embeddedRows.getChild("image")?.get(0)).toEqual(
+      new Uint8Array([65]),
+    );
+    expect(embeddedFake.getSnapshotCalls()).toBe(1);
+    expect(embeddedFake.getQuerySnapshotBindings()).toBe(1);
+    expect(embeddedFake.getVersionCalls()).toBe(0);
+    expect(embeddedFake.getFetchBlobsCalls()).toBe(1);
 
     // 2. Embedded snapshot.fetchBlobs() is bounded by timeoutMs.
     const fetchGate = createDeferred<void>();
@@ -884,5 +902,65 @@ describe("query preparation timeout enforcement", () => {
     expect(Date.now() - remoteFetchStart).toBeLessThan(1500);
     expect(slowRemoteFetchFake.getFetchBlobsCalls()).toBe(1);
     remoteFetchGate.resolve();
+
+    // 4. Finishing a stage after the deadline must not start the next call
+    //    or reset the timeout. Control the clock instead of sleeping.
+    let now = Date.now();
+    const clock = jest.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const spentEmbeddedFake = makeBlobFakeTable({
+        isNative: true,
+        onCollectComplete: () => {
+          now += 100;
+        },
+      });
+      const spentEmbeddedQuery = new VectorQuery(
+        async () => spentEmbeddedFake.makeFakeInner() as never,
+        { table: spentEmbeddedFake.table, withRowId: false },
+      );
+      await expect(
+        spentEmbeddedQuery.toArrow({ blobMode: "bytes", timeoutMs: 100 }),
+      ).rejects.toThrow("Query timeout after 100 ms");
+      expect(spentEmbeddedFake.getExecuteCalls()).toBe(1);
+      expect(spentEmbeddedFake.getFetchBlobsCalls()).toBe(0);
+
+      const spentRemoteFake = makeBlobFakeTable({
+        isNative: false,
+        onCollectComplete: () => {
+          now += 100;
+        },
+      });
+      const spentRemoteQuery = new VectorQuery(
+        async () => spentRemoteFake.makeFakeInner() as never,
+        { table: spentRemoteFake.table, withRowId: false },
+      );
+      await expect(
+        spentRemoteQuery.toArrow({ blobMode: "bytes", timeoutMs: 100 }),
+      ).rejects.toThrow("Query timeout after 100 ms");
+      expect(spentRemoteFake.getExecuteCalls()).toBe(1);
+      expect(spentRemoteFake.getIdentityCalls()).toBe(0);
+
+      const partialRemoteFake = makeBlobFakeTable({
+        isNative: false,
+        onCollectComplete: () => {
+          now += 70;
+        },
+        onIdentityComplete: () => {
+          now += 30;
+        },
+      });
+      const partialRemoteQuery = new VectorQuery(
+        async () => partialRemoteFake.makeFakeInner() as never,
+        { table: partialRemoteFake.table, withRowId: false },
+      );
+      await expect(
+        partialRemoteQuery.toArrow({ blobMode: "bytes", timeoutMs: 100 }),
+      ).rejects.toThrow("Query timeout after 100 ms");
+      expect(partialRemoteFake.getExecuteCalls()).toBe(1);
+      expect(partialRemoteFake.getIdentityCalls()).toBe(1);
+      expect(partialRemoteFake.getFetchBlobsCalls()).toBe(0);
+    } finally {
+      clock.mockRestore();
+    }
   });
 });
