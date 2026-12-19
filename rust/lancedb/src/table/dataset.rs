@@ -263,7 +263,8 @@ impl DatasetConsistencyWrapper {
 
     /// Capture a writable dataset and its branch together, after applying the
     /// normal consistency policy. A checkout after this sample cannot retarget it.
-    pub(crate) async fn writable_dataset(&self) -> Result<Arc<Dataset>> {
+    #[doc(hidden)]
+    pub async fn writable_dataset(&self) -> Result<Arc<Dataset>> {
         self.ensure_mutable()?;
         self.get().await?;
         let state = self.state.lock()?;

@@ -6,6 +6,7 @@
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
+import numpy as np
 import pyarrow as pa
 import pytest
 import pytest_asyncio
@@ -92,6 +93,14 @@ class TestExprConstruction:
             ("0E-7", pa.decimal128(12, 7)),
             ("-0E+3", pa.decimal128(12, 0)),
             ("1E-38", pa.decimal128(38, 38)),
+            (
+                "0.50000000000000000000000000000000000000",
+                pa.decimal128(38, 38),
+            ),
+            (
+                "-0.99999999999999999999999999999999999999",
+                pa.decimal128(38, 38),
+            ),
             ("1E+37", pa.decimal128(38, 0)),
             ("1.234567890123456789012345678901234567E+37", pa.decimal128(38, 0)),
             ("0E+128", pa.decimal128(1, 0)),
@@ -604,7 +613,8 @@ class TestExprProjection:
     @pytest.mark.asyncio
     async def test_select_empty_dict(self, simple_table, tmp_db_async):
         result = simple_table.search().select({}).to_arrow()
-        assert result.equals(simple_table.search().to_arrow())
+        assert result.schema == pa.schema([])
+        assert result.num_rows == 5
 
         async_table = await tmp_db_async.open_table(simple_table.name)
         result = await async_table.query().select({}).to_arrow()
@@ -762,6 +772,18 @@ class TestExtendedTypeIntegration:
         assert result.num_rows == 1
         assert result["date"][0].as_py() == date(2024, 1, 1)
 
+    @pytest.mark.parametrize("tz", [None, "America/New_York"])
+    def test_pandas_timestamp_nanoseconds(self, tz):
+        pd = pytest.importorskip("pandas")
+        db = lancedb.connect("memory://")
+        timestamps = pa.array([-1, 0, 1], type=pa.timestamp("ns", tz))
+        table = db.create_table("events", pa.table({"id": [1, 2, 3], "ts": timestamps}))
+
+        for ticks, expected in [(-1, 1), (0, 2), (1, 3)]:
+            instant = pd.Timestamp(ticks, unit="ns", tz=tz)
+            rows = table.search().where(col("ts") == lit(instant)).select(["id"])
+            assert rows.to_list() == [{"id": expected}]
+
     def test_decimal_integration(self, tmp_path):
         """A Decimal literal must retain full 128-bit precision in a filter.
 
@@ -784,6 +806,13 @@ class TestExtendedTypeIntegration:
         assert result.num_rows == 1
         assert result["val"][0].as_py() == low
 
+        class Price(Decimal):
+            def __str__(self):
+                return f"${super().__str__()}"
+
+        result = table.search().where(col("val") == lit(Price(high))).to_arrow()
+        assert result["val"].to_pylist() == [high]
+
     def test_binary_integration(self, type_check_table):
         """Verify that Binary literals are correctly filtered."""
         result = (
@@ -791,6 +820,44 @@ class TestExtendedTypeIntegration:
         )
         assert result.num_rows == 1
         assert result["binary"][0].as_py() == b"\x01"
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            -(2**63) - 1,
+            2**64,
+            10**400,
+            -(10**400),
+        ],
+    )
+    def test_out_of_range_int_literal_raises_overflow(self, value):
+        """Out-of-range ints must raise OverflowError instead of coercing to f64."""
+        with pytest.raises(OverflowError, match="64-bit integer range"):
+            lit(value)
+        with pytest.raises(OverflowError, match="64-bit integer range"):
+            _ = col("id") == value
+
+    def test_64bit_int_boundary_literals(self, tmp_path):
+        """Exact i64::MIN, i64::MAX, and u64::MAX boundaries remain accepted."""
+        db = lancedb.connect(str(tmp_path / "int_boundaries"))
+        signed = db.create_table(
+            "signed",
+            pa.table({"id": pa.array([-(2**63), 0, 2**63 - 1], type=pa.int64())}),
+        )
+        assert signed.search().where(col("id") == lit(-(2**63))).to_list() == [
+            {"id": -(2**63)}
+        ]
+        assert signed.search().where(col("id") == lit(2**63 - 1)).to_list() == [
+            {"id": 2**63 - 1}
+        ]
+
+        unsigned = db.create_table(
+            "unsigned",
+            pa.table({"id": pa.array([0, 2**63, 2**64 - 1], type=pa.uint64())}),
+        )
+        assert unsigned.search().where(col("id") == lit(2**64 - 1)).to_list() == [
+            {"id": 2**64 - 1}
+        ]
 
 
 # ── bytes / binary column integration tests ───────────────────────────────────
@@ -830,6 +897,29 @@ class TestExprIsin:
     def test_isin_filter(self, simple_table):
         result = simple_table.search().where(col("id").isin([1, 3, 5])).to_arrow()
         assert result.num_rows == 3
+
+
+@pytest.mark.parametrize(
+    "target, value, ids",
+    [
+        (col("id"), np.int64(3), [3]),
+        (col("id"), np.int32(3), [3]),
+        (col("score"), np.float32(1.5), [1]),
+        (col("id") == 3, np.bool_(True), [3]),
+    ],
+)
+def test_numpy_scalar_literal(simple_table, target, value, ids):
+    assert lit(value).to_sql() == lit(value.item()).to_sql()
+    result = simple_table.search().where(target == value).to_arrow()
+    assert result["id"].to_pylist() == ids
+
+
+def test_numpy_isin_and_unsupported_values(simple_table):
+    result = simple_table.search().where(col("id").isin(np.array([1, 3]))).to_arrow()
+    assert result["id"].to_pylist() == [1, 3]
+    for value in (np.timedelta64(3, "ns"), np.datetime64("2024-01-01"), np.array(3)):
+        with pytest.raises(TypeError, match="Unsupported literal type"):
+            lit(value)
 
 
 class TestExprBytesIntegration:
@@ -877,6 +967,39 @@ class TestExprDatetimeTimezoneIntegration:
         result = table.search().where(col("ts") == lit(ts)).to_list()
         assert len(result) == 1
         assert result[0]["id"] == 1
+
+    @pytest.mark.parametrize(
+        "ts", [datetime.max, datetime.max.replace(tzinfo=timezone.utc)]
+    )
+    def test_lit_preserves_last_microsecond(self, tmp_path, ts):
+        db = lancedb.connect(str(tmp_path))
+        table = db.create_table(
+            "t", [{"ts": ts - timedelta(microseconds=1)}, {"ts": ts}]
+        )
+        result = table.search().where(col("ts") == lit(ts)).to_list()
+        assert result == [{"ts": ts}]
+
+    @pytest.mark.parametrize(
+        "year, offset",
+        [
+            (1, None),
+            (1, timedelta(hours=1)),
+            (2500, None),
+            (2500, timedelta(hours=5, minutes=30)),
+        ],
+    )
+    def test_lit_preserves_microseconds_far_from_epoch(self, tmp_path, year, offset):
+        ts = datetime(year, 1, 1, microsecond=1)
+        value = ts if offset is None else (ts + offset).replace(tzinfo=timezone(offset))
+        expr = lit(value)
+        assert ts.isoformat(sep=" ") in expr.to_sql()
+
+        db = lancedb.connect(str(tmp_path))
+        table = db.create_table(
+            "t", [{"ts": ts}, {"ts": ts + timedelta(microseconds=1)}]
+        )
+        result = table.search().where(col("ts") == expr).to_list()
+        assert result == [{"ts": ts}]
 
     def test_both_same_timezone_match(self, tmp_path):
         """Table UTC + lit UTC for the same instant must match."""

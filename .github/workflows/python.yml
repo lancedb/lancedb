@@ -121,12 +121,19 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install
         run: |
-          pip install --extra-index-url https://pypi.fury.io/lance-format/ --extra-index-url https://pypi.fury.io/lancedb/ -e .[tests,dev,embeddings]
+          # Reuse the editable build with Torch without changing distribution wheels.
+          MATURIN_PEP517_ARGS="--features test-object-store-provider" \
+            pip install --extra-index-url https://pypi.fury.io/lance-format/ --extra-index-url https://pypi.fury.io/lancedb/ -e .[tests,dev,embeddings]
           pip install mlx
       - name: Test remote torch data loader
         run: |
           python -c "import torch"
           pytest python/tests/test_torch.py::test_remote_permutation_dataloader_multiprocessing -q -rs
+      - name: Test object store providers
+        run: |
+          # Missing debug or feature exports would silently skip provider tests.
+          python -c "from lancedb._lancedb import _test_object_store_provider_capsule, _test_versioned_object_store_provider_capsule"
+          pytest -v -rs python/tests/test_object_store_provider.py
       - name: Doctest
         run: pytest --doctest-modules python/lancedb
   linux:

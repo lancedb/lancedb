@@ -162,7 +162,7 @@ fn mask_array(array: &ArrayRef, field: &Field, ancestors: Option<&NullBuffer>) -
                 item.clone(),
                 list.offsets().clone(),
                 mask_array(list.values(), item, None)?,
-                list.nulls().cloned(),
+                NullBuffer::union(list.nulls(), ancestors),
             )?))
         }
         DataType::LargeList(item) => {
@@ -171,7 +171,7 @@ fn mask_array(array: &ArrayRef, field: &Field, ancestors: Option<&NullBuffer>) -
                 item.clone(),
                 list.offsets().clone(),
                 mask_array(list.values(), item, None)?,
-                list.nulls().cloned(),
+                NullBuffer::union(list.nulls(), ancestors),
             )?))
         }
         DataType::FixedSizeList(item, size) => {
@@ -180,7 +180,7 @@ fn mask_array(array: &ArrayRef, field: &Field, ancestors: Option<&NullBuffer>) -
                 item.clone(),
                 *size,
                 mask_array(list.values(), item, None)?,
-                list.nulls().cloned(),
+                NullBuffer::union(list.nulls(), ancestors),
                 list.len(),
             )?))
         }
@@ -433,5 +433,267 @@ mod tests {
         assert_eq!(masked_list.len(), 3);
         assert_eq!(masked_list.values().len(), 0);
         assert!(masked_list.nulls().is_none());
+    }
+
+    #[test]
+    fn test_list_descriptors_inherit_ancestor_struct_nulls() {
+        let (item, values) = descriptor();
+        let row_values = values.slice(0, 3);
+        let list_nulls = NullBuffer::from(vec![true, true, false]);
+        let struct_nulls = NullBuffer::from(vec![true, false, true, true, true]);
+        for (name, nullable_child, list_array, expected_nulls) in [
+            (
+                "list",
+                true,
+                Arc::new(ListArray::new(
+                    item.clone(),
+                    OffsetBuffer::new(vec![0, 1, 2, 3].into()),
+                    row_values.clone(),
+                    Some(list_nulls.clone()),
+                )) as ArrayRef,
+                vec![true, false, false],
+            ),
+            (
+                "large_list",
+                true,
+                Arc::new(LargeListArray::new(
+                    item.clone(),
+                    OffsetBuffer::new(vec![0_i64, 1, 2, 3].into()),
+                    row_values.clone(),
+                    Some(list_nulls.clone()),
+                )),
+                vec![true, false, false],
+            ),
+            (
+                "fixed_list",
+                true,
+                Arc::new(FixedSizeListArray::new(
+                    item.clone(),
+                    1,
+                    row_values.clone(),
+                    Some(list_nulls),
+                )),
+                vec![true, false, false],
+            ),
+            (
+                "non_null_fixed_list",
+                false,
+                Arc::new(FixedSizeListArray::new(
+                    item.clone(),
+                    1,
+                    row_values.clone(),
+                    None,
+                )),
+                vec![true, false, true],
+            ),
+            (
+                "non_null_list",
+                false,
+                Arc::new(ListArray::new(
+                    item.clone(),
+                    OffsetBuffer::new(vec![0, 1, 2, 3].into()),
+                    row_values.clone(),
+                    None,
+                )),
+                vec![true, false, true],
+            ),
+            (
+                "non_null_large_list",
+                false,
+                Arc::new(LargeListArray::new(
+                    item.clone(),
+                    OffsetBuffer::new(vec![0_i64, 1, 2, 3].into()),
+                    row_values,
+                    None,
+                )),
+                vec![true, false, true],
+            ),
+        ] {
+            let child_field = Arc::new(Field::new(
+                name,
+                list_array.data_type().clone(),
+                nullable_child,
+            ));
+            let parent_field = Arc::new(Field::new(
+                "parent",
+                DataType::Struct(vec![child_field.clone()].into()),
+                true,
+            ));
+            let parent_array: ArrayRef = Arc::new(StructArray::new(
+                vec![child_field].into(),
+                vec![list_array],
+                Some(struct_nulls.slice(0, 3)),
+            ));
+            let masked = mask_array(&parent_array, &parent_field, None).unwrap();
+            let extracted = masked.as_struct().column(0);
+            assert_eq!(
+                extracted.nulls().unwrap(),
+                &NullBuffer::from(expected_nulls.clone()),
+                "{name}"
+            );
+
+            let sliced = parent_array.slice(1, 2);
+            let masked_sliced = mask_array(&sliced, &parent_field, None).unwrap();
+            let extracted_sliced = masked_sliced.as_struct().column(0);
+            assert_eq!(extracted_sliced.len(), 2, "{name}");
+            assert_eq!(extracted_sliced.is_null(0), !expected_nulls[1], "{name}");
+            assert_eq!(extracted_sliced.is_null(1), !expected_nulls[2], "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_datafusion_get_field_non_nullable_child_under_nullable_struct() {
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::functions::core::get_field;
+        use datafusion::prelude::SessionContext;
+        use datafusion_common::ScalarValue;
+        use datafusion_physical_expr::{ScalarFunctionExpr, expressions::Literal};
+
+        let raw_blob_field = Arc::new(
+            BLOB_V2_DESC_FIELD
+                .clone()
+                .with_name("blob")
+                .with_nullable(false),
+        );
+        let DataType::Struct(raw_desc_fields) = raw_blob_field.data_type().clone() else {
+            unreachable!()
+        };
+        let raw_desc_columns: Vec<ArrayRef> = vec![
+            Arc::new(UInt8Array::from(vec![0; 3])),
+            Arc::new(UInt64Array::from(vec![10; 3])),
+            Arc::new(UInt64Array::from(vec![9, 5, 0])),
+            Arc::new(UInt32Array::from(vec![0; 3])),
+            Arc::new(StringArray::from(vec![""; 3])),
+        ];
+        let raw_desc: ArrayRef =
+            Arc::new(StructArray::new(raw_desc_fields, raw_desc_columns, None));
+
+        let list_array: ArrayRef = Arc::new(ListArray::new(
+            raw_blob_field.clone(),
+            OffsetBuffer::new(vec![0, 1, 2, 3].into()),
+            raw_desc.clone(),
+            None,
+        ));
+        let large_list_array: ArrayRef = Arc::new(LargeListArray::new(
+            raw_blob_field.clone(),
+            OffsetBuffer::new(vec![0_i64, 1, 2, 3].into()),
+            raw_desc.clone(),
+            None,
+        ));
+        let fixed_list_array: ArrayRef = Arc::new(FixedSizeListArray::new(
+            raw_blob_field.clone(),
+            1,
+            raw_desc.clone(),
+            None,
+        ));
+        let nested_blobs_field = Arc::new(Field::new(
+            "nested_blobs",
+            list_array.data_type().clone(),
+            false,
+        ));
+        let nested_struct_field = Arc::new(Field::new(
+            "nested",
+            DataType::Struct(vec![raw_blob_field.clone(), nested_blobs_field.clone()].into()),
+            false,
+        ));
+        let nested_struct: ArrayRef = Arc::new(StructArray::new(
+            vec![raw_blob_field, nested_blobs_field].into(),
+            vec![raw_desc, list_array.clone()],
+            None,
+        ));
+
+        let parent_fields: arrow_schema::Fields = vec![
+            Arc::new(Field::new("blobs", list_array.data_type().clone(), false)),
+            Arc::new(Field::new(
+                "large_blobs",
+                large_list_array.data_type().clone(),
+                false,
+            )),
+            Arc::new(Field::new(
+                "fixed_blobs",
+                fixed_list_array.data_type().clone(),
+                false,
+            )),
+            nested_struct_field,
+        ]
+        .into();
+        let parent_nulls = NullBuffer::from(vec![true, false, true]);
+        let parent_array: ArrayRef = Arc::new(StructArray::new(
+            parent_fields.clone(),
+            vec![
+                list_array,
+                large_list_array,
+                fixed_list_array,
+                nested_struct,
+            ],
+            Some(parent_nulls),
+        ));
+        let parent_field = Field::new("parent", DataType::Struct(parent_fields), true);
+        let schema = Arc::new(Schema::new(vec![parent_field]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![parent_array]).unwrap();
+
+        let ctx = SessionContext::new();
+        let col_parent: Arc<dyn PhysicalExpr> = Arc::new(Column::new("parent", 0));
+        let config = ctx.state().config_options().clone();
+
+        for (input_batch, expected_nulls) in [
+            (batch.clone(), vec![false, true, false]),
+            (batch.slice(1, 2), vec![true, false]),
+        ] {
+            let source =
+                MemorySourceConfig::try_new_exec(&[vec![input_batch]], schema.clone(), None)
+                    .unwrap();
+            let masked = mask_plan(source).unwrap();
+            let masked_schema = masked.schema();
+
+            let make_get_field = |path: &[&str]| -> Arc<dyn PhysicalExpr> {
+                let mut args = vec![col_parent.clone()];
+                args.extend(
+                    path.iter()
+                        .map(|name| Arc::new(Literal::new(ScalarValue::from(*name))) as _),
+                );
+                Arc::new(
+                    ScalarFunctionExpr::try_new(get_field(), args, &masked_schema, config.clone())
+                        .unwrap(),
+                )
+            };
+
+            let projection = Arc::new(
+                ProjectionExec::try_new(
+                    vec![
+                        (make_get_field(&["blobs"]), "blobs".to_string()),
+                        (make_get_field(&["large_blobs"]), "large_blobs".to_string()),
+                        (make_get_field(&["fixed_blobs"]), "fixed_blobs".to_string()),
+                        (make_get_field(&["nested"]), "nested".to_string()),
+                        (
+                            make_get_field(&["nested", "blob"]),
+                            "nested_blob".to_string(),
+                        ),
+                        (
+                            make_get_field(&["nested", "blob", "size"]),
+                            "nested_size".to_string(),
+                        ),
+                        (
+                            make_get_field(&["nested", "nested_blobs"]),
+                            "nested_blobs".to_string(),
+                        ),
+                    ],
+                    masked,
+                )
+                .unwrap(),
+            );
+            let batches = datafusion_physical_plan::collect(projection, ctx.task_ctx())
+                .await
+                .unwrap();
+            assert_eq!(batches.len(), 1);
+            let out = &batches[0];
+            for index in 0..out.num_columns() {
+                let col = out.column(index);
+                assert_eq!(col.len(), expected_nulls.len(), "col {index}");
+                for (row, &is_null) in expected_nulls.iter().enumerate() {
+                    assert_eq!(col.is_null(row), is_null, "col {index} row {row}");
+                }
+            }
+        }
     }
 }

@@ -92,6 +92,8 @@ pub struct RTEStats {
 pub(crate) struct GetRTEStatsResponse {
     #[serde(default)]
     pub rte_stats: Option<RTEStats>,
+    #[serde(default)]
+    pub checkpoint: Option<serde_json::Value>,
 }
 
 #[cfg(test)]

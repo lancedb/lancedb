@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import importlib.util
+import os
+from uuid import uuid4
 
 import pyarrow as pa
 import pytest
@@ -15,7 +17,182 @@ from lancedb.exceptions import (
     QueryMismatchError,
     SnapshotMismatchError,
 )
+from lancedb.index import FTS
 from lancedb.query_result import QueryMetadata, QueryPage, TotalHits
+
+
+@pytest.fixture(params=["embedded", "enterprise"])
+def pagination_connection_args(tmp_path, request):
+    if request.param == "embedded":
+        return {"uri": tmp_path}
+    port = os.environ.get("LANCEDB_PAGINATION_TEST_PORT")
+    if port is None:
+        pytest.skip("Set LANCEDB_PAGINATION_TEST_PORT for an isolated Sophon server")
+    return {
+        "uri": "db://dev",
+        "api_key": "sk_localtest",
+        "host_override": f"http://127.0.0.1:{int(port)}",
+    }
+
+
+@pytest.fixture
+def order_rows():
+    return [
+        {"id": 1, "tenant": 8, "score": 1},
+        {"id": 2, "tenant": 7, "score": 20},
+        {"id": 3, "tenant": 7, "score": 10},
+        {"id": 4, "tenant": 7, "score": None},
+        {"id": 5, "tenant": 7, "score": 20},
+    ]
+
+
+def test_sync_cursor_conformance(pagination_connection_args, order_rows):
+    db = lancedb.connect(**pagination_connection_args)
+    name = f"pagination_{uuid4().hex}"
+    table = db.create_table(name, order_rows)
+    try:
+        first_scan = table.search().select(["id"]).paginate(2).to_page()
+        assert [row["id"] for row in first_scan.to_list()] == [1, 2]
+        assert first_scan.has_more is True
+        scan = (
+            table.search()
+            .select(["id"])
+            .paginate(3, page_token=first_scan.next_page_token)
+            .to_page()
+        )
+        assert [row["id"] for row in scan.to_list()] == [3, 4, 5]
+        assert scan.next_page_token is None
+
+        # --8<-- [start:ordered_sync]
+        token = None
+        pages = []
+        while True:
+            page = (
+                table.search()
+                .where("tenant = 7")
+                .order_by([("score", "asc")])
+                .select(["id"])
+                .paginate(2, page_token=token, max_results=3)
+                .to_page()
+            )
+            pages.append([row["id"] for row in page.to_list()])
+            token = page.next_page_token
+            if token is None:
+                break
+        # --8<-- [end:ordered_sync]
+        assert pages == [[3, 2], [5]]
+
+        query = table.search().where("tenant = 7").select(["id"])
+        capped = query.paginate(10, max_results=1).to_page()
+        assert [row["id"] for row in capped.to_list()] == [2]
+        assert capped.has_more is False
+    finally:
+        db.drop_table(name)
+
+
+@pytest.mark.asyncio
+async def test_async_cursor_conformance(pagination_connection_args, order_rows):
+    db = await lancedb.connect_async(**pagination_connection_args)
+    name = f"pagination_{uuid4().hex}"
+    table = await db.create_table(name, order_rows)
+    try:
+        first_scan = await table.query().select(["id"]).paginate(2).to_page()
+        assert [row["id"] for row in first_scan.to_list()] == [1, 2]
+        assert first_scan.has_more is True
+        scan = await (
+            table.query()
+            .select(["id"])
+            .paginate(3, page_token=first_scan.next_page_token)
+            .to_page()
+        )
+        assert [row["id"] for row in scan.to_list()] == [3, 4, 5]
+        assert scan.next_page_token is None
+
+        # --8<-- [start:ordered_async]
+        token = None
+        pages = []
+        while True:
+            page = await (
+                table.query()
+                .where("tenant = 7")
+                .order_by([("score", "asc")])
+                .select(["id"])
+                .paginate(2, page_token=token, max_results=3)
+                .to_page()
+            )
+            pages.append([row["id"] for row in page.to_list()])
+            token = page.next_page_token
+            if token is None:
+                break
+        # --8<-- [end:ordered_async]
+        assert pages == [[3, 2], [5]]
+
+        query = table.query().where("tenant = 7").select(["id"])
+        capped = await query.paginate(10, max_results=1).to_page()
+        assert [row["id"] for row in capped.to_list()] == [2]
+        assert capped.has_more is False
+    finally:
+        await db.drop_table(name)
+
+
+def test_sync_fts_ties_across_cursor_pages(tmp_path):
+    db = lancedb.connect(tmp_path)
+    expected_ids = list(range(12))
+    table = db.create_table(
+        "documents", pa.table({"id": expected_ids, "text": ["alpha"] * 12})
+    )
+    table.create_index("text", config=FTS())
+
+    token = None
+    ids = []
+    scores = set()
+    for size in (5, 3, 4):
+        page = (
+            table.search("alpha", query_type="fts", fts_columns="text")
+            .select(["id", "_score"])
+            .paginate(size, page_token=token)
+            .to_page()
+        )
+        assert len(page) == size
+        rows = page.to_list()
+        ids.extend(row["id"] for row in rows)
+        scores.update(row["_score"] for row in rows)
+        token = page.next_page_token
+        assert page.has_more is (len(ids) < len(expected_ids))
+    assert token is None
+    assert ids == expected_ids
+    assert len(scores) == 1
+
+
+@pytest.mark.asyncio
+async def test_async_fts_ties_across_cursor_pages(tmp_path):
+    db = await lancedb.connect_async(tmp_path)
+    expected_ids = list(range(12))
+    table = await db.create_table(
+        "documents", pa.table({"id": expected_ids, "text": ["alpha"] * 12})
+    )
+    await table.create_index("text", config=FTS())
+
+    token = None
+    ids = []
+    scores = set()
+    for size in (5, 3, 4):
+        page = await (
+            table.query()
+            .nearest_to_text("alpha", columns="text")
+            .select(["id", "_score"])
+            .paginate(size, page_token=token)
+            .to_page()
+        )
+        assert len(page) == size
+        rows = page.to_list()
+        ids.extend(row["id"] for row in rows)
+        scores.update(row["_score"] for row in rows)
+        token = page.next_page_token
+        assert page.has_more is (len(ids) < len(expected_ids))
+    assert token is None
+    assert ids == expected_ids
+    assert len(scores) == 1
 
 
 def test_query_metadata_one_arg_backward_compat():
@@ -174,13 +351,24 @@ def test_sync_d1_guards_and_error_types(tmp_path):
             2
         ).explain_plan()
 
-    # Vector and hybrid search fail closed with PaginationUnsupportedError.
-    with pytest.raises(PaginationUnsupportedError):
-        table.search([1.0, 0.0]).paginate(2).to_page()
+    # Hybrid and multi-vector search fail closed with PaginationUnsupportedError;
+    # single-vector search paginates end-to-end across pages.
+    vp1 = table.search([1.0, 0.0]).paginate(2).to_page()
+    assert len(vp1) == 2
+    assert vp1.has_more is True
+    vp2 = table.search([1.0, 0.0]).paginate(2, page_token=vp1.next_page_token).to_page()
+    assert len(vp2) == 1
+    assert vp2.has_more is False
+    assert sorted([r["id"] for r in vp1.to_list() + vp2.to_list()]) == [1, 2, 3]
+
     with pytest.raises(PaginationUnsupportedError):
         table.search(query_type="hybrid").vector([1.0, 0.0]).text("hello").paginate(
             2
         ).to_page()
+    with pytest.raises(PaginationUnsupportedError):
+        table.search([[1.0, 0.0], [0.0, 1.0]]).paginate(2).to_page()
+    with pytest.raises(ValueError):
+        table.search([1.0, 0.0]).limit(5).paginate(2).to_page()
 
     # Namespace query pushdown fails closed with PaginationUnsupportedError.
     orig_pushdown = table._uses_python_query_pushdown
@@ -218,6 +406,49 @@ def test_sync_d1_guards_and_error_types(tmp_path):
         recreated.add([{"id": 200, "text": "more", "vector": [1.0, 1.0]}])
     with pytest.raises(SnapshotMismatchError):
         recreated.search().paginate(1, page_token=old_token).to_page()
+
+
+@pytest.mark.asyncio
+async def test_async_vector_pagination_pinned_snapshot_and_max_results(tmp_path):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table(
+        "vec_items",
+        data=[
+            {"id": 1, "vector": [0.0, 0.0]},
+            {"id": 2, "vector": [1.0, 0.0]},
+            {"id": 3, "vector": [2.0, 0.0]},
+            {"id": 4, "vector": [3.0, 0.0]},
+        ],
+    )
+
+    p1 = await table.query().nearest_to([0.0, 0.0]).paginate(2).to_page()
+    assert [row["id"] for row in p1.to_list()] == [1, 2]
+    assert p1.has_more is True
+
+    # Intervening closer append must not leak into pinned page 2.
+    await table.add([{"id": 99, "vector": [0.0, 0.0]}])
+    p2 = (
+        await table.query()
+        .nearest_to([0.0, 0.0])
+        .paginate(2, page_token=p1.next_page_token)
+        .to_page()
+    )
+    assert [row["id"] for row in p2.to_list()] == [3, 4]
+    assert p2.has_more is False
+
+    capped = (
+        await table.query().nearest_to([0.0, 0.0]).paginate(2, max_results=3).to_page()
+    )
+    assert len(capped) == 2
+    assert capped.has_more is True
+    capped2 = (
+        await table.query()
+        .nearest_to([0.0, 0.0])
+        .paginate(2, page_token=capped.next_page_token, max_results=3)
+        .to_page()
+    )
+    assert len(capped2) == 1
+    assert capped2.has_more is False
 
 
 @pytest.mark.asyncio
@@ -274,7 +505,7 @@ async def test_async_three_row_default_options_tokens_cancellation_and_to_page(
     with pytest.raises(ValueError):
         await table.query().paginate(2).offset(0).to_page()
     with pytest.raises(PaginationUnsupportedError):
-        await table.query().nearest_to([1.0, 0.0]).paginate(2).to_page()
+        await table.query().nearest_to([[1.0, 0.0], [0.0, 1.0]]).paginate(2).to_page()
     with pytest.raises(PaginationUnsupportedError):
         await table.query().paginate(2).explain_plan()
     with pytest.raises(PaginationUnsupportedError):
@@ -305,6 +536,8 @@ async def test_async_three_row_default_options_tokens_cancellation_and_to_page(
     with pytest.raises(ValueError, match="to_page"):
         await fts_query.to_arrow()
     with pytest.raises(PaginationUnsupportedError):
+        await table.query().paginate(1).nearest_to([[1.0, 0.0], [0.0, 1.0]]).to_page()
+    with pytest.raises(ValueError):
         await table.query().paginate(1).nearest_to([1.0, 0.0]).to_page()
 
 

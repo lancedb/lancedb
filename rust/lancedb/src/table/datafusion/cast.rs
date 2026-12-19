@@ -500,6 +500,17 @@ pub(super) fn validate_cast_extensions(input: &Field, target: &Field, path: &str
     )
 }
 
+/// Check extension declarations before an SDK normalizes a write schema.
+#[doc(hidden)]
+pub fn validate_schema_cast_extensions(input: &Schema, target: &Schema) -> Result<()> {
+    for field in input.fields() {
+        if let Ok(destination) = target.field_with_name(field.name()) {
+            validate_cast_extensions(field, destination, field.name())?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_mapped_field(
     input: &Field,
     target: &Field,

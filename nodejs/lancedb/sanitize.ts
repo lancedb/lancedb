@@ -507,6 +507,10 @@ function sanitizeTypeWithContext(
   if (cached !== undefined) {
     return cached;
   }
+  if (isOwnDataType(typeLike)) {
+    context.types.set(typeLike, typeLike);
+    return typeLike;
+  }
   if (
     !("typeId" in typeLike) ||
     !(
@@ -666,11 +670,26 @@ export function sanitizeField(fieldLike: unknown): Field {
   return sanitizeFieldWithContext(fieldLike, createSanitizationContext());
 }
 
+function isOwnField(field: unknown): field is Field {
+  return isOwnInstance(field, Field) && isOwnDataType(field.type);
+}
+
+function isOwnDataType(type: unknown): type is DataType {
+  if (!isOwnInstance(type, DataType)) {
+    return false;
+  }
+  if (DataType.isDictionary(type)) {
+    return isOwnDataType(type.dictionary) && isOwnDataType(type.indices);
+  }
+  const children = (type as { children?: unknown }).children;
+  return !Array.isArray(children) || children.every(isOwnField);
+}
+
 function sanitizeFieldWithContext(
   fieldLike: unknown,
   context: SanitizationContext,
 ): Field {
-  if (isOwnInstance(fieldLike, Field)) {
+  if (isOwnField(fieldLike)) {
     return fieldLike;
   }
   if (typeof fieldLike !== "object" || fieldLike === null) {
@@ -724,7 +743,10 @@ function sanitizeSchemaWithContext(
   schemaLike: SchemaLike,
   context: SanitizationContext,
 ): Schema {
-  if (isOwnInstance(schemaLike, Schema)) {
+  if (
+    isOwnInstance(schemaLike, Schema) &&
+    schemaLike.fields.every(isOwnField)
+  ) {
     return schemaLike;
   }
   if (typeof schemaLike !== "object" || schemaLike === null) {
@@ -900,7 +922,12 @@ type MappableTypeName = keyof typeof constructorsByTypeName;
 
 export function dataTypeFromName(typeName: string): DataType {
   const normalizedTypeName = typeName.toLowerCase() as MappableTypeName;
-  const _constructor = constructorsByTypeName[normalizedTypeName];
+  const _constructor = Object.prototype.hasOwnProperty.call(
+    constructorsByTypeName,
+    normalizedTypeName,
+  )
+    ? constructorsByTypeName[normalizedTypeName]
+    : undefined;
 
   if (!_constructor) {
     throw new Error("Unrecognized type name in schema: " + typeName);

@@ -20,8 +20,10 @@ except ImportError:
 
 
 def average_pool(last_hidden_state: mx.array, attention_mask: mx.array) -> mx.array:
-    last_hidden = mx.multiply(last_hidden_state, attention_mask[..., None])
-    return last_hidden.sum(axis=1) / attention_mask.sum(axis=1)[..., None]
+    last_hidden = mx.where(attention_mask[..., None] != 0, last_hidden_state, 0)
+    denom = attention_mask.sum(axis=1)[..., None]
+    denom = mx.where(denom == 0, mx.array(1, dtype=denom.dtype), denom)
+    return last_hidden.sum(axis=1) / denom
 
 
 class ModelConfig(BaseModel):
@@ -87,6 +89,7 @@ class TransformerEncoder(nn.Module):
 
 class BertEmbeddings(nn.Module):
     def __init__(self, config: ModelConfig):
+        super().__init__()
         self.word_embeddings = nn.Embedding(config.vocab_size, config.dim)
         self.token_type_embeddings = nn.Embedding(2, config.dim)
         self.position_embeddings = nn.Embedding(
@@ -107,6 +110,7 @@ class BertEmbeddings(nn.Module):
 
 class Bert(nn.Module):
     def __init__(self, config: ModelConfig):
+        super().__init__()
         self.embeddings = BertEmbeddings(config)
         self.encoder = TransformerEncoder(
             num_layers=config.num_hidden_layers,
@@ -142,9 +146,8 @@ class Model:
         self.model = Bert(model_config)
         self.model.load_weights(f"{model_path}/model.npz")
         self.tokenizer = BertTokenizer.from_pretrained("thenlper/gte-large")
-        self.embeddings = []
 
-    def run(self, input_text: List[str]) -> mx.array:
+    def run(self, input_text: List[str], *, normalize: bool = True) -> np.ndarray:
         tokens = self.tokenizer(input_text, return_tensors="np", padding=True)
         tokens = {key: mx.array(v) for key, v in tokens.items()}
 
@@ -153,8 +156,11 @@ class Model:
         embeddings = average_pool(
             last_hidden_state, tokens["attention_mask"].astype(mx.float32)
         )
-        self.embeddings = (
-            embeddings / mx.linalg.norm(embeddings, ord=2, axis=1)[..., None]
-        )
+        if normalize:
+            # Scale each row before squaring to avoid float32 overflow and underflow.
+            scale = mx.max(mx.abs(embeddings), axis=1, keepdims=True)
+            scaled = embeddings / mx.where(scale == 0, 1.0, scale)
+            norms = mx.linalg.norm(scaled, ord=2, axis=1)[..., None]
+            embeddings = scaled / mx.where(norms == 0, 1.0, norms)
 
         return np.array(embeddings.astype(mx.float32))

@@ -857,11 +857,68 @@ def test_scalar_plugin_sync_table_and_job(tmp_path):
         ({"index_type": "zonemap", "params": "{x"}, ValueError, "not valid JSON"),
         ({"index_type": "zonemap", "params": [1]}, TypeError, "got list"),
         ({"index_type": "zonemap", "params": 1}, TypeError, "got int"),
+        # NaN and Infinity are not JSON, even though the standard json
+        # module parses and emits them by default.
+        (
+            {"index_type": "bloomfilter", "params": '{"probability": NaN}'},
+            ValueError,
+            "not valid JSON",
+        ),
+        (
+            {"index_type": "bloomfilter", "params": '{"probability": Infinity}'},
+            ValueError,
+            "not valid JSON",
+        ),
+        (
+            {"index_type": "bloomfilter", "params": '{"probability": -Infinity}'},
+            ValueError,
+            "not valid JSON",
+        ),
+        (
+            {"index_type": "bloomfilter", "params": {"probability": float("nan")}},
+            ValueError,
+            "not valid JSON",
+        ),
+        (
+            {
+                "index_type": "bloomfilter",
+                "params": {"nested": [float("inf")]},
+            },
+            ValueError,
+            "not valid JSON",
+        ),
+        (
+            {"index_type": "bloomfilter", "params": {1: "a"}},
+            TypeError,
+            "keys must be strings",
+        ),
+        (
+            {"index_type": "bloomfilter", "params": {1: "a", "1": "b"}},
+            TypeError,
+            "keys must be strings",
+        ),
+        (
+            {"index_type": "bloomfilter", "params": {"nested": [{1: "a"}]}},
+            TypeError,
+            "keys must be strings",
+        ),
+        (
+            {"index_type": "bloomfilter", "params": {"x": object()}},
+            TypeError,
+            "must be JSON serializable",
+        ),
     ],
 )
 def test_scalar_plugin_rejects_invalid_config(kwargs, error, match):
     with pytest.raises(error, match=match):
         ScalarPlugin(**kwargs)
+
+
+def test_scalar_plugin_rejects_circular_params():
+    params = {}
+    params["self"] = params
+    with pytest.raises(ValueError, match="not valid JSON"):
+        ScalarPlugin("bloomfilter", params)
 
 
 @pytest.mark.asyncio

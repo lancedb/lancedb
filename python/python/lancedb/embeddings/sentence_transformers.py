@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-
+import os
+from functools import partial
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
@@ -9,10 +10,10 @@ import numpy as np
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
-from .utils import weak_lru
+from .utils import TEXT, weak_lru
 
 
-@register("sentence-transformers")
+@register("sentence-transformers", safe_to_restore=True)
 class SentenceTransformerEmbeddings(TextEmbeddingFunction):
     """
     An embedding function that uses the sentence-transformers library
@@ -55,6 +56,13 @@ class SentenceTransformerEmbeddings(TextEmbeddingFunction):
     def remote_code_model(self) -> Optional[Tuple[str, Optional[str]]]:
         return (self.name, self.revision)
 
+    def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
+        # sentence-transformers imports the modules a local model directory
+        # names, even without trust_remote_code.
+        if os.path.exists(self.name):
+            return [(self.name, self.revision)]
+        return []
+
     @classmethod
     def _legacy_trust_remote_code_default(cls) -> bool:
         return True
@@ -70,28 +78,28 @@ class SentenceTransformerEmbeddings(TextEmbeddingFunction):
 
     def ndims(self):
         if self._ndims is None:
-            self._ndims = len(self.generate_embeddings("foo")[0])
+            self._ndims = len(self.generate_embeddings(["foo"])[0])
         return self._ndims
 
-    def generate_embeddings(
-        self, texts: Union[List[str], np.ndarray]
-    ) -> List[np.array]:
+    def generate_embeddings(self, texts: TEXT) -> List[np.array]:
         """
         Get the embeddings for the given texts
 
         Parameters
         ----------
-        texts: list[str] or np.ndarray (of str)
+        texts: str, list[str], np.ndarray, pyarrow.Array, or pyarrow.ChunkedArray
             The texts to embed
         """
-        return self._encode(texts, query=False)
+        return self._encode(self.sanitize_input(texts), query=False)
 
     def compute_query_embeddings(self, query: str, *args, **kwargs) -> List[np.array]:
-        return self._encode(self.sanitize_input(query), query=True)
+        return self._embed_non_null(query, partial(self._encode, query=True))
 
     def _encode(
         self, texts: Union[List[str], np.ndarray], query: bool
     ) -> List[np.array]:
+        if len(texts) == 0:
+            return []
         model = self.embedding_model
         # sentence-transformers 5 adds the model's own query or document prompt,
         # such as the query instruction of Qwen3-Embedding, in encode_query and
@@ -99,11 +107,26 @@ class SentenceTransformerEmbeddings(TextEmbeddingFunction):
         encode = getattr(
             model, "encode_query" if query else "encode_document", model.encode
         )
-        return encode(
+        result = encode(
             list(texts),
             convert_to_numpy=True,
             normalize_embeddings=self.normalize,
-        ).tolist()
+        )
+        if (
+            not isinstance(result, np.ndarray)
+            or result.ndim != 2
+            or result.shape[0] != len(texts)
+            or result.shape[1] == 0
+            or result.dtype.kind not in ("i", "u", "f")
+        ):
+            raise ValueError(
+                f"SentenceTransformer returned invalid embeddings for {len(texts)} "
+                "texts; "
+                "expected a numeric matrix with one non-empty row per text"
+            )
+        if not np.isfinite(result).all():
+            raise ValueError("SentenceTransformer returned non-finite embedding values")
+        return result.tolist()
 
     @weak_lru(maxsize=1)
     def get_embedding_model(self):

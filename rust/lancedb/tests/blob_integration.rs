@@ -14,6 +14,7 @@ use lance::blob::blob_field as blob;
 use lance::dataset::WriteParams;
 use lance::io::ObjectStoreParams;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
+use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::BasePath;
 use lancedb::{
     Connection, Error, Result, Table,
@@ -1746,15 +1747,9 @@ async fn external_ranges_round_trip_with_registered_base_and_opt_in() -> Result<
             .execute()
             .await?;
         let reopened = if registered_base {
-            let err = db.open_table(name).execute().await.unwrap_err();
-            assert!(
-                err.to_string().contains("base_store_params"),
-                "reopening external base without grant must fail closed, got: {err}"
-            );
-            db.open_table(name)
-                .base_store_params([(base_uri.clone(), ObjectStoreParams::default())])
-                .execute()
-                .await?
+            // Local file:// registered bases share the table's storage authority
+            // and reopen directly without explicit base_store_params.
+            db.open_table(name).execute().await?
         } else {
             let default_reopened = db.open_table(name).execute().await?;
             let default_ids = collect_row_ids(&default_reopened).await?;
@@ -2068,7 +2063,10 @@ async fn blob_layout_append_and_merge_normalize_both_directions() -> Result<()> 
             let tmp = tempdir().unwrap();
             let db = connect(tmp.path().to_str().unwrap()).execute().await?;
             let initial = layout_batch(wide, 1, None, None);
-            let schema = initial.schema();
+            let mut expected_schema = initial.schema().as_ref().clone();
+            expected_schema
+                .metadata
+                .insert(MANAGED_BLOBS_META_KEY.to_owned(), "true".to_owned());
             let table = db.create_table("layouts", initial).execute().await?;
             let input = layout_batch(!wide, if merge { 1 } else { 2 }, None, None);
             if merge {
@@ -2087,7 +2085,7 @@ async fn blob_layout_append_and_merge_normalize_both_directions() -> Result<()> 
             } else {
                 table.add(input).execute().await?;
             }
-            assert_eq!(table.schema().await?, schema);
+            assert_eq!(table.schema().await?.as_ref(), &expected_schema);
             assert_eq!(table.count_rows(None).await?, 2);
             let ids = collect_row_ids(&table).await?;
             let values = table.fetch_blobs("image", &ids).await?;
@@ -2291,16 +2289,7 @@ async fn create_table_with_data_registers_initial_base_atomically() -> Result<()
     assert_eq!(registered.path, base_uri);
     assert!(!registered.is_dataset_root);
 
-    let err = db.open_table("videos").execute().await.unwrap_err();
-    assert!(
-        err.to_string().contains("base_store_params"),
-        "reopening external base without grant must fail closed, got: {err}"
-    );
-    let reopened = db
-        .open_table("videos")
-        .base_store_params([(base_uri, ObjectStoreParams::default())])
-        .execute()
-        .await?;
+    let reopened = db.open_table("videos").execute().await?;
     let ids = collect_row_ids(&reopened).await?;
     let files = reopened.fetch_blob_files("image", &ids).await?;
     let file = files[0].as_ref().unwrap();
@@ -2394,16 +2383,7 @@ async fn create_empty_table_with_initial_bases_bootstraps_base_with_auto_id() ->
         ))
         .execute()
         .await?;
-    let err = db.open_table("videos").execute().await.unwrap_err();
-    assert!(
-        err.to_string().contains("base_store_params"),
-        "reopening external base without grant must fail closed, got: {err}"
-    );
-    let reopened = db
-        .open_table("videos")
-        .base_store_params([(base_uri, ObjectStoreParams::default())])
-        .execute()
-        .await?;
+    let reopened = db.open_table("videos").execute().await?;
     let ids = collect_row_ids(&reopened).await?;
     let files = reopened.fetch_blob_files("image", &ids).await?;
     assert_eq!(files[0].as_ref().unwrap().uri(), Some("clip.mp4"));
@@ -2508,10 +2488,6 @@ async fn scoped_storage_options_do_not_leak_between_bases_on_reopen() -> Result<
     let reopened = db
         .open_table("videos")
         .storage_options([("base_1.scheduler_error_mode", "invalid")])
-        .base_store_params([
-            (base_a, ObjectStoreParams::default()),
-            (base_b, ObjectStoreParams::default()),
-        ])
         .execute()
         .await?;
     let pairs = sorted_id_rowid(&reopened).await?;
@@ -2607,10 +2583,6 @@ async fn namespace_reopen_applies_scoped_options_to_their_own_base() -> Result<(
     let reopened = db
         .open_table("videos")
         .storage_options([("base_1.scheduler_error_mode", "invalid")])
-        .base_store_params([
-            (base_a, ObjectStoreParams::default()),
-            (base_b, ObjectStoreParams::default()),
-        ])
         .execute()
         .await?;
     let pairs = sorted_id_rowid(&reopened).await?;

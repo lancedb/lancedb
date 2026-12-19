@@ -33,6 +33,7 @@ describe("embedding function registry", () => {
       expect(embedding.getRegistry()).toBe(registry);
       expect(registry.get("openai")).toBeDefined();
       expect(registry.get("huggingface")).toBeDefined();
+      expect(registry.get("voyageai")).toBeDefined();
     });
   });
 

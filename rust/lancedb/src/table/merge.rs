@@ -607,7 +607,7 @@ pub(crate) async fn execute_merge_insert(
     }
     let deadline = params
         .timeout
-        .map(|timeout| tokio::time::Instant::now() + timeout);
+        .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
     let prepared = run_with_deadline(
         deadline,
         prepare_merge_source(new_data, params.source_collect_threshold_bytes),
@@ -2141,6 +2141,47 @@ mod tests {
         assert_eq!(res.num_updated_rows, 1);
         assert_eq!(res.num_inserted_rows, 54);
         assert_eq!(table.count_rows(None).await.unwrap(), 56);
+    }
+
+    #[tokio::test]
+    async fn merge_insert_duration_max_timeout_does_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let initial = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Int32Array::from(vec![10])),
+            ],
+        )
+        .unwrap();
+        let table = conn.create_table("items", initial).execute().await.unwrap();
+
+        let incoming = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![100, 200])),
+            ],
+        )
+        .unwrap();
+        let mut builder = table.merge_insert(&["id"]);
+        builder
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all()
+            .timeout(std::time::Duration::MAX);
+        let result = builder.execute(incoming).await.unwrap();
+
+        assert_eq!(result.num_updated_rows, 1);
+        assert_eq!(result.num_inserted_rows, 1);
+        assert_eq!(table.count_rows(None).await.unwrap(), 2);
     }
 }
 

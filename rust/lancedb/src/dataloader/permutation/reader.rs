@@ -38,14 +38,15 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct PermutationReader {
     base_table: Arc<dyn BaseTable>,
+    base_only: bool,
     permutation_table: Option<Arc<dyn BaseTable>>,
     offset: Option<u64>,
     limit: Option<u64>,
     available_rows: u64,
     split: u64,
-    // Cached map of offset to row id for the split
+    // Row IDs in split and skip/take order; the vector index is the offset.
     #[allow(clippy::type_complexity)]
-    offset_map: Arc<tokio::sync::Mutex<Option<Arc<HashMap<u64, u64>>>>>,
+    row_ids_by_offset: Arc<tokio::sync::Mutex<Option<Arc<Vec<u64>>>>>,
 }
 
 impl std::fmt::Debug for PermutationReader {
@@ -72,18 +73,19 @@ impl PermutationReader {
         permutation_table: Option<Arc<dyn BaseTable>>,
         split: u64,
     ) -> Result<Self> {
-        let base_table = match &permutation_table {
+        let (base_table, base_only) = match &permutation_table {
             Some(permutation_table) => Self::pin_base_table(base_table, permutation_table).await?,
-            None => base_table,
+            None => (base_table, false),
         };
         let mut slf = Self {
             base_table,
+            base_only,
             permutation_table,
             offset: None,
             limit: None,
             available_rows: 0,
             split,
-            offset_map: Arc::new(tokio::sync::Mutex::new(None)),
+            row_ids_by_offset: Arc::new(tokio::sync::Mutex::new(None)),
         };
         slf.validate().await?;
         // Calculate the number of available rows
@@ -101,10 +103,10 @@ impl PermutationReader {
     async fn pin_base_table(
         base_table: Arc<dyn BaseTable>,
         permutation_table: &Arc<dyn BaseTable>,
-    ) -> Result<Arc<dyn BaseTable>> {
+    ) -> Result<(Arc<dyn BaseTable>, bool)> {
         let schema = permutation_table.schema().await?;
         let Some(raw) = schema.metadata.get(BASE_VERSION_CONFIG_KEY) else {
-            return Ok(base_table);
+            return Ok((base_table, false));
         };
         let version = raw.parse::<u64>().map_err(|e| Error::InvalidInput {
             message: format!(
@@ -129,12 +131,13 @@ impl PermutationReader {
             if snapshot.version().await? == version
                 && snapshot.current_branch().as_deref().unwrap_or(MAIN_BRANCH) == branch
             {
-                return Ok(snapshot);
+                return Ok((snapshot, true));
             }
         }
-        base_table
+        let snapshot = base_table
             .checkout_branch_version(branch, Some(version))
-            .await
+            .await?;
+        Ok((snapshot, true))
     }
 
     pub async fn try_from_tables(
@@ -212,7 +215,7 @@ impl PermutationReader {
         let available_rows = self.verify_limit_offset(self.limit, Some(offset)).await?;
         self.offset = Some(offset);
         self.available_rows = available_rows;
-        self.offset_map = Arc::new(tokio::sync::Mutex::new(None));
+        self.row_ids_by_offset = Arc::new(tokio::sync::Mutex::new(None));
         Ok(self)
     }
 
@@ -220,7 +223,7 @@ impl PermutationReader {
         let available_rows = self.verify_limit_offset(Some(limit), self.offset).await?;
         self.available_rows = available_rows;
         self.limit = Some(limit);
-        self.offset_map = Arc::new(tokio::sync::Mutex::new(None));
+        self.row_ids_by_offset = Arc::new(tokio::sync::Mutex::new(None));
         Ok(self)
     }
 
@@ -237,6 +240,7 @@ impl PermutationReader {
         base_table: &Arc<dyn BaseTable>,
         row_ids: RecordBatch,
         selection: Select,
+        base_only: bool,
     ) -> Result<RecordBatch> {
         let has_row_id = Self::has_row_id(&selection)?;
 
@@ -260,6 +264,7 @@ impl PermutationReader {
             filter: Some(QueryFilter::Datafusion(col(ROW_ID).in_list(in_list, false))),
             select: selection,
             with_row_id: true,
+            use_rte: base_only.then_some(false),
             ..Default::default()
         };
 
@@ -335,10 +340,98 @@ impl PermutationReader {
         }
     }
 
+    // Identity reads already have the row IDs in storage order. For plain
+    // Embedded columns, gather them without planning an IN filter per batch.
+    // Keep the two stages: a checkout between batches changes payload lookup.
+    async fn load_identity_batch(
+        base: &Arc<dyn BaseTable>,
+        ids: RecordBatch,
+        selection: Select,
+    ) -> Result<RecordBatch> {
+        use lance::dataset::{ProjectionRequest, mem_wal::DatasetMemWalExt};
+        let Some(native) = base.as_native() else {
+            return Self::load_batch(base, ids, selection, false).await;
+        };
+        if !native.pushdown_operations.is_empty() {
+            return Self::load_batch(base, ids, selection, false).await;
+        }
+        let columns: Vec<&str> = match &selection {
+            Select::Columns(names) => names.iter().map(String::as_str).collect(),
+            Select::Dynamic(pairs) if pairs.iter().all(|(n, e)| n == e) => {
+                pairs.iter().map(|p| p.0.as_str()).collect()
+            }
+            _ => return Self::load_batch(base, ids, selection, false).await,
+        };
+        if columns.is_empty()
+            || columns.iter().copied().collect::<HashSet<_>>().len() != columns.len()
+            || columns.iter().any(|n| {
+                n.starts_with('_')
+                    || !n
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c == b'_' || c.is_ascii_digit())
+            })
+        {
+            return Self::load_batch(base, ids, selection, false).await;
+        }
+        // Capture one coherent *payload batch*, not the lifetime of the reader.
+        let snapshot = base.query_snapshot().await?;
+        let Some(native) = snapshot.as_native() else {
+            return Self::load_batch(&snapshot, ids, selection, false).await;
+        };
+        let ds = native.dataset.get().await?;
+        let schema = ds.schema();
+        // Keep blobs, extension metadata and nontrivial selections on the
+        // existing query path, as well as tables with a live WAL overlay.
+        if !schema.metadata.is_empty()
+            || columns.iter().any(|name| {
+                schema.field(name).is_none_or(|f| {
+                    !f.metadata.is_empty()
+                        || f.is_blob()
+                        || f.children.iter().any(|c| {
+                            !c.metadata.is_empty() || c.is_blob() || !c.children.is_empty()
+                        })
+                        || !matches!(
+                            f.data_type(),
+                            arrow_schema::DataType::Int64
+                                | arrow_schema::DataType::Int32
+                                | arrow_schema::DataType::UInt64
+                                | arrow_schema::DataType::Float32
+                                | arrow_schema::DataType::Utf8
+                                | arrow_schema::DataType::FixedSizeList(_, _)
+                        )
+                })
+            })
+            || ds.mem_wal_index_details().await?.is_some()
+        {
+            return Self::load_batch(&snapshot, ids, selection, false).await;
+        }
+        let rowids = ids.column(0).as_primitive::<UInt64Type>();
+        let projection = match &selection {
+            Select::Dynamic(pairs) => Ok(ProjectionRequest::from_sql(pairs.clone())),
+            _ => ProjectionRequest::try_from_columns(&columns, schema),
+        };
+        if let Ok(proj) = projection
+            && let Ok(batch) = ds.take_rows(rowids.values(), proj).await
+            && batch.num_rows() == ids.num_rows()
+            && batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().as_str())
+                .eq(columns.iter().copied())
+        {
+            return Ok(batch);
+        }
+        // Preserve legacy errors for missing/deleted IDs, and unusual schemas.
+        Self::load_batch(&snapshot, ids, selection, false).await
+    }
+
     async fn row_ids_to_batches(
         base_table: Arc<dyn BaseTable>,
         row_ids: DatasetRecordBatchStream,
         selection: Select,
+        base_only: bool,
+        identity: bool,
     ) -> Result<SendableRecordBatchStream> {
         let mut stream = row_ids
             .map_err(Error::from)
@@ -346,9 +439,15 @@ impl PermutationReader {
                 let selection = selection.clone();
                 let base_table = base_table.clone();
                 async move {
-                    Self::load_batch(&base_table, batch, selection)
-                        .await
-                        .map(Some)
+                    if identity {
+                        Self::load_identity_batch(&base_table, batch, selection)
+                            .await
+                            .map(Some)
+                    } else {
+                        Self::load_batch(&base_table, batch, selection, base_only)
+                            .await
+                            .map(Some)
+                    }
                 }
             })
             .boxed();
@@ -457,21 +556,26 @@ impl PermutationReader {
                 )
                 .await?
         };
-        Self::row_ids_to_batches(self.base_table.clone(), row_ids, selection).await
+        Self::row_ids_to_batches(
+            self.base_table.clone(),
+            row_ids,
+            selection,
+            self.base_only,
+            self.permutation_table.is_none(),
+        )
+        .await
     }
 
-    /// If we are going to use `take` then we load the offset -> row id map once for the split and cache it
-    ///
-    /// This method fetches the map with find-or-create semantics.
-    async fn get_offset_map(
+    /// Load the row IDs for this reader's split and window once, in scan order.
+    async fn get_row_ids_by_offset(
         &self,
         permutation_table: &Arc<dyn BaseTable>,
-    ) -> Result<Arc<HashMap<u64, u64>>> {
-        let mut offset_map_ref = self.offset_map.lock().await;
-        if let Some(offset_map) = &*offset_map_ref {
-            return Ok(offset_map.clone());
+    ) -> Result<Arc<Vec<u64>>> {
+        let mut cached = self.row_ids_by_offset.lock().await;
+        if let Some(row_ids) = &*cached {
+            return Ok(row_ids.clone());
         }
-        let mut offset_map = HashMap::new();
+        let mut row_ids_by_offset = Vec::new();
         let mut row_ids_query = Table::from(permutation_table.clone())
             .query()
             .select(Select::Columns(vec![SRC_ROW_ID_COL.to_string()]))
@@ -482,22 +586,14 @@ impl PermutationReader {
         if let Some(limit) = self.limit {
             row_ids_query = row_ids_query.limit(limit as usize);
         }
-        let mut row_ids = row_ids_query.execute().await?;
-        let mut idx_offset = 0;
-        while let Some(batch) = row_ids.try_next().await? {
-            let row_ids = batch
-                .column(0)
-                .as_primitive::<UInt64Type>()
-                .values()
-                .to_vec();
-            for (i, row_id) in row_ids.iter().enumerate() {
-                offset_map.insert(i as u64 + idx_offset, *row_id);
-            }
-            idx_offset += batch.num_rows() as u64;
+        let mut batches = row_ids_query.execute().await?;
+        while let Some(batch) = batches.try_next().await? {
+            row_ids_by_offset
+                .extend_from_slice(batch.column(0).as_primitive::<UInt64Type>().values());
         }
-        let offset_map = Arc::new(offset_map);
-        *offset_map_ref = Some(offset_map.clone());
-        Ok(offset_map)
+        let row_ids_by_offset = Arc::new(row_ids_by_offset);
+        *cached = Some(row_ids_by_offset.clone());
+        Ok(row_ids_by_offset)
     }
 
     pub async fn take_offsets(&self, offsets: &[u64], selection: Select) -> Result<RecordBatch> {
@@ -506,10 +602,17 @@ impl PermutationReader {
         }
 
         if let Some(permutation_table) = &self.permutation_table {
-            let offset_map = self.get_offset_map(permutation_table).await?;
+            let row_ids_by_offset = self.get_row_ids_by_offset(permutation_table).await?;
             let row_ids = offsets
                 .iter()
-                .map(|o| offset_map.get(o).copied().expect_ok().map_err(Error::from))
+                .map(|&offset| {
+                    usize::try_from(offset)
+                        .ok()
+                        .and_then(|index| row_ids_by_offset.get(index))
+                        .copied()
+                        .expect_ok()
+                        .map_err(Error::from)
+                })
                 .collect::<Result<Vec<_>>>()?;
             let row_ids = RecordBatch::try_new(
                 Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
@@ -519,11 +622,11 @@ impl PermutationReader {
                 )])),
                 vec![Arc::new(UInt64Array::from(row_ids))],
             )?;
-            Self::load_batch(&self.base_table, row_ids, selection).await
+            Self::load_batch(&self.base_table, row_ids, selection, self.base_only).await
         } else {
             // No permutation table: offsets address the base table. Shift by the
             // skip and reject anything outside the skip/take window, which is the
-            // same index space `count_rows` and `read` use. A missing map entry
+            // same index space `count_rows` and `read` use. An absent offset
             // on the permutation-table path is an error, so an offset past this
             // window is an error too.
             let start = self.offset.unwrap_or(0);
@@ -567,12 +670,11 @@ impl PermutationReader {
     pub async fn output_schema(&self, selection: Select) -> Result<SchemaRef> {
         let table = Table::from(self.base_table.clone());
         // limit(1) because some table types execute the query to get its schema
-        table
-            .query()
-            .select(selection)
-            .limit(1)
-            .output_schema()
-            .await
+        let mut query = table.query().select(selection).limit(1);
+        if self.base_only {
+            query = query.use_rte(false);
+        }
+        query.output_schema().await
     }
 
     pub fn count_rows(&self) -> u64 {
@@ -1095,7 +1197,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_take_offsets_caches_offset_map() {
+    async fn test_take_offsets_caches_row_ids_by_offset() {
         let (base_table, row_ids_table, row_ids) = setup_permutation_tables(10).await;
 
         let reader = PermutationReader::try_from_tables(

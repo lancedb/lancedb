@@ -22,6 +22,7 @@ class MRRReranker(Reranker):
     MRR calculates the average of reciprocal ranks across different search results.
     For each document, it computes the reciprocal of its rank in each system,
     then takes the mean of these reciprocal ranks as the final score.
+    A repeated row ID contributes only its first rank within each list.
 
     Parameters
     ----------
@@ -66,54 +67,15 @@ class MRRReranker(Reranker):
         vector_results: pa.Table,
         fts_results: pa.Table,
     ):
-        vector_ids = vector_results["_rowid"].to_pylist() if vector_results else []
-        fts_ids = fts_results["_rowid"].to_pylist() if fts_results else []
+        final_mrr_scores = defaultdict(float)
+        for results, weight in (
+            (vector_results, self.weight_vector),
+            (fts_results, self.weight_fts),
+        ):
+            for rank, result_id in self._rank_fusion_ranks(results):
+                final_mrr_scores[result_id] += weight / rank
 
-        # Maps result_id to list of (type, reciprocal_rank)
-        mrr_score_map = defaultdict(list)
-
-        if vector_ids:
-            for rank, result_id in enumerate(vector_ids, 1):
-                reciprocal_rank = 1.0 / rank
-                mrr_score_map[result_id].append(("vector", reciprocal_rank))
-
-        if fts_ids:
-            for rank, result_id in enumerate(fts_ids, 1):
-                reciprocal_rank = 1.0 / rank
-                mrr_score_map[result_id].append(("fts", reciprocal_rank))
-
-        final_mrr_scores = {}
-        for result_id, scores in mrr_score_map.items():
-            vector_rr = 0.0
-            fts_rr = 0.0
-
-            for score_type, reciprocal_rank in scores:
-                if score_type == "vector":
-                    vector_rr = reciprocal_rank
-                elif score_type == "fts":
-                    fts_rr = reciprocal_rank
-
-            # If a document doesn't appear, its reciprocal rank is 0
-            weighted_mrr = self.weight_vector * vector_rr + self.weight_fts * fts_rr
-            final_mrr_scores[result_id] = weighted_mrr
-
-        # With return_score="all", a row found by both searches must keep its
-        # `_distance` and its `_score`.
-        if self.score == "all":
-            combined_results = self._merge_and_keep_scores(vector_results, fts_results)
-        else:
-            combined_results = self.merge_results(vector_results, fts_results)
-        combined_row_ids = combined_results["_rowid"].to_pylist()
-        relevance_scores = [final_mrr_scores[row_id] for row_id in combined_row_ids]
-        combined_results = combined_results.append_column(
-            "_relevance_score", pa.array(relevance_scores, type=pa.float32())
-        )
-        combined_results = self._sort_by_relevance_score(combined_results)
-
-        if self.score == "relevance":
-            combined_results = self._keep_relevance_score(combined_results)
-
-        return combined_results
+        return self._fuse_hybrid(vector_results, fts_results, final_mrr_scores)
 
     def rerank_multivector(
         self,
@@ -129,6 +91,7 @@ class MRRReranker(Reranker):
         each vector result as a separate ranking system.
 
         Set `deduplicate=False` to keep all result rows with their fused scores.
+        Rank fusion requires a non-null `_rowid` for every row in either mode.
         """
         if not vector_results:
             raise ValueError("vector_results must not be empty")
@@ -148,16 +111,15 @@ class MRRReranker(Reranker):
 
         if not all("_rowid" in result.column_names for result in vector_results):
             raise ValueError(
-                "'_rowid' is required for deduplication. \
-                    add _rowid to search results like this: \
-                    `search().with_row_id(True)`"
+                "'_rowid' is required for deduplication. "
+                "add _rowid to search results like this: "
+                "`search().with_row_id(True)`"
             )
 
         mrr_score_map = defaultdict(list)
 
         for result_table in vector_results:
-            result_ids = result_table["_rowid"].to_pylist()
-            for rank, result_id in enumerate(result_ids, 1):
+            for rank, result_id in self._rank_fusion_ranks(result_table):
                 reciprocal_rank = 1.0 / rank
                 mrr_score_map[result_id].append(reciprocal_rank)
 
@@ -180,8 +142,8 @@ class MRRReranker(Reranker):
         combined_row_ids = combined["_rowid"].to_pylist()
 
         relevance_scores = [final_mrr_scores[row_id] for row_id in combined_row_ids]
-        combined = combined.append_column(
-            "_relevance_score", pa.array(relevance_scores, type=pa.float32())
+        combined = self._set_relevance_scores(
+            combined, pa.array(relevance_scores, type=pa.float32())
         )
         combined = self._sort_by_relevance_score(combined)
 

@@ -15,11 +15,13 @@ lang_mapping = {
     "ar": "Arabic",
     "da": "Danish",
     "du": "Dutch",
+    "nl": "Dutch",
     "en": "English",
     "fi": "Finnish",
     "fr": "French",
     "de": "German",
     "gr": "Greek",
+    "el": "Greek",
     "hu": "Hungarian",
     "it": "Italian",
     "no": "Norwegian",
@@ -223,11 +225,12 @@ class ScalarPlugin:
     Raises
     ------
     ValueError
-        If ``index_type`` is empty, or ``params`` is a string that is not a
-        JSON object.
+        If ``index_type`` is empty, if ``params`` is a string that is not a
+        JSON object, or if a dict ``params`` contains a non-finite number.
     TypeError
-        If ``index_type`` is not a string, or ``params`` is not a dict, a
-        string or None.
+        If ``index_type`` is not a string, if ``params`` is not a dict, a
+        string or None, or if a dict ``params`` has a non-string key or a
+        value that is not JSON serializable.
     """
 
     index_type: str
@@ -243,7 +246,12 @@ class ScalarPlugin:
             raise ValueError("ScalarPlugin index_type must not be empty")
         if isinstance(self.params, str):
             try:
-                parsed = json.loads(self.params)
+                # The standard json module accepts NaN and Infinity, which
+                # are not JSON and would only fail in the native layer.
+                parsed = json.loads(
+                    self.params,
+                    parse_constant=_reject_json_constant,
+                )
             except json.JSONDecodeError as e:
                 raise ValueError(f"ScalarPlugin params are not valid JSON: {e}") from e
             if not isinstance(parsed, dict):
@@ -251,7 +259,9 @@ class ScalarPlugin:
                     "ScalarPlugin params must be a JSON object, got "
                     + type(parsed).__name__
                 )
-        elif self.params is not None and not isinstance(self.params, dict):
+        elif isinstance(self.params, dict):
+            _validate_plugin_params(self.params)
+        elif self.params is not None:
             raise TypeError(
                 "ScalarPlugin params must be a dict, a JSON string or None, got "
                 + type(self.params).__name__
@@ -262,7 +272,45 @@ class ScalarPlugin:
         # Read by the native layer, which checks again that this is an object.
         if self.params is None or isinstance(self.params, str):
             return self.params
-        return json.dumps(self.params)
+        return json.dumps(self.params, allow_nan=False)
+
+
+def _reject_json_constant(constant: str):
+    raise ValueError(
+        f"ScalarPlugin params are not valid JSON: {constant} is not a JSON value"
+    )
+
+
+def _validate_plugin_params(params: Dict[str, Any]) -> None:
+    """Check that dict plugin params encode as one JSON object.
+
+    Without this, non-finite numbers encode as the invalid JSON tokens NaN
+    and Infinity, non-string keys are silently converted to strings (so a
+    dict holding both 1 and "1" encodes with duplicate keys), and values
+    that are not JSON serializable only fail when the native layer reads
+    the params.
+    """
+    try:
+        json.dumps(params, allow_nan=False)
+    except ValueError as e:
+        raise ValueError(f"ScalarPlugin params are not valid JSON: {e}") from e
+    except TypeError as e:
+        raise TypeError(f"ScalarPlugin params must be JSON serializable: {e}") from e
+    _validate_plugin_param_keys(params)
+
+
+def _validate_plugin_param_keys(value: Any) -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise TypeError(
+                    "ScalarPlugin params keys must be strings, got "
+                    + type(key).__name__
+                )
+            _validate_plugin_param_keys(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _validate_plugin_param_keys(item)
 
 
 @dataclass

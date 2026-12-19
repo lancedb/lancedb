@@ -339,25 +339,42 @@ setting them equal fixes the count.
 
 #### Set partition-search concurrency {#partition-search-concurrency}
 
-In Rust, use `VectorQuery::query_parallelism` to control how many selected IVF
-partitions can be searched concurrently within each Embedded IVF index segment.
-Separate segments may be searched at the same time:
+Use `query_parallelism` (`queryParallelism` in TypeScript) on a vector query to
+control how many selected IVF partitions can be searched concurrently within
+each Embedded IVF index segment. Separate segments may be searched at the same
+time:
 
-```rust
+<CodeGroup>
+```python Python icon="python"
+results = table.search(query_vector).query_parallelism(4).limit(10).to_list()
+```
+
+```typescript TypeScript icon="square-js"
+const results = await table
+  .vectorSearch(queryVector)
+  .queryParallelism(4)
+  .limit(10)
+  .toArray();
+```
+
+```rust Rust icon="rust"
 let results = table.query().nearest_to(query_vector)?
     .query_parallelism(4)?.limit(10).execute().await?;
 ```
+</CodeGroup>
 
 The default is unset, preserving Lance's automatic policy. `0` explicitly selects
 Auto, `1` searches partitions sequentially, `-1` uses the available CPU pool, and
 larger positive values cap concurrency at that count and the execution CPU budget.
-Values below `-1` are invalid. Pass `None` to reset the setting.
+Values below `-1` are invalid. Pass `None` (`null` in TypeScript) to reset the
+setting.
 
 This setting changes concurrency, not the probe budget. It does not control
 brute-force scans without an IVF index. Benchmark latency and throughput together:
 giving one query more CPU can reduce capacity for concurrent queries. Enterprise, shared batch IVF search, and RTE vector search return
-`NotSupported` for any explicit value, including `0`. Leave the option unset
-to use their default scheduling.
+`NotSupported` for any explicit value, including `0` (`NotImplementedError` in
+Python, `NotSupportedError` in TypeScript). Leave the option unset to use their
+default scheduling.
 
 #### Check result quality {#measure-auto-probe-recall}
 
@@ -453,7 +470,11 @@ For the supported metric, how scoring works and a complete example, see the
 
 ### Search With Distance Range
 
-Use `distance_range` search when you need vectors within particular similarity bounds rather than just the closest neighbors. The system filters results to only include vectors that fall within your specified distance thresholds from the query.
+Use `distance_range` (`distanceRange` in TypeScript) to return results with distances
+in `[lower, upper)`. For [XTR multivector search](#advanced-example-xtr-embeddings),
+those bounds apply to the combined document distance returned in `_distance`.
+Choose cutoffs from unbounded query results so the cutoffs reflect the document
+scores for your embeddings and index.
 
 <CodeGroup>
 <CodeBlock filename="Python" language="python" icon="python">

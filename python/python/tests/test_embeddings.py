@@ -6,7 +6,9 @@ import json
 import os
 import pickle
 import threading
+from collections import UserDict, UserList
 from contextlib import nullcontext
+from functools import cached_property
 from types import SimpleNamespace
 from typing import List, Optional, Union
 from unittest.mock import MagicMock, patch
@@ -37,6 +39,254 @@ def isolated_embedding_registry(monkeypatch):
 
 def mock_embed_func(input_data):
     return [np.random.randn(128).tolist() for _ in range(len(input_data))]
+
+
+def test_embedding_function_hashes_nested_mutable_fields():
+    class NestedConfigEmbeddingFunction(TextEmbeddingFunction):
+        settings: dict
+        labels: list
+
+        def ndims(self):
+            return 1
+
+        def generate_embeddings(self, texts):
+            return [[0.0] for _ in texts]
+
+    first = NestedConfigEmbeddingFunction(
+        settings={"nested": [{"left": 1, "right": 2}]},
+        labels=["example", {"enabled": True}],
+    )
+    equal = NestedConfigEmbeddingFunction(
+        settings={"nested": [{"right": 2, "left": 1}]},
+        labels=["example", {"enabled": True}],
+    )
+    different = NestedConfigEmbeddingFunction(
+        settings={"nested": [{"right": 3, "left": 1}]},
+        labels=["example", {"enabled": True}],
+    )
+
+    assert first == equal
+    assert hash(first) == hash(equal)
+    assert equal in {first}
+    assert {first: "value"}[equal] == "value"
+    assert first != different
+
+
+def test_embedding_function_hash_ignores_cached_property_values():
+    class CachedClientEmbeddingFunction(TextEmbeddingFunction):
+        value: int = 1
+
+        @cached_property
+        def client(self):
+            return object()
+
+        def ndims(self):
+            return 1
+
+        def generate_embeddings(self, texts):
+            return [[0.0] for _ in texts]
+
+    function = CachedClientEmbeddingFunction()
+    functions = {function}
+    initial_hash = hash(function)
+
+    function.client
+
+    assert "client" in vars(function)
+    assert hash(function) == initial_hash
+    assert function in functions
+
+
+@pytest.mark.parametrize(
+    ("first_value", "second_value"),
+    [
+        (
+            UserDict({"items": UserList([bytearray(b"value")])}),
+            {"items": [b"value"]},
+        ),
+        (
+            UserList([UserDict({"keys": {"left": 1}.keys()})]),
+            [{"keys": {"left"}}],
+        ),
+    ],
+)
+def test_embedding_function_hashes_equal_collection_types_equally(
+    first_value, second_value
+):
+    class CollectionEmbeddingFunction(TextEmbeddingFunction):
+        value: object
+
+        def ndims(self):
+            return 1
+
+        def generate_embeddings(self, texts):
+            return [[0.0] for _ in texts]
+
+    first = CollectionEmbeddingFunction(value=first_value)
+    second = CollectionEmbeddingFunction(value=second_value)
+
+    assert first == second
+    assert hash(first) == hash(second)
+    assert second in {first}
+
+
+def test_embedding_function_hashes_equal_unhashable_types_equally():
+    class FirstEqualUnhashable:
+        __hash__ = None
+
+        def __eq__(self, other):
+            return isinstance(other, (FirstEqualUnhashable, SecondEqualUnhashable))
+
+    class SecondEqualUnhashable:
+        __hash__ = None
+
+        def __eq__(self, other):
+            return isinstance(other, (FirstEqualUnhashable, SecondEqualUnhashable))
+
+    class UnhashableEmbeddingFunction(TextEmbeddingFunction):
+        value: object
+
+        def ndims(self):
+            return 1
+
+        def generate_embeddings(self, texts):
+            return [[0.0] for _ in texts]
+
+    first = UnhashableEmbeddingFunction(value=FirstEqualUnhashable())
+    second = UnhashableEmbeddingFunction(value=SecondEqualUnhashable())
+
+    assert first == second
+    assert hash(first) == hash(second)
+
+
+def test_embedding_function_hashes_memoryview_like_bytes():
+    class BytesEmbeddingFunction(TextEmbeddingFunction):
+        value: object
+
+        def ndims(self):
+            return 1
+
+        def generate_embeddings(self, texts):
+            return [[0.0] for _ in texts]
+
+    writable_view = BytesEmbeddingFunction(value=memoryview(bytearray(b"value")))
+    read_only_view = BytesEmbeddingFunction(value=memoryview(b"value"))
+    raw = BytesEmbeddingFunction(value=b"value")
+
+    assert writable_view == read_only_view == raw
+    assert hash(writable_view) == hash(read_only_view) == hash(raw)
+
+
+def test_ollama_embedding_function_is_hashable():
+    ollama = get_registry().get("ollama").create()
+
+    hash(ollama)
+
+
+def test_ollama_embedding_function_hash_matches_equal_httpx_headers():
+    httpx = pytest.importorskip("httpx")
+    ollama = get_registry().get("ollama")
+    headers = {"X-Test": "value"}
+
+    first = ollama.create(ollama_client_kwargs={"headers": httpx.Headers(headers)})
+    second = ollama.create(ollama_client_kwargs={"headers": headers})
+
+    assert first == second
+    assert hash(first) == hash(second)
+    assert second in {first}
+
+
+def _open_table_with_embedding_metadata(tmp_path, metadata):
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("text", pa.string()),
+            ("vector", pa.list_(pa.float32(), 2)),
+        ],
+        metadata={b"embedding_functions": metadata},
+    )
+    rows = pa.Table.from_pylist([{"id": 1, "text": "one", "vector": [0, 1]}], schema)
+    lance.write_dataset(rows, tmp_path / "example.lance")
+    return lancedb.connect(tmp_path).open_table("example")
+
+
+@pytest.mark.parametrize(
+    ("metadata", "detail"),
+    [
+        (b"", "expected UTF-8 JSON"),
+        (b"null", "expected a list"),
+        (b'{"name":"example"}', "expected a list"),
+        (b"[null]", "entry 0 must be an object"),
+        (b"[{}]", "entry 0 requires 'name' to be a str"),
+        (
+            b'[{"name":"example","source_column":"text","vector_column":"vector","model":[]}]',
+            "entry 0 requires 'model' to be a dict",
+        ),
+    ],
+)
+def test_malformed_embedding_metadata(tmp_path, metadata, detail):
+    table = _open_table_with_embedding_metadata(tmp_path, metadata)
+    error = f"Invalid embedding_functions metadata: {detail}"
+
+    assert table.count_rows() == 1
+    with pytest.raises(ValueError, match=error):
+        table.add([{"id": 2, "text": "two", "vector": [1, 0]}])
+    with pytest.raises(ValueError, match=error):
+        table.merge_insert("id").when_matched_update_all().execute(
+            [{"id": 1, "text": "updated", "vector": [1, 0]}]
+        )
+    with pytest.raises(ValueError, match=error):
+        table.update(where="id = 1", values={"text": "updated"})
+    with pytest.raises(ValueError, match=error):
+        _ = table.embedding_functions
+    assert table.to_arrow()["text"].to_pylist() == ["one"]
+
+
+def test_empty_object_embedding_metadata_preserves_precomputed_writes(tmp_path):
+    table = _open_table_with_embedding_metadata(tmp_path, b"{}")
+
+    assert table.embedding_functions == {}
+    table.add([{"id": 2, "text": "two", "vector": [1, 0]}])
+    table.merge_insert("id").when_matched_update_all().execute(
+        [{"id": 1, "text": "merged", "vector": [1, 1]}]
+    )
+    table.update(where="id = 2", values={"text": "updated"})
+
+    rows = table.to_arrow().sort_by("id").to_pylist()
+    assert rows == [
+        {"id": 1, "text": "merged", "vector": [1, 1]},
+        {"id": 2, "text": "updated", "vector": [1, 0]},
+    ]
+
+
+def test_embedding_metadata_requires_utf8():
+    with pytest.raises(
+        ValueError, match="Invalid embedding_functions metadata: expected UTF-8 JSON"
+    ):
+        get_registry().parse_functions({b"embedding_functions": bytes([255])})
+
+
+def test_unregistered_embedding_metadata_preserves_precomputed_writes(tmp_path):
+    metadata = json.dumps(
+        [
+            {
+                "name": "example-unregistered",
+                "source_column": "text",
+                "vector_column": "vector",
+                "model": {},
+            }
+        ]
+    ).encode()
+    table = _open_table_with_embedding_metadata(tmp_path, metadata)
+
+    table.add([{"id": 2, "text": "two", "vector": [1, 0]}])
+    assert table.count_rows() == 2
+    with pytest.raises(ValueError, match="'example-unregistered' is not registered"):
+        _ = table.embedding_functions
+    # The native writer surfaces errors from the embedding stream as RuntimeError.
+    with pytest.raises(RuntimeError, match="'example-unregistered' is not registered"):
+        table.add([{"id": 3, "text": "needs an embedding"}])
+    assert table.count_rows() == 2
 
 
 @pytest.fixture
@@ -132,6 +382,21 @@ async def test_async_overwrite_reuses_embedding_function(
     assert result[0]["text"] == "newer"
 
 
+@pytest.mark.parametrize("reopen", [False, True], ids=["original", "reopened"])
+def test_staged_overwrite_reuses_embedding_function(tmp_db, overwrite_embedder, reopen):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = tmp_db.create_table("docs", [{"text": "old"}], schema=schema)
+
+    write = table.begin_write("overwrite")
+    worker = tmp_db.open_table("docs").open_write(write.id) if reopen else write
+    worker.add([{"text": "new"}])
+    write.commit()
+
+    reopened = tmp_db.open_table("docs")
+    assert reopened.to_arrow().to_pylist() == [{"text": "new", "vector": [1, 3]}]
+    assert reopened.schema.metadata == schema.metadata
+
+
 @pytest.mark.parametrize(
     "second_vector", [[8.0, 9.0], None], ids=["precomputed", "null"]
 )
@@ -165,6 +430,101 @@ def test_overwrite_fills_null_vectors_with_fractional_embeddings(
 
     assert table.to_arrow()["vector"].to_pylist() == [[6.0, 7.0], [1.5, 6.0]]
     assert table.schema.metadata == schema.metadata
+
+
+@pytest.mark.parametrize("write", ["add", "merge_insert"])
+def test_append_fills_null_vectors_next_to_provided_ones(
+    tmp_db, overwrite_embedder, write
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = tmp_db.create_table("docs", schema=schema)
+    rows = [{"text": "first", "vector": [6.0, 7.0]}, {"text": "second", "vector": None}]
+
+    if write == "add":
+        table.add(rows)
+    else:
+        table.merge_insert("text").when_not_matched_insert_all().execute(rows)
+
+    result = table.to_arrow().sort_by("text")
+    assert result["vector"].to_pylist() == [[6.0, 7.0], [1.0, 6.0]]
+
+
+@pytest.mark.asyncio
+async def test_async_append_fills_null_vectors_next_to_provided_ones(
+    tmp_db_async, overwrite_embedder
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = await tmp_db_async.create_table("docs", schema=schema)
+
+    await table.add(
+        [{"text": "first", "vector": [6.0, 7.0]}, {"text": "second", "vector": None}]
+    )
+
+    assert (await table.to_arrow())["vector"].to_pylist() == [[6.0, 7.0], [1.0, 6.0]]
+
+
+@pytest.mark.parametrize(
+    "on_bad_vectors,expected",
+    [
+        ("drop", [{"text": "second", "vector": [1.0, 6.0]}]),
+        (
+            "fill",
+            [
+                {"text": "first", "vector": [6.0, 7.0]},
+                {"text": "second", "vector": [1.0, 6.0]},
+            ],
+        ),
+    ],
+)
+def test_append_embeds_null_rows_next_to_wrong_width_vectors(
+    tmp_db, overwrite_embedder, on_bad_vectors, expected
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = tmp_db.create_table("docs", schema=schema)
+    vectors = pa.array([[6.0, 7.0, 8.0], None], type=pa.list_(pa.float32(), 3))
+
+    table.add(
+        pa.table({"text": ["first", "second"], "vector": vectors}),
+        on_bad_vectors=on_bad_vectors,
+    )
+
+    assert table.to_arrow().to_pylist() == expected
+
+
+@pytest.mark.parametrize(
+    "on_bad_vectors,expected",
+    [
+        ("drop", [[1.0, 6.0]]),
+        ("fill", [[0.0, 0.0], [1.0, 6.0]]),
+        ("null", [None, [1.0, 6.0]]),
+    ],
+)
+def test_append_embeds_null_rows_next_to_empty_vectors(
+    tmp_db, overwrite_embedder, on_bad_vectors, expected
+):
+    schema = _overwrite_embedding_schema(overwrite_embedder.create())
+    table = tmp_db.create_table("docs", schema=schema)
+
+    table.add(
+        [{"text": "first", "vector": []}, {"text": "second", "vector": None}],
+        on_bad_vectors=on_bad_vectors,
+    )
+
+    assert table.to_arrow()["vector"].to_pylist() == expected
+
+
+def test_inferred_integer_vectors_reject_fractional_embeddings(
+    tmp_db, overwrite_embedder
+):
+    config = EmbeddingFunctionConfig(
+        source_column="text",
+        vector_column="vector",
+        function=overwrite_embedder.create(value=0.25),
+    )
+    rows = [{"text": "manual", "vector": [300, 400]}, {"text": "new", "vector": None}]
+
+    with pytest.raises(pa.ArrowInvalid, match="truncated"):
+        tmp_db.create_table("docs", rows, embedding_functions=[config])
 
 
 @pytest.mark.parametrize(
@@ -649,12 +1009,101 @@ def test_instructor_ndims_uses_instruction():
         assert instructor.ndims() == 384
 
     model.encode.assert_called_once_with(
-        [[instructor.source_instruction, "foo"]],
+        ["foo"],
+        prompt=instructor.source_instruction,
         batch_size=instructor.batch_size,
         show_progress_bar=instructor.show_progress_bar,
         normalize_embeddings=instructor.normalize_embeddings,
-        device=instructor.device,
     )
+
+
+def _fake_instructor(monkeypatch):
+    from lancedb.embeddings import instructor as instructor_module
+
+    class FakeSentenceTransformer:
+        def __init__(self, name, device):
+            self.name = name
+            self.device = device
+            self.include_prompt = True
+            self.calls = []
+
+        def set_pooling_include_prompt(self, include_prompt):
+            self.include_prompt = include_prompt
+
+        def encode(self, texts, prompt, **kwargs):
+            self.calls.append((texts, prompt))
+            return np.array([[len(text)] for text in texts], dtype=float)
+
+    modules = {
+        "sentence_transformers": SimpleNamespace(
+            SentenceTransformer=FakeSentenceTransformer
+        ),
+        "torch": None,
+    }
+    monkeypatch.setattr(
+        instructor_module, "attempt_import_or_raise", lambda name, *_: modules[name]
+    )
+    return (
+        get_registry()
+        .get("instructor")
+        .create(
+            name="org/instructor-model",
+            source_instruction="Represent the document: ",
+            query_instruction="Represent the question: ",
+        )
+    )
+
+
+def test_instructor_passes_instruction_as_prompt(monkeypatch):
+    instructor = _fake_instructor(monkeypatch)
+
+    instructor.compute_source_embeddings(pa.array([" first", "second "]))
+    instructor.compute_query_embeddings("third")
+
+    model = instructor.get_model()
+    assert (model.name, model.device) == ("org/instructor-model", "cpu")
+    assert model.include_prompt is False
+    assert model.calls == [
+        (["first", "second"], "Represent the document: "),
+        (["third"], "Represent the question: "),
+    ]
+
+
+def test_instructor_accepts_instruction_text_pairs(monkeypatch):
+    instructor = _fake_instructor(monkeypatch)
+
+    embeddings = instructor.generate_embeddings(
+        [
+            ["Represent the question: ", "a"],
+            ["Represent the document: ", " bb"],
+            ["Represent the question: ", "ccc "],
+        ]
+    )
+
+    assert instructor.get_model().calls == [
+        (["a", "ccc"], "Represent the question: "),
+        (["bb"], "Represent the document: "),
+    ]
+    assert embeddings == [[1.0], [2.0], [3.0]]
+
+
+def test_instructor_skips_null_source_texts(monkeypatch):
+    instructor = _fake_instructor(monkeypatch)
+
+    embeddings = instructor.compute_source_embeddings(
+        pa.array([" first", None, "second "])
+    )
+
+    assert instructor.get_model().calls == [
+        (["first", "second"], "Represent the document: "),
+    ]
+    assert embeddings == [[5.0], None, [6.0]]
+
+    all_null = instructor.compute_source_embeddings(
+        pa.array([None, None], type=pa.string())
+    )
+    assert all_null == [None, None]
+    assert len(instructor.get_model().calls) == 1
 
 
 def test_embedding_function_variables():
@@ -685,8 +1134,14 @@ def test_embedding_function_variables():
     func = registry.get("variable-testing").create(key1="$var:test:some_value")
     assert func.key1 == "some_value"
 
-    # Should set a variable that the embedding function understands
+    # Secret variables only go into sensitive fields
     registry.set_var("test", "some_value")
+    with pytest.raises(ValueError, match="Variable 'test' is secret") as exc_info:
+        registry.get("variable-testing").create(key1="$var:test")
+    assert "some_value" not in str(exc_info.value)
+
+    # Should set a variable that the embedding function understands
+    registry.set_var("test", "some_value", secret=False)
     func = registry.get("variable-testing").create(key1="$var:test")
     assert func.key1 == "some_value"
 
@@ -1480,6 +1935,26 @@ def _run_with_retry(side_effect, **kwargs):
     return mock_func, sleeps, error
 
 
+@pytest.mark.parametrize("max_retries", [0, 1, 3])
+@pytest.mark.parametrize("error_type", [TimeoutError, _HttpStatusError])
+def test_retry_preserves_original_error_when_exhausted(max_retries, error_type):
+    original = (
+        error_type(503, "provider unavailable")
+        if error_type is _HttpStatusError
+        else error_type("provider unavailable")
+    )
+    mock_func, sleeps, error = _run_with_retry(original, max_retries=max_retries)
+    assert error is original
+    assert mock_func.call_count == max_retries + 1
+    assert len(sleeps) == max_retries
+
+
+@pytest.mark.parametrize("max_retries", [-1, -10])
+def test_embedding_rejects_negative_max_retries(max_retries):
+    with pytest.raises(ValueError, match="max_retries"):
+        MockTextEmbeddingFunction(max_retries=max_retries)
+
+
 @pytest.mark.parametrize("status", [400, 401, 403, 404, 405, 410, 413, 422])
 @pytest.mark.parametrize("make_error", [_HttpStatusError, _ResponseStatusError])
 def test_retry_does_not_retry_permanent_http_errors(status, make_error):
@@ -1571,17 +2046,6 @@ def test_retry_authentication_error_by_name_not_retried():
     assert sleeps == []
 
 
-def test_retry_gives_up_after_max_retries_with_original_error_attached():
-    original = _HttpStatusError(503, "overloaded")
-    mock_func, sleeps, error = _run_with_retry(original, max_retries=3)
-
-    assert mock_func.call_count == 4
-    assert len(sleeps) == 3
-    assert "Maximum number of retries (3) exceeded" in str(error)
-    assert error.args[1] is original
-    assert error.__cause__ is original
-
-
 def test_retry_delay_is_capped_by_max_delay():
     # Default settings (7 retries, 60s cap): the old implementation could sleep for
     # up to ~47 minutes in a single retry and hours in total.
@@ -1661,6 +2125,24 @@ def _register_failing_embedding(name, error):
     return FailingEmbeddingFunction, calls
 
 
+@pytest.mark.parametrize("max_retries", [0, 2])
+@pytest.mark.parametrize("kind", ["query", "source"])
+def test_embedding_retry_preserves_provider_error(max_retries, kind):
+    original = TimeoutError("embedding provider timed out")
+    cls, calls = _register_failing_embedding(
+        f"preserve-error-{kind}-{max_retries}", original
+    )
+    func = cls.create(max_retries=max_retries)
+    compute = getattr(func, f"compute_{kind}_embeddings_with_retry")
+    inputs = "hello" if kind == "query" else ["hello"]
+    with patch("lancedb.embeddings.utils._wait_for_retry") as sleep:
+        with pytest.raises(TimeoutError) as exc:
+            compute(inputs)
+    assert exc.value is original
+    assert len(calls) == max_retries + 1
+    assert sleep.call_count == max_retries
+
+
 @pytest.mark.parametrize("status", [400, 404, 422])
 def test_permanent_embedding_error_is_not_retried(tmp_path, status):
     """A permanent provider error (e.g. a misspelled model name) must surface
@@ -1677,7 +2159,7 @@ def test_permanent_embedding_error_is_not_retried(tmp_path, status):
     db = lancedb.connect(tmp_path)
     table = db.create_table("t", schema=Schema)
 
-    with patch("time.sleep") as mock_sleep:
+    with patch("lancedb.embeddings.utils._wait_for_retry") as mock_sleep:
         with pytest.raises(Exception, match="The model `typo-embed` does not exist"):
             table.add([{"text": "hello"}])
         assert len(calls) == 1
@@ -1691,7 +2173,7 @@ def test_permanent_embedding_error_is_not_retried(tmp_path, status):
 
 def test_transient_embedding_error_is_retried_in_table_add(tmp_path):
     cls, calls = _register_failing_embedding(
-        "failing-embedding-503", _HttpStatusError(503)
+        "failing-embedding-503", _HttpStatusError(503, "provider unavailable")
     )
     func = cls.create(max_retries=2)
 
@@ -1702,8 +2184,8 @@ def test_transient_embedding_error_is_retried_in_table_add(tmp_path):
     db = lancedb.connect(tmp_path)
     table = db.create_table("t", schema=Schema)
 
-    with patch("time.sleep") as mock_sleep:
-        with pytest.raises(Exception, match="Maximum number of retries"):
+    with patch("lancedb.embeddings.utils._wait_for_retry") as mock_sleep:
+        with pytest.raises(Exception, match="provider unavailable"):
             table.add([{"text": "hello"}])
 
     assert len(calls) == 3
@@ -1911,6 +2393,31 @@ def test_ollama_embeddings_pickle():
     assert "_ollama_client" not in restored.__dict__
 
 
+def test_open_clip_transfers_text_tokens_once(monkeypatch):
+    from lancedb.embeddings import open_clip
+
+    monkeypatch.setattr(
+        open_clip,
+        "attempt_import_or_raise",
+        lambda _: SimpleNamespace(no_grad=nullcontext),
+    )
+    provider = open_clip.OpenClipEmbeddings.model_construct(
+        device="cuda", normalize=False
+    )
+    tokens = MagicMock()
+    provider._tokenizer = MagicMock(return_value=tokens)
+    provider._model = MagicMock()
+    provider._model.encode_text.return_value.cpu.return_value.numpy.return_value = (
+        np.array([[1.0, 2.0]])
+    )
+
+    np.testing.assert_array_equal(
+        provider.compute_query_embeddings("hello"), [[1.0, 2.0]]
+    )
+    tokens.to.assert_called_once_with("cuda")
+    provider._model.encode_text.assert_called_once_with(tokens.to.return_value)
+
+
 def test_open_clip_opens_percent_encoded_file_uri(tmp_path):
     """OpenCLIP should decode local file URIs before opening them."""
     Image = pytest.importorskip("PIL.Image")
@@ -1997,6 +2504,28 @@ def open_clip_image_table(tmp_path, monkeypatch):
     return Frames, image_path, text_encoder, preprocess_image
 
 
+@pytest.mark.parametrize("input_kind", ["path", "pil", "str", "bytes"])
+def test_open_clip_single_source_image(open_clip_image_table, input_kind):
+    from PIL import Image
+
+    from lancedb.embeddings.open_clip import OpenClipEmbeddings
+
+    _, image_path, _, preprocess_image = open_clip_image_table
+    embedder = OpenClipEmbeddings()
+    with Image.open(image_path) as image:
+        source = {
+            "path": image_path,
+            "pil": image,
+            "str": str(image_path),
+            "bytes": image_path.read_bytes(),
+        }[input_kind]
+        actual = embedder.compute_source_embeddings(source)
+        assert len(actual) == 1
+        np.testing.assert_array_equal(actual[0], [1.0, 0.0])
+        assert image.getpixel((0, 0)) == (255, 0, 0)
+    preprocess_image.assert_called_once()
+
+
 def test_open_clip_image_path_search(tmp_path, open_clip_image_table):
     from PIL import Image
 
@@ -2022,9 +2551,8 @@ def test_open_clip_image_path_search(tmp_path, open_clip_image_table):
         (tmp_path / "missing.png", FileNotFoundError),
         (corrupt_path, Image.UnidentifiedImageError),
     ):
-        with pytest.raises(Exception, match=r"Maximum number of retries") as exc:
+        with pytest.raises(error):
             table.search(path, query_type="vector")
-        assert isinstance(exc.value.__cause__, error)
     text_encoder.assert_called_once_with(str(image_path))
 
 
@@ -2128,8 +2656,9 @@ def fake_imagebind(monkeypatch):
     from lancedb.embeddings import imagebind
 
     class FakeFeatures:
-        def __init__(self, inputs):
-            self.array = np.array([[len(value), 0.0] for value in inputs])
+        def __init__(self, inputs, modality):
+            code = {"text": 0.0, "vision": 1.0, "audio": 2.0}[modality]
+            self.array = np.array([[len(value), code] for value in inputs])
 
         def cpu(self):
             return self
@@ -2143,7 +2672,9 @@ def fake_imagebind(monkeypatch):
 
     modality = SimpleNamespace(VISION="vision", AUDIO="audio", TEXT="text")
     model = MagicMock()
-    model.side_effect = lambda inputs: {k: FakeFeatures(v) for k, v in inputs.items()}
+    model.side_effect = lambda inputs: {
+        k: FakeFeatures(v, k) for k, v in inputs.items()
+    }
     modules = {
         "torch": SimpleNamespace(no_grad=nullcontext),
         "imagebind": SimpleNamespace(
@@ -2165,7 +2696,7 @@ def fake_imagebind(monkeypatch):
     return embedder
 
 
-@pytest.mark.parametrize("suffix", ["", ".png", ".wav"])
+@pytest.mark.parametrize("suffix, modality", [("", 0.0), (".png", 1.0), (".wav", 2.0)])
 @pytest.mark.parametrize(
     "source, expected",
     [
@@ -2176,19 +2707,35 @@ def fake_imagebind(monkeypatch):
         ([None, None], [None, None]),
     ],
 )
-def test_imagebind_source_embeddings(fake_imagebind, suffix, source, expected):
+def test_imagebind_source_embeddings(
+    fake_imagebind, suffix, modality, source, expected
+):
     source = [None if value is None else value + suffix for value in source]
 
     embeddings = fake_imagebind.compute_source_embeddings(pa.array(source, pa.string()))
 
     assert [None if e is None else e.tolist() for e in embeddings] == [
-        None if length is None else [length + len(suffix), 0.0] for length in expected
+        None if length is None else [length + len(suffix), modality]
+        for length in expected
     ]
 
 
 @pytest.mark.parametrize(
     "texts, expected",
-    [(["a"], [[1.0, 0.0]]), (["a", None], [[1.0, 0.0], None])],
+    [
+        (["a"], [[1.0, 0.0]]),
+        (["a", None], [[1.0, 0.0], None]),
+        pytest.param(
+            ["cat", "cat.jpg", None, "purr.wav", "kitten.png"],
+            [[3.0, 0.0], [7.0, 1.0], None, [8.0, 2.0], [10.0, 1.0]],
+            id="mixed-text-first",
+        ),
+        pytest.param(
+            ["bark.wav", "dog.jpg"],
+            [[8.0, 2.0], [7.0, 1.0]],
+            id="mixed-audio-first",
+        ),
+    ],
 )
 def test_imagebind_add(tmp_path, fake_imagebind, texts, expected):
     class Docs(LanceModel):
@@ -2201,6 +2748,45 @@ def test_imagebind_add(tmp_path, fake_imagebind, texts, expected):
         table.add([{"text": text} for text in texts], on_bad_vectors="null")
 
     assert table.to_arrow()["vector"].to_pylist() == expected
+
+
+@pytest.mark.parametrize(
+    "value, modality",
+    [
+        ("cat.png", "vision"),
+        ("DSC_0001.JPG", "vision"),
+        ("scan.Png", "vision"),
+        ("bark.wav", "audio"),
+        ("ZOOM0001.WAV", "audio"),
+        ("a dog playing fetch", "text"),
+    ],
+)
+def test_imagebind_file_extension_case(fake_imagebind, value, modality):
+    model = fake_imagebind.embedding_model
+
+    fake_imagebind.compute_source_embeddings(pa.array([value]))
+    assert list(model.call_args.args[0]) == [modality]
+
+    fake_imagebind.compute_query_embeddings(value)
+    assert list(model.call_args.args[0]) == [modality]
+
+
+@pytest.mark.parametrize(
+    "queries, expected",
+    [
+        ("cat.jpg", [[7.0, 1.0]]),
+        (["cat", "kitten"], [[3.0, 0.0], [6.0, 0.0]]),
+        (
+            ["cat.jpg", "purr.WAV", "cat", "kitten.png"],
+            [[7.0, 1.0], [8.0, 2.0], [3.0, 0.0], [10.0, 1.0]],
+        ),
+        ([], []),
+    ],
+)
+def test_imagebind_query_embeddings(fake_imagebind, queries, expected):
+    embeddings = fake_imagebind.compute_query_embeddings(queries)
+
+    assert [embedding.tolist() for embedding in embeddings] == expected
 
 
 def test_colpali_source_embeddings_skip_null_rows(monkeypatch):
@@ -2216,6 +2802,7 @@ def test_colpali_source_embeddings_skip_null_rows(monkeypatch):
     monkeypatch.setattr(cls, "generate_image_embeddings", generate_image_embeddings)
     embedder = get_registry().get("colpali").create(device="cpu", max_retries=0)
 
+    assert embedder.compute_source_embeddings(b"abc") == [[[3.0, 0.0]]]
     images = pa.array([b"a", None, b"bb"], type=pa.binary())
     assert embedder.compute_source_embeddings(images) == [
         [[1.0, 0.0]],
@@ -2522,3 +3109,113 @@ def test_embeddings_in_half_float_column(tmp_db, dtype, multivector):
     value_type = vectors.type.value_type
     assert (value_type.value_type if multivector else value_type) == pa.float16()
     assert vectors.to_pylist() == [expected, None]
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "compute_source_embeddings",
+        "compute_source_embeddings_with_retry",
+        "compute_query_embeddings",
+        "compute_query_embeddings_with_retry",
+    ],
+)
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("cat", [3.0, 0.0]),
+        ("cat.png", [7.0, 1.0]),
+        ("purr.wav", [8.0, 2.0]),
+        (None, None),
+    ],
+)
+def test_imagebind_numpy_scalar_input(fake_imagebind, method, value, expected):
+    result = getattr(fake_imagebind, method)(np.array(value, dtype=object))
+    assert len(result) == 1
+    if expected is None:
+        assert result == [None]
+    else:
+        assert result[0].tolist() == expected
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "compute_source_embeddings",
+        "compute_source_embeddings_with_retry",
+        "compute_query_embeddings",
+        "compute_query_embeddings_with_retry",
+    ],
+)
+@pytest.mark.parametrize(
+    "encoder",
+    [
+        "generate_text_embeddings",
+        "generate_image_embeddings",
+        "generate_audio_embeddings",
+    ],
+)
+def test_imagebind_rejects_misaligned_model_output(
+    fake_imagebind, monkeypatch, method, encoder
+):
+    sources = {
+        "generate_text_embeddings": ["cat", "dog"],
+        "generate_image_embeddings": ["cat.png", "dog.png"],
+        "generate_audio_embeddings": ["cat.wav", "dog.wav"],
+    }
+    for returned in (np.ones((1, 4)), np.ones(4), np.ones((2, 3)), np.ones((4, 1))):
+        monkeypatch.setattr(
+            type(fake_imagebind), encoder, lambda self, inputs: returned
+        )
+        with pytest.raises(ValueError, match="ImageBind returned embedding shape"):
+            getattr(fake_imagebind, method)(sources[encoder])
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_query_embeddings"]
+)
+def test_imagebind_nonfinite_vector(fake_imagebind, monkeypatch, value, method):
+    monkeypatch.setattr(
+        type(fake_imagebind),
+        "generate_audio_embeddings",
+        lambda self, inputs: np.array([[1.0, 2.0], [value, 3.0]]),
+    )
+    with pytest.raises(ValueError, match="ImageBind.*non-finite.*audio"):
+        getattr(fake_imagebind, method)(["a.wav", None, "text", "b.wav"])
+
+
+@pytest.mark.parametrize("modality", ["text", "image"])
+@pytest.mark.parametrize("normalize", [False, True])
+def test_openclip_nonfinite_features(monkeypatch, modality, normalize):
+    from lancedb.embeddings import open_clip
+
+    class Features(np.ndarray):
+        def norm(self, *, dim, keepdim):
+            return np.linalg.norm(self, axis=dim, keepdims=keepdim)
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return np.asarray(self)
+
+    monkeypatch.setattr(
+        open_clip,
+        "attempt_import_or_raise",
+        lambda _: SimpleNamespace(no_grad=nullcontext),
+    )
+    provider = open_clip.OpenClipEmbeddings.model_construct(normalize=normalize)
+    provider._tokenizer = MagicMock()
+    provider._model = MagicMock()
+    features = np.array([[0.0, 0.0 if normalize else np.inf]]).view(Features)
+    provider._model.encode_text.return_value = features
+    provider._model.encode_image.return_value = features
+    with (
+        np.errstate(invalid="ignore"),
+        pytest.raises(ValueError, match="OpenCLIP.*non-finite"),
+    ):
+        if modality == "text":
+            provider.generate_text_embeddings("hello")
+        else:
+            provider._encode_and_normalize_image(MagicMock())

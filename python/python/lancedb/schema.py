@@ -8,7 +8,7 @@ import ctypes
 import importlib
 import operator
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Iterable, Optional
+from typing import TYPE_CHECKING, Iterable, NamedTuple, Optional
 
 import numpy as np
 import pyarrow as pa
@@ -33,6 +33,12 @@ _resolved_blob_type = None
 _INT32_MAX = 0x7FFF_FFFF
 _UINT32_MAX = 0xFFFF_FFFF
 _UINT64_MAX = 0xFFFF_FFFF_FFFF_FFFF
+
+
+def _validate_nullable(value, name: str = "nullable") -> bool:
+    if not isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
+    return bool(value)
 
 
 @dataclass(frozen=True)
@@ -192,42 +198,149 @@ def is_blob_like_field(field: pa.Field) -> bool:
     return is_blob_v2_field(field) or _metadata_marks_legacy_blob(field.metadata or {})
 
 
-def _collect_blob_paths(schema: pa.Schema, is_blob) -> list[tuple[str, bool]]:
-    """Walk the schema and return (path, has_list_ancestor) for each blob field."""
-    paths: list[tuple[str, bool]] = []
+class _SchemaBlobPaths(NamedTuple):
+    """Blob field paths of one schema, each with whether a list contains it."""
 
-    def walk(fields, prefix: str, has_list_ancestor: bool) -> None:
+    # (path, has_list_ancestor) for is_blob_like_field
+    blob_like: tuple[tuple[str, bool], ...]
+    # (path, has_list_ancestor) for is_blob_v2_field
+    blob_v2: tuple[tuple[str, bool], ...]
+    # (path, has_list_ancestor) for v2 fields still missing their extension type
+    unrestored_v2: tuple[tuple[str, bool], ...]
+
+
+_NO_BLOB_PATHS = _SchemaBlobPaths((), (), ())
+
+# Blob paths of recently seen schemas, keyed by object identity. One query
+# reads the blob layout of the same schema object several times (preparing the
+# query, deciding on row ids, finalising the result). Each entry keeps its
+# schema alive so the id cannot be reused while the entry exists, and
+# ``pa.Schema`` is immutable, so a hit is always current.
+_BLOB_PATHS_CACHE: dict[int, tuple[pa.Schema, _SchemaBlobPaths]] = {}
+_BLOB_PATHS_CACHE_SIZE = 32
+# A table returns a new schema object on every call, so a miss also compares
+# against the most recent entries. The comparison includes field metadata at
+# every nesting level, which is all the walk reads besides names and types.
+_BLOB_PATHS_EQUALITY_PROBES = 4
+
+
+def _walk_blob_paths(schema: Iterable[pa.Field]) -> _SchemaBlobPaths:
+    """Collect all three blob path lists in one pass over the schema.
+
+    For each list, a matching field is recorded and not descended into, while
+    other struct and list fields are walked for nested matches.
+    """
+    blob_like: list[tuple[str, bool]] = []
+    blob_v2: list[tuple[str, bool]] = []
+    unrestored_v2: list[tuple[str, bool]] = []
+
+    def walk(fields, prefix, has_list_ancestor, want_like, want_v2, want_unrestored):
         for field in fields:
             path = f"{prefix}.{field.name}" if prefix else field.name
-            if is_blob(field):
-                paths.append((path, has_list_ancestor))
-            elif pa.types.is_struct(field.type):
-                walk(field.type, path, has_list_ancestor)
+            field_type = field.type
+            metadata = field.metadata
+            is_extension = isinstance(field_type, pa.ExtensionType)
+            if metadata:
+                v2_metadata = _metadata_marks_blob_v2(metadata)
+                legacy_metadata = _metadata_marks_legacy_blob(metadata)
+            else:
+                v2_metadata = legacy_metadata = False
+            is_v2 = (
+                is_extension and field_type.extension_name == _BLOB_EXTENSION_NAME
+            ) or v2_metadata
+            is_like = is_v2 or legacy_metadata
+            is_unrestored = not is_extension and v2_metadata
+            entry = (path, has_list_ancestor)
+            if want_like and is_like:
+                blob_like.append(entry)
+            if want_v2 and is_v2:
+                blob_v2.append(entry)
+            if want_unrestored and is_unrestored:
+                unrestored_v2.append(entry)
+            child_like = want_like and not is_like
+            child_v2 = want_v2 and not is_v2
+            child_unrestored = want_unrestored and not is_unrestored
+            if not (child_like or child_v2 or child_unrestored):
+                continue
+            if pa.types.is_struct(field_type):
+                walk(
+                    field_type,
+                    path,
+                    has_list_ancestor,
+                    child_like,
+                    child_v2,
+                    child_unrestored,
+                )
             elif (
-                pa.types.is_list(field.type)
-                or pa.types.is_large_list(field.type)
-                or pa.types.is_fixed_size_list(field.type)
+                pa.types.is_list(field_type)
+                or pa.types.is_large_list(field_type)
+                or pa.types.is_fixed_size_list(field_type)
             ):
-                walk([field.type.value_field], path, True)
+                walk(
+                    [field_type.value_field],
+                    path,
+                    True,
+                    child_like,
+                    child_v2,
+                    child_unrestored,
+                )
 
-    walk(schema, "", False)
+    walk(schema, "", False, True, True, True)
+    if not (blob_like or blob_v2 or unrestored_v2):
+        return _NO_BLOB_PATHS
+    return _SchemaBlobPaths(tuple(blob_like), tuple(blob_v2), tuple(unrestored_v2))
+
+
+def _remember_blob_paths(schema: pa.Schema, paths: _SchemaBlobPaths) -> None:
+    cache = _BLOB_PATHS_CACHE
+    while len(cache) >= _BLOB_PATHS_CACHE_SIZE:
+        try:
+            del cache[next(iter(cache))]
+        except (KeyError, RuntimeError, StopIteration):
+            # Another thread changed the cache; it only has to stay bounded.
+            break
+    cache[id(schema)] = (schema, paths)
+
+
+def _equal_schema_blob_paths(schema: pa.Schema) -> Optional[_SchemaBlobPaths]:
+    try:
+        recent = list(_BLOB_PATHS_CACHE.values())[-_BLOB_PATHS_EQUALITY_PROBES:]
+    except RuntimeError:
+        # Another thread changed the cache while it was copied.
+        return None
+    for other, paths in reversed(recent):
+        if other.equals(schema, check_metadata=True):
+            return paths
+    return None
+
+
+def _schema_blob_paths(schema: pa.Schema) -> _SchemaBlobPaths:
+    if not isinstance(schema, pa.Schema):
+        return _walk_blob_paths(schema)
+    cached = _BLOB_PATHS_CACHE.get(id(schema))
+    if cached is not None and cached[0] is schema:
+        return cached[1]
+    paths = _equal_schema_blob_paths(schema)
+    if paths is None:
+        paths = _walk_blob_paths(schema)
+    _remember_blob_paths(schema, paths)
     return paths
 
 
 def blob_column_paths(schema: pa.Schema) -> list[str]:
     """Dotted paths of blob-like columns (v2 extension or legacy metadata)."""
-    return [path for path, _ in _collect_blob_paths(schema, is_blob_like_field)]
+    return [path for path, _ in _schema_blob_paths(schema).blob_like]
 
 
 def blob_v2_column_paths(schema: pa.Schema) -> list[str]:
-    return [path for path, _ in _collect_blob_paths(schema, is_blob_v2_field)]
+    return [path for path, _ in _schema_blob_paths(schema).blob_v2]
 
 
 def row_addressable_blob_paths(schema: pa.Schema) -> list[str]:
     """Blob v1 and v2 paths with one blob addressable by table row id."""
     return [
         path
-        for path, has_list_ancestor in _collect_blob_paths(schema, is_blob_like_field)
+        for path, has_list_ancestor in _schema_blob_paths(schema).blob_like
         if not has_list_ancestor
     ]
 
@@ -241,7 +354,7 @@ def row_addressable_blob_v2_paths(schema: pa.Schema) -> list[str]:
     """
     return [
         path
-        for path, has_list_ancestor in _collect_blob_paths(schema, is_blob_v2_field)
+        for path, has_list_ancestor in _schema_blob_paths(schema).blob_v2
         if not has_list_ancestor
     ]
 
@@ -262,7 +375,7 @@ def type_contains_map(arrow_type: pa.DataType) -> bool:
 
 
 def schema_has_blob_field(schema: pa.Schema) -> bool:
-    return bool(blob_column_paths(schema))
+    return bool(_schema_blob_paths(schema).blob_like)
 
 
 def _deserialize_registered_type(extension_type: pa.ExtensionType) -> pa.DataType:
@@ -310,14 +423,9 @@ def _resolve_blob_type():
 
 def _restore_blob_extensions(schema: pa.Schema) -> pa.Schema:
     """Restore blob fields read before their extension type was registered."""
-    unrestored = _collect_blob_paths(
-        schema,
-        lambda field: (
-            not isinstance(field.type, pa.ExtensionType)
-            and _metadata_marks_blob_v2(field.metadata or {})
-        ),
-    )
-    if not unrestored:
+    # The cached blob paths answer this and, when nothing needs restoring, every
+    # later blob question about the returned schema object.
+    if not _schema_blob_paths(schema).unrestored_v2:
         return schema
 
     _resolve_blob_type()
@@ -354,6 +462,11 @@ def blob(
         Maximum size in bytes of a single packed blob sidecar file before
         a new one is started. Must be positive.
 
+    Raises
+    ------
+    TypeError
+        If ``nullable`` is neither ``bool`` nor ``numpy.bool_``.
+
     Notes
     -----
     Thresholds are validated and stored as Arrow field metadata, with the
@@ -378,7 +491,9 @@ def blob(
     columns declared by this field, and ``table.add(...)`` does the same
     using the table's schema. PyArrow's ``RecordBatch.from_pylist`` does not
     perform this conversion; construct blob arrays explicitly instead.
+
     """
+    nullable = _validate_nullable(nullable)
     metadata = {}
     for threshold, value, allow_zero, key in (
         (

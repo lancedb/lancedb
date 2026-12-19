@@ -5,7 +5,6 @@ from pathlib import Path
 from packaging.requirements import Requirement
 from packaging.version import Version
 
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -46,6 +45,16 @@ class PythonDependenciesTest(unittest.TestCase):
         self.assertFalse(
             self.pylance.specifier.contains("16.0.0b12", prereleases=True),
             "PyLance 16.0.0b12 returns squared L2 distances for dense cosine PQ/SQ",
+        )
+
+    def test_pylance_extra_requires_store_level_read_boundary(self):
+        self.assertFalse(
+            self.pylance.specifier.contains("16.0.0b16", prereleases=True),
+            "PyLance 16.0.0b16 still enforces single-table confinement on direct branch opens",
+        )
+        self.assertTrue(
+            self.pylance.specifier.contains("17.0.0b1", prereleases=True),
+            "PyLance 17.0.0b1 uses the store-level read boundary",
         )
 
 

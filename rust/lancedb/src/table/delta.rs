@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-//! Streaming row changes between two persisted table versions.
+//! Streaming row changes between two persisted table versions, and point
+//! reads of the transaction behind one version.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
@@ -11,10 +13,16 @@ use datafusion_common::DataFusionError;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::stream;
 use lance::Dataset;
-use lance::dataset::delta::{DatasetDelta, DatasetDeltaBuilder};
+use lance::dataset::VersionTransaction;
+use lance::dataset::delta::{
+    DatasetDelta, DatasetDeltaBuilder, DeltaScanOptions as LanceDeltaScanOptions,
+};
 use lance::dataset::scanner::DatasetRecordBatchStream;
 use lance::dataset::transaction::{Operation, Transaction};
-use lance_core::{ROW_CREATED_AT_VERSION_FIELD, ROW_ID_FIELD, ROW_LAST_UPDATED_AT_VERSION_FIELD};
+use lance_core::datatypes::{escape_field_path_for_project, format_field_path};
+use lance_core::{
+    ROW_CREATED_AT_VERSION, ROW_ID, ROW_ID_FIELD, ROW_LAST_UPDATED_AT_VERSION, WILDCARD,
+};
 
 use crate::error::{Error, Result};
 
@@ -49,6 +57,27 @@ impl From<String> for DeltaRef {
     }
 }
 
+/// Options for a single inserted, updated, or upserted row stream.
+#[derive(Clone, Debug, Default)]
+pub struct DeltaScanOptions {
+    columns: Option<Vec<String>>,
+}
+
+impl DeltaScanOptions {
+    /// Select user columns from the end snapshot in the requested order.
+    ///
+    /// The stream always appends `_rowid`, `_row_created_at_version`, and
+    /// `_row_last_updated_at_version`. An empty selection returns only these
+    /// system columns. By default, all user columns are included.
+    pub fn with_columns(mut self, columns: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.columns = Some(columns.into_iter().map(Into::into).collect());
+        self
+    }
+}
+
+const ROW_CHANGE_SYSTEM_COLUMNS: [&str; 3] =
+    [ROW_ID, ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION];
+
 /// Streaming row changes between two versions of an embedded LanceDB table.
 ///
 /// A delta is created by [`crate::Table::delta`]. The two endpoints are
@@ -81,7 +110,6 @@ pub struct TableDelta {
     delta: DatasetDelta,
     transactions: Vec<Transaction>,
     row_change_error: Option<String>,
-    row_schema: SchemaRef,
     deleted_schema: SchemaRef,
 }
 
@@ -137,7 +165,6 @@ impl TableDelta {
         };
 
         Ok(Self {
-            row_schema: row_change_schema(&end),
             deleted_schema: deleted_row_ids_schema(),
             begin,
             end,
@@ -165,7 +192,16 @@ impl TableDelta {
     /// `_row_created_at_version`, and `_row_last_updated_at_version`, read as
     /// of the end version.
     pub async fn inserted_rows(&self) -> Result<DatasetRecordBatchStream> {
-        self.scan_rows(DeltaRowChange::Inserted).await
+        self.inserted_rows_with_options(&DeltaScanOptions::default())
+            .await
+    }
+
+    /// Like [`Self::inserted_rows`], with column selection applied to this read.
+    pub async fn inserted_rows_with_options(
+        &self,
+        options: &DeltaScanOptions,
+    ) -> Result<DatasetRecordBatchStream> {
+        self.scan_rows(DeltaRowChange::Inserted, options).await
     }
 
     /// Stream rows updated in `(begin_version, end_version]`.
@@ -175,7 +211,16 @@ impl TableDelta {
     /// `_row_created_at_version`, and `_row_last_updated_at_version`, read as
     /// of the end version.
     pub async fn updated_rows(&self) -> Result<DatasetRecordBatchStream> {
-        self.scan_rows(DeltaRowChange::Updated).await
+        self.updated_rows_with_options(&DeltaScanOptions::default())
+            .await
+    }
+
+    /// Like [`Self::updated_rows`], with column selection applied to this read.
+    pub async fn updated_rows_with_options(
+        &self,
+        options: &DeltaScanOptions,
+    ) -> Result<DatasetRecordBatchStream> {
+        self.scan_rows(DeltaRowChange::Updated, options).await
     }
 
     /// Stream inserted and updated rows in `(begin_version, end_version]`.
@@ -184,7 +229,16 @@ impl TableDelta {
     /// `_row_created_at_version`, and `_row_last_updated_at_version`, read as
     /// of the end version.
     pub async fn upserted_rows(&self) -> Result<DatasetRecordBatchStream> {
-        self.scan_rows(DeltaRowChange::Upserted).await
+        self.upserted_rows_with_options(&DeltaScanOptions::default())
+            .await
+    }
+
+    /// Like [`Self::upserted_rows`], with column selection applied to this read.
+    pub async fn upserted_rows_with_options(
+        &self,
+        options: &DeltaScanOptions,
+    ) -> Result<DatasetRecordBatchStream> {
+        self.scan_rows(DeltaRowChange::Upserted, options).await
     }
 
     /// Stream the ids of rows deleted in `(begin_version, end_version]`.
@@ -208,17 +262,90 @@ impl TableDelta {
         Ok(self.transactions.clone())
     }
 
-    async fn scan_rows(&self, change: DeltaRowChange) -> Result<DatasetRecordBatchStream> {
+    async fn scan_rows(
+        &self,
+        change: DeltaRowChange,
+        options: &DeltaScanOptions,
+    ) -> Result<DatasetRecordBatchStream> {
         if self.begin_version == self.end_version {
-            return Ok(empty_stream(self.row_schema.clone()));
+            // An empty range is valid even without stable row IDs. Compute the
+            // scan schema without reading data, preserving Blob descriptors and
+            // the selected columns' metadata.
+            let mut scanner = self.end.scan();
+            scanner.with_fragments(Vec::new());
+            if let Some(columns) = &options.columns {
+                let projection = self.empty_row_projection(columns)?;
+                scanner.project_with_transform(&projection)?;
+            } else {
+                scanner.project(&[
+                    WILDCARD,
+                    ROW_ID,
+                    ROW_CREATED_AT_VERSION,
+                    ROW_LAST_UPDATED_AT_VERSION,
+                ])?;
+            }
+            return Ok(empty_stream(scanner.schema().await?));
         }
         self.ensure_row_changes_allowed()?;
+        let mut lance_options = LanceDeltaScanOptions::default();
+        if let Some(columns) = &options.columns {
+            lance_options = lance_options.with_columns(columns.iter().cloned());
+        }
         let rows = match change {
-            DeltaRowChange::Inserted => self.delta.get_inserted_rows().await?,
-            DeltaRowChange::Updated => self.delta.get_updated_rows().await?,
-            DeltaRowChange::Upserted => self.delta.get_upserted_rows().await?,
+            DeltaRowChange::Inserted => {
+                self.delta
+                    .get_inserted_rows_with_options(&lance_options)
+                    .await?
+            }
+            DeltaRowChange::Updated => {
+                self.delta
+                    .get_updated_rows_with_options(&lance_options)
+                    .await?
+            }
+            DeltaRowChange::Upserted => {
+                self.delta
+                    .get_upserted_rows_with_options(&lance_options)
+                    .await?
+            }
         };
         Ok(rows)
+    }
+
+    // Match the native delta's column resolution for equal endpoints, which
+    // LanceDB allows without stable row IDs.
+    fn empty_row_projection(&self, columns: &[String]) -> Result<Vec<(String, String)>> {
+        let schema = self.end.schema();
+        let mut names = HashSet::with_capacity(columns.len());
+        let mut projection = Vec::with_capacity(columns.len() + ROW_CHANGE_SYSTEM_COLUMNS.len());
+        for column in columns {
+            let path = schema
+                .fields
+                .iter()
+                .find(|field| field.name == *column)
+                .map(|field| vec![field])
+                .or_else(|| schema.resolve(column))
+                .ok_or_else(|| Error::InvalidInput {
+                    message: format!(
+                        "Column '{column}' not found in dataset version {}",
+                        self.end_version
+                    ),
+                })?;
+            if !names.insert(column.as_str()) {
+                return Err(Error::InvalidInput {
+                    message: format!("Duplicate column name: {column}"),
+                });
+            }
+            let names = path
+                .iter()
+                .map(|field| field.name.as_str())
+                .collect::<Vec<_>>();
+            projection.push((
+                column.clone(),
+                escape_field_path_for_project(&format_field_path(&names)),
+            ));
+        }
+        projection.extend(ROW_CHANGE_SYSTEM_COLUMNS.map(|name| (name.to_owned(), name.to_owned())));
+        Ok(projection)
     }
 
     fn ensure_row_changes_allowed(&self) -> Result<()> {
@@ -316,6 +443,34 @@ fn row_change_error(
     None
 }
 
+/// Read one version's transaction and commit time on `visible`'s branch.
+///
+/// Lance reads only that version's manifest and transaction, so neither an
+/// earlier version nor the handle's checked-out version matters.
+pub(crate) async fn read_version_transaction(
+    visible: &Dataset,
+    version: u64,
+) -> Result<VersionTransaction> {
+    if version == 0 {
+        return Err(Error::InvalidInput {
+            message: "version 0 is not a persisted table version; versions start at 1".into(),
+        });
+    }
+    let branch = visible.manifest().branch.clone();
+    visible
+        .read_version_transaction(version)
+        .await
+        .map_err(|error| match error {
+            lance::Error::NotFound { .. } => Error::InvalidInput {
+                message: format!(
+                    "version {version} does not exist on branch '{}': {error}",
+                    branch_label(branch.as_deref())
+                ),
+            },
+            other => endpoint_error(other, &format!("version {version}"), branch.as_deref()),
+        })
+}
+
 #[derive(Clone, Copy)]
 enum DeltaRowChange {
     Inserted,
@@ -403,18 +558,6 @@ fn branch_label(branch: Option<&str>) -> &str {
     branch.unwrap_or("main")
 }
 
-fn row_change_schema(end: &Dataset) -> SchemaRef {
-    let base = ArrowSchema::from(end.schema());
-    let mut fields = base.fields().to_vec();
-    fields.push(Arc::new((*ROW_ID_FIELD).clone()));
-    fields.push(Arc::new((*ROW_CREATED_AT_VERSION_FIELD).clone()));
-    fields.push(Arc::new((*ROW_LAST_UPDATED_AT_VERSION_FIELD).clone()));
-    Arc::new(ArrowSchema::new_with_metadata(
-        fields,
-        base.metadata().clone(),
-    ))
-}
-
 fn deleted_row_ids_schema() -> SchemaRef {
     Arc::new(ArrowSchema::new(vec![Arc::new((*ROW_ID_FIELD).clone())]))
 }
@@ -428,7 +571,7 @@ fn empty_stream(schema: SchemaRef) -> DatasetRecordBatchStream {
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{Array, Int32Array, RecordBatch, UInt64Array};
+    use arrow_array::{Array, Int32Array, RecordBatch, UInt64Array, record_batch};
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use futures::TryStreamExt;
     use lance::dataset::WriteParams;
@@ -442,7 +585,7 @@ mod tests {
     use super::*;
     use crate::connect;
     use crate::query::{ExecutableQuery, QueryBase};
-    use crate::table::{BaseTable, NativeTable, WriteOptions};
+    use crate::table::{BaseTable, NativeTable, OptimizeAction, WriteOptions};
 
     fn rows(ids: &[i32]) -> RecordBatch {
         let schema = Arc::new(ArrowSchema::new(vec![
@@ -510,6 +653,226 @@ mod tests {
                 ..Default::default()
             }),
         }
+    }
+
+    /// Rewrite the latest manifest at `uri` without its transaction entry.
+    async fn strip_latest_transaction(uri: &str) {
+        let dataset = Dataset::open(uri).await.unwrap();
+        let manifest_path = dataset.manifest_location().path.clone();
+        let store = dataset.object_store(None).await.unwrap();
+        let mut writer = ObjectWriter::new(store.as_ref(), &manifest_path)
+            .await
+            .unwrap();
+        let mut manifest = pb::Manifest::from(dataset.manifest());
+        manifest.transaction_section = None;
+        manifest.transaction_section_deprecated = None;
+        manifest.transaction_file = String::new();
+        let pos = writer.write_protobuf(&manifest).await.unwrap();
+        writer
+            .write_magics(pos, MAJOR_VERSION, MINOR_VERSION, MAGIC)
+            .await
+            .unwrap();
+        Writer::shutdown(&mut writer).await.unwrap();
+    }
+
+    fn operation_name(record: &VersionTransaction) -> String {
+        record
+            .transaction
+            .as_ref()
+            .expect("version should record a transaction")
+            .operation
+            .name()
+            .to_string()
+    }
+
+    fn assert_invalid_input(result: Result<VersionTransaction>, expected: &str) {
+        match result {
+            Err(Error::InvalidInput { message }) => {
+                assert!(message.contains(expected), "{message}");
+            }
+            Ok(record) => panic!("expected invalid input, got {record:?}"),
+            Err(other) => panic!("expected invalid input, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_version_transaction_reads_version_one_and_survives_cleanup() {
+        let tmp_dir = tempdir().unwrap();
+        let conn = connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = conn.create_table("t", rows(&[0])).execute().await.unwrap();
+
+        // Version 1 has no earlier version, so delta() cannot describe it.
+        let first = table.version_transaction(1).await.unwrap();
+        assert_eq!(first.version, 1);
+        let first_transaction = first.transaction.clone().unwrap();
+        assert_eq!(first_transaction.operation.name(), "Overwrite");
+        assert!(table.delta(0u64, None).await.is_err());
+
+        table.add(rows(&[1])).execute().await.unwrap();
+        table
+            .optimize(OptimizeAction::Compact {
+                options: Default::default(),
+                remap_options: None,
+            })
+            .await
+            .unwrap();
+        // Compaction can commit more than one version (for example a Rewrite
+        // followed by index maintenance), so find the Rewrite instead of
+        // assuming its version number.
+        let latest = table.version().await.unwrap();
+        assert!(latest >= 3, "compaction should commit a version");
+
+        // Older versions are read through their own manifests, not the held one.
+        let reread_first = table.version_transaction(1).await.unwrap();
+        assert_eq!(reread_first.timestamp, first.timestamp);
+        assert_eq!(
+            reread_first.transaction.unwrap().uuid,
+            first_transaction.uuid
+        );
+        let append = table.version_transaction(2).await.unwrap();
+        assert_eq!(operation_name(&append), "Append");
+        assert_eq!(append.transaction.as_ref().unwrap().read_version, 1);
+        let mut operations = Vec::new();
+        for version in 3..=latest {
+            let record = table.version_transaction(version).await.unwrap();
+            assert_eq!(record.version, version);
+            operations.push(operation_name(&record));
+        }
+        assert!(
+            operations.iter().any(|operation| operation == "Rewrite"),
+            "{operations:?}"
+        );
+        let before_cleanup = table.version_transaction(latest).await.unwrap();
+
+        table
+            .optimize(OptimizeAction::Prune {
+                older_than: Some(chrono::Duration::zero()),
+                delete_unverified: Some(true),
+                error_if_tagged_old_versions: None,
+            })
+            .await
+            .unwrap();
+        let versions: Vec<u64> = table
+            .list_versions()
+            .await
+            .unwrap()
+            .iter()
+            .map(|version| version.version)
+            .collect();
+        assert_eq!(versions, vec![latest]);
+
+        // The latest version's transaction is still readable even though
+        // delta() can no longer check out the version before it.
+        let after_cleanup = table.version_transaction(latest).await.unwrap();
+        assert_eq!(after_cleanup.timestamp, before_cleanup.timestamp);
+        assert_eq!(
+            after_cleanup.transaction.as_ref().unwrap().uuid,
+            before_cleanup.transaction.as_ref().unwrap().uuid
+        );
+        assert_eq!(
+            operation_name(&after_cleanup),
+            operation_name(&before_cleanup)
+        );
+        assert!(table.delta(latest - 1, None).await.is_err());
+
+        for version in 1..latest {
+            assert_invalid_input(
+                table.version_transaction(version).await,
+                &format!("version {version}"),
+            );
+        }
+        assert_invalid_input(table.version_transaction(0).await, "version 0");
+        assert_invalid_input(table.version_transaction(99).await, "version 99");
+    }
+
+    #[tokio::test]
+    async fn test_version_transaction_ignores_checked_out_version() {
+        let tmp_dir = tempdir().unwrap();
+        let conn = connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = conn.create_table("t", rows(&[0])).execute().await.unwrap();
+        table.add(rows(&[1])).execute().await.unwrap();
+        table.add(rows(&[2])).execute().await.unwrap();
+        let latest = table.version_transaction(3).await.unwrap();
+
+        table.checkout(1).await.unwrap();
+        let from_old_checkout = table.version_transaction(3).await.unwrap();
+        assert_eq!(operation_name(&from_old_checkout), "Append");
+        assert_eq!(
+            from_old_checkout.transaction.unwrap().uuid,
+            latest.transaction.unwrap().uuid
+        );
+        assert_eq!(table.version().await.unwrap(), 1);
+        assert_eq!(
+            operation_name(&table.version_transaction(1).await.unwrap()),
+            "Overwrite"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_version_transaction_without_transaction_entry() {
+        let tmp_dir = tempdir().unwrap();
+        let conn = connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = conn.create_table("t", rows(&[0])).execute().await.unwrap();
+        table.add(rows(&[1])).execute().await.unwrap();
+        let uri = table.uri().await.unwrap();
+        drop(table);
+        strip_latest_transaction(&uri).await;
+
+        let table = NativeTable::open(&uri).await.unwrap();
+        let record = table.version_transaction(2).await.unwrap();
+        assert_eq!(record.version, 2);
+        assert!(record.transaction.is_none());
+        assert!(
+            table
+                .version_transaction(1)
+                .await
+                .unwrap()
+                .transaction
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_empty_delta_matches_blob_scan_schema() -> Result<()> {
+        let tmp_dir = tempdir().unwrap();
+        let conn = connect(tmp_dir.path().to_str().unwrap()).execute().await?;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            crate::blob::blob("payload", true),
+        ]));
+        let table = conn
+            .create_empty_table("items", schema)
+            .storage_option("new_table_enable_stable_row_ids", "true")
+            .execute()
+            .await?;
+        let before = table.version().await?;
+        let batch = record_batch!(
+            ("id", Int32, [1]),
+            ("payload", Binary, [b"hello".as_slice()])
+        )?;
+        table.add(batch).execute().await?;
+        let after = table.version().await?;
+
+        let empty = table.delta(after, None).await?;
+        let changed = table.delta(before, None).await?;
+        for (empty, changed) in [
+            (empty.inserted_rows().await?, changed.inserted_rows().await?),
+            (empty.updated_rows().await?, changed.updated_rows().await?),
+            (empty.upserted_rows().await?, changed.upserted_rows().await?),
+        ] {
+            assert_eq!(empty.schema(), changed.schema());
+            assert!(empty.try_collect::<Vec<_>>().await?.is_empty());
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -874,28 +1237,12 @@ mod tests {
             .unwrap();
         table.add(rows(&[1])).execute().await.unwrap();
         let uri = table.uri().await.unwrap();
+        drop(table);
 
         // Simulate a supported dataset whose latest version has no transaction
         // entry. Lance cannot then tell us whether that version was a Restore,
         // so row readers must fail closed instead of treating it as restore-free.
-        let dataset = Dataset::open(&uri).await.unwrap();
-        let manifest_path = dataset.manifest_location().path.clone();
-        let store = dataset.object_store(None).await.unwrap();
-        let mut writer = ObjectWriter::new(store.as_ref(), &manifest_path)
-            .await
-            .unwrap();
-        let mut manifest = pb::Manifest::from(dataset.manifest());
-        manifest.transaction_section = None;
-        manifest.transaction_section_deprecated = None;
-        manifest.transaction_file = String::new();
-        let pos = writer.write_protobuf(&manifest).await.unwrap();
-        writer
-            .write_magics(pos, MAJOR_VERSION, MINOR_VERSION, MAGIC)
-            .await
-            .unwrap();
-        Writer::shutdown(&mut writer).await.unwrap();
-        drop(dataset);
-        drop(table);
+        strip_latest_transaction(&uri).await;
 
         let table = NativeTable::open(&uri).await.unwrap();
         let delta = table.delta(DeltaRef::Version(1), None).await.unwrap();

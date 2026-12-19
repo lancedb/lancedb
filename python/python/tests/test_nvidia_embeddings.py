@@ -152,7 +152,10 @@ def test_table_with_null_text(nvidia_api, tmp_path):
 @pytest.mark.parametrize("texts", [[b"image"], [["nested"]], [123]])
 def test_rejects_non_text(nvidia_api, monkeypatch, texts):
     requests, _ = nvidia_api
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", pytest.fail)
+    monkeypatch.setattr(
+        "lancedb.embeddings.utils._wait_for_retry",
+        lambda *_: pytest.fail("unexpected retry"),
+    )
     func = NvidiaEmbeddings.create()
     with pytest.raises(ValueError, match="text strings only"):
         func.compute_source_embeddings(texts)
@@ -204,7 +207,10 @@ def test_invalid_response_is_not_retried(nvidia_api, monkeypatch):
     import httpx
 
     requests, responses = nvidia_api
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", pytest.fail)
+    monkeypatch.setattr(
+        "lancedb.embeddings.utils._wait_for_retry",
+        lambda *_: pytest.fail("unexpected retry"),
+    )
     responses.append(httpx.Response(200, json={"data": []}))
     func = NvidiaEmbeddings.create(dim=128)
     with pytest.raises(ValueError, match="number of embeddings"):
@@ -254,7 +260,7 @@ def test_retry_policy(nvidia_api, monkeypatch, status, expected_calls):
     import openai
 
     requests, responses = nvidia_api
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", lambda _: None)
+    monkeypatch.setattr("lancedb.embeddings.utils._wait_for_retry", lambda *_: None)
     responses.append(httpx.Response(status, json={"error": {"message": "test error"}}))
     func = NvidiaEmbeddings.create(dim=128, max_retries=1)
     if expected_calls == 2:
@@ -270,7 +276,7 @@ def test_retry_resends_only_failed_batch(nvidia_api, monkeypatch):
     import httpx
 
     requests, responses = nvidia_api
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", lambda _: None)
+    monkeypatch.setattr("lancedb.embeddings.utils._wait_for_retry", lambda *_: None)
     vector = [1.0] + [0.0] * 127
     responses.append(
         httpx.Response(200, json={"data": [{"index": 0, "embedding": vector}]})
@@ -520,3 +526,20 @@ def test_nvidia_live(name, tmp_path):
     assert np.shape(vectors) == (2, 128)
     assert np.shape(query) == (128,)
     assert np.dot(query, vectors[0]) > np.dot(query, vectors[1])
+
+
+def test_nvidia_concurrent_batches_preserve_input_order(monkeypatch):
+    from threading import Barrier
+    from types import SimpleNamespace
+
+    func = NvidiaEmbeddings(batch_size=1, max_concurrency=2, max_retries=0)
+    both_requests = Barrier(2)
+
+    def request(self, batch, input_type):
+        both_requests.wait(timeout=2)
+        return [SimpleNamespace(index=0, embedding=[float(batch[0])] * self.ndims())]
+
+    monkeypatch.setattr(NvidiaEmbeddings, "_request", request)
+    monkeypatch.setattr(NvidiaEmbeddings, "_client", property(lambda self: object()))
+    result = func.compute_source_embeddings_with_retry(["2", None, "1"])
+    assert [row[0] if row is not None else None for row in result] == [2.0, None, 1.0]

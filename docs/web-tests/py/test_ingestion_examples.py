@@ -748,6 +748,36 @@ def test_delete_rows():
     assert rows == [{"id": 1, "name": "Alice"}, {"id": 2, "name": "Bob"}]
 
 
+def test_permanent_erase_deleted_rows():
+    from tempfile import TemporaryDirectory
+
+    import lancedb
+
+    with TemporaryDirectory(prefix="lancedb-erasure-") as uri:
+        db = lancedb.connect(uri)
+        table = db.create_table(
+            "customers",
+            [
+                {"id": 1, "email": "alice@example.com"},
+                {"id": 2, "email": "bob@example.com"},
+            ],
+        )
+        table.delete("id = 1")
+        # --8<-- [start:permanent_erase_deleted_rows]
+        from datetime import timedelta
+
+        table.optimize(
+            compaction_options={
+                "materialize_deletions": True,
+                "materialize_deletions_threshold": 0,
+            },
+            cleanup_older_than=timedelta(0),
+            delete_unverified=False,
+        )
+        # --8<-- [end:permanent_erase_deleted_rows]
+        assert table.count_rows() == 1
+
+
 def test_add_progress():
     # --8<-- [start:add_progress]
     from tempfile import TemporaryDirectory

@@ -12,6 +12,7 @@ import pathlib
 import re
 import sys
 import warnings
+from collections.abc import Sequence
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
@@ -21,7 +22,9 @@ from urllib.parse import urlparse
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.fs as pa_fs
+import pydantic
 
 from ._lancedb import validate_table_name as native_validate_table_name
 from .dependencies import _check_for_pandas, pandas as pd
@@ -161,8 +164,13 @@ def attempt_import_or_raise(module: str, mitigation=None):
     """
     try:
         return importlib.import_module(module)
-    except ImportError:
-        raise ImportError(f"Please install {mitigation or module}")
+    except ModuleNotFoundError as exc:
+        missing = exc.name
+        if missing == module or (
+            missing is not None and module.startswith(f"{missing}.")
+        ):
+            raise ImportError(f"Please install {mitigation or module}") from None
+        raise
 
 
 def flatten_columns(tbl: pa.Table, flatten: Optional[Union[int, bool]] = None):
@@ -282,20 +290,24 @@ def is_vector_column(data_type: pa.DataType) -> bool:
     -------
     bool: True if the column is a vector column.
     """
+    data_type = _unwrap_rank1_tensor_type(data_type)
     if pa.types.is_fixed_size_list(data_type) and (
         pa.types.is_floating(data_type.value_type)
         or pa.types.is_uint8(data_type.value_type)
     ):
         return True
+    # LargeList can carry a discoverable vector dimension, but Lance does not
+    # currently accept it as a vector column for query execution.
     elif pa.types.is_list(data_type):
         return is_vector_column(data_type.value_type)
     return False
 
 
 def infer_vector_column_dim(data_type: pa.DataType) -> Optional[int]:
+    data_type = _unwrap_rank1_tensor_type(data_type)
     if pa.types.is_fixed_size_list(data_type):
         return data_type.list_size
-    if pa.types.is_list(data_type):
+    if pa.types.is_list(data_type) or pa.types.is_large_list(data_type):
         return infer_vector_column_dim(data_type.value_type)
     return None
 
@@ -306,12 +318,25 @@ def _unwrap_rank1_tensor_type(dtype: pa.DataType) -> pa.DataType:
     return dtype
 
 
+_VECTOR_QUERY_TYPES = (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
+
+
+def _is_nested_vector_element(value: Any) -> bool:
+    if isinstance(value, _VECTOR_QUERY_TYPES):
+        return True
+    if isinstance(value, (str, bytes, bytearray, int, float, np.generic)):
+        return False
+    return isinstance(value, Sequence) or (
+        _check_for_pandas(value) and getattr(value, "ndim", None) == 1
+    )
+
+
 def _validate_query_vector(query: Any) -> None:
     """Reject empty vector inputs before vector-column inference or execution."""
     if isinstance(query, (list, tuple)):
         if not query:
             raise ValueError("Query vector must not be empty")
-        if isinstance(query[0], (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)):
+        if _is_nested_vector_element(query[0]):
             for item in query:
                 _validate_query_vector(item)
         return
@@ -322,9 +347,7 @@ def _validate_query_vector(query: Any) -> None:
             query.dtype == object
             and query.ndim == 1
             and len(query) > 0
-            and isinstance(
-                query[0], (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
-            )
+            and _is_nested_vector_element(query[0])
         ):
             for item in query:
                 _validate_query_vector(item)
@@ -340,6 +363,14 @@ def _validate_query_vector(query: Any) -> None:
 
             if pc.any(pc.equal(pc.list_value_length(query), 0)).as_py():
                 raise ValueError("Query vector must not be empty")
+    elif _is_nested_vector_element(query):
+        try:
+            size = len(query)
+        except (TypeError, ValueError):
+            # Leave invalid or released memoryviews for execution.
+            return
+        if size == 0:
+            raise ValueError("Query vector must not be empty")
 
 
 def _query_vector_dim(query: Optional[Any]) -> Optional[int]:
@@ -354,6 +385,8 @@ def _query_vector_dim(query: Optional[Any]) -> Optional[int]:
                 return first.shape[-1] if first.ndim > 0 else None
             if isinstance(first, (list, tuple, pa.Array, pa.ChunkedArray)):
                 return _query_vector_dim(first)
+            if _is_nested_vector_element(first):
+                return len(first)
         return query.shape[-1]
     if isinstance(query, (pa.Array, pa.ChunkedArray)):
         if len(query) == 0:
@@ -369,7 +402,7 @@ def _query_vector_dim(query: Optional[Any]) -> Optional[int]:
         first = query[0]
         if isinstance(first, np.ndarray):
             return first.shape[-1] if first.ndim > 0 else None
-        if isinstance(first, (list, tuple, pa.Array, pa.ChunkedArray)):
+        if _is_nested_vector_element(first):
             return len(first)
         return len(query)
     return None
@@ -456,12 +489,15 @@ def _(value: str):
 
 
 @value_to_sql.register(bytes)
-def _(value: bytes):
-    """Convert bytes to a hex string literal.
+@value_to_sql.register(bytearray)
+@value_to_sql.register(memoryview)
+def _(value: Union[bytes, bytearray, memoryview]):
+    """Convert bytes-like values to a hex string literal.
 
     See https://datafusion.apache.org/user-guide/sql/data_types.html#binary-types
     """
-    return f"X'{binascii.hexlify(value).decode()}'"
+    # bytes() copies a memoryview's raw buffer, as Arrow binary ingestion does.
+    return f"X'{binascii.hexlify(bytes(value)).decode()}'"
 
 
 @value_to_sql.register(int)
@@ -532,11 +568,9 @@ def _(value: time):
 
 @value_to_sql.register(timedelta)
 def _(value: timedelta):
-    # Lance does not accept INTERVAL literals, so cast the exact count of the
-    # smallest unit. pandas.Timedelta, a timedelta subclass, keeps nanoseconds.
-    nanoseconds = getattr(value, "value", None)
-    if isinstance(nanoseconds, int):
-        return f"arrow_cast({nanoseconds}, 'Duration(Nanosecond)')"
+    # Timedelta.value converts to nanoseconds, which can overflow for long spans.
+    if _check_for_pandas(value) and isinstance(value, pd.Timedelta):
+        return value_to_sql(value.to_timedelta64())
     microseconds = value // timedelta(microseconds=1)
     return f"arrow_cast({microseconds}, 'Duration(Microsecond)')"
 
@@ -559,6 +593,18 @@ def _(value: Union[list, tuple]):
     return "make_array(" + ", ".join(elements) + ")"
 
 
+@value_to_sql.register(set)
+@value_to_sql.register(frozenset)
+def _(value: Union[set, frozenset]):
+    # Written as a list, sorted when the elements allow, as model_to_dict does
+    # for a LanceModel set field.
+    try:
+        elements = sorted(value)
+    except TypeError:
+        elements = list(value)
+    return value_to_sql(elements)
+
+
 @value_to_sql.register(dict)
 def _(value: dict):
     # https://datafusion.apache.org/user-guide/sql/scalar_functions.html#named-struct
@@ -575,9 +621,45 @@ def _(value: dict):
     )
 
 
+@value_to_sql.register(pydantic.BaseModel)
+def _(value: pydantic.BaseModel):
+    # A nested model is a struct, written the same way as in add().
+    from .pydantic import model_to_dict
+
+    return value_to_sql(model_to_dict(value))
+
+
 @value_to_sql.register(pa.Scalar)
 def _(value: pa.Scalar):
     return value_to_sql(value.as_py())
+
+
+@value_to_sql.register(pa.TimestampScalar)
+def _(value: pa.TimestampScalar):
+    if not value.is_valid:
+        return value_to_sql(None)
+    if value.type.unit != "ns":
+        try:
+            timestamp = value.as_py()
+        except OverflowError:
+            # Only bypass Python for out-of-range dates. A numeric cast
+            # truncates negative fractions toward zero at lower precision.
+            unit = _ARROW_TIME_UNITS[value.type.unit]
+            tz = 'Some("UTC")' if value.type.tz is not None else "None"
+            return f"arrow_cast({value.value}, 'Timestamp({unit}, {tz})')"
+        return value_to_sql(timestamp)
+    # Arrow can format nanoseconds directly, without a pandas Timestamp.
+    # Use UTC for zoned values so the literal preserves the instant.
+    timestamp = (
+        value.cast(pa.timestamp("ns", "UTC")) if value.type.tz is not None else value
+    )
+    return value_to_sql(timestamp.cast(pa.string()).as_py().replace(" ", "T", 1))
+
+
+@value_to_sql.register(pa.DictionaryScalar)
+def _(value: pa.DictionaryScalar):
+    # Decode to an Arrow scalar so the typed serializers keep its precision.
+    return value_to_sql(value.value if value.is_valid else None)
 
 
 @value_to_sql.register(pa.ListScalar)
@@ -1017,6 +1099,41 @@ def batch_to_tensor(batch: pa.RecordBatch):
     return torch.stack([tensor for _, tensor in columns], dim=0)
 
 
+def _check_torch_row_nullable_integer_precision(batch: pa.RecordBatch) -> None:
+    # A null in an integer column promotes the whole row to float64 for NaN.
+    # Check the other scalar integer columns as well: they share that dtype.
+    if not any(
+        column.null_count and pa.types.is_integer(column.type)
+        for column in batch.columns
+    ):
+        return
+
+    # Smaller integers are always exact, as are all values in this interval.
+    # Beyond it, some values are still exact, so check only the outliers.
+    exact_limit = 1 << 53
+    for field, column in zip(batch.schema, batch.columns):
+        if not pa.types.is_integer(field.type) or field.type.bit_width < 64:
+            continue
+        bounds = pc.min_max(column).as_py()
+        low, high = bounds["min"], bounds["max"]
+        if low is None or (-exact_limit <= low and high <= exact_limit):
+            continue
+        # Use same-type scalars so the bounds test itself remains integer-exact.
+        outliers = pc.greater(column, pa.scalar(exact_limit, type=field.type))
+        if pa.types.is_signed_integer(field.type):
+            outliers = pc.or_(
+                outliers, pc.less(column, pa.scalar(-exact_limit, type=field.type))
+            )
+        for scalar in column.filter(outliers):
+            value = scalar.as_py()
+            if int(float(value)) != value:
+                raise ValueError(
+                    f"Cannot use 'torch_row': column `{field.name}` cannot be "
+                    "converted to float64 for nullable integers without losing "
+                    'precision. Use with_format("arrow") to retain exact values.'
+                )
+
+
 def batch_to_tensor_rows(batch: pa.RecordBatch):
     """
     Convert a PyArrow RecordBatch to a list of PyTorch Tensors, one per row.
@@ -1029,7 +1146,9 @@ def batch_to_tensor_rows(batch: pa.RecordBatch):
     Fails if torch is not installed.
     Fails if a column's data type is not supported by PyTorch.
     Nulls in ordinary integer or floating scalar columns become ``NaN``.
-    Nulls in nested fixed-size-list or tensor columns are rejected.
+    Reject scalar integer values that would lose precision when a null integer
+    promotes the row to float64. Nulls in nested fixed-size-list or tensor
+    columns are rejected.
 
     Parameters
     ----------
@@ -1048,6 +1167,7 @@ def batch_to_tensor_rows(batch: pa.RecordBatch):
     if not columns:
         return [torch.empty((0,)) for _ in range(batch.num_rows)]
 
+    _check_torch_row_nullable_integer_precision(batch)
     dtype = columns[0][1].dtype
     for _, tensor in columns[1:]:
         dtype = torch.promote_types(dtype, tensor.dtype)

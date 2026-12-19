@@ -63,6 +63,15 @@ describe("blob()", () => {
     expect(field.metadata.get("ARROW:extension:name")).toBe("lance.blob.v2");
   });
 
+  it.each(["false", 0, null])(
+    "rejects non-boolean nullable value %p",
+    (nullable) => {
+      expect(() => blob("image", { nullable } as never)).toThrow(
+        new TypeError("nullable must be a boolean"),
+      );
+    },
+  );
+
   it("writes encoding thresholds as field metadata", () => {
     const field = blob("video", {
       inlineSizeThreshold: 1024,

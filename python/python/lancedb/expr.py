@@ -19,6 +19,7 @@ operators::
 
 from __future__ import annotations
 
+import sys
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Iterable, Union
@@ -26,6 +27,7 @@ from typing import Iterable, Union
 import pyarrow as pa
 
 from lancedb._lancedb import PyExpr, expr_col, expr_lit, expr_func
+from lancedb.dependencies import _check_for_pandas, pandas as pd
 
 __all__ = ["Expr", "col", "lit", "func"]
 
@@ -319,7 +321,10 @@ def lit(
     ----------
     value:
         A Python ``bool``, ``int``, ``float``, ``str``, ``bytes``, ``date``,
-        ``datetime``, ``Decimal``, or ``None`` for SQL NULL.
+        ``datetime``, ``Decimal``, or ``None`` for SQL NULL. NumPy boolean,
+        integer and floating point scalars are converted with ``.item()``.
+        ``np.timedelta64`` is not supported. ``np.longdouble`` is not supported
+        on platforms where it is wider than ``float64``.
 
     Examples
     --------
@@ -327,10 +332,25 @@ def lit(
     >>> col("price") * lit(1.1)
     Expr((price * 1.1))
     """
+    # A NumPy value can only exist if NumPy is already imported.
+    np = sys.modules.get("numpy")
+    if np is not None and isinstance(value, (np.bool_, np.integer, np.floating)):
+        # timedelta64 subclasses np.integer, but .item() would lose its unit.
+        if not isinstance(value, np.timedelta64):
+            value = value.item()
+
     if value is not None and not isinstance(
         value, (bool, int, float, str, bytes, date, datetime, Decimal)
     ):
         raise TypeError(f"Unsupported literal type: {type(value).__name__}")
+
+    # The datetime path rounds down to microseconds. Use the Timestamp's
+    # own unit so dates outside the nanosecond range still fit.
+    if _check_for_pandas(value) and isinstance(value, pd.Timestamp):
+        unit = getattr(value, "unit", "ns")  # pandas < 2 always used nanoseconds
+        dtype = pa.timestamp(unit, tz="UTC" if value.tzinfo else None)
+        ticks = int(value.asm8.view("i8"))
+        return Expr(expr_lit(ticks).cast(dtype), literal_value=value)
 
     return Expr(expr_lit(value), literal_value=value)
 

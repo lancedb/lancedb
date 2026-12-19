@@ -1,0 +1,81 @@
+---
+title: "Paginate query results"
+description: "Read query results one page at a time from a pinned table snapshot."
+availability:
+  embedded: available
+  enterprise: available
+---
+
+import { PyOrderedAsync, PyOrderedSync, RsOrdered, RsReadIds, TsOrdered } from '/snippets/pagination.mdx';
+
+Use cursor pagination to read a query over several requests. The first page pins the table snapshot. Later pages read that snapshot even if someone appends or updates rows between requests.
+
+Cursor pagination requires an SDK version with the page API. For LanceDB Enterprise, the deployment must also support cursor pagination.
+
+| Query | Embedded | Enterprise |
+| --- | --- | --- |
+| Deterministic scan or filtered scan | Supported | Supported |
+| `order_by` query or filtered `order_by` query | Supported | Supported |
+| Full-text search with prefiltering | Supported | Unsupported |
+| Vector, multi-vector, hybrid, or reranked search | Unsupported | Unsupported |
+| Postfilter, realtime (MemWAL), or unordered queries | Unsupported | Unsupported |
+
+Cursor pagination also rejects `fast_search`, queries that take rows by ID, and cross-table subqueries.
+
+## Read an ordered query in pages {#read-pages}
+
+The examples use a table with integer `id`, `tenant`, and nullable integer `score` columns. Use Arrow `Int32` for `id` in the Rust example. The queries fetch up to three IDs for tenant 7, ordered by ascending score with nulls last. For equal sort keys, the cursor breaks ties by physical row address within the pinned snapshot.
+
+If you currently increment `offset` after each `limit` query, pass the previous page's token to advance instead. Set `page_size` to the maximum rows per request. Set the optional `max_results` to cap the entire traversal, or leave it unset on every page to read all matches. The cap can be smaller than one page. Remove explicit `limit` and `offset` when using pagination.
+
+<CodeGroup>
+<CodeBlock filename="Python" language="python" icon="python">
+{PyOrderedSync}
+</CodeBlock>
+<CodeBlock filename="Python async" language="python" icon="python">
+{PyOrderedAsync}
+</CodeBlock>
+<CodeBlock filename="TypeScript" language="typescript" icon="square-js">
+{TsOrdered}
+</CodeBlock>
+<CodeBlock filename="Rust" language="rust" icon="rust">
+{RsReadIds + "\n" + RsOrdered}
+</CodeBlock>
+</CodeGroup>
+
+For a scan, omit `order_by`. For Embedded full-text search, start the query with `table.search("alpha", query_type="fts", fts_columns="text")` in Python, `table.query().nearest_to_text("alpha", columns="text")` in async Python, `table.query().fullTextSearch("alpha", { columns: "text" })` in TypeScript, or `table.query().full_text_search(FullTextSearchQuery::new("alpha".into()))` in Rust with `lance_index::scalar::FullTextSearchQuery`. Keep prefiltering enabled and omit explicit ordering and limits. Results are ordered by descending score, then ascending physical row address within the snapshot.
+
+Continue while the page has a next token. `has_more` (`hasMore` in TypeScript) reflects the same condition. A page smaller than `page_size` can still have a continuation token. For example, Enterprise can stop a page early at its response-byte target. The final page has no token even when it contains exactly `page_size` rows. When streaming through the SDK, read the continuation token from metadata after successfully consuming the full page.
+
+## Resume a query {#resume}
+
+Send the token unchanged with the same table, branch, filter, order, query mode, and total cap. You can change the page size or the result projection. Use the token with the product and query that issued it. The encoded token size limit is 4 KiB.
+
+Tokens remain usable while the original snapshot is available. If version cleanup removes that snapshot, start a new traversal without the previous token. If the table was replaced, start a fresh traversal against the replacement when appropriate. Restarting can return a different set of rows.
+
+| Condition | Rust `PaginationError` | Python error | TypeScript `code` |
+| --- | --- | --- | --- |
+| Malformed or oversized token | `InvalidPageToken` | `InvalidPageTokenError` | `invalid_token` |
+| Query or total cap changed | `QueryMismatch` | `QueryMismatchError` | `query_mismatch` |
+| Snapshot no longer available | `SnapshotExpired` | `SnapshotExpiredError` | `snapshot_expired` |
+| Snapshot identity changed | `SnapshotMismatch` | `SnapshotMismatchError` | `snapshot_mismatch` |
+| Unsupported mode or server | `Unsupported` | `PaginationUnsupportedError` | `unsupported` |
+
+In Rust, use `Error::pagination_error()` to inspect the typed error. TypeScript exposes the codes on `PaginationError`. An invalid page size or a conflicting explicit `limit` or `offset` can fail ordinary argument validation before the query runs.
+
+## Paginate through Enterprise REST {#enterprise-rest}
+
+Send a `POST /v1/table/events/query` request with the deployment's usual authentication and routing headers. Use `Content-Type: application/json` and, for Arrow IPC streaming, `Accept: application/vnd.apache.arrow.stream`.
+
+```json
+{
+  "vector": [],
+  "filter": "tenant = 7",
+  "order_by": [{ "column_name": "score", "ascending": true, "nulls_first": false }],
+  "columns": ["id"],
+  "page_size": 2,
+  "max_results": 3
+}
+```
+
+Verify that a successful response has `x-lancedb-pagination-version: 1`. If `x-lancedb-next-page-token` is present, copy that header value into `page_token` in the next request. Keep `max_results` unchanged or keep it omitted. The server enforces a deployment-specific maximum page size (10,000 rows by default). `page_size` cannot be combined with `k` or `offset`.

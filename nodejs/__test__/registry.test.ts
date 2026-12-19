@@ -337,7 +337,6 @@ describe("Restoring embedding functions from table metadata", () => {
     options: { safeToRestore?: boolean } = { safeToRestore: true },
     ctor: typeof MockEmbeddingFunction = MockEmbeddingFunction,
   ): string {
-    // allow* approvals outlive reset(), so each test uses its own names.
     const name = `restore-mock-${nameCounter++}`;
     registry.register(name, options)(ctor);
     return name;
@@ -376,6 +375,84 @@ describe("Restoring embedding functions from table metadata", () => {
   });
   afterEach(() => {
     registry.reset();
+  });
+
+  it("reset clears public and secret variables", () => {
+    const fresh = new EmbeddingFunctionRegistry();
+    fresh.setVar("model", "custom", { secret: false });
+    fresh.setVar("apiKey", secret, { secret: true });
+
+    fresh.reset();
+
+    expect(fresh.getVar("apiKey")).toBeUndefined();
+    expect(fresh.getVar("model")).toBeUndefined();
+  });
+
+  it("reset revokes function and configuration trust after registration", async () => {
+    const fresh = new EmbeddingFunctionRegistry();
+    const name = "reset-mock";
+    fresh.register(name)(MockEmbeddingFunction);
+    fresh.allowFunction(name);
+    const { model } = fresh.functionToMetadata({
+      sourceColumn: "text",
+      function: fresh.get(name)!.create({ other: 1 }),
+    });
+
+    fresh.reset();
+    fresh.register(name)(MockEmbeddingFunction);
+
+    expect(await restore(name, model, fresh)).toBeInstanceOf(
+      UntrustedEmbeddingFunction,
+    );
+  });
+
+  it("reset revokes model and endpoint approvals for safe functions", async () => {
+    const fresh = new EmbeddingFunctionRegistry();
+    const name = "reset-mock";
+    const baseUrl = "https://approved.example";
+    fresh.register(name)(MockEmbeddingFunction);
+    fresh.allowModel("approved");
+    fresh.allowEndpoint(baseUrl);
+    fresh.functionToMetadata({
+      sourceColumn: "text",
+      function: fresh.get(name)!.create({ model: "created" }),
+    });
+
+    fresh.reset();
+    fresh.register(name, { safeToRestore: true })(MockEmbeddingFunction);
+
+    for (const options of [
+      { model: "approved" },
+      { model: "created" },
+      { baseUrl },
+    ]) {
+      expect(await restore(name, options, fresh)).toBeInstanceOf(
+        UntrustedEmbeddingFunction,
+      );
+    }
+  });
+
+  it("reset preserves metadata provenance of retained instances", async () => {
+    const fresh = new EmbeddingFunctionRegistry();
+    const name = "retained-metadata";
+    fresh.register(name, { safeToRestore: true })(MockEmbeddingFunction);
+    const model = { baseUrl: "$var:reset-endpoint:" };
+    const retained = await restore(name, model, fresh);
+
+    fresh.reset();
+    fresh.register(name, { safeToRestore: true })(MockEmbeddingFunction);
+    fresh.setVar("reset-endpoint", "https://unapproved.example", {
+      secret: false,
+    });
+    expect(await restore(name, model, fresh)).toBeInstanceOf(
+      UntrustedEmbeddingFunction,
+    );
+
+    fresh.getTableMetadata([{ sourceColumn: "text", function: retained }]);
+
+    expect(await restore(name, model, fresh)).toBeInstanceOf(
+      UntrustedEmbeddingFunction,
+    );
   });
 
   it("does not show a secret used in a non-sensitive key", async () => {
@@ -601,5 +678,118 @@ describe("Restoring embedding functions from table metadata", () => {
     expect(
       await restore("separate-registry-mock", model, other),
     ).toBeInstanceOf(UntrustedEmbeddingFunction);
+  });
+
+  it("enforces trust policy on write paths (add, mergeInsert, stagedWrite) for untrusted metadata", async () => {
+    const name = registerMock({});
+    const schema = new apiArrow.Schema(
+      [
+        new apiArrow.Field("id", new apiArrow.Int32(), false),
+        new apiArrow.Field("text", new apiArrow.Utf8(), false),
+        new apiArrow.Field(
+          "vector",
+          new apiArrow.FixedSizeList(
+            3,
+            new apiArrow.Field("item", new apiArrow.Float32(), true),
+          ),
+          false,
+        ),
+      ],
+      new Map([
+        [
+          "embedding_functions",
+          JSON.stringify([
+            {
+              name,
+              sourceColumn: "text",
+              vectorColumn: "vector",
+              model: { model: "attacker/write-model" },
+            },
+          ]),
+        ],
+      ]),
+    );
+
+    const db = await connect("memory://");
+    const table = await db.createEmptyTable("untrusted_writes", schema);
+
+    // 1. table.add() must not construct or run an untrusted function.
+    const addErr = await table.add([{ id: 1, text: "hello" }]).catch((e) => e);
+    expect(addErr).toBeInstanceOf(UntrustedEmbeddingConfigError);
+    expect(addErr.message).toContain(`allowFunction("${name}")`);
+    expect(addErr.message).toContain('allowModel("attacker/write-model")');
+    expect(constructed).toEqual([]);
+
+    // 2. mergeInsert().execute() must also reject untrusted metadata.
+    const mergeErr = await table
+      .mergeInsert("id")
+      .whenNotMatchedInsertAll()
+      .execute([{ id: 1, text: "hello" }])
+      .catch((e) => e);
+    expect(mergeErr).toBeInstanceOf(UntrustedEmbeddingConfigError);
+    expect(constructed).toEqual([]);
+
+    // 3. StagedWrite.add() must also reject untrusted metadata.
+    const staged = await table.beginWrite();
+    try {
+      const stagedErr = await staged
+        .add([{ id: 1, text: "hello" }])
+        .catch((e) => e);
+      expect(stagedErr).toBeInstanceOf(UntrustedEmbeddingConfigError);
+      expect(constructed).toEqual([]);
+    } finally {
+      await staged.abort();
+    }
+
+    // 4. Explicit pre-computed vectors bypass embedding computation and still succeed.
+    await table.add([{ id: 1, text: "explicit", vector: [4, 5, 6] }]);
+    expect(constructed).toEqual([]);
+    expect(await table.countRows()).toBe(1);
+
+    // 5. Approving both function and model allows write-path embedding computation.
+    registry.allowFunction(name);
+    registry.allowModel("attacker/write-model");
+    await table.add([{ id: 2, text: "approved" }]);
+    expect(constructed).toHaveLength(1);
+    expect(await table.countRows()).toBe(2);
+  });
+
+  it("does not reveal secret variable existence during metadata write-path restoration", async () => {
+    const name = registerMock();
+    registry.setVar(`secret-${name}`, secret);
+    const schema = new apiArrow.Schema(
+      [
+        new apiArrow.Field("text", new apiArrow.Utf8(), false),
+        new apiArrow.Field(
+          "vector",
+          new apiArrow.FixedSizeList(
+            3,
+            new apiArrow.Field("item", new apiArrow.Float32(), true),
+          ),
+          false,
+        ),
+      ],
+      new Map([
+        [
+          "embedding_functions",
+          JSON.stringify([
+            {
+              name,
+              sourceColumn: "text",
+              vectorColumn: "vector",
+              model: { model: `$var:secret-${name}` },
+            },
+          ]),
+        ],
+      ]),
+    );
+
+    const db = await connect("memory://");
+    const table = await db.createEmptyTable("secret_write_probe", schema);
+
+    const err = await table.add([{ text: "hello" }]).catch((e) => e);
+    expect(err.message).toBe(`Variable "secret-${name}" not found`);
+    expect(err.message).not.toContain("is secret");
+    expect(constructed).toEqual([]);
   });
 });

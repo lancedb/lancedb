@@ -92,7 +92,12 @@ describe('nested blobs with blobMode "bytes"', () => {
       expect(result.schema.fields.map((field) => field.name)).toEqual(
         selectParent ? ["info"] : ["id", "info", "cover"],
       );
-      expect(result.schema.metadata).toEqual(schema.metadata);
+      expect(result.schema.metadata).toEqual(
+        new Map([
+          ["source", "nested-blobs"],
+          ["lance.blob.managed", "true"],
+        ]),
+      );
       const infoField = result.schema.fields.find(
         (field) => field.name === "info",
       )!;
@@ -279,6 +284,24 @@ describe('nested blobs with blobMode "bytes"', () => {
 
     expect(Number(row.literal.size)).toBe(7);
     expect(Buffer.from(row.nested).toString()).toBe("nested");
+  });
+
+  it("normalizes unquoted SQL column paths with surrounding or dot whitespace", async () => {
+    const [row] = await table
+      .query()
+      .where("id = 1")
+      .select({
+        padded: " cover ",
+        spacedNested: "info . image",
+        nextId: "id + 1",
+      })
+      .toArray({ blobMode: "bytes" });
+
+    expect(row.padded).toBeInstanceOf(Uint8Array);
+    expect(Buffer.from(row.padded).toString()).toBe("cover");
+    expect(row.spacedNested).toBeInstanceOf(Uint8Array);
+    expect(Buffer.from(row.spacedNested).toString()).toBe("hello");
+    expect(row.nextId).toBe(2n);
   });
 
   it("materializes dotted aliases independently of nested fields", async () => {

@@ -6,6 +6,7 @@
 import os
 import warnings
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import timedelta
 from functools import cached_property
 from typing import Any, AsyncIterator, Iterator, Optional, Union
@@ -15,7 +16,7 @@ from .background_loop import LOOP
 from .authz import AsyncAuthorization, Authorization
 from .common import URI, sanitize_uri
 from .db import AsyncConnection, DBConnection
-from .remote import ClientConfig, OAuthConfig
+from .remote import ClientConfig, OAuthConfig, TimeoutConfig
 from .remote.db import RemoteDBConnection
 
 
@@ -168,6 +169,7 @@ class Catalog:
         sql_host_override: Optional[str] = None,
         oauth_config: Optional[OAuthConfig] = None,
         storage_options: Optional[dict[str, str]] = None,
+        read_consistency_interval: Optional[timedelta] = None,
     ):
         self._inner = inner
         self._api_key = api_key
@@ -175,6 +177,7 @@ class Catalog:
         self._sql_host_override = sql_host_override
         self._oauth_config = oauth_config
         self._storage_options = storage_options
+        self._read_consistency_interval = read_consistency_interval
 
     @cached_property
     def authz(self) -> Authorization:
@@ -205,6 +208,7 @@ class Catalog:
             self._oauth_config,
             self._sql_host_override,
             self._storage_options,
+            read_consistency_interval=self._read_consistency_interval,
         )
 
     def list_databases(
@@ -382,6 +386,16 @@ def connect_catalog(
         client_config = ClientConfig(**client_config)
     if client_config is None:
         client_config = ClientConfig()
+    if (
+        kwargs.get("connection_timeout") is not None
+        or kwargs.get("read_timeout") is not None
+    ):
+        timeout_config = (
+            replace(client_config.timeout_config)
+            if client_config.timeout_config is not None
+            else TimeoutConfig()
+        )
+        client_config = replace(client_config, timeout_config=timeout_config)
     for name, field in (
         ("connection_timeout", "connect_timeout"),
         ("read_timeout", "read_timeout"),
@@ -425,4 +439,5 @@ def connect_catalog(
         sql_host_override=sql_host_override,
         oauth_config=oauth_config,
         storage_options=storage_options,
+        read_consistency_interval=read_consistency_interval,
     )

@@ -16,7 +16,7 @@ from .registry import register
 from .utils import TEXT
 
 
-@register("huggingface")
+@register("huggingface", safe_to_restore=True)
 class TransformersEmbeddingFunction(EmbeddingFunction):
     """
     Mean-pooled hidden states from a model in the transformers library.
@@ -67,12 +67,13 @@ class TransformersEmbeddingFunction(EmbeddingFunction):
         self._ndims = None
         transformers = attempt_import_or_raise("transformers")
         self._tokenizer = transformers.AutoTokenizer.from_pretrained(
-            self.name, revision=self.revision
+            self.name, trust_remote_code=self.trust_remote_code, revision=self.revision
         )
         self._model = transformers.AutoModel.from_pretrained(
             self.name, trust_remote_code=self.trust_remote_code, revision=self.revision
         )
         self._model.to(self.device)
+        self._model.eval()
 
     def remote_code_model(self) -> Optional[Tuple[str, Optional[str]]]:
         return (self.name, self.revision)
@@ -91,21 +92,35 @@ class TransformersEmbeddingFunction(EmbeddingFunction):
     ) -> List[Union[np.array, None]]:
         texts = self.sanitize_input(texts)
         embedding = []
+        torch = None
         for text in texts:
             # A null row has no embedding (the tokenizer rejects None).
             if text is None:
                 embedding.append(None)
                 continue
+            if torch is None:
+                torch = attempt_import_or_raise("torch")
             encoding = self._tokenizer(
                 text, return_tensors="pt", padding=True, truncation=True
             ).to(self.device)
-            emb = self._model(**encoding).last_hidden_state.mean(dim=1).squeeze()
-            embedding.append(emb.tolist())
+            with torch.no_grad():
+                emb = self._model(**encoding).last_hidden_state.mean(dim=1).squeeze(0)
+            expected = (self.ndims(),)
+            if tuple(emb.shape) != expected:
+                raise ValueError(
+                    f"Pooled embedding shape {tuple(emb.shape)}, expected {expected}"
+                )
+            vector = emb.tolist()
+            if not np.isfinite(vector).all():
+                raise ValueError(
+                    "Transformer returned non-finite pooled embedding values"
+                )
+            embedding.append(vector)
 
         return embedding
 
 
-@register("colbert")
+@register("colbert", safe_to_restore=True)
 class ColbertEmbeddings(TransformersEmbeddingFunction):
     """
     Deprecated alias for mean-pooled Transformer embeddings.

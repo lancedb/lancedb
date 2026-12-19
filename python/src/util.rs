@@ -89,3 +89,16 @@ pub fn validate_function_retry_policy(json: &str) -> pyo3::PyResult<()> {
         .validate()
         .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
 }
+
+#[pyo3::pyfunction]
+pub fn validate_function_error_classification(json: &str) -> pyo3::PyResult<()> {
+    let classification: lancedb::function::FunctionErrorClassification = serde_json::from_str(json)
+        .map_err(|error| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "invalid error_classification: {error}"
+            ))
+        })?;
+    classification
+        .validate_options(false)
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+}

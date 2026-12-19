@@ -5,6 +5,7 @@ import {
   Data,
   SchemaLike,
   TableLike,
+  ensureNestedFieldsExist,
   fromTableToStreamBuffer,
   isArrowTable,
   makeArrowTable,
@@ -15,6 +16,7 @@ import {
   fromTableToBuffer,
   makeEmptyTable,
 } from "./arrow";
+import type { LanceReadParams, LanceWriteParams } from "./connection_params";
 import { EmbeddingFunctionConfig, getRegistry } from "./embedding/registry";
 import { bindErrorTranslator } from "./errors";
 import { Job } from "./job";
@@ -38,7 +40,7 @@ export type {
   DescribeNamespaceResponse,
   DropNamespaceResponse,
 };
-import { sanitizeTable } from "./sanitize";
+import { sanitizeSchema, sanitizeTable } from "./sanitize";
 import { LocalTable, Table } from "./table";
 
 export interface CreateTableOptions {
@@ -97,10 +99,36 @@ export interface CreateTableOptions {
    *
    * If the data is an Arrow table, its columns keep the types they have there,
    * also if this schema declares others.  Build the Arrow columns with the types
-   * you want to store.  Arrays of records are converted to this schema.
+   * you want to store.  Arrays of records are converted to this schema: a
+   * field that no record sets is null, and a struct that a record leaves out
+   * gets null children.  Pass `null` for an optional struct whose children
+   * are not nullable.
    */
   schema?: SchemaLike;
   embeddingFunction?: EmbeddingFunctionConfig;
+
+  /** Lance write parameters for the initial table creation write (Embedded only). */
+  writeParams?: LanceWriteParams;
+
+  /**
+   * Allow writing external blob URIs whose path falls outside the connection's
+   * registered `base_paths`. Defaults to `false`.
+   *
+   * Note: This stores a URI reference rather than copying blob bytes; the
+   * referenced object must remain accessible at that URI when reading later.
+   *
+   * @example
+   * ```ts
+   * const db = await lancedb.connect("/path/to/db");
+   * await db.createTable("docs", data, {
+   *   allowExternalBlobOutsideBases: true,
+   * });
+   * const tbl = await db.openTable("docs", undefined, {
+   *   allowExternalBlobOutsideBases: true,
+   * });
+   * ```
+   */
+  allowExternalBlobOutsideBases?: boolean;
 }
 
 export interface OpenTableOptions {
@@ -139,7 +167,9 @@ export interface OpenTableOptions {
    *
    * This cache applies to the entire opened table, across all indices.
    * Setting this value higher will increase performance on larger datasets
-   * at the expense of more RAM
+   * at the expense of more RAM. Setting this creates an independent
+   * table-scoped cache instead of sharing the connection's `Session`
+   * caches; omit it to retain aggregate cache budgeting across tables.
    */
   indexCacheSize?: number;
   /**
@@ -159,6 +189,8 @@ export interface OpenTableOptions {
    * storage bases. Not supported for LanceDB Enterprise connections.
    */
   allowExternalBlobOutsideBases?: boolean;
+  /** Lance read parameters for opening the table (Embedded only). */
+  readParams?: LanceReadParams;
 }
 
 /**
@@ -754,10 +786,8 @@ export class LocalConnection extends Connection {
   }
 
   listMaterializedViews(options: ListingOptions = {}): Listing<string> {
-    validateListingOptions(options);
-    return new Listing(
-      this.inner.listMaterializedViews(options.pageToken, options.pageLimit),
-    );
+    const { pageToken, pageLimit } = validateListingOptions(options);
+    return new Listing(this.inner.listMaterializedViews(pageToken, pageLimit));
   }
 
   async dropMaterializedView(
@@ -807,13 +837,9 @@ export class LocalConnection extends Connection {
     namespacePath?: string[],
     options: ListingOptions = {},
   ): Listing<string> {
-    validateListingOptions(options);
+    const { pageToken, pageLimit } = validateListingOptions(options);
     return new Listing(
-      this.inner.listViews(
-        namespacePath ?? [],
-        options.pageToken,
-        options.pageLimit,
-      ),
+      this.inner.listViews(namespacePath ?? [], pageToken, pageLimit),
     );
   }
 
@@ -821,13 +847,9 @@ export class LocalConnection extends Connection {
     namespacePath?: string[],
     options: ListingOptions = {},
   ): Listing<string> {
-    validateListingOptions(options);
+    const { pageToken, pageLimit } = validateListingOptions(options);
     return new Listing(
-      this.inner.listTables(
-        namespacePath ?? [],
-        options.pageToken,
-        options.pageLimit,
-      ),
+      this.inner.listTables(namespacePath ?? [], pageToken, pageLimit),
     );
   }
 
@@ -855,6 +877,7 @@ export class LocalConnection extends Connection {
       options?.allowExternalBlobOutsideBases,
       branch,
       options?.version,
+      options?.readParams,
     );
 
     return new LocalTable(innerTable);
@@ -870,13 +893,20 @@ export class LocalConnection extends Connection {
       isShallow?: boolean;
     },
   ): Promise<Table> {
+    const targetNamespacePath = options?.targetNamespacePath ?? [];
+    const sourceVersion = options?.sourceVersion;
+    if (sourceVersion !== undefined && sourceVersion !== null) {
+      validateNonNegativeInteger(sourceVersion, "sourceVersion");
+    }
+    const sourceTag = options?.sourceTag ?? null;
+    const isShallow = options?.isShallow ?? true;
     const innerTable = await this.inner.cloneTable(
       targetTableName,
       sourceUri,
-      options?.targetNamespacePath ?? [],
-      options?.sourceVersion ?? null,
-      options?.sourceTag ?? null,
-      options?.isShallow ?? true,
+      targetNamespacePath,
+      sourceVersion ?? null,
+      sourceTag,
+      isShallow,
     );
 
     return new LocalTable(innerTable);
@@ -960,6 +990,8 @@ export class LocalConnection extends Connection {
       mode,
       namespacePath ?? [],
       storageOptions,
+      options?.writeParams,
+      options?.allowExternalBlobOutsideBases,
     );
 
     return new LocalTable(innerTable);
@@ -985,6 +1017,12 @@ export class LocalConnection extends Connection {
       createOptions = namespacePathOrOptions ?? options;
     }
 
+    if (createOptions?.allowExternalBlobOutsideBases) {
+      throw new Error(
+        "allowExternalBlobOutsideBases is only supported when creating a table with data",
+      );
+    }
+
     let mode: string = createOptions?.mode ?? "create";
     const existOk = createOptions?.existOk ?? false;
 
@@ -1007,6 +1045,7 @@ export class LocalConnection extends Connection {
       mode,
       namespacePath ?? [],
       storageOptions,
+      createOptions?.writeParams,
     );
     return new LocalTable(innerTable);
   }
@@ -1033,13 +1072,9 @@ export class LocalConnection extends Connection {
     namespacePath?: string[],
     options: ListingOptions = {},
   ): Listing<string> {
-    validateListingOptions(options);
+    const { pageToken, pageLimit } = validateListingOptions(options);
     return new Listing(
-      this.inner.listNamespaces(
-        namespacePath ?? [],
-        options.pageToken,
-        options.pageLimit,
-      ),
+      this.inner.listNamespaces(namespacePath ?? [], pageToken, pageLimit),
     );
   }
 
@@ -1083,10 +1118,8 @@ export class LocalConnection extends Connection {
   }
 
   listJobs(options: ListingOptions = {}): Listing<JobInfo> {
-    validateListingOptions(options);
-    return new Listing(
-      this.inner.listJobs(options.pageToken, options.pageLimit),
-    );
+    const { pageToken, pageLimit } = validateListingOptions(options);
+    return new Listing(this.inner.listJobs(pageToken, pageLimit));
   }
 
   async cancelJob(jobId: string): Promise<boolean> {
@@ -1176,28 +1209,37 @@ async function parseTableData(
     mode = "exist_ok";
   }
 
+  const schema = options?.schema ? sanitizeSchema(options.schema) : undefined;
   let table: ArrowTable;
   if (isArrowTable(data)) {
     table = sanitizeTable(data);
+    if (schema?.metadata?.has("embedding_functions")) {
+      const names = new Set(schema.fields.map((field) => field.name));
+      const unknown = table.schema.fields.find(({ name }) => !names.has(name));
+      if (unknown !== undefined) {
+        throw new Error(`Found field not in schema: ${unknown.name}`);
+      }
+    }
   } else {
-    const records = await resolveBlobInputs(
-      data as Record<string, unknown>[],
-      options?.schema,
-    );
+    let records = data as Record<string, unknown>[];
+    if (schema !== undefined) {
+      records = ensureNestedFieldsExist(records, schema);
+    }
+    records = await resolveBlobInputs(records, schema);
     table = makeArrowTable(records, options);
   }
   if (streaming) {
     const buf = await fromTableToStreamBuffer(
       table,
       options?.embeddingFunction,
-      options?.schema,
+      schema,
     );
     return { buf, mode };
   } else {
     const buf = await fromTableToBuffer(
       table,
       options?.embeddingFunction,
-      options?.schema,
+      schema,
     );
     return { buf, mode };
   }

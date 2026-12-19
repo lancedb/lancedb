@@ -69,6 +69,22 @@ class BlobReader(io.RawIOBase):
                     raise OSError(
                         "blob range service did not return a partial response"
                     )
+                try:
+                    unit, span = (response.headers.get("Content-Range") or "").split()
+                    bounds, total = span.split("/")
+                    start, end = bounds.split("-")
+                    if unit.lower() != "bytes" or tuple(
+                        map(int, (start, end, total))
+                    ) != (
+                        offset,
+                        offset + length - 1,
+                        size,
+                    ):
+                        raise ValueError
+                except ValueError:
+                    raise OSError(
+                        "blob range service returned an invalid Content-Range"
+                    ) from None
                 data = response.read(length + 1)
                 if len(data) != length:
                     raise OSError(
@@ -137,7 +153,13 @@ class BlobReader(io.RawIOBase):
         return data
 
     def readinto(self, buffer) -> int:
-        view = memoryview(buffer).cast("B")
-        data = self.read(len(view))
-        view[: len(data)] = data
-        return len(data)
+        with memoryview(buffer) as view:
+            if view.readonly:
+                raise TypeError(
+                    "readinto() argument must be read-write bytes-like object, "
+                    f"not {type(buffer).__name__}"
+                )
+            with view.cast("B") as byte_view:
+                data = self.read(len(byte_view))
+                byte_view[: len(data)] = data
+                return len(data)
