@@ -292,7 +292,12 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
     def sanitize_input(self, images: IMAGES):
         if isinstance(images, bytes):
             return [images]
-        return super().sanitize_input(images)
+        images = super().sanitize_input(images)
+        if not isinstance(images, (list, tuple, np.ndarray)):
+            PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
+            if isinstance(images, PIL_Image.Image):
+                return [images]
+        return images
 
     def _prepare_images(self, images: IMAGES) -> List:
         """
