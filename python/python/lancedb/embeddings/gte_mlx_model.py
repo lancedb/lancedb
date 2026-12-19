@@ -20,7 +20,7 @@ except ImportError:
 
 
 def average_pool(last_hidden_state: mx.array, attention_mask: mx.array) -> mx.array:
-    last_hidden = mx.multiply(last_hidden_state, attention_mask[..., None])
+    last_hidden = mx.where(attention_mask[..., None] != 0, last_hidden_state, 0)
     denom = attention_mask.sum(axis=1)[..., None]
     denom = mx.where(denom == 0, mx.array(1, dtype=denom.dtype), denom)
     return last_hidden.sum(axis=1) / denom
