@@ -193,3 +193,21 @@ def test_instructor_equal_width_prompt_groups_keep_input_order(monkeypatch):
         [["first", "a"], ["second", "b"], ["first", "c"]]
     )
     assert result == [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+@pytest.mark.parametrize("as_array", [False, True])
+@pytest.mark.parametrize(
+    "method",
+    ["generate_embeddings", "compute_source_embeddings", "compute_query_embeddings"],
+)
+def test_instructor_rejects_nonfinite_embedding_values(
+    monkeypatch, value, as_array, method
+):
+    result = [[1.0, value]]
+    if as_array:
+        result = np.array(result)
+    model = _fake_instructor(monkeypatch, results=[result])
+    inputs = "text" if method == "compute_query_embeddings" else ["text"]
+    with pytest.raises(ValueError, match="non-finite embedding values"):
+        getattr(model, method)(inputs)

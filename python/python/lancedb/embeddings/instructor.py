@@ -29,6 +29,11 @@ def _validate_group_embeddings(
                 f"{cls_name} returned {res.shape[0]} embeddings for "
                 f"{expected_count} texts"
             )
+        if not np.isfinite(res).all():
+            raise ValueError(
+                f"{cls_name} returned non-finite embedding values for "
+                f"{expected_count} texts"
+            )
         return res.tolist()
 
     encoded = res.tolist() if hasattr(res, "tolist") else res
@@ -62,6 +67,11 @@ def _validate_group_embeddings(
         ):
             raise ValueError(
                 f"{cls_name} returned non-numeric embedding values for "
+                f"{expected_count} texts"
+            )
+        if not all(-np.inf < value < np.inf for value in row):
+            raise ValueError(
+                f"{cls_name} returned non-finite embedding values for "
                 f"{expected_count} texts"
             )
     return encoded
