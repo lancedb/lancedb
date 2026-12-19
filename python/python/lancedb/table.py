@@ -14560,6 +14560,12 @@ class TableDelta:
     to enable them. [list_transactions][lancedb.table.TableDelta.list_transactions]
     works without stable row ids.
 
+    Pass ``columns`` to inserted, updated, or upserted row readers to scan only
+    those user columns, in the requested order. Names are resolved on the end
+    snapshot. The stream appends ``_rowid``, ``_row_created_at_version``, and
+    ``_row_last_updated_at_version``. Omit ``columns`` to read all user columns;
+    pass ``columns=[]`` to read only the system columns.
+
     A nonempty range that contains a ``Restore``, or whose transaction history
     is incomplete, rejects the row-level readers. Recompute the checkpoint with
     a full rescan and reinitialize it at the end version; transaction history
@@ -14580,25 +14586,35 @@ class TableDelta:
         """The version this delta ends at (inclusive)."""
         return self._inner.end_version()
 
-    def inserted_rows(self) -> pa.RecordBatchReader:
+    def inserted_rows(
+        self, *, columns: Optional[Sequence[str]] = None
+    ) -> pa.RecordBatchReader:
         """Stream rows inserted in ``(begin_version, end_version]``.
 
         Each batch carries the table columns plus ``_rowid``,
         ``_row_created_at_version``, and ``_row_last_updated_at_version``.
         """
-        return _record_batch_reader(LOOP.run(self._async.inserted_rows()))
+        return _record_batch_reader(
+            LOOP.run(self._async.inserted_rows(columns=columns))
+        )
 
-    def updated_rows(self) -> pa.RecordBatchReader:
+    def updated_rows(
+        self, *, columns: Optional[Sequence[str]] = None
+    ) -> pa.RecordBatchReader:
         """Stream rows updated in ``(begin_version, end_version]``.
 
         Newly inserted rows are excluded; use
         [upserted_rows][lancedb.table.TableDelta.upserted_rows] for both.
         """
-        return _record_batch_reader(LOOP.run(self._async.updated_rows()))
+        return _record_batch_reader(LOOP.run(self._async.updated_rows(columns=columns)))
 
-    def upserted_rows(self) -> pa.RecordBatchReader:
+    def upserted_rows(
+        self, *, columns: Optional[Sequence[str]] = None
+    ) -> pa.RecordBatchReader:
         """Stream inserted and updated rows in ``(begin_version, end_version]``."""
-        return _record_batch_reader(LOOP.run(self._async.upserted_rows()))
+        return _record_batch_reader(
+            LOOP.run(self._async.upserted_rows(columns=columns))
+        )
 
     def deleted_row_ids(self) -> pa.RecordBatchReader:
         """Stream the ``_rowid`` values of rows deleted in the range.
@@ -14623,7 +14639,7 @@ class AsyncTableDelta:
 
     Created by [AsyncTable.delta][lancedb.table.AsyncTable.delta]. See
     [TableDelta][lancedb.table.TableDelta] for the endpoint and stable-row-id
-    contract.
+    contract and the per-read ``columns`` option.
     """
 
     def __init__(self, inner: Any):
@@ -14639,17 +14655,29 @@ class AsyncTableDelta:
         """The version this delta ends at (inclusive)."""
         return self._inner.end_version()
 
-    async def inserted_rows(self) -> AsyncRecordBatchReader:
+    async def inserted_rows(
+        self, *, columns: Optional[Sequence[str]] = None
+    ) -> AsyncRecordBatchReader:
         """Stream rows inserted in ``(begin_version, end_version]``."""
-        return AsyncRecordBatchReader(await self._inner.inserted_rows())
+        return AsyncRecordBatchReader(
+            await self._inner.inserted_rows(columns=_delta_column_names(columns))
+        )
 
-    async def updated_rows(self) -> AsyncRecordBatchReader:
+    async def updated_rows(
+        self, *, columns: Optional[Sequence[str]] = None
+    ) -> AsyncRecordBatchReader:
         """Stream rows updated in ``(begin_version, end_version]``."""
-        return AsyncRecordBatchReader(await self._inner.updated_rows())
+        return AsyncRecordBatchReader(
+            await self._inner.updated_rows(columns=_delta_column_names(columns))
+        )
 
-    async def upserted_rows(self) -> AsyncRecordBatchReader:
+    async def upserted_rows(
+        self, *, columns: Optional[Sequence[str]] = None
+    ) -> AsyncRecordBatchReader:
         """Stream inserted and updated rows in ``(begin_version, end_version]``."""
-        return AsyncRecordBatchReader(await self._inner.upserted_rows())
+        return AsyncRecordBatchReader(
+            await self._inner.upserted_rows(columns=_delta_column_names(columns))
+        )
 
     async def deleted_row_ids(self) -> AsyncRecordBatchReader:
         """Stream the ``_rowid`` values of rows deleted in the range."""
@@ -14658,6 +14686,14 @@ class AsyncTableDelta:
     async def list_transactions(self) -> List[Dict[str, Any]]:
         """List transactions committed in ``(begin_version, end_version]``."""
         return await self._inner.list_transactions()
+
+
+def _delta_column_names(columns: Optional[Sequence[str]]) -> Optional[List[str]]:
+    if columns is None:
+        return None
+    if isinstance(columns, (str, bytes, bytearray)):
+        raise TypeError("columns must be a sequence of column names")
+    return list(columns)
 
 
 def _record_batch_reader(stream) -> pa.RecordBatchReader:

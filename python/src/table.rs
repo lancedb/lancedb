@@ -33,8 +33,8 @@ use lancedb::blob::{BlobDescriptor, BlobFile, BlobRangeRequest};
 use lancedb::connection::LanceFileVersion;
 use lancedb::index::scalar::FtsIndexBuilder;
 use lancedb::table::{
-    AddDataMode, ColumnAlteration, CompactionMode, CompactionOptions, DeltaRef, Duration,
-    FieldMetadataUpdate, FtsToken as LanceDbFtsToken, FunctionRefreshPlanningConfig,
+    AddDataMode, ColumnAlteration, CompactionMode, CompactionOptions, DeltaRef, DeltaScanOptions,
+    Duration, FieldMetadataUpdate, FtsToken as LanceDbFtsToken, FunctionRefreshPlanningConfig,
     FunctionRefreshPodResources, IndexRemapMode, NewColumnTransform, Ref, RefreshColumnOptions,
     StagedWrite as LanceDbStagedWrite, Table as LanceDbTable, TableDelta as LanceDbTableDelta,
     Transaction as LanceDbTransaction,
@@ -3747,26 +3747,50 @@ impl TableDelta {
         self.inner.end_version()
     }
 
-    pub fn inserted_rows(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+    #[pyo3(signature=(columns=None))]
+    pub fn inserted_rows<'py>(
+        self_: PyRef<'py, Self>,
+        columns: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self_.inner.clone();
         future_into_py(self_.py(), async move {
-            let stream = inner.inserted_rows().await.infer_error()?;
+            let options = delta_scan_options(columns);
+            let stream = inner
+                .inserted_rows_with_options(&options)
+                .await
+                .infer_error()?;
             Ok(crate::arrow::RecordBatchStream::new(stream.into()))
         })
     }
 
-    pub fn updated_rows(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+    #[pyo3(signature=(columns=None))]
+    pub fn updated_rows<'py>(
+        self_: PyRef<'py, Self>,
+        columns: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self_.inner.clone();
         future_into_py(self_.py(), async move {
-            let stream = inner.updated_rows().await.infer_error()?;
+            let options = delta_scan_options(columns);
+            let stream = inner
+                .updated_rows_with_options(&options)
+                .await
+                .infer_error()?;
             Ok(crate::arrow::RecordBatchStream::new(stream.into()))
         })
     }
 
-    pub fn upserted_rows(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+    #[pyo3(signature=(columns=None))]
+    pub fn upserted_rows<'py>(
+        self_: PyRef<'py, Self>,
+        columns: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self_.inner.clone();
         future_into_py(self_.py(), async move {
-            let stream = inner.upserted_rows().await.infer_error()?;
+            let options = delta_scan_options(columns);
+            let stream = inner
+                .upserted_rows_with_options(&options)
+                .await
+                .infer_error()?;
             Ok(crate::arrow::RecordBatchStream::new(stream.into()))
         })
     }
@@ -3791,6 +3815,14 @@ impl TableDelta {
                 Ok(output.unbind())
             })
         })
+    }
+}
+
+fn delta_scan_options(columns: Option<Vec<String>>) -> DeltaScanOptions {
+    let options = DeltaScanOptions::default();
+    match columns {
+        Some(columns) => options.with_columns(columns),
+        None => options,
     }
 }
 

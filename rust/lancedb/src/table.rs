@@ -88,7 +88,7 @@ pub use computed_columns::{
 };
 pub use definition::{ColumnDefinition, ColumnKind, TableDefinition};
 pub use delete::DeleteResult;
-pub use delta::{DeltaRef, TableDelta};
+pub use delta::{DeltaRef, DeltaScanOptions, TableDelta};
 pub use function_column_status::{
     FunctionColumnAutoRefreshBlockedReason, FunctionColumnAutoRefreshState,
     FunctionColumnAutoRefreshStatus, FunctionColumnLastRefreshJob, FunctionColumnStatus,
