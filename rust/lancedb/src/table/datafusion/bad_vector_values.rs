@@ -1,30 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-//! A DataFusion projection that rejects vectors containing NaN or null elements.
+//! DataFusion physical plan transformations for handling NaN values and null
+//! elements in vector columns.
 
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
 use arrow_array::types::{Float16Type, Float32Type, Float64Type};
-use arrow_array::{Array, ArrowPrimitiveType, FixedSizeListArray, PrimitiveArray};
-use arrow_buffer::NullBuffer;
-use arrow_buffer::bit_chunk_iterator::BitChunks;
+use arrow_array::{Array, ArrowPrimitiveType, BooleanArray, FixedSizeListArray, PrimitiveArray};
+use arrow_buffer::{BooleanBuffer, NullBuffer, bit_chunk_iterator::BitChunks};
 use arrow_schema::{DataType, Field, FieldRef};
+use datafusion_common::DataFusionError;
 use datafusion_common::config::ConfigOptions;
 use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
 use datafusion_physical_expr::ScalarFunctionExpr;
 use datafusion_physical_plan::expressions::Column;
+use datafusion_physical_plan::filter::FilterExec;
 use datafusion_physical_plan::projection::ProjectionExec;
 use datafusion_physical_plan::{ExecutionPlan, PhysicalExpr};
 
+use crate::table::BadVectorValueHandling;
 use crate::{Error, Result};
 
 static REJECT_NAN_UDF: LazyLock<Arc<datafusion_expr::ScalarUDF>> =
     LazyLock::new(|| Arc::new(datafusion_expr::ScalarUDF::from(RejectNanUdf::new())));
 
-/// Returns true if the field is a vector column: FixedSizeList<Float16/32/64>.
-fn is_vector_field(field: &Field) -> bool {
+static VALID_VECTORS_UDF: LazyLock<Arc<datafusion_expr::ScalarUDF>> =
+    LazyLock::new(|| Arc::new(datafusion_expr::ScalarUDF::from(ValidVectorsUdf::new())));
+
+static NULL_BAD_VECTORS_UDF: LazyLock<Arc<datafusion_expr::ScalarUDF>> =
+    LazyLock::new(|| Arc::new(datafusion_expr::ScalarUDF::from(NullBadVectorsUdf::new())));
+
+/// Returns true if the field is a vector column: `FixedSizeList<Float16/32/64>`.
+pub(crate) fn is_vector_field(field: &Field) -> bool {
     if let DataType::FixedSizeList(child, _) = field.data_type() {
         matches!(
             child.data_type(),
@@ -37,39 +46,109 @@ fn is_vector_field(field: &Field) -> bool {
 
 /// Wraps the input plan with a projection that checks vector columns for NaN or
 /// null elements.
-///
-/// Non-vector columns pass through unchanged. Vector columns are wrapped with a
-/// UDF that returns the column as-is if no NaN or null elements are present, or
-/// errors otherwise. Whole null vectors pass through unchanged.
 pub fn reject_nan_vectors(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
-    let schema = input.schema();
-    let config = Arc::new(ConfigOptions::default());
-    let udf = REJECT_NAN_UDF.clone();
+    handle_bad_vector_values(input, BadVectorValueHandling::Error)
+}
 
-    let mut has_vector_cols = false;
-    let mut exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = Vec::new();
-
-    for (idx, field) in schema.fields().iter().enumerate() {
-        let col_expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), idx));
-
-        if is_vector_field(field) {
-            has_vector_cols = true;
-            let wrapped: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
-                &format!("reject_nan({})", field.name()),
-                udf.clone(),
-                vec![col_expr],
-                Arc::clone(field) as FieldRef,
-                config.clone(),
-            ));
-            exprs.push((wrapped, field.name().clone()));
-        } else {
-            exprs.push((col_expr, field.name().clone()));
-        }
+/// Applies the configured [`BadVectorValueHandling`] strategy to all vector
+/// columns in `input`.
+///
+/// Whole-null vectors (null parent rows) are preserved untouched when the column
+/// is nullable.
+pub fn handle_bad_vector_values(
+    input: Arc<dyn ExecutionPlan>,
+    handling: BadVectorValueHandling,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    if let BadVectorValueHandling::Fill(fill_value) = handling
+        && fill_value.is_nan()
+    {
+        return Err(Error::InvalidInput {
+            message: "fill_value for bad vector values cannot be NaN".to_string(),
+        });
     }
 
-    if !has_vector_cols {
+    let schema = input.schema();
+    let vector_cols: Vec<(usize, &FieldRef)> = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| is_vector_field(field))
+        .collect();
+
+    if vector_cols.is_empty() {
         return Ok(input);
     }
+
+    let config = Arc::new(ConfigOptions::default());
+
+    match handling {
+        BadVectorValueHandling::Error => wrap_vector_projection(
+            input,
+            &schema,
+            &config,
+            "reject_nan",
+            REJECT_NAN_UDF.clone(),
+        ),
+        BadVectorValueHandling::Null => wrap_vector_projection(
+            input,
+            &schema,
+            &config,
+            "null_bad_vectors",
+            NULL_BAD_VECTORS_UDF.clone(),
+        ),
+        BadVectorValueHandling::Fill(fill_value) => {
+            let udf = Arc::new(datafusion_expr::ScalarUDF::from(FillBadVectorsUdf::new(
+                fill_value,
+            )));
+            wrap_vector_projection(input, &schema, &config, "fill_bad_vectors", udf)
+        }
+        BadVectorValueHandling::Drop => {
+            let args: Vec<Arc<dyn PhysicalExpr>> = vector_cols
+                .into_iter()
+                .map(|(idx, field)| {
+                    Arc::new(Column::new(field.name(), idx)) as Arc<dyn PhysicalExpr>
+                })
+                .collect();
+            let predicate: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+                "valid_vectors",
+                VALID_VECTORS_UDF.clone(),
+                args,
+                Arc::new(Field::new("valid_vectors", DataType::Boolean, false)),
+                config,
+            ));
+            let filter = FilterExec::try_new(predicate, input).map_err(Error::from)?;
+            Ok(Arc::new(filter))
+        }
+    }
+}
+
+fn wrap_vector_projection(
+    input: Arc<dyn ExecutionPlan>,
+    schema: &arrow_schema::SchemaRef,
+    config: &Arc<ConfigOptions>,
+    fn_name: &str,
+    udf: Arc<datafusion_expr::ScalarUDF>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(idx, field)| {
+            let col_expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), idx));
+            if is_vector_field(field) {
+                let wrapped: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+                    &format!("{fn_name}({})", field.name()),
+                    udf.clone(),
+                    vec![col_expr],
+                    Arc::clone(field),
+                    config.clone(),
+                ));
+                (wrapped, field.name().clone())
+            } else {
+                (col_expr, field.name().clone())
+            }
+        })
+        .collect();
 
     let projection = ProjectionExec::try_new(exprs, input).map_err(Error::from)?;
     Ok(Arc::new(projection))
@@ -115,6 +194,244 @@ impl ScalarUDFImpl for RejectNanUdf {
             }
             ColumnarValue::Scalar(_) => Ok(arg.clone()),
         }
+    }
+}
+
+/// A scalar UDF taking one or more vector columns and returning a boolean mask
+/// indicating which rows have no bad values across all passed vector columns.
+#[derive(Debug, Hash, PartialEq, Eq)]
+struct ValidVectorsUdf {
+    signature: Signature,
+}
+
+impl ValidVectorsUdf {
+    fn new() -> Self {
+        Self {
+            signature: Signature::variadic_any(Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for ValidVectorsUdf {
+    fn name(&self) -> &str {
+        "valid_vectors"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> datafusion_common::Result<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: ScalarFunctionArgs,
+    ) -> datafusion_common::Result<ColumnarValue> {
+        let num_rows = args.number_rows;
+        let mut keep: Option<Vec<bool>> = None;
+
+        for arg in &args.args {
+            let array = arg.to_array(num_rows)?;
+            let fsl = downcast_fsl(array.as_ref())?;
+            let dim = checked_vector_dim(fsl.len(), fsl.value_length(), fsl.values().len())?;
+            if fsl.is_empty() || dim == 0 || fsl.null_count() == fsl.len() {
+                continue;
+            }
+            if !fsl_has_bad_values(fsl, dim)? {
+                continue;
+            }
+            let keep_vec = keep.get_or_insert_with(|| vec![true; num_rows]);
+            mark_bad_vector_rows(fsl, dim, keep_vec)?;
+        }
+
+        let bool_array = match keep {
+            None => BooleanArray::new(BooleanBuffer::new_set(num_rows), None),
+            Some(v) => BooleanArray::from(v),
+        };
+        Ok(ColumnarValue::Array(Arc::new(bool_array)))
+    }
+}
+
+/// A scalar UDF that replaces vectors containing NaN or null elements with a null
+/// parent vector.
+#[derive(Debug, Hash, PartialEq, Eq)]
+struct NullBadVectorsUdf {
+    signature: Signature,
+}
+
+impl NullBadVectorsUdf {
+    fn new() -> Self {
+        Self {
+            signature: Signature::any(1, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for NullBadVectorsUdf {
+    fn name(&self) -> &str {
+        "null_bad_vectors"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> datafusion_common::Result<DataType> {
+        Ok(arg_types[0].clone())
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: ScalarFunctionArgs,
+    ) -> datafusion_common::Result<ColumnarValue> {
+        let arg = &args.args[0];
+        let array = arg.to_array(args.number_rows)?;
+        let fsl = downcast_fsl(array.as_ref())?;
+        let dim = checked_vector_dim(fsl.len(), fsl.value_length(), fsl.values().len())?;
+        if fsl.is_empty()
+            || dim == 0
+            || fsl.null_count() == fsl.len()
+            || !fsl_has_bad_values(fsl, dim)?
+        {
+            return Ok(ColumnarValue::Array(array));
+        }
+
+        if !args.return_field.is_nullable() {
+            return Err(DataFusionError::ArrowError(
+                Box::new(arrow_schema::ArrowError::InvalidArgumentError(format!(
+                    "Vector column '{}' cannot replace bad vector with null because it is non-nullable",
+                    args.return_field.name()
+                ))),
+                None,
+            ));
+        }
+
+        let mut keep = vec![true; fsl.len()];
+        if let Some(parent_nulls) = fsl.nulls() {
+            for (row, slot) in keep.iter_mut().enumerate() {
+                if parent_nulls.is_null(row) {
+                    *slot = false;
+                }
+            }
+        }
+        mark_bad_vector_rows(fsl, dim, &mut keep)?;
+
+        let new_nulls = NullBuffer::from(keep);
+        let child_field = match fsl.data_type() {
+            DataType::FixedSizeList(field, _) => field.clone(),
+            other => {
+                return Err(DataFusionError::Internal(format!(
+                    "unexpected vector type {other}"
+                )));
+            }
+        };
+        let new_fsl = FixedSizeListArray::try_new(
+            child_field,
+            fsl.value_length(),
+            fsl.values().clone(),
+            Some(new_nulls),
+        )?;
+        Ok(ColumnarValue::Array(Arc::new(new_fsl)))
+    }
+}
+
+/// A scalar UDF that replaces NaN or null elements in valid vectors with a
+/// configured fill value.
+#[derive(Debug)]
+struct FillBadVectorsUdf {
+    fill_value: f64,
+    signature: Signature,
+}
+
+impl FillBadVectorsUdf {
+    fn new(fill_value: f64) -> Self {
+        Self {
+            fill_value,
+            signature: Signature::any(1, Volatility::Immutable),
+        }
+    }
+}
+
+impl PartialEq for FillBadVectorsUdf {
+    fn eq(&self, other: &Self) -> bool {
+        self.fill_value.to_bits() == other.fill_value.to_bits()
+    }
+}
+
+impl Eq for FillBadVectorsUdf {}
+
+impl std::hash::Hash for FillBadVectorsUdf {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.fill_value.to_bits().hash(state);
+    }
+}
+
+impl ScalarUDFImpl for FillBadVectorsUdf {
+    fn name(&self) -> &str {
+        "fill_bad_vectors"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> datafusion_common::Result<DataType> {
+        Ok(arg_types[0].clone())
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: ScalarFunctionArgs,
+    ) -> datafusion_common::Result<ColumnarValue> {
+        let arg = &args.args[0];
+        let array = arg.to_array(args.number_rows)?;
+        let fsl = downcast_fsl(array.as_ref())?;
+        let dim = checked_vector_dim(fsl.len(), fsl.value_length(), fsl.values().len())?;
+        if fsl.is_empty()
+            || dim == 0
+            || fsl.null_count() == fsl.len()
+            || !fsl_has_bad_values(fsl, dim)?
+        {
+            return Ok(ColumnarValue::Array(array));
+        }
+
+        let child_field = match fsl.data_type() {
+            DataType::FixedSizeList(field, _) => field.clone(),
+            other => {
+                return Err(DataFusionError::Internal(format!(
+                    "unexpected vector type {other}"
+                )));
+            }
+        };
+
+        let filled_values: Arc<dyn Array> = match fsl.values().data_type() {
+            DataType::Float16 => fill_float_values::<Float16Type>(
+                fsl,
+                half::f16::from_f64(self.fill_value),
+                half::f16::is_nan,
+            )?,
+            DataType::Float32 => {
+                fill_float_values::<Float32Type>(fsl, self.fill_value as f32, f32::is_nan)?
+            }
+            DataType::Float64 => {
+                fill_float_values::<Float64Type>(fsl, self.fill_value, f64::is_nan)?
+            }
+            other => {
+                return Err(DataFusionError::Internal(format!(
+                    "fill_bad_vectors unsupported vector child type {other}"
+                )));
+            }
+        };
+
+        let new_fsl = FixedSizeListArray::try_new(
+            child_field,
+            fsl.value_length(),
+            filled_values,
+            fsl.nulls().cloned(),
+        )?;
+        Ok(ColumnarValue::Array(Arc::new(new_fsl)))
     }
 }
 
@@ -191,6 +508,100 @@ fn has_bad_float_values<T: ArrowPrimitiveType>(
     }))
 }
 
+fn downcast_fsl(array: &dyn Array) -> datafusion_common::Result<&FixedSizeListArray> {
+    array
+        .as_any()
+        .downcast_ref::<FixedSizeListArray>()
+        .ok_or_else(|| {
+            datafusion_common::DataFusionError::Internal(
+                "reject_nan expected FixedSizeList".to_string(),
+            )
+        })
+}
+
+fn fsl_has_bad_values(fsl: &FixedSizeListArray, dim: usize) -> datafusion_common::Result<bool> {
+    match fsl.values().data_type() {
+        DataType::Float16 => has_bad_float_values::<Float16Type>(fsl, dim, half::f16::is_nan),
+        DataType::Float32 => has_bad_float_values::<Float32Type>(fsl, dim, f32::is_nan),
+        DataType::Float64 => has_bad_float_values::<Float64Type>(fsl, dim, f64::is_nan),
+        _ => Ok(has_bad_values(fsl, dim, |_| false)),
+    }
+}
+
+fn mark_bad_vector_rows(
+    fsl: &FixedSizeListArray,
+    dim: usize,
+    valid: &mut [bool],
+) -> datafusion_common::Result<()> {
+    match fsl.values().data_type() {
+        DataType::Float16 => mark_bad_float_rows::<Float16Type>(fsl, dim, half::f16::is_nan, valid),
+        DataType::Float32 => mark_bad_float_rows::<Float32Type>(fsl, dim, f32::is_nan, valid),
+        DataType::Float64 => mark_bad_float_rows::<Float64Type>(fsl, dim, f64::is_nan, valid),
+        other => Err(DataFusionError::Internal(format!(
+            "unexpected vector child type {other}"
+        ))),
+    }
+}
+
+fn mark_bad_float_rows<T: ArrowPrimitiveType>(
+    fsl: &FixedSizeListArray,
+    dim: usize,
+    is_nan: impl Fn(T::Native) -> bool,
+    valid: &mut [bool],
+) -> datafusion_common::Result<()> {
+    let values = fsl
+        .values()
+        .as_any()
+        .downcast_ref::<PrimitiveArray<T>>()
+        .ok_or_else(|| {
+            DataFusionError::Internal(format!("expected a primitive {} array", T::DATA_TYPE))
+        })?;
+    let raw = values.values();
+    let child_nulls = values.nulls().filter(|n| n.null_count() > 0);
+
+    for (row, keep_slot) in valid.iter_mut().enumerate() {
+        if !*keep_slot || fsl.is_null(row) {
+            continue;
+        }
+        let start = row * dim;
+        let end = start + dim;
+        let has_null = child_nulls.is_some_and(|n| range_has_nulls(n, start, dim));
+        let has_nan = has_null || raw[start..end].iter().any(|&v| is_nan(v));
+        if has_nan {
+            *keep_slot = false;
+        }
+    }
+    Ok(())
+}
+
+fn fill_float_values<T: ArrowPrimitiveType>(
+    fsl: &FixedSizeListArray,
+    fill_value: T::Native,
+    is_nan: impl Fn(T::Native) -> bool,
+) -> datafusion_common::Result<Arc<dyn Array>> {
+    let values = fsl
+        .values()
+        .as_any()
+        .downcast_ref::<PrimitiveArray<T>>()
+        .ok_or_else(|| {
+            DataFusionError::Internal(format!(
+                "fill_bad_vectors expected a primitive {} array",
+                T::DATA_TYPE
+            ))
+        })?;
+    let raw = values.values();
+    let child_nulls = values.nulls().filter(|n| n.null_count() > 0);
+    let mut out = Vec::with_capacity(raw.len());
+    for (idx, &v) in raw.iter().enumerate() {
+        if child_nulls.is_some_and(|n| n.is_null(idx)) || is_nan(v) {
+            out.push(fill_value);
+        } else {
+            out.push(v);
+        }
+    }
+    Ok(Arc::new(PrimitiveArray::<T>::new(out.into(), None)))
+}
+
 fn checked_vector_dim(len: usize, dim: i32, values_len: usize) -> datafusion_common::Result<usize> {
     let dim = usize::try_from(dim).map_err(|_| {
         datafusion_common::DataFusionError::Internal(format!(
@@ -211,14 +622,7 @@ fn checked_vector_dim(len: usize, dim: i32, values_len: usize) -> datafusion_com
 }
 
 fn check_no_nans(array: &dyn Array) -> datafusion_common::Result<()> {
-    let fsl = array
-        .as_any()
-        .downcast_ref::<FixedSizeListArray>()
-        .ok_or_else(|| {
-            datafusion_common::DataFusionError::Internal(
-                "reject_nan expected FixedSizeList".to_string(),
-            )
-        })?;
+    let fsl = downcast_fsl(array)?;
 
     let len = fsl.len();
     let values = fsl.values();
@@ -229,14 +633,7 @@ fn check_no_nans(array: &dyn Array) -> datafusion_common::Result<()> {
 
     // A null child in a valid row is an invalid vector component: pandas can
     // represent NaN components as Arrow nulls.
-    let has_bad_values = match values.data_type() {
-        DataType::Float16 => has_bad_float_values::<Float16Type>(fsl, dim, half::f16::is_nan)?,
-        DataType::Float32 => has_bad_float_values::<Float32Type>(fsl, dim, f32::is_nan)?,
-        DataType::Float64 => has_bad_float_values::<Float64Type>(fsl, dim, f64::is_nan)?,
-        _ => has_bad_values(fsl, dim, |_| false),
-    };
-
-    if has_bad_values {
+    if fsl_has_bad_values(fsl, dim)? {
         return Err(datafusion_common::DataFusionError::ArrowError(
             Box::new(arrow_schema::ArrowError::ComputeError(
                 "Vector column contains NaN or null values".to_string(),
@@ -740,5 +1137,166 @@ mod tests {
             let batch = RecordBatch::try_from_iter(columns).unwrap();
             assert_bad_vector(execute(batch).await);
         }
+    }
+
+    #[tokio::test]
+    async fn test_handle_bad_vector_values_drop_null_fill() {
+        use arrow_schema::Schema;
+
+        fn input(batch: RecordBatch) -> Arc<dyn ExecutionPlan> {
+            Arc::new(ScannableExec::new(Box::new(batch), None))
+        }
+
+        let ctx = Arc::new(TaskContext::default());
+        let f32_item = Arc::new(Field::new("item", DataType::Float32, true));
+        let vec_field = |name: &str, nullable: bool| {
+            Field::new(name, DataType::FixedSizeList(f32_item.clone(), 2), nullable)
+        };
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            vec_field("vec1", true),
+            vec_field("vec2", true),
+        ]));
+
+        // Rows:
+        // 0: valid both ([1.0, 2.0], [10.0, 20.0])
+        // 1: NaN in vec1 ([f32::NAN, 3.0], [30.0, 40.0])
+        // 2: null elem in vec2 ([5.0, 6.0], [None, 50.0])
+        // 3: whole null vec1 + valid vec2 (null, [60.0, 70.0]) -> whole null kept
+        let vec1 = FixedSizeListArray::try_new(
+            f32_item.clone(),
+            2,
+            Arc::new(Float32Array::from(vec![
+                1.0,
+                2.0,
+                f32::NAN,
+                3.0,
+                5.0,
+                6.0,
+                0.0,
+                0.0,
+            ])),
+            Some(NullBuffer::from(vec![true, true, true, false])),
+        )
+        .unwrap();
+        let vec2 = FixedSizeListArray::try_new(
+            f32_item.clone(),
+            2,
+            Arc::new(Float32Array::from(vec![
+                Some(10.0),
+                Some(20.0),
+                Some(30.0),
+                Some(40.0),
+                None,
+                Some(50.0),
+                Some(60.0),
+                Some(70.0),
+            ])),
+            None,
+        )
+        .unwrap();
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+                Arc::new(vec1),
+                Arc::new(vec2),
+            ],
+        )
+        .unwrap();
+
+        // Drop: rows 0 and 3 survive
+        let plan =
+            handle_bad_vector_values(input(batch.clone()), BadVectorValueHandling::Drop).unwrap();
+        let batches = collect(plan, ctx.clone()).await.unwrap();
+        assert_eq!(batches.len(), 1);
+        let ids = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(ids.values(), &[0, 3]);
+        let out_vec1 = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .unwrap();
+        assert!(out_vec1.is_valid(0));
+        assert!(out_vec1.is_null(1));
+
+        // Null: row 1 vec1 -> null, row 2 vec2 -> null, row 3 vec1 stays null
+        let plan =
+            handle_bad_vector_values(input(batch.clone()), BadVectorValueHandling::Null).unwrap();
+        let batches = collect(plan, ctx.clone()).await.unwrap();
+        let out_vec1 = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .unwrap();
+        let out_vec2 = batches[0]
+            .column(2)
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .unwrap();
+        assert!(out_vec1.is_valid(0));
+        assert!(out_vec1.is_null(1));
+        assert!(out_vec1.is_valid(2));
+        assert!(out_vec1.is_null(3));
+        assert!(out_vec2.is_valid(0));
+        assert!(out_vec2.is_valid(1));
+        assert!(out_vec2.is_null(2));
+        assert!(out_vec2.is_valid(3));
+
+        // Fill(-1.0): NaN and null elements become -1.0; row 3 whole-null vec1 preserved
+        let plan =
+            handle_bad_vector_values(input(batch), BadVectorValueHandling::Fill(-1.0)).unwrap();
+        let batches = collect(plan, ctx.clone()).await.unwrap();
+        let out_vec1 = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .unwrap();
+        let out_vec2 = batches[0]
+            .column(2)
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .unwrap();
+        assert!(out_vec1.is_null(3));
+        let vals1 = out_vec1
+            .values()
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .unwrap();
+        assert_eq!(&vals1.values()[0..6], &[1.0, 2.0, -1.0, 3.0, 5.0, 6.0]);
+        let vals2 = out_vec2
+            .values()
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .unwrap();
+        assert_eq!(
+            vals2.values(),
+            &[10.0, 20.0, 30.0, 40.0, -1.0, 50.0, 60.0, 70.0]
+        );
+        assert_eq!(vals2.null_count(), 0);
+
+        // NaN fill_value rejected upfront
+        let empty = RecordBatch::new_empty(Arc::new(Schema::new(vec![vec_field("vec", true)])));
+        let err = handle_bad_vector_values(input(empty), BadVectorValueHandling::Fill(f64::NAN))
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
+
+        // Null handling on non-nullable column rejects bad vectors
+        let non_null_schema = Arc::new(Schema::new(vec![vec_field("vec", false)]));
+        let bad_non_null = FixedSizeListArray::try_new(
+            f32_item,
+            2,
+            Arc::new(Float32Array::from(vec![f32::NAN, 1.0])),
+            None,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(non_null_schema, vec![Arc::new(bad_non_null)]).unwrap();
+        let plan = handle_bad_vector_values(input(batch), BadVectorValueHandling::Null).unwrap();
+        assert!(collect(plan, ctx).await.is_err());
     }
 }

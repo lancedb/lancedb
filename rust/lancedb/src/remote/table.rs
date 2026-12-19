@@ -7385,6 +7385,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_add_preprocessing() {
+        #[allow(deprecated)]
         use crate::table::NaNVectorBehavior;
         use arrow_array::{FixedSizeListArray, Float32Array, Int64Array};
 
@@ -7490,6 +7491,7 @@ mod tests {
                 path => panic!("Unexpected path: {path}"),
             });
 
+        #[allow(deprecated)]
         table
             .add(cast_data)
             .on_nan_vectors(NaNVectorBehavior::Keep)

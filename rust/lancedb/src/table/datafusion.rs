@@ -3,12 +3,13 @@
 
 //! This module contains adapters to allow LanceDB tables to be used as DataFusion table providers.
 
+pub mod bad_vector_dimensions;
+pub mod bad_vector_values;
 mod blob_coerce;
 mod blob_materialize;
 mod blob_nulls;
 pub mod cast;
 pub mod insert;
-pub mod reject_nan;
 pub mod scannable_exec;
 pub mod udtf;
 
