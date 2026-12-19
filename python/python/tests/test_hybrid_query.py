@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import importlib.util
 import random
 from unittest import mock
 
@@ -2724,13 +2725,16 @@ def test_hybrid_query_blob_mode_bytes_embeds_once(tmp_path, monkeypatch):
     assert calls == [["hello"]]
     assert builder_calls == 1
 
-    reset_counts()
-    df_result = (
-        table.search("hello", query_type="hybrid").limit(2).to_pandas(blob_mode="bytes")
-    )
-    assert df_result["b"].tolist() == [b"one", b"two"]
-    assert calls == [["hello"]]
-    assert builder_calls == 1
+    if importlib.util.find_spec("pandas") is not None:
+        reset_counts()
+        df_result = (
+            table.search("hello", query_type="hybrid")
+            .limit(2)
+            .to_pandas(blob_mode="bytes")
+        )
+        assert df_result["b"].tolist() == [b"one", b"two"]
+        assert calls == [["hello"]]
+        assert builder_calls == 1
 
     reset_counts()
     list_result = (
