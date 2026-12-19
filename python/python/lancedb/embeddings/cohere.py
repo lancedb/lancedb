@@ -317,7 +317,16 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
                 _validate_vector(vector, "v1")
             return vectors
 
-        return self._run_slices(bounds, embed_slice, failed)
+        vectors = self._run_slices(bounds, embed_slice, failed)
+        # Separate v1 requests can each be well formed but disagree on width.
+        width = len(vectors[0])
+        for index, vector in enumerate(vectors):
+            if len(vector) != width:
+                raise ValueError(
+                    f"Cohere API v1 returned dimension {len(vector)} at index "
+                    f"{index}, expected {width}"
+                )
+        return vectors
 
     def compute_source_embeddings_with_retry(
         self, texts: TEXT, *args, **kwargs
