@@ -3663,3 +3663,60 @@ def test_unverifiable_map_container(mem_db):
     table = mem_db.create_table("lazy_maps", pa.table({"children": column}))
     with pytest.raises(ValueError, match="duplicate map key"):
         table.search().to_pydantic(Row)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["typed_dict", "dataclass", "extras"])
+@pytest.mark.parametrize("collision", [True, False])
+async def test_map_validation_sources(mem_db, mem_db_async, shape, collision):
+    from pydantic import Field
+    from pydantic.dataclasses import dataclass
+    from typing_extensions import Annotated, TypedDict
+
+    map_type = pa.map_(pa.list_(pa.int64()), pa.string())
+    pairs = [([1, 2], "a"), ([2, 1] if collision else [4], "b")]
+    if shape == "extras":
+
+        class Row(LanceModel):
+            model_config = pydantic.ConfigDict(extra="allow")
+            id: int
+            __pydantic_extra__: dict[str, dict[frozenset[int], str]] = Field(init=False)
+
+        data = pa.table({"id": [1], "stored": pa.array([pairs], type=map_type)})
+    else:
+        if shape == "typed_dict":
+
+            class Child(TypedDict):
+                values: Annotated[
+                    dict[frozenset[int], str], Field(validation_alias="stored")
+                ]
+        else:
+
+            @dataclass
+            class Child:
+                values: dict[frozenset[int], str] = Field(validation_alias="stored")
+
+        class Row(LanceModel):
+            child: Child
+
+        column = pa.array(
+            [{"values": [([3], "unrelated")], "stored": pairs}],
+            type=pa.struct([("values", map_type), ("stored", map_type)]),
+        )
+        data = pa.table({"child": column})
+    table = mem_db.create_table("sources", data)
+    async_table = await mem_db_async.create_table("sources", data)
+    if collision:
+        with pytest.raises(ValueError, match="duplicate map key"):
+            table.search().to_pydantic(Row)
+        with pytest.raises(ValueError, match="duplicate map key"):
+            await async_table.query().to_pydantic(Row)
+    else:
+        stored = {tuple(k): v for k, v in pairs}
+        expected = (
+            Row(id=1, stored=stored)
+            if shape == "extras"
+            else Row(child={"stored": stored})
+        )
+        assert table.search().to_pydantic(Row) == [expected]
+        assert await async_table.query().to_pydantic(Row) == [expected]
