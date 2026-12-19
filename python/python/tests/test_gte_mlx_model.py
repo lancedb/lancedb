@@ -354,3 +354,17 @@ def test_model_run_normalizes_tiny_nonzero_vectors(
     assert np.all(np.isfinite(result))
     np.testing.assert_allclose(np.linalg.norm(result, axis=1), 1.0, atol=1e-6)
     np.testing.assert_allclose(result[0], [0.6, 0.8, 0.0, 0.0], atol=1e-6)
+
+
+@pytest.mark.parametrize("normalize", [False, True])
+def test_gte_normalization_setting(gte_mlx_module, monkeypatch, normalize):
+    from lancedb.embeddings.gte import GteEmbeddings
+
+    model = gte_mlx_module.Model()
+    hidden = np.tile(np.array([3.0, 4.0, 0.0, 0.0], dtype=np.float32), (1, 3, 1))
+    monkeypatch.setattr(model, "model", lambda **tokens: (hidden, None))
+    monkeypatch.setattr(GteEmbeddings, "embedding_model", property(lambda self: model))
+    provider = GteEmbeddings.model_construct(mlx=True, normalize=normalize)
+    result = provider.generate_embeddings(["hello"])
+    expected = [0.6, 0.8, 0.0, 0.0] if normalize else [3.0, 4.0, 0.0, 0.0]
+    np.testing.assert_allclose(result, [expected])
