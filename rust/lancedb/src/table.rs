@@ -608,6 +608,7 @@ impl Table {
         MergeInsertBuilder::new(
             self.inner.clone(),
             on.iter().map(|s| s.to_string()).collect(),
+            Some(self.embedding_registry.clone()),
         )
         .with_default_source_collect_threshold_bytes(self.source_collect_threshold_bytes)
     }
