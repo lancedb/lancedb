@@ -626,7 +626,10 @@ impl ResultFormatter {
                 for field in info.schema.fields() {
                     let data_type = format_data_type(field.data_type());
                     let nullable = if field.is_nullable() { "YES" } else { "NO" };
-                    writeln!(writer, "{},{},{}", field.name(), data_type, nullable)?;
+                    write_csv_value(writer, field.name())?;
+                    write!(writer, ",")?;
+                    write_csv_value(writer, &data_type)?;
+                    writeln!(writer, ",{nullable}")?;
                 }
 
                 if !indices.is_empty() {
@@ -634,7 +637,12 @@ impl ResultFormatter {
                     writeln!(writer, "Index Name,Index Type,Columns")?;
                     for index in indices {
                         let columns = index.columns.join(";");
-                        writeln!(writer, "{},{},{}", index.name, index.index_type, columns)?;
+                        write_csv_value(writer, &index.name)?;
+                        write!(writer, ",")?;
+                        write_csv_value(writer, &index.index_type)?;
+                        write!(writer, ",")?;
+                        write_csv_value(writer, &columns)?;
+                        writeln!(writer)?;
                     }
                 }
 
@@ -2594,6 +2602,73 @@ Size: 2.0 MB
         assert_eq!(
             format_arrow_value(&fsl_col, 0, &fsl_field),
             "[1.5, NULL, 3.5]"
+        );
+    }
+
+    #[test]
+    fn test_table_info_with_indices_csv_escapes_fields() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("price", DataType::Decimal128(10, 2), false),
+            Field::new(
+                "meta, \"raw\"",
+                DataType::Struct(
+                    vec![
+                        Field::new("a", DataType::Int32, false),
+                        Field::new("b", DataType::Utf8, true),
+                    ]
+                    .into(),
+                ),
+                true,
+            ),
+        ]));
+        let info = TableInfo {
+            name: "orders".to_string(),
+            schema,
+            row_count: Some(10),
+            size_bytes: None,
+            num_indices: Some(1),
+            num_fragments: Some(1),
+        };
+        let indices = vec![IndexInfo {
+            name: "idx, \"primary\"".to_string(),
+            table_name: "orders".to_string(),
+            index_type: "BTREE".to_string(),
+            columns: vec!["price".to_string(), "meta, \"raw\"".to_string()],
+        }];
+
+        let formatter = ResultFormatter::new(OutputFormat::Csv);
+        let output = formatter
+            .format(&QueryResult::TableInfoWithIndices(info, indices))
+            .unwrap();
+
+        let (schema_section, rest) = output.split_once("\n# Indices\n").unwrap();
+        let schema_csv = schema_section.split_once("# Schema\n").unwrap().1;
+        let mut schema_reader = csv::Reader::from_reader(schema_csv.as_bytes());
+        let schema_rows: Vec<csv::StringRecord> = schema_reader
+            .records()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            schema_rows,
+            vec![
+                csv::StringRecord::from(vec!["price", "DECIMAL(10, 2)", "NO"]),
+                csv::StringRecord::from(vec!["meta, \"raw\"", "STRUCT<a: INT, b: TEXT>", "YES"]),
+            ]
+        );
+
+        let indices_csv = rest.split_once("\n# Row Count:").unwrap().0;
+        let mut indices_reader = csv::Reader::from_reader(indices_csv.as_bytes());
+        let index_rows: Vec<csv::StringRecord> = indices_reader
+            .records()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            index_rows,
+            vec![csv::StringRecord::from(vec![
+                "idx, \"primary\"",
+                "BTREE",
+                "price;meta, \"raw\"",
+            ])]
         );
     }
 }
