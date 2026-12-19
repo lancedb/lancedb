@@ -3320,6 +3320,107 @@ def test_model_copy_keeps_credentials_out_of_metadata(monkeypatch):
     }
 
 
+def test_model_copy_resolves_endpoint_variable_for_trust(monkeypatch):
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_variables", registry._variables.copy())
+    monkeypatch.setattr(
+        registry, "_secret_variables", registry._secret_variables.copy()
+    )
+    monkeypatch.setattr(registry, "_trusted_configs", set())
+    monkeypatch.setattr(registry, "_allowed_functions", set())
+    monkeypatch.setattr(registry, "_allowed_endpoints", set(), raising=False)
+
+    @register("endpoint-copy-echo")
+    class EndpointCopyEcho(TextEmbeddingFunction):
+        dim: int = 4
+        url: Optional[str] = None
+
+        def endpoints(self):
+            return [self.url] if self.url else []
+
+        def ndims(self):
+            return self.dim
+
+        def generate_embeddings(self, texts):
+            return [[1.0] * self.dim for _ in texts]
+
+    registry.set_var("host_two", "https://two.example.com", secret=False)
+    base = EndpointCopyEcho.create(url="https://one.example.com", dim=4)
+    copied = base.model_copy(update={"url": "$var:host_two"})
+
+    assert copied.url == "https://two.example.com"
+    assert copied.safe_model_dump()["url"] == "$var:host_two"
+
+    class Doc(LanceModel):
+        text: str = copied.SourceField()
+        vector: Vector(copied.ndims()) = copied.VectorField()
+
+    schema = Doc.to_arrow_schema()
+    restored = registry.parse_functions(schema.metadata)["vector"].function
+    assert not isinstance(restored, UntrustedEmbeddingFunction)
+    assert restored.url == "https://two.example.com"
+
+
+def test_model_copy_preserves_safe_nested_values_when_stripping_credentials(
+    monkeypatch,
+):
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_trusted_configs", set())
+
+    @register("nested-safe-copy-echo")
+    class NestedSafeCopyEcho(TextEmbeddingFunction):
+        dim: int = 4
+        settings: Optional[dict] = None
+
+        def ndims(self):
+            return self.dim
+
+        def generate_embeddings(self, texts):
+            return [[1.0] * self.dim for _ in texts]
+
+    base = NestedSafeCopyEcho.create(dim=4)
+    copied = base.model_copy(
+        update={"settings": {"tag": "new", "Authorization": "Bearer raw"}}
+    )
+    assert copied.settings == {"tag": "new", "Authorization": "Bearer raw"}
+    assert copied.safe_model_dump()["settings"] == {"tag": "new"}
+
+    only_secret = base.model_copy(
+        update={"settings": {"Authorization": "Bearer raw"}, "dim": 8}
+    )
+    assert only_secret.safe_model_dump() == {"dim": 8}
+
+
+def test_model_copy_aliased_field_with_extra_forbid(monkeypatch):
+    from pydantic import ConfigDict, Field
+
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_trusted_configs", set())
+
+    @register("alias-copy-echo")
+    class AliasFunction(TextEmbeddingFunction):
+        model_config = ConfigDict(extra="forbid", populate_by_name=False)
+        dim: int = Field(4, alias="dimensions")
+
+        def ndims(self):
+            return self.dim
+
+        def generate_embeddings(self, texts):
+            return [[1.0] * self.dim for _ in texts]
+
+    copied = AliasFunction.create(dimensions=4).model_copy(update={"dim": 8})
+    assert copied.safe_model_dump() == {"dimensions": 8}
+
+    class Doc(LanceModel):
+        text: str = copied.SourceField()
+        vector: Vector(copied.ndims()) = copied.VectorField()
+
+    schema = Doc.to_arrow_schema()
+    restored = registry.parse_functions(schema.metadata)["vector"].function
+    assert not isinstance(restored, UntrustedEmbeddingFunction)
+    assert restored.ndims() == 8
+
+
 def test_model_copy_without_update_keeps_metadata(monkeypatch):
     registry = get_registry()
     monkeypatch.setattr(registry, "_trusted_configs", set())

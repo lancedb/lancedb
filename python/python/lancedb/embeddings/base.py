@@ -62,27 +62,47 @@ _NESTED_CREDENTIAL_NAME = re.compile(
 )
 
 
-def _holds_hardcoded_credential(
-    key, value, *, _nested: bool = False, _credential: bool = False
-) -> bool:
-    """Return True if a nested setting carries a hardcoded or defaulted credential."""
+_STRIPPED = object()
+
+
+def _strip_hardcoded_credentials(
+    key, value, *, _nested: bool = False, _credential=False
+):
+    """
+    Drop hardcoded or defaulted credentials from a nested setting.
+
+    Pure `$var:name` references and non-credential entries are kept. Returns
+    `_STRIPPED` if a non-empty container held only stripped credentials, or if
+    `value` itself is a stripped credential.
+    """
     if not _nested and not isinstance(value, (Mapping, list, tuple)):
-        return False
+        return value
     if not _credential and isinstance(key, str) and _NESTED_CREDENTIAL_NAME.search(key):
         _credential = True
     if isinstance(value, Mapping):
-        return any(
-            _holds_hardcoded_credential(k, v, _nested=True, _credential=_credential)
-            for k, v in value.items()
-        )
+        kept = {}
+        for k, v in value.items():
+            r = _strip_hardcoded_credentials(
+                k, v, _nested=True, _credential=_credential
+            )
+            if r is not _STRIPPED:
+                kept[k] = r
+        return kept if kept or not value else _STRIPPED
     if isinstance(value, (list, tuple)):
-        return any(
-            _holds_hardcoded_credential(key, v, _nested=True, _credential=_credential)
-            for v in value
-        )
+        kept = []
+        for v in value:
+            r = _strip_hardcoded_credentials(
+                key, v, _nested=True, _credential=_credential
+            )
+            if r is not _STRIPPED:
+                kept.append(r)
+        if not kept and value:
+            return _STRIPPED
+        return kept if isinstance(value, list) else tuple(kept)
     if _credential and isinstance(value, str):
-        return not value.startswith("$var:") or ":" in value[5:]
-    return False
+        if not value.startswith("$var:") or ":" in value[5:]:
+            return _STRIPPED
+    return value
 
 
 class _NestedResolution(NamedTuple):
@@ -554,23 +574,48 @@ class EmbeddingFunction(BaseModel, ABC):
         return texts
 
     def model_copy(self, *, update=None, deep=False):
-        copied = super().model_copy(update=update, deep=deep)
-        if not hasattr(self, "_original_args"):
-            return copied
-        if update and not isinstance(self, UntrustedEmbeddingFunction):
+        trusted_update = (
+            update
+            and hasattr(self, "_original_args")
+            and not isinstance(self, UntrustedEmbeddingFunction)
+        )
+        runtime_update = update
+        if trusted_update:
+            # The live copy needs real values, while metadata keeps `$var:` refs.
+            fields = type(self).model_fields
             sensitive = set(self.sensitive_keys())
-            changed = {
+            known = {
                 k: v
                 for k, v in update.items()
-                if k in type(self).model_fields
-                and k not in sensitive
-                and not _holds_hardcoded_credential(k, v)
+                if k in fields
+                and not (
+                    k in sensitive and isinstance(v, str) and not v.startswith("$var:")
+                )
             }
+            runtime_update = {**update, **type(self)._resolve_variables(known)}
+        copied = super().model_copy(update=runtime_update, deep=deep)
+        if not hasattr(self, "_original_args"):
+            return copied
+        if trusted_update:
+            sensitive = set(self.sensitive_keys())
+            changed = {}
+            for k, v in update.items():
+                if k not in type(self).model_fields or k in sensitive:
+                    continue
+                v = _strip_hardcoded_credentials(k, v)
+                if v is not _STRIPPED:
+                    changed[k] = v
             if changed:
-                copied._original_args = {
-                    **copy.deepcopy(self._original_args),
-                    **copy.deepcopy(changed),
-                }
+                args = copy.deepcopy(self._original_args)
+                for k, v in changed.items():
+                    info = type(self).model_fields[k]
+                    alias = info.validation_alias
+                    meta_key = alias if isinstance(alias, str) else info.alias or k
+                    if meta_key != k:
+                        args.pop(k, None)
+                    args[meta_key] = copy.deepcopy(v)
+                copied._original_args = args
+
                 from .registry import EmbeddingFunctionRegistry
 
                 EmbeddingFunctionRegistry.get_instance()._trust(copied)
