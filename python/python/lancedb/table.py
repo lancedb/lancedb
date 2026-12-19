@@ -43,6 +43,7 @@ from lancedb.scannable import (
     Scannable,
     _check_no_added_children,
     _has_list_view,
+    _iterator_list_schema,
     _checked_batches,
     _check_reader_batch_types,
     _dataset_scanner_kwargs,
@@ -1709,7 +1710,15 @@ def _iterator_to_reader(
         resolve_null_hints=not defer_nulls,
         partial_merge=partial_merge,
     )
-    schema = first.schema
+    first_schema = first.schema
+    schema = _iterator_list_schema(
+        first_schema, target_schema if target_schema is not None else overwrite_schema
+    )
+    normalized_lists = schema is not first_schema
+    if normalized_lists:
+        first = pa.RecordBatchReader.from_batches(
+            schema, map(_without_list_views, first)
+        )
     resolved_nulls = False
     if target_schema is not None and not defer_nulls:
         resolved = _resolve_null_types(schema, target_schema)
@@ -1751,7 +1760,10 @@ def _iterator_to_reader(
         try:
             if resolved_nulls or (
                 not table.schema.equals(schema)
-                and any(_has_list_view(field.type) for field in table.schema)
+                and (
+                    normalized_lists
+                    or any(_has_list_view(field.type) for field in table.schema)
+                )
             ):
                 _check_no_added_children(table.schema, schema)
             if resolved_nulls or not table.schema.equals(schema):
