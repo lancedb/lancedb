@@ -43,38 +43,45 @@ Authentication options:
 Usage Example:
 
 ```python
-    import lancedb
-    from lancedb.pydantic import LanceModel, Vector
-    from lancedb.embeddings import get_registry
+import lancedb
+from lancedb.pydantic import LanceModel, Vector
+from lancedb.embeddings import get_registry
 
-    oci_genai = get_registry().get("oci-genai").create(
+oci_genai = (
+    get_registry()
+    .get("oci-genai")
+    .create(
         name="cohere.embed-v4.0",
         compartment_id="ocid1.compartment.oc1..<your-compartment>",
         auth_type="API_KEY",
         auth_profile="DEFAULT",
         region="us-chicago-1",
     )
+)
 
-    class TextModel(LanceModel):
-        text: str = oci_genai.SourceField()
-        vector: Vector(oci_genai.ndims()) = oci_genai.VectorField()
 
-    data = [{"text": "hello world"},
-            {"text": "goodbye world"}]
+class TextModel(LanceModel):
+    text: str = oci_genai.SourceField()
+    vector: Vector(oci_genai.ndims()) = oci_genai.VectorField()
 
-    db = lancedb.connect("~/.lancedb")
-    tbl = db.create_table("test", schema=TextModel, mode="overwrite")
 
-    tbl.add(data)
-    rs = tbl.search("hello").limit(1).to_pandas()
+data = [{"text": "hello world"}, {"text": "goodbye world"}]
+
+db = lancedb.connect("~/.lancedb")
+tbl = db.create_table("test", schema=TextModel, mode="overwrite")
+
+tbl.add(data)
+rs = tbl.search("hello").limit(1).to_pandas()
 ```
 
 The compartment OCID can also be supplied at runtime instead of being stored in the table metadata, either through the `OCI_COMPARTMENT_ID` environment variable or with a registry variable:
 
 ```python
-    registry = get_registry()
-    registry.set_var(
-        "oci_compartment", "ocid1.compartment.oc1..<your-compartment>", secret=False
-    )
-    oci_genai = registry.get("oci-genai").create(compartment_id="$var:oci_compartment")
+from lancedb.embeddings import get_registry
+
+registry = get_registry()
+registry.set_var(
+    "oci_compartment", "ocid1.compartment.oc1..<your-compartment>", secret=False
+)
+oci_genai = registry.get("oci-genai").create(compartment_id="$var:oci_compartment")
 ```

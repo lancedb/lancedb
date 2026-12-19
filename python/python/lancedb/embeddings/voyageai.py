@@ -294,19 +294,17 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
     --------
     import lancedb
     from lancedb.pydantic import LanceModel, Vector
-    from lancedb.embeddings import EmbeddingFunctionRegistry
+    from lancedb.embeddings import get_registry
 
-    voyageai = EmbeddingFunctionRegistry
-        .get_instance()
-        .get("voyageai")
-        .create(name="voyage-3")
+    voyageai = get_registry().get("voyageai").create(name="voyage-3")
+
 
     class TextModel(LanceModel):
         text: str = voyageai.SourceField()
-        vector: Vector(voyageai.ndims()) =  voyageai.VectorField()
+        vector: Vector(voyageai.ndims()) = voyageai.VectorField()
 
-    data = [ { "text": "hello world" },
-            { "text": "goodbye world" }]
+
+    data = [{"text": "hello world"}, {"text": "goodbye world"}]
 
     db = lancedb.connect("~/.lancedb")
     tbl = db.create_table("test", schema=TextModel, mode="overwrite")
