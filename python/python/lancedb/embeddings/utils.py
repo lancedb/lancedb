@@ -434,7 +434,9 @@ def _get_http_status(error: Exception):
     ]
     response = getattr(error, "response", None)
     if isinstance(response, dict):
-        candidates.append(response.get("ResponseMetadata", {}).get("HTTPStatusCode"))
+        metadata = response.get("ResponseMetadata")
+        if isinstance(metadata, dict):
+            candidates.append(metadata.get("HTTPStatusCode"))
     else:
         candidates.append(getattr(response, "status_code", None))
     candidates.append(getattr(error, "code", None))
@@ -485,8 +487,10 @@ def _is_non_retryable_error(error: Exception) -> bool:
     # AWS reports throttling with a 400 status; the error code tells them apart.
     response = getattr(error, "response", None)
     if isinstance(response, dict):
-        aws_code = str(response.get("Error", {}).get("Code", ""))
-        if aws_code.startswith(_RETRYABLE_AWS_ERROR_CODES):
+        details = response.get("Error")
+        if isinstance(details, dict) and str(details.get("Code", "")).startswith(
+            _RETRYABLE_AWS_ERROR_CODES
+        ):
             return False
 
     return True

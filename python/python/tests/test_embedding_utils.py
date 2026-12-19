@@ -501,3 +501,38 @@ def test_retry_backoff_is_interrupted_when_other_slice_fails(monkeypatch):
         with pytest.raises(utils.RetryStopped):
             future.result(timeout=5)
     assert attempts == [1]
+
+
+@pytest.mark.parametrize("field", ["ResponseMetadata", "Error"])
+@pytest.mark.parametrize("value", [None, "unavailable", []])
+def test_retry_malformed_metadata_preserves_error(field, value):
+    from lancedb.embeddings.utils import retry_with_exponential_backoff
+
+    class ProviderError(Exception):
+        status_code = 400
+        response = {field: value}
+
+    def fail():
+        raise ProviderError("invalid request")
+
+    with pytest.raises(ProviderError, match="invalid request"):
+        retry_with_exponential_backoff(fail, max_retries=1, initial_delay=0)()
+
+
+def test_retry_malformed_metadata_allows_transient_error():
+    from lancedb.embeddings.utils import retry_with_exponential_backoff
+
+    class ProviderError(Exception):
+        response = {"ResponseMetadata": None}
+
+    attempts = iter([False, True])
+
+    def request():
+        if not next(attempts):
+            raise ProviderError()
+        return "ok"
+
+    assert (
+        retry_with_exponential_backoff(request, initial_delay=0, max_retries=1)()
+        == "ok"
+    )
