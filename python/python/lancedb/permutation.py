@@ -543,8 +543,14 @@ def _map_rows(data: Any, num_rows: int) -> list[dict[str, Any]]:
     if isinstance(data, pa.RecordBatch):
         return data.to_pylist()
     if isinstance(data, dict):
+        # A pandas Series uses labels for integer keys, even when the labels
+        # happen to be a permutation of the batch positions.
+        columns = {
+            name: getattr(values, "iloc", values) for name, values in data.items()
+        }
         return [
-            {name: values[i] for name, values in data.items()} for i in range(num_rows)
+            {name: values[i] for name, values in columns.items()}
+            for i in range(num_rows)
         ]
     return data
 

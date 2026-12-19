@@ -2823,3 +2823,14 @@ def test_with_format_polars_missing_dependency_raises_eagerly(tmp_path, monkeypa
         Transforms.arrow2polars()
     with pytest.raises(ModuleNotFoundError):
         Permutation.identity(tbl).with_format("polars")
+
+
+@pytest.mark.parametrize("index", [[1, 0], [10, 20]])
+def test_map_series_keeps_position(some_permutation, index):
+    pd = pytest.importorskip("pandas")
+    mapped = some_permutation.map(
+        lambda batch: {"value": pd.Series(["a", "b"], index=index)}, batched=True
+    )
+    expected = [{"value": "a"}, {"value": "b"}]
+    assert mapped.take_offsets([0, 1]) == expected
+    assert mapped.map(lambda row: row).take_offsets([0, 1]) == expected
