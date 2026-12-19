@@ -23,6 +23,8 @@ def _make_fake_mlx_modules() -> tuple[ModuleType, ModuleType, ModuleType]:
 
     mlx_core.array = np.array  # type: ignore[attr-defined]
     mlx_core.float32 = np.float32  # type: ignore[attr-defined]
+    mlx_core.abs = np.abs  # type: ignore[attr-defined]
+    mlx_core.max = np.max  # type: ignore[attr-defined]
     mlx_core.multiply = np.multiply  # type: ignore[attr-defined]
     mlx_core.arange = np.arange  # type: ignore[attr-defined]
     mlx_core.broadcast_to = np.broadcast_to  # type: ignore[attr-defined]
@@ -377,3 +379,18 @@ def test_gte_normalization_setting(gte_mlx_module, monkeypatch, normalize):
     result = provider.generate_embeddings(["hello"])
     expected = [0.6, 0.8, 0.0, 0.0] if normalize else [3.0, 4.0, 0.0, 0.0]
     np.testing.assert_allclose(result, [expected])
+
+
+def test_model_run_normalizes_extreme_scales(gte_mlx_module, monkeypatch):
+    model = gte_mlx_module.Model()
+    rows = np.array(
+        [[3e20, 4e20, 0, 0], [3e-30, 4e-30, 0, 0], [0, 0, 0, 0]], dtype=np.float32
+    )
+    hidden = np.repeat(rows[:, None, :], 3, axis=1)
+    monkeypatch.setattr(model, "model", lambda **tokens: (hidden, None))
+    batch = ["large", "small", "zero"]
+    result = model.run(batch)
+    np.testing.assert_allclose(
+        result, [[0.6, 0.8, 0, 0], [0.6, 0.8, 0, 0], [0, 0, 0, 0]], atol=1e-6
+    )
+    np.testing.assert_allclose(model.run(batch, normalize=False), rows, rtol=1e-6)
