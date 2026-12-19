@@ -31,6 +31,7 @@ More information about the model can be found at the [source URL](https://github
 | `query_instruction` | `str` | `"represent the document for retrieving the most similar documents"` | The instruction for the query |
 
 
+If the model returns NaN or infinity, the Python embedding function raises a `ValueError` before ingestion applies `on_bad_vectors`. This also applies with `on_bad_vectors="drop"`, `"fill"`, or `"null"`. Handle the exception at the embedding boundary if you need to recover from a failed model output.
 
 <CodeGroup>
   <CodeBlock filename="Python" language="Python" icon="python">
