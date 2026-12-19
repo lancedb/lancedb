@@ -5,7 +5,6 @@ import io
 import os
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 import urllib.parse as urlparse
-from urllib.request import url2pathname
 import warnings
 
 import numpy as np
@@ -15,7 +14,7 @@ from pydantic import Field, PrivateAttr
 from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
 from .registry import register
-from .utils import IMAGES
+from .utils import IMAGES, _file_uri_to_path
 
 if TYPE_CHECKING:
     import PIL
@@ -164,7 +163,7 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
                 if not parsed.scheme:
                     source = image
                 elif parsed.scheme == "file":
-                    source = url2pathname(parsed.path)
+                    source = _file_uri_to_path(parsed)
                 elif parsed.scheme in ("http", "https"):
                     source = io.BytesIO(self._fetch_image_url(image))
                 else:

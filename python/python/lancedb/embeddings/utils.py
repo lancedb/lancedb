@@ -492,6 +492,16 @@ def _is_non_retryable_error(error: Exception) -> bool:
     return True
 
 
+def _file_uri_to_path(parsed: urllib.parse.ParseResult) -> str:
+    """Decode the local path or retain the authority of a Windows UNC path."""
+    path = parsed.path
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        if os.name != "nt":
+            raise ValueError("file URI authority must be localhost on POSIX")
+        path = f"//{parsed.netloc}{path}"
+    return urllib.request.url2pathname(path)
+
+
 _DEFAULT_IMAGE_DOWNLOAD_TIMEOUT = 10.0
 _DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES = 50 * 1024 * 1024
 

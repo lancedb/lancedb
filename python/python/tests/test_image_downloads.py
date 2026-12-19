@@ -452,6 +452,52 @@ def test_image_paths_and_file_uris_preserve_special_characters(
         assert image.size == (4, 4)
 
 
+@pytest.mark.parametrize("cls", [OpenClipEmbeddings, SigLipEmbeddings, JinaEmbeddings])
+def test_image_file_uri_nonlocal_authority_cannot_select_local_file(
+    cls, image_bytes, tmp_path, monkeypatch
+):
+    Image = pytest.importorskip("PIL.Image")
+    from lancedb.embeddings import utils
+
+    provider = cls.model_construct(allow_image_downloads=False)
+    path = tmp_path / "sample.png"
+    path.write_bytes(image_bytes)
+    uri = path.as_uri().replace("file://", "file://server", 1)
+    # Simulate POSIX even on a Windows CI runner.
+    monkeypatch.setattr(utils, "os", SimpleNamespace(name="posix"))
+    open_image = Mock(wraps=Image.open)
+    monkeypatch.setattr(Image, "open", open_image)
+    with pytest.raises(ValueError, match="authority must be localhost"):
+        prepare_image(provider, uri)
+    open_image.assert_not_called()
+
+
+@pytest.mark.parametrize("authority", ["", "localhost", "LOCALHOST"])
+def test_shared_file_uri_resolves_local_authority(authority, monkeypatch):
+    from urllib.parse import urlparse
+    from lancedb.embeddings import utils
+
+    converter = Mock(return_value="decoded")
+    monkeypatch.setattr(utils.urllib.request, "url2pathname", converter)
+    assert (
+        utils._file_uri_to_path(urlparse(f"file://{authority}/dir/image%20name.png"))
+        == "decoded"
+    )
+    converter.assert_called_once_with("/dir/image%20name.png")
+
+
+def test_shared_file_uri_preserves_windows_unc_authority(monkeypatch):
+    from urllib.parse import urlparse
+    from lancedb.embeddings import utils
+
+    monkeypatch.setattr(utils, "os", SimpleNamespace(name="nt"))
+    converter = Mock(return_value="decoded UNC")
+    monkeypatch.setattr(utils.urllib.request, "url2pathname", converter)
+    path = utils._file_uri_to_path(urlparse("file://server/share/image%20name.png"))
+    assert path == "decoded UNC"
+    converter.assert_called_once_with("//server/share/image%20name.png")
+
+
 @pytest.mark.parametrize("cls", [OpenClipEmbeddings, SigLipEmbeddings])
 @pytest.mark.parametrize(
     "path", [r"C:\images\photo #1%.png", "D:/images/photo #1%.png", r"C:photo.png"]
