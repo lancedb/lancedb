@@ -3449,3 +3449,47 @@ async def test_blob_keeps_nanoseconds(tmp_path, as_dict, operation, is_async):
     )
     assert blobs[0]["image"] == b"top"
     assert blobs[0]["inner"]["image"] == b"nested"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key_type, values",
+    [
+        (tuple[int, ...], {(): "empty", (1, 2): "pair"}),
+        (tuple[tuple[int, int], tuple[int, int]], {((1, 2), (3, 4)): "nested"}),
+        (frozenset[int], {frozenset({2, 1}): "set", frozenset(): "empty"}),
+    ],
+)
+async def test_pydantic_map_collection_keys_round_trip(
+    mem_db, mem_db_async, key_type, values
+):
+    row_type = pydantic.create_model(
+        "CollectionKeys", __base__=LanceModel, values=(dict[key_type, str], ...)
+    )
+    expected = row_type(values=values)
+    table = mem_db.create_table("collection_keys", [expected])
+    async_table = await mem_db_async.create_table("collection_keys", [expected])
+    assert table.search().to_pydantic(row_type) == [expected]
+    assert await async_table.query().to_pydantic(row_type) == [expected]
+
+
+@pytest.mark.asyncio
+async def test_pydantic_map_duplicate_collection_keys(mem_db, mem_db_async):
+    class Row(LanceModel):
+        values: dict[tuple[int, ...], str]
+
+    data = pa.table(
+        {
+            "values": pa.array(
+                [[([1, 2], "first"), ([1, 2], "second")]],
+                type=pa.map_(pa.list_(pa.int64()), pa.string()),
+            )
+        }
+    )
+    table = mem_db.create_table("duplicate_collection_keys", data)
+    async_table = await mem_db_async.create_table("duplicate_collection_keys", data)
+    assert table.search().to_arrow().to_pylist() == data.to_pylist()
+    with pytest.raises(ValueError, match="duplicate map key"):
+        table.search().to_pydantic(Row)
+    with pytest.raises(ValueError, match="duplicate map key"):
+        await async_table.query().to_pydantic(Row)

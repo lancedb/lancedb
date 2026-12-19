@@ -58,6 +58,7 @@ from .embeddings.registry import _embedding_for_column
 from .exceptions import PaginationUnsupportedError, UnsupportedMetadata
 from .query_result import AsyncQueryResult, QueryPage, QueryResult, _track_total_hits
 from .expr import Expr
+from .pydantic import _hashable_map_key
 from .rerankers.base import Reranker
 from .rerankers.rrf import RRFReranker
 from .rerankers.util import check_reranker_result
@@ -254,7 +255,7 @@ def _maps_to_dicts(value: Any, arrow_type: pa.DataType) -> Any:
     if pa.types.is_map(arrow_type):
         result = {}
         for key, item in value:
-            key = _maps_to_dicts(key, arrow_type.key_type)
+            key = _hashable_map_key(_maps_to_dicts(key, arrow_type.key_type))
             if key in result:
                 raise ValueError(
                     "Cannot convert Arrow map with a duplicate map key to a dict"
