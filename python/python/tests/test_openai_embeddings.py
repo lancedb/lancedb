@@ -206,4 +206,3 @@ def test_openai_query_rejects_empty_embedding_response(
 
     with pytest.raises(ValueError, match="OpenAI returned 0 embeddings for 1 texts"):
         model.compute_query_embeddings("hello")
-      
