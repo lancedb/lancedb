@@ -264,3 +264,26 @@ def test_gemini_text_checks_vector_shape_before_normalization(
 
     with pytest.raises(ValueError, match=r"shape .* at index 3, expected"):
         model.compute_source_embeddings([None, "a", "", "b"])
+
+
+@pytest.mark.parametrize(
+    ("values", "expected_message"),
+    [
+        ([0.1, float("nan")], "non-finite embedding values at index 3"),
+        ([0.1, float("inf")], "non-finite embedding values at index 3"),
+        ([0.1, float("-inf")], "non-finite embedding values at index 3"),
+        ([True, False], "non-numeric embedding values at index 3"),
+        (["0.1", "0.2"], "non-numeric embedding values at index 3"),
+    ],
+)
+def test_gemini_text_rejects_nonfinite_and_nonnumeric_values(
+    fake_genai, monkeypatch, values, expected_message
+):
+    model = get_registry().get("gemini-text").create(dim=2, normalize=True)
+    response = SimpleNamespace(
+        embeddings=[SimpleNamespace(values=RAW["a"]), SimpleNamespace(values=values)]
+    )
+    monkeypatch.setattr(model.client.models, "embed_content", lambda **kwargs: response)
+
+    with pytest.raises(ValueError, match=expected_message):
+        model.compute_source_embeddings([None, "a", "", "b"])

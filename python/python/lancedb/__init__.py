@@ -67,6 +67,8 @@ from .functions import (
     FunctionDryRunRowError as FunctionDryRunRowError,
     FunctionEnvironment as FunctionEnvironment,
     FunctionRegistrationRequest as FunctionRegistrationRequest,
+    FunctionErrorClassification as FunctionErrorClassification,
+    FunctionErrorRule as FunctionErrorRule,
     FunctionRetryPolicy as FunctionRetryPolicy,
     FunctionVersion as FunctionVersion,
     HuggingFaceModel as HuggingFaceModel,
@@ -559,6 +561,7 @@ def deserialize_conn(
             sql_host_override=parsed.get("sql_host_override"),
             client_config=parsed.get("client_config"),
             storage_options=storage_options,
+            read_consistency_interval=rci,
         )
     else:
         raise ValueError(f"Unknown connection_type: {connection_type}")

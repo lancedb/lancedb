@@ -73,6 +73,7 @@ struct RefreshColumnArgs {
     gpu_count: Option<u32>,
     total_gpu_count: Option<i64>,
     retry_policy: Option<String>,
+    error_classification: Option<String>,
     error_policy: Option<String>,
     max_failed_fraction: Option<f64>,
     max_failed_rows: Option<i64>,
@@ -234,6 +235,7 @@ fn refresh_column_options(args: RefreshColumnArgs) -> PyResult<RefreshColumnOpti
         gpu_count,
         total_gpu_count,
         retry_policy,
+        error_classification,
         error_policy,
         max_failed_fraction,
         max_failed_rows,
@@ -268,6 +270,13 @@ fn refresh_column_options(args: RefreshColumnArgs) -> PyResult<RefreshColumnOpti
         max_executor_processes_per_worker,
         "max_executor_processes_per_worker",
     )?;
+    options.error_classification = error_classification
+        .map(|json| {
+            serde_json::from_str(&json).map_err(|error| {
+                PyValueError::new_err(format!("invalid error_classification: {error}"))
+            })
+        })
+        .transpose()?;
     options.retry_policy = retry_policy
         .map(|json| {
             serde_json::from_str(&json)
@@ -2208,6 +2217,14 @@ impl Table {
         })
     }
 
+    /// Preserve the original live-read context while pinning an Embedded query.
+    pub fn _query_snapshot(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            Ok(Self::new(inner.query_snapshot().await.infer_error()?))
+        })
+    }
+
     /// Return an independent handle pinned to the currently selected snapshot.
     pub fn _checkout_current(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();
@@ -3115,7 +3132,7 @@ impl Table {
         })
     }
 
-    #[pyo3(signature = (column, *, r#where=None, batch_size=None, max_concurrency=None, publication_interval_rows=None, total_cpu_millis=None, total_memory_bytes=None, supervisor_resources=None, planning_workers=None, gpu_class=None, gpu_count=None, total_gpu_count=None, retry_policy=None, error_policy=None, max_failed_fraction=None, max_failed_rows=None, row_timeout_seconds=None, init_timeout_seconds=None, num_workers=None, max_executor_processes_per_worker=None, max_job_attempts=None, retry_errors=false, retry_job_id=None, retry_error_type=None, include_quarantined=false, function_version=None, recompute=None))]
+    #[pyo3(signature = (column, *, r#where=None, batch_size=None, max_concurrency=None, publication_interval_rows=None, total_cpu_millis=None, total_memory_bytes=None, supervisor_resources=None, planning_workers=None, gpu_class=None, gpu_count=None, total_gpu_count=None, retry_policy=None, error_classification=None, error_policy=None, max_failed_fraction=None, max_failed_rows=None, row_timeout_seconds=None, init_timeout_seconds=None, num_workers=None, max_executor_processes_per_worker=None, max_job_attempts=None, retry_errors=false, retry_job_id=None, retry_error_type=None, include_quarantined=false, function_version=None, recompute=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn refresh_column<'py>(
         self_: PyRef<'py, Self>,
@@ -3132,6 +3149,7 @@ impl Table {
         gpu_count: Option<u32>,
         total_gpu_count: Option<i64>,
         retry_policy: Option<String>,
+        error_classification: Option<String>,
         error_policy: Option<String>,
         max_failed_fraction: Option<f64>,
         max_failed_rows: Option<i64>,
@@ -3166,6 +3184,7 @@ impl Table {
             gpu_count,
             total_gpu_count,
             retry_policy,
+            error_classification,
             error_policy,
             max_failed_fraction,
             max_failed_rows,
@@ -3185,7 +3204,7 @@ impl Table {
         })
     }
 
-    #[pyo3(signature = (column, *, r#where=None, batch_size=None, max_concurrency=None, publication_interval_rows=None, total_cpu_millis=None, total_memory_bytes=None, supervisor_resources=None, planning_workers=None, gpu_class=None, gpu_count=None, total_gpu_count=None, retry_policy=None, error_policy=None, max_failed_fraction=None, max_failed_rows=None, row_timeout_seconds=None, init_timeout_seconds=None, num_workers=None, max_executor_processes_per_worker=None, max_job_attempts=None, retry_errors=false, retry_job_id=None, retry_error_type=None, include_quarantined=false, function_version=None, recompute=None))]
+    #[pyo3(signature = (column, *, r#where=None, batch_size=None, max_concurrency=None, publication_interval_rows=None, total_cpu_millis=None, total_memory_bytes=None, supervisor_resources=None, planning_workers=None, gpu_class=None, gpu_count=None, total_gpu_count=None, retry_policy=None, error_classification=None, error_policy=None, max_failed_fraction=None, max_failed_rows=None, row_timeout_seconds=None, init_timeout_seconds=None, num_workers=None, max_executor_processes_per_worker=None, max_job_attempts=None, retry_errors=false, retry_job_id=None, retry_error_type=None, include_quarantined=false, function_version=None, recompute=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn refresh_column_async<'py>(
         self_: PyRef<'py, Self>,
@@ -3202,6 +3221,7 @@ impl Table {
         gpu_count: Option<u32>,
         total_gpu_count: Option<i64>,
         retry_policy: Option<String>,
+        error_classification: Option<String>,
         error_policy: Option<String>,
         max_failed_fraction: Option<f64>,
         max_failed_rows: Option<i64>,
@@ -3236,6 +3256,7 @@ impl Table {
             gpu_count,
             total_gpu_count,
             retry_policy,
+            error_classification,
             error_policy,
             max_failed_fraction,
             max_failed_rows,

@@ -1453,7 +1453,7 @@ impl NativeTable {
     }
 }
 
-pub(crate) fn validate_embedded_add(table_schema: &Schema, add: &AddDataBuilder) -> Result<()> {
+pub fn validate_embedded_add(table_schema: &Schema, add: &AddDataBuilder) -> Result<()> {
     computed_columns::ensure_supported_function_metadata(table_schema)?;
     let input_schema = add.data.schema();
     computed_columns::ensure_not_written(

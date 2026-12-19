@@ -35,7 +35,9 @@ def test_bedrock_text_cohere_rejects_invalid_embedding_counts(monkeypatch, respo
         .create(name="cohere.embed-multilingual-v3", max_retries=0)
     )
     monkeypatch.setattr(
-        type(model), "_invoke_model", lambda self, body, *, max_retries=0: response
+        type(model),
+        "_invoke_model",
+        lambda self, body, *, max_retries=0, stop=None: response,
     )
 
     with pytest.raises(ValueError, match="Bedrock Cohere"):
@@ -53,7 +55,7 @@ def test_bedrock_text_cohere_preserves_valid_and_skipped_inputs(monkeypatch):
     )
     calls = []
 
-    def fake_invoke(self, body, *, max_retries=0):
+    def fake_invoke(self, body, *, max_retries=0, stop=None):
         payload = json.loads(body)
         calls.append(payload)
         return {"embeddings": [[1.0, 2.0] for _ in payload["texts"]]}
@@ -91,7 +93,9 @@ def test_bedrock_image_cohere_rejects_invalid_embedding_counts(monkeypatch, resp
         .create(name="cohere.embed-v4:0", max_retries=0)
     )
     monkeypatch.setattr(
-        type(model), "_invoke_model", lambda self, body, *, max_retries=0: response
+        type(model),
+        "_invoke_model",
+        lambda self, body, *, max_retries=0, stop=None: response,
     )
 
     with pytest.raises(ValueError, match="Bedrock Cohere"):
@@ -112,7 +116,7 @@ def test_bedrock_image_cohere_preserves_valid_and_skipped_inputs(monkeypatch):
     )
     calls = []
 
-    def fake_invoke(self, body, *, max_retries=0):
+    def fake_invoke(self, body, *, max_retries=0, stop=None):
         calls.append(body)
         return {"embeddings": {"float": [[0.5, 0.25]]}}
 

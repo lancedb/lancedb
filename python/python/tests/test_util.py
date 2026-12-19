@@ -5,9 +5,11 @@
 import math
 import os
 import pathlib
+import subprocess
 import sys
 from datetime import time, timedelta, timezone
 from decimal import Decimal, localcontext
+from textwrap import dedent
 from typing import List, Optional
 
 from lancedb.conftest import MockTextEmbeddingFunction
@@ -416,6 +418,45 @@ def test_value_to_sql_keeps_nanoseconds(tmp_path):
         34_200_000_000_250,
         34_200_000_000_250,
     ]
+
+
+def test_update_arrow_nanosecond_timestamps_without_pandas():
+    # Arrow checks for pandas once per process.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            dedent("""
+                import sys
+                from importlib.abc import MetaPathFinder
+
+                class NoPandas(MetaPathFinder):
+                    def find_spec(self, fullname, path=None, target=None):
+                        if fullname == "pandas":
+                            raise ModuleNotFoundError(fullname)
+
+                sys.meta_path.insert(0, NoPandas())
+                import lancedb
+                import pyarrow as pa
+
+                ns = 1_700_000_000_123_456_789
+                db = lancedb.connect("memory://")
+                for i, zone in enumerate([None, "America/New_York"]):
+                    dtype = pa.timestamp("ns", zone)
+                    table = db.create_table(
+                        f"timestamps_{i}",
+                        pa.table({"id": [1, 2], "ts": pa.array([0, 0], type=dtype)}),
+                    )
+                    table.update(where="id = 1", values={"ts": pa.scalar(ns, dtype)})
+                    table.update(where="id = 2", values={"ts": pa.scalar(None, dtype)})
+                    values = table.to_arrow().sort_by("id")["ts"].cast(pa.int64())
+                    assert values.to_pylist() == [ns, None]
+                """),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_update_dictionary_time_keeps_nanoseconds(tmp_path):

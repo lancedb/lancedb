@@ -2720,9 +2720,10 @@ def test_chained_rerankers_with_duplicate_relevance_score(mocker):
     stage1 = RRFReranker(return_score="all").rerank_vector("q", vec_tbl)
     assert "_relevance_score" in stage1.column_names
 
-    # Chaining Cohere(return_score="all") onto RRFReranker(return_score="all")
-    # appends a second `_relevance_score`; sorting must use the new stage's score
-    # and break ties by `_rowid` ascending without PyArrow duplicate-name errors.
+    # Cohere replaces all previous scores and sorts by the new score.
+    stage1_with_duplicates = stage1.append_column(
+        "_relevance_score", pa.array([9.0] * 3, pa.float32())
+    )
     cohere = CohereReranker(api_key="test", top_n=3, return_score="all")
     cohere_client = mocker.Mock()
     cohere_client.rerank.return_value = SimpleNamespace(
@@ -2733,10 +2734,11 @@ def test_chained_rerankers_with_duplicate_relevance_score(mocker):
         ]
     )
     cohere.__dict__["_client"] = cohere_client
-    stage2 = cohere.rerank_vector("q", stage1)
+    stage2 = cohere.rerank_vector("q", stage1_with_duplicates)
     # Row 20 has highest stage-2 score (0.9); rows 30 & 10 tie at 0.5 -> [10, 30].
     assert stage2["_rowid"].to_pylist() == [20, 10, 30]
-    assert stage2.column_names.count("_relevance_score") == 2
+    assert stage2.column_names.count("_relevance_score") == 1
+    assert stage2["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.5, 0.5])
 
     stage3 = RRFReranker(return_score="all").rerank_vector("q", stage2)
     assert stage3.column_names.count("_relevance_score") == 1
@@ -2756,7 +2758,7 @@ def test_chained_rerankers_with_duplicate_relevance_score(mocker):
     lc = LinearCombinationReranker(weight=0.5, return_score="all")
     lc_out = lc.rerank_hybrid("q", stage1, empty_fts)
     assert lc_out.num_rows == 3
-    assert lc_out.column_names.count("_relevance_score") == 2
+    assert lc_out.column_names.count("_relevance_score") == 1
 
 
 class _RecordingVectorReranker(Reranker):

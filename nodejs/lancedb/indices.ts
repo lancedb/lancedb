@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { materializeLanceError } from "./errors";
 import { Index as LanceDbIndex } from "./native";
 
 /**
@@ -847,6 +848,14 @@ export class Index {
     this.inner = inner;
   }
 
+  private static fromNative(build: () => LanceDbIndex): Index {
+    try {
+      return new Index(build());
+    } catch (error) {
+      throw materializeLanceError(error);
+    }
+  }
+
   /**
    * Create an IvfPq index
    *
@@ -870,7 +879,7 @@ export class Index {
    * currently is also a memory intensive operation.
    */
   static ivfPq(options?: Partial<IvfPqOptions>) {
-    return new Index(
+    return Index.fromNative(() =>
       LanceDbIndex.ivfPq(
         options?.distanceType,
         options?.numPartitions,
@@ -900,7 +909,7 @@ export class Index {
    * currently is also a memory intensive operation.
    */
   static ivfRq(options?: Partial<IvfRqOptions>) {
-    return new Index(
+    return Index.fromNative(() =>
       LanceDbIndex.ivfRq(
         options?.distanceType,
         options?.numPartitions,
@@ -927,7 +936,7 @@ export class Index {
    * currently is also a memory intensive operation.
    */
   static ivfSq(options?: Partial<IvfSqOptions>) {
-    return new Index(
+    return Index.fromNative(() =>
       LanceDbIndex.ivfSq(
         options?.distanceType,
         options?.numPartitions,
@@ -955,7 +964,7 @@ export class Index {
    * currently is also a memory intensive operation.
    */
   static ivfFlat(options?: Partial<IvfFlatOptions>) {
-    return new Index(
+    return Index.fromNative(() =>
       LanceDbIndex.ivfFlat(
         options?.distanceType,
         options?.numPartitions,
@@ -986,7 +995,7 @@ export class Index {
    * block size may be added in the future.
    */
   static btree() {
-    return new Index(LanceDbIndex.btree());
+    return Index.fromNative(() => LanceDbIndex.btree());
   }
 
   /**
@@ -998,7 +1007,7 @@ export class Index {
    * is small (i.e., less than a few hundreds).
    */
   static bitmap() {
-    return new Index(LanceDbIndex.bitmap());
+    return Index.fromNative(() => LanceDbIndex.bitmap());
   }
 
   /**
@@ -1009,7 +1018,7 @@ export class Index {
    * using an underlying bitmap index.
    */
   static labelList() {
-    return new Index(LanceDbIndex.labelList());
+    return Index.fromNative(() => LanceDbIndex.labelList());
   }
 
   /**
@@ -1020,7 +1029,7 @@ export class Index {
    * full-text-search index, it matches arbitrary substrings of the raw bytes.
    */
   static fm() {
-    return new Index(LanceDbIndex.fm());
+    return Index.fromNative(() => LanceDbIndex.fm());
   }
 
   /**
@@ -1067,7 +1076,7 @@ export class Index {
         `RTree page_size must be at least 2, at most 4294967295, and an integer, got ${pageSize}`,
       );
     }
-    return new Index(LanceDbIndex.rtree(pageSize));
+    return Index.fromNative(() => LanceDbIndex.rtree(pageSize));
   }
 
   /**
@@ -1087,7 +1096,7 @@ export class Index {
    * ```
    */
   static ngram() {
-    return new Index(LanceDbIndex.ngram());
+    return Index.fromNative(() => LanceDbIndex.ngram());
   }
 
   /**
@@ -1118,7 +1127,7 @@ export class Index {
       params === undefined || typeof params === "string"
         ? params
         : JSON.stringify(params);
-    return new Index(LanceDbIndex.plugin(indexType, paramsJson));
+    return Index.fromNative(() => LanceDbIndex.plugin(indexType, paramsJson));
   }
 
   /**
@@ -1145,7 +1154,7 @@ export class Index {
    * ```
    */
   static zoneMap() {
-    return new Index(LanceDbIndex.zoneMap());
+    return Index.fromNative(() => LanceDbIndex.zoneMap());
   }
 
   /**
@@ -1166,7 +1175,7 @@ export class Index {
    * ```
    */
   static bloomFilter(options?: BloomFilterOptions) {
-    return new Index(
+    return Index.fromNative(() =>
       LanceDbIndex.bloomFilter(options?.numberOfItems, options?.probability),
     );
   }
@@ -1182,7 +1191,7 @@ export class Index {
    * You can combine filters with full text search.
    */
   static fts(options?: Partial<FtsOptions>) {
-    return new Index(
+    return Index.fromNative(() =>
       LanceDbIndex.fts(
         options?.withPosition,
         options?.baseTokenizer,
@@ -1216,7 +1225,7 @@ export class Index {
    *
    */
   static hnswPq(options?: Partial<HnswPqOptions>) {
-    return new Index(
+    return Index.fromNative(() =>
       LanceDbIndex.hnswPq(
         options?.distanceType,
         options?.numPartitions,
@@ -1240,7 +1249,7 @@ export class Index {
    *
    */
   static hnswSq(options?: Partial<HnswSqOptions>) {
-    return new Index(
+    return Index.fromNative(() =>
       LanceDbIndex.hnswSq(
         options?.distanceType,
         options?.numPartitions,
@@ -1252,6 +1261,23 @@ export class Index {
       ),
     );
   }
+}
+
+/**
+ * One index build progress event, delivered to the `progress` callback in
+ * {@link IndexOptions}.
+ */
+export interface IndexBuildProgressEvent {
+  /** `"start"`, `"progress"`, or `"complete"`. */
+  event: "start" | "progress" | "complete";
+  /** The build stage, such as `"train_ivf"`. */
+  stage: string;
+  /** Work completed in this stage. Unset when unknown. */
+  completed?: number;
+  /** Total work in this stage. Unset when unknown. */
+  total?: number;
+  /** Unit of `completed` and `total`, such as `"iterations"`. Unset when unknown. */
+  unit?: string;
 }
 
 export interface IndexOptions {
@@ -1330,4 +1356,39 @@ export interface IndexOptions {
    * Note: This option is only supported for scalar indices. Vector indices always train.
    */
   train?: boolean;
+
+  /**
+   * Callback for LanceDB Embedded index builds.
+   *
+   * Each stage of the build reports a `start` event, `progress` events, and a
+   * `complete` event. Counts and units that are not known are unset. Updates
+   * and completion keep the stage's known total and unit, and completion
+   * includes the most recently reported count.
+   *
+   * The build waits for the callback to return on each event, so every event
+   * arrives before `createIndex` resolves, or before the job from
+   * `createIndexAsync` finishes waiting. If the callback returns a promise,
+   * the build does not wait for it to settle. With this option set,
+   * `createIndexAsync` keeps the Node.js event loop alive until the build
+   * ends.
+   *
+   * When you build an index from a worker thread with this option set, keep
+   * the worker alive until the build finishes. If the worker is terminated
+   * while an event is waiting to be delivered, the build may never finish.
+   *
+   * If the callback throws or returns a rejected promise, the error is logged
+   * with `console.warn` and the build continues.
+   *
+   * LanceDB Enterprise tables reject this option. To track an Enterprise
+   * build, use {@link Table.createIndexAsync} and wait on its job.
+   *
+   * @example
+   * ```ts
+   * await table.createIndex("vector", {
+   *   config: Index.ivfPq(),
+   *   progress: (event) => console.log(event.stage, event.event, event.completed, event.total),
+   * });
+   * ```
+   */
+  progress?: (event: IndexBuildProgressEvent) => void;
 }

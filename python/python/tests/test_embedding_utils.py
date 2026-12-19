@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import gc
 import time
+import weakref
 
 import pytest
-from lancedb.embeddings.utils import RateLimiter
+from lancedb.embeddings.utils import RateLimiter, weak_lru
 
 
 class FakeClock:
@@ -326,3 +328,92 @@ def test_rate_limiter_check_sleep_idempotent_while_window_exhausted(
 
     clock.now += 1.0
     assert [limiter._check_sleep() for _ in range(3)] == [0.0, 0.0, 1.0]
+
+
+def test_weak_lru_caches_per_instance():
+    calls = []
+
+    class Model:
+        def __init__(self, name):
+            self.name = name
+
+        @weak_lru(maxsize=1)
+        def m(self):
+            calls.append(self.name)
+            return object()
+
+    a, b = Model("a"), Model("b")
+    for model in (a, b, a, b):
+        model.m()
+
+    assert calls == ["a", "b"]
+
+
+def test_weak_lru_releases_instance():
+    class Payload:
+        pass
+
+    class Model:
+        @weak_lru(maxsize=1)
+        def m(self):
+            return Payload()
+
+    a = Model()
+    instance_ref = weakref.ref(a)
+    payload_ref = weakref.ref(a.m())
+    assert payload_ref() is not None
+
+    del a
+    gc.collect()
+
+    assert instance_ref() is None
+    assert payload_ref() is None
+
+
+def test_weak_lru_equal_instances_share_and_survive_gc():
+    calls = []
+
+    class Model:
+        def __init__(self, key):
+            self.key = key
+
+        def __eq__(self, other):
+            return isinstance(other, Model) and self.key == other.key
+
+        def __hash__(self):
+            return hash(self.key)
+
+        @weak_lru(maxsize=2)
+        def m(self, x=0):
+            calls.append(x)
+            return [x]
+
+    a, b = Model("k"), Model("k")
+    assert a == b
+    first = a.m()
+    assert b.m() is first
+    assert calls == [0]
+
+    del a
+    gc.collect()
+
+    assert b.m(1) == [1]
+    assert b.m(1) == [1]
+    assert calls == [0, 1]
+
+
+def test_weak_lru_respects_maxsize_per_instance():
+    calls = []
+
+    class Model:
+        @weak_lru(maxsize=1)
+        def m(self, x):
+            calls.append(x)
+            return x
+
+    a = Model()
+    a.m(1)
+    a.m(2)
+    a.m(1)
+
+    assert calls == [1, 2, 1]

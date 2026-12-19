@@ -68,6 +68,60 @@ until the next refresh recomputes it.
 
 A derived column stays stale between an input update and the next refresh.
 
+{/*
+Draft for the LanceDB Enterprise batch Function refresh release.
+Publish this section with a batch-capable server and SDK after rollout approval.
+
+## Refresh several Function columns in one job {#batch-function-refresh}
+
+Use `refresh_columns` to fill missing or stale results for several registered
+Function columns on the same table. One job shares the input scan and runs
+selected prerequisites before the columns that depend on them.
+
+Use a LanceDB SDK with `refresh_columns` and a LanceDB Enterprise deployment
+with batch Function refresh enabled. The SDK checks the table describe response
+for `x-lancedb-batch-function-refresh: 1` before sending the submission. Without
+that capability, the SDK returns an unsupported error before submitting a job.
+Batch refresh supports unfiltered CPU Functions without side effects, Blob
+outputs, or input Storage Integrations. Use the single-column refresh API if
+you need a row filter or per-refresh options.
+
+Each example assumes an open Enterprise table with two registered Function
+output columns, `embedding` and `category`. `refresh_columns` submits the
+request and returns a job handle. Wait on that handle before reading the
+refreshed results. On success, `wait()` returns `None` in Python and `()` in
+Rust. Use the job record for details about execution.
+
+<CodeGroup>
+```python Python icon="python"
+job = table.refresh_columns(["embedding", "category"])
+job.wait()
+```
+
+```python Async Python icon="python"
+async def refresh(table):
+    job = await table.refresh_columns(["embedding", "category"])
+    await job.wait()
+```
+
+```rust Rust icon="rust"
+async fn refresh(table: &lancedb::Table) -> lancedb::Result<()> {
+    let job = table.refresh_columns(["embedding", "category"]).await?;
+    job.wait().await
+}
+```
+</CodeGroup>
+
+The SDK sends the submission once. A connection or gateway error during
+submission can hide a job that the server accepted. Before retrying, check the
+[job registry](/basics/jobs#managing) for a `function_refresh_set` job on the same
+table and branch. Match the submission time and requested columns using the job
+record. Include finished jobs in the search, since the job may have completed
+before you received the error. If you find the job, open it by ID and check its
+status or wait on it. Retry the submission only after confirming the first
+request created no job.
+*/}
+
 ## Automatic refresh {#automatic}
 
 A computed column can refresh itself on a schedule instead of waiting for
@@ -590,6 +644,35 @@ Row Functions isolate failures per row. Infrastructure recovery, framework
 deadlines and cancellation remain separate from this user-error policy.
 See [Function failure handling](/management/function#failures) for the
 retry and replay boundaries.
+
+On a supporting Enterprise server and Function image, pass
+`error_classification` to replace the registered retry settings for this
+refresh. For example, select a temporary rate-limit message and veto retries
+for an invalid provider key:
+
+```python
+from lancedb.functions import FunctionErrorClassification, FunctionErrorRule
+
+job = table.refresh_column_async(
+    "embedding",
+    error_classification=FunctionErrorClassification(
+        retryable=[FunctionErrorRule(message_contains="temporarily rate limited")],
+        non_retryable=[FunctionErrorRule(exception_type="provider.errors.InvalidKey")],
+    ),
+    error_policy="skip",
+)
+job.wait()
+```
+
+A non-retryable match wins across the exception chain. An empty
+`FunctionErrorClassification()` replaces the version's settings with the
+platform transient preset and no custom rules. Omit both options to inherit
+the version default. Supply only one of `error_classification` and
+`retry_policy` per refresh.
+
+Under `skip`, a terminal exception raised by a vectorized call records a
+failure for each row in the call. Returning an exception marker for an
+individual row keeps the other results.
 */}
 
 For a column filled by a registered Function, the Python and Rust job APIs can

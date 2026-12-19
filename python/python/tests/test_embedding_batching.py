@@ -73,6 +73,40 @@ def lengths(embeddings):
     return [None if e is None else int(e[0]) for e in embeddings]
 
 
+@pytest.mark.parametrize("provider", ["open-clip", "siglip"])
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_source_embeddings_with_retry"]
+)
+@pytest.mark.parametrize("concurrency", [1, 2])
+def test_image_embedding_concurrency_bounds_model_calls(
+    provider, method, concurrency, monkeypatch
+):
+    func = (
+        get_registry()
+        .get(provider)
+        .model_construct(batch_size=3, max_concurrency=concurrency, max_retries=0)
+    )
+    active = peak = 0
+    lock = threading.Lock()
+
+    def encode(self, image):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            time.sleep(0.02)
+            return [float(image)]
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(type(func), "generate_image_embedding", encode)
+    result = getattr(func, method)(["1", "2", None, "3", "4", "5"])
+    assert result == [[1.0], [2.0], None, [3.0], [4.0], [5.0]]
+    assert peak == concurrency
+
+
 def test_whole_input_is_one_call_without_batch_size():
     func, calls, _ = make_function()
     result = func.compute_source_embeddings_with_retry(pa.array(TEXTS))
@@ -96,6 +130,23 @@ def test_input_is_split_into_slices_in_order(to_input):
     result = func.compute_source_embeddings_with_retry(to_input(TEXTS))
     assert [len(c) for c in calls] == [3, 3, 1]
     assert lengths(result) == [1, 2, 3, 4, 5, 6, 7]
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "compute_source_embeddings",
+        "compute_source_embeddings_with_retry",
+        "compute_query_embeddings",
+        "compute_query_embeddings_with_retry",
+    ],
+)
+def test_numpy_scalar_array_is_one_embedding_input(method):
+    func, calls, _ = make_function(batch_size=3, max_retries=0)
+    compute = getattr(func, method)
+    assert lengths(compute(np.array("hello"))) == [5]
+    assert lengths(compute(np.array(None, dtype=object))) == [None]
+    assert calls == [["hello"]]
 
 
 def test_keyword_inputs_are_batched_in_order():
@@ -232,6 +283,77 @@ def test_failure_stops_queued_slices_while_an_earlier_slice_is_still_running():
     assert [c[0] for c in calls] == ["t0", "t1"]
 
 
+@pytest.mark.parametrize("failing", ["t0", "t1"])
+def test_failure_stops_retries_of_slices_that_are_already_running(failing, monkeypatch):
+    # Back off long enough for the other slice to fail in the meantime.
+    monkeypatch.setattr(utils.time, "sleep", lambda _: time.sleep(0.2))
+    attempts = []
+    retrying_started = threading.Event()
+
+    def embed(texts):
+        if texts[0] == failing:
+            assert retrying_started.wait(5)
+            raise StatusError(400)
+        attempts.append(texts[0])
+        retrying_started.set()
+        raise StatusError(503)
+
+    func, _, _ = make_function(embed, batch_size=1, max_concurrency=2, max_retries=7)
+    # The permanent error is raised, also when the retrying slice comes first.
+    with pytest.raises(StatusError) as error:
+        func.compute_source_embeddings_with_retry(pa.array(["t0", "t1"]))
+    assert error.value.status_code == 400
+    assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("provider", ["nvidia", "assetfeed", "cohere", "bedrock-text"])
+@pytest.mark.parametrize("failing", ["t0", "t1"])
+def test_provider_failure_stops_other_requests_retrying(provider, failing, monkeypatch):
+    import json
+
+    monkeypatch.setattr(utils.time, "sleep", lambda _: time.sleep(0.2))
+    started = threading.Event()
+    attempts = []
+
+    def request(text):
+        if text == failing:
+            assert started.wait(5)
+            raise StatusError(400)
+        attempts.append(text)
+        started.set()
+        raise StatusError(503)
+
+    options = dict(batch_size=1, max_concurrency=2, max_retries=7)
+    if provider == "cohere":
+        options.update(
+            name="test-cohere-deployment",
+            base_url="https://example.invalid/cohere",
+            output_dimension=256,
+            api_key="test-key",
+        )
+    func = get_registry().get(provider)(**options)
+    if provider in ("nvidia", "assetfeed"):
+        func.__dict__["_client"] = SimpleNamespace()
+        monkeypatch.setattr(
+            type(func), "_request", lambda self, batch, input_type: request(batch[0])
+        )
+    elif provider == "cohere":
+        func.__dict__["_v2_client"] = SimpleNamespace(
+            embed=lambda *, texts, **kwargs: request(texts[0])
+        )
+    else:
+        func.__dict__["client"] = SimpleNamespace(
+            invoke_model=lambda **kwargs: request(
+                json.loads(kwargs["body"])["inputText"]
+            )
+        )
+
+    # Bedrock wraps its original HTTP error in ValueError.
+    with pytest.raises((StatusError, ValueError), match="HTTP 400"):
+        func.compute_source_embeddings_with_retry(["t0", "t1"])
+    assert len(attempts) == 1
+
+
 def test_first_failure_in_input_order_is_raised():
     def embed(texts):
         raise StatusError(400 + int(texts[0][1:]))
@@ -303,6 +425,40 @@ def test_missing_embeddings_for_present_texts_are_an_error():
 
     with pytest.raises(ValueError, match="returned 1 embeddings for 2 inputs"):
         Short().compute_source_embeddings(pa.array(["a", None, "b"]))
+
+
+@pytest.mark.parametrize("count", [0, 2])
+@pytest.mark.parametrize(
+    "method",
+    [
+        "compute_source_embeddings",
+        "compute_query_embeddings",
+        "compute_query_embeddings_with_retry",
+    ],
+)
+def test_direct_text_embeddings_reject_wrong_count(count, method):
+    class IncorrectCount(TextEmbeddingFunction):
+        def ndims(self):
+            return 1
+
+        def generate_embeddings(self, texts, *args, **kwargs):
+            return [np.zeros(1) for _ in range(count)]
+
+    with pytest.raises(ValueError, match=f"returned {count} embeddings for 1 inputs"):
+        getattr(IncorrectCount(max_retries=0), method)("hello")
+
+
+def test_direct_text_embeddings_preserve_array_result():
+    class ArrayResult(TextEmbeddingFunction):
+        def ndims(self):
+            return 1
+
+        def generate_embeddings(self, texts, *args, **kwargs):
+            return np.zeros((len(texts), 1))
+
+    result = ArrayResult().compute_source_embeddings(["a", "b"])
+    assert isinstance(result, np.ndarray)
+    assert result.shape == (2, 1)
 
 
 @pytest.mark.parametrize("bad", [{"batch_size": 0}, {"max_concurrency": 0}])
@@ -451,3 +607,22 @@ def test_add_embeds_in_slices_and_keeps_rows_aligned(tmp_path):
     # The settings come back with the table.
     restored = db.open_table("docs").embedding_functions["vector"].function
     assert (restored.batch_size, restored.max_concurrency) == (100, 4)
+
+
+@pytest.mark.parametrize("provider", ["open-clip", "siglip"])
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_source_embeddings_with_retry"]
+)
+def test_image_embedding_numpy_scalar_input(provider, method, monkeypatch):
+    func = get_registry().get(provider).model_construct(batch_size=3, max_retries=0)
+    calls = []
+
+    def encode(self, image):
+        calls.append(image)
+        return [1.0, 2.0]
+
+    monkeypatch.setattr(type(func), "generate_image_embedding", encode)
+    compute = getattr(func, method)
+    assert compute(np.array(b"image")) == [[1.0, 2.0]]
+    assert compute(np.array(None, dtype=object)) == [None]
+    assert calls == [b"image"]

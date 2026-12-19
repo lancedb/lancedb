@@ -482,6 +482,7 @@ pub struct PyQueryRequest {
     pub minimum_nprobes: Option<usize>,
     pub maximum_nprobes: Option<usize>,
     pub search_effort: Option<f64>,
+    pub query_parallelism: Option<i32>,
     pub lower_bound: Option<f32>,
     pub upper_bound: Option<f32>,
     pub ef: Option<usize>,
@@ -546,6 +547,7 @@ impl From<AnyQuery> for PyQueryRequest {
                     minimum_nprobes: None,
                     maximum_nprobes: None,
                     search_effort: None,
+                    query_parallelism: None,
                     lower_bound: None,
                     upper_bound: None,
                     ef: None,
@@ -601,6 +603,7 @@ impl From<AnyQuery> for PyQueryRequest {
                     minimum_nprobes: vector_query.minimum_nprobes,
                     maximum_nprobes: vector_query.maximum_nprobes,
                     search_effort: vector_query.search_effort,
+                    query_parallelism: vector_query.query_parallelism,
                     lower_bound: vector_query.lower_bound,
                     upper_bound: vector_query.upper_bound,
                     ef: vector_query.ef,
@@ -806,6 +809,16 @@ impl Query {
 
 #[pymethods]
 impl Query {
+    fn _on_query_snapshot(&self, snapshot: &crate::table::Table) -> PyResult<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .clone()
+                .with_query_snapshot(snapshot.inner_ref()?),
+            scan_memory: self.scan_memory,
+        })
+    }
+
     pub fn r#where(&mut self, predicate: String) {
         self.inner = self.inner.clone().only_if(predicate);
     }
@@ -1169,6 +1182,16 @@ impl TakeQuery {
 
 #[pymethods]
 impl TakeQuery {
+    fn _on_query_snapshot(&self, snapshot: &crate::table::Table) -> PyResult<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .clone()
+                .with_query_snapshot(snapshot.inner_ref()?),
+            scan_memory: self.scan_memory,
+        })
+    }
+
     pub fn select(&mut self, columns: Vec<(String, String)>) {
         self.inner = self.inner.clone().select(Select::dynamic(&columns));
     }
@@ -1336,6 +1359,16 @@ impl FTSQuery {
 
 #[pymethods]
 impl FTSQuery {
+    fn _on_query_snapshot(&self, snapshot: &crate::table::Table) -> PyResult<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .clone()
+                .with_query_snapshot(snapshot.inner_ref()?),
+            ..self.clone()
+        })
+    }
+
     pub fn ordered_results(&mut self, ordered: bool) {
         self.inner = self.inner.clone().ordered_results(ordered);
     }
@@ -1665,6 +1698,16 @@ pub struct VectorQuery {
 
 #[pymethods]
 impl VectorQuery {
+    fn _on_query_snapshot(&self, snapshot: &crate::table::Table) -> PyResult<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .clone()
+                .with_query_snapshot(snapshot.inner_ref()?),
+            scan_memory: self.scan_memory,
+        })
+    }
+
     pub fn ordered_results(&mut self, ordered: bool) {
         self.inner = self.inner.clone().ordered_results(ordered);
     }
@@ -1798,6 +1841,15 @@ impl VectorQuery {
             .inner
             .clone()
             .search_effort(search_effort)
+            .infer_error()?;
+        Ok(())
+    }
+
+    pub fn query_parallelism(&mut self, parallelism: Option<i32>) -> PyResult<()> {
+        self.inner = self
+            .inner
+            .clone()
+            .query_parallelism(parallelism)
             .infer_error()?;
         Ok(())
     }
@@ -1999,6 +2051,13 @@ pub struct HybridQuery {
 
 #[pymethods]
 impl HybridQuery {
+    fn _on_query_snapshot(&self, snapshot: &crate::table::Table) -> PyResult<Self> {
+        Ok(Self {
+            inner_vec: self.inner_vec._on_query_snapshot(snapshot)?,
+            inner_fts: self.inner_fts._on_query_snapshot(snapshot)?,
+        })
+    }
+
     pub fn r#where(&mut self, predicate: String) {
         self.inner_vec.r#where(predicate.clone());
         self.inner_fts.r#where(predicate);
@@ -2134,6 +2193,10 @@ impl HybridQuery {
         self.inner_vec.search_effort(search_effort)
     }
 
+    pub fn query_parallelism(&mut self, parallelism: Option<i32>) -> PyResult<()> {
+        self.inner_vec.query_parallelism(parallelism)
+    }
+
     pub fn minimum_nprobes(&mut self, minimum_nprobes: u32) -> PyResult<()> {
         self.inner_vec.minimum_nprobes(minimum_nprobes)
     }
@@ -2225,6 +2288,7 @@ impl HybridQuery {
         req.minimum_nprobes = vec_req.minimum_nprobes;
         req.maximum_nprobes = vec_req.maximum_nprobes;
         req.search_effort = vec_req.search_effort;
+        req.query_parallelism = vec_req.query_parallelism;
         req.ef = vec_req.ef;
         req.approx_mode = vec_req.approx_mode;
         req.refine_factor = vec_req.refine_factor;

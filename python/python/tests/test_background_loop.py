@@ -91,6 +91,34 @@ def test_first_sync_call_starts_one_daemon_thread():
     _assert_subprocess_ok(result)
 
 
+def test_run_rejects_calls_from_its_background_thread():
+    result = _run_in_subprocess(
+        """
+        import asyncio
+        import inspect
+
+        from lancedb.background_loop import BackgroundEventLoop
+
+        loop = BackgroundEventLoop()
+
+        async def reenter():
+            nested = asyncio.sleep(0)
+            try:
+                loop.run(nested)
+            except RuntimeError as exc:
+                assert "from inside its own thread" in str(exc)
+                assert inspect.getcoroutinestate(nested) == inspect.CORO_CLOSED
+            else:
+                raise AssertionError("reentrant run unexpectedly succeeded")
+
+        loop.run(reenter())
+        assert loop.run(asyncio.sleep(0, result=42)) == 42
+        loop.stop()
+        """
+    )
+    _assert_subprocess_ok(result)
+
+
 def test_concurrent_first_use_initializes_one_background_thread():
     result = _run_in_subprocess(
         f"""

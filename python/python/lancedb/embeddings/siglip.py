@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-import concurrent.futures
 import io
 import os
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
@@ -11,7 +10,6 @@ import warnings
 
 import numpy as np
 import pyarrow as pa
-from tqdm import tqdm
 from pydantic import Field, PrivateAttr
 
 from ..util import attempt_import_or_raise
@@ -85,10 +83,7 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         ).to(self.device)
 
         with torch.no_grad():
-            text_features = self._model.get_text_features(**text_inputs)
-            if self.normalize:
-                text_features = text_features / text_features.norm(dim=-1, keepdim=True)
-            return text_features.cpu().detach().numpy().squeeze()
+            return self._feature_vector(self._model.get_text_features(**text_inputs))
 
     def sanitize_input(self, images: IMAGES) -> Union[List[bytes], np.ndarray]:
         if isinstance(images, (str, bytes)):
@@ -102,30 +97,24 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
     def compute_source_embeddings(
         self, images: IMAGES, *args, **kwargs
     ) -> List[Optional[np.ndarray]]:
-        images = self.sanitize_input(images)
-        embeddings = []
+        return self._embed_images_in_batches(
+            images,
+            self.generate_image_embedding,
+            batch_size=self.batch_size,
+            max_retries=0,
+            description="SigLIP Embedding",
+        )
 
-        for i in range(0, len(images), self.batch_size):
-            j = min(i + self.batch_size, len(images))
-            batch = images[i:j]
-            embeddings.extend(self._parallel_get(batch))
-        return embeddings
-
-    def _parallel_get(
-        self, images: Union[List[str], List[bytes]]
-    ) -> List[Optional[np.ndarray]]:
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            # A null row has no embedding; don't try to load it as an image.
-            futures = [
-                None
-                if image is None
-                else executor.submit(self.generate_image_embedding, image)
-                for image in images
-            ]
-            return [
-                None if f is None else f.result()
-                for f in tqdm(futures, desc="SigLIP Embedding")
-            ]
+    def compute_source_embeddings_with_retry(
+        self, images: IMAGES, *args, **kwargs
+    ) -> List[Optional[np.array]]:
+        return self._embed_images_in_batches(
+            images,
+            self.generate_image_embedding,
+            batch_size=self.batch_size,
+            max_retries=self.max_retries,
+            description="SigLIP Embedding",
+        )
 
     def generate_image_embedding(
         self, image: Union[str, bytes, "PIL.Image.Image"]
@@ -137,14 +126,20 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
     def _encode_and_normalize_image(self, image_tensor: "torch.Tensor") -> np.ndarray:
         torch = self._torch
         with torch.no_grad():
-            image_features = self._model.get_image_features(
-                image_tensor.to(self.device)
+            return self._feature_vector(
+                self._model.get_image_features(image_tensor.to(self.device))
             )
-            if self.normalize:
-                image_features = image_features / image_features.norm(
-                    dim=-1, keepdim=True
-                )
-            return image_features.cpu().detach().numpy().squeeze()
+
+    def _feature_vector(self, features) -> np.ndarray:
+        # Transformers 4 returns a tensor. Transformers 5 returns a model
+        # output or a tuple of (last_hidden_state, pooler_output, ...).
+        if isinstance(features, tuple):
+            features = features[1]
+        else:
+            features = getattr(features, "pooler_output", features)
+        if self.normalize:
+            features = features / features.norm(dim=-1, keepdim=True)
+        return features.cpu().detach().numpy().squeeze()
 
     def _to_pil(self, image: Union[str, bytes, "PIL.Image.Image"]):
         PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")

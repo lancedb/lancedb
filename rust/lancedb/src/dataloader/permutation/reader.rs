@@ -44,9 +44,9 @@ pub struct PermutationReader {
     limit: Option<u64>,
     available_rows: u64,
     split: u64,
-    // Cached map of offset to row id for the split
+    // Row IDs in split and skip/take order; the vector index is the offset.
     #[allow(clippy::type_complexity)]
-    offset_map: Arc<tokio::sync::Mutex<Option<Arc<HashMap<u64, u64>>>>>,
+    row_ids_by_offset: Arc<tokio::sync::Mutex<Option<Arc<Vec<u64>>>>>,
 }
 
 impl std::fmt::Debug for PermutationReader {
@@ -85,7 +85,7 @@ impl PermutationReader {
             limit: None,
             available_rows: 0,
             split,
-            offset_map: Arc::new(tokio::sync::Mutex::new(None)),
+            row_ids_by_offset: Arc::new(tokio::sync::Mutex::new(None)),
         };
         slf.validate().await?;
         // Calculate the number of available rows
@@ -215,7 +215,7 @@ impl PermutationReader {
         let available_rows = self.verify_limit_offset(self.limit, Some(offset)).await?;
         self.offset = Some(offset);
         self.available_rows = available_rows;
-        self.offset_map = Arc::new(tokio::sync::Mutex::new(None));
+        self.row_ids_by_offset = Arc::new(tokio::sync::Mutex::new(None));
         Ok(self)
     }
 
@@ -223,7 +223,7 @@ impl PermutationReader {
         let available_rows = self.verify_limit_offset(Some(limit), self.offset).await?;
         self.available_rows = available_rows;
         self.limit = Some(limit);
-        self.offset_map = Arc::new(tokio::sync::Mutex::new(None));
+        self.row_ids_by_offset = Arc::new(tokio::sync::Mutex::new(None));
         Ok(self)
     }
 
@@ -566,18 +566,16 @@ impl PermutationReader {
         .await
     }
 
-    /// If we are going to use `take` then we load the offset -> row id map once for the split and cache it
-    ///
-    /// This method fetches the map with find-or-create semantics.
-    async fn get_offset_map(
+    /// Load the row IDs for this reader's split and window once, in scan order.
+    async fn get_row_ids_by_offset(
         &self,
         permutation_table: &Arc<dyn BaseTable>,
-    ) -> Result<Arc<HashMap<u64, u64>>> {
-        let mut offset_map_ref = self.offset_map.lock().await;
-        if let Some(offset_map) = &*offset_map_ref {
-            return Ok(offset_map.clone());
+    ) -> Result<Arc<Vec<u64>>> {
+        let mut cached = self.row_ids_by_offset.lock().await;
+        if let Some(row_ids) = &*cached {
+            return Ok(row_ids.clone());
         }
-        let mut offset_map = HashMap::new();
+        let mut row_ids_by_offset = Vec::new();
         let mut row_ids_query = Table::from(permutation_table.clone())
             .query()
             .select(Select::Columns(vec![SRC_ROW_ID_COL.to_string()]))
@@ -588,22 +586,14 @@ impl PermutationReader {
         if let Some(limit) = self.limit {
             row_ids_query = row_ids_query.limit(limit as usize);
         }
-        let mut row_ids = row_ids_query.execute().await?;
-        let mut idx_offset = 0;
-        while let Some(batch) = row_ids.try_next().await? {
-            let row_ids = batch
-                .column(0)
-                .as_primitive::<UInt64Type>()
-                .values()
-                .to_vec();
-            for (i, row_id) in row_ids.iter().enumerate() {
-                offset_map.insert(i as u64 + idx_offset, *row_id);
-            }
-            idx_offset += batch.num_rows() as u64;
+        let mut batches = row_ids_query.execute().await?;
+        while let Some(batch) = batches.try_next().await? {
+            row_ids_by_offset
+                .extend_from_slice(batch.column(0).as_primitive::<UInt64Type>().values());
         }
-        let offset_map = Arc::new(offset_map);
-        *offset_map_ref = Some(offset_map.clone());
-        Ok(offset_map)
+        let row_ids_by_offset = Arc::new(row_ids_by_offset);
+        *cached = Some(row_ids_by_offset.clone());
+        Ok(row_ids_by_offset)
     }
 
     pub async fn take_offsets(&self, offsets: &[u64], selection: Select) -> Result<RecordBatch> {
@@ -612,10 +602,17 @@ impl PermutationReader {
         }
 
         if let Some(permutation_table) = &self.permutation_table {
-            let offset_map = self.get_offset_map(permutation_table).await?;
+            let row_ids_by_offset = self.get_row_ids_by_offset(permutation_table).await?;
             let row_ids = offsets
                 .iter()
-                .map(|o| offset_map.get(o).copied().expect_ok().map_err(Error::from))
+                .map(|&offset| {
+                    usize::try_from(offset)
+                        .ok()
+                        .and_then(|index| row_ids_by_offset.get(index))
+                        .copied()
+                        .expect_ok()
+                        .map_err(Error::from)
+                })
                 .collect::<Result<Vec<_>>>()?;
             let row_ids = RecordBatch::try_new(
                 Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
@@ -629,7 +626,7 @@ impl PermutationReader {
         } else {
             // No permutation table: offsets address the base table. Shift by the
             // skip and reject anything outside the skip/take window, which is the
-            // same index space `count_rows` and `read` use. A missing map entry
+            // same index space `count_rows` and `read` use. An absent offset
             // on the permutation-table path is an error, so an offset past this
             // window is an error too.
             let start = self.offset.unwrap_or(0);
@@ -1200,7 +1197,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_take_offsets_caches_offset_map() {
+    async fn test_take_offsets_caches_row_ids_by_offset() {
         let (base_table, row_ids_table, row_ids) = setup_permutation_tables(10).await;
 
         let reader = PermutationReader::try_from_tables(

@@ -22,6 +22,28 @@ Maximum rows per Function call; must be greater than zero.
 
 ***
 
+### errorClassification?
+
+```ts
+optional errorClassification: object;
+```
+
+Replace the Function's error classification with platform-managed rules.
+
+#### nonRetryable?
+
+```ts
+optional nonRetryable: object[];
+```
+
+#### retryable?
+
+```ts
+optional retryable: object[];
+```
+
+***
+
 ### errorPolicy?
 
 ```ts

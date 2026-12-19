@@ -13,12 +13,14 @@ from lancedb.util import add_note
 import numpy as np
 import pyarrow as pa
 from pydantic import BaseModel, Field, PrivateAttr
+from tqdm import tqdm
 
 from .utils import (
     TEXT,
     _DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES,
     _DEFAULT_IMAGE_DOWNLOAD_TIMEOUT,
     _ImageDownloadError,
+    RetryStopped,
     retry_with_exponential_backoff,
     url_retrieve,
 )
@@ -106,6 +108,9 @@ class EmbeddingFunction(BaseModel, ABC):
     max_concurrency: int = Field(default=1, ge=1)
     _ndims: int = PrivateAttr()
     _original_args: dict = PrivateAttr()
+    _registry_name: str = PrivateAttr()
+    _registry_variable_tokens: dict[str, object] = PrivateAttr(default_factory=dict)
+    _registry_generation: int = PrivateAttr(default=0)
 
     @classmethod
     def create(cls, **kwargs):
@@ -413,8 +418,10 @@ class EmbeddingFunction(BaseModel, ABC):
         A list of embeddings for each input. The embedding of each input can be None
         when the embedding is not valid.
         """
+        # Set when one slice fails for good, so the other slices stop retrying.
+        failed = threading.Event()
         compute = retry_with_exponential_backoff(
-            self.compute_source_embeddings, max_retries=self.max_retries
+            self.compute_source_embeddings, max_retries=self.max_retries, stop=failed
         )
         input_key = None
         if not args and kwargs:
@@ -459,12 +466,13 @@ class EmbeddingFunction(BaseModel, ABC):
                 )
             return embeddings
 
-        return self._run_slices(bounds, embed_slice)
+        return self._run_slices(bounds, embed_slice, failed)
 
     def _run_slices(
         self,
         bounds: List[Tuple[int, int]],
         embed_slice: Callable[[int, int], list],
+        failed: Optional[threading.Event] = None,
     ) -> list:
         """Run embedding slices with bounded concurrency and preserve input order."""
         results: list = []
@@ -473,7 +481,8 @@ class EmbeddingFunction(BaseModel, ABC):
             for start, stop in bounds:
                 results.extend(embed_slice(start, stop))
             return results
-        failed = threading.Event()
+        if failed is None:
+            failed = threading.Event()
 
         def run(start: int, stop: int) -> Optional[list]:
             if failed.is_set():
@@ -481,6 +490,10 @@ class EmbeddingFunction(BaseModel, ABC):
                 return None
             try:
                 return embed_slice(start, stop)
+            except RetryStopped:
+                # Another slice failed while this one was retrying. Skip it, so that
+                # its transient error does not hide the failure that ended the call.
+                return None
             except BaseException:
                 failed.set()
                 raise
@@ -505,6 +518,8 @@ class EmbeddingFunction(BaseModel, ABC):
         """
         if isinstance(texts, str):
             texts = [texts]
+        elif isinstance(texts, np.ndarray) and texts.ndim == 0:
+            texts = [texts.item()]
         elif isinstance(texts, pa.Array):
             texts = texts.to_pylist()
         elif isinstance(texts, pa.ChunkedArray):
@@ -605,6 +620,38 @@ class ImageEmbeddingFunction(EmbeddingFunction):
         default=_DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES, gt=0
     )
 
+    def _embed_images_in_batches(
+        self,
+        images,
+        encode: Callable,
+        *,
+        batch_size: int,
+        max_retries: int,
+        description: Optional[str] = None,
+    ) -> list:
+        images = self.sanitize_input(images)
+        if isinstance(images, np.ndarray) and images.ndim == 0:
+            images = [images.item()]
+        failed = threading.Event()
+        compute = retry_with_exponential_backoff(
+            encode, max_retries=max_retries, stop=failed
+        )
+        embeddings = []
+        for start in range(0, len(images), batch_size):
+            batch = images[start : start + batch_size]
+            with tqdm(total=len(batch), desc=description) as progress:
+
+                def embed_slice(first, _last):
+                    image = batch[first]
+                    result = None if image is None else compute(image)
+                    with progress.get_lock():
+                        progress.update(1)
+                    return [result]
+
+                bounds = [(i, i + 1) for i in range(len(batch))]
+                embeddings.extend(self._run_slices(bounds, embed_slice, failed))
+        return embeddings
+
     def _fetch_image_url(self, url: str) -> bytes:
         if not self.allow_image_downloads:
             raise _ImageDownloadError("Image URL downloads are disabled")
@@ -649,18 +696,20 @@ class TextEmbeddingFunction(EmbeddingFunction):
         # A null text has no embedding. Pass only real texts to the function so none
         # of them has to deal with null, then put None back in its place.
         present = [i for i, text in enumerate(texts) if text is not None]
-        if len(present) == len(texts):
-            return generate(texts)
+        all_present = len(present) == len(texts)
+        if not all_present and not present:
+            return [None] * len(texts)
+        generated = generate(texts if all_present else [texts[i] for i in present])
+        if len(generated) != len(present):
+            raise ValueError(
+                f"{type(self).__name__} returned {len(generated)} embeddings "
+                f"for {len(present)} inputs"
+            )
+        if all_present:
+            return generated
         embeddings = [None] * len(texts)
-        if present:
-            generated = generate([texts[i] for i in present])
-            if len(generated) != len(present):
-                raise ValueError(
-                    f"{type(self).__name__} returned {len(generated)} embeddings "
-                    f"for {len(present)} inputs"
-                )
-            for i, embedding in zip(present, generated):
-                embeddings[i] = embedding
+        for i, embedding in zip(present, generated):
+            embeddings[i] = embedding
         return embeddings
 
     @abstractmethod

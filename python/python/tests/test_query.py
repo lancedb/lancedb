@@ -7410,3 +7410,62 @@ def test_use_scalar_index_false_with_fast_search_includes_unindexed_rows():
     assert query().to_arrow().num_rows == 50
     assert query().use_scalar_index(False).to_arrow().num_rows == 150
     assert table.search().where("id >= 50").to_arrow().num_rows == 150
+    assert query().use_scalar_index(False).to_arrow().num_rows == 150
+    assert table.search().where("id >= 50").to_arrow().num_rows == 150
+
+
+def test_sync_vector_and_hybrid_queries_preserve_zero_ef_and_refine_factor():
+    from lancedb.index import HnswSq
+
+    db = lancedb.connect("memory://")
+    table = db.create_table(
+        "items",
+        pa.table(
+            {
+                "id": list(range(32)),
+                "text": [f"hello doc {i}" for i in range(32)],
+                "vector": pa.array(
+                    [[float(i), 1.0] for i in range(32)],
+                    type=pa.list_(pa.float32(), 2),
+                ),
+            }
+        ),
+    )
+
+    vec_req = table.search([1.0, 1.0]).ef(0).refine_factor(0).to_query_object()
+    assert vec_req.ef == 0
+    assert vec_req.refine_factor == 0
+    async_vec_req = table._table._sync_query_to_async(vec_req).to_query_object()
+    assert async_vec_req.ef == 0
+    assert async_vec_req.refine_factor == 0
+
+    hybrid = (
+        table.search(query_type="hybrid")
+        .vector([1.0, 1.0])
+        .text("hello")
+        .ef(0)
+        .refine_factor(0)
+    )
+    hybrid._create_query_builders()
+    child_vec_req = hybrid._vector_query.to_query_object()
+    assert child_vec_req.ef == 0
+    assert child_vec_req.refine_factor == 0
+    async_child_vec_req = table._table._sync_query_to_async(
+        child_vec_req
+    ).to_query_object()
+    assert async_child_vec_req.ef == 0
+    assert async_child_vec_req.refine_factor == 0
+
+    table.create_index("vector", config=HnswSq(num_partitions=1))
+    table.create_index("text", config=FTS())
+
+    with pytest.raises(ValueError, match="ef"):
+        table.search([1.0, 1.0]).ef(0).limit(2).to_arrow()
+    with pytest.raises(ValueError, match="ef"):
+        table.search(query_type="hybrid").vector([1.0, 1.0]).text("hello").ef(0).limit(
+            2
+        ).to_arrow()
+    with pytest.raises(ValueError, match="Refine factor"):
+        table.search(query_type="hybrid").vector([1.0, 1.0]).text(
+            "hello"
+        ).refine_factor(0).limit(2).to_arrow()

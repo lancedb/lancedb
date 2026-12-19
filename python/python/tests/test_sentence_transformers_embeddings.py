@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import gc
+import sys
+import types
+import weakref
 from typing import Any, cast
 
 import lancedb
@@ -186,3 +190,195 @@ def test_gte_encodes_single_text_as_one_input(monkeypatch, mlx, as_input):
     inputs = as_input("hello")
     assert embedder.generate_embeddings(inputs) == [[0.0, 0.0]]
     assert encode.call_args.args[0] == ["hello"]
+
+
+def test_each_model_is_loaded_once_across_columns(monkeypatch):
+    loaded = []
+
+    class CountingSentenceTransformer(FakeSentenceTransformer):
+        def __init__(self, name, **kwargs):
+            super().__init__()
+            loaded.append(name)
+
+    fake_module = types.ModuleType("sentence_transformers")
+    fake_module.SentenceTransformer = CountingSentenceTransformer
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_module)
+
+    registry = get_registry().get("sentence-transformers")
+    first = registry.create(name="org/model-a")
+    second = registry.create(name="org/model-b")
+
+    for _ in range(3):
+        first.generate_embeddings(["hello"])
+        second.generate_embeddings(["hello"])
+
+    assert sorted(loaded) == ["org/model-a", "org/model-b"]
+
+
+class TwoColumnModels:
+    """Counts model loads and builds a table with two embedding columns."""
+
+    def __init__(self, monkeypatch):
+        self.loaded = []
+        loaded = self.loaded
+
+        class CountingSentenceTransformer(FakeSentenceTransformer):
+            def __init__(self, name, **kwargs):
+                super().__init__()
+                loaded.append(name)
+
+        fake_module = types.ModuleType("sentence_transformers")
+        fake_module.SentenceTransformer = CountingSentenceTransformer
+        monkeypatch.setitem(sys.modules, "sentence_transformers", fake_module)
+
+    def _schema(self):
+        registry = get_registry().get("sentence-transformers")
+        first = registry.create(name="org/model-a")
+        second = registry.create(name="org/model-b")
+
+        class Docs(LanceModel):
+            text_a: str = first.SourceField()
+            vector_a: Vector(first.ndims()) = first.VectorField()  # type: ignore
+            text_b: str = second.SourceField()
+            vector_b: Vector(second.ndims()) = second.VectorField()  # type: ignore
+
+        return Docs
+
+    def _forget_functions(self):
+        # Only the table may keep models alive from here on.
+        gc.collect()
+        self.loaded.clear()
+
+    def create_table(self, db):
+        table = db.create_table("docs", schema=self._schema())
+        self._forget_functions()
+        return table
+
+    async def create_async_table(self, db):
+        table = await db.create_table("docs", schema=self._schema())
+        self._forget_functions()
+        return table
+
+
+@pytest.fixture
+def two_column_models(monkeypatch):
+    return TwoColumnModels(monkeypatch)
+
+
+def test_repeated_adds_reuse_the_tables_embedding_functions(two_column_models):
+    db = lancedb.connect("memory://")
+    table = two_column_models.create_table(db)
+    for _ in range(3):
+        table.add([{"text_a": "hello", "text_b": "hello"}])
+        gc.collect()
+
+    assert sorted(two_column_models.loaded) == ["org/model-a", "org/model-b"]
+    assert table.count_rows() == 3
+
+
+def test_search_reuses_the_functions_restored_by_add(two_column_models):
+    db = lancedb.connect("memory://")
+    table = two_column_models.create_table(db)
+    table.add([{"text_a": "hello", "text_b": "hello"}])
+    gc.collect()
+    table.search("hello", vector_column_name="vector_a").limit(1).to_list()
+    table.add([{"text_a": "again", "text_b": "again"}])
+
+    assert sorted(two_column_models.loaded) == ["org/model-a", "org/model-b"]
+
+
+def test_merge_insert_reuses_the_tables_embedding_functions(two_column_models):
+    db = lancedb.connect("memory://")
+    table = two_column_models.create_table(db)
+    table.add([{"text_a": "hello", "text_b": "hello"}])
+    for _ in range(2):
+        table.merge_insert(
+            "text_a"
+        ).when_matched_update_all().when_not_matched_insert_all().execute(
+            [{"text_a": "hello", "text_b": "world"}]
+        )
+        gc.collect()
+
+    assert sorted(two_column_models.loaded) == ["org/model-a", "org/model-b"]
+
+
+def test_precomputed_vectors_do_not_restore_or_load_models(two_column_models):
+    db = lancedb.connect("memory://")
+    table = two_column_models.create_table(db)
+    two_column_models.loaded.clear()
+    table.add(
+        [
+            {
+                "text_a": "hello",
+                "vector_a": [1.0, 2.0],
+                "text_b": "hello",
+                "vector_b": [1.0, 2.0],
+            }
+        ]
+    )
+    assert two_column_models.loaded == []
+    assert table._embedding_function_cache._entries == {}
+
+
+def test_variable_update_restores_the_cached_function(monkeypatch):
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_variables", {})
+    monkeypatch.setattr(registry, "_secret_variables", set())
+    monkeypatch.setattr(registry, "_variable_versions", {})
+    loaded = []
+
+    class CountingSentenceTransformer(FakeSentenceTransformer):
+        def __init__(self, name, **kwargs):
+            super().__init__()
+            loaded.append(name)
+
+    fake_module = types.ModuleType("sentence_transformers")
+    fake_module.SentenceTransformer = CountingSentenceTransformer
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_module)
+
+    registry.set_var("model_name", "org/model-a", secret=False)
+
+    def create_table():
+        func = registry.get("sentence-transformers").create(name="$var:model_name")
+
+        class Docs(LanceModel):
+            text: str = func.SourceField()
+            vector: Vector(func.ndims()) = func.VectorField()  # type: ignore
+
+        return lancedb.connect("memory://").create_table("docs", schema=Docs)
+
+    table = create_table()
+    gc.collect()
+    loaded.clear()
+
+    table.add([{"text": "hello"}])
+    table.add([{"text": "hello"}])
+    assert loaded == ["org/model-a"]
+
+    registry.set_var("model_name", "org/model-b", secret=False)
+    table.add([{"text": "hello"}])
+    table.add([{"text": "hello"}])
+    assert loaded == ["org/model-a", "org/model-b"]
+
+
+def test_embedding_functions_are_released_with_the_table(two_column_models):
+    db = lancedb.connect("memory://")
+    table = two_column_models.create_table(db)
+    table.add([{"text_a": "hello", "text_b": "hello"}])
+    cache = weakref.ref(table._embedding_function_cache)
+    assert cache() is not None
+    del table
+    gc.collect()
+    assert cache() is None
+
+
+@pytest.mark.asyncio
+async def test_async_table_reuses_the_tables_embedding_functions(two_column_models):
+    db = await lancedb.connect_async("memory://")
+    table = await two_column_models.create_async_table(db)
+    for _ in range(3):
+        await table.add([{"text_a": "hello", "text_b": "hello"}])
+        gc.collect()
+
+    assert sorted(two_column_models.loaded) == ["org/model-a", "org/model-b"]
+    assert await table.count_rows() == 3

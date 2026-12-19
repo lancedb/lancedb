@@ -26,7 +26,7 @@ use crate::blob::{
     spawn_abortable,
 };
 use crate::error::{NapiErrorExt, convert_error};
-use crate::index::Index;
+use crate::index::{Index, IndexProgressFn, JsIndexBuildProgress};
 use crate::iterator::RecordBatchIterator;
 use crate::job::JobFailureInfo;
 use crate::merge::NativeMergeInsertBuilder;
@@ -414,7 +414,10 @@ impl Table {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[napi(catch_unwind)]
+    #[napi(
+        catch_unwind,
+        ts_args_type = "index: Index | undefined | null, column: string, replace?: boolean | undefined | null, waitTimeoutS?: number | undefined | null, name?: string | undefined | null, train?: boolean | undefined | null, existOk?: boolean | undefined | null, progress?: (event: IndexBuildProgressInfo) => void"
+    )]
     pub async fn create_index(
         &self,
         index: Option<&Index>,
@@ -424,6 +427,7 @@ impl Table {
         name: Option<String>,
         train: Option<bool>,
         exist_ok: Option<bool>,
+        progress: Option<IndexProgressFn>,
     ) -> napi::Result<()> {
         let lancedb_index = if let Some(index) = index {
             index.consume()?
@@ -451,11 +455,17 @@ impl Table {
         if let Some(exist_ok) = exist_ok {
             builder = builder.exist_ok(exist_ok);
         }
+        if let Some(progress) = progress {
+            builder = builder.progress(Arc::new(JsIndexBuildProgress::new(progress)));
+        }
         builder.execute().await.default_error()
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[napi(catch_unwind)]
+    #[napi(
+        catch_unwind,
+        ts_args_type = "index: Index | undefined | null, column: string, replace?: boolean | undefined | null, waitTimeoutS?: number | undefined | null, name?: string | undefined | null, train?: boolean | undefined | null, existOk?: boolean | undefined | null, progress?: (event: IndexBuildProgressInfo) => void"
+    )]
     pub async fn create_index_async(
         &self,
         index: Option<&Index>,
@@ -465,6 +475,7 @@ impl Table {
         name: Option<String>,
         train: Option<bool>,
         exist_ok: Option<bool>,
+        progress: Option<IndexProgressFn>,
     ) -> napi::Result<crate::job::Job> {
         let lancedb_index = if let Some(index) = index {
             index.consume()?
@@ -491,6 +502,9 @@ impl Table {
         }
         if let Some(exist_ok) = exist_ok {
             builder = builder.exist_ok(exist_ok);
+        }
+        if let Some(progress) = progress {
+            builder = builder.progress(Arc::new(JsIndexBuildProgress::new(progress)));
         }
         let job = builder.execute_async().await.default_error()?;
         Ok(crate::job::Job::new(job))
@@ -902,6 +916,16 @@ impl Table {
         } else {
             crate::job::Job::new(job)
         })
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn resume_refresh(&self, job_id: String) -> napi::Result<crate::job::Job> {
+        let job = self
+            .inner_ref()?
+            .resume_refresh(job_id)
+            .await
+            .default_error()?;
+        Ok(crate::job::Job::new_typed(job))
     }
 
     #[napi(catch_unwind)]
@@ -2482,6 +2506,11 @@ pub struct RefreshColumnOptions {
     pub total_gpu_count: Option<f64>,
     /// Override retries of failed user-code calls for this refresh.
     pub retry_policy: Option<FunctionRetryPolicy>,
+    /// Replace the Function's error classification with platform-managed rules.
+    #[napi(
+        ts_type = "{ retryable?: Array<{ exceptionType?: string; messageContains?: string }>; nonRetryable?: Array<{ exceptionType?: string; messageContains?: string }> }"
+    )]
+    pub error_classification: Option<serde_json::Value>,
     /// `"fail"` stops on a row error; `"skip"` records it and continues,
     /// subject to the failure limits. The default is server-dependent.
     pub error_policy: Option<String>,
@@ -2617,6 +2646,10 @@ impl TryFrom<RefreshColumnOptions> for lancedb::table::RefreshColumnOptions {
             }
             converted
         });
+        options.error_classification = value
+            .error_classification
+            .map(node_error_classification)
+            .transpose()?;
         options.error_policy = match value.error_policy.as_deref() {
             None => None,
             Some("fail") => Some(lancedb::function::FunctionErrorPolicy::Fail),
@@ -2642,6 +2675,55 @@ impl TryFrom<RefreshColumnOptions> for lancedb::table::RefreshColumnOptions {
         options.max_executor_processes_per_worker = value.max_executor_processes_per_worker;
         Ok(options)
     }
+}
+
+fn node_error_classification(
+    value: serde_json::Value,
+) -> napi::Result<lancedb::function::FunctionErrorClassification> {
+    use lancedb::function::{FunctionErrorClassification, FunctionErrorRule};
+
+    #[derive(serde::Deserialize)]
+    #[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+    enum Classification {
+        Object {
+            #[serde(default)]
+            retryable: Vec<Rule>,
+            #[serde(default)]
+            non_retryable: Vec<Rule>,
+        },
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+    enum Rule {
+        Object {
+            exception_type: Option<String>,
+            message_contains: Option<String>,
+        },
+    }
+
+    fn convert(
+        Rule::Object {
+            exception_type,
+            message_contains,
+        }: Rule,
+    ) -> FunctionErrorRule {
+        let mut converted = FunctionErrorRule::default();
+        converted.exception_type = exception_type;
+        converted.message_contains = message_contains;
+        converted
+    }
+
+    let Classification::Object {
+        retryable,
+        non_retryable,
+    } = serde_json::from_value(value).map_err(|error| {
+        napi::Error::from_reason(format!("invalid error_classification: {error}"))
+    })?;
+    let mut classification = FunctionErrorClassification::default();
+    classification.retryable = retryable.into_iter().map(convert).collect();
+    classification.non_retryable = non_retryable.into_iter().map(convert).collect();
+    Ok(classification)
 }
 
 /// One row a Function refresh skipped, as the server recorded it.

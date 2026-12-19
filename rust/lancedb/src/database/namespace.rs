@@ -352,7 +352,21 @@ impl Database for LanceNamespaceDatabase {
     }
 
     async fn table_names(&self, request: TableNamesRequest) -> Result<Vec<String>> {
+        self.table_names_with_prefix(request, None).await
+    }
+
+    async fn table_names_with_prefix(
+        &self,
+        request: TableNamesRequest,
+        prefix: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let prefix = prefix.filter(|p| !p.is_empty());
         if request.limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        if let Some(prefix) = prefix
+            && crate::database::prefix_past_start_after(prefix, request.start_after.as_deref())
+        {
             return Ok(Vec::new());
         }
 
@@ -370,7 +384,13 @@ impl Database for LanceNamespaceDatabase {
                     ..Default::default()
                 })
                 .await?;
-            names.extend(response.tables);
+            names.extend(response.tables.into_iter().filter(|name| {
+                prefix.is_none_or(|p| name.starts_with(p))
+                    && request
+                        .start_after
+                        .as_deref()
+                        .is_none_or(|start_after| name.as_str() > start_after)
+            }));
             let Some(token) = response.page_token.filter(|token| !token.is_empty()) else {
                 break;
             };
@@ -383,9 +403,6 @@ impl Database for LanceNamespaceDatabase {
         }
 
         names.sort();
-        if let Some(ref start_after) = request.start_after {
-            names.retain(|name| name > start_after);
-        }
         if let Some(limit) = request.limit {
             names.truncate(limit as usize);
         }
@@ -899,6 +916,45 @@ mod tests {
             .unwrap()
             .is_empty()
         );
+        assert!(namespace.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_table_names_with_prefix_filters_and_short_circuits() {
+        for namespace_path in [vec![], vec!["child".into()]] {
+            let (db, namespace) = namespace_with_pages(vec![
+                listing_page(&["zeta", "prod_users", "alpha"], Some("opaque-1")),
+                listing_page(&["prod_events", "prod", "prod_metrics"], None),
+            ]);
+            let names = db
+                .table_names_with_prefix(
+                    TableNamesRequest {
+                        namespace_path: namespace_path.clone(),
+                        start_after: Some("prod".into()),
+                        limit: Some(2),
+                    },
+                    Some("prod_"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(names, vec!["prod_events", "prod_metrics"]);
+            assert_eq!(namespace.requests.lock().unwrap().len(), 2);
+        }
+
+        // start_after past prefix range skips namespace RPCs entirely.
+        let (db, namespace) = namespace_with_pages(vec![]);
+        let names = db
+            .table_names_with_prefix(
+                TableNamesRequest {
+                    namespace_path: vec!["child".into()],
+                    start_after: Some("staging_1".into()),
+                    limit: Some(10),
+                },
+                Some("prod_"),
+            )
+            .await
+            .unwrap();
+        assert!(names.is_empty());
         assert!(namespace.requests.lock().unwrap().is_empty());
     }
 

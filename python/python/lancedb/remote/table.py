@@ -56,10 +56,12 @@ from lancedb.job import Job
 from lancedb.functions import (
     FunctionProvenance,
     FunctionApplication,
+    FunctionErrorClassification,
     FunctionRetryPolicy,
     RefreshColumnResult,
 )
 from lancedb.remote.db import LOOP
+from lancedb.schema import BasePath
 from lancedb.table import (
     IndexConfigType,
     _legacy_create_index_params,
@@ -1216,6 +1218,7 @@ class RemoteTable(Table):
         gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
+        error_classification: Optional[FunctionErrorClassification] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
         max_failed_rows: Optional[int] = None,
@@ -1246,6 +1249,7 @@ class RemoteTable(Table):
                 gpu_count=gpu_count,
                 total_gpu_count=total_gpu_count,
                 retry_policy=retry_policy,
+                error_classification=error_classification,
                 error_policy=error_policy,
                 max_failed_fraction=max_failed_fraction,
                 max_failed_rows=max_failed_rows,
@@ -1279,6 +1283,7 @@ class RemoteTable(Table):
         gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
+        error_classification: Optional[FunctionErrorClassification] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
         max_failed_rows: Optional[int] = None,
@@ -1310,6 +1315,7 @@ class RemoteTable(Table):
                     gpu_count=gpu_count,
                     total_gpu_count=total_gpu_count,
                     retry_policy=retry_policy,
+                    error_classification=error_classification,
                     error_policy=error_policy,
                     max_failed_fraction=max_failed_fraction,
                     max_failed_rows=max_failed_rows,
@@ -1637,6 +1643,12 @@ class RemoteTable(Table):
 
     def fetch_blob_ranges(self, column: str, requests) -> pa.LargeBinaryArray:
         return LOOP.run(self._table.fetch_blob_ranges(column, list(requests)))
+
+    def add_bases(self, bases: Any) -> None:
+        return LOOP.run(self._table.add_bases(bases))
+
+    def list_bases(self) -> list[BasePath]:
+        return LOOP.run(self._table.list_bases())
 
     def fetch_blob_files(
         self,

@@ -985,6 +985,40 @@ def test_integer_vector_validation(vector_type, nullable):
     assert OptionalRow(payload=None).payload is None
 
 
+@pytest.mark.parametrize("vector_type", [Vector, MultiVector])
+@pytest.mark.parametrize(
+    "value_type, valid, invalid",
+    [
+        (pa.int8(), [-128, 127], [-129, 128]),
+        (pa.uint8(), [0, 255], [-1, 256]),
+        (pa.int64(), [-(2**63), 2**63 - 1], [-(2**63) - 1, 2**63]),
+        (pa.uint64(), [0, 2**64 - 1], [-1, 2**64]),
+    ],
+)
+def test_integer_vector_elements_must_fit_value_type(
+    vector_type, value_type, valid, invalid
+):
+    annotation = vector_type(2, value_type=value_type)
+
+    class Row(LanceModel):
+        payload: annotation
+
+    def shape(values):
+        return [values] if vector_type is MultiVector else values
+
+    assert Row(payload=shape(valid)).model_dump()["payload"] == shape(valid)
+    for value in invalid:
+        with pytest.raises(pydantic.ValidationError):
+            Row(payload=shape([value, valid[0]]))
+
+
+@pytest.mark.parametrize("vector_type", [Vector, MultiVector])
+@pytest.mark.parametrize("value_type", [pa.bool_(), pa.string(), "float32", None])
+def test_vector_rejects_non_numeric_value_type(vector_type, value_type):
+    with pytest.raises(TypeError, match="value_type must be an integer or floating"):
+        vector_type(2, value_type=value_type)
+
+
 def test_bare_vector_raises_clear_error():
     namespace = {
         "__name__": "test_model_without_pyarrow",

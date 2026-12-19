@@ -2479,6 +2479,28 @@ def open_clip_image_table(tmp_path, monkeypatch):
     return Frames, image_path, text_encoder, preprocess_image
 
 
+@pytest.mark.parametrize("input_kind", ["path", "pil", "str", "bytes"])
+def test_open_clip_single_source_image(open_clip_image_table, input_kind):
+    from PIL import Image
+
+    from lancedb.embeddings.open_clip import OpenClipEmbeddings
+
+    _, image_path, _, preprocess_image = open_clip_image_table
+    embedder = OpenClipEmbeddings()
+    with Image.open(image_path) as image:
+        source = {
+            "path": image_path,
+            "pil": image,
+            "str": str(image_path),
+            "bytes": image_path.read_bytes(),
+        }[input_kind]
+        actual = embedder.compute_source_embeddings(source)
+        assert len(actual) == 1
+        np.testing.assert_array_equal(actual[0], [1.0, 0.0])
+        assert image.getpixel((0, 0)) == (255, 0, 0)
+    preprocess_image.assert_called_once()
+
+
 def test_open_clip_image_path_search(tmp_path, open_clip_image_table):
     from PIL import Image
 
@@ -2722,6 +2744,24 @@ def test_imagebind_file_extension_case(fake_imagebind, value, modality):
 
     fake_imagebind.compute_query_embeddings(value)
     assert list(model.call_args.args[0]) == [modality]
+
+
+@pytest.mark.parametrize(
+    "queries, expected",
+    [
+        ("cat.jpg", [[7.0, 1.0]]),
+        (["cat", "kitten"], [[3.0, 0.0], [6.0, 0.0]]),
+        (
+            ["cat.jpg", "purr.WAV", "cat", "kitten.png"],
+            [[7.0, 1.0], [8.0, 2.0], [3.0, 0.0], [10.0, 1.0]],
+        ),
+        ([], []),
+    ],
+)
+def test_imagebind_query_embeddings(fake_imagebind, queries, expected):
+    embeddings = fake_imagebind.compute_query_embeddings(queries)
+
+    assert [embedding.tolist() for embedding in embeddings] == expected
 
 
 def test_colpali_source_embeddings_skip_null_rows(monkeypatch):

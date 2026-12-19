@@ -26,7 +26,8 @@ use crate::database::{
 };
 use crate::error::Result;
 use crate::function::{
-    FunctionRegistrationRequest, FunctionResultStability, FunctionVersion, GpuClass,
+    FunctionRegistrationOptions, FunctionRegistrationRequest, FunctionResultStability,
+    FunctionVersion, GpuClass,
 };
 use crate::graph::{PropertyGraphDefinition, PropertyGraphDescription};
 use crate::job::Job;
@@ -538,12 +539,17 @@ impl<S: HttpSend> RemoteDatabase<S> {
     ///
     /// This is the cost `table_names` already paid -- the server used to enumerate and sort the
     /// namespace on every request -- and it is why `list_tables` replaces it.
-    async fn table_names_in_namespace(&self, request: &TableNamesRequest) -> Result<Vec<String>> {
+    async fn table_names_in_namespace(
+        &self,
+        request: &TableNamesRequest,
+        prefix: Option<&str>,
+    ) -> Result<Vec<String>> {
         let namespace_id = build_namespace_identifier(&request.namespace_path)?;
         let path = format!("/v1/namespace/{}/table/list", namespace_id);
 
         let mut names = Vec::new();
         let mut page_token: Option<String> = None;
+        let mut seen_tokens = HashSet::new();
         loop {
             let mut req = self.client.get(&path);
             if let Some(ref token) = page_token {
@@ -552,22 +558,25 @@ impl<S: HttpSend> RemoteDatabase<S> {
             let (request_id, rsp) = self.client.send_with_retry(req, None, true).await?;
             let rsp = self.client.check_response(&request_id, rsp).await?;
             let response: ListTablesResponse = rsp.json().await.err_to_http(request_id)?;
-            names.extend(response.tables);
+            names.extend(response.tables.into_iter().filter(|name| {
+                prefix.is_none_or(|p| name.starts_with(p))
+                    && request
+                        .start_after
+                        .as_deref()
+                        .is_none_or(|start_after| name.as_str() > start_after)
+            }));
             // An empty token is the end of the listing, not a token to send back: a server
             // that reads an empty token as "start from the beginning" would hand back the
             // first page again.
             match response.page_token.filter(|token| !token.is_empty()) {
-                // A server that repeated a token would never finish; treat that as the end
-                // rather than looping on it.
-                Some(token) if Some(&token) != page_token.as_ref() => page_token = Some(token),
+                // A server that repeated any earlier token would never finish; treat that as
+                // the end rather than looping on it.
+                Some(token) if seen_tokens.insert(token.clone()) => page_token = Some(token),
                 _ => break,
             }
         }
 
         names.sort();
-        if let Some(ref start_after) = request.start_after {
-            names.retain(|name| name > start_after);
-        }
         if let Some(limit) = request.limit {
             names.truncate(limit as usize);
         }
@@ -895,10 +904,27 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
         namespace_path: &[String],
         result_stability: Option<FunctionResultStability>,
     ) -> Result<Job<FunctionVersion>> {
+        self.create_function_async_with_options(
+            request,
+            namespace_path,
+            FunctionRegistrationOptions {
+                result_stability,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    async fn create_function_async_with_options(
+        &self,
+        request: FunctionRegistrationRequest,
+        namespace_path: &[String],
+        options: FunctionRegistrationOptions,
+    ) -> Result<Job<FunctionVersion>> {
         validate_function_name(&request.name)?;
         validate_namespace(namespace_path)?;
         self.sql_client()?
-            .register_function(request, namespace_path, result_stability)
+            .register_function(request, namespace_path, options)
             .await
     }
 
@@ -1481,8 +1507,22 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
     }
 
     async fn table_names(&self, request: TableNamesRequest) -> Result<Vec<String>> {
+        self.table_names_with_prefix(request, None).await
+    }
+
+    async fn table_names_with_prefix(
+        &self,
+        request: TableNamesRequest,
+        prefix: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let prefix = prefix.filter(|p| !p.is_empty());
         // A zero limit is an empty listing, even on servers that reject limit=0.
         if request.limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        if let Some(prefix) = prefix
+            && crate::database::prefix_past_start_after(prefix, request.start_after.as_deref())
+        {
             return Ok(Vec::new());
         }
         if request.namespace_path.is_empty() {
@@ -1497,7 +1537,9 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
             }
             loop {
                 let mut req = self.client.get("/v1/table/");
-                if let Some(limit) = request.limit {
+                if prefix.is_none()
+                    && let Some(limit) = request.limit
+                {
                     req = req.query(&[("limit", limit as usize - tables.len())]);
                 }
                 if let Some(ref token) = page_token {
@@ -1506,11 +1548,31 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
                 let (request_id, rsp) = self.client.send_with_retry(req, None, true).await?;
                 let rsp = self.client.check_response(&request_id, rsp).await?;
                 let response: ListTablesResponse = rsp.json().await.err_to_http(request_id)?;
-                tables.extend(response.tables);
+                let mut passed_prefix = false;
+                if let Some(prefix) = prefix {
+                    for name in response.tables {
+                        if let Some(start_after) = request.start_after.as_deref()
+                            && name.as_str() <= start_after
+                        {
+                            continue;
+                        }
+                        if name.starts_with(prefix) {
+                            tables.push(name);
+                        } else if name.as_str() > prefix {
+                            passed_prefix = true;
+                            break;
+                        }
+                    }
+                } else {
+                    tables.extend(response.tables);
+                }
                 if let Some(limit) = request.limit
                     && tables.len() >= limit as usize
                 {
                     tables.truncate(limit as usize);
+                    break;
+                }
+                if passed_prefix {
                     break;
                 }
                 // Empty or repeated tokens must not restart the listing or loop forever.
@@ -1521,7 +1583,7 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
             }
             Ok(tables)
         } else {
-            self.table_names_in_namespace(&request).await
+            self.table_names_in_namespace(&request, prefix).await
         }
     }
 
@@ -2210,6 +2272,72 @@ mod tests {
         assert_eq!(names, vec!["table1", "table2"]);
     }
 
+    #[tokio::test]
+    async fn test_table_names_prefix_stops_early_and_filters_namespace() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Flat route stops paging once table names pass the prefix range.
+        let requests = Arc::new(AtomicUsize::new(0));
+        let requests_clone = requests.clone();
+        let conn = Connection::new_with_handler(move |request| {
+            let call = requests_clone.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(request.url().path(), "/v1/table/");
+            let body = match call {
+                0 => r#"{"tables": ["alpha", "beta"], "page_token": "p2"}"#,
+                1 => r#"{"tables": ["prod_a", "prod_b", "staging_a"], "page_token": "p3"}"#,
+                other => {
+                    panic!("unexpected page request #{other}: should stop after passing prefix")
+                }
+            };
+            http::Response::builder().status(200).body(body).unwrap()
+        });
+        let names = conn
+            .table_names()
+            .prefix("prod_")
+            .limit(10)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(names, vec!["prod_a", "prod_b"]);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+
+        // 2. start_after past prefix range makes zero HTTP calls.
+        let zero_requests = Arc::new(AtomicUsize::new(0));
+        let zero_clone = zero_requests.clone();
+        let conn = Connection::new_with_handler(move |_request| -> http::Response<&'static str> {
+            zero_clone.fetch_add(1, Ordering::SeqCst);
+            panic!("should not issue HTTP request when start_after is past prefix");
+        });
+        let names = conn
+            .table_names()
+            .prefix("prod_")
+            .start_after("staging_a")
+            .execute()
+            .await
+            .unwrap();
+        assert!(names.is_empty());
+        assert_eq!(zero_requests.load(Ordering::SeqCst), 0);
+
+        // 3. Namespace route filters and respects start_after + limit.
+        let conn = Connection::new_with_handler(|request| {
+            assert_eq!(request.url().path(), "/v1/namespace/ns1/table/list");
+            http::Response::builder()
+                .status(200)
+                .body(r#"{"tables": ["zeta", "prod_c", "prod_a", "prod_b", "alpha"]}"#)
+                .unwrap()
+        });
+        let names = conn
+            .table_names()
+            .namespace(vec!["ns1".into()])
+            .prefix("prod_")
+            .start_after("prod_a")
+            .limit(1)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(names, vec!["prod_b"]);
+    }
+
     #[rstest::rstest]
     #[case(None, None)]
     #[case(Some("t009"), None)]
@@ -2388,6 +2516,40 @@ mod tests {
         // The guard bounds the walk instead of letting it run forever. The repeat is the
         // server breaking the token contract and is not papered over here.
         assert_eq!(names, vec!["a", "a"]);
+    }
+
+    #[rstest::rstest]
+    #[case(vec![])]
+    #[case(vec!["ns".to_string()])]
+    #[tokio::test]
+    async fn test_table_names_stops_on_a_multi_step_token_cycle(#[case] namespace: Vec<String>) {
+        // A server cycling tok-a -> tok-b -> tok-a must terminate instead of looping forever.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_handler = calls.clone();
+        let conn = Connection::new_with_handler(move |request| {
+            let step = calls_for_handler.fetch_add(1, Ordering::SeqCst);
+            let token = request
+                .url()
+                .query_pairs()
+                .find(|(k, _)| k == "page_token")
+                .map(|(_, v)| v.into_owned());
+            let body = match (step, token.as_deref()) {
+                (0, None) => r#"{"tables": ["a"], "page_token": "tok-a"}"#,
+                (1, Some("tok-a")) => r#"{"tables": ["b"], "page_token": "tok-b"}"#,
+                (2, Some("tok-b")) => r#"{"tables": ["c"], "page_token": "tok-a"}"#,
+                other => panic!("unexpected pagination step: {other:?}"),
+            };
+            http::Response::builder().status(200).body(body).unwrap()
+        });
+
+        let names = conn
+            .table_names()
+            .namespace(namespace)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(names, vec!["a", "b", "c"]);
     }
 
     #[rstest::rstest]

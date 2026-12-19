@@ -3,6 +3,7 @@
 
 import math
 import os
+import threading
 from functools import cached_property
 from typing import List, Literal, Optional
 
@@ -97,9 +98,12 @@ class AssetFeedEmbeddings(TextEmbeddingFunction):
         texts = list(self.sanitize_input(texts))
         if any(text is not None and not isinstance(text, str) for text in texts):
             raise ValueError("AssetFeed embeddings support text strings only")
+        failed = threading.Event()
         request = self._request
         if max_retries > 0:
-            request = retry_with_exponential_backoff(request, max_retries=max_retries)
+            request = retry_with_exponential_backoff(
+                request, max_retries=max_retries, stop=failed
+            )
         embeddings = [None] * len(texts)
         valid = [index for index, text in enumerate(texts) if text]
         if not valid:
@@ -137,7 +141,7 @@ class AssetFeedEmbeddings(TextEmbeddingFunction):
         if self.max_concurrency > 1 and len(bounds) > 1:
             # Initialize the cached client once before starting worker threads.
             _ = self._client
-        for row, vector in zip(valid, self._run_slices(bounds, embed_slice)):
+        for row, vector in zip(valid, self._run_slices(bounds, embed_slice, failed)):
             embeddings[row] = vector
         return embeddings
 
