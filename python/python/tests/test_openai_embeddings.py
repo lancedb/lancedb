@@ -167,3 +167,18 @@ def test_openai_direct_numpy_scalar_input(mock_openai_client, value):
         assert mock_openai_client.embeddings.create.call_args.kwargs["input"] == [value]
     else:
         mock_openai_client.embeddings.create.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "update, expected",
+    [
+        ({"dim": 256}, 256),
+        ({"name": "text-embedding-3-large"}, 3072),
+    ],
+)
+def test_openai_copied_dimensions(update, expected):
+    original = get_registry().get("openai").create(name="text-embedding-3-small")
+    assert original.ndims() == 1536
+    copied = original.model_copy(update=update)
+    assert copied.ndims() == expected
+    assert original.ndims() == 1536
