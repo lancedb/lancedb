@@ -5,6 +5,7 @@
 import os
 import io
 import base64
+from contextlib import closing, nullcontext
 from functools import cached_property
 from urllib.parse import urlparse
 from pathlib import Path
@@ -115,8 +116,14 @@ class JinaEmbeddings(ImageEmbeddingFunction):
 
     @staticmethod
     def _encode_pil_image(pil_image: Any) -> Dict[str, str]:
-        with io.BytesIO() as buffered:
-            pil_image.save(buffered, format="PNG")
+        # PNG has no CMYK mode. Keep caller-owned images in their original mode.
+        source = (
+            closing(pil_image.convert("RGB"))
+            if pil_image.mode == "CMYK"
+            else nullcontext(pil_image)
+        )
+        with source as image, io.BytesIO() as buffered:
+            image.save(buffered, format="PNG")
             image_bytes = buffered.getvalue()
         return {"image": base64.b64encode(image_bytes).decode("utf-8")}
 
