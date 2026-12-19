@@ -185,6 +185,7 @@ In Python, you can also pass a DuckDB relation (`duckdb.DuckDBPyRelation`); it i
     </CodeBlock>
 </CodeGroup>
 
+In TypeScript, writing a multi-batch Arrow table merges differing column dictionaries into one dictionary before encoding the IPC file. If a column's merged distinct values exceed its dictionary index type's capacity, use a wider index type such as `Int32`. If compacting a `Utf8` or `Binary` dictionary exceeds the 32-bit byte offset limit (`2,147,483,647` bytes), use `LargeUtf8` or `LargeBinary`.
 
 ### From a columnar dict of arrays {#from-a-columnar-dict}
 <Badge color="green">Python Only</Badge>
