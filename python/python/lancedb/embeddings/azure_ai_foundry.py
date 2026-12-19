@@ -42,7 +42,7 @@ class AzureAIFoundryEmbeddings(TextEmbeddingFunction):
     ----------
     name : str, optional
         Model name deployed on a multi-model Azure AI Foundry endpoint (for
-        example ``"Cohere-embed-v3-english"`` or ``"text-embedding-3-small"``).
+        example ``"text-embedding-3-small"`` or ``"embed-v-4-0"``).
         Omit for single-model serverless endpoints that bind one model per URL.
     endpoint : str, optional
         Azure AI Foundry inference endpoint URL, such as
@@ -83,8 +83,8 @@ class AzureAIFoundryEmbeddings(TextEmbeddingFunction):
     >>> from lancedb.embeddings import get_registry
     >>> from lancedb.pydantic import LanceModel, Vector
     >>> func = get_registry().get("azure-ai-foundry").create(
-    ...     name="Cohere-embed-v3-english",
-    ...     dim=1024,
+    ...     name="text-embedding-3-small",
+    ...     dim=1536,
     ... )
     >>> class Document(LanceModel):
     ...     text: str = func.SourceField()
@@ -282,6 +282,9 @@ class AzureAIFoundryEmbeddings(TextEmbeddingFunction):
             "endpoint": endpoint,
             "credential": credentials.AzureKeyCredential(api_key),
             "retry_total": 0,
+            # Disable HTTP redirects so an approved endpoint cannot forward
+            # embedding inputs and the api-key header to an unapproved host.
+            "permit_redirects": False,
         }
         if self.api_version is not None:
             client_kwargs["api_version"] = self.api_version

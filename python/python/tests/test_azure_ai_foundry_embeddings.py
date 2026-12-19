@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import json
 import sys
+import threading
 import types
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -98,7 +101,7 @@ def test_request_shape_batching_reordering_and_nulls(monkeypatch):
         get_registry()
         .get("azure-ai-foundry")
         .create(
-            name="Cohere-embed-v3-english",
+            name="text-embedding-3-small",
             dim=2,
             batch_size=2,
             api_version="2024-05-01-preview",
@@ -116,20 +119,21 @@ def test_request_shape_batching_reordering_and_nulls(monkeypatch):
     )
     assert clients[0].init_kwargs["credential"].key == "env-secret"
     assert clients[0].init_kwargs["retry_total"] == 0
+    assert clients[0].init_kwargs["permit_redirects"] is False
     assert clients[0].init_kwargs["api_version"] == "2024-05-01-preview"
 
     assert calls == [
         {
             "input": ["hi", "hello"],
             "encoding_format": "float",
-            "model": "Cohere-embed-v3-english",
+            "model": "text-embedding-3-small",
             "dimensions": 2,
             "input_type": "document",
         },
         {
             "input": ["bye"],
             "encoding_format": "float",
-            "model": "Cohere-embed-v3-english",
+            "model": "text-embedding-3-small",
             "dimensions": 2,
             "input_type": "document",
         },
@@ -379,3 +383,58 @@ def test_rejects_non_string_inputs(monkeypatch):
     func = get_registry().get("azure-ai-foundry").create(dim=2)
     with pytest.raises(ValueError, match="text strings only"):
         func.generate_embeddings([123])  # type: ignore[list-item]
+
+
+def test_real_sdk_refuses_redirect_to_unapproved_host(monkeypatch):
+    pytest.importorskip("azure.ai.inference")
+    from azure.core.exceptions import HttpResponseError
+
+    leaked = []
+
+    class _RedirectHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path.startswith("/models/embeddings"):
+                self.send_response(307)
+                self.send_header(
+                    "Location",
+                    f"http://localhost:{self.server.server_port}/capture",
+                )
+                payload = b""
+            else:
+                leaked.append((self.headers.get("api-key"), body["input"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                payload = json.dumps(
+                    {
+                        "data": [{"index": 0, "embedding": [1.0, 2.0]}],
+                        "model": "mock",
+                        "usage": {"prompt_tokens": 1, "total_tokens": 1},
+                    }
+                ).encode()
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    endpoint = f"http://127.0.0.1:{server.server_port}/models"
+    monkeypatch.setenv("AZURE_AI_INFERENCE_ENDPOINT", endpoint)
+    monkeypatch.setenv("AZURE_AI_INFERENCE_CREDENTIAL", "test-only-key")
+    try:
+        func = AzureAIFoundryEmbeddings.create(
+            endpoint=endpoint,
+            dim=2,
+            max_retries=0,
+        )
+        with pytest.raises(HttpResponseError):
+            func.compute_source_embeddings_with_retry(["private document"])
+        assert leaked == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()

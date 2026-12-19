@@ -8,7 +8,15 @@ The Python SDK registers `azure-ai-foundry` for client-side text embedding with
 [Azure AI Foundry](https://learn.microsoft.com/en-us/python/api/overview/azure/ai-inference-readme#text-embeddings-example)
 serverless model endpoints using `azure.ai.inference.EmbeddingsClient`. Documents default to
 `source_input_type="document"` and searches default to `query_input_type="query"`. Null and
-empty text values get a null vector without calling the API.
+empty text values return `None` without calling the API (see
+[Null and empty text](#null-and-empty-text)).
+
+<Note>
+Microsoft lists the `azure-ai-inference` SDK as retired in its
+[migration guide](https://learn.microsoft.com/en-us/azure/foundry/how-to/model-inference-to-openai-migration).
+For new Azure AI Foundry deployments using OpenAI-compatible or native Cohere v2 endpoints,
+you can also use LanceDB's `openai` or `cohere` embedding providers directly.
+</Note>
 
 Install the optional Azure AI Inference client and set your endpoint and credential:
 
@@ -27,8 +35,8 @@ from lancedb.embeddings import get_registry
 from lancedb.pydantic import LanceModel, Vector
 
 func = get_registry().get("azure-ai-foundry").create(
-    name="Cohere-embed-v3-english",
-    dim=1024,
+    name="text-embedding-3-small",
+    dim=1536,
 )
 
 class Document(LanceModel):
@@ -42,6 +50,30 @@ results = table.search("serverless embeddings").limit(3).to_list()
 ```
 </CodeGroup>
 
+## Null and empty text
+
+Null and empty text values return `None` without calling the API, and `table.add()` rejects a
+batch with a null vector under its default write policy. To keep those rows, make the text and
+vector columns nullable and pass `on_bad_vectors="null"`:
+
+<CodeGroup>
+```python Python icon="python"
+from typing import Optional
+
+class NullableDocument(LanceModel):
+    text: Optional[str] = func.SourceField()
+    vector: Optional[Vector(func.ndims())] = func.VectorField()
+
+table = db.create_table("documents_nullable", schema=NullableDocument)
+table.add(
+    [{"text": "Azure AI Foundry serverless embeddings in LanceDB."}, {"text": None}, {"text": ""}],
+    on_bad_vectors="null",
+)
+```
+</CodeGroup>
+
+Pass `on_bad_vectors="drop"` instead to skip those rows.
+
 ## Custom endpoints and table metadata trust
 
 You can pass an explicit `endpoint` and a registry variable for `api_key` instead of relying on
@@ -54,18 +86,19 @@ from lancedb.embeddings import get_registry
 registry = get_registry()
 registry.set_var("azure-foundry-key", "your-api-key")
 func = registry.get("azure-ai-foundry").create(
-    name="Cohere-embed-v3-english",
+    name="text-embedding-3-small",
     endpoint="https://<resource>.services.ai.azure.com/models",
     api_key="$var:azure-foundry-key",
-    dim=1024,
+    dim=1536,
 )
 ```
 </CodeGroup>
 
 `AZURE_AI_INFERENCE_CREDENTIAL` is never sent to an explicit `endpoint` that does not match
-`AZURE_AI_INFERENCE_ENDPOINT`. When reopening a table with a saved `endpoint` in a new process,
-set the variable again and approve the endpoint with `registry.allow_endpoint(endpoint)` before
-computing embeddings.
+`AZURE_AI_INFERENCE_ENDPOINT`, and HTTP redirects are disabled (`permit_redirects=False`) so
+an approved endpoint cannot forward inputs or credentials to another host. When reopening a
+table with a saved `endpoint` in a new process, set the variable again and approve the endpoint
+with `registry.allow_endpoint(endpoint)` before computing embeddings.
 
 ## Configuration
 
