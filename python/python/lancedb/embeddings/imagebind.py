@@ -7,7 +7,6 @@ from functools import cached_property
 from typing import List, Optional, Union
 
 import numpy as np
-import pyarrow as pa
 from pydantic import ConfigDict
 
 from ..util import attempt_import_or_raise
@@ -160,13 +159,9 @@ class ImageBindEmbeddings(EmbeddingFunction):
         """
         Sanitize the input to the embedding function.
         """
-        if isinstance(input, (str, bytes)):
-            input = [input]
-        elif isinstance(input, pa.Array):
-            input = input.to_pylist()
-        elif isinstance(input, pa.ChunkedArray):
-            input = input.combine_chunks().to_pylist()
-        return input
+        if isinstance(input, bytes):
+            return [input]
+        return super().sanitize_input(input)
 
     def get_embedding_model(self):
         """
