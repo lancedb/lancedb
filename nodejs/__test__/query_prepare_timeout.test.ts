@@ -182,6 +182,7 @@ describe("query preparation timeout enforcement", () => {
   ) {
     let totalComputeCalls = 0;
     let activeComputeCalls = 0;
+    let computeFinished = createDeferred<void>();
     let currentGate = createDeferred<void>();
     const initialGate = currentGate;
     pendingReleases.push(() => initialGate.resolve());
@@ -205,6 +206,7 @@ describe("query preparation timeout enforcement", () => {
           return [1, 0];
         } finally {
           activeComputeCalls -= 1;
+          computeFinished.resolve();
         }
       }
     }
@@ -233,8 +235,10 @@ describe("query preparation timeout enforcement", () => {
       table,
       getTotalComputeCalls: () => totalComputeCalls,
       getActiveComputeCalls: () => activeComputeCalls,
+      waitForCompute: () => computeFinished.promise,
       resetComputeCalls: () => {
         totalComputeCalls = 0;
+        computeFinished = createDeferred<void>();
       },
       pauseCompute: () => {
         const gate = createDeferred<void>();
@@ -471,11 +475,17 @@ describe("query preparation timeout enforcement", () => {
       getTotalComputeCalls,
       getActiveComputeCalls,
       resetComputeCalls,
+      waitForCompute,
       releaseCompute,
     } = await createSlowComputeTable("add_query_vector");
     const registry = getRegistry();
     const origParseFunctions = registry.parseFunctions.bind(registry);
 
+    // Native snapshot and schema reads can take longer than the query budget.
+    // Advance the deadline only once preparation reaches the stage under test.
+    jest.useFakeTimers({
+      doNotFake: ["nextTick", "setImmediate", "queueMicrotask"],
+    });
     try {
       const terminals: Array<{
         label: string;
@@ -490,22 +500,28 @@ describe("query preparation timeout enforcement", () => {
       //    once parseFunctions() eventually resolves.
       for (const term of terminals) {
         resetComputeCalls();
-        let releaseParse!: () => void;
+        const parseReady = createDeferred<void>();
+        const parseGate = createDeferred<void>();
+        pendingReleases.push(() => parseGate.resolve());
         registry.parseFunctions = async (metadata) => {
-          await new Promise<void>((resolve) => {
-            releaseParse = resolve;
-            pendingReleases.push(resolve);
-          });
-          return origParseFunctions(metadata);
+          const parsed = await origParseFunctions(metadata);
+          parseReady.resolve();
+          await parseGate.promise;
+          return parsed;
         };
         const vecPromise = Promise.resolve([0, 1]);
         const query = (
           table.search("hello", "vector") as VectorQuery
         ).addQueryVector(vecPromise);
-        await expect(term.run(query, 30)).rejects.toThrow(LanceTimeoutError);
+        const timeout = expect(term.run(query, 30)).rejects.toThrow(
+          LanceTimeoutError,
+        );
+        await parseReady.promise;
+        await jest.advanceTimersByTimeAsync(30);
+        await timeout;
         expect(getTotalComputeCalls()).toBe(0);
-        releaseParse();
-        await sleep(30);
+        parseGate.resolve();
+        await jest.advanceTimersByTimeAsync(0);
         expect(getTotalComputeCalls()).toBe(0);
       }
 
@@ -519,9 +535,12 @@ describe("query preparation timeout enforcement", () => {
         const query = (
           table.search("hello", "vector") as VectorQuery
         ).addQueryVector(slowVec.promise);
-        const startedAt = Date.now();
-        await expect(term.run(query, 30)).rejects.toThrow(LanceTimeoutError);
-        expect(Date.now() - startedAt).toBeLessThan(1500);
+        const timeout = expect(term.run(query, 30)).rejects.toThrow(
+          LanceTimeoutError,
+        );
+        await waitForCompute();
+        await jest.advanceTimersByTimeAsync(30);
+        await timeout;
         expect(getTotalComputeCalls()).toBe(1);
         expect(getActiveComputeCalls()).toBe(0);
         slowVec.resolve([0, 1]);
@@ -539,13 +558,16 @@ describe("query preparation timeout enforcement", () => {
         embeddingCalled = true;
         return { column: "vector", vector: [1, 0] };
       }).addQueryVector(Promise.resolve([0, 1]));
-      await expect(embQuery.toResult({ timeoutMs: 25 })).rejects.toThrow(
-        LanceTimeoutError,
-      );
+      const timeout = expect(
+        embQuery.toResult({ timeoutMs: 25 }),
+      ).rejects.toThrow(LanceTimeoutError);
+      await jest.advanceTimersByTimeAsync(25);
+      await timeout;
       snapshotGate.resolve();
-      await sleep(30);
+      await jest.advanceTimersByTimeAsync(0);
       expect(embeddingCalled).toBe(false);
     } finally {
+      jest.useRealTimers();
       registry.parseFunctions = origParseFunctions;
     }
   });
