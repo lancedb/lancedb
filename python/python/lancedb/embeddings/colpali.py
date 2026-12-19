@@ -110,9 +110,13 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             dtype = "float32"  # Avoid NaNs on MPS
 
         load_model = self._load_model
+        # Mutable pooling callables and BitsAndBytesConfig cannot always
+        # serve as lru_cache keys.
+        try:
+            hash(self.pooling_func)
+        except TypeError:
+            load_model = self._load_model.__wrapped__
         if self.quantization_config is not None:
-            # BitsAndBytesConfig is mutable and unhashable. Load it without
-            # using it as an lru_cache key; keep caching unquantized models.
             load_model = self._load_model.__wrapped__
 
         (

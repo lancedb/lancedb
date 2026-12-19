@@ -184,3 +184,22 @@ def test_colpali_prepare_single_pil_image():
     with Image.new("RGB", (2, 2)) as image:
         assert provider._prepare_images(image) == [image]
         assert image.getpixel((0, 0)) == (0, 0, 0)
+
+
+def test_colpali_accepts_unhashable_pooling_callable(model_loading):
+    @dataclass
+    class Pool:
+        def __call__(self, tokens):
+            return tokens
+
+    pool = Pool()
+    provider = colpali.ColPaliEmbeddings(
+        model_name="vidore/colpali-v1.3",
+        device="cpu",
+        pooling_strategy="lambda",
+        pooling_func=pool,
+    )
+    from colpali_engine.compression.token_pooling import LambdaTokenPooler
+
+    LambdaTokenPooler.assert_called_once_with(pool_func=pool)
+    assert provider._token_pooler is LambdaTokenPooler.return_value
