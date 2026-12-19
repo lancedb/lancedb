@@ -599,20 +599,46 @@ class EmbeddingFunction(BaseModel, ABC):
         if trusted_update:
             sensitive = set(self.sensitive_keys())
             changed = {}
+            removed = set()
             for k, v in update.items():
                 if k not in type(self).model_fields or k in sensitive:
                     continue
-                v = _strip_hardcoded_credentials(k, v)
-                if v is not _STRIPPED:
-                    changed[k] = v
-            if changed:
+                sanitized = _strip_hardcoded_credentials(k, v)
+                if sanitized is _STRIPPED:
+                    removed.add(k)
+                else:
+                    changed[k] = sanitized
+            if changed or removed:
+                from pydantic import AliasChoices
+
                 args = copy.deepcopy(self._original_args)
-                for k, v in changed.items():
-                    info = type(self).model_fields[k]
+
+                def _resolve_meta_key(field_name: str) -> tuple[str, tuple[str, ...]]:
+                    info = type(self).model_fields[field_name]
                     alias = info.validation_alias
-                    meta_key = alias if isinstance(alias, str) else info.alias or k
-                    if meta_key != k:
-                        args.pop(k, None)
+                    if isinstance(alias, AliasChoices):
+                        str_choices = tuple(
+                            c for c in alias.choices if isinstance(c, str)
+                        )
+                        existing = next((c for c in str_choices if c in args), None)
+                        chosen = existing or (
+                            str_choices[0] if str_choices else info.alias or field_name
+                        )
+                        return chosen, (field_name, *str_choices)
+                    chosen = (
+                        alias if isinstance(alias, str) else info.alias or field_name
+                    )
+                    return chosen, (field_name, chosen)
+
+                for k in removed:
+                    _, keys_to_drop = _resolve_meta_key(k)
+                    for drop_key in keys_to_drop:
+                        args.pop(drop_key, None)
+                for k, v in changed.items():
+                    meta_key, all_keys = _resolve_meta_key(k)
+                    for old_key in all_keys:
+                        if old_key != meta_key:
+                            args.pop(old_key, None)
                     args[meta_key] = copy.deepcopy(v)
                 copied._original_args = args
 
