@@ -89,7 +89,6 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
         torch = attempt_import_or_raise("torch")
         text = self.sanitize_input(text)
         text = self._tokenizer(text)
-        text.to(self.device)
         with torch.no_grad():
             text_features = self._model.encode_text(text.to(self.device))
             if self.normalize:

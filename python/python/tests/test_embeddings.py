@@ -2393,6 +2393,31 @@ def test_ollama_embeddings_pickle():
     assert "_ollama_client" not in restored.__dict__
 
 
+def test_open_clip_transfers_text_tokens_once(monkeypatch):
+    from lancedb.embeddings import open_clip
+
+    monkeypatch.setattr(
+        open_clip,
+        "attempt_import_or_raise",
+        lambda _: SimpleNamespace(no_grad=nullcontext),
+    )
+    provider = open_clip.OpenClipEmbeddings.model_construct(
+        device="cuda", normalize=False
+    )
+    tokens = MagicMock()
+    provider._tokenizer = MagicMock(return_value=tokens)
+    provider._model = MagicMock()
+    provider._model.encode_text.return_value.cpu.return_value.numpy.return_value = (
+        np.array([[1.0, 2.0]])
+    )
+
+    np.testing.assert_array_equal(
+        provider.compute_query_embeddings("hello"), [[1.0, 2.0]]
+    )
+    tokens.to.assert_called_once_with("cuda")
+    provider._model.encode_text.assert_called_once_with(tokens.to.return_value)
+
+
 def test_open_clip_opens_percent_encoded_file_uri(tmp_path):
     """OpenCLIP should decode local file URIs before opening them."""
     Image = pytest.importorskip("PIL.Image")
