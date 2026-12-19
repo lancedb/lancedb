@@ -625,3 +625,11 @@ def test_jina_rejects_invalid_vector_values(vector, method):
     func = jina_with_response([{"index": 0, "embedding": vector}])
     with pytest.raises(ValueError, match="invalid embedding at index 0"):
         getattr(func, method)("hello")
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_jina_ragged_response(reverse):
+    data = [{"index": 0, "embedding": [1.0]}, {"index": 1, "embedding": [2.0, 3.0]}]
+    func = jina_with_response(data[::-1] if reverse else data)
+    with pytest.raises(ValueError, match="Jina.*inconsistent.*dimensions"):
+        func.compute_source_embeddings(["first", None, "last"])

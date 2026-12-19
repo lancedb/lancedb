@@ -284,6 +284,7 @@ class JinaEmbeddings(ImageEmbeddingFunction):
             raise RuntimeError("Jina API returned a malformed embeddings response")
 
         embeddings = {}
+        width = None
         for item in resp["data"]:
             if not isinstance(item, dict):
                 raise ValueError(
@@ -308,6 +309,13 @@ class JinaEmbeddings(ImageEmbeddingFunction):
                 )
             ):
                 raise ValueError(f"Jina returned an invalid embedding at index {index}")
+            if width is None:
+                width = len(vector)
+            elif len(vector) != width:
+                raise ValueError(
+                    f"Jina returned inconsistent dimensions at index {index}: "
+                    f"expected {width}, got {len(vector)}"
+                )
             embeddings[index] = vector
         if len(embeddings) != len(input):
             raise ValueError(
