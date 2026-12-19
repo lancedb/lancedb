@@ -3350,7 +3350,7 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
             )?,
         ) as Arc<dyn ExecutionPlan>;
 
-        let insert = Arc::new(
+        let insert_exec = Arc::new(
             RemoteWriteExec::new_multipart(
                 self.name.clone(),
                 self.identifier.clone(),
@@ -3368,6 +3368,7 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
                 self.client.read_consistency_interval,
             ),
         );
+        let insert = insert_exec.clone() as Arc<dyn ExecutionPlan>;
 
         let task_ctx = Arc::new(datafusion_execution::TaskContext::default());
         let tracker = output.tracker.clone();
@@ -3398,6 +3399,12 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
             result.map_err(|e| Error::Runtime {
                 message: format!("Insert task panicked: {}", e),
             })??;
+        }
+
+        if output.overwrite && !insert_exec.any_part_uploaded() {
+            insert_exec
+                .send_empty_overwrite_part(output.plan.schema())
+                .await?;
         }
 
         Ok(())
@@ -7385,6 +7392,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_add_preprocessing() {
+        #[allow(deprecated)]
         use crate::table::NaNVectorBehavior;
         use arrow_array::{FixedSizeListArray, Float32Array, Int64Array};
 
@@ -7490,6 +7498,7 @@ mod tests {
                 path => panic!("Unexpected path: {path}"),
             });
 
+        #[allow(deprecated)]
         table
             .add(cast_data)
             .on_nan_vectors(NaNVectorBehavior::Keep)
@@ -7506,6 +7515,74 @@ mod tests {
         assert_eq!(batch.schema().field(0).data_type(), &DataType::Int64);
         let ids: &Int64Array = batch.column(0).as_any().downcast_ref().unwrap();
         assert_eq!(ids.value(0), 42);
+    }
+
+    #[tokio::test]
+    async fn test_remote_multipart_overwrite_preserves_overwrite_when_all_rows_dropped() {
+        use crate::table::{AddDataMode, BadVectorValueHandling};
+        use arrow_array::{FixedSizeListArray, Float32Array};
+
+        let table_schema = Schema::new(vec![Field::new(
+            "vector",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+            true,
+        )]);
+        let describe_body = describe_response(&table_schema);
+        let paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = paths.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            let path = request.url().path().to_string();
+            let query = request.url().query().map(str::to_string);
+            let full = match query {
+                Some(q) => format!("{path}?{q}"),
+                None => path.clone(),
+            };
+            seen.lock().unwrap().push(full);
+            match path.as_str() {
+                "/v1/table/my_table/describe/" => http::Response::builder()
+                    .status(200)
+                    .body(describe_body.clone())
+                    .unwrap(),
+                "/v1/table/my_table/multipart_write/create" => http::Response::builder()
+                    .status(200)
+                    .body(r#"{"upload_id":"u-1"}"#.to_string())
+                    .unwrap(),
+                _ => http::Response::builder()
+                    .status(200)
+                    .body(r#"{"version":2}"#.to_string())
+                    .unwrap(),
+            }
+        });
+
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let nan_batch = RecordBatch::try_new(
+            Arc::new(table_schema),
+            vec![Arc::new(
+                FixedSizeListArray::try_new(
+                    item,
+                    2,
+                    Arc::new(Float32Array::from(vec![f32::NAN, 1.0])),
+                    None,
+                )
+                .unwrap(),
+            )],
+        )
+        .unwrap();
+
+        table
+            .add(nan_batch)
+            .mode(AddDataMode::Overwrite)
+            .write_parallelism(2)
+            .on_bad_vector_values(BadVectorValueHandling::Drop)
+            .execute()
+            .await
+            .unwrap();
+
+        let recorded = paths.lock().unwrap();
+        assert!(
+            recorded.iter().any(|p| p.contains("mode=overwrite")),
+            "expected multipart overwrite to transmit mode=overwrite, got: {recorded:?}"
+        );
     }
 
     #[rstest]

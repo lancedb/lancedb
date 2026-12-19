@@ -795,13 +795,37 @@ pub fn scannable_with_embeddings(
         }
 
         if !embeddings.is_empty() {
-            // Use the table's schema so embedding column types (including nested
-            // nullability) match what's stored, avoiding mismatches with the
-            // embedding function's declared dest_type.
+            // Preserve the input's physical column definitions so downstream
+            // preprocessing (e.g. bad vector dimension handling and casting)
+            // observes the original schemas, while using the table's schema
+            // definition for the computed embedding columns.
+            let input_schema = inner.schema();
+            let embedding_dests: std::collections::HashSet<String> = embeddings
+                .iter()
+                .map(|(ed, _)| {
+                    ed.dest_column
+                        .clone()
+                        .unwrap_or_else(|| format!("{}_embedding", ed.source_column))
+                })
+                .collect();
+            let mut fields = Vec::with_capacity(table_definition.schema.fields().len());
+            for field in table_definition.schema.fields() {
+                if !embedding_dests.contains(field.name())
+                    && let Ok(in_field) = input_schema.field_with_name(field.name())
+                {
+                    fields.push(in_field.clone());
+                } else {
+                    fields.push(field.as_ref().clone());
+                }
+            }
+            let output_schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+                fields,
+                table_definition.schema.metadata().clone(),
+            ));
             return Ok(Box::new(WithEmbeddingsScannable::with_schema(
                 inner,
                 embeddings,
-                table_definition.schema.clone(),
+                output_schema,
             )?));
         }
     }
