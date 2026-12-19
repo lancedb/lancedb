@@ -17,9 +17,10 @@ import urllib.request
 import weakref
 import logging
 from functools import wraps
-from typing import Callable, List, Union
+from typing import Callable, List, Optional, Union
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from ..dependencies import pandas as pd
 from ..util import attempt_import_or_raise
@@ -611,6 +612,41 @@ def api_key_not_found_help(provider):
     raise MissingApiKeyError(
         f"Please set the {provider.upper()}_API_KEY environment variable."
     )
+
+
+def _is_arrow_binary_type(arrow_type: pa.DataType) -> bool:
+    return (
+        pa.types.is_binary(arrow_type)
+        or pa.types.is_large_binary(arrow_type)
+        or pa.types.is_fixed_size_binary(arrow_type)
+    )
+
+
+def _arrow_binary_valid_indices(
+    inputs: Union[pa.Array, pa.ChunkedArray], *, skip_empty: bool = False
+) -> Optional[List[int]]:
+    if skip_empty and not pa.types.is_fixed_size_binary(inputs.type):
+        # fill_null(..., False) avoids pc.all ignoring nulls and returning True.
+        non_empty = pc.fill_null(pc.greater(pc.binary_length(inputs), 0), False)
+        if bool(pc.all(non_empty).as_py()):
+            return None
+        return np.flatnonzero(non_empty.to_numpy(zero_copy_only=False)).tolist()
+    if skip_empty and inputs.type.byte_width == 0:
+        return []
+    if inputs.null_count == 0:
+        return None
+    return np.flatnonzero(pc.is_valid(inputs).to_numpy(zero_copy_only=False)).tolist()
+
+
+def _take_arrow_binary_slice(
+    inputs: Union[pa.Array, pa.ChunkedArray],
+    present: Optional[List[int]],
+    start: int,
+    stop: int,
+) -> List[bytes]:
+    if present is None:
+        return inputs.slice(start, stop - start).to_pylist()
+    return [inputs[present[i]].as_py() for i in range(start, stop)]
 
 
 def is_flash_attn_2_available():

@@ -3084,3 +3084,30 @@ def test_embeddings_in_half_float_column(tmp_db, dtype, multivector):
     value_type = vectors.type.value_type
     assert (value_type.value_type if multivector else value_type) == pa.float16()
     assert vectors.to_pylist() == [expected, None]
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "compute_source_embeddings",
+        "compute_source_embeddings_with_retry",
+        "compute_query_embeddings",
+        "compute_query_embeddings_with_retry",
+    ],
+)
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("cat", [3.0, 0.0]),
+        ("cat.png", [7.0, 1.0]),
+        ("purr.wav", [8.0, 2.0]),
+        (None, None),
+    ],
+)
+def test_imagebind_numpy_scalar_input(fake_imagebind, method, value, expected):
+    result = getattr(fake_imagebind, method)(np.array(value, dtype=object))
+    assert len(result) == 1
+    if expected is None:
+        assert result == [None]
+    else:
+        assert result[0].tolist() == expected

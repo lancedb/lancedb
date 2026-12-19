@@ -4,6 +4,7 @@ import base64
 from contextlib import closing
 from io import BytesIO
 import os
+import threading
 from pathlib import Path
 from typing import ClassVar, TYPE_CHECKING, List, Union, Any, Generator, Optional, cast
 from urllib.parse import urlparse
@@ -14,7 +15,15 @@ import pyarrow as pa
 from ..util import attempt_import_or_raise
 from .base import EmbeddingFunction
 from .registry import register
-from .utils import api_key_not_found_help, IMAGES, TEXT
+from .utils import (
+    IMAGES,
+    TEXT,
+    _arrow_binary_valid_indices,
+    _is_arrow_binary_type,
+    _take_arrow_binary_slice,
+    api_key_not_found_help,
+    retry_with_exponential_backoff,
+)
 
 if TYPE_CHECKING:
     import PIL.Image
@@ -121,9 +130,9 @@ def transform_input(input_data: Union[str, bytes, Path, "PIL.Image.Image"]):
     return {"content": [content]}
 
 
-def sanitize_multimodal_input(inputs: Union[TEXT, IMAGES]) -> List[Any]:
+def _normalize_multimodal_inputs(inputs: Union[TEXT, IMAGES]) -> List[Any]:
     """
-    Sanitize the input to the embedding function.
+    Normalize and validate multimodal input types without reading files.
     """
     PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
     if isinstance(inputs, (str, bytes, Path, PIL_Image.Image)):
@@ -146,57 +155,86 @@ def sanitize_multimodal_input(inputs: Union[TEXT, IMAGES]) -> List[Any]:
     if not all(isinstance(x, (str, bytes, Path, PIL_Image.Image)) for x in inputs):
         raise ValueError("Each input should be either str, bytes, Path or Image.")
 
-    return [transform_input(i) for i in inputs]
+    return inputs
 
 
-def _estimate_multimodal_tokens(multimodal_input: dict) -> int:
+def sanitize_multimodal_input(inputs: Union[TEXT, IMAGES]) -> List[Any]:
     """
-    Upper estimate of the tokens one input of a multimodal request costs.
+    Sanitize the input to the embedding function.
+    """
+    return [transform_input(i) for i in _normalize_multimodal_inputs(inputs)]
+
+
+def _estimate_raw_multimodal_tokens(input_data: Any) -> int:
+    """
+    Upper estimate of the tokens one raw multimodal input costs without encoding.
     """
     PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
-    tokens = 0
-    for segment in multimodal_input["content"]:
-        if segment["type"] == "text":
+    if isinstance(input_data, str):
+        if is_valid_url(input_data):
+            if is_video_url(input_data):
+                tokens = MULTIMODAL_INPUT_TOKEN_LIMIT
+            else:
+                # The size is unknown without downloading the image
+                tokens = MAX_IMAGE_PIXELS // PIXELS_PER_TOKEN
+        else:
             # Counting characters errs on the high side
-            tokens += len(segment["text"])
-        elif segment["type"] == "image_base64":
-            data = base64.b64decode(segment["image_base64"].split(",", 1)[1])
-            with (
-                BytesIO(data) as stream,
-                PIL_Image.open(stream) as image,
-                closing(image),
-            ):
+            tokens = len(input_data)
+    elif isinstance(input_data, PIL_Image.Image):
+        pixels = min(
+            max(input_data.width * input_data.height, MIN_IMAGE_PIXELS),
+            MAX_IMAGE_PIXELS,
+        )
+        tokens = pixels // PIXELS_PER_TOKEN
+    elif isinstance(input_data, (bytes, pa.Scalar)):
+        raw = (
+            input_data.as_buffer() if isinstance(input_data, pa.Scalar) else input_data
+        )
+        # BytesIO avoids BufferReader seek errors when Pillow probes short buffers.
+        with BytesIO(raw) as stream, PIL_Image.open(stream) as image, closing(image):
+            pixels = image.width * image.height
+        pixels = min(max(pixels, MIN_IMAGE_PIXELS), MAX_IMAGE_PIXELS)
+        tokens = pixels // PIXELS_PER_TOKEN
+    elif isinstance(input_data, Path):
+        if is_video_path(input_data):
+            # Videos: assume the most one input can cost without reading bytes.
+            tokens = MULTIMODAL_INPUT_TOKEN_LIMIT
+        else:
+            with PIL_Image.open(input_data) as image, closing(image):
                 pixels = image.width * image.height
             pixels = min(max(pixels, MIN_IMAGE_PIXELS), MAX_IMAGE_PIXELS)
-            tokens += pixels // PIXELS_PER_TOKEN
-        elif segment["type"] == "image_url":
-            # The size is unknown without downloading the image
-            tokens += MAX_IMAGE_PIXELS // PIXELS_PER_TOKEN
-        else:
-            # Videos: assume the most one input can cost
-            tokens += MULTIMODAL_INPUT_TOKEN_LIMIT
+            tokens = pixels // PIXELS_PER_TOKEN
+    else:
+        raise ValueError("Each input should be either str, bytes, Path or Image.")
     # Longer inputs are truncated by the API
     return min(tokens, MULTIMODAL_INPUT_TOKEN_LIMIT)
 
 
-def _build_multimodal_batches(inputs: List[dict]) -> Generator[List[dict], None, None]:
+def _build_multimodal_batch_bounds(
+    inputs: Any, max_batch_size: Optional[int] = None, *, count: Optional[int] = None
+) -> list[tuple[int, int]]:
     """
-    Split inputs, in order, into batches within the limits of one request.
+    Plan slice bounds, in order, for raw multimodal inputs within request limits.
     """
-    batch: List[dict] = []
+    total = len(inputs) if count is None else count
+    limit = BATCH_SIZE if max_batch_size is None else min(max_batch_size, BATCH_SIZE)
+    if limit <= 1:
+        return [(i, i + 1) for i in range(total)]
+    bounds: list[tuple[int, int]] = []
+    start = 0
     batch_tokens = 0
-    for multimodal_input in inputs:
-        tokens = _estimate_multimodal_tokens(multimodal_input)
-        if batch and (
-            len(batch) >= BATCH_SIZE or batch_tokens + tokens > MULTIMODAL_TOKEN_LIMIT
+    for idx, item in enumerate(inputs):
+        tokens = _estimate_raw_multimodal_tokens(item)
+        if idx > start and (
+            idx - start >= limit or batch_tokens + tokens > MULTIMODAL_TOKEN_LIMIT
         ):
-            yield batch
-            batch = []
+            bounds.append((start, idx))
+            start = idx
             batch_tokens = 0
-        batch.append(multimodal_input)
         batch_tokens += tokens
-    if batch:
-        yield batch
+    if start < total:
+        bounds.append((start, total))
+    return bounds
 
 
 def sanitize_text_input(inputs: TEXT) -> List[str]:
@@ -395,22 +433,74 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         -------
             List[np.array]: the list of embeddings, with None for each null input
         """
-        if isinstance(inputs, pa.ChunkedArray):
-            inputs = inputs.combine_chunks()
-        if isinstance(inputs, pa.Array):
+        return self._compute_source_embeddings_with_nulls(
+            inputs, *args, max_retries=0, **kwargs
+        )
+
+    def compute_source_embeddings_with_retry(
+        self, inputs: Union[TEXT, IMAGES], *args, **kwargs
+    ) -> List[Union[np.array, None]]:
+        return self._compute_source_embeddings_with_nulls(
+            inputs, *args, max_retries=self.max_retries, **kwargs
+        )
+
+    def _compute_source_embeddings_with_nulls(
+        self,
+        inputs: Union[TEXT, IMAGES],
+        *args,
+        max_retries: int = 0,
+        **kwargs,
+    ) -> List[Union[np.array, None]]:
+        if isinstance(inputs, (pa.Array, pa.ChunkedArray)):
+            if len(inputs) == 0:
+                return []
+            if inputs.null_count == len(inputs):
+                return [None] * len(inputs)
+            if self._is_multimodal_model(self.name) and _is_arrow_binary_type(
+                inputs.type
+            ):
+                client = VoyageAIEmbeddingFunction._get_client()
+                present = _arrow_binary_valid_indices(inputs)
+                count = len(inputs) if present is None else len(present)
+                get_item = (
+                    (lambda i: inputs[i])
+                    if present is None
+                    else (lambda i: inputs[present[i]])
+                )
+                computed = self._embed_multimodal_slices(
+                    client,
+                    count,
+                    get_item,
+                    lambda s, e: _take_arrow_binary_slice(inputs, present, s, e),
+                    max_retries=max_retries,
+                    **kwargs,
+                )
+                if present is None:
+                    return computed
+                if len(computed) != len(present):
+                    raise ValueError(
+                        f"{type(self).__name__} returned {len(computed)} embeddings "
+                        f"for {len(present)} inputs"
+                    )
+                embeddings: List[Union[np.array, None]] = [None] * len(inputs)
+                for i, embedding in zip(present, computed):
+                    embeddings[i] = embedding
+                return embeddings
             inputs = inputs.to_pylist()
         if isinstance(inputs, (list, np.ndarray)) and len(inputs) == 0:
             return []
         if not isinstance(inputs, (list, np.ndarray)) or all(
             value is not None for value in inputs
         ):
-            return self._compute_source_embeddings(inputs, *args, **kwargs)
+            return self._compute_source_embeddings(
+                inputs, *args, max_retries=max_retries, **kwargs
+            )
 
         present = [i for i, value in enumerate(inputs) if value is not None]
         embeddings: List[Union[np.array, None]] = [None] * len(inputs)
         if present:
             computed = self._compute_source_embeddings(
-                [inputs[i] for i in present], *args, **kwargs
+                [inputs[i] for i in present], *args, max_retries=max_retries, **kwargs
             )
             if len(computed) != len(present):
                 raise ValueError(
@@ -421,40 +511,71 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
                 embeddings[i] = embedding
         return embeddings
 
+    def _embed_multimodal_slices(
+        self, client, count: int, get_item, get_slice, *, max_retries: int = 0, **kwargs
+    ) -> list:
+        multimodal_kwargs = self._get_multimodal_kwargs(**kwargs)
+        max_batch_size = min(self.batch_size or BATCH_SIZE, BATCH_SIZE)
+        bounds = _build_multimodal_batch_bounds(
+            (get_item(i) for i in range(count)),
+            max_batch_size=max_batch_size,
+            count=count,
+        )
+        if not bounds:
+            return []
+        failed = threading.Event()
+        request = client.multimodal_embed
+        if max_retries > 0:
+            request = retry_with_exponential_backoff(
+                request, max_retries=max_retries, stop=failed
+            )
+
+        def embed_slice(start: int, stop: int) -> list:
+            batch = [transform_input(item) for item in get_slice(start, stop)]
+            result = request(
+                inputs=batch,
+                model=self.name,
+                input_type="document",
+                **multimodal_kwargs,
+            )
+            self._check_batch_size(batch, result.embeddings)
+            return list(result.embeddings)
+
+        return self._run_slices(bounds, embed_slice, failed)
+
     def _compute_source_embeddings(
-        self, inputs: Union[TEXT, IMAGES], *args, **kwargs
+        self,
+        inputs: Union[TEXT, IMAGES],
+        *args,
+        max_retries: int = 0,
+        **kwargs,
     ) -> List[np.array]:
         client = VoyageAIEmbeddingFunction._get_client()
 
-        # For multimodal models, check if inputs contain images
+        # For multimodal models, check if inputs contain media or URLs
         if self._is_multimodal_model(self.name):
-            sanitized = sanitize_multimodal_input(inputs)
-            has_images = any(
-                inp["content"][0].get("type") != "text" for inp in sanitized
+            raw_inputs = _normalize_multimodal_inputs(inputs)
+            has_media = any(
+                not isinstance(item, str) or is_valid_url(item) for item in raw_inputs
             )
-            if has_images:
-                # Images can't be tokenized like text, so batch them on an
-                # estimate of their token cost
-                kwargs = self._get_multimodal_kwargs(**kwargs)
-                embeddings = []
-                for batch in _build_multimodal_batches(sanitized):
-                    result = client.multimodal_embed(
-                        inputs=batch,
-                        model=self.name,
-                        input_type="document",
-                        **kwargs,
-                    )
-                    self._check_batch_size(batch, result.embeddings)
-                    embeddings.extend(result.embeddings)
-                return embeddings
-            # Extract texts for batching
-            inputs = [inp["content"][0]["text"] for inp in sanitized]
+            if has_media:
+                # Media can't be tokenized like text, so plan bounds without
+                # reading or encoding files upfront and transform per slice.
+                return self._embed_multimodal_slices(
+                    client,
+                    len(raw_inputs),
+                    raw_inputs.__getitem__,
+                    lambda s, e: raw_inputs[s:e],
+                    max_retries=max_retries,
+                    **kwargs,
+                )
+            inputs = raw_inputs
         else:
             inputs = sanitize_text_input(inputs)
 
         # Use batching for all text inputs
         return self._embed_with_batching(
-            client, inputs, input_type="document", **kwargs
+            client, inputs, input_type="document", max_retries=max_retries, **kwargs
         )
 
     def _build_batches(
@@ -478,6 +599,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             return
 
         max_tokens_per_batch = VOYAGE_TOTAL_TOKEN_LIMITS.get(self.name, 120_000)
+        max_batch_size = min(self.batch_size or BATCH_SIZE, BATCH_SIZE)
         current_batch: List[str] = []
         current_batch_tokens = 0
 
@@ -490,7 +612,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
 
             # Check if adding this text would exceed limits
             if current_batch and (
-                len(current_batch) >= BATCH_SIZE
+                len(current_batch) >= max_batch_size
                 or (current_batch_tokens + n_tokens > max_tokens_per_batch)
             ):
                 # Yield the current batch and start a new one
@@ -506,7 +628,13 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             yield current_batch
 
     def _get_embed_function(
-        self, client, input_type: str = "document", **kwargs
+        self,
+        client,
+        input_type: str = "document",
+        *,
+        max_retries: int = 0,
+        stop: Optional[threading.Event] = None,
+        **kwargs,
     ) -> callable:
         """
         Get the appropriate embedding function based on model type.
@@ -517,6 +645,10 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             The VoyageAI client instance.
         input_type : str
             Either "query" or "document"
+        max_retries : int
+            Maximum retries per API request.
+        stop : threading.Event, optional
+            Shared event that stops retrying once another batch fails.
         **kwargs
             Additional arguments to pass to the embedding API
 
@@ -526,10 +658,15 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         """
         if self._is_multimodal_model(self.name):
             multimodal_kwargs = self._get_multimodal_kwargs(**kwargs)
+            request = client.multimodal_embed
+            if max_retries > 0:
+                request = retry_with_exponential_backoff(
+                    request, max_retries=max_retries, stop=stop
+                )
 
             def embed_batch(batch: List[str]) -> List[np.array]:
                 batch_inputs = sanitize_multimodal_input(batch)
-                result = client.multimodal_embed(
+                result = request(
                     inputs=batch_inputs,
                     model=self.name,
                     input_type=input_type,
@@ -540,11 +677,16 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             return embed_batch
 
         elif self._is_contextual_model(self.name):
+            request = client.contextualized_embed
+            if max_retries > 0:
+                request = retry_with_exponential_backoff(
+                    request, max_retries=max_retries, stop=stop
+                )
 
             def embed_batch(batch: List[str]) -> List[np.array]:
                 # Texts in one inner list are embedded as chunks of the same document.
                 # Rows can come from any document, so each gets its own list.
-                result = client.contextualized_embed(
+                result = request(
                     inputs=[[text] for text in batch],
                     model=self.name,
                     input_type=input_type,
@@ -555,9 +697,14 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             return embed_batch
 
         else:
+            request = client.embed
+            if max_retries > 0:
+                request = retry_with_exponential_backoff(
+                    request, max_retries=max_retries, stop=stop
+                )
 
             def embed_batch(batch: List[str]) -> List[np.array]:
-                result = client.embed(
+                result = request(
                     texts=batch, model=self.name, input_type=input_type, **kwargs
                 )
                 return result.embeddings
@@ -581,7 +728,13 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             )
 
     def _embed_with_batching(
-        self, client, texts: List[str], input_type: str = "document", **kwargs
+        self,
+        client,
+        texts: List[str],
+        input_type: str = "document",
+        *,
+        max_retries: int = 0,
+        **kwargs,
     ) -> List[np.array]:
         """
         Embed texts with automatic batching based on token limits.
@@ -594,6 +747,8 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             List of texts to embed.
         input_type : str
             Either "query" or "document"
+        max_retries : int
+            Maximum retries per API request.
         **kwargs
             Additional arguments to pass to the embedding API
 
@@ -604,17 +759,28 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         if not texts:
             return []
 
-        # Get the appropriate embedding function for this model type
-        embed_fn = self._get_embed_function(client, input_type=input_type, **kwargs)
+        batches = list(self._build_batches(client, texts))
+        if not batches:
+            return []
 
-        # Process each batch
-        all_embeddings = []
-        for batch in self._build_batches(client, texts):
+        failed = threading.Event()
+        # Get the appropriate embedding function for this model type
+        embed_fn = self._get_embed_function(
+            client,
+            input_type=input_type,
+            max_retries=max_retries,
+            stop=failed,
+            **kwargs,
+        )
+
+        def embed_slice(start: int, stop: int) -> list:
+            batch = batches[start]
             batch_embeddings = embed_fn(batch)
             self._check_batch_size(batch, batch_embeddings)
-            all_embeddings.extend(batch_embeddings)
+            return list(batch_embeddings)
 
-        return all_embeddings
+        bounds = [(i, i + 1) for i in range(len(batches))]
+        return self._run_slices(bounds, embed_slice, failed)
 
     @staticmethod
     def _get_client():
