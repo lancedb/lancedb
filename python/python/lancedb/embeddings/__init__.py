@@ -19,6 +19,7 @@ from .ollama import OllamaEmbeddings
 from .open_clip import OpenClipEmbeddings
 from .openai import OpenAIEmbeddings
 from .assetfeed import AssetFeedEmbeddings
+from .azure_ai_foundry import AzureAIFoundryEmbeddings
 from .nvidia import NvidiaEmbeddings
 from .registry import EmbeddingFunctionRegistry, get_registry, register
 from .sentence_transformers import SentenceTransformerEmbeddings
@@ -47,6 +48,7 @@ __all__ = [
     "SentenceTransformerEmbeddings",
     "OpenAIEmbeddings",
     "AssetFeedEmbeddings",
+    "AzureAIFoundryEmbeddings",
     "NvidiaEmbeddings",
     "OpenClipEmbeddings",
     "BedRockText",
