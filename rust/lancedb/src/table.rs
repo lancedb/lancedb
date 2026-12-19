@@ -855,7 +855,7 @@ impl Table {
 
     /// Get the table's Arrow schema metadata map.
     pub async fn schema_metadata(&self) -> Result<HashMap<String, String>> {
-        Ok(self.schema().await?.metadata().clone())
+        self.inner.schema_metadata().await
     }
 
     /// Update the table's custom metadata map and return the updated map.
@@ -877,15 +877,17 @@ impl Table {
     ///     .await?;
     /// assert_eq!(meta.get("owner").map(String::as_str), Some("ml"));
     ///
-    /// // Update table configuration (replaces all keys when `.replace()` is set)
-    /// let cfg = table
-    ///     .update_config(
-    ///         MetadataUpdate::new()
-    ///             .set("lance.auto_cleanup.interval", "7d")
-    ///             .replace(),
-    ///     )
+    /// // Replace the custom metadata map without changing table configuration.
+    /// let meta = table
+    ///     .update_metadata(MetadataUpdate::new().set("owner", "ml").replace())
     ///     .await?;
-    /// let _ = cfg;
+    /// assert_eq!(meta.len(), 1);
+    ///
+    /// // Set the cleanup interval in commits.
+    /// let cfg = table
+    ///     .update_config(MetadataUpdate::new().set("lance.auto_cleanup.interval", "20"))
+    ///     .await?;
+    /// assert_eq!(cfg.get("lance.auto_cleanup.interval").map(String::as_str), Some("20"));
     ///
     /// // Update Arrow schema metadata independently of table metadata and config
     /// let schema_meta = table
@@ -905,6 +907,9 @@ impl Table {
     }
 
     /// Update the table's Arrow schema metadata map and return the updated map.
+    ///
+    /// Reserved LanceDB schema metadata keys cannot be edited or removed.
+    /// [`MetadataUpdate::replace`] replaces custom entries and preserves reserved keys.
     pub async fn update_schema_metadata(
         &self,
         update: MetadataUpdate,

@@ -53,7 +53,7 @@ use crate::utils::{PatchReadParam, PatchStoreParam, PatchWriteParam, public_fts_
 use super::add_data::{AddDataBuilder, AddDataMode, AddResult};
 use super::base::BaseTable;
 use super::dataset::DatasetConsistencyWrapper;
-use super::definition::TableDefinition;
+use super::definition::{COLUMN_DEFINITIONS_META_KEY, TableDefinition};
 use super::delete::DeleteResult;
 use super::delta::{DeltaRef, TableDelta};
 use super::merge::{MergeInsertBuilder, MergeResult};
@@ -2201,11 +2201,27 @@ impl BaseTable for NativeTable {
 
     async fn update_schema_metadata(
         &self,
-        update: MetadataUpdate,
+        mut update: MetadataUpdate,
     ) -> Result<HashMap<String, String>> {
         self.dataset.ensure_mutable()?;
         self.ensure_not_a_view("update schema metadata on").await?;
         let mut dataset = (*self.dataset.get().await?).clone();
+        for key in [
+            computed_columns::FUNCTION_BINDINGS_META_KEY,
+            COLUMN_DEFINITIONS_META_KEY,
+            crate::materialized_view::DEFINITION_META_KEY,
+        ] {
+            if update.metadata.contains_key(key) {
+                return Err(Error::InvalidInput {
+                    message: format!("cannot edit reserved schema metadata key '{key}'"),
+                });
+            }
+            if update.replace
+                && let Some(value) = dataset.schema().metadata.get(key)
+            {
+                update.metadata.insert(key.to_owned(), Some(value.clone()));
+            }
+        }
         let builder = dataset.update_schema_metadata(update.metadata);
         let updated = if update.replace {
             builder.replace().await?

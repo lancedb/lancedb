@@ -326,11 +326,7 @@ impl FreshnessHeaders {
         freshness: &Mutex<FreshnessState>,
         headers: &reqwest::header::HeaderMap,
     ) {
-        if let Some(version) = headers
-            .get(&VERSION_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-        {
+        if let Some(version) = committed_response_version(headers) {
             self.observe_version(freshness, version);
         }
     }
@@ -349,6 +345,10 @@ impl FreshnessHeaders {
     fn is_current(self, freshness: &Mutex<FreshnessState>) -> bool {
         freshness.lock().unwrap().generation == self.generation
     }
+}
+
+fn committed_response_version(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers.get(&VERSION_HEADER)?.to_str().ok()?.parse().ok()
 }
 
 fn track_read_version(freshness: &Mutex<FreshnessState>, version: u64) {
@@ -1598,6 +1598,9 @@ impl<S: HttpSend> RemoteTable<S> {
             .send_with_freshness(request, true, freshness_request)
             .await?;
         let response = self.check_table_response(&request_id, response).await?;
+        if let Some(version) = committed_response_version(response.headers()) {
+            self.track_write_version(freshness_request, version);
+        }
         let body = response.text().await.err_to_http(request_id.clone())?;
         let result = if body.trim().is_empty() {
             HashMap::new()
@@ -6125,7 +6128,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         &self,
         update: MetadataUpdate,
     ) -> Result<HashMap<String, String>> {
-        self.post_metadata_update("schema/metadata/update", update, true)
+        self.post_metadata_update("schema_metadata/update", update, true)
             .await
     }
 
@@ -22144,7 +22147,7 @@ mod tests {
                     .unwrap(),
                 "/v1/table/my_table/config/get" => http::Response::builder()
                     .status(200)
-                    .body(r#"{"lance.auto_cleanup.interval":"7d"}"#)
+                    .body(r#"{"lance.auto_cleanup.interval":"20"}"#)
                     .unwrap(),
                 "/v1/table/my_table/metadata/update" => {
                     assert_eq!(params.get("replace").map(String::as_str), Some("false"));
@@ -22165,7 +22168,7 @@ mod tests {
                         .body(r#"{"k2":"v2"}"#)
                         .unwrap()
                 }
-                "/v1/table/my_table/schema/metadata/update" => {
+                "/v1/table/my_table/schema_metadata/update" => {
                     assert_eq!(params.get("replace").map(String::as_str), Some("false"));
                     let body = request_body_json(&request);
                     assert_eq!(body["sk"], json!("sv"));
@@ -22181,7 +22184,7 @@ mod tests {
         assert_eq!(table.metadata().await.unwrap()["owner"], "ml");
         assert_eq!(
             table.config().await.unwrap()["lance.auto_cleanup.interval"],
-            "7d"
+            "20"
         );
         let updated = table
             .update_metadata(MetadataUpdate::new().set("k1", "v1").remove("old"))
@@ -22198,6 +22201,43 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sm["sk"], "sv");
+    }
+
+    #[tokio::test]
+    async fn test_table_metadata_updates_fence_following_reads() {
+        let table = Table::new_with_handler("my_table", |request| {
+            let response = http::Response::builder().status(200);
+            match request.url().path() {
+                "/v1/table/my_table/metadata/update" => response
+                    .header("x-lancedb-version", "7")
+                    .body(r#"{"owner":"ml"}"#)
+                    .unwrap(),
+                "/v1/table/my_table/metadata/get" => {
+                    assert_eq!(request.headers().get("x-lancedb-min-version").unwrap(), "7");
+                    response.body(r#"{"owner":"ml"}"#).unwrap()
+                }
+                "/v1/table/my_table/config/update" => response
+                    .header("x-lancedb-version", "8")
+                    .body(r#"{"custom":"value"}"#)
+                    .unwrap(),
+                "/v1/table/my_table/config/get" => {
+                    assert_eq!(request.headers().get("x-lancedb-min-version").unwrap(), "8");
+                    response.body(r#"{"custom":"value"}"#).unwrap()
+                }
+                path => panic!("Unexpected request path: {path}"),
+            }
+        });
+
+        table
+            .update_metadata(MetadataUpdate::new().set("owner", "ml"))
+            .await
+            .unwrap();
+        assert_eq!(table.metadata().await.unwrap()["owner"], "ml");
+        table
+            .update_config(MetadataUpdate::new().set("custom", "value"))
+            .await
+            .unwrap();
+        assert_eq!(table.config().await.unwrap()["custom"], "value");
     }
 
     #[tokio::test]

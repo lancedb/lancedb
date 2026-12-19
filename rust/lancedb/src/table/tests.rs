@@ -2137,6 +2137,8 @@ async fn test_table_metadata_config_and_schema_metadata() {
         .await
         .unwrap();
     assert_eq!(updated_schema, table.schema_metadata().await.unwrap());
+    let base: &dyn BaseTable = table.base_table().as_ref();
+    assert_eq!(base.schema_metadata().await.unwrap(), updated_schema);
     let updated_schema = table
         .update_schema_metadata(MetadataUpdate::new().remove("k1"))
         .await
@@ -2160,6 +2162,34 @@ async fn test_table_metadata_config_and_schema_metadata() {
         .await
         .unwrap();
     assert_eq!(updated_cfg, base_config);
+}
+
+#[tokio::test]
+async fn test_table_metadata_update_preserves_function_bindings() {
+    let table = computed_columns::test_support::bound_table().await;
+    let key = computed_columns::FUNCTION_BINDINGS_META_KEY;
+    let initial = table.schema_metadata().await.unwrap();
+
+    table
+        .update_schema_metadata(MetadataUpdate::new().set("old", "value"))
+        .await
+        .unwrap();
+    for update in [
+        MetadataUpdate::new().remove(key),
+        MetadataUpdate::new().set(key, "invalid").replace(),
+    ] {
+        let error = table.update_schema_metadata(update).await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+    }
+
+    let updated = table
+        .update_schema_metadata(MetadataUpdate::new().set("current", "value").replace())
+        .await
+        .unwrap();
+    assert_eq!(updated[key], initial[key]);
+    assert_eq!(updated["current"], "value");
+    assert!(!updated.contains_key("old"));
+    assert_eq!(table.schema_metadata().await.unwrap(), updated);
 }
 
 #[tokio::test]

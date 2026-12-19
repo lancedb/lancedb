@@ -888,6 +888,10 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
             message: "config is not supported on this table type".into(),
         })
     }
+    /// Retrieve the metadata attached to the table's Arrow schema.
+    async fn schema_metadata(&self) -> Result<HashMap<String, String>> {
+        Ok(self.schema().await?.metadata().clone())
+    }
     /// Update the table's custom metadata map.
     async fn update_metadata(&self, _update: MetadataUpdate) -> Result<HashMap<String, String>> {
         Err(Error::NotSupported {
