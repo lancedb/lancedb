@@ -543,7 +543,9 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             self._validate_embeddings(batch, result.embeddings)
             return list(result.embeddings)
 
-        return self._run_slices(bounds, embed_slice, failed)
+        vectors = self._run_slices(bounds, embed_slice, failed)
+        self._check_widths(vectors)
+        return vectors
 
     def _compute_source_embeddings(
         self,
@@ -729,6 +731,19 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
                 f"for {len(batch)} inputs"
             )
 
+    @staticmethod
+    def _check_widths(vectors):
+        # Validate across requests as well as within each response.
+        if not vectors:
+            return
+        width = len(vectors[0])
+        for index, vector in enumerate(vectors):
+            if len(vector) != width:
+                raise ValueError(
+                    f"VoyageAI returned dimension {len(vector)} at index "
+                    f"{index}, expected {width}"
+                )
+
     def _validate_embeddings(self, batch, embeddings):
         self._check_batch_size(batch, embeddings)
         for index, vector in enumerate(embeddings):
@@ -797,7 +812,9 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             return list(batch_embeddings)
 
         bounds = [(i, i + 1) for i in range(len(batches))]
-        return self._run_slices(bounds, embed_slice, failed)
+        vectors = self._run_slices(bounds, embed_slice, failed)
+        self._check_widths(vectors)
+        return vectors
 
     @staticmethod
     def _get_client():
