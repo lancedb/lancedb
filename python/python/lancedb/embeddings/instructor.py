@@ -204,6 +204,8 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
                     raise ValueError("Pairs must contain instruction and text strings")
                 pairs.append((text[0], text[1]))
             else:
+                if not isinstance(text, str) or not isinstance(instruction, str):
+                    raise ValueError("Instruction and text must be strings")
                 pairs.append((instruction, text))
         if not pairs:
             return []

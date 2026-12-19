@@ -231,3 +231,13 @@ def test_watsonx_copy_preserves_model_id_in_metadata():
     copied = original.model_copy(update={"name": "intfloat/multilingual-e5-large"})
     assert copied.safe_model_dump() == {"name": copied.name}
     assert original.safe_model_dump() == {"name": original.name}
+
+
+@pytest.mark.parametrize("method", ["generate_embeddings", "compute_source_embeddings"])
+def test_watsonx_ragged_batch(method):
+    func, _, _, client = _make_embeddings(
+        env={"WATSONX_API_KEY": "key", "WATSONX_PROJECT_ID": "proj"}
+    )
+    client.embed_documents.return_value = [[1.0, 2.0], [3.0]]
+    with pytest.raises(ValueError, match="watsonx.*index 1.*expected 2"):
+        getattr(func, method)(["first", "second"])

@@ -2148,6 +2148,33 @@ class TestPushdownOperations:
         assert result.to_pylist() == [{"id": 1, "_rowaddr": 0}]
         assert namespace_client.requests == []
 
+    @pytest.mark.parametrize("empty_projection", [[], {}])
+    def test_lance_table_empty_projection_is_not_pushed_down(
+        self, tmp_path, empty_projection
+    ):
+        namespace_client = _NamespaceClient()
+        db = lancedb.connect(str(tmp_path / "db"))
+        table = db.create_table(
+            "hist", data=[{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]
+        )
+        table._namespace_path = ["geneva"]
+        table._namespace_client = namespace_client
+        table._pushdown_operations = {"QueryTable"}
+        table._route_pushdown_to_rust = False
+
+        query = table.search().select(empty_projection)
+        assert query.output_schema() == pa.schema([])
+
+        arrow_result = query.to_arrow()
+        assert arrow_result.schema == pa.schema([])
+        assert arrow_result.num_rows == 2
+
+        with query.to_batches() as reader:
+            batched_result = reader.read_all()
+        assert batched_result.schema == pa.schema([])
+        assert batched_result.num_rows == 2
+        assert namespace_client.requests == []
+
     def test_native_namespace_row_addresses_use_embedded_scan(self, tmp_path):
         db = lancedb.connect_namespace(
             "dir",
@@ -2305,6 +2332,32 @@ class TestAsyncPushdownOperations:
 
         result = await table._execute_arrow(Query(with_row_address=True))
         assert result.to_pylist() == [{"id": 1, "_rowaddr": 0}]
+        assert namespace_client.requests == []
+
+    @pytest.mark.parametrize("empty_projection", [[], {}])
+    async def test_async_table_empty_projection_is_not_pushed_down(
+        self, tmp_path, empty_projection
+    ):
+        namespace_client = _NamespaceClient()
+        db = await lancedb.connect_async(str(tmp_path / "db"))
+        table = await db.create_table(
+            "hist", data=[{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]
+        )
+        table._namespace_path = ["geneva"]
+        table._namespace_client = namespace_client
+        table._pushdown_operations = {"QueryTable"}
+        table._route_pushdown_to_rust = False
+
+        arrow_result = await table._execute_arrow(Query(columns=empty_projection))
+        assert arrow_result.schema == pa.schema([])
+        assert arrow_result.num_rows == 2
+
+        reader = await table._execute_query(Query(columns=empty_projection))
+        batches = await reader.read_all()
+        assert reader.schema == pa.schema([])
+        batched_result = pa.Table.from_batches(batches, schema=reader.schema)
+        assert batched_result.schema == pa.schema([])
+        assert batched_result.num_rows == 2
         assert namespace_client.requests == []
 
     @pytest.mark.parametrize(

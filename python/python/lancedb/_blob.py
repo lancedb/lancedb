@@ -232,7 +232,7 @@ def projection_includes_blob_column(
     columns = set(blob_columns)
     if not columns:
         return False
-    if not projection:
+    if projection is None:
         return True
     for output, source in _iter_projection_pairs(projection):
         if output in columns or any(
@@ -307,8 +307,7 @@ def _project_blob_paths(
     blob_columns: list[str], projection: QueryProjection
 ) -> dict[str, str]:
     """Map each projected output path to the blob column path it reads."""
-    # An empty projection selects all columns.
-    if not projection:
+    if projection is None:
         return {column: column for column in blob_columns}
     sources: dict[str, str] = {}
     entries: dict[str, str] = {}

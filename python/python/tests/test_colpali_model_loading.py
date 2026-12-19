@@ -232,3 +232,74 @@ def test_colpali_bad_factor(model_loading, factor):
             model_name="vidore/colpali-v1.3", device="cpu", pool_factor=factor
         )
     model_class.from_pretrained.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["text", "image"])
+def test_colpali_compensating_chunks(monkeypatch, kind):
+    from contextlib import nullcontext
+
+    class Batch(dict):
+        def to(self, device):
+            return self
+
+    class Model:
+        device = "cpu"
+
+        def __call__(self, **kwargs):
+            return None
+
+    def process(items):
+        return Batch(attention_mask=[1] * len(items))
+
+    provider = colpali.ColPaliEmbeddings.model_construct(batch_size=2)
+    provider._model = Model()
+    provider._processor = SimpleNamespace(
+        process_queries=process, process_images=process
+    )
+    torch = SimpleNamespace(no_grad=nullcontext, nan_to_num=lambda x: x)
+    monkeypatch.setattr(colpali, "attempt_import_or_raise", lambda *_: torch)
+    monkeypatch.setattr(type(provider), "_prepare_images", lambda self, images: images)
+    counts = iter([1, 3])
+    monkeypatch.setattr(
+        type(provider),
+        "_process_embeddings",
+        lambda *args, **kwargs: [[[1.0]]] * next(counts),
+    )
+    generate = (
+        provider.generate_text_embeddings
+        if kind == "text"
+        else provider.generate_image_embeddings
+    )
+    with pytest.raises(ValueError, match="returned 1 embeddings for 2 inputs"):
+        generate(["a", "b", "c", "d"])
+
+
+@pytest.mark.parametrize("vectors, masks", [(2, 1), (1, 2)])
+def test_colpali_rejects_unpaired_masks(monkeypatch, vectors, masks):
+    import numpy as np
+
+    monkeypatch.setattr(
+        colpali,
+        "attempt_import_or_raise",
+        lambda *args: SimpleNamespace(bfloat16="bf16"),
+    )
+
+    class Features(np.ndarray):
+        def detach(self):
+            return self
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return np.asarray(self)
+
+    provider = colpali.ColPaliEmbeddings.model_construct()
+
+    class Mask(np.ndarray):
+        def bool(self):
+            return self
+
+    mask = np.ones((masks, 2), dtype=bool).view(Mask)
+    with pytest.raises(ValueError, match="attention mask"):
+        provider._process_embeddings(np.ones((vectors, 2, 3)).view(Features), mask)

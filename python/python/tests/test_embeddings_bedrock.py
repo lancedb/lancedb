@@ -828,3 +828,26 @@ def test_direct_bedrock_source_mode(override):
     assert [call["input_type"] for call in client.calls] == [
         override or "classification"
     ] * 2
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_bedrock_ragged_vectors(monkeypatch, batch_size):
+    func = (
+        get_registry()
+        .get("bedrock-text")
+        .create(
+            name="cohere.embed-english-v3", batch_size=batch_size, max_concurrency=1
+        )
+    )
+
+    def generate(self, texts, **kwargs):
+        return [[1.0] * len(text) for text in texts]
+
+    monkeypatch.setattr(type(func), "_generate_cohere_embeddings", generate)
+    with pytest.raises(ValueError, match="index 2"):
+        func.generate_embeddings(["ab", None, "c"])
+    assert func.generate_embeddings(["ab", None, "cd"]) == [
+        [1.0, 1.0],
+        None,
+        [1.0, 1.0],
+    ]

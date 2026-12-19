@@ -518,6 +518,9 @@ class EmbeddingFunction(BaseModel, ABC):
         """
         if isinstance(texts, str):
             texts = [texts]
+        elif isinstance(texts, np.ma.MaskedArray):
+            # item() alone would expose the value beneath a masked scalar.
+            texts = [texts.tolist()] if texts.ndim == 0 else texts.tolist()
         elif isinstance(texts, np.ndarray) and texts.ndim == 0:
             texts = [texts.item()]
         elif isinstance(texts, pa.Array):
@@ -630,7 +633,9 @@ class ImageEmbeddingFunction(EmbeddingFunction):
         description: Optional[str] = None,
     ) -> list:
         images = self.sanitize_input(images)
-        if isinstance(images, np.ndarray) and images.ndim == 0:
+        if isinstance(images, np.ma.MaskedArray):
+            images = [images.tolist()] if images.ndim == 0 else images.tolist()
+        elif isinstance(images, np.ndarray) and images.ndim == 0:
             images = [images.item()]
         failed = threading.Event()
         compute = retry_with_exponential_backoff(

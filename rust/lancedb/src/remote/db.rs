@@ -3035,7 +3035,7 @@ mod tests {
         assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         conn.create_table("nan_tbl", batch)
-            .on_nan_vectors(crate::table::NaNVectorBehavior::Keep)
+            .keep_bad_vector_values()
             .execute()
             .await
             .unwrap();

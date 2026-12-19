@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import os
 from collections import defaultdict
 from functools import cached_property
 from typing import List, Optional, Union
@@ -126,6 +127,10 @@ class ImageBindEmbeddings(EmbeddingFunction):
         Null rows get a null embedding.
         """
         source = self.sanitize_input(source)
+        source = [
+            os.fsdecode(item) if isinstance(item, os.PathLike) else item
+            for item in source
+        ]
         indices_by_modality: dict[str, list[int]] = defaultdict(list)
         for i, value in enumerate(source):
             if value is None:
@@ -171,7 +176,7 @@ class ImageBindEmbeddings(EmbeddingFunction):
         """
         Sanitize the input to the embedding function.
         """
-        if isinstance(input, bytes):
+        if isinstance(input, (bytes, os.PathLike)):
             return [input]
         return super().sanitize_input(input)
 

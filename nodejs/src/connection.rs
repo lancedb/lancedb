@@ -17,7 +17,6 @@ use crate::error::NapiErrorExt;
 use crate::header::JsHeaderProvider;
 use crate::table::Table;
 use lancedb::connection::{ConnectBuilder, Connection as LanceDBConnection, connect_namespace};
-use lancedb::table::NaNVectorBehavior;
 
 use lance_namespace::models::{
     CreateNamespaceRequest, DescribeNamespaceRequest, DropNamespaceRequest,
@@ -279,7 +278,7 @@ impl Connection {
             .get_inner()?
             .create_table(&name, batches)
             .mode(mode)
-            .on_nan_vectors(NaNVectorBehavior::Keep);
+            .keep_bad_vector_values();
 
         builder = builder.namespace(namespace_path.unwrap_or_default());
 

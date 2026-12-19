@@ -528,3 +528,19 @@ def test_oci_genai_direct_numpy_scalar_input(fake_oci, value):
     else:
         assert result == [None]
         assert _embed_requests(fake_oci) == []
+
+
+def test_oci_updated_copy_refreshes_dimensions_and_endpoint(fake_oci):
+    original = _create()
+    assert original.ndims() == DIMS
+    endpoint = "https://inference.example.com"
+    copied = original.model_copy(
+        update={"output_dimensions": 512, "service_endpoint": endpoint}
+    )
+    assert copied.ndims() == 512
+    assert copied.safe_model_dump()["output_dimensions"] == 512
+    assert "output_dimensions" not in original.safe_model_dump()
+    assert len(copied.compute_query_embeddings("hello")[0]) == 512
+    assert _client_kwargs(fake_oci)["service_endpoint"] == endpoint
+    assert original.ndims() == DIMS
+    assert len(_embed_requests(fake_oci)) == 2

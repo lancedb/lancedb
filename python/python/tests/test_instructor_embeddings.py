@@ -229,3 +229,15 @@ def test_instructor_many_groups(monkeypatch):
     assert result == [[len(text)] for _, text in pairs]
     assert len(instructor.get_model().calls) == 64
     assert Prompt.comparisons < len(pairs) * 2
+
+
+@pytest.mark.parametrize(
+    "text, instruction", [(None, "a"), (b"text", "a"), ("text", 1)]
+)
+def test_instructor_invalid_plain_input(monkeypatch, text, instruction):
+    instructor = _fake_instructor(monkeypatch)
+    with pytest.raises(ValueError, match="strings"):
+        instructor.generate_embeddings(
+            [["valid", "first"], text], instruction=instruction
+        )
+    assert instructor.get_model().calls == []

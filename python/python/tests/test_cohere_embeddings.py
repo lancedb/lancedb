@@ -554,3 +554,26 @@ def test_cohere_v1_direct_generation_uses_source_input_type(
     kwargs = {} if input_type is None else {"input_type": input_type}
     assert func.generate_embeddings(texts, **kwargs) == [[1.0, 2.0]]
     assert calls == [(["hello"], input_type or "classification")]
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_cohere_v1_consistent_width(monkeypatch, batch_size):
+    def respond(texts):
+        return SimpleNamespace(embeddings=[[1.0] * len(t) for t in texts])
+
+    _mock_v1_client(monkeypatch, respond)
+    func = CohereEmbeddingFunction.create(batch_size=batch_size)
+    with pytest.raises(ValueError, match="dimension"):
+        func.compute_source_embeddings(["ab", None, "c"])
+    assert func.compute_source_embeddings(["ab", None, "cd"]) == [
+        [1.0, 1.0],
+        None,
+        [1.0, 1.0],
+    ]
+
+
+def test_cohere_rejects_boolean_dimension():
+    settings = dict(name="deployment", base_url="https://example.com", api_key="key")
+    with pytest.raises(ValueError, match="output_dimension"):
+        CohereEmbeddingFunction(**settings, output_dimension=True)
+    assert CohereEmbeddingFunction(**settings, output_dimension=1).ndims() == 1

@@ -13,14 +13,17 @@ use crate::{
     data::scannable::{Scannable, WithEmbeddingsScannable},
     database::{CreateTableMode, CreateTableRequest, Database},
     embeddings::{EmbeddingDefinition, EmbeddingFunction, EmbeddingRegistry},
-    table::{NaNVectorBehavior, WriteOptions, datafusion::reject_nan::reject_nan_scannable},
+    table::{
+        BadVectorValueHandling, WriteOptions,
+        datafusion::bad_vector_values::handle_bad_vector_values_scannable,
+    },
 };
 
 pub struct CreateTableBuilder {
     parent: Arc<dyn Database>,
     embeddings: Vec<(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)>,
     embedding_registry: Arc<dyn EmbeddingRegistry>,
-    on_nan_vectors: NaNVectorBehavior,
+    on_bad_vector_values: Option<BadVectorValueHandling>,
     source_collect_threshold_bytes: usize,
     request: CreateTableRequest,
 }
@@ -36,37 +39,44 @@ impl CreateTableBuilder {
             parent,
             embeddings: Vec::new(),
             embedding_registry,
-            on_nan_vectors: NaNVectorBehavior::default(),
+            on_bad_vector_values: Some(BadVectorValueHandling::Error),
             source_collect_threshold_bytes:
                 crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             request: CreateTableRequest::new(name, data),
         }
     }
 
-    /// Configure how to handle NaN values and null elements in vector columns.
+    /// Configure how NaN values and null elements in vector columns are handled.
     ///
     /// By default, any vectors containing NaN values or null elements will be
-    /// rejected with an error, since these vectors cannot be indexed for search.
-    /// Whole null vectors are allowed. Setting this to [`NaNVectorBehavior::Keep`]
-    /// will allow NaN values and null elements to be added to the table, but these
-    /// vectors will not be indexed and will not be searchable.
+    /// rejected with an error ([`BadVectorValueHandling::Error`]), since these
+    /// vectors cannot be indexed for search. Whole null vectors are always
+    /// allowed. Call [`CreateTableBuilder::keep_bad_vector_values`] to write NaN
+    /// values and null elements as-is.
     ///
     /// # Example
     ///
     /// ```
     /// # use arrow_array::RecordBatch;
-    /// # use lancedb::{Connection, table::NaNVectorBehavior};
+    /// # use lancedb::{Connection, table::BadVectorValueHandling};
     /// # async fn create(db: &Connection, data: Vec<RecordBatch>) -> lancedb::Result<()> {
     /// let table = db
     ///     .create_table("my_table", data)
-    ///     .on_nan_vectors(NaNVectorBehavior::Keep)
+    ///     .on_bad_vector_values(BadVectorValueHandling::Drop)
     ///     .execute()
     ///     .await?;
     /// # Ok(())
     /// # }
     /// ```
-    pub fn on_nan_vectors(mut self, behavior: NaNVectorBehavior) -> Self {
-        self.on_nan_vectors = behavior;
+    pub fn on_bad_vector_values(mut self, handling: BadVectorValueHandling) -> Self {
+        self.on_bad_vector_values = Some(handling);
+        self
+    }
+
+    /// Allow NaN values and null elements inside vector columns to be written
+    /// as-is without indexing or searchability.
+    pub fn keep_bad_vector_values(mut self) -> Self {
+        self.on_bad_vector_values = None;
         self
     }
 
@@ -261,8 +271,8 @@ impl CreateTableBuilder {
             self.request.data = wrapped_data;
         }
 
-        if matches!(self.on_nan_vectors, NaNVectorBehavior::Error) {
-            self.request.data = reject_nan_scannable(self.request.data);
+        if let Some(handling) = self.on_bad_vector_values {
+            self.request.data = handle_bad_vector_values_scannable(self.request.data, handling);
         }
 
         Ok(Table::new_with_embedding_registry(
@@ -940,10 +950,10 @@ mod tests {
             .unwrap();
         assert_eq!(tbl.count_rows(None).await.unwrap(), 1);
 
-        // Opting into Keep allows creating with NaN vectors.
+        // Opting into keep_bad_vector_values allows creating with NaN vectors.
         let kept_tbl = conn
             .create_table("nan_keep", nan_batch)
-            .on_nan_vectors(NaNVectorBehavior::Keep)
+            .keep_bad_vector_values()
             .execute()
             .await
             .unwrap();

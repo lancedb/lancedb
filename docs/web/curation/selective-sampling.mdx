@@ -48,6 +48,11 @@ const rowsById = await tbl.takeRowIds([1001n, 1002n, 1005n]).toArray();
 
 // By offset -- the full range is always [0, tbl.countRows())
 const rowsByOffset = await tbl.takeOffsets([0, 1, 2]).toArray();
+
+// By offset in input order; missing offsets are omitted
+const rowsInOrder = await tbl
+  .takeOffsets([2, 0, 2], { preserveOrder: true })
+  .toArray();
 ```
 
 ```rust
@@ -94,11 +99,11 @@ apply after restoring repeated rows.
 
 `take_offsets` preserves repeated offsets. By default, it does not guarantee
 input order and returns found rows as they arrive. Python sync and async
-builders accept `preserve_order=True`, and Rust accepts `.preserve_order()`,
-to return found rows in input order, including repeated offsets. Missing
-non-negative offsets are omitted; negative offsets are rejected and are not
-Python-style relative indices. The default unordered path remains the
-existing incremental behavior.
+builders accept `preserve_order=True`, TypeScript accepts
+`{ preserveOrder: true }`, and Rust accepts `.preserve_order()` to return found
+rows in input order, including repeated offsets. Missing non-negative offsets
+are omitted; negative offsets are rejected and are not Python-style relative
+indices. The default unordered path remains the existing incremental behavior.
 
 The method tracks `_rowoffset` internally to restore repeated rows and drops
 that column from the output unless you explicitly `select` it. Add
@@ -106,11 +111,10 @@ that column from the output unless you explicitly `select` it. Add
 with the input offsets.
 
 <Note>
-Ordered takes by row ID and ordered offset takes with `preserve_order=True`
-buffer the distinct matching rows and the positions needed to restore input
-order and duplicates. A positive batch limit, such as
-`to_batches(max_batch_length=1)`, limits how many rows are gathered into each
-batch, including repeated rows. It does not cap total working memory. For
+Ordered takes by row ID and ordered offset takes buffer the distinct matching
+rows and the positions needed to restore input order and duplicates. A positive
+batch limit, such as `to_batches(max_batch_length=1)`, limits how many rows are
+gathered into each batch, including repeated rows. It does not cap total working memory. For
 large requests or rows with large column values, split the input IDs or
 offsets into smaller requests and use `.select(...)` to fetch only the columns
 you need.
