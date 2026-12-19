@@ -56,8 +56,8 @@ use crate::table::query::create_multi_vector_plan;
 use crate::table::rte_stats::GetRTEStatsResponse;
 use crate::table::write_progress::FinishOnDrop;
 use crate::table::{
-    AlterColumnsResult, FieldMetadataUpdate, FunctionColumnStatus, RefreshColumnResult,
-    UpdateFieldMetadataResult,
+    AlterColumnsResult, FieldMetadataUpdate, FunctionColumnStatus, MetadataUpdate,
+    RefreshColumnResult, UpdateFieldMetadataResult,
 };
 use crate::table::{AnyQuery, Filter, Predicate, PreprocessingOutput, TableStatistics};
 use crate::utils::background_cache::BackgroundCache;
@@ -1553,6 +1553,62 @@ impl<S: HttpSend> RemoteTable<S> {
         } else {
             self.client.send(req).await
         }
+    }
+
+    async fn get_metadata_map(&self, path_suffix: &str) -> Result<HashMap<String, String>> {
+        let request = self.apply_branch_query(
+            self.client
+                .post(&format!("/v1/table/{}/{}", self.identifier, path_suffix)),
+        );
+        let freshness_request = self.snapshot_freshness_headers();
+        let (request_id, response) = self
+            .send_with_freshness(request, true, freshness_request)
+            .await?;
+        let response = self.check_table_response(&request_id, response).await?;
+        let body = response.text().await.err_to_http(request_id.clone())?;
+        if body.trim().is_empty() {
+            return Ok(HashMap::new());
+        }
+        serde_json::from_str(&body).map_err(|e| Error::Http {
+            source: format!("Failed to parse {path_suffix} response: {e}").into(),
+            request_id,
+            status_code: None,
+        })
+    }
+
+    async fn post_metadata_update(
+        &self,
+        path_suffix: &str,
+        update: MetadataUpdate,
+        invalidate_schema: bool,
+    ) -> Result<HashMap<String, String>> {
+        self.check_mutable().await?;
+        let request = self
+            .apply_branch_query(
+                self.client
+                    .post(&format!("/v1/table/{}/{}", self.identifier, path_suffix))
+                    .query(&[("replace", if update.replace { "true" } else { "false" })]),
+            )
+            .json(&update.metadata);
+        let freshness_request = self.snapshot_freshness_headers();
+        let (request_id, response) = self
+            .send_with_freshness(request, true, freshness_request)
+            .await?;
+        let response = self.check_table_response(&request_id, response).await?;
+        let body = response.text().await.err_to_http(request_id.clone())?;
+        let result = if body.trim().is_empty() {
+            HashMap::new()
+        } else {
+            serde_json::from_str(&body).map_err(|e| Error::Http {
+                source: format!("Failed to parse {path_suffix} response: {e}").into(),
+                request_id,
+                status_code: None,
+            })?
+        };
+        if invalidate_schema {
+            self.invalidate_schema_cache();
+        }
+        Ok(result)
     }
 
     pub(super) async fn handle_table_not_found(
@@ -6042,6 +6098,32 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         self.invalidate_schema_cache();
         self.track_write_version(freshness_request, result.version);
         Ok(result)
+    }
+
+    async fn metadata(&self) -> Result<HashMap<String, String>> {
+        self.get_metadata_map("metadata/get").await
+    }
+
+    async fn config(&self) -> Result<HashMap<String, String>> {
+        self.get_metadata_map("config/get").await
+    }
+
+    async fn update_metadata(&self, update: MetadataUpdate) -> Result<HashMap<String, String>> {
+        self.post_metadata_update("metadata/update", update, false)
+            .await
+    }
+
+    async fn update_config(&self, update: MetadataUpdate) -> Result<HashMap<String, String>> {
+        self.post_metadata_update("config/update", update, false)
+            .await
+    }
+
+    async fn update_schema_metadata(
+        &self,
+        update: MetadataUpdate,
+    ) -> Result<HashMap<String, String>> {
+        self.post_metadata_update("schema/metadata/update", update, true)
+            .await
     }
 
     async fn drop_columns(&self, columns: &[&str]) -> Result<DropColumnsResult> {
@@ -22045,6 +22127,74 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.version, 7);
+    }
+
+    #[tokio::test]
+    async fn test_table_metadata_and_config_endpoints() {
+        let table = Table::new_with_handler("my_table", |request| {
+            assert_eq!(request.method(), "POST");
+            let params: HashMap<_, _> = request.url().query_pairs().into_owned().collect();
+            match request.url().path() {
+                "/v1/table/my_table/metadata/get" => http::Response::builder()
+                    .status(200)
+                    .body(r#"{"owner":"ml"}"#)
+                    .unwrap(),
+                "/v1/table/my_table/config/get" => http::Response::builder()
+                    .status(200)
+                    .body(r#"{"lance.auto_cleanup.interval":"7d"}"#)
+                    .unwrap(),
+                "/v1/table/my_table/metadata/update" => {
+                    assert_eq!(params.get("replace").map(String::as_str), Some("false"));
+                    let body = request_body_json(&request);
+                    assert_eq!(body["k1"], json!("v1"));
+                    assert_eq!(body["old"], json!(null));
+                    http::Response::builder()
+                        .status(200)
+                        .body(r#"{"owner":"ml","k1":"v1"}"#)
+                        .unwrap()
+                }
+                "/v1/table/my_table/config/update" => {
+                    assert_eq!(params.get("replace").map(String::as_str), Some("true"));
+                    let body = request_body_json(&request);
+                    assert_eq!(body["k2"], json!("v2"));
+                    http::Response::builder()
+                        .status(200)
+                        .body(r#"{"k2":"v2"}"#)
+                        .unwrap()
+                }
+                "/v1/table/my_table/schema/metadata/update" => {
+                    assert_eq!(params.get("replace").map(String::as_str), Some("false"));
+                    let body = request_body_json(&request);
+                    assert_eq!(body["sk"], json!("sv"));
+                    http::Response::builder()
+                        .status(200)
+                        .body(r#"{"sk":"sv"}"#)
+                        .unwrap()
+                }
+                path => panic!("Unexpected request path: {path}"),
+            }
+        });
+
+        assert_eq!(table.metadata().await.unwrap()["owner"], "ml");
+        assert_eq!(
+            table.config().await.unwrap()["lance.auto_cleanup.interval"],
+            "7d"
+        );
+        let updated = table
+            .update_metadata(MetadataUpdate::new().set("k1", "v1").remove("old"))
+            .await
+            .unwrap();
+        assert_eq!(updated["k1"], "v1");
+        let cfg = table
+            .update_config(MetadataUpdate::new().set("k2", "v2").replace())
+            .await
+            .unwrap();
+        assert_eq!(cfg["k2"], "v2");
+        let sm = table
+            .update_schema_metadata(MetadataUpdate::new().set("sk", "sv"))
+            .await
+            .unwrap();
+        assert_eq!(sm["sk"], "sv");
     }
 
     /// The unenforced primary key is field metadata, so the remote table
