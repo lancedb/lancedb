@@ -1660,11 +1660,13 @@ function makeSignedTimestampVector(
 ): Vector | undefined {
   const data = new BigInt64Array(values.length);
   const validity: boolean[] = [];
+  let useArrowBuilder = false;
   for (const [i, value] of values.entries()) {
     if (value === null || value === undefined) {
       validity.push(false);
       continue;
     }
+    let ticks: bigint;
     if (utilTypes.isDate(value)) {
       const time = value.getTime();
       if (Number.isNaN(time)) {
@@ -1672,18 +1674,28 @@ function makeSignedTimestampVector(
         // conversion error that does not name the cause.
         throw new Error("Cannot store an Invalid Date in a timestamp column");
       }
-      data[i] = millisToTimestampUnit(time, type.unit);
+      ticks = millisToTimestampUnit(time, type.unit);
     } else if (
       typeof value === "bigint" &&
       type.unit === TimeUnit.MILLISECOND
     ) {
-      data[i] = value;
+      ticks = value;
     } else if (typeof value === "number" && Number.isInteger(value)) {
-      data[i] = millisToTimestampUnit(value, type.unit);
+      ticks = millisToTimestampUnit(value, type.unit);
     } else {
-      return undefined;
+      useArrowBuilder = true;
+      continue;
     }
+    if (ticks !== BigInt.asIntN(64, ticks)) {
+      throw new RangeError(
+        `Timestamp value ${ticks} is out of range for ${type}`,
+      );
+    }
+    data[i] = ticks;
     validity.push(true);
+  }
+  if (useArrowBuilder) {
+    return undefined;
   }
   const nullCount = validity.filter((valid) => !valid).length;
   return arrowMakeVector(
