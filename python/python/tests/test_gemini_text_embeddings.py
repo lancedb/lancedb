@@ -359,3 +359,14 @@ def test_gemini_text_direct_numpy_scalar_input(fake_genai, value):
         np.testing.assert_array_equal(result[0], expected[0])
     else:
         assert result == [None]
+
+
+@pytest.mark.parametrize("dim", [0, -1, True, False])
+def test_gemini_bad_dimension(dim):
+    with pytest.raises(ValueError, match="dim"):
+        get_registry().get("gemini-text").create(dim=dim)
+
+
+def test_gemini_bad_dimension_controls():
+    assert GeminiText(dim=None).ndims() == 768
+    assert GeminiText(dim=256).ndims() == 256
