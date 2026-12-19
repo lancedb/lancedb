@@ -2631,6 +2631,95 @@ def test_model_to_dict_converts_values_regardless_of_annotation(row):
         assert repr(model_to_dict(row)) == repr(converted)
 
 
+class _WalkStrColor(str, Enum):
+    RED = "red"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (["ok", _WalkColor.RED], ["ok", "red"]),
+        ([1, _WalkColor.RED], [1, "red"]),
+        ([1.5, _WalkColor.RED], [1.5, "red"]),
+        ([b"x", _WalkColor.RED], [b"x", "red"]),
+        ([True, _WalkColor.RED], [True, "red"]),
+        ([_WalkStrColor.RED, _WalkColor.RED], ["red", "red"]),
+        (("ok", _WalkColor.RED), ("ok", "red")),
+        ((_WalkColor.RED, "ok"), ("red", "ok")),
+        (["ok", {"a": _WalkColor.RED}, {3, 1, 2}], ["ok", {"a": "red"}, [1, 2, 3]]),
+        (["ok", time(12, 0)], ["ok", time(12, 0)]),
+    ],
+)
+@pytest.mark.parametrize("with_extra_enum", [False, True])
+def test_model_to_dict_converts_elements_after_scalar_head(
+    raw, expected, with_extra_enum
+):
+    row = _Loose(extra=_WalkColor.RED) if with_extra_enum else _Loose()
+    row.value = raw
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = model_to_dict(row)
+    assert repr(result["value"]) == repr(expected)
+    if with_extra_enum:
+        assert repr(result["extra"]) == repr("red")
+
+
+def test_model_to_dict_converts_mixed_set_elements():
+    row = _assigned({"ok", _WalkColor.RED})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = model_to_dict(row)
+    assert isinstance(result["value"], list)
+    assert sorted(result["value"]) == ["ok", "red"]
+    assert all(type(v) is str for v in result["value"])
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        ["ok", time(12, 0, tzinfo=timezone.utc)],
+        [1, time(12, 0, tzinfo=timezone.utc)],
+        [True, time(12, 0, tzinfo=timezone.utc)],
+        [_WalkStrColor.RED, time(12, 0, tzinfo=timezone.utc)],
+        ("ok", time(12, 0, tzinfo=timezone.utc)),
+        {"ok", time(12, 0, tzinfo=timezone.utc)},
+        ["ok", {"at": time(12, 0, tzinfo=timezone.utc)}],
+    ],
+)
+@pytest.mark.parametrize("with_extra_enum", [False, True])
+def test_model_to_dict_rejects_tz_aware_time_after_scalar_head(raw, with_extra_enum):
+    row = _Loose(extra=_WalkColor.RED) if with_extra_enum else _Loose()
+    row.value = raw
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(ValueError, match="timezone-naive"):
+            model_to_dict(row)
+
+
+def test_table_add_converts_enum_after_scalar_head_and_map_tuple_pairs(mem_db):
+    class Item(LanceModel):
+        tags: list[str]
+
+    item = Item.model_construct(tags=["ok", _WalkColor.RED])
+    item_table = mem_db.create_table("item_scalar_head", schema=Item)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        item_table.add([item])
+    assert item_table.to_arrow().to_pylist() == [{"tags": ["ok", "red"]}]
+
+    map_schema = pa.schema([pa.field("m", pa.map_(pa.string(), pa.string()))])
+    map_table = mem_db.create_table("map_tuple_enum", schema=map_schema)
+    map_table.add([{"m": [("k", _WalkColor.RED), (_WalkColor.RED, "v")]}])
+    assert map_table.to_arrow().to_pylist() == [{"m": [("k", "red"), ("red", "v")]}]
+
+    time_map_schema = pa.schema([pa.field("m", pa.map_(pa.string(), pa.time64("us")))])
+    time_map_table = mem_db.create_table("map_tuple_time", schema=time_map_schema)
+    with pytest.raises(ValueError, match="timezone-naive"):
+        time_map_table.add([{"m": [("k", time(12, 0, tzinfo=timezone.utc))]}])
+    time_map_table.add([{"m": [("k", time(12, 0))]}])
+    assert time_map_table.to_arrow().to_pylist() == [{"m": [("k", time(12, 0))]}]
+
+
 @pytest.mark.skipif(
     Version(pydantic.VERSION) < Version("2.11"),
     reason="validate_by_alias requires pydantic>=2.11",
