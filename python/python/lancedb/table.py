@@ -2091,6 +2091,9 @@ def _sanitize_data(
         call restores its own instances.
     on_bad_vectors : Literal["error", "drop", "fill", "null"], default "error"
         How to handle vectors with incorrect sizes, NaNs, or null elements.
+        For a multivector column (a list of vectors per row), a row is bad if
+        any of its vectors is null or bad, and "fill" repairs each vector of the
+        row. Null and empty multivector rows are kept.
     fill_value : float, default 0.0
         The value to use when filling vectors. Only used if on_bad_vectors="fill".
         NaN or null elements and missing trailing elements are replaced with this
@@ -4626,6 +4629,9 @@ class Table(ABC):
         on_bad_vectors: str, default "error"
             How to handle vectors with incorrect sizes, NaNs, or null elements.
             One of "error", "drop", "fill", "null".
+            For a multivector column (a list of vectors per row), a row is bad if
+            any of its vectors is null or bad, and "fill" repairs each vector of the
+            row. Null and empty multivector rows are kept.
         fill_value: float, default 0.
             The value to use when filling vectors. Only used if on_bad_vectors="fill".
         progress: bool, callable, or tqdm-like, optional
@@ -8716,6 +8722,9 @@ class LanceTable(Table):
         on_bad_vectors: str, default "error"
             How to handle vectors with incorrect sizes, NaNs, or null elements.
             One of "error", "drop", "fill", "null".
+            For a multivector column (a list of vectors per row), a row is bad if
+            any of its vectors is null or bad, and "fill" repairs each vector of the
+            row. Null and empty multivector rows are kept.
         fill_value: float, default 0.
             The value to use when filling vectors. Only used if on_bad_vectors="fill".
         progress: bool, callable, or tqdm-like, optional
@@ -8910,6 +8919,9 @@ class LanceTable(Table):
         on_bad_vectors: str, default "error"
             How to handle vectors with incorrect sizes, NaNs, or null elements.
             One of "error", "drop", "fill", "null".
+            For a multivector column (a list of vectors per row), a row is bad if
+            any of its vectors is null or bad, and "fill" repairs each vector of the
+            row. Null and empty multivector rows are kept.
         fill_value: float, default 0.
             The value to use when filling vectors. Only used if on_bad_vectors="fill".
         embedding_functions: list of EmbeddingFunctionModel, default None
@@ -9815,7 +9827,12 @@ def _handle_bad_vectors(
                 if dim is None:
                     dim = _infer_vector_dim(batch[vector_column["name"]])
                     pending_dims.append(vector_column)
-                batch = _handle_bad_vector_column(
+                handle = (
+                    _handle_bad_multivector_column
+                    if vector_column.get("multivector")
+                    else _handle_bad_vector_column
+                )
+                batch = handle(
                     batch,
                     vector_column_name=vector_column["name"],
                     on_bad_vectors=on_bad_vectors,
@@ -9876,6 +9893,17 @@ def _find_vector_columns(
         )
         vector_columns = []
         for field in reader_schema:
+            vector_type = _multivector_vector_type(field.type)
+            if vector_type is not None:
+                if (
+                    field.name in embedding_function_columns
+                    or _name_suggests_vector_column(field.name)
+                    or vector_type.list_size >= 10
+                ):
+                    vector_columns.append(
+                        _multivector_column(field.name, vector_type, None)
+                    )
+                continue
             # Rank-1 fixed-shape tensors are stored as fixed-size lists.
             field_type = _unwrap_rank1_tensor_type(field.type)
             inferred_integer_vector = (
@@ -9929,13 +9957,27 @@ def _find_vector_columns(
     for field in target_schema:
         if field.name not in reader_column_names:
             continue
+        reader_type = reader_schema.field(field.name).type
+        vector_type = _multivector_vector_type(field.type)
+        if vector_type is not None:
+            # Classify by the target type: input lists can still be inferred as
+            # list<list<double>> or list<null>, or have another inner width.
+            if (
+                field.name in embedding_function_columns
+                or _name_suggests_vector_column(field.name)
+                or vector_type.list_size >= 10
+            ):
+                vector_columns.append(
+                    _multivector_column(field.name, vector_type, vector_type.value_type)
+                )
+            continue
         # Rank-1 fixed-shape tensors are stored as fixed-size lists.
         field_type = _unwrap_rank1_tensor_type(field.type)
         binary_vector = _is_named_binary_vector(field)
         if not _is_floating_list_type(field_type) and not binary_vector:
             continue
 
-        reader_type = _unwrap_rank1_tensor_type(reader_schema.field(field.name).type)
+        reader_type = _unwrap_rank1_tensor_type(reader_type)
         named_vector_col = (
             field.name in embedding_function_columns
             or field.name == VECTOR_COLUMN_NAME
@@ -9969,6 +10011,46 @@ def _find_vector_columns(
     return vector_columns
 
 
+def _multivector_vector_type(data_type: pa.DataType) -> Optional[pa.DataType]:
+    """Return the vector type of a multivector type, a list of float vectors."""
+    if (
+        (pa.types.is_list(data_type) or pa.types.is_large_list(data_type))
+        and pa.types.is_fixed_size_list(data_type.value_type)
+        and pa.types.is_floating(data_type.value_type.value_type)
+    ):
+        return data_type.value_type
+    return None
+
+
+def _multivector_column(
+    name: str, vector_type: pa.DataType, expected_value_type: Optional[pa.DataType]
+) -> dict:
+    return {
+        "name": name,
+        "expected_dim": vector_type.list_size,
+        "expected_value_type": expected_value_type,
+        # Null multivector rows are always kept.
+        "preserve_parent_nulls": True,
+        "multivector": True,
+    }
+
+
+def _is_multivector_input(data_type: pa.DataType) -> bool:
+    """A list of vectors. ``[None]`` arrives as list<null>: null vectors."""
+    return (pa.types.is_list(data_type) or pa.types.is_large_list(data_type)) and (
+        _is_list_like(data_type.value_type) or pa.types.is_null(data_type.value_type)
+    )
+
+
+def _null_vector_type(
+    value_type: Optional[pa.DataType], dim: Optional[int]
+) -> Optional[pa.DataType]:
+    """The vector type for the null vectors of list<null> multivector input."""
+    if value_type is None or dim is None:
+        return None
+    return pa.list_(value_type, dim)
+
+
 def _vector_output_schema(
     reader_schema: pa.Schema,
     vector_columns: List[dict],
@@ -9992,6 +10074,27 @@ def _vector_output_schema(
 def _vector_output_type(field: pa.Field, vector_column: dict) -> pa.DataType:
     if not _is_list_like(field.type):
         return field.type
+
+    if vector_column.get("multivector"):
+        if not _is_multivector_input(field.type):
+            return field.type
+        vector_field = field.type.value_field
+        if pa.types.is_null(vector_field.type):
+            vector_type = (
+                _null_vector_type(
+                    vector_column["expected_value_type"],
+                    vector_column["expected_dim"],
+                )
+                or vector_field.type
+            )
+        else:
+            vector_type = _vector_output_type(
+                vector_field, {**vector_column, "multivector": False}
+            )
+        if vector_type == vector_field.type:
+            return field.type
+        make_list = pa.large_list if pa.types.is_large_list(field.type) else pa.list_
+        return make_list(vector_field.with_type(vector_type))
 
     value_type = vector_column["expected_value_type"]
     if (
@@ -10183,6 +10286,126 @@ def _handle_bad_list_vector_column(
             raise ValueError(f"Invalid value for on_bad_vectors: {on_bad_vectors}")
 
     return data.set_column(position, vector_column_name, vec_arr)
+
+
+def _handle_bad_multivector_column(
+    data: pa.RecordBatch,
+    vector_column_name: str,
+    on_bad_vectors: str = "error",
+    fill_value: float = 0.0,
+    expected_dim: Optional[int] = None,
+    expected_value_type: Optional[pa.DataType] = None,
+    preserve_parent_nulls: bool = True,
+) -> pa.RecordBatch:
+    """Apply ``on_bad_vectors`` to a multivector column, a list of vectors per row.
+
+    A non-null row is bad when any of its vectors is null, has a NaN or null
+    element, or has a length other than ``expected_dim``. "drop" removes the
+    row and "null" replaces the row with null. "fill" repairs each vector of
+    the row as for a single vector column, and a null vector becomes a vector
+    of ``fill_value``. Null rows and empty rows are kept as they are, so
+    ``preserve_parent_nulls`` is accepted only to match the single vector
+    handler.
+    """
+    position = data.column_names.index(vector_column_name)
+    rows = data[vector_column_name]
+    if not _is_multivector_input(rows.type):
+        return data
+
+    # flatten() skips vectors under null rows and outside a slice.
+    vectors = rows.flatten()
+    original_vectors = vectors
+    if pa.types.is_null(vectors.type):
+        null_vector_type = _null_vector_type(expected_value_type, expected_dim)
+        if null_vector_type is None:
+            return data
+        vectors = pa.nulls(len(vectors), type=null_vector_type)
+    vector_value_type = vectors.type.value_type
+    if (
+        expected_value_type is not None
+        and expected_value_type != vector_value_type
+        and (
+            pa.types.is_null(vector_value_type)
+            or pa.types.is_integer(vector_value_type)
+        )
+    ):
+        vectors = _rebuild_as_list_vectors(vectors, expected_value_type)
+    dim = expected_dim if expected_dim is not None else _infer_vector_dim(vectors)
+    if dim is None:
+        return data
+    if pa.types.is_fixed_size_list(vectors.type) and vectors.type.list_size != dim:
+        vectors = _rebuild_as_list_vectors(vectors, vectors.type.value_type)
+
+    if pa.types.is_floating(vectors.type.value_type) or pa.types.is_integer(
+        vectors.type.value_type
+    ):
+        has_nan = has_nan_values(vectors)
+    else:
+        has_nan = pa.array([False] * len(vectors))
+    lengths = pc.list_value_length(vectors)
+    has_wrong_dim = pc.fill_null(pc.not_equal(lengths, dim), False)
+    is_bad = pc.or_(pc.or_(has_nan, has_wrong_dim), pc.is_null(lengths))
+
+    any_bad = pc.any(is_bad).as_py()
+    if any_bad:
+        if on_bad_vectors == "error":
+            problem = (
+                "has variable length vectors"
+                if pc.any(has_wrong_dim).as_py()
+                else "has NaNs or null values"
+            )
+            raise ValueError(
+                f"Vector column '{vector_column_name}' {problem}. "
+                "Set on_bad_vectors='drop' to remove them, "
+                "set on_bad_vectors='fill' and fill_value=<value> to replace them, "
+                "or set on_bad_vectors='null' to replace them with null."
+            )
+        elif on_bad_vectors == "fill":
+            if fill_value is None:
+                raise ValueError(
+                    "`fill_value` must not be None if `on_bad_vectors` is 'fill'"
+                )
+            vectors = _fill_bad_vector_values(vectors, dim, fill_value)
+        elif on_bad_vectors not in ("drop", "null"):
+            raise ValueError(f"Invalid value for on_bad_vectors: {on_bad_vectors}")
+
+    if vectors is not original_vectors:
+        rows = _rebuild_multivectors(rows, vectors)
+    if any_bad and on_bad_vectors in ("drop", "null"):
+        bad_rows = _bad_multivector_rows(rows, is_bad)
+        if on_bad_vectors == "drop":
+            data = data.set_column(position, vector_column_name, rows)
+            return data.filter(pa.array(~bad_rows))
+        rows = pc.if_else(pa.array(bad_rows), pa.scalar(None, rows.type), rows)
+    return data.set_column(position, vector_column_name, rows)
+
+
+def _bad_multivector_rows(rows: pa.Array, is_bad: pa.BooleanArray) -> np.ndarray:
+    """Map a mask over ``rows.flatten()`` to a mask over ``rows``."""
+    parents = pc.list_parent_indices(rows)
+    if rows.null_count:
+        # Match flatten(), which skips the vectors under null rows.
+        parents = pc.filter(parents, pc.take(pc.is_valid(rows), parents))
+    mask = np.zeros(len(rows), dtype=bool)
+    mask[np.asarray(pc.filter(parents, is_bad))] = True
+    return mask
+
+
+def _rebuild_multivectors(rows: pa.Array, vectors: pa.Array) -> pa.Array:
+    """Return ``rows`` with ``vectors`` as the flattened vectors."""
+    large = pa.types.is_large_list(rows.type)
+    lengths = np.asarray(pc.fill_null(pc.list_value_length(rows), 0), dtype=np.int64)
+    offsets = np.zeros(len(rows) + 1, dtype=np.int64)
+    np.cumsum(lengths, out=offsets[1:])
+    vector_field = rows.type.value_field.with_type(vectors.type)
+    make_list = pa.large_list if large else pa.list_
+    array_class = pa.LargeListArray if large else pa.ListArray
+    return array_class.from_arrays(
+        pa.array(offsets, type=pa.int64() if large else pa.int32()),
+        vectors,
+        type=make_list(vector_field),
+        mask=pc.is_null(rows) if rows.null_count else None,
+    )
 
 
 @lru_cache(maxsize=None)
@@ -11645,6 +11868,9 @@ class AsyncTable:
         on_bad_vectors: str, default "error"
             How to handle vectors with incorrect sizes, NaNs, or null elements.
             One of "error", "drop", "fill", "null".
+            For a multivector column (a list of vectors per row), a row is bad if
+            any of its vectors is null or bad, and "fill" repairs each vector of the
+            row. Null and empty multivector rows are kept.
         fill_value: float, default 0.
             The value to use when filling vectors. Only used if on_bad_vectors="fill".
         progress: callable or tqdm-like, optional
