@@ -447,6 +447,51 @@ def _execute_server_side_query(
     return _arrow_ipc_to_record_batch_reader(ipc_bytes)
 
 
+def _count_via_namespace(
+    namespace_client: LanceNamespace,
+    table_id: List[str],
+    filter_sql: Optional[str],
+    *,
+    branch: Optional[str] = None,
+    version: Optional[int] = None,
+    cheapest_column: Optional[str] = None,
+) -> int:
+    """Count rows on the namespace server without transferring payloads.
+
+    Uses the scalar ``count_table_rows`` operation with the handle's
+    branch/pinned-version selectors and the filter as its predicate,
+    so the response is O(1) and the server authorizes the count on
+    the selected snapshot. Clients that do not implement the
+    operation fall back to a QueryTable count projecting only the
+    cheapest column, whose response does not scale with payload
+    width. Authorization and other errors propagate.
+    """
+    from lance_namespace_urllib3_client.models.count_table_rows_request import (
+        CountTableRowsRequest,
+    )
+
+    kwargs: dict = {"id": table_id}
+    if branch is not None:
+        kwargs["branch"] = branch
+    if version is not None:
+        kwargs["version"] = version
+    if filter_sql is not None:
+        kwargs["predicate"] = filter_sql
+    try:
+        return int(namespace_client.count_table_rows(CountTableRowsRequest(**kwargs)))
+    except (AttributeError, NotImplementedError):
+        if cheapest_column is None:
+            raise
+    from lancedb.query import Query
+
+    query = Query(filter=filter_sql) if filter_sql is not None else Query()
+    query.columns = [cheapest_column]
+    reader = _execute_server_side_query(
+        namespace_client, table_id, query, branch=branch, version=version
+    )
+    return sum(batch.num_rows for batch in reader)
+
+
 def _data_to_arrow_ipc(
     data: Optional["DATA"],
     schema: Optional[Union[pa.Schema, LanceModel]],

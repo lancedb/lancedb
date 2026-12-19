@@ -45,6 +45,7 @@ from typing_extensions import Annotated
 
 from lancedb._lancedb import (
     _parse_field_path,
+    _pin_hybrid_snapshot,
     _share_hybrid_subquery_filter,
     _uses_sql_subquery_filter,
     fts_query_to_json,
@@ -2458,6 +2459,9 @@ class Query(pydantic.BaseModel):
     # Internal: forces namespace-backed queries to execute against the local
     # embedded table instead of using QueryTable pushdown.
     _force_local_namespace: bool = pydantic.PrivateAttr(default=False)
+    # Internal: hybrid legs pin both namespace requests to one resolved
+    # version so a commit between the leg reads cannot mix generations.
+    _namespace_pinned_version: Optional[int] = pydantic.PrivateAttr(default=None)
 
     # Internal: tracks whether limit()/offset() was called explicitly by the user
     # (independent of implicit defaults like _limit = 10 on search builders).
@@ -4485,6 +4489,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         self._str_query = str_query
         self._fast_search = fast_search
         self._force_local_namespace = False
+        self._namespace_pinned_version: Optional[int] = None
 
     def metric(self, metric: Literal["l2", "cosine", "dot"]) -> LanceVectorQueryBuilder:
         """Set the distance metric to use.
@@ -4947,6 +4952,8 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         # Preserve the local-execution requirement when converting to a Query.
         if self._force_local_namespace:
             query._force_local_namespace = True
+        if self._namespace_pinned_version is not None:
+            query._namespace_pinned_version = self._namespace_pinned_version
         return self._attach_pagination(query)
 
     def to_query_object(self) -> Query:
@@ -5175,6 +5182,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         self._fts_columns = fts_columns
         self._wand_factor = None
         self._force_local_namespace = False
+        self._namespace_pinned_version: Optional[int] = None
 
     def _force_local_namespace_execution(self) -> "LanceFtsQueryBuilder":
         """Mark this FTS query to always execute locally (never namespace pushdown).
@@ -5336,6 +5344,8 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         )
         if self._force_local_namespace:
             query._force_local_namespace = True
+        if self._namespace_pinned_version is not None:
+            query._namespace_pinned_version = self._namespace_pinned_version
         return self._attach_pagination(query)
 
     def output_schema(self) -> pa.Schema:
@@ -6066,7 +6076,36 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         if late_materialize:
             fts_query.select(["_score"]).with_row_id(True)
             vector_query.select(["_distance"]).with_row_id(True)
+        self._pin_hybrid_legs_to_one_snapshot(fts_query, vector_query)
         return late_materialize, batched_vector_query
+
+    def _pin_hybrid_legs_to_one_snapshot(
+        self,
+        fts_query: "LanceFtsQueryBuilder",
+        vector_query: "LanceVectorQueryBuilder",
+    ) -> None:
+        """Pin both legs' namespace requests to one resolved version.
+
+        When both legs push down on a live handle, each request would
+        otherwise read the branch's latest at its own moment, and a
+        commit between the FTS and vector reads could mix generations
+        in one result. A checked-out handle already pins both requests.
+        Legs forced local need no pin: they share the local snapshot
+        handling of the Embedded path.
+        """
+        table = self._table
+        if table is None:
+            return
+        operations = getattr(table, "_pushdown_operations", None)
+        if not isinstance(operations, (set, frozenset)) or "QueryTable" not in operations:
+            return
+        if getattr(table, "_checkout_version", None) is not None:
+            return
+        if fts_query._force_local_namespace or vector_query._force_local_namespace:
+            return
+        version = table.version
+        fts_query._namespace_pinned_version = version
+        vector_query._namespace_pinned_version = version
 
     def _run_hybrid(
         self,
@@ -8965,6 +9004,11 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
             query = self.to_query_object()
             query.limit = 2**31 - 1
             query.offset = None
+            # Counting needs only the match count: project the score
+            # column alone so the response does not scale with payload
+            # width (mirrors the Rust FTS count projection).
+            query.columns = ["_score"]
+            query.with_row_id = False
             if self._table._uses_python_query_pushdown(query):
                 reader = await self._table._execute_query(query)
                 return sum(batch.num_rows for batch in reader)
@@ -9745,6 +9789,9 @@ async def _execute_hybrid_subquery_legs(
     *,
     schema: Optional[pa.Schema] = None,
 ) -> tuple[pa.Table, pa.Table]:
+    # Pin both legs to one snapshot before either reads: the resolved
+    # branch version when both push down, otherwise one local snapshot.
+    fts._inner, vector._inner = await _pin_hybrid_snapshot(fts._inner, vector._inner)
     fts._inner, vector._inner = await _share_hybrid_subquery_filter(
         fts._inner, vector._inner
     )
@@ -10081,6 +10128,12 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
                 fts_query, vec_query, timeout, schema=schema
             )
         else:
+            # Pin both legs to one snapshot before either reads: the
+            # resolved branch version when both push down, otherwise
+            # one local snapshot.
+            fts_query._inner, vec_query._inner = await _pin_hybrid_snapshot(
+                fts_query._inner, vec_query._inner
+            )
             fts_results, vector_results = await asyncio.gather(
                 _execute_hybrid_leg_arrow(fts_query, timeout, schema),
                 _execute_hybrid_leg_arrow(vec_query, timeout, schema),

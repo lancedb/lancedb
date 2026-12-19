@@ -311,6 +311,64 @@ def _querytable_pushdown_configured(
     )
 
 
+def _cheapest_count_column(schema: pa.Schema) -> Optional[str]:
+    """The narrowest column for a QueryTable count fallback.
+
+    Fixed-width scalars rank by byte width; variable-width and nested
+    types rank last, so the count response scales with the cheapest
+    column instead of the widest payload.
+    """
+
+    def width(data_type: pa.DataType) -> int:
+        if pa.types.is_boolean(data_type) or pa.types.is_int8(data_type) or pa.types.is_uint8(data_type):
+            return 1
+        if pa.types.is_int16(data_type) or pa.types.is_uint16(data_type) or pa.types.is_float16(data_type):
+            return 2
+        if (
+            pa.types.is_int32(data_type)
+            or pa.types.is_uint32(data_type)
+            or pa.types.is_float32(data_type)
+            or pa.types.is_date32(data_type)
+            or pa.types.is_time32(data_type)
+        ):
+            return 4
+        if (
+            pa.types.is_int64(data_type)
+            or pa.types.is_uint64(data_type)
+            or pa.types.is_float64(data_type)
+            or pa.types.is_date64(data_type)
+            or pa.types.is_timestamp(data_type)
+            or pa.types.is_time64(data_type)
+        ):
+            return 8
+        if pa.types.is_decimal128(data_type):
+            return 16
+        if pa.types.is_decimal256(data_type):
+            return 32
+        if pa.types.is_fixed_size_binary(data_type):
+            return max(data_type.byte_width, 0)
+        if pa.types.is_fixed_size_list(data_type):
+            return width(data_type.value_type) * max(data_type.list_size, 0)
+        return 1 << 62
+
+    if not schema.names:
+        return None
+    return min(
+        enumerate(schema),
+        key=lambda item: (width(item[1].type), item[0]),
+    )[1].name
+
+
+def _count_query(filter_sql: Optional[str]) -> Query:
+    """The admission probe for a namespace count.
+
+    The count itself runs through the scalar count operation (see
+    ``_count_via_namespace``); this query only decides whether the
+    filter may execute server-side.
+    """
+    return Query(filter=filter_sql) if filter_sql is not None else Query()
+
+
 def _check_analyze_plan_allowed(
     branch: Optional[str], version: Optional[int], pushdown_configured: bool
 ) -> None:
@@ -7824,10 +7882,19 @@ class LanceTable(Table):
         # client, so delegating would count in Embedded and bypass server
         # authorization on branch/pinned handles.
         sql = _filter_to_sql(filter)
-        query = Query(filter=sql) if sql is not None else Query()
+        query = _count_query(sql)
         if self._uses_python_query_pushdown(query):
-            reader = self._execute_query(query)
-            return sum(batch.num_rows for batch in reader)
+            from lancedb.namespace import _count_via_namespace
+
+            branch, version = self._querytable_selectors()
+            return _count_via_namespace(
+                self._namespace_client,
+                self._namespace_path + [self.name],
+                sql,
+                branch=branch,
+                version=version,
+                cheapest_column=_cheapest_count_column(self.schema),
+            )
         return LOOP.run(self._table.count_rows(filter))
 
     def __repr__(self) -> str:
@@ -9083,6 +9150,9 @@ class LanceTable(Table):
 
         table_id = self._namespace_path + [self.name]
         branch, version = self._querytable_selectors()
+        pinned = getattr(query, "_namespace_pinned_version", None)
+        if pinned is not None:
+            version = pinned
         return _execute_server_side_query(
             self._namespace_client, table_id, query, branch=branch, version=version
         )
@@ -10927,14 +10997,23 @@ class AsyncTable:
             A SQL where clause or expression to filter the rows to count.
         """
         sql = _filter_to_sql(filter)
-        query = Query(filter=sql) if sql is not None else Query()
+        query = _count_query(sql)
         if self._uses_python_query_pushdown(query):
-            # The QueryTable protocol has no count operation, so count the
-            # rows of the server-side query. The request carries the
-            # handle's branch/pinned-version selectors, and namespace
-            # errors propagate instead of falling back to Embedded.
-            reader = await self._execute_query(query)
-            return sum(batch.num_rows for batch in reader)
+            # Count on the namespace server (scalar count operation,
+            # payload-free QueryTable fallback) with the handle's
+            # branch/pinned-version selectors; namespace errors
+            # propagate instead of falling back to Embedded.
+            from lancedb.namespace import _count_via_namespace
+
+            branch, version = self._querytable_selectors()
+            return _count_via_namespace(
+                self._namespace_client,
+                self._namespace_path + [self.name],
+                sql,
+                branch=branch,
+                version=version,
+                cheapest_column=_cheapest_count_column(await self.schema()),
+            )
         return await self._inner.count_rows(sql)
 
     async def head(self, n=5) -> pa.Table:
@@ -12331,6 +12410,9 @@ class AsyncTable:
 
         table_id = self._namespace_path + [self.name]
         branch, version = self._querytable_selectors()
+        pinned = getattr(query, "_namespace_pinned_version", None)
+        if pinned is not None:
+            version = pinned
         return _execute_server_side_query(
             self._namespace_client, table_id, query, branch=branch, version=version
         )
@@ -12360,6 +12442,11 @@ class AsyncTable:
 
         async_query = self._sync_query_to_async(query)
         async_query._blob_row_id_prepared = query._blob_row_id_prepared
+        pinned = getattr(query, "_namespace_pinned_version", None)
+        if pinned is not None and hasattr(async_query._inner, "_pin_namespace_version"):
+            # Hybrid legs carry one resolved version so both Rust-routed
+            # namespace requests read the same snapshot server-side.
+            async_query._inner = await async_query._inner._pin_namespace_version(pinned)
 
         return await async_query.to_batches(
             max_batch_length=batch_size, timeout=timeout
@@ -12385,6 +12472,9 @@ class AsyncTable:
 
         async_query = self._sync_query_to_async(query)
         async_query._blob_row_id_prepared = query._blob_row_id_prepared
+        pinned = getattr(query, "_namespace_pinned_version", None)
+        if pinned is not None and hasattr(async_query._inner, "_pin_namespace_version"):
+            async_query._inner = await async_query._inner._pin_namespace_version(pinned)
         return await async_query._execute_eager(timeout=timeout)
 
     async def _explain_plan(self, query: Query, verbose: Optional[bool]) -> str:

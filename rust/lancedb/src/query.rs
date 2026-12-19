@@ -1705,6 +1705,17 @@ pub struct Query {
 }
 
 impl Query {
+    /// Pin this query's namespace requests to `version` on the handle's
+    /// current branch, so separately executed hybrid legs read one
+    /// snapshot server-side.
+    #[doc(hidden)]
+    pub async fn pin_namespace_version(&mut self, version: u64) -> Result<()> {
+        if let Some(table) = self.parent.as_native() {
+            let pinned = crate::table::query::pinned_namespace_table(table, version).await?;
+            self.parent = Arc::new(pinned);
+        }
+        Ok(())
+    }
     /// Bind this request to an independent snapshot of the same table.
     #[doc(hidden)]
     pub fn with_query_snapshot(mut self, snapshot: &crate::Table) -> Self {
@@ -2548,6 +2559,27 @@ impl VectorQuery {
     pub fn bypass_vector_index(mut self) -> Self {
         self.request.use_index = false;
         self
+    }
+
+    /// Pin both hybrid legs to one snapshot: the resolved branch version
+    /// when both legs push down to the namespace server, otherwise one
+    /// local snapshot. Used by language bindings that execute the legs
+    /// separately instead of through `execute_hybrid`.
+    #[doc(hidden)]
+    pub async fn pin_hybrid_snapshot_with(&mut self, fts_query: &mut Query) -> Result<()> {
+        self.pin_hybrid_base_snapshot(fts_query).await
+    }
+
+    /// Pin this query's namespace requests to `version` on the handle's
+    /// current branch, so separately executed hybrid legs read one
+    /// snapshot server-side.
+    #[doc(hidden)]
+    pub async fn pin_namespace_version(&mut self, version: u64) -> Result<()> {
+        if let Some(table) = self.parent.as_native() {
+            let pinned = crate::table::query::pinned_namespace_table(table, version).await?;
+            self.parent = Arc::new(pinned);
+        }
+        Ok(())
     }
 
     async fn pin_hybrid_base_snapshot(&mut self, fts_query: &mut Query) -> Result<()> {

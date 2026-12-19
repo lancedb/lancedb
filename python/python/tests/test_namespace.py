@@ -3967,3 +3967,216 @@ def test_namespace_pushdown_sync_execute_arrow_probes_rte_once(tmp_path):
     assert sorted(result["id"].to_pylist()) == [1, 2]
     assert probes == 1
     assert len(calls) == 1
+
+
+class _RecordingDirectoryNamespace(LanceNamespace):
+    """DirectoryNamespace delegate recording requests and response sizes."""
+
+    def __init__(self, root, table_name="t"):
+        from lance.namespace import DirectoryNamespace
+
+        self.root = Path(root)
+        self.table_name = table_name
+        self.backend = DirectoryNamespace(root=str(root), manifest_enabled="false")
+        self.requests = []
+        self.response_sizes = []
+
+    def namespace_id(self):
+        return f"recording:{self.root}"
+
+    def describe_table(self, request):
+        return DescribeTableResponse(
+            location=str(self.root / f"{self.table_name}.lance")
+        )
+
+    def query_table(self, request):
+        self.requests.append(request)
+        data = self.backend.query_table(request).data
+        self.response_sizes.append(len(data))
+        return data
+
+    def count_table_rows(self, request):
+        return self.backend.count_table_rows(request)
+
+
+def test_namespace_count_rows_does_not_transfer_payloads(tmp_path):
+    """count_rows must not download payload columns (gatekeeper #5038)."""
+    pytest.importorskip("lance.namespace")
+    lancedb.connect(tmp_path).create_table(
+        "t", [{"id": i, "payload": bytes([i]) * 1024 * 1024} for i in range(16)]
+    )
+    ns = _RecordingDirectoryNamespace(tmp_path)
+    db = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    table = db.open_table("t")
+
+    assert table.count_rows() == 16
+    assert table.count_rows("id >= 8") == 8
+    # Scalar counts cross no QueryTable payload; any fallback request
+    # projects only the cheapest column.
+    for request, size in zip(ns.requests, ns.response_sizes):
+        assert size < 1024 * 1024
+        assert request.columns is not None
+        assert request.columns.column_names == ["id"]
+
+
+@pytest.mark.asyncio
+async def test_async_namespace_count_rows_does_not_transfer_payloads(tmp_path):
+    pytest.importorskip("lance.namespace")
+    lancedb.connect(tmp_path).create_table(
+        "t", [{"id": i, "payload": bytes([i]) * 1024 * 1024} for i in range(16)]
+    )
+    ns = _RecordingDirectoryNamespace(tmp_path)
+    db = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    table = db.open_table("t")._table
+
+    assert await table.count_rows() == 16
+    for request, size in zip(ns.requests, ns.response_sizes):
+        assert size < 1024 * 1024
+        assert request.columns is not None
+        assert request.columns.column_names == ["id"]
+
+
+def test_namespace_fts_count_does_not_transfer_payloads(tmp_path):
+    pytest.importorskip("lance.namespace")
+    table = lancedb.connect(tmp_path).create_table(
+        "t",
+        [
+            {"id": i, "text": "gripper", "payload": bytes([i]) * 256 * 1024}
+            for i in range(8)
+        ],
+    )
+    table.create_index("text", config=FTS())
+    ns = _RecordingDirectoryNamespace(tmp_path)
+    db = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    pushed = db.open_table("t")
+
+    assert pushed.search("gripper", query_type="fts").count_rows() == 8
+    assert ns.requests
+    for request, size in zip(ns.requests, ns.response_sizes):
+        assert size < 256 * 1024
+        columns = request.columns.column_names if request.columns else None
+        assert columns == ["_score"]
+
+
+def test_branch_vector_offset_not_pushed_down_short(tmp_path):
+    """Branch vector limit(2).offset(1) must return a full page of 2."""
+    pytest.importorskip("lance.namespace")
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "t",
+        [
+            {"id": 1, "vector": [0.0, 0.0]},
+            {"id": 2, "vector": [1.0, 0.0]},
+            {"id": 3, "vector": [2.0, 0.0]},
+        ],
+    )
+    branch = table.branches.create("exp", from_version=1)
+    ns = _RecordingDirectoryNamespace(tmp_path)
+    pushed_db = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    pushed_branch = pushed_db.open_table("t", branch="exp")
+
+    result = pushed_branch.search([0.0, 0.0]).limit(2).offset(1).to_arrow()
+    assert result["id"].to_pylist() == [2, 3]
+    # The offset page must not be served by a k=limit namespace request.
+    for request in ns.requests:
+        assert not (request.k == 2 and request.offset)
+
+
+def test_live_branch_hybrid_legs_share_one_snapshot(tmp_path):
+    """Both pushed hybrid legs must carry one pinned branch version."""
+    pytest.importorskip("lance.namespace")
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "t",
+        [
+            {"id": 1, "vector": [0.0, 0.0], "text": "hello world"},
+            {"id": 2, "vector": [1.0, 1.0], "text": "hello there"},
+            {"id": 3, "vector": [2.0, 2.0], "text": "hello again"},
+        ],
+    )
+    table.create_index("text", config=FTS())
+    branch = table.branches.create("exp", from_version=table.version)
+    branch_version = branch.version
+
+    ns = _RecordingDirectoryNamespace(tmp_path)
+    pushed_db = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    pushed_branch = pushed_db.open_table("t", branch="exp")
+
+    result = (
+        pushed_branch.search(query_type="hybrid")
+        .vector([0.0, 0.0])
+        .text("hello")
+        .limit(3)
+        .to_arrow()
+    )
+    assert set(result["id"].to_pylist()) == {1, 2, 3}
+    assert len(ns.requests) == 2
+    for request in ns.requests:
+        assert request.branch == "exp"
+        assert request.version == branch_version
+
+
+def test_live_branch_hybrid_commit_between_legs_stays_pinned(tmp_path):
+    """A commit landing between the leg reads must not enter the result."""
+    pytest.importorskip("lance.namespace")
+    from lance.namespace import DirectoryNamespace
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "t",
+        [
+            {"id": 1, "vector": [0.0, 0.0], "text": "hello world"},
+            {"id": 2, "vector": [1.0, 1.0], "text": "hello there"},
+        ],
+    )
+    table.create_index("text", config=FTS())
+    branch = table.branches.create("exp", from_version=table.version)
+    backend = DirectoryNamespace(root=str(tmp_path), manifest_enabled="false")
+    requests = []
+    committed = []
+
+    class CommittingNamespace(LanceNamespace):
+        def namespace_id(self):
+            return f"committing:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            requests.append(request)
+            data = backend.query_table(request).data
+            if not committed:
+                committed.append(True)
+                # Land a commit on the branch after the first leg read.
+                branch.add(
+                    [{"id": 3, "vector": [0.1, 0.1], "text": "hello late"}]
+                )
+            return data
+
+    pushed_db = LanceNamespaceDBConnection(
+        CommittingNamespace(), namespace_client_pushdown_operations=["QueryTable"]
+    )
+    pushed_branch = pushed_db.open_table("t", branch="exp")
+
+    result = (
+        pushed_branch.search(query_type="hybrid")
+        .vector([0.0, 0.0])
+        .text("hello")
+        .limit(3)
+        .to_arrow()
+    )
+    assert committed, "the between-legs commit must actually land"
+    assert 3 not in result["id"].to_pylist()
+    versions = {request.version for request in requests}
+    assert len(versions) == 1
+    assert versions != {None}
