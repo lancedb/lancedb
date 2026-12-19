@@ -53,7 +53,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
     pooling_func : typing.Callable, optional
         A function to use for pooling when `pooling_strategy` is "lambda".
     pool_factor : int
-        Factor to reduce sequence length if token pooling is enabled (default 2).
+        Positive reduction factor for hierarchical token pooling (default 2).
     quantization_config : Optional[BitsAndBytesConfig]
         Quantization configuration for the model. (default None, bitsandbytes needed)
     batch_size : int
@@ -69,7 +69,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
     use_token_pooling: bool = True
     pooling_strategy: Optional[str] = "hierarchical"
     pooling_func: Optional[Any] = None
-    pool_factor: int = 2
+    pool_factor: int = Field(default=2, gt=0)
     quantization_config: Optional[Any] = None
     batch_size: int = Field(default=2, gt=0)
     offload_folder: Optional[str] = None
