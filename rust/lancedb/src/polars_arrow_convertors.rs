@@ -12,8 +12,11 @@
 /// requires a feature flagged dependency on arrow-rs. The version of arrow-rs
 /// depended on by polars-arrow and LanceDB may not be compatible,
 /// which necessitates using the C FFI.
+///
+/// The Polars Rust API changes between minor releases. This module sticks to
+/// the subset that is the same across every version allowed in Cargo.toml.
 use crate::error::Result;
-use polars::prelude::{DataFrame, Series};
+use polars::prelude::{Column, CompatLevel, DataFrame, Series};
 use std::{mem, sync::Arc};
 
 /// When interpreting Polars dataframes as polars-arrow record batches,
@@ -23,19 +26,22 @@ use std::{mem, sync::Arc};
 /// for string view types from polars-arrow to arrow-rs are not yet implemented.
 /// See: https://lists.apache.org/thread/w88tpz76ox8h3rxkjl4so6rg3f1rv7wt for the
 /// differences in the types.
-pub const POLARS_ARROW_FLAVOR: bool = false;
+pub const POLARS_COMPAT_LEVEL: CompatLevel = CompatLevel::oldest();
 const IS_ARRAY_NULLABLE: bool = true;
 
-/// Converts a Polars DataFrame schema to an Arrow RecordBatch schema.
-pub fn convert_polars_df_schema_to_arrow_rb_schema(
-    polars_df_schema: polars::prelude::Schema,
+/// Converts the fields of a Polars DataFrame to an Arrow RecordBatch schema.
+pub fn convert_polars_df_fields_to_arrow_rb_schema(
+    polars_df_fields: &[polars::prelude::Field],
 ) -> Result<Arc<arrow_schema::Schema>> {
-    let arrow_fields: Result<Vec<arrow_schema::Field>> = polars_df_schema
-        .into_iter()
-        .map(|(name, df_dtype)| {
-            let polars_arrow_dtype = df_dtype.to_arrow(POLARS_ARROW_FLAVOR);
-            let polars_field =
-                polars_arrow::datatypes::Field::new(name, polars_arrow_dtype, IS_ARRAY_NULLABLE);
+    let arrow_fields: Result<Vec<arrow_schema::Field>> = polars_df_fields
+        .iter()
+        .map(|field| {
+            let polars_arrow_dtype = field.dtype().to_arrow(POLARS_COMPAT_LEVEL);
+            let polars_field = polars_arrow::datatypes::Field::new(
+                field.name().clone(),
+                polars_arrow_dtype,
+                IS_ARRAY_NULLABLE,
+            );
             convert_polars_arrow_field_to_arrow_rs_field(polars_field)
         })
         .collect();
@@ -51,10 +57,7 @@ pub fn convert_arrow_rb_schema_to_polars_df_schema(
         .iter()
         .map(|arrow_rs_field| {
             let polars_arrow_field = convert_arrow_rs_field_to_polars_arrow_field(arrow_rs_field)?;
-            Ok(polars::prelude::Field::new(
-                arrow_rs_field.name(),
-                polars::datatypes::DataType::from(polars_arrow_field.data_type()),
-            ))
+            Ok(polars::prelude::Field::from(&polars_arrow_field))
         })
         .collect();
     Ok(polars::prelude::Schema::from_iter(polars_df_fields?))
@@ -65,20 +68,20 @@ pub fn convert_arrow_rb_to_polars_df(
     arrow_rb: &arrow::record_batch::RecordBatch,
     polars_schema: &polars::prelude::Schema,
 ) -> Result<DataFrame> {
-    let mut columns: Vec<Series> = Vec::with_capacity(arrow_rb.num_columns());
+    let mut columns: Vec<Column> = Vec::with_capacity(arrow_rb.num_columns());
 
-    for (i, column) in arrow_rb.columns().iter().enumerate() {
-        let polars_df_dtype = polars_schema.try_get_at_index(i)?.1;
-        let polars_arrow_dtype = polars_df_dtype.to_arrow(POLARS_ARROW_FLAVOR);
+    for (column, (name, polars_df_dtype)) in arrow_rb.columns().iter().zip(polars_schema.iter()) {
+        let polars_arrow_dtype = polars_df_dtype.to_arrow(POLARS_COMPAT_LEVEL);
         let polars_array =
             convert_arrow_rs_array_to_polars_arrow_array(column, polars_arrow_dtype)?;
-        columns.push(Series::from_arrow(
-            polars_schema.try_get_at_index(i)?.0,
-            polars_array,
-        )?);
+        columns.push(Series::from_arrow(name.clone(), polars_array)?.into());
     }
 
-    Ok(DataFrame::from_iter(columns))
+    // `DataFrame::new` changed its signature in 0.53, but `hstack_mut` onto an
+    // empty frame behaves the same in every supported version.
+    let mut df = DataFrame::default();
+    df.hstack_mut(&columns)?;
+    Ok(df)
 }
 
 /// Converts a polars-arrow Arrow array to an arrow-rs Arrow array.
@@ -97,7 +100,7 @@ pub fn convert_polars_arrow_array_to_arrow_rs_array(
 /// Converts an arrow-rs Arrow array to a polars-arrow Arrow array.
 fn convert_arrow_rs_array_to_polars_arrow_array(
     arrow_rs_array: &Arc<dyn arrow_array::Array>,
-    polars_arrow_dtype: polars::datatypes::ArrowDataType,
+    polars_arrow_dtype: polars_arrow::datatypes::ArrowDataType,
 ) -> Result<Box<dyn polars_arrow::array::Array>> {
     let arrow_c_array = arrow::ffi::FFI_ArrowArray::new(&arrow_rs_array.to_data());
     // Safety: `polars_arrow::ffi::ArrowArray` has the same memory layout as `arrow::ffi::FFI_ArrowArray`.
@@ -114,7 +117,7 @@ fn convert_polars_arrow_field_to_arrow_rs_field(
         unsafe { mem::transmute::<_, _>(polars_c_schema) };
     let arrow_rs_dtype = arrow_schema::DataType::try_from(&arrow_c_schema)?;
     Ok(arrow_schema::Field::new(
-        polars_arrow_field.name,
+        polars_arrow_field.name.as_str(),
         arrow_rs_dtype,
         IS_ARRAY_NULLABLE,
     ))
@@ -123,8 +126,9 @@ fn convert_polars_arrow_field_to_arrow_rs_field(
 fn convert_arrow_rs_field_to_polars_arrow_field(
     arrow_rs_field: &arrow_schema::Field,
 ) -> Result<polars_arrow::datatypes::Field> {
-    let arrow_rs_dtype = arrow_rs_field.data_type();
-    let arrow_c_schema = arrow::ffi::FFI_ArrowSchema::try_from(arrow_rs_dtype)?;
+    // Export the whole field rather than just its type, so the name survives
+    // the round trip through the C interface.
+    let arrow_c_schema = arrow::ffi::FFI_ArrowSchema::try_from(arrow_rs_field)?;
     // Safety: `polars_arrow::ffi::ArrowSchema` has the same memory layout as `arrow::ffi::FFI_ArrowSchema`.
     let polars_c_schema: polars_arrow::ffi::ArrowSchema =
         unsafe { mem::transmute::<_, _>(arrow_c_schema) };
