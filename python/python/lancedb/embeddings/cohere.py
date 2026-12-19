@@ -258,19 +258,19 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
             texts, partial(self.generate_embeddings, input_type=input_type)
         )
 
-    def generate_embeddings(
-        self, texts: Union[List[str], np.ndarray], *args, **kwargs
-    ) -> List[np.array]:
+    def generate_embeddings(self, texts: TEXT, *args, **kwargs) -> List[np.array]:
         """
         Get the embeddings for the given texts
 
         Parameters
         ----------
-        texts: list[str] or np.ndarray (of str)
+        texts: str, list[str], np.ndarray, pyarrow.Array, or pyarrow.ChunkedArray
             The texts to embed
         """
         if self.base_url is not None:
             return self._embed_v2(texts, "search_document")
+        texts = self.sanitize_input(texts)
+        kwargs["input_type"] = kwargs.get("input_type") or self.source_input_type
         return self._embed_v1(texts, max_retries=0, **kwargs)
 
     def _embed_v1(
