@@ -199,6 +199,7 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
             return []
         model = self.get_model()
         embeddings = [None] * len(pairs)
+        expected_width = None
         # sentence-transformers takes one prompt per call, so the texts of each
         # instruction are encoded together and put back in input order.
         for prompt in dict.fromkeys(prompt for prompt, _ in pairs):
@@ -215,6 +216,14 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
             # A group must return one 2D numeric embedding per text. Otherwise
             # 1D outputs or zip() can drop embeddings or store scalars.
             encoded = _validate_group_embeddings(type(self).__name__, res, len(indices))
+            width = len(encoded[0])
+            if expected_width is None:
+                expected_width = width
+            elif width != expected_width:
+                raise ValueError(
+                    f"{type(self).__name__} returned inconsistent embedding widths "
+                    "across instruction groups"
+                )
             for i, embedding in zip(indices, encoded):
                 embeddings[i] = embedding
         return embeddings
