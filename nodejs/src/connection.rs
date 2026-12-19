@@ -17,6 +17,7 @@ use crate::error::NapiErrorExt;
 use crate::header::JsHeaderProvider;
 use crate::table::Table;
 use lancedb::connection::{ConnectBuilder, Connection as LanceDBConnection, connect_namespace};
+use lancedb::table::NaNVectorBehavior;
 
 use lance_namespace::models::{
     CreateNamespaceRequest, DescribeNamespaceRequest, DropNamespaceRequest,
@@ -274,7 +275,11 @@ impl Connection {
         let batches = ipc_file_to_batches(buf.to_vec())
             .map_err(|e| napi::Error::from_reason(format!("Failed to read IPC file: {}", e)))?;
         let mode = Self::parse_create_mode_str(&mode)?;
-        let mut builder = self.get_inner()?.create_table(&name, batches).mode(mode);
+        let mut builder = self
+            .get_inner()?
+            .create_table(&name, batches)
+            .mode(mode)
+            .on_nan_vectors(NaNVectorBehavior::Keep);
 
         builder = builder.namespace(namespace_path.unwrap_or_default());
 

@@ -47,9 +47,24 @@ impl CreateTableBuilder {
     ///
     /// By default, any vectors containing NaN values or null elements will be
     /// rejected with an error, since these vectors cannot be indexed for search.
-    /// Whole null vectors are allowed. Setting this to `Keep` will allow NaN values
-    /// and null elements to be added to the table, but these vectors will not be
-    /// indexed and will not be searchable.
+    /// Whole null vectors are allowed. Setting this to [`NaNVectorBehavior::Keep`]
+    /// will allow NaN values and null elements to be added to the table, but these
+    /// vectors will not be indexed and will not be searchable.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use arrow_array::RecordBatch;
+    /// # use lancedb::{Connection, table::NaNVectorBehavior};
+    /// # async fn create(db: &Connection, data: Vec<RecordBatch>) -> lancedb::Result<()> {
+    /// let table = db
+    ///     .create_table("my_table", data)
+    ///     .on_nan_vectors(NaNVectorBehavior::Keep)
+    ///     .execute()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn on_nan_vectors(mut self, behavior: NaNVectorBehavior) -> Self {
         self.on_nan_vectors = behavior;
         self
