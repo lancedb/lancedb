@@ -785,3 +785,26 @@ def test_bedrock_text_cohere_validates_batch_response(
             table.add([{"text": "first"}, {"text": "second"}], on_bad_vectors="null")
         stub.assert_no_pending_responses()
     assert table.count_rows() == 0
+
+
+@pytest.mark.parametrize(
+    "model_name", ["amazon.titan-embed-text-v1", "cohere.embed-english-v3"]
+)
+@pytest.mark.parametrize("value", ["hello", None, ""])
+def test_bedrock_direct_generate_embeddings_accepts_scalar_numpy(model_name, value):
+    import numpy as np
+
+    func = get_registry().get("bedrock-text").create(name=model_name, max_retries=0)
+    client = (
+        _CohereBatchBedrockClient(ndims=2)
+        if model_name.startswith("cohere")
+        else _EmptyRejectingBedrockClient()
+    )
+    func.__dict__["client"] = client
+    vectors = func.generate_embeddings(np.array(value, dtype=object))
+    if value:
+        assert vectors == ([[5.0, 0.0]] if model_name.startswith("cohere") else [[5.0]])
+        assert len(client.calls) == 1
+    else:
+        assert vectors == [None]
+        assert client.calls == []
