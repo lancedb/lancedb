@@ -111,11 +111,16 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
         """
         return list(CURRENT_MODELS.keys())
 
-    def ndims(self):
-        return self._ndims
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if update and "name" in update:
+            # The SDK client is constructed for a specific model ID.
+            copied.__dict__.pop("_watsonx_client", None)
+            if hasattr(self, "_original_args"):
+                copied._original_args = {**copied._original_args, "name": copied.name}
+        return copied
 
-    @cached_property
-    def _ndims(self):
+    def ndims(self):
         if self.name not in MODELS_DIMS:
             raise ValueError(
                 f"Unknown model '{self.name}'. "
