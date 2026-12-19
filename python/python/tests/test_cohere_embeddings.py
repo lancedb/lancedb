@@ -239,7 +239,8 @@ def test_foundry_cohere_retries_only_failed_batch(foundry_cohere, monkeypatch):
     options, requests, statuses = foundry_cohere
     backoffs = []
     monkeypatch.setattr(
-        "lancedb.embeddings.utils.time", SimpleNamespace(sleep=backoffs.append)
+        "lancedb.embeddings.utils._wait_for_retry",
+        lambda delay, stop: backoffs.append(delay),
     )
     func = CohereEmbeddingFunction.create(**options, max_retries=1)
     texts = [f"document {index}" for index in range(96)] + ["matching document"]
@@ -300,7 +301,10 @@ def test_foundry_cohere_concurrent_batches_preserve_input_order(
 
 def test_foundry_cohere_rejects_invalid_inputs_and_vectors(foundry_cohere, monkeypatch):
     options, requests, _ = foundry_cohere
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", pytest.fail)
+    monkeypatch.setattr(
+        "lancedb.embeddings.utils._wait_for_retry",
+        lambda *_: pytest.fail("unexpected retry"),
+    )
     func = CohereEmbeddingFunction.create(**options)
     with pytest.raises(ValueError, match="unexpected dimension"):
         func.compute_query_embeddings_with_retry("wrong dimension")
@@ -328,7 +332,8 @@ def test_foundry_cohere_does_not_retry_or_follow_endpoint_redirect(
     table.add([{"text": "seed", "vector": [0.0] * 256}])
     backoffs = []
     monkeypatch.setattr(
-        "lancedb.embeddings.utils.time", SimpleNamespace(sleep=backoffs.append)
+        "lancedb.embeddings.utils._wait_for_retry",
+        lambda delay, stop: backoffs.append(delay),
     )
     statuses["redirected text"] = 307
 

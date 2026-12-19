@@ -152,7 +152,10 @@ def test_table_with_null_text(nvidia_api, tmp_path):
 @pytest.mark.parametrize("texts", [[b"image"], [["nested"]], [123]])
 def test_rejects_non_text(nvidia_api, monkeypatch, texts):
     requests, _ = nvidia_api
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", pytest.fail)
+    monkeypatch.setattr(
+        "lancedb.embeddings.utils._wait_for_retry",
+        lambda *_: pytest.fail("unexpected retry"),
+    )
     func = NvidiaEmbeddings.create()
     with pytest.raises(ValueError, match="text strings only"):
         func.compute_source_embeddings(texts)
@@ -204,7 +207,10 @@ def test_invalid_response_is_not_retried(nvidia_api, monkeypatch):
     import httpx
 
     requests, responses = nvidia_api
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", pytest.fail)
+    monkeypatch.setattr(
+        "lancedb.embeddings.utils._wait_for_retry",
+        lambda *_: pytest.fail("unexpected retry"),
+    )
     responses.append(httpx.Response(200, json={"data": []}))
     func = NvidiaEmbeddings.create(dim=128)
     with pytest.raises(ValueError, match="number of embeddings"):
@@ -254,7 +260,7 @@ def test_retry_policy(nvidia_api, monkeypatch, status, expected_calls):
     import openai
 
     requests, responses = nvidia_api
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", lambda _: None)
+    monkeypatch.setattr("lancedb.embeddings.utils._wait_for_retry", lambda *_: None)
     responses.append(httpx.Response(status, json={"error": {"message": "test error"}}))
     func = NvidiaEmbeddings.create(dim=128, max_retries=1)
     if expected_calls == 2:
@@ -270,7 +276,7 @@ def test_retry_resends_only_failed_batch(nvidia_api, monkeypatch):
     import httpx
 
     requests, responses = nvidia_api
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", lambda _: None)
+    monkeypatch.setattr("lancedb.embeddings.utils._wait_for_retry", lambda *_: None)
     vector = [1.0] + [0.0] * 127
     responses.append(
         httpx.Response(200, json={"data": [{"index": 0, "embedding": vector}]})

@@ -432,7 +432,7 @@ def test_oci_genai_rejects_malformed_embeddings_without_poisoning_cache(
     assert query_func.ndims() == 2
 
 
-@patch("time.sleep")
+@patch("lancedb.embeddings.utils._wait_for_retry")
 def test_oci_genai_auth_errors_are_not_retried(mock_sleep, fake_oci):
     _client(fake_oci).embed_text.side_effect = FakeServiceError(
         401, "NotAuthenticated", "The required information was not provided."
@@ -448,7 +448,7 @@ def test_oci_genai_auth_errors_are_not_retried(mock_sleep, fake_oci):
     mock_sleep.assert_not_called()
 
 
-@patch("time.sleep")
+@patch("lancedb.embeddings.utils._wait_for_retry")
 def test_oci_genai_server_errors_are_retried(mock_sleep, fake_oci):
     _client(fake_oci).embed_text.side_effect = FakeServiceError(
         500, "InternalError", "try again"

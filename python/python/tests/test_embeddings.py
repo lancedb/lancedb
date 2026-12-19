@@ -2135,7 +2135,7 @@ def test_embedding_retry_preserves_provider_error(max_retries, kind):
     func = cls.create(max_retries=max_retries)
     compute = getattr(func, f"compute_{kind}_embeddings_with_retry")
     inputs = "hello" if kind == "query" else ["hello"]
-    with patch("time.sleep") as sleep:
+    with patch("lancedb.embeddings.utils._wait_for_retry") as sleep:
         with pytest.raises(TimeoutError) as exc:
             compute(inputs)
     assert exc.value is original
@@ -2159,7 +2159,7 @@ def test_permanent_embedding_error_is_not_retried(tmp_path, status):
     db = lancedb.connect(tmp_path)
     table = db.create_table("t", schema=Schema)
 
-    with patch("time.sleep") as mock_sleep:
+    with patch("lancedb.embeddings.utils._wait_for_retry") as mock_sleep:
         with pytest.raises(Exception, match="The model `typo-embed` does not exist"):
             table.add([{"text": "hello"}])
         assert len(calls) == 1
@@ -2184,7 +2184,7 @@ def test_transient_embedding_error_is_retried_in_table_add(tmp_path):
     db = lancedb.connect(tmp_path)
     table = db.create_table("t", schema=Schema)
 
-    with patch("time.sleep") as mock_sleep:
+    with patch("lancedb.embeddings.utils._wait_for_retry") as mock_sleep:
         with pytest.raises(Exception, match="provider unavailable"):
             table.add([{"text": "hello"}])
 

@@ -37,7 +37,7 @@ def test_openai_missing_api_key_does_not_retry(
     model = get_registry().get("openai").create(base_url=base_url)
 
     with (
-        patch("time.sleep") as sleep,
+        patch("lancedb.embeddings.utils._wait_for_retry") as sleep,
         pytest.raises(MissingApiKeyError, match="OPENAI_API_KEY"),
     ):
         model.compute_source_embeddings_with_retry(["hello"])
@@ -85,7 +85,7 @@ def test_azure_openai_missing_config_does_not_retry(
     model = get_registry().get("openai").create(use_azure=True, max_retries=1)
 
     with (
-        patch("time.sleep") as sleep,
+        patch("lancedb.embeddings.utils._wait_for_retry") as sleep,
         pytest.raises(MissingEmbeddingConfigError, match=message),
     ):
         model.compute_source_embeddings_with_retry(["hello"])

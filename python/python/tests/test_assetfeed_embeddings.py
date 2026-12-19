@@ -139,7 +139,7 @@ def test_concurrent_batches_retry_only_failed_request(monkeypatch):
         value = 1.0 if text == "alpha" else 2.0
         return [SimpleNamespace(index=0, embedding=[value] * self.dim)]
 
-    monkeypatch.setattr("time.sleep", lambda _: None)
+    monkeypatch.setattr("lancedb.embeddings.utils._wait_for_retry", lambda *_: None)
     monkeypatch.setattr(AssetFeedEmbeddings, "_client", object())
     monkeypatch.setattr(AssetFeedEmbeddings, "_request", request)
     func = AssetFeedEmbeddings.create(
@@ -206,7 +206,7 @@ def test_invalid_responses(assetfeed_api, payload):
 def test_retry_only_failed_request(assetfeed_api, monkeypatch):
     httpx = pytest.importorskip("httpx")
     requests, responses = assetfeed_api
-    monkeypatch.setattr("time.sleep", lambda _: None)
+    monkeypatch.setattr("lancedb.embeddings.utils._wait_for_retry", lambda *_: None)
     responses.append(httpx.Response(503, json={"error": {"message": "busy"}}))
     func = AssetFeedEmbeddings.create(dim=256, max_retries=2)
     result = func.compute_source_embeddings_with_retry(["alpha"])
@@ -217,7 +217,7 @@ def test_retry_only_failed_request(assetfeed_api, monkeypatch):
 def test_no_retry_on_auth_error(assetfeed_api, monkeypatch):
     httpx = pytest.importorskip("httpx")
     requests, responses = assetfeed_api
-    monkeypatch.setattr("time.sleep", lambda _: None)
+    monkeypatch.setattr("lancedb.embeddings.utils._wait_for_retry", lambda *_: None)
     responses.append(httpx.Response(401, json={"error": {"message": "bad key"}}))
     func = AssetFeedEmbeddings.create(dim=256, max_retries=3)
     with pytest.raises(Exception):

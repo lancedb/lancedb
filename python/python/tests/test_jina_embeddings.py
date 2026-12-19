@@ -189,7 +189,7 @@ def test_jina_preserves_http_error_before_parsing_json(monkeypatch):
     response.status_code = 401
     response._content = b"Unauthorized"
     func._session.post.return_value = response
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", Mock())
+    monkeypatch.setattr("lancedb.embeddings.utils._wait_for_retry", Mock())
 
     with pytest.raises(requests.HTTPError) as exc:
         func.compute_source_embeddings_with_retry(["hello"])

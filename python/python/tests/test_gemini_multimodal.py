@@ -155,6 +155,9 @@ def test_gemini_multimodal_arrow_binary_slices_without_full_copy(monkeypatch):
     monkeypatch.setattr(
         utils, "time", SimpleNamespace(sleep=lambda _: None, time=time.time)
     )
+    monkeypatch.setattr(
+        utils, "_wait_for_retry", lambda delay, stop: utils.time.sleep(delay)
+    )
 
     google = ModuleType("google")
     genai = ModuleType("google.genai")
