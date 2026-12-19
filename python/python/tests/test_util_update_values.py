@@ -318,3 +318,14 @@ async def test_update_numpy_timestamp_matches_arrow_ingestion_async(
     expected = (await table.to_arrow())["time"].cast(pa.int64()).to_pylist()
     await table.update({"time": value})
     assert (await table.to_arrow())["time"].cast(pa.int64()).to_pylist() == expected
+
+
+@pytest.mark.parametrize("dtype,scale", [(pa.date32(), 1), (pa.date64(), 86400000)])
+@pytest.mark.parametrize("days", [-800000, 4000000])
+def test_update_arrow_date_outside_python_range(mem_db, dtype, scale, days):
+    table = mem_db.create_table("dates", pa.table({"d": pa.array([0], type=dtype)}))
+    value = pa.scalar(days * scale, type=dtype)
+    table.update(values={"d": value})
+    assert table.to_arrow()["d"][0].value == value.value
+    table.update(values={"d": pa.scalar(None, type=dtype)})
+    assert table.to_arrow()["d"].null_count == 1
