@@ -342,3 +342,13 @@ def test_siglip_nonfinite_unscaled_features(value):
     features = np.array([[value, 1.0]], dtype=np.float32).view(_Tensor)
     with pytest.raises(ValueError, match="SigLIP.*non-finite"):
         provider._feature_vector(features)
+
+
+@pytest.mark.parametrize("provider", ["open-clip", "siglip"])
+def test_clip_single_feature_axis(provider):
+    from lancedb.embeddings import get_registry
+
+    func = get_registry().get(provider).model_construct(normalize=False)
+    vector = func._feature_vector(np.array([[2.0]]).view(_Tensor))
+    assert vector.shape == (1,)
+    np.testing.assert_array_equal(vector, [2.0])
