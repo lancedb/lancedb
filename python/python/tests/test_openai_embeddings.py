@@ -170,6 +170,45 @@ def test_openai_direct_numpy_scalar_input(mock_openai_client, value):
 
 
 @pytest.mark.parametrize(
+    ("texts", "data", "expected_count"),
+    [
+        (["alpha"], [], 0),
+        (["alpha", "beta"], [SimpleNamespace(index=0, embedding=[1.0, 2.0])], 1),
+        (
+            ["alpha", "", "beta"],
+            [SimpleNamespace(index=0, embedding=[1.0, 2.0])],
+            1,
+        ),
+    ],
+)
+def test_openai_rejects_incomplete_embedding_responses(
+    mock_openai_client: MagicMock,
+    texts: list[str],
+    data: list[SimpleNamespace],
+    expected_count: int,
+) -> None:
+    model = get_registry().get("openai").create(max_retries=0)
+    mock_openai_client.embeddings.create.return_value.data = data
+    valid_count = sum(1 for text in texts if text)
+
+    with pytest.raises(
+        ValueError,
+        match=f"OpenAI returned {expected_count} embeddings for {valid_count} texts",
+    ):
+        model.compute_source_embeddings(texts)
+
+
+def test_openai_query_rejects_empty_embedding_response(
+    mock_openai_client: MagicMock,
+) -> None:
+    model = get_registry().get("openai").create(max_retries=0)
+    mock_openai_client.embeddings.create.return_value.data = []
+
+    with pytest.raises(ValueError, match="OpenAI returned 0 embeddings for 1 texts"):
+        model.compute_query_embeddings("hello")
+
+
+@pytest.mark.parametrize(
     "update, expected",
     [
         ({"dim": 256}, 256),

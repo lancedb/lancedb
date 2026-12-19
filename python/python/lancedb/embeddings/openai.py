@@ -182,6 +182,11 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
                         f"OpenAI returned an invalid embedding at index {index}"
                     )
                 embeddings[row_index] = vector
+            if len(embeddings) != len(indices_batch):
+                raise ValueError(
+                    f"OpenAI returned {len(embeddings)} embeddings for "
+                    f"{len(indices_batch)} texts"
+                )
             return embeddings
 
         def embed_or_split(texts_batch, indices_batch):
