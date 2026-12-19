@@ -288,3 +288,15 @@ def test_ollama_rejects_nonfinite_sdk_response(ollama_embeddings):
     with pytest.raises(ValueError, match="invalid embedding at index 0"):
         function.compute_query_embeddings("hello")
     assert len(requests) == 1
+
+
+@pytest.mark.parametrize("value", ["hello", None, ""])
+def test_ollama_generate_embeddings_numpy_scalar(ollama_embeddings, value):
+    func, requests = ollama_embeddings
+    result = func.generate_embeddings(np.array(value, dtype=object))
+    if value:
+        assert result == [[0.0, 5.0]]
+        assert [request["input"] for request in requests] == [["hello"]]
+    else:
+        assert result == [None]
+        assert requests == []

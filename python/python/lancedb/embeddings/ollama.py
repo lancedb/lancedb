@@ -77,6 +77,7 @@ class OllamaEmbeddings(TextEmbeddingFunction):
             The texts to embed
         """
         # TODO retry, rate limit, token limit
+        texts = self.sanitize_input(texts)
         if isinstance(texts, np.ndarray):
             texts = texts.tolist()
         # Ollama rejects None, so null and empty texts get no embedding
