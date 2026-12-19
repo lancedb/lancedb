@@ -3111,3 +3111,36 @@ def test_imagebind_numpy_scalar_input(fake_imagebind, method, value, expected):
         assert result == [None]
     else:
         assert result[0].tolist() == expected
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "compute_source_embeddings",
+        "compute_source_embeddings_with_retry",
+        "compute_query_embeddings",
+        "compute_query_embeddings_with_retry",
+    ],
+)
+@pytest.mark.parametrize(
+    "encoder",
+    [
+        "generate_text_embeddings",
+        "generate_image_embeddings",
+        "generate_audio_embeddings",
+    ],
+)
+def test_imagebind_rejects_misaligned_model_output(
+    fake_imagebind, monkeypatch, method, encoder
+):
+    sources = {
+        "generate_text_embeddings": ["cat", "dog"],
+        "generate_image_embeddings": ["cat.png", "dog.png"],
+        "generate_audio_embeddings": ["cat.wav", "dog.wav"],
+    }
+    for returned in (np.ones((1, 4)), np.ones(4), np.ones((2, 3)), np.ones((4, 1))):
+        monkeypatch.setattr(
+            type(fake_imagebind), encoder, lambda self, inputs: returned
+        )
+        with pytest.raises(ValueError, match="ImageBind returned embedding shape"):
+            getattr(fake_imagebind, method)(sources[encoder])

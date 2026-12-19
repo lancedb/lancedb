@@ -149,7 +149,15 @@ class ImageBindEmbeddings(EmbeddingFunction):
             else:
                 vectors = self.generate_text_embeddings(values)
             # The encoder squeezes a single row into one flat vector.
-            for i, vector in zip(indices, vectors.reshape(len(indices), -1)):
+            expected_shape = (len(indices), self.ndims())
+            if len(indices) == 1 and vectors.shape == (expected_shape[1],):
+                vectors = vectors.reshape(expected_shape)
+            if vectors.shape != expected_shape:
+                raise ValueError(
+                    f"ImageBind returned embedding shape {vectors.shape} for "
+                    f"{modality} inputs; expected {expected_shape}"
+                )
+            for i, vector in zip(indices, vectors):
                 embeddings[i] = vector
         return embeddings
 
