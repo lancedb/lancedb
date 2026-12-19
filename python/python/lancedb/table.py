@@ -284,6 +284,9 @@ def _requires_local_namespace_execution(
         # Namespace QueryTable has no use_rte field, so keep explicit use_rte
         # values and RTE-enabled tables on Embedded execution.
         or query.use_rte is not None
+        # Namespace QueryTable treats an empty projection as select-all, so keep
+        # empty projections on Embedded execution to match output_schema() and Rust.
+        or (query.columns is not None and len(query.columns) == 0)
         # DirectoryNamespace sends k=limit and skips offset candidates,
         # truncating single- and multi-vector pages when offset > 0.
         or (query.vector is not None and (query.offset or 0) > 0)
