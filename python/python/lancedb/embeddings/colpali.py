@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 from urllib.request import url2pathname
 import numpy as np
 import io
+import os
 import warnings
 from pydantic import Field
 
@@ -312,11 +313,16 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
                         ):
                             pil_images.append(im.copy())
                     else:
-                        path = (
-                            url2pathname(parsed.path)
-                            if parsed.scheme == "file"
-                            else image
-                        )
+                        path = image
+                        if parsed.scheme == "file":
+                            uri_path = parsed.path
+                            if parsed.netloc and parsed.netloc.lower() != "localhost":
+                                if os.name != "nt":
+                                    raise ValueError(
+                                        "file URI authority must be localhost on POSIX"
+                                    )
+                                uri_path = f"//{parsed.netloc}{uri_path}"
+                            path = url2pathname(uri_path)
                         with PIL_Image.open(path) as im:
                             pil_images.append(im.copy())
                 elif isinstance(image, bytes):

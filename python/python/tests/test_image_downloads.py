@@ -597,3 +597,34 @@ def test_colpali_detaches_images_from_owned_streams(image_bytes, monkeypatch, do
             assert prepared.getpixel((0, 0)) == (255, 0, 0)
         assert existing is supplied
         assert supplied.getpixel((0, 0)) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("authority", ["", "localhost", "LOCALHOST"])
+def test_colpali_local_file_uri_authorities(authority, image_bytes, tmp_path):
+    provider = ColPaliEmbeddings.model_construct()
+    path = tmp_path / "sample image.png"
+    path.write_bytes(image_bytes)
+    uri = path.as_uri().replace("file://", f"file://{authority}", 1)
+    with prepare_image(provider, uri) as image:
+        assert image.size == (4, 4)
+
+
+def test_colpali_file_uri_authority_is_not_dropped(monkeypatch):
+    import lancedb.embeddings.colpali as colpali
+
+    Image = pytest.importorskip("PIL.Image")
+    provider = ColPaliEmbeddings.model_construct()
+    open_image = Mock(return_value=Image.new("RGB", (4, 4)))
+    monkeypatch.setattr(Image, "open", open_image)
+    monkeypatch.setattr(colpali, "os", SimpleNamespace(name="posix"))
+    with pytest.raises(ValueError, match="authority must be localhost"):
+        prepare_image(provider, "file://server/share/photo.png")
+    open_image.assert_not_called()
+
+    monkeypatch.setattr(colpali, "os", SimpleNamespace(name="nt"))
+    convert_path = Mock(return_value=r"\\server\share\photo.png")
+    monkeypatch.setattr(colpali, "url2pathname", convert_path)
+    with prepare_image(provider, "file://server/share/photo.png") as image:
+        assert image.size == (4, 4)
+    convert_path.assert_called_once_with("//server/share/photo.png")
+    open_image.assert_called_once_with(convert_path.return_value)
