@@ -772,6 +772,18 @@ class TestExtendedTypeIntegration:
         assert result.num_rows == 1
         assert result["date"][0].as_py() == date(2024, 1, 1)
 
+    @pytest.mark.parametrize("tz", [None, "America/New_York"])
+    def test_pandas_timestamp_nanoseconds(self, tz):
+        pd = pytest.importorskip("pandas")
+        db = lancedb.connect("memory://")
+        timestamps = pa.array([-1, 0, 1], type=pa.timestamp("ns", tz))
+        table = db.create_table("events", pa.table({"id": [1, 2, 3], "ts": timestamps}))
+
+        for ticks, expected in [(-1, 1), (0, 2), (1, 3)]:
+            instant = pd.Timestamp(ticks, unit="ns", tz=tz)
+            rows = table.search().where(col("ts") == lit(instant)).select(["id"])
+            assert rows.to_list() == [{"id": expected}]
+
     def test_decimal_integration(self, tmp_path):
         """A Decimal literal must retain full 128-bit precision in a filter.
 
