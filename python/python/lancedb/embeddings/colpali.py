@@ -255,6 +255,11 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         if `pool` is set and pooling is enabled.
         """
         torch = attempt_import_or_raise("torch", "torch")
+        if len(embeddings) != len(attention_mask):
+            raise ValueError(
+                f"ColPali returned {len(embeddings)} embeddings for "
+                f"{len(attention_mask)} attention masks"
+            )
         mask = attention_mask.bool()
         embeddings = [item[item_mask] for item, item_mask in zip(embeddings, mask)]
         if pool and self.pooling_strategy and self._token_pooler is not None:
