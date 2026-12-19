@@ -326,6 +326,17 @@ def _check_map_keys(raw, parsed, schema, definitions):
         "function-wrap",
     ):
         return _check_map_keys(raw, parsed, schema["schema"], definitions)
+    if kind == "lax-or-strict":
+        return _check_map_keys(raw, parsed, schema["lax_schema"], definitions)
+    if kind == "json-or-python":
+        return _check_map_keys(raw, parsed, schema["python_schema"], definitions)
+    if kind == "tagged-union":
+        discriminator = schema["discriminator"]
+        if isinstance(discriminator, str) and isinstance(raw, dict):
+            choice = schema["choices"].get(raw.get(discriminator))
+            if choice is not None:
+                return _check_map_keys(raw, parsed, choice, definitions)
+        return _reject_unchecked_map(raw)
     if kind == "union" and isinstance(parsed, pydantic.BaseModel):
         return _check_map_keys(
             raw, parsed, type(parsed).__pydantic_core_schema__, definitions
@@ -337,6 +348,8 @@ def _check_map_keys(raw, parsed, schema, definitions):
             choice = choice[0] if isinstance(choice, tuple) else choice
             if choice["type"] not in ("str", "int", "float", "bool", "none"):
                 _check_map_keys(raw, parsed, choice, definitions)
+        return
+    if kind in ("dataclass", "model") and not isinstance(parsed, schema["cls"]):
         return
     if kind == "model" and isinstance(parsed, pydantic.RootModel):
         return _check_map_keys(raw, parsed.root, schema["schema"], definitions)
@@ -361,6 +374,8 @@ def _check_map_keys(raw, parsed, schema, definitions):
                     raw[name], item, inner.get("extras_schema", {}), definitions
                 )
     elif isinstance(raw, dict) and isinstance(parsed, Mapping):
+        if kind not in ("dict", "any"):
+            return _reject_unchecked_map(raw)
         if len(parsed) < len(raw) and any(isinstance(k, tuple) for k in raw):
             raise ValueError(
                 "Cannot convert Arrow map with a duplicate map key to a dict"
