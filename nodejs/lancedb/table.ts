@@ -996,11 +996,21 @@ export abstract class Table {
 
   /**
    * Create a query that returns a subset of the rows in the table.
+   *
+   * By default, result order is unspecified. Set `preserveOrder: true` to
+   * return found rows in input order, including repeated offsets. Missing
+   * offsets are omitted. Ordered takes buffer the distinct matching rows
+   * before returning results.
+   *
    * @param offsets The offsets of the rows to return.
+   * @param options Set `preserveOrder` to return rows in input order.
    * @returns A builder that can be used to parameterize the query.
    * @throws If an offset is not a non-negative safe integer.
    */
-  abstract takeOffsets(offsets: number[]): TakeQuery;
+  abstract takeOffsets(
+    offsets: number[],
+    options?: { preserveOrder?: boolean },
+  ): TakeQuery;
 
   /**
    * Create a query that returns a subset of the rows in the table.
@@ -2392,12 +2402,15 @@ export class LocalTable extends Table {
     await this.inner.waitForIndex(indexNames, timeoutSeconds);
   }
 
-  takeOffsets(offsets: number[]): TakeQuery {
+  takeOffsets(
+    offsets: number[],
+    options?: { preserveOrder?: boolean },
+  ): TakeQuery {
     validateOffsets(offsets);
-    return new TakeQuery(this.inner.takeOffsets(offsets), {
-      table: this.inner,
-      withRowId: false,
-    });
+    return new TakeQuery(
+      this.inner.takeOffsets(offsets, options?.preserveOrder),
+      { table: this.inner, withRowId: false },
+    );
   }
 
   takeRowIds(rowIds: readonly (bigint | number)[]): TakeQuery {

@@ -741,10 +741,18 @@ impl Table {
     }
 
     #[napi(catch_unwind)]
-    pub fn take_offsets(&self, offsets: Vec<i64>) -> napi::Result<TakeQuery> {
-        Ok(TakeQuery::new(
-            self.inner_ref()?.take_offsets(parse_offsets(offsets)?),
-        ))
+    pub fn take_offsets(
+        &self,
+        offsets: Vec<i64>,
+        preserve_order: Option<bool>,
+    ) -> napi::Result<TakeQuery> {
+        let query = self.inner_ref()?.take_offsets(parse_offsets(offsets)?);
+        let query = if preserve_order.unwrap_or(false) {
+            query.preserve_order()
+        } else {
+            query
+        };
+        Ok(TakeQuery::new(query))
     }
 
     #[napi(catch_unwind)]
