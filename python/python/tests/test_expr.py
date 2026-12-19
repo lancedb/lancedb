@@ -959,6 +959,28 @@ class TestExprDatetimeTimezoneIntegration:
         result = table.search().where(col("ts") == lit(ts)).to_list()
         assert result == [{"ts": ts}]
 
+    @pytest.mark.parametrize(
+        "year, offset",
+        [
+            (1, None),
+            (1, timedelta(hours=1)),
+            (2500, None),
+            (2500, timedelta(hours=5, minutes=30)),
+        ],
+    )
+    def test_lit_preserves_microseconds_far_from_epoch(self, tmp_path, year, offset):
+        ts = datetime(year, 1, 1, microsecond=1)
+        value = ts if offset is None else (ts + offset).replace(tzinfo=timezone(offset))
+        expr = lit(value)
+        assert ts.isoformat(sep=" ") in expr.to_sql()
+
+        db = lancedb.connect(str(tmp_path))
+        table = db.create_table(
+            "t", [{"ts": ts}, {"ts": ts + timedelta(microseconds=1)}]
+        )
+        result = table.search().where(col("ts") == expr).to_list()
+        assert result == [{"ts": ts}]
+
     def test_both_same_timezone_match(self, tmp_path):
         """Table UTC + lit UTC for the same instant must match."""
         db = lancedb.connect(str(tmp_path / "utc"))
