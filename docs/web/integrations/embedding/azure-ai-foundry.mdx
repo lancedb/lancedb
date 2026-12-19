@@ -1,0 +1,84 @@
+---
+title: Azure AI Foundry
+sidebarTitle: Azure AI Foundry
+description: Text embeddings with Azure AI Foundry serverless model endpoints in the LanceDB Python SDK.
+---
+
+The Python SDK registers `azure-ai-foundry` for client-side text embedding with
+[Azure AI Foundry](https://learn.microsoft.com/en-us/python/api/overview/azure/ai-inference-readme#text-embeddings-example)
+serverless model endpoints using `azure.ai.inference.EmbeddingsClient`. Documents default to
+`source_input_type="document"` and searches default to `query_input_type="query"`. Null and
+empty text values get a null vector without calling the API.
+
+Install the optional Azure AI Inference client and set your endpoint and credential:
+
+<CodeGroup>
+```bash Bash icon="terminal"
+pip install azure-ai-inference
+export AZURE_AI_INFERENCE_ENDPOINT="https://<resource>.services.ai.azure.com/models"
+export AZURE_AI_INFERENCE_CREDENTIAL="your-api-key"
+```
+</CodeGroup>
+
+<CodeGroup>
+```python Python icon="python"
+import lancedb
+from lancedb.embeddings import get_registry
+from lancedb.pydantic import LanceModel, Vector
+
+func = get_registry().get("azure-ai-foundry").create(
+    name="Cohere-embed-v3-english",
+    dim=1024,
+)
+
+class Document(LanceModel):
+    text: str = func.SourceField()
+    vector: Vector(func.ndims()) = func.VectorField()
+
+db = lancedb.connect("./foundry-db")
+table = db.create_table("documents", schema=Document)
+table.add([{"text": "Azure AI Foundry serverless embeddings in LanceDB."}])
+results = table.search("serverless embeddings").limit(3).to_list()
+```
+</CodeGroup>
+
+## Custom endpoints and table metadata trust
+
+You can pass an explicit `endpoint` and a registry variable for `api_key` instead of relying on
+`AZURE_AI_INFERENCE_ENDPOINT` and `AZURE_AI_INFERENCE_CREDENTIAL`:
+
+<CodeGroup>
+```python Python icon="python"
+from lancedb.embeddings import get_registry
+
+registry = get_registry()
+registry.set_var("azure-foundry-key", "your-api-key")
+func = registry.get("azure-ai-foundry").create(
+    name="Cohere-embed-v3-english",
+    endpoint="https://<resource>.services.ai.azure.com/models",
+    api_key="$var:azure-foundry-key",
+    dim=1024,
+)
+```
+</CodeGroup>
+
+`AZURE_AI_INFERENCE_CREDENTIAL` is never sent to an explicit `endpoint` that does not match
+`AZURE_AI_INFERENCE_ENDPOINT`. When reopening a table with a saved `endpoint` in a new process,
+set the variable again and approve the endpoint with `registry.allow_endpoint(endpoint)` before
+computing embeddings.
+
+## Configuration
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `name` | `None` | Model name for multi-model Foundry endpoints. Omit for single-model serverless endpoints. |
+| `endpoint` | `AZURE_AI_INFERENCE_ENDPOINT` | Inference endpoint URL (`http://` or `https://`). |
+| `api_key` | `AZURE_AI_INFERENCE_CREDENTIAL` | Registry variable reference such as `$var:azure-foundry-key`. Required for custom endpoints. |
+| `dim` | `None` | Requested output dimensions. When omitted, `ndims()` probes the endpoint once and caches the width. |
+| `source_input_type` | `"document"` | `input_type` sent when embedding source columns (`None` omits it). |
+| `query_input_type` | `"query"` | `input_type` sent when embedding search queries (`None` omits it). |
+| `encoding_format` | `"float"` | Encoding format sent to the API (`"float"` only). |
+| `batch_size` | `96` | Maximum inputs per request. |
+| `max_concurrency` | `1` | Requests in flight at once when adding data. |
+| `max_retries` | `7` | LanceDB retry limit, applied per request (`retry_total=0` disables SDK retries). |
+| `api_version` | `None` | Optional Azure AI Inference API version override. |
