@@ -23,6 +23,7 @@ arrow-schema.workspace = true
 env_logger.workspace = true
 futures.workspace = true
 lancedb.workspace = true
+lance.workspace = true
 lance-core.workspace = true
 lance-index.workspace = true
 lance-namespace.workspace = true

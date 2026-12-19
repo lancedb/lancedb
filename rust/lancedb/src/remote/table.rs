@@ -36,7 +36,7 @@ use crate::index::waiter::{MAX_WAIT, wait_for_any_index, wait_for_index};
 use crate::job::{FunctionProfile, FunctionProfileOptions, Job};
 use crate::materialized_view::{MaterializedViewInfo, RefreshMaterializedViewResult};
 use crate::query::wal_fusion::PkFusionMemory; // WAL-PK-FUSION: delete.
-use crate::query::{QueryFilter, QueryRequest, Select, VectorQueryRequest};
+use crate::query::{QueryFilter, QueryRequest, Select, ValidatedPagination, VectorQueryRequest};
 use crate::remote::job::RemoteJob;
 use crate::table::AddColumnsResult;
 use crate::table::AddResult;
@@ -1795,6 +1795,7 @@ impl<S: HttpSend> RemoteTable<S> {
         &self,
         body: &mut serde_json::Value,
         params: &QueryRequest,
+        pagination: Option<&ValidatedPagination>,
     ) -> Result<()> {
         params.check_filter()?;
         if params.scan_in_order == Some(true) {
@@ -1825,14 +1826,12 @@ impl<S: HttpSend> RemoteTable<S> {
             body["offset"] = serde_json::Value::Number(serde_json::Number::from(offset));
         }
 
-        if let Some(pagination) =
-            crate::query::validate_pagination_request(&AnyQuery::Query(params.clone()))?
-        {
+        if let Some(pagination) = pagination {
             // Paginated Enterprise requests omit `k` and send explicit cursor fields.
             body["page_size"] =
                 serde_json::Value::Number(serde_json::Number::from(pagination.page_size.get()));
-            if let Some(page_token) = pagination.page_token {
-                body["page_token"] = serde_json::Value::String(page_token);
+            if let Some(page_token) = &pagination.page_token {
+                body["page_token"] = serde_json::Value::String(page_token.clone());
             }
             if let Some(max_results) = pagination.max_results {
                 body["max_results"] =
@@ -2007,9 +2006,10 @@ impl<S: HttpSend> RemoteTable<S> {
         &self,
         mut body: serde_json::Value,
         query: &VectorQueryRequest,
+        pagination: Option<&ValidatedPagination>,
     ) -> Result<Vec<serde_json::Value>> {
         Self::validate_vector_query_options(query)?;
-        self.apply_query_params(&mut body, &query.base)?;
+        self.apply_query_params(&mut body, &query.base, pagination)?;
 
         // Apply general parameters, before we dispatch based on number of query vectors.
         if let Some(distance_type) = query.distance_type {
@@ -2341,7 +2341,7 @@ impl<S: HttpSend> RemoteTable<S> {
         let mut query_bodies = self.prepare_query_bodies(query, read_snapshot.version)?;
         let body = query_bodies
             .pop()
-            .expect("non-vector query produces one request body");
+            .expect("validated paginated query produces one request body");
         let req = request.json(&body);
 
         // When resuming from a page_token, suppress ALL THREE freshness headers
@@ -2539,6 +2539,33 @@ impl<S: HttpSend> RemoteTable<S> {
         Ok((streams, deadline))
     }
 
+    async fn fetch_schema_at_version_unfenced(&self, version: Option<u64>) -> Result<SchemaRef> {
+        let mut body = serde_json::json!({ "version": version });
+        self.apply_branch_body(&mut body);
+        let request = self
+            .client
+            .post(&format!("/v1/table/{}/describe/", self.identifier))
+            .json(&body);
+        let (request_id, response) = self.send_unfenced(request, true).await?;
+        let response = Self::handle_table_not_found(&self.name, response, &request_id).await?;
+        let response = self.client.check_response(&request_id, response).await?;
+        let body = response.text().await.map_err(|e| {
+            let status_code = e.status();
+            Error::Http {
+                source: Box::new(e),
+                request_id: request_id.clone(),
+                status_code,
+            }
+        })?;
+        let description: TableDescription =
+            serde_json::from_str(&body).map_err(|e| Error::Http {
+                source: format!("Failed to parse table description: {}", e).into(),
+                request_id,
+                status_code: None,
+            })?;
+        schema_from_description(description.schema)
+    }
+
     async fn disabled_scoring_autoprojection_flags(
         &self,
         query: &AnyQuery,
@@ -2553,20 +2580,43 @@ impl<S: HttpSend> RemoteTable<S> {
         if !is_vector && !is_fts {
             return Ok((false, false));
         }
+        let want_distance = is_vector && !select_explicitly_includes(&base.select, "_distance");
+        let want_score = is_fts && !select_explicitly_includes(&base.select, "_score");
+        if !want_distance && !want_score {
+            return Ok((false, false));
+        }
+        // When the caller explicitly chose projected columns/expressions that omit
+        // `_distance`/`_score`, any scoring column in the server response is
+        // guaranteed to be server auto-projection — no `/describe` call needed.
+        if !matches!(base.select, Select::All) {
+            return Ok((want_distance, want_score));
+        }
+
+        let continuation_token = base
+            .pagination
+            .as_ref()
+            .and_then(|p| p.page_token.as_deref())
+            .filter(|t| !t.is_empty());
+
+        let schema_fut = async {
+            if let Some(token) = continuation_token {
+                let version = lance::dataset::scanner::decode_page_token_snapshot_version(token)
+                    .map_err(|err| Error::pagination(err.into()))?;
+                self.fetch_schema_at_version_unfenced(version).await
+            } else {
+                self.schema().await
+            }
+        };
         let table_schema = match deadline {
-            Some((deadline, timeout)) => tokio::time::timeout_at(deadline, self.schema())
+            Some((deadline, timeout)) => tokio::time::timeout_at(deadline, schema_fut)
                 .await
                 .map_err(|_| Error::Timeout {
-                message: format!("Query timeout after {} ms", timeout.as_millis()),
-            })??,
-            None => self.schema().await?,
+                    message: format!("Query timeout after {} ms", timeout.as_millis()),
+                })??,
+            None => schema_fut.await?,
         };
-        let drop_distance = is_vector
-            && table_schema.field_with_name("_distance").is_err()
-            && !select_explicitly_includes(&base.select, "_distance");
-        let drop_score = is_fts
-            && table_schema.field_with_name("_score").is_err()
-            && !select_explicitly_includes(&base.select, "_score");
+        let drop_distance = want_distance && table_schema.field_with_name("_distance").is_err();
+        let drop_score = want_score && table_schema.field_with_name("_score").is_err();
         Ok((drop_distance, drop_score))
     }
 
@@ -2587,6 +2637,7 @@ impl<S: HttpSend> RemoteTable<S> {
         query: &AnyQuery,
         version: Option<u64>,
     ) -> Result<Vec<serde_json::Value>> {
+        let pagination = crate::query::validate_pagination_request(query)?;
         let query = query.canonicalized()?;
         let mut base_body = serde_json::json!({ "version": version });
         self.apply_branch_body(&mut base_body);
@@ -2594,12 +2645,14 @@ impl<S: HttpSend> RemoteTable<S> {
         match query.as_ref() {
             AnyQuery::Query(query) => {
                 let mut body = base_body.clone();
-                self.apply_query_params(&mut body, query)?;
+                self.apply_query_params(&mut body, query, pagination.as_ref())?;
                 // Empty vector can be passed if no vector search is performed.
                 body["vector"] = serde_json::Value::Array(Vec::new());
                 Ok(vec![body])
             }
-            AnyQuery::VectorQuery(query) => self.apply_vector_query_params(base_body, query),
+            AnyQuery::VectorQuery(query) => {
+                self.apply_vector_query_params(base_body, query, pagination.as_ref())
+            }
         }
     }
 

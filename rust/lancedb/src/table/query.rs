@@ -6,7 +6,7 @@ use std::{borrow::Cow, sync::Arc};
 pub(crate) mod direct_take;
 mod fast_search;
 mod lsm;
-mod subquery_filter;
+pub(crate) mod subquery_filter;
 mod tokenizer_models;
 
 pub(crate) use subquery_filter::PreparedSubquery;
@@ -37,16 +37,20 @@ use datafusion_physical_plan::union::UnionExec;
 use lance::dataset::mem_wal::DatasetMemWalExt;
 use lance::dataset::scanner::DatasetRecordBatchStream;
 use lance::dataset::scanner::Scanner;
+use lance::index::DatasetIndexExt;
+use lance::index::DatasetIndexInternalExt;
 use lance::io::exec::ANNIvfBatchExec;
 use lance_core::{ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION};
 use lance_datafusion::exec::{analyze_plan as lance_analyze_plan, execute_plan};
 use lance_datafusion::projection::ProjectionPlan;
+use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
     QueryTableRequest as NsQueryTableRequest, QueryTableRequestColumns,
     QueryTableRequestFullTextQuery, QueryTableRequestVector, StringFtsQuery, StructuredFtsQuery,
 };
+use roaring::RoaringBitmap;
 
 #[derive(Debug, Clone)]
 pub enum AnyQuery {
@@ -853,7 +857,6 @@ async fn create_plan_canonical(
     if let (Some(vq), Some(query_vector), Some((column, vector_type, element_type))) =
         (vector_query, query_vector, vector_column)
     {
-        let is_binary = matches!(element_type, DataType::UInt8);
         let requested_top_k = base
             .limit
             .unwrap_or(DEFAULT_TOP_K)
@@ -861,31 +864,14 @@ async fn create_plan_canonical(
         // Lance allocates candidates from k; no search can return more rows than the table.
         let top_k = clamp_vector_top_k(&ds_ref, requested_top_k).await?;
 
-        if is_binary {
-            if let DataType::FixedSizeList(field, dim) = query_vector.data_type() {
-                let values = arrow::compute::cast(
-                    query_vector.as_fixed_size_list().values(),
-                    &DataType::UInt8,
-                )?;
-                let query_vector = FixedSizeListArray::try_new(
-                    Arc::new(Field::new(
-                        field.name(),
-                        DataType::UInt8,
-                        field.is_nullable(),
-                    )),
-                    *dim,
-                    values,
-                    query_vector.nulls().cloned(),
-                )?;
-                scanner.nearest(&column, &query_vector, top_k)?;
-            } else {
-                let query_vector = arrow::compute::cast(&query_vector, &DataType::UInt8)?;
-                let query_vector = query_vector.as_primitive::<UInt8Type>();
-                scanner.nearest(&column, query_vector, top_k)?;
-            }
-        } else {
-            scanner.nearest(&column, query_vector.as_ref(), top_k)?;
-        }
+        configure_vector_nearest(
+            vq,
+            &query_vector,
+            &column,
+            &element_type,
+            top_k,
+            &mut scanner,
+        )?;
 
         if base.fast_search
             && vq.use_index
@@ -893,29 +879,6 @@ async fn create_plan_canonical(
         {
             fast_search::check_metric(&ds_ref, &column, &vector_type, &element_type, metric)
                 .await?;
-        }
-
-        if let Some(approx_mode) = vq.approx_mode {
-            scanner.approx_mode(approx_mode.into());
-        }
-
-        if vq.search_effort.is_none()
-            && let Some(nprobes) = vq.nprobes
-        {
-            if vq.maximum_nprobes == Some(0) {
-                scanner.minimum_nprobes(nprobes);
-            } else {
-                scanner.nprobes(nprobes);
-            }
-        }
-        if let Some(minimum_nprobes) = vq.minimum_nprobes {
-            scanner.minimum_nprobes(minimum_nprobes);
-        }
-        if let Some(maximum_nprobes) = vq.maximum_nprobes.filter(|nprobes| *nprobes != 0) {
-            scanner.maximum_nprobes(maximum_nprobes);
-        }
-        if let Some(search_effort) = vq.search_effort {
-            scanner.search_effort(search_effort)?;
         }
     }
 
@@ -941,6 +904,167 @@ async fn create_plan_canonical(
         )));
     }
     Ok(plan)
+}
+
+fn configure_vector_nearest(
+    vq: &VectorQueryRequest,
+    query_vector: &arrow_array::ArrayRef,
+    column: &str,
+    element_type: &DataType,
+    top_k: usize,
+    scanner: &mut Scanner,
+) -> Result<()> {
+    let is_binary = matches!(element_type, DataType::UInt8);
+    if is_binary {
+        if let DataType::FixedSizeList(field, dim) = query_vector.data_type() {
+            let values =
+                arrow::compute::cast(query_vector.as_fixed_size_list().values(), &DataType::UInt8)?;
+            let query_vector = FixedSizeListArray::try_new(
+                Arc::new(Field::new(
+                    field.name(),
+                    DataType::UInt8,
+                    field.is_nullable(),
+                )),
+                *dim,
+                values,
+                query_vector.nulls().cloned(),
+            )?;
+            scanner.nearest(column, &query_vector, top_k)?;
+        } else {
+            let query_vector = arrow::compute::cast(query_vector, &DataType::UInt8)?;
+            let query_vector = query_vector.as_primitive::<UInt8Type>();
+            scanner.nearest(column, query_vector, top_k)?;
+        }
+    } else {
+        scanner.nearest(column, query_vector.as_ref(), top_k)?;
+    }
+
+    if let Some(approx_mode) = vq.approx_mode {
+        scanner.approx_mode(approx_mode.into());
+    }
+
+    if vq.search_effort.is_none()
+        && let Some(nprobes) = vq.nprobes
+    {
+        if vq.maximum_nprobes == Some(0) {
+            scanner.minimum_nprobes(nprobes);
+        } else {
+            scanner.nprobes(nprobes);
+        }
+    }
+    if let Some(minimum_nprobes) = vq.minimum_nprobes {
+        scanner.minimum_nprobes(minimum_nprobes);
+    }
+    if let Some(maximum_nprobes) = vq.maximum_nprobes.filter(|nprobes| *nprobes != 0) {
+        scanner.maximum_nprobes(maximum_nprobes);
+    }
+    if let Some(search_effort) = vq.search_effort {
+        scanner.search_effort(search_effort)?;
+    }
+    Ok(())
+}
+
+fn is_definition_only_index_segment(metadata: &lance_table::format::IndexMetadata) -> bool {
+    let no_files = metadata.files.as_ref().is_none_or(|files| files.is_empty());
+    let covers_nothing = metadata
+        .fragment_bitmap
+        .as_ref()
+        .is_some_and(RoaringBitmap::is_empty);
+    no_files && covers_nothing
+}
+
+/// Mirror Lance's `VectorFrontier` logical index selection (`pagination_vector.rs:1384-1435`
+/// and `vector.rs:1664-1678`) so legacy v1 `IVF_PQ` segments fail closed with typed
+/// `PaginationError::Unsupported` before scoring, while preserving flat fallback when
+/// `use_index == false` or when the selected logical index has no live searchable segments.
+async fn reject_legacy_v1_ivf_for_pagination(
+    dataset: &lance::Dataset,
+    column: &str,
+    vq: &VectorQueryRequest,
+) -> Result<()> {
+    if !vq.use_index {
+        return Ok(());
+    }
+    let Ok(column_id) = dataset.schema().field_id(column) else {
+        return Ok(());
+    };
+    let indices = dataset.load_indices().await?;
+    let candidates = indices.iter().filter(|idx| {
+        idx.fields.first() == Some(&column_id)
+            && (vq.distance_type != Some(crate::DistanceType::Cosine)
+                || fast_search::may_be_vector_index(idx))
+    });
+
+    let mut selected_name: Option<String> = None;
+    for candidate in candidates {
+        let candidate_metric =
+            if let Some(metric) = fast_search::metric_from_index_metadata(candidate) {
+                Some(metric)
+            } else if is_definition_only_index_segment(candidate) {
+                None
+            } else {
+                let opened = dataset
+                    .open_vector_index(column, &candidate.uuid, &NoOpMetricsCollector)
+                    .await?;
+                Some(opened.metric_type().into())
+            };
+        match vq.distance_type {
+            None => {
+                selected_name = Some(candidate.name.clone());
+                break;
+            }
+            Some(user_metric) if candidate_metric == Some(user_metric) => {
+                selected_name = Some(candidate.name.clone());
+                break;
+            }
+            Some(_) => continue,
+        }
+    }
+
+    let Some(index_name) = selected_name else {
+        return Ok(());
+    };
+    let segments = dataset.load_indices_by_name(&index_name).await?;
+    if segments.is_empty() {
+        return Ok(());
+    }
+
+    // Match Lance's `get_indexed_frags`: treat any missing fragment bitmap as covering
+    // all live dataset fragments; otherwise intersect unioned bitmaps with live fragments.
+    let live_fragments = dataset.fragment_bitmap();
+    let mut union_frags = RoaringBitmap::new();
+    let mut unknown_coverage = false;
+    for seg in &segments {
+        if let Some(fragmap) = seg.fragment_bitmap.as_ref() {
+            union_frags |= fragmap;
+        } else {
+            unknown_coverage = true;
+            break;
+        }
+    }
+    let indexed_frags = if unknown_coverage {
+        (**live_fragments).clone()
+    } else {
+        union_frags & &**live_fragments
+    };
+    if indexed_frags.is_empty() {
+        return Ok(());
+    }
+
+    for seg in segments {
+        if is_definition_only_index_segment(&seg) {
+            continue;
+        }
+        let opened = dataset
+            .open_vector_index(column, &seg.uuid, &NoOpMetricsCollector)
+            .await?;
+        if opened.as_any().is::<lance::index::vector::ivf::IVFIndex>() {
+            return Err(Error::pagination_unsupported(
+                "vector search cursor pagination does not support legacy v1 IVF_PQ indices",
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn configure_scanner(
@@ -1170,7 +1294,7 @@ pub(crate) async fn paginated_output_schema(
         || subquery_filter::predicate(request.filter.as_ref()).is_some()
     {
         return Err(Error::pagination_unsupported(
-            "cursor pagination requires a row-level scan, ordered query, or lexical query without take, rerank, or subqueries",
+            "cursor pagination requires a row-level scan, ordered query, lexical query, or single-vector search without take, rerank, or subqueries",
         ));
     }
     if !options.has_scan_memory_bounds() && allows_namespace_query(table, &query) {
@@ -1212,6 +1336,25 @@ pub(crate) async fn paginated_output_schema(
     }
 
     let mut scanner = dataset.scan();
+    if let AnyQuery::VectorQuery(vq) = &query {
+        let query_vector = vq
+            .query_vector
+            .first()
+            .expect("validated single-vector query");
+        let (column, _, element_type) =
+            vq.resolve_vector_column(dataset.schema(), query_vector.len())?;
+        let top_k = pagination
+            .as_ref()
+            .map_or(DEFAULT_TOP_K, |p| p.page_size.get());
+        configure_vector_nearest(
+            vq,
+            query_vector,
+            &column,
+            &element_type,
+            top_k,
+            &mut scanner,
+        )?;
+    }
     let with_row_address = query.requests_row_address();
     if configure_scanner(
         table,
@@ -1236,12 +1379,12 @@ pub(crate) async fn paginated_output_schema(
 
 pub(crate) async fn execute_with_metadata(
     table: &NativeTable,
-    query: &QueryRequest,
+    query: &AnyQuery,
     options: QueryExecutionOptions,
     fields: MetadataRequest,
 ) -> Result<QueryResult> {
     options.validate_scan_memory_bounds()?;
-    let raw_query = AnyQuery::Query(query.clone());
+    let raw_query = query.clone();
     // Validate cursor pagination BEFORE canonicalization so `ordered_results(false)`
     // is never silently coerced to `true` for non-ranked scans.
     let pagination = validate_pagination_request(&raw_query)?;
@@ -1259,7 +1402,7 @@ pub(crate) async fn execute_with_metadata(
     {
         if is_paginated {
             return Err(Error::pagination_unsupported(
-                "cursor pagination requires a row-level scan, ordered query, or lexical query without take, rerank, or subqueries",
+                "cursor pagination requires a row-level scan, ordered query, lexical query, or single-vector search without take, rerank, or subqueries",
             ));
         }
         return Err(Error::metadata_unsupported(
@@ -1333,6 +1476,28 @@ pub(crate) async fn execute_with_metadata(
         }
 
         let mut scanner = dataset.scan();
+        if let AnyQuery::VectorQuery(vq) = &query {
+            let query_vector = vq
+                .query_vector
+                .first()
+                .expect("validated single-vector query");
+            let (column, _, element_type) =
+                vq.resolve_vector_column(dataset.schema(), query_vector.len())?;
+            if is_paginated {
+                reject_legacy_v1_ivf_for_pagination(&dataset, &column, vq).await?;
+            }
+            let top_k = pagination
+                .as_ref()
+                .map_or(DEFAULT_TOP_K, |p| p.page_size.get());
+            configure_vector_nearest(
+                vq,
+                query_vector,
+                &column,
+                &element_type,
+                top_k,
+                &mut scanner,
+            )?;
+        }
         let with_row_address = query.requests_row_address();
         if configure_scanner(
             table,
@@ -1382,7 +1547,16 @@ pub(crate) async fn execute_with_metadata(
                     Error::pagination(error.into())
                 }
                 lance::dataset::scanner::MetadataExecutionError::Execution(source) => {
-                    enrich_lance_field_not_found(source, dataset.schema())
+                    if is_paginated
+                        && matches!(&source, lance_core::Error::NotSupported { .. })
+                        && source.to_string().contains(
+                            "scoring every row of a partition is not supported for this index",
+                        )
+                    {
+                        Error::pagination_unsupported(source.to_string())
+                    } else {
+                        enrich_lance_field_not_found(source, dataset.schema())
+                    }
                 }
                 other => Error::External {
                     source: Box::new(other),

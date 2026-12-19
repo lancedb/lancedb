@@ -344,6 +344,87 @@ impl Table {
         schema_to_buffer(&schema)
     }
 
+    /// Resolve and return the Arrow schema of the exact dataset snapshot pinned
+    /// by `page_token` after verifying both `snapshot_version` and `snapshot_id`.
+    ///
+    /// Fails closed with `PaginationError::Unsupported` on Enterprise (remote)
+    /// tables where `/describe` does not provide snapshot identity verification.
+    #[napi(catch_unwind)]
+    pub async fn schema_for_page_token(&self, page_token: String) -> napi::Result<Buffer> {
+        let table = self.inner_ref()?;
+        let decoded = lance::dataset::scanner::decode_page_token(&page_token)
+            .map_err(|err| lancedb::Error::External {
+                source: Box::new(lancedb::query::PaginationError::from(err)),
+            })
+            .default_error()?;
+        let Some(tok) = decoded else {
+            return Err(lancedb::Error::External {
+                source: Box::new(lancedb::query::PaginationError::InvalidPageToken {
+                    message: "page_token must not be empty".to_string(),
+                }),
+            })
+            .default_error();
+        };
+        let Some(ds_wrapper) = table.dataset() else {
+            return Err(lancedb::Error::External {
+                source: Box::new(lancedb::query::PaginationError::Unsupported {
+                    reason: "client-side embedding cursor pagination is not supported on Enterprise tables; pass an explicit query vector".to_string(),
+                }),
+            })
+            .default_error();
+        };
+        let mut dataset = ds_wrapper.get().await.default_error()?;
+        let token_version = tok.snapshot_version;
+        if ds_wrapper.time_travel_version().is_none() && dataset.manifest().version != token_version
+        {
+            let target_ref = lance::dataset::refs::Ref::Version(
+                ds_wrapper.current_branch(),
+                Some(token_version),
+            );
+            dataset = std::sync::Arc::new(
+                dataset
+                    .checkout_version(target_ref)
+                    .await
+                    .map_err(|err| match err {
+                        lance_core::Error::DatasetNotFound { .. } => lancedb::Error::External {
+                            source: Box::new(lancedb::query::PaginationError::SnapshotExpired {
+                                version: token_version,
+                                message: err.to_string(),
+                            }),
+                        },
+                        other => lancedb::Error::from(other),
+                    })
+                    .default_error()?,
+            );
+        }
+        let snapshot_version = dataset.manifest().version;
+        let snapshot_id = dataset
+            .snapshot_identity()
+            .ok_or_else(|| lancedb::Error::External {
+                source: Box::new(lancedb::query::PaginationError::Unsupported {
+                    reason: "cursor pagination requires a manifest with a stable snapshot identity"
+                        .to_string(),
+                }),
+            })
+            .default_error()?;
+        if tok.snapshot_version != snapshot_version || tok.snapshot_id != snapshot_id.as_str() {
+            return Err(lancedb::Error::External {
+                source: Box::new(lancedb::query::PaginationError::SnapshotMismatch {
+                    message: format!(
+                        "token snapshot (version={}, id={}) does not match opened dataset (version={}, id={})",
+                        tok.snapshot_version,
+                        tok.snapshot_id,
+                        snapshot_version,
+                        snapshot_id.as_str()
+                    ),
+                }),
+            })
+            .default_error();
+        }
+        let arrow_schema = std::sync::Arc::new(arrow_schema::Schema::from(dataset.schema()));
+        schema_to_buffer(&arrow_schema)
+    }
+
     #[napi(
         catch_unwind,
         ts_args_type = "buf: Buffer, mode: string, progressCallback?: (progress: WriteProgressInfo) => void, allowExternalBlobOutsideBases?: boolean, retries?: number"
