@@ -271,6 +271,15 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
         """
         if self.base_url is not None:
             return self._embed_v2(texts, "search_document")
+        return self._embed_v1(texts, max_retries=0, **kwargs)
+
+    def _embed_v1(
+        self,
+        texts: Union[List[str], np.ndarray],
+        *,
+        max_retries: int = 0,
+        **kwargs,
+    ) -> List[np.array]:
         texts = list(texts)
         if not texts:
             return []
@@ -279,14 +288,25 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
         client = CohereEmbeddingFunction.client
         # Releases that batch on their own get the full input, which keeps their
         # concurrent requests. For the others, send one chunk per call.
-        batch_size = MAX_BATCH_SIZE
         if _sdk_batches_embed(client):
             batch_size = len(texts)
+        else:
+            batch_size = min(self.batch_size or MAX_BATCH_SIZE, MAX_BATCH_SIZE)
 
-        embeddings = []
-        for i in range(0, len(texts), batch_size):
-            batch = texts[i : i + batch_size]
-            rs = client.embed(texts=batch, model=self.name, **kwargs)
+        failed = threading.Event()
+        request = client.embed
+        if max_retries > 0:
+            request = retry_with_exponential_backoff(
+                request, max_retries=max_retries, stop=failed
+            )
+        bounds = [
+            (start, min(start + batch_size, len(texts)))
+            for start in range(0, len(texts), batch_size)
+        ]
+
+        def embed_slice(start: int, stop: int) -> list:
+            batch = texts[start:stop]
+            rs = request(texts=batch, model=self.name, **kwargs)
             # A wrong count would silently shift vectors onto the wrong rows.
             vectors = getattr(rs, "embeddings", None)
             if not isinstance(vectors, list) or len(vectors) != len(batch):
@@ -295,15 +315,23 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
                 )
             for vector in vectors:
                 _validate_vector(vector, "v1")
-            embeddings.extend(vectors)
+            return vectors
 
-        return embeddings
+        return self._run_slices(bounds, embed_slice, failed)
 
     def compute_source_embeddings_with_retry(
         self, texts: TEXT, *args, **kwargs
     ) -> List[Optional[List[float]]]:
         if self.base_url is None:
-            return super().compute_source_embeddings_with_retry(texts, *args, **kwargs)
+            input_type = kwargs.get("input_type") or self.source_input_type
+            return self._embed_non_null(
+                texts,
+                partial(
+                    self._embed_v1,
+                    max_retries=self.max_retries,
+                    **{**kwargs, "input_type": input_type},
+                ),
+            )
         return self._embed_non_null(
             texts,
             partial(
