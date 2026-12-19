@@ -10145,6 +10145,7 @@ def test_table_uri(tmp_path):
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows disallows ? in file names")
 def test_to_lance_literal_question_mark(tmp_path):
+    pytest.importorskip("lance")
     db = lancedb.connect(tmp_path / "data?local")
     table = db.create_table("items", data=[{"x": 1}])
     assert table.to_lance().to_table().to_pylist() == [{"x": 1}]
