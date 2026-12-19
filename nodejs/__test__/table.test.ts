@@ -5927,6 +5927,34 @@ describe("when dealing with tags", () => {
     await tagsManager.create("nullable", null);
     expect(await tagsManager.getVersion("nullable")).toBe(1);
   });
+
+  it("handles concurrent tag operations safely on one Tags handle", async () => {
+    const conn = await connect(tmpDir.name, {
+      readConsistencyInterval: 0,
+    });
+    const table = await conn.createTable("my_table", [{ id: 1 }]);
+    await table.add([{ id: 2 }]);
+    await table.add([{ id: 3 }]);
+    const tags = await table.tags();
+
+    await Promise.all([tags.create("v1", 1), tags.create("v2", 2)]);
+
+    const created = await tags.list();
+    expect(Object.keys(created).sort()).toEqual(["v1", "v2"]);
+    expect(created["v1"].version).toBe(1);
+    expect(created["v2"].version).toBe(2);
+
+    const [, listed] = await Promise.all([tags.create("v3", 3), tags.list()]);
+    expect(listed["v1"].version).toBe(1);
+    expect(listed["v2"].version).toBe(2);
+
+    await Promise.all([tags.update("v1", 3), tags.delete("v2")]);
+
+    const finalTags = await tags.list();
+    expect(Object.keys(finalTags).sort()).toEqual(["v1", "v3"]);
+    expect(finalTags["v1"].version).toBe(3);
+    expect(finalTags["v3"].version).toBe(3);
+  });
 });
 
 describe("query option validation", () => {
