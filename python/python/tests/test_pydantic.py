@@ -3049,3 +3049,66 @@ async def test_map_validation_sources(mem_db, mem_db_async, shape, collision):
         )
         assert table.search().to_pydantic(Row) == [expected]
         assert await async_table.query().to_pydantic(Row) == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("collision", [True, False])
+@pytest.mark.parametrize(
+    "shape",
+    ["union", "type_alias", "annotated_list", "alias_generator", "dataclass_metadata"],
+)
+async def test_effective_structured_map_alias(mem_db, mem_db_async, shape, collision):
+    import dataclasses
+    from typing import Union
+    from pydantic import ConfigDict, Field, create_model
+    from pydantic.alias_generators import to_camel
+    from typing_extensions import Annotated, TypeAliasType, TypedDict
+
+    class Child(TypedDict):
+        values: Annotated[dict[frozenset[int], str], Field(validation_alias="stored")]
+
+    map_type = pa.map_(pa.list_(pa.int64()), pa.string())
+    struct_type = pa.struct([("values", map_type), ("stored", map_type)])
+    raw = {
+        "values": [([3], "safe")],
+        "stored": [([1, 2], "a"), ([2, 1] if collision else [4], "b")],
+    }
+    if shape == "union":
+        annotation = Union[Child, str]
+    elif shape == "type_alias":
+        annotation = TypeAliasType("ChildAlias", Child)
+    elif shape == "annotated_list":
+        annotation = list[Annotated[Child, Field(description="item")]]
+        raw = [raw]
+        struct_type = pa.list_(struct_type)
+    elif shape == "alias_generator":
+
+        class GeneratedChild(TypedDict):
+            __pydantic_config__ = ConfigDict(alias_generator=to_camel)
+            my_values: dict[frozenset[int], str]
+
+        annotation = GeneratedChild
+        raw = {"my_values": raw["values"], "myValues": raw["stored"]}
+        struct_type = pa.struct([("my_values", map_type), ("myValues", map_type)])
+    else:
+
+        @dataclasses.dataclass
+        class MetadataChild:
+            values: dict[frozenset[int], str] = dataclasses.field(
+                metadata={"alias": "stored"}
+            )
+
+        annotation = MetadataChild
+    Row = create_model("Row", __base__=LanceModel, child=(annotation, ...))
+    data = pa.table({"child": pa.array([raw], type=struct_type)})
+    table = mem_db.create_table("alias_sources", data)
+    async_table = await mem_db_async.create_table("alias_sources", data)
+    if collision:
+        with pytest.raises(ValueError, match="duplicate map key"):
+            table.search().to_pydantic(Row)
+        with pytest.raises(ValueError, match="duplicate map key"):
+            await async_table.query().to_pydantic(Row)
+    else:
+        assert table.search().to_pydantic(Row) == await async_table.query().to_pydantic(
+            Row
+        )
