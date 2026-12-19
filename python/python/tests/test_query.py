@@ -5964,6 +5964,38 @@ async def test_vector_dispatch_multivector_rrf_hybrid_fts_and_embeddings(tmp_pat
         assert len(res) >= 1
 
 
+def test_mixed_query_batch_infers_dimension_from_first_vector(mem_db):
+    from array import array
+    from collections import deque
+
+    import pandas as pd
+
+    table = mem_db.create_table(
+        "mixed_vectors",
+        pa.table(
+            {
+                "id": [1, 2],
+                "a": pa.array([[1, 0], [0, 1]], pa.list_(pa.float32(), 2)),
+                "b": pa.array([[1, 0, 0], [0, 1, 0]], pa.list_(pa.float32(), 3)),
+            }
+        ),
+    )
+    # Three queries, each with two components. The batch length is not the dimension.
+    values = array("f", [1, 0])
+    for first in (
+        values,
+        memoryview(values),
+        deque(values),
+        pd.Series(values),
+        pd.array(values),
+    ):
+        result = table.search([first, [0.0, 1.0], [1.0, 0.0]]).limit(1).to_arrow()
+        assert result.sort_by("query_index")["id"].to_pylist() == [1, 2, 1]
+
+    with pytest.raises(ValueError, match="Query vector must not be empty"):
+        table.search([memoryview(values)[:0], values])
+
+
 @pytest.mark.asyncio
 async def test_query_snapshots_writable_inputs_and_preserves_readonly_zero_copy(
     mem_db, mem_db_async, tmp_path
@@ -7469,3 +7501,58 @@ def test_sync_vector_and_hybrid_queries_preserve_zero_ef_and_refine_factor():
         table.search(query_type="hybrid").vector([1.0, 1.0]).text(
             "hello"
         ).refine_factor(0).limit(2).to_arrow()
+
+
+@pytest.mark.parametrize("empty_projection", [[], {}])
+def test_sync_queries_preserve_empty_select_projection(mem_db, empty_projection):
+    from lancedb._wal_hybrid import _with_pk_columns
+
+    data = pa.table(
+        {
+            "id": [1, 2],
+            "text": ["hello world", "goodbye world"],
+            "vector": pa.array(
+                [[1.0, 0.0], [0.0, 1.0]], type=pa.list_(pa.float32(), 2)
+            ),
+        }
+    )
+    table = mem_db.create_table("empty_select", data)
+    table.create_index("text", config=FTS(with_position=False))
+
+    plain = table.search().select(empty_projection)
+    plain_result = plain.to_arrow()
+    assert plain.output_schema().names == []
+    assert plain_result.column_names == []
+    assert plain_result.num_rows == 2
+
+    vec = table.search([1.0, 0.0]).select(empty_projection)
+    vec_result = vec.to_arrow()
+    assert vec.output_schema().names == ["_distance"]
+    assert vec_result.column_names == ["_distance"]
+    assert vec_result.num_rows == 2
+
+    fts = table.search("world", query_type="fts").select(empty_projection)
+    fts_result = fts.to_arrow()
+    assert fts.output_schema().names == ["_score"]
+    assert fts_result.column_names == ["_score"]
+    assert fts_result.num_rows == 2
+
+    hybrid = (
+        table.search(query_type="hybrid")
+        .vector([1.0, 0.0])
+        .text("world")
+        .select(empty_projection)
+    )
+    hybrid_result = hybrid.to_arrow()
+    assert hybrid_result.column_names == ["_relevance_score"]
+    assert hybrid_result.num_rows == 2
+
+    # WAL/RTE primary-key fusion must still inject and strip PK columns
+    # when the caller requests an empty projection.
+    projection, injected, stamp_columns = _with_pk_columns(empty_projection, ["id"])
+    assert injected == ["id"]
+    assert stamp_columns == ["id"]
+    if isinstance(empty_projection, dict):
+        assert projection == {"id": "id"}
+    else:
+        assert projection == ["id"]

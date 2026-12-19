@@ -7,7 +7,7 @@ import threading
 from functools import cached_property
 from typing import List, Literal, Optional
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction, _slice_bounds
@@ -78,6 +78,13 @@ class NvidiaEmbeddings(TextEmbeddingFunction):
     api_key: Optional[str] = Field(default=None, repr=False)
     batch_size: int = Field(default=32, gt=0)
     truncate: Literal["END", "NONE"] = "END"
+
+    @field_validator("dim", mode="before")
+    @classmethod
+    def _reject_bool_dimension(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("dim must be an integer, not bool")
+        return value
 
     @model_validator(mode="after")
     def _validate_dimensions(self):

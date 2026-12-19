@@ -255,6 +255,11 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         if `pool` is set and pooling is enabled.
         """
         torch = attempt_import_or_raise("torch", "torch")
+        if len(embeddings) != len(attention_mask):
+            raise ValueError(
+                f"ColPali returned {len(embeddings)} embeddings for "
+                f"{len(attention_mask)} attention masks"
+            )
         mask = attention_mask.bool()
         embeddings = [item[item_mask] for item, item_mask in zip(embeddings, mask)]
         if pool and self.pooling_strategy and self._token_pooler is not None:
@@ -274,6 +279,13 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             result.append(item.numpy().astype(dtype).tolist())
         return result
 
+    def _check_batch_size(self, embeddings, expected):
+        if len(embeddings) != expected:
+            raise ValueError(
+                f"{type(self).__name__} returned {len(embeddings)} embeddings "
+                f"for {expected} inputs"
+            )
+
     def generate_text_embeddings(self, text: TEXT) -> List[List[List[float]]]:
         """
         Generate embeddings for text input.
@@ -290,11 +302,11 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             with torch.no_grad():
                 query_embeddings = self._model(**batch_queries)
             query_embeddings = torch.nan_to_num(query_embeddings)
-            all_embeddings.extend(
-                self._process_embeddings(
-                    query_embeddings, batch_queries["attention_mask"]
-                )
+            vectors = self._process_embeddings(
+                query_embeddings, batch_queries["attention_mask"]
             )
+            self._check_batch_size(vectors, len(batch_text))
+            all_embeddings.extend(vectors)
         return all_embeddings
 
     def sanitize_input(self, images: IMAGES):
@@ -362,17 +374,18 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
 
         for i in range(0, len(pil_images), self.batch_size):
             batch_images = pil_images[i : i + self.batch_size]
+            expected = len(batch_images)
             batch_images = self._processor.process_images(batch_images).to(
                 self._model.device
             )
             with torch.no_grad():
                 image_embeddings = self._model(**batch_images)
             image_embeddings = torch.nan_to_num(image_embeddings)
-            all_embeddings.extend(
-                self._process_embeddings(
-                    image_embeddings, batch_images["attention_mask"], pool=True
-                )
+            vectors = self._process_embeddings(
+                image_embeddings, batch_images["attention_mask"], pool=True
             )
+            self._check_batch_size(vectors, expected)
+            all_embeddings.extend(vectors)
         return all_embeddings
 
     def compute_query_embeddings(
@@ -386,11 +399,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
                 "Query must be a string, image to image search is not supported"
             )
         embeddings = self.generate_text_embeddings([query])
-        if len(embeddings) != 1:
-            raise ValueError(
-                f"{type(self).__name__} returned {len(embeddings)} embeddings "
-                "for 1 inputs"
-            )
+        self._check_batch_size(embeddings, 1)
         return embeddings
 
     def compute_source_embeddings(
@@ -411,10 +420,6 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         if not valid:
             return [None] * len(images)
         embeddings = self.generate_image_embeddings(valid)
-        if len(embeddings) != len(valid):
-            raise ValueError(
-                f"{type(self).__name__} returned {len(embeddings)} embeddings "
-                f"for {len(valid)} inputs"
-            )
+        self._check_batch_size(embeddings, len(valid))
         rows = iter(embeddings)
         return [None if image is None else next(rows) for image in images]

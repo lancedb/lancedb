@@ -106,7 +106,7 @@ class JinaEmbeddings(ImageEmbeddingFunction):
         elif isinstance(inputs, pa.ChunkedArray):
             inputs = inputs.combine_chunks().to_pylist()
         elif isinstance(inputs, np.ndarray):
-            inputs = [inputs.item()] if inputs.ndim == 0 else inputs.tolist()
+            inputs = [inputs.tolist()] if inputs.ndim == 0 else inputs.tolist()
         elif not isinstance(inputs, list):
             PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
             if isinstance(inputs, PIL_Image.Image):

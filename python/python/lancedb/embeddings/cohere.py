@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 import numpy as np
 from packaging.version import Version
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
@@ -181,6 +181,13 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
             )
         return super().create(**kwargs)
 
+    @field_validator("output_dimension", mode="before")
+    @classmethod
+    def _reject_bool_dimension(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("output_dimension must be an integer, not bool")
+        return value
+
     @model_validator(mode="after")
     def _validate_endpoint_config(self):
         if self.base_url is None:
@@ -317,7 +324,16 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
                 _validate_vector(vector, "v1")
             return vectors
 
-        return self._run_slices(bounds, embed_slice, failed)
+        vectors = self._run_slices(bounds, embed_slice, failed)
+        # Separate v1 requests can each be well formed but disagree on width.
+        width = len(vectors[0])
+        for index, vector in enumerate(vectors):
+            if len(vector) != width:
+                raise ValueError(
+                    f"Cohere API v1 returned dimension {len(vector)} at index "
+                    f"{index}, expected {width}"
+                )
+        return vectors
 
     def compute_source_embeddings_with_retry(
         self, texts: TEXT, *args, **kwargs

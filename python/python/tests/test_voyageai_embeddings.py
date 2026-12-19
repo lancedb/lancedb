@@ -529,3 +529,24 @@ def test_voyageai_accepts_valid_numeric_vectors(monkeypatch, vector):
     model = get_registry().get("voyageai").create(name="voyage-3")
     assert model.compute_source_embeddings(["text"]) == [vector]
     assert model.compute_query_embeddings("text") == [vector]
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_source_embeddings_with_retry"]
+)
+@pytest.mark.parametrize("model", ["voyage-3", "voyage-multimodal-3"])
+def test_voyage_masked_inputs(monkeypatch, method, model):
+    from lancedb.embeddings import voyageai
+
+    client = MagicMock()
+    monkeypatch.setattr(voyageai.VoyageAIEmbeddingFunction, "client", client)
+    client.tokenize.return_value = [[1]]
+    client.embed.return_value.embeddings = [[1.0]]
+    client.multimodal_embed.return_value.embeddings = [[1.0]]
+    func = get_registry().get("voyageai").create(name=model, max_retries=0)
+    compute = getattr(func, method)
+    assert compute(np.ma.array("hidden", mask=True)) == [None]
+    assert not client.mock_calls
+    texts = np.ma.array(["visible", "hidden"], mask=[False, True])
+    assert compute(texts) == [[1.0], None]
+    assert client.tokenize.call_args.args[0] == ["visible"]

@@ -273,6 +273,12 @@ def test_gemini_text_checks_vector_shape_before_normalization(
         ([0.1, float("inf")], "non-finite embedding values at index 3"),
         ([0.1, float("-inf")], "non-finite embedding values at index 3"),
         ([True, False], "non-numeric embedding values at index 3"),
+        ([True, 0.2], "non-numeric embedding values at index 3"),
+        ([np.bool_(False), 1], "non-numeric embedding values at index 3"),
+        (
+            np.array([1, 2], dtype="timedelta64[s]"),
+            "non-numeric embedding values at index 3",
+        ),
         (["0.1", "0.2"], "non-numeric embedding values at index 3"),
     ],
 )
@@ -370,3 +376,35 @@ def test_gemini_bad_dimension(dim):
 def test_gemini_bad_dimension_controls():
     assert GeminiText(dim=None).ndims() == 768
     assert GeminiText(dim=256).ndims() == 256
+
+
+@pytest.mark.parametrize("override", [None, "retrieval_query"])
+def test_gemini_direct_task(fake_genai, monkeypatch, override):
+    provider = GeminiText(source_task_type="classification")
+    configs = []
+    embed = provider.client.models.embed_content
+
+    def record(model, contents, config):
+        configs.append(config)
+        return embed(model, contents, config)
+
+    monkeypatch.setattr(provider.client.models, "embed_content", record)
+    kwargs = {"task_type": override} if override else {}
+    provider.generate_embeddings(["a"], **kwargs)
+    assert configs[0].task_type == (override or "classification").upper()
+
+
+def test_gemini_unconfigured_direct_task(fake_genai, monkeypatch):
+    provider = GeminiText()
+    configs = []
+    embed = provider.client.models.embed_content
+
+    def record(model, contents, config):
+        configs.append(config)
+        return embed(model, contents, config)
+
+    monkeypatch.setattr(provider.client.models, "embed_content", record)
+    provider.generate_embeddings(["a"])
+    provider.compute_source_embeddings(["a"])
+    assert not hasattr(configs[0], "task_type")
+    assert configs[1].task_type == "RETRIEVAL_DOCUMENT"
