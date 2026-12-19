@@ -272,3 +272,34 @@ def test_colpali_compensating_chunks(monkeypatch, kind):
     )
     with pytest.raises(ValueError, match="returned 1 embeddings for 2 inputs"):
         generate(["a", "b", "c", "d"])
+
+
+@pytest.mark.parametrize("vectors, masks", [(2, 1), (1, 2)])
+def test_colpali_rejects_unpaired_masks(monkeypatch, vectors, masks):
+    import numpy as np
+
+    monkeypatch.setattr(
+        colpali,
+        "attempt_import_or_raise",
+        lambda *args: SimpleNamespace(bfloat16="bf16"),
+    )
+
+    class Features(np.ndarray):
+        def detach(self):
+            return self
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return np.asarray(self)
+
+    provider = colpali.ColPaliEmbeddings.model_construct()
+
+    class Mask(np.ndarray):
+        def bool(self):
+            return self
+
+    mask = np.ones((masks, 2), dtype=bool).view(Mask)
+    with pytest.raises(ValueError, match="attention mask"):
+        provider._process_embeddings(np.ones((vectors, 2, 3)).view(Features), mask)
