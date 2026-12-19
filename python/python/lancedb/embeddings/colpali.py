@@ -91,9 +91,13 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             )
             self.pooling_strategy = None
 
-        if self.pooling_strategy == "lambda" and self.pooling_func is None:
+        if self.pooling_strategy not in (None, "hierarchical", "lambda"):
             raise ValueError(
-                "pooling_func must be provided when pooling_strategy is 'lambda'"
+                "pooling_strategy must be 'hierarchical', 'lambda' or None"
+            )
+        if self.pooling_strategy == "lambda" and not callable(self.pooling_func):
+            raise ValueError(
+                "pooling_func must be callable when pooling_strategy is 'lambda'"
             )
 
         device = self.device
