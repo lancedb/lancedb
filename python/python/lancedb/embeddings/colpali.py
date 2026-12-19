@@ -389,13 +389,14 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         self, images: IMAGES, *args, **kwargs
     ) -> List[Optional[List[List[float]]]]:
         """
-        Compute embeddings for a batch of source images. Null rows get a null
+        Compute embeddings for a single source image or a batch. Null rows get a null
         embedding.
 
         Parameters
         ----------
-        images : Union[str, bytes, List, pa.Array, pa.ChunkedArray, np.ndarray]
-            Batch of images (paths, URLs, bytes, or PIL Images).
+        images : str, bytes, PIL.Image.Image, list, Arrow array, or NumPy array
+            A single image or a batch of images (paths, URLs, bytes, or PIL images).
+            Apache Arrow arrays and chunked arrays are supported.
         """
         images = self.sanitize_input(images)
         valid = [image for image in images if image is not None]
