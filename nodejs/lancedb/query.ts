@@ -117,7 +117,7 @@ const SQL_COLUMN_PATH = new RegExp(
 
 function blobProjectionSource(sql: string): string {
   const column = sql.trim();
-  if (!column.includes("`") || !SQL_COLUMN_PATH.test(column)) {
+  if (!SQL_COLUMN_PATH.test(column)) {
     return sql;
   }
 
