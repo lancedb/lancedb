@@ -645,3 +645,19 @@ def test_jina_masked_scalar(monkeypatch):
     encode.assert_not_called()
     assert func.compute_source_embeddings(np.ma.array("visible", mask=False)) == [[1.0]]
     encode.assert_called_once_with(["visible"])
+
+
+@pytest.mark.parametrize("from_path", [False, True])
+def test_jina_cmyk_image(tmp_path, from_path):
+    Image = pytest.importorskip("PIL.Image")
+    func = JinaEmbeddings.model_construct()
+    with Image.new("CMYK", (2, 1), (0, 255, 255, 0)) as image:
+        source = image
+        if from_path:
+            source = tmp_path / "print.jpg"
+            image.save(source)
+        payload = func._generate_image_input_dict(source)
+        with Image.open(io.BytesIO(base64.b64decode(payload["image"]))) as decoded:
+            assert decoded.mode == "RGB"
+            assert decoded.getpixel((0, 0)) == (255, 0, 0)
+        assert image.getpixel((0, 0)) == (0, 255, 255, 0)
