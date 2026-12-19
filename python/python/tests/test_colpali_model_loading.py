@@ -153,3 +153,34 @@ def test_colpali_does_not_encode_null_only_batches(monkeypatch, method):
     )
     assert getattr(provider, method)([None, None]) == [None, None]
     assert getattr(provider, method)([]) == []
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_source_embeddings_with_retry"]
+)
+def test_colpali_single_pil_source(monkeypatch, method):
+    from lancedb.embeddings.colpali import ColPaliEmbeddings
+
+    Image = pytest.importorskip("PIL.Image")
+    provider = ColPaliEmbeddings.model_construct(max_retries=0)
+    calls = []
+
+    def encode(self, images):
+        calls.extend(self._prepare_images(images))
+        return [[[1.0, 2.0]]]
+
+    monkeypatch.setattr(ColPaliEmbeddings, "generate_image_embeddings", encode)
+    with Image.new("RGB", (2, 2)) as image:
+        assert getattr(provider, method)(image) == [[[1.0, 2.0]]]
+        assert calls == [image]
+        assert image.getpixel((0, 0)) == (0, 0, 0)
+
+
+def test_colpali_prepare_single_pil_image():
+    from lancedb.embeddings.colpali import ColPaliEmbeddings
+
+    Image = pytest.importorskip("PIL.Image")
+    provider = ColPaliEmbeddings.model_construct()
+    with Image.new("RGB", (2, 2)) as image:
+        assert provider._prepare_images(image) == [image]
+        assert image.getpixel((0, 0)) == (0, 0, 0)
