@@ -226,6 +226,14 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
             raise
         return [valid_embeddings.get(idx, None) for idx in range(len(texts))]
 
+    def __getstate__(self) -> dict[str, Any]:
+        # The SDK client owns an HTTP connection pool and thread locks.
+        state = super().__getstate__()
+        state["__dict__"] = {
+            k: v for k, v in state["__dict__"].items() if k != "_openai_client"
+        }
+        return state
+
     @cached_property
     def _openai_client(self):
         openai = attempt_import_or_raise("openai")

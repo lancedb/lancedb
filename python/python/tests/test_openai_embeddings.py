@@ -206,3 +206,19 @@ def test_openai_copy_keeps_unrelated_fields_out_of_metadata():
     original = OpenAIEmbeddings.create(name="text-embedding-3-small")
     copied = original.model_copy(update={"dim": 256, "api_key": "test-only"})
     assert copied.safe_model_dump() == {"name": "text-embedding-3-small", "dim": 256}
+
+
+def test_openai_pickle_after_client_init(monkeypatch):
+    import pickle
+
+    pytest.importorskip("openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
+    provider = OpenAIEmbeddings.create(name="text-embedding-3-small", dim=256)
+    with provider._openai_client as client:
+        restored = pickle.loads(pickle.dumps(provider))
+        assert provider._openai_client is client
+        assert "_openai_client" not in restored.__dict__
+        assert restored.safe_model_dump() == provider.safe_model_dump()
+        assert restored.ndims() == 256
+        with restored._openai_client as other:
+            assert other is not client
