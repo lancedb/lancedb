@@ -221,27 +221,35 @@ pub fn expr_lit(value: Bound<'_, PyAny>) -> PyResult<PyExpr> {
 
     // datetime.datetime is a subclass of datetime.date, so it must be checked first.
     //
-    // Python's datetime.timestamp() treats *naive* datetimes as local wall time.
-    // PyArrow (and therefore Lance table storage) encodes naive timestamps as
-    // UTC wall-clock microseconds. Using .timestamp() for naive values therefore
-    // shifts the literal by the local UTC offset on non-UTC machines, so
-    // `col("ts") == lit(naive_dt)` fails against a table that holds the same
-    // naive value. Fix: treat naive datetimes as UTC wall clock (match Arrow);
-    // keep aware datetimes on the real .timestamp() path (correct epoch).
+    // Python's datetime.timestamp() both treats naive datetimes as local wall
+    // time and returns an f64, which loses microsecond precision beyond ~272
+    // years from the Unix epoch. Subtracting the UTC epoch via Python's
+    // timedelta keeps exact integer microsecond precision across the full
+    // datetime range while treating naive datetimes as UTC wall clock (matching
+    // PyArrow / Lance storage).
     if let Ok(dt) = value.cast::<PyDateTime>() {
-        let ts: f64 = if dt.getattr("tzinfo")?.is_none() {
+        let datetime_mod = pyo3::types::PyModule::import(value.py(), "datetime")?;
+        let utc = datetime_mod.getattr("timezone")?.getattr("utc")?;
+        let epoch = datetime_mod
+            .getattr("datetime")?
+            .call1((1970, 1, 1, 0, 0, 0, 0, &utc))?;
+        let aware = if dt.call_method0("utcoffset")?.is_none() {
             // Force UTC interpretation of the naive wall clock.
-            let utc = pyo3::types::PyModule::import(value.py(), "datetime")?
-                .getattr("timezone")?
-                .getattr("utc")?;
             let kwargs = pyo3::types::PyDict::new(value.py());
-            kwargs.set_item("tzinfo", utc)?;
-            let aware = dt.call_method("replace", (), Some(&kwargs))?;
-            aware.call_method0("timestamp")?.extract()?
+            kwargs.set_item("tzinfo", &utc)?;
+            dt.call_method("replace", (), Some(&kwargs))?
         } else {
-            dt.call_method0("timestamp")?.extract()?
+            dt.as_any().clone()
         };
-        let micros = (ts * 1_000_000.0).round() as i64;
+        let delta = PyAnyMethods::sub(&aware, &epoch)?;
+        let days: i64 = delta.getattr("days")?.extract()?;
+        let seconds: i64 = delta.getattr("seconds")?.extract()?;
+        let microseconds: i64 = delta.getattr("microseconds")?.extract()?;
+        let micros = days
+            .checked_mul(86_400_000_000)
+            .and_then(|d| d.checked_add(seconds * 1_000_000))
+            .and_then(|d| d.checked_add(microseconds))
+            .ok_or_else(|| PyValueError::new_err("datetime out of TimestampMicrosecond range"))?;
         return Ok(PyExpr(df_lit(ScalarValue::TimestampMicrosecond(
             Some(micros),
             None,

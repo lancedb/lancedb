@@ -77,6 +77,55 @@ class TestExprConstruction:
         e = lit(dt)
         assert isinstance(e, Expr)
 
+    @pytest.mark.parametrize(
+        "value, expected_ts",
+        [
+            (datetime(1, 1, 1, 0, 0, 0, 1), "0001-01-01 00:00:00.000001"),
+            (datetime(2500, 1, 1, 0, 0, 0, 1), "2500-01-01 00:00:00.000001"),
+            (datetime.max, "9999-12-31 23:59:59.999999"),
+            (
+                datetime(
+                    2500,
+                    1,
+                    1,
+                    5,
+                    30,
+                    0,
+                    1,
+                    tzinfo=timezone(timedelta(hours=5, minutes=30)),
+                ),
+                "2500-01-01 00:00:00.000001",
+            ),
+            (
+                datetime(1, 1, 1, 1, 0, 0, 1, tzinfo=timezone(timedelta(hours=1))),
+                "0001-01-01 00:00:00.000001",
+            ),
+        ],
+    )
+    def test_lit_datetime_microsecond_precision(self, tmp_path, value, expected_ts):
+        assert expected_ts in lit(value).to_sql()
+        naive_utc = (
+            value
+            if value.tzinfo is None
+            else value.astimezone(timezone.utc).replace(tzinfo=None)
+        )
+        other = (
+            naive_utc - timedelta(microseconds=1)
+            if naive_utc == datetime.max
+            else naive_utc + timedelta(microseconds=1)
+        )
+        table = lancedb.connect(tmp_path).create_table(
+            "timestamps",
+            pa.table(
+                {
+                    "id": [1, 2],
+                    "ts": pa.array([naive_utc, other], type=pa.timestamp("us")),
+                }
+            ),
+        )
+        result = table.search().where(col("ts") == lit(value)).to_arrow()
+        assert result["id"].to_pylist() == [1]
+
     def test_lit_decimal_precision(self):
         # High precision Decimal that would be rounded if converted to float
         d = Decimal("1.234567890123456789")
