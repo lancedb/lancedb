@@ -3219,3 +3219,18 @@ def test_openclip_nonfinite_features(monkeypatch, modality, normalize):
             provider.generate_text_embeddings("hello")
         else:
             provider._encode_and_normalize_image(MagicMock())
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_query_embeddings", "compute_source_embeddings"]
+)
+def test_imagebind_path_objects(fake_imagebind, method):
+    from pathlib import Path
+
+    embed = getattr(fake_imagebind, method)
+    np.testing.assert_array_equal(embed(Path("cat.PNG"))[0], [7, 1])
+    result = embed([Path("a.wav"), None, "bird", Path("b.jpg")])
+    assert result[1] is None
+    np.testing.assert_array_equal(
+        [result[0], result[2], result[3]], [[5, 2], [4, 0], [5, 1]]
+    )
