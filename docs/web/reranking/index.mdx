@@ -147,6 +147,11 @@ reranked = reranker.rerank_multivector([res1, res2, res3], query=query, deduplic
 - Passing `deduplicate=True` to `rerank_multivector(...)` raises a `ValueError` if any of the
 input result sets is missing the `_rowid` column. Therefore, it's recommended to add `.with_row_id(True)` to every
 `table.search(...)` call before reranking, or omit `deduplicate=True` if you don't need it.
+- With `deduplicate=True`, `rerank_multivector(...)` deduplicates candidates by `_rowid` before
+calling `rerank_vector(...)`, keeping the first occurrence of each row. If a custom Python reranker
+needs to compare per-query `_distance` values for the same row across inputs, pass
+`deduplicate=False` (or override `rerank_multivector(...)`) to retain all candidates and deduplicate
+the final output yourself.
 - `RRFReranker.rerank_multivector(...)` always requires `_rowid` on its inputs, regardless of
 the `deduplicate` flag.
 
