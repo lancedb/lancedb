@@ -287,3 +287,31 @@ def test_gemini_text_rejects_nonfinite_and_nonnumeric_values(
 
     with pytest.raises(ValueError, match=expected_message):
         model.compute_source_embeddings([None, "a", "", "b"])
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "generate_embeddings",
+        "compute_source_embeddings",
+        "compute_source_embeddings_with_retry",
+    ],
+)
+@pytest.mark.parametrize("texts, expected", [([], []), ([None, ""], [None, None])])
+def test_empty_gemini_text_inputs_do_not_import_sdk(
+    monkeypatch, method, texts, expected
+):
+    monkeypatch.setitem(sys.modules, "google.genai", None)
+    monkeypatch.setitem(sys.modules, "google.genai.types", None)
+    func = get_registry().get("gemini-text").create(max_retries=0)
+    assert getattr(func, method)(texts) == expected
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_query_embeddings", "compute_query_embeddings_with_retry"]
+)
+def test_empty_gemini_text_query_does_not_import_sdk(monkeypatch, method):
+    monkeypatch.setitem(sys.modules, "google.genai", None)
+    monkeypatch.setitem(sys.modules, "google.genai.types", None)
+    func = get_registry().get("gemini-text").create(max_retries=0)
+    assert getattr(func, method)("") == [None]
