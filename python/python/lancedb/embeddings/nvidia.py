@@ -99,6 +99,14 @@ class NvidiaEmbeddings(TextEmbeddingFunction):
     def endpoints(self) -> List[str]:
         return [] if self.base_url.rstrip("/") == NVIDIA_BASE_URL else [self.base_url]
 
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if update and "dim" in update and hasattr(self, "_original_args"):
+            # Preserve the vector width in metadata without serializing client
+            # settings or mutating the source instance's configuration.
+            copied._original_args = {**copied._original_args, "dim": copied.dim}
+        return copied
+
     def ndims(self) -> int:
         return self.dim if self.dim is not None else MODEL_DIMENSIONS[self.name][0]
 

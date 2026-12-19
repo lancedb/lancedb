@@ -70,6 +70,25 @@ def nvidia_api(monkeypatch):
         client.close()
 
 
+def test_model_copy_persists_updated_dimensions():
+    registry = get_registry()
+    original = registry.get("nvidia").create()
+    copied = original.model_copy(update={"dim": 512})
+
+    class Document(LanceModel):
+        text: str = copied.SourceField()
+        vector: Vector(512) = copied.VectorField()
+
+    schema = Document.to_arrow_schema()
+    restored = registry.parse_functions(schema.metadata)["vector"].function
+
+    assert schema.field("vector").type.list_size == 512
+    assert restored.ndims() == copied.ndims() == 512
+    assert copied.safe_model_dump()["dim"] == 512
+    assert original.ndims() == 2048
+    assert "dim" not in original.safe_model_dump()
+
+
 @pytest.mark.parametrize(
     "name,dimensions", [(name, dims[0]) for name, dims in MODEL_DIMENSIONS.items()]
 )
