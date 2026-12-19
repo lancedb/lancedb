@@ -119,7 +119,10 @@ build-backend = "uv_build"
     assert lock == (pyproject, (checkout / "uv.lock").read_text())
     artifact = json.loads(base64.b64decode(prepared.artifact.content.data))
     with zipfile.ZipFile(io.BytesIO(base64.b64decode(artifact["wheel"]))) as wheel:
-        assert wheel.read("checkout_demo/scoring.py").decode() == scoring
+        with io.TextIOWrapper(
+            wheel.open("checkout_demo/scoring.py"), encoding="utf-8"
+        ) as source:
+            assert source.read() == scoring
 
 
 def test_wheel_normalization_is_independent_of_archive_metadata(tmp_path):
