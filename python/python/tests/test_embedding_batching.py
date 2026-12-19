@@ -29,6 +29,9 @@ def no_retry_sleep(monkeypatch):
     monkeypatch.setattr(
         utils, "time", SimpleNamespace(sleep=lambda _: None, time=time.time)
     )
+    monkeypatch.setattr(
+        utils, "_wait_for_retry", lambda delay, stop: utils.time.sleep(delay)
+    )
 
 
 class StatusError(Exception):

@@ -547,7 +547,7 @@ def test_colpali_does_not_retry_permanent_download_failures(
     url, requests = image_server
     colpali_embedder.image_download_max_bytes = 32
     sleep = Mock()
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", sleep)
+    monkeypatch.setattr("lancedb.embeddings.utils._wait_for_retry", sleep)
     with pytest.raises(error, match=message) as exc:
         colpali_embedder.compute_source_embeddings_with_retry([url + path])
     if isinstance(exc.value, HTTPError):
@@ -564,7 +564,7 @@ def test_colpali_retries_transient_download_failures(
     url, requests = image_server
     colpali_embedder.image_download_timeout = 0.25
     sleep = Mock()
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", sleep)
+    monkeypatch.setattr("lancedb.embeddings.utils._wait_for_retry", sleep)
     assert colpali_embedder.compute_source_embeddings_with_retry([url + path]) == [
         [[1.0]]
     ]

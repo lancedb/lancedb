@@ -313,6 +313,13 @@ class RetryStopped(Exception):
     """Raised instead of retrying once the `stop` event of the retry loop is set."""
 
 
+def _wait_for_retry(delay: float, stop: threading.Event | None) -> None:
+    if stop is None:
+        time.sleep(delay)
+    else:
+        stop.wait(delay)
+
+
 def retry_with_exponential_backoff(
     func,
     initial_delay: float = 1,
@@ -347,8 +354,8 @@ def retry_with_exponential_backoff(
         max_delay (float): Maximum delay between two attempts, in seconds
             (default is 60).
         do_not_retry: Optional predicate for additional permanent failures.
-        stop: Optional event that cancels the remaining retries. Once it is set,
-            `RetryStopped` is raised instead of trying again.
+        stop: Optional event that interrupts backoff and cancels remaining retries.
+            Once it is set, `RetryStopped` is raised instead of trying again.
 
     Returns:
         function: The decorated function.
@@ -391,7 +398,7 @@ def retry_with_exponential_backoff(
                     num_retries,
                     max_retries,
                 )
-                time.sleep(sleep_for)
+                _wait_for_retry(sleep_for, stop)
                 if stop is not None and stop.is_set():
                     raise RetryStopped from e
 

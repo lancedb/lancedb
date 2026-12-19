@@ -135,7 +135,7 @@ def test_bedrock_response_body_is_closed(bedrock_runtime, model_name, failure):
 
 
 def test_bedrock_closes_truncated_response_before_retry(bedrock_runtime, mocker):
-    sleep = mocker.patch("lancedb.embeddings.utils.time.sleep", autospec=True)
+    sleep = mocker.patch("lancedb.embeddings.utils._wait_for_retry", autospec=True)
     model = get_registry().get("bedrock-text").create(max_retries=1)
     data = b'{"embedding": [1.0, 2.0]}'
     first = io.BytesIO(data[:5])
@@ -285,7 +285,7 @@ async def test_bedrock_image_search(
 def test_bedrock_image_retry_does_not_replay_successful_rows(
     tmp_path, bedrock_runtime, mocker
 ):
-    sleep = mocker.patch("lancedb.embeddings.utils.time.sleep")
+    sleep = mocker.patch("lancedb.embeddings.utils._wait_for_retry")
     model = get_registry().get("bedrock-image").create(max_retries=1)
 
     class Photo(LanceModel):
@@ -338,7 +338,7 @@ def test_bedrock_image_malformed_vector_fails_add_with_null(tmp_path, bedrock_ru
 
 
 def test_bedrock_image_local_error_does_not_retry(tmp_path, mocker):
-    sleep = mocker.patch("lancedb.embeddings.utils.time.sleep")
+    sleep = mocker.patch("lancedb.embeddings.utils._wait_for_retry")
     session = mocker.patch.object(boto3, "Session")
     model = get_registry().get("bedrock-image").create(max_retries=1)
 
@@ -480,7 +480,7 @@ def test_bedrock_text_cohere_v3(bedrock_runtime, mocker):
 
 
 def test_bedrock_text_retries_each_request(bedrock_runtime, mocker):
-    sleep = mocker.patch("lancedb.embeddings.utils.time.sleep")
+    sleep = mocker.patch("lancedb.embeddings.utils._wait_for_retry")
     model_id = "amazon.titan-embed-text-v2:0"
     model = get_registry().get("bedrock-text").create(name=model_id, max_retries=1)
     invoke = mocker.spy(bedrock_runtime, "invoke_model")
@@ -708,7 +708,7 @@ def test_bedrock_text_cohere_honors_max_concurrency():
 
 
 def test_bedrock_text_cohere_retries_failed_slice_only(bedrock_runtime, mocker):
-    sleep = mocker.patch("lancedb.embeddings.utils.time.sleep")
+    sleep = mocker.patch("lancedb.embeddings.utils._wait_for_retry")
     model_id = "cohere.embed-english-v3"
     model = (
         get_registry()

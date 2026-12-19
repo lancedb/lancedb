@@ -397,6 +397,9 @@ def test_voyageai_multimodal_arrow_binary_slices_without_full_copy(monkeypatch):
     monkeypatch.setattr(
         utils, "time", SimpleNamespace(sleep=lambda _: None, time=time.time)
     )
+    monkeypatch.setattr(
+        utils, "_wait_for_retry", lambda delay, stop: utils.time.sleep(delay)
+    )
 
     # Empty and all-null binary Arrow inputs must skip client initialization.
     monkeypatch.setattr(VoyageAIEmbeddingFunction, "client", None)

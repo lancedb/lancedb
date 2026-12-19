@@ -461,3 +461,43 @@ def test_weak_lru_preserves_shared_models_while_an_equal_instance_is_alive():
     gc.collect()
     assert first_ref() is None and second_ref() is None
     assert different.load("first") is independent
+
+
+def test_retry_backoff_is_interrupted_when_other_slice_fails(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from lancedb.embeddings import utils
+
+    waiting = threading.Event()
+    attempts = []
+
+    class ObservedStop(threading.Event):
+        def wait(self, timeout=None):
+            waiting.set()
+            return super().wait(timeout)
+
+    stop = ObservedStop()
+    monkeypatch.setattr(
+        utils,
+        "time",
+        SimpleNamespace(sleep=lambda _: pytest.fail("uninterruptible sleep")),
+    )
+
+    def request():
+        attempts.append(1)
+        raise TimeoutError("transient failure")
+
+    retry = utils.retry_with_exponential_backoff(
+        request, initial_delay=30, jitter=False, stop=stop
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(retry)
+        try:
+            assert waiting.wait(5)
+        finally:
+            stop.set()
+        with pytest.raises(utils.RetryStopped):
+            future.result(timeout=5)
+    assert attempts == [1]
