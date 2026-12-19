@@ -4,6 +4,7 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
 from lancedb.embeddings import get_registry
@@ -151,3 +152,18 @@ def test_openai_rejects_invalid_vector_values(mock_openai_client, method, vector
     ]
     with pytest.raises(ValueError, match="invalid embedding at index 0"):
         getattr(model, method)("hello")
+
+
+@pytest.mark.parametrize("value", ["hello", "", None])
+def test_openai_direct_numpy_scalar_input(mock_openai_client, value):
+    model = get_registry().get("openai").create(max_retries=0)
+    mock_openai_client.embeddings.create.return_value.data = [
+        SimpleNamespace(index=0, embedding=[1.0, 2.0])
+    ]
+    assert model.generate_embeddings(np.array(value)) == (
+        [[1.0, 2.0]] if value else [None]
+    )
+    if value:
+        assert mock_openai_client.embeddings.create.call_args.kwargs["input"] == [value]
+    else:
+        mock_openai_client.embeddings.create.assert_not_called()

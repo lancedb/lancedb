@@ -347,3 +347,15 @@ def test_gemini_normalization_preserves_zero_vector(fake_genai, monkeypatch):
         ),
     )
     np.testing.assert_array_equal(func.compute_source_embeddings("a")[0], [0.0, 0.0])
+
+
+@pytest.mark.parametrize("value", ["a", "", None])
+def test_gemini_text_direct_numpy_scalar_input(fake_genai, value):
+    model = get_registry().get("gemini-text").create()
+    result = model.generate_embeddings(np.array(value))
+    expected = model.generate_embeddings([value])
+    assert len(result) == 1
+    if value:
+        np.testing.assert_array_equal(result[0], expected[0])
+    else:
+        assert result == [None]
