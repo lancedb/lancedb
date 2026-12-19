@@ -633,3 +633,15 @@ def test_jina_ragged_response(reverse):
     func = jina_with_response(data[::-1] if reverse else data)
     with pytest.raises(ValueError, match="Jina.*inconsistent.*dimensions"):
         func.compute_source_embeddings(["first", None, "last"])
+
+
+def test_jina_masked_scalar(monkeypatch):
+    import numpy as np
+
+    func = JinaEmbeddings.create()
+    encode = Mock(return_value=[[1.0]])
+    monkeypatch.setattr(JinaEmbeddings, "_compute_source_embeddings", encode)
+    assert func.compute_source_embeddings(np.ma.array("hidden", mask=True)) == [None]
+    encode.assert_not_called()
+    assert func.compute_source_embeddings(np.ma.array("visible", mask=False)) == [[1.0]]
+    encode.assert_called_once_with(["visible"])
