@@ -31,6 +31,7 @@ from .watsonx import WatsonxEmbeddings
 from .voyageai import VoyageAIEmbeddingFunction
 from .colpali import ColPaliEmbeddings
 from .siglip import SigLipEmbeddings
+from .twelvelabs import TwelveLabsEmbeddingFunction
 
 # The API reference renders this package with a single mkdocstrings directive,
 # which only picks up names listed here. New embedding functions must be added
@@ -67,4 +68,5 @@ __all__ = [
     "ColPaliEmbeddings",
     "ImageBindEmbeddings",
     "SigLipEmbeddings",
+    "TwelveLabsEmbeddingFunction",
 ]
