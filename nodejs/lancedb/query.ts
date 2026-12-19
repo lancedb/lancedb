@@ -115,7 +115,7 @@ const SQL_COLUMN_PATH = new RegExp(
 
 function blobProjectionSource(sql: string): string {
   const column = sql.trim();
-  if (!column.includes("`") || !SQL_COLUMN_PATH.test(column)) {
+  if (!SQL_COLUMN_PATH.test(column)) {
     return sql;
   }
 
@@ -165,6 +165,7 @@ async function readBlobBytes(
   sources: BlobSource[],
   snapshot: NativeTable,
   dropRowId: boolean,
+  bound: <T>(run: () => Promise<T>) => Promise<T>,
 ): Promise<ArrowTable> {
   const rowIdColumn = table.getChild("_rowid");
   if (table.numRows > 0 && rowIdColumn === null) {
@@ -190,7 +191,9 @@ async function readBlobBytes(
       continue;
     }
     const values =
-      rowIds.length === 0 ? [] : await snapshot.fetchBlobs(source, rowIds);
+      rowIds.length === 0
+        ? []
+        : await bound(() => snapshot.fetchBlobs(source, rowIds));
     replacements.set(
       field,
       values.map((value) => value ?? null),
@@ -1054,8 +1057,8 @@ export class QueryBase<
     trackTotalHits: boolean,
     timeoutMs?: number,
     snapshot?: NativeTable,
+    deadlineMs = parseQueryDeadline(timeoutMs),
   ): Promise<{ inner: NativeQueryType; remainingMs?: number }> {
-    const deadlineMs = parseQueryDeadline(timeoutMs);
     const preparing = this.getInner(
       trackTotalHits,
       deadlineMs,
@@ -1078,12 +1081,14 @@ export class QueryBase<
     options?: Partial<QueryExecutionOptions>,
     withRowId = false,
     snapshot?: NativeTable,
+    deadlineMs?: number,
   ): Promise<NativeBatchIterator> {
     validateU32Integer(options?.maxBatchLength, "maxBatchLength");
     const { inner, remainingMs } = await this.prepareForExecution(
       false,
       options?.timeoutMs,
       snapshot,
+      deadlineMs,
     );
     // Rebind a copy so this builder can still be reused on the live table.
     const query =
@@ -1167,11 +1172,22 @@ export class QueryBase<
       return this.collect(options, false);
     }
     const keepRowId = context.withRowId || selectsRowId(context.projection);
+    const timeoutMs = options?.timeoutMs;
+    const deadlineMs = parseQueryDeadline(timeoutMs);
+    const bounded = <T>(run: () => Promise<T>): Promise<T> => {
+      if (deadlineMs === undefined) {
+        return run();
+      }
+      remainingQueryTimeoutMs(deadlineMs, timeoutMs);
+      return awaitWithDeadline(run(), deadlineMs, timeoutMs!);
+    };
     if (!context.table.isNative()) {
       // Request row IDs in the same query so newly added Blob columns can be
       // fetched without rerunning the query against a different snapshot.
       const addRowId = !keepRowId;
-      const table = await this.collect(options, addRowId);
+      const table = await bounded(() =>
+        this.collect(options, addRowId, undefined, deadlineMs),
+      );
       const sources = projectedBlobSources(table.schema, context.projection);
       if (sources.length === 0) {
         return addRowId
@@ -1189,46 +1205,41 @@ export class QueryBase<
           'blobMode "bytes" requires a trustworthy query snapshot: missing, invalid, or inconsistent x-lancedb-query-version or x-lancedb-query-snapshot. Upgrade every serving node, or use blobMode "descriptions".',
         );
       }
-      const snapshot = await context.table.querySnapshotWithIdentity(
-        version,
-        identity,
+      const snapshot = await bounded(() =>
+        context.table.querySnapshotWithIdentity(version, identity),
       );
-      return readBlobBytes(table, sources, snapshot, addRowId);
+      return readBlobBytes(table, sources, snapshot, addRowId, bounded);
     }
-    const timeoutMs = options?.timeoutMs;
-    const deadlineMs = parseQueryDeadline(timeoutMs);
-    const bounded = <T>(promise: Promise<T>): Promise<T> =>
-      deadlineMs !== undefined
-        ? awaitWithDeadline(promise, deadlineMs, timeoutMs!)
-        : promise;
-    const remainingOptions = (): Partial<QueryExecutionOptions> | undefined => {
-      const remainingMs = remainingQueryTimeoutMs(deadlineMs, timeoutMs);
-      return remainingMs === undefined
-        ? options
-        : { ...options, timeoutMs: remainingMs };
-    };
     // A numeric version is not unique across branches, and the live handle
     // can change even between version checks. Run on the snapshot we fetch
     // bytes from instead of trying to infer what the query read afterwards.
-    const snapshot = await bounded(context.table.querySnapshot());
+    const snapshot = await bounded(() => context.table.querySnapshot());
     const sources = blobSources(
-      await bounded(snapshot.blobColumns()),
+      await bounded(() => snapshot.blobColumns()),
       context.projection,
     );
     const addRowId = sources.length > 0 && !keepRowId;
-    const table = await this.collect(remainingOptions(), addRowId, snapshot);
+    const table = await bounded(() =>
+      this.collect(options, addRowId, snapshot, deadlineMs),
+    );
     return sources.length === 0
       ? table
-      : readBlobBytes(table, sources, snapshot, addRowId);
+      : readBlobBytes(table, sources, snapshot, addRowId, bounded);
   }
 
   private async collect(
     options: Partial<QueryExecutionOptions> | undefined,
     withRowId: boolean,
     snapshot?: NativeTable,
+    deadlineMs?: number,
   ): Promise<ArrowTable> {
     const batches = [];
-    const iterator = this.nativeExecute(options, withRowId, snapshot);
+    const iterator = this.nativeExecute(
+      options,
+      withRowId,
+      snapshot,
+      deadlineMs,
+    );
     for await (const batch of RecordBatchIterator(iterator)) {
       batches.push(batch);
     }

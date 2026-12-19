@@ -1612,6 +1612,47 @@ def test_empty_hybrid_result_skips_keep_relevance_score_override(tmp_path):
     assert query.to_arrow().num_rows == 0
 
 
+@pytest.mark.asyncio
+async def test_empty_hybrid_result_deduplicates_existing_relevance_score(tmp_path):
+    data = pa.table(
+        {
+            "id": [1, 2],
+            "text": ["red fox", "blue fox"],
+            "vector": pa.array([[1.0, 2.0], [3.0, 4.0]], pa.list_(pa.float32(), 2)),
+            "_relevance_score": pa.array([0.5, 0.25], type=pa.float64()),
+        }
+    )
+    sync_db = lancedb.connect(tmp_path / "sync")
+    sync_table = sync_db.create_table("t", data)
+    sync_table.create_fts_index("text")
+
+    sync_empty = (
+        sync_table.search(query_type="hybrid")
+        .vector([1.0, 2.0])
+        .text("fox")
+        .where("text = 'none'", prefilter=True)
+        .to_arrow()
+    )
+    assert sync_empty.num_rows == 0
+    assert sync_empty.column_names.count("_relevance_score") == 1
+    assert sync_empty.schema.field("_relevance_score").type == pa.float32()
+
+    async_db = await lancedb.connect_async(tmp_path / "async")
+    async_table = await async_db.create_table("t", data)
+    await async_table.create_index("text", config=lancedb.index.FTS())
+
+    async_empty = await (
+        async_table.query()
+        .nearest_to([1.0, 2.0])
+        .nearest_to_text("fox")
+        .where("text = 'none'")
+        .to_arrow()
+    )
+    assert async_empty.num_rows == 0
+    assert async_empty.column_names.count("_relevance_score") == 1
+    assert async_empty.schema.field("_relevance_score").type == pa.float32()
+
+
 @pytest.mark.parametrize("norm", ["score", "rank"])
 def test_hybrid_return_all_restores_original_scores(norm):
     from lancedb.query import LanceHybridQueryBuilder

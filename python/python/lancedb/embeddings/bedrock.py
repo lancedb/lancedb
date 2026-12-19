@@ -137,7 +137,13 @@ class _BedrockEmbeddingFunction(EmbeddingFunction):
             lambda start, stop: embed_batch([values[i] for i in valid[start:stop]]),
             failed,
         )
+        width = len(vectors[0])
         for i, vector in zip(valid, vectors):
+            if len(vector) != width:
+                raise ValueError(
+                    f"Bedrock returned an embedding of length {len(vector)} "
+                    f"at index {i}, expected {width}"
+                )
             embeddings[i] = vector
         return embeddings
 

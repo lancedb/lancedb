@@ -39,7 +39,9 @@ def blob_range_server():
             thread.join()
 
 
-@pytest.mark.parametrize("content_range", ["bytes 2-4/6", "bytes 02-04/06"])
+@pytest.mark.parametrize(
+    "content_range", ["bytes 2-4/6", "bytes 02-04/06", "Bytes 2-4/6"]
+)
 def test_http_reader_checks_the_requested_range(blob_range_server, content_range):
     uri, requests, response = blob_range_server
     response["range"] = content_range

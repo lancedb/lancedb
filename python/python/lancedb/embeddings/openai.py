@@ -78,6 +78,9 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
 
     def model_copy(self, *, update=None, deep=False):
         copied = super().model_copy(update=update, deep=deep)
+        if update:
+            # The cached client was built with the original connection settings.
+            copied.__dict__.pop("_openai_client", None)
         if update and hasattr(self, "_original_args"):
             # Keep variable references intact and never serialize client credentials.
             shape = {k: update[k] for k in ("name", "dim") if k in update}
