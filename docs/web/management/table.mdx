@@ -1552,6 +1552,9 @@ Each method returns the updated map. `MetadataUpdate::new().set("owner", "ml").r
 merges the owner annotation and removes the legacy key.
 `MetadataUpdate::new().set("owner", "ml").replace()` replaces the custom map.
 Schema metadata replacement preserves reserved LanceDB entries.
+To preserve the `embedding_functions` entry used by Python and TypeScript for
+automatic embedding discovery, merge your schema metadata changes or include
+that entry in the replacement map.
 
 See the [Rust example for all three maps](https://docs.rs/lancedb/latest/lancedb/table/struct.Table.html#method.update_metadata).
 

@@ -910,6 +910,9 @@ impl Table {
     ///
     /// Reserved LanceDB schema metadata keys cannot be edited or removed.
     /// [`MetadataUpdate::replace`] replaces custom entries and preserves reserved keys.
+    /// To preserve the `embedding_functions` entry used by Python and TypeScript
+    /// for automatic embedding discovery, merge your changes without
+    /// `replace()` or include that entry in the replacement map.
     pub async fn update_schema_metadata(
         &self,
         update: MetadataUpdate,
