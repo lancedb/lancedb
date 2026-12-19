@@ -937,6 +937,10 @@ export class MakeArrowTableOptions {
  *
  * A `Date` is rounded down to the unit of its timestamp column, including dates
  * before 1970.  For example, a column in seconds drops the milliseconds.
+ * Timestamp ticks must fit in a signed 64-bit integer. If row data passed to
+ * `createTable`, `add`, or `mergeInsert` exceeds that range, conversion throws
+ * a `RangeError`. Choose a coarser timestamp unit in the table schema when you
+ * need a wider date range and can accept less precision.
  *
  * A date column takes a `Date` or integer epoch milliseconds (a date64 column
  * also a `bigint`); a date32 column keeps the UTC day of the value.  Other
