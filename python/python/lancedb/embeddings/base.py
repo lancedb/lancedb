@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 import copy
 import inspect
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -59,6 +60,29 @@ _NESTED_CREDENTIAL_NAME = re.compile(
     r"authorization|api[-_]?key|token|secret|password|passwd|cookie|credential|^auth$",
     re.IGNORECASE,
 )
+
+
+def _holds_hardcoded_credential(
+    key, value, *, _nested: bool = False, _credential: bool = False
+) -> bool:
+    """Return True if a nested setting carries a hardcoded or defaulted credential."""
+    if not _nested and not isinstance(value, (Mapping, list, tuple)):
+        return False
+    if not _credential and isinstance(key, str) and _NESTED_CREDENTIAL_NAME.search(key):
+        _credential = True
+    if isinstance(value, Mapping):
+        return any(
+            _holds_hardcoded_credential(k, v, _nested=True, _credential=_credential)
+            for k, v in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(
+            _holds_hardcoded_credential(key, v, _nested=True, _credential=_credential)
+            for v in value
+        )
+    if _credential and isinstance(value, str):
+        return not value.startswith("$var:") or ":" in value[5:]
+    return False
 
 
 class _NestedResolution(NamedTuple):
@@ -528,6 +552,32 @@ class EmbeddingFunction(BaseModel, ABC):
         elif isinstance(texts, pa.ChunkedArray):
             texts = texts.combine_chunks().to_pylist()
         return texts
+
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if not hasattr(self, "_original_args"):
+            return copied
+        if update and not isinstance(self, UntrustedEmbeddingFunction):
+            sensitive = set(self.sensitive_keys())
+            changed = {
+                k: v
+                for k, v in update.items()
+                if k in type(self).model_fields
+                and k not in sensitive
+                and not _holds_hardcoded_credential(k, v)
+            }
+            if changed:
+                copied._original_args = {
+                    **copy.deepcopy(self._original_args),
+                    **copy.deepcopy(changed),
+                }
+                from .registry import EmbeddingFunctionRegistry
+
+                EmbeddingFunctionRegistry.get_instance()._trust(copied)
+                return copied
+        if not deep:
+            copied._original_args = copy.deepcopy(self._original_args)
+        return copied
 
     def safe_model_dump(self):
         if not hasattr(self, "_original_args"):
