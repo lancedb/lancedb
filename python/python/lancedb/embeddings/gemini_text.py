@@ -195,6 +195,9 @@ class GeminiText(TextEmbeddingFunction):
         **kwargs,
     ) -> List[np.array]:
         task_type = kwargs.get("task_type")
+        # Preserve task-free direct calls unless a source task was configured.
+        if "task_type" not in kwargs and "source_task_type" in self.model_fields_set:
+            task_type = self.source_task_type
 
         # Gemini can't embed a null or empty text, so those rows get no embedding
         texts = list(texts)

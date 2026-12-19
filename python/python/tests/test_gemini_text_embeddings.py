@@ -370,3 +370,35 @@ def test_gemini_bad_dimension(dim):
 def test_gemini_bad_dimension_controls():
     assert GeminiText(dim=None).ndims() == 768
     assert GeminiText(dim=256).ndims() == 256
+
+
+@pytest.mark.parametrize("override", [None, "retrieval_query"])
+def test_gemini_direct_task(fake_genai, monkeypatch, override):
+    provider = GeminiText(source_task_type="classification")
+    configs = []
+    embed = provider.client.models.embed_content
+
+    def record(model, contents, config):
+        configs.append(config)
+        return embed(model, contents, config)
+
+    monkeypatch.setattr(provider.client.models, "embed_content", record)
+    kwargs = {"task_type": override} if override else {}
+    provider.generate_embeddings(["a"], **kwargs)
+    assert configs[0].task_type == (override or "classification").upper()
+
+
+def test_gemini_unconfigured_direct_task(fake_genai, monkeypatch):
+    provider = GeminiText()
+    configs = []
+    embed = provider.client.models.embed_content
+
+    def record(model, contents, config):
+        configs.append(config)
+        return embed(model, contents, config)
+
+    monkeypatch.setattr(provider.client.models, "embed_content", record)
+    provider.generate_embeddings(["a"])
+    provider.compute_source_embeddings(["a"])
+    assert not hasattr(configs[0], "task_type")
+    assert configs[1].task_type == "RETRIEVAL_DOCUMENT"
