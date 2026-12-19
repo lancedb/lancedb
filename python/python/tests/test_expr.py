@@ -784,6 +784,19 @@ class TestExtendedTypeIntegration:
             rows = table.search().where(col("ts") == lit(instant)).select(["id"])
             assert rows.to_list() == [{"id": expected}]
 
+    def test_pandas_nat_in_timestamp_filter(self, mem_db):
+        pd = pytest.importorskip("pandas")
+        timestamps = pa.array([1001, None, 1002], type=pa.timestamp("ns"))
+        table = mem_db.create_table(
+            "events", pa.table({"id": [1, 2, 3], "ts": timestamps})
+        )
+        values = pd.Series([pd.NaT, pd.Timestamp(1001, unit="ns")])
+
+        result = table.search().where(col("ts").isin(values.tolist())).select(["id"])
+
+        assert result.to_list() == [{"id": 1}]
+        assert lit(pd.NaT).to_sql() == lit(None).to_sql()
+
     def test_decimal_integration(self, tmp_path):
         """A Decimal literal must retain full 128-bit precision in a filter.
 
