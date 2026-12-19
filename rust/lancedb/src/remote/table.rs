@@ -1556,13 +1556,16 @@ impl<S: HttpSend> RemoteTable<S> {
     }
 
     async fn get_metadata_map(&self, path_suffix: &str) -> Result<HashMap<String, String>> {
-        let request = self.apply_branch_query(
+        let read_snapshot = self.snapshot_read_state().await;
+        let mut request = self.apply_branch_query(
             self.client
                 .post(&format!("/v1/table/{}/{}", self.identifier, path_suffix)),
         );
-        let freshness_request = self.snapshot_freshness_headers();
+        if let Some(version) = read_snapshot.version {
+            request = request.query(&[("version", version)]);
+        }
         let (request_id, response) = self
-            .send_with_freshness(request, true, freshness_request)
+            .send_with_freshness(request, true, read_snapshot.freshness)
             .await?;
         let response = self.check_table_response(&request_id, response).await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
@@ -22195,6 +22198,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sm["sk"], "sv");
+    }
+
+    #[tokio::test]
+    async fn test_table_metadata_pinned_snapshot_reads() {
+        let table = Table::new_with_handler("my_table", |request| {
+            let body = match request.url().path() {
+                "/v1/table/my_table/describe/" => {
+                    r#"{"version":1,"schema":{"fields":[],"metadata":{"revision":"v1"}}}"#
+                }
+                "/v1/table/my_table/metadata/get" | "/v1/table/my_table/config/get" => {
+                    let query_version = request
+                        .url()
+                        .query_pairs()
+                        .find(|(key, _)| key == "version")
+                        .map(|(_, value)| value.into_owned());
+                    let body_version = request
+                        .body()
+                        .and_then(|body| body.as_bytes())
+                        .filter(|body| !body.is_empty())
+                        .and_then(|body| serde_json::from_slice::<serde_json::Value>(body).ok())
+                        .and_then(|body| body.get("version").and_then(serde_json::Value::as_u64));
+                    if query_version.as_deref() == Some("1") || body_version == Some(1) {
+                        r#"{"revision":"v1"}"#
+                    } else {
+                        r#"{"revision":"v2"}"#
+                    }
+                }
+                path => panic!("unexpected request path: {path}"),
+            };
+            http::Response::builder().status(200).body(body).unwrap()
+        });
+        table.checkout(1).await.unwrap();
+        let actual = vec![
+            table.metadata().await.unwrap(),
+            table.config().await.unwrap(),
+            table.schema_metadata().await.unwrap(),
+        ];
+        let expected = HashMap::from([("revision".to_string(), "v1".to_string())]);
+        assert_eq!(actual, vec![expected; 3]);
     }
 
     /// The unenforced primary key is field metadata, so the remote table
