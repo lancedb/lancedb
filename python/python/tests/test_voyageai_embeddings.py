@@ -442,3 +442,51 @@ def test_voyage_contextual_query_checks_document_count(monkeypatch, count):
     func = get_registry().get("voyageai").create(name="voyage-context-3")
     with pytest.raises(ValueError, match=f"VoyageAI returned {count} embeddings"):
         func.compute_query_embeddings("query")
+
+
+@pytest.mark.parametrize("model_name", ["voyage-3", "voyage-multimodal-3.5"])
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_source_embeddings_with_retry"]
+)
+@pytest.mark.parametrize("value", ["hello", None])
+def test_voyageai_numpy_scalar_source(model_name, method, value):
+    from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
+
+    client = MagicMock()
+    client.tokenize.return_value = [[1]]
+    client.embed.return_value.embeddings = [[0.1, 0.2]]
+    client.multimodal_embed.return_value.embeddings = [[0.1, 0.2]]
+    VoyageAIEmbeddingFunction.client = client
+    func = get_registry().get("voyageai").create(name=model_name, max_retries=0)
+
+    result = getattr(func, method)(np.array(value, dtype=object))
+    if value is None:
+        assert result == [None]
+        client.tokenize.assert_not_called()
+        client.embed.assert_not_called()
+        client.multimodal_embed.assert_not_called()
+    else:
+        assert result == [[0.1, 0.2]]
+        if model_name == "voyage-3":
+            client.embed.assert_called_once_with(
+                texts=["hello"], model=model_name, input_type="document"
+            )
+        else:
+            client.multimodal_embed.assert_called_once_with(
+                inputs=[{"content": [{"type": "text", "text": "hello"}]}],
+                model=model_name,
+                input_type="document",
+            )
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_source_embeddings_with_retry"]
+)
+def test_voyageai_scalar_image_source(method):
+    client = _multimodal_client()
+    func = (
+        get_registry().get("voyageai").create(name="voyage-multimodal-3", max_retries=0)
+    )
+    image = np.array(_png(2, 2), dtype=object)
+    assert getattr(func, method)(image) == [[0.0]]
+    assert _batch_sizes(client) == [1]
