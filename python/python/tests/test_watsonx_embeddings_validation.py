@@ -194,3 +194,13 @@ def test_whitespace_only_credentials_or_scope_raises(env, init_kwargs, match):
     if match == "WATSONX_API_KEY":
         mock_ibm.Credentials.assert_not_called()
     mock_foundation.Embeddings.assert_not_called()
+
+
+@pytest.mark.parametrize("texts", [np.array("hello"), "hello"])
+def test_watsonx_direct_generation_accepts_single_text(texts):
+    func, _, _, mock_client = _make_embeddings(
+        env={"WATSONX_API_KEY": "key", "WATSONX_PROJECT_ID": "proj"}
+    )
+    mock_client.embed_documents.side_effect = lambda texts: [[0.5, 1.0] for _ in texts]
+    assert func.generate_embeddings(texts) == [[0.5, 1.0]]
+    mock_client.embed_documents.assert_called_once_with(texts=["hello"])

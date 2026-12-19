@@ -6,12 +6,12 @@ import os
 from functools import cached_property
 from math import inf
 from numbers import Real
-from typing import List, Optional, Dict, Union
+from typing import List, Optional, Dict
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
-from .utils import MissingApiKeyError, MissingEmbeddingConfigError
+from .utils import TEXT, MissingApiKeyError, MissingEmbeddingConfigError
 
 import numpy as np
 
@@ -125,11 +125,11 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
 
     def generate_embeddings(
         self,
-        texts: Union[List[str], np.ndarray],
+        texts: TEXT,
         *args,
         **kwargs,
     ) -> List[List[float]]:
-        text_list = list(texts)
+        text_list = list(self.sanitize_input(texts))
         if not text_list:
             return []
         if args:
