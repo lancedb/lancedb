@@ -212,8 +212,10 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
         expected_width = None
         # sentence-transformers takes one prompt per call, so the texts of each
         # instruction are encoded together and put back in input order.
-        for prompt in dict.fromkeys(prompt for prompt, _ in pairs):
-            indices = [i for i, pair in enumerate(pairs) if pair[0] == prompt]
+        groups: dict[str, list[int]] = {}
+        for i, (prompt, _) in enumerate(pairs):
+            groups.setdefault(prompt, []).append(i)
+        for prompt, indices in groups.items():
             # As in InstructorEmbedding, the instruction is joined to the stripped
             # text with no separator.
             res = model.encode(
