@@ -41,6 +41,7 @@ import {
 import { EmbeddingFunction, LanceSchema } from "../lancedb/embedding";
 import { embedNonNullTexts } from "../lancedb/embedding/embedding_function";
 import { getRegistry, register } from "../lancedb/embedding/registry";
+import { TimeoutError } from "../lancedb/errors";
 import type { VectorQuery } from "../lancedb/query";
 import type { Table as LanceTable } from "../lancedb/table";
 
@@ -1873,20 +1874,58 @@ describe("embedding functions", () => {
       expect(wait.mock.calls).toEqual([[1500], [1500]]);
     });
 
+    async function createRetryTable() {
+      const db = await connect(tmpDir.name);
+      return db.createTable("test", [{ text: "first" }, { text: "second" }], {
+        embeddingFunction: {
+          function: new RetryEmbeddingFunction(),
+          sourceColumn: "text",
+        },
+      });
+    }
+
+    it.each([
+      { route: "auto", timeoutMs: 100, delay: 100 },
+      { route: "vector", timeoutMs: 100, delay: 100 },
+      // The event loop can resume after the deadline even for a shorter delay.
+      { route: "auto", timeoutMs: 1600, delay: 1500 },
+    ])(
+      "stops $route embedding retries at the $timeoutMs ms deadline",
+      async ({ route, timeoutMs, delay }) => {
+        const table = await createRetryTable();
+        const clock = jest.spyOn(Date, "now").mockReturnValue(0);
+        query.mockRejectedValue(rateLimit);
+        wait.mockImplementationOnce(async () => {
+          clock.mockReturnValue(timeoutMs);
+        });
+        const error = await table
+          .search("second", route)
+          .toArray({ timeoutMs })
+          .catch((error: unknown) => error);
+        expect(query).toHaveBeenCalledTimes(1);
+        expect(wait.mock.calls).toEqual([[delay]]);
+        expect(error).toBeInstanceOf(TimeoutError);
+      },
+    );
+
+    it("does not schedule retries when a provider fails after timeout", async () => {
+      const table = await createRetryTable();
+      const clock = jest.spyOn(Date, "now").mockReturnValue(0);
+      query.mockImplementation(async () => {
+        clock.mockReturnValue(101);
+        throw rateLimit;
+      });
+      await expect(
+        table.search("second").toArray({ timeoutMs: 100 }),
+      ).rejects.toThrow(TimeoutError);
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(wait).not.toHaveBeenCalled();
+    });
+
     it.each(["auto", "vector"])(
       "retries query embeddings on %s search",
       async (queryType) => {
-        const db = await connect(tmpDir.name);
-        const table = await db.createTable(
-          "test",
-          [{ text: "first" }, { text: "second" }],
-          {
-            embeddingFunction: {
-              function: new RetryEmbeddingFunction(),
-              sourceColumn: "text",
-            },
-          },
-        );
+        const table = await createRetryTable();
         query.mockRejectedValueOnce(rateLimit);
 
         const rows = await table.search("second", queryType).limit(1).toArray();

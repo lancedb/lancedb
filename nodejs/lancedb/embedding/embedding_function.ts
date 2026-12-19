@@ -24,6 +24,7 @@ export async function retryWithExponentialBackoff<R>(
   fn: () => Promise<R>,
   maxRetries: number,
   isRetryable: (error: unknown) => boolean,
+  checkDeadline?: () => number | undefined,
 ): Promise<R> {
   if (!Number.isSafeInteger(maxRetries) || maxRetries < 0) {
     throw new RangeError("maxRetries must be a nonnegative safe integer");
@@ -41,7 +42,20 @@ export async function retryWithExponentialBackoff<R>(
       delayMs = Math.min(delayMs * 2, MAX_RETRY_DELAY_MS);
       // Keep retries spread out even once the base delay reaches the cap.
       const waitMs = delayMs * (0.5 + Math.random() / 2);
-      await setTimeout(waitMs);
+      let remainingMs = checkDeadline?.();
+      if (remainingMs === undefined) {
+        await setTimeout(waitMs);
+        continue;
+      }
+      // A caller can extend the deadline while we sleep. Finish the backoff
+      // before retrying even if the first timer ends at the earlier deadline.
+      let delay = Math.floor(waitMs);
+      const retryAt = Date.now() + delay;
+      do {
+        await setTimeout(Math.min(delay, remainingMs ?? delay));
+        remainingMs = checkDeadline?.();
+        delay = retryAt - Date.now();
+      } while (delay > 0);
     }
   }
 }
@@ -294,6 +308,11 @@ export abstract class EmbeddingFunction<
     );
   }
 
+  /** @hidden */
+  async computeQueryEmbeddingsWithRetry(
+    data: T,
+    checkDeadline: () => number | undefined,
+  ): Promise<Awaited<IntoVector>>;
   /**
    * Compute a query embedding with up to {@link maxRetries} retries.
    * @example
@@ -301,11 +320,16 @@ export abstract class EmbeddingFunction<
    * const vector = await func.computeQueryEmbeddingsWithRetry("hello");
    * ```
    */
-  async computeQueryEmbeddingsWithRetry(data: T): Promise<Awaited<IntoVector>> {
+  async computeQueryEmbeddingsWithRetry(data: T): Promise<Awaited<IntoVector>>;
+  async computeQueryEmbeddingsWithRetry(
+    data: T,
+    checkDeadline?: () => number | undefined,
+  ): Promise<Awaited<IntoVector>> {
     return retryWithExponentialBackoff(
       () => this.computeQueryEmbeddings(data),
       this.maxRetries,
       (error) => this.isRetryableError(error),
+      checkDeadline,
     );
   }
 
