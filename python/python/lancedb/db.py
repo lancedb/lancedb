@@ -2012,7 +2012,11 @@ class LanceDBConnection(DBConnection):
         # synchronous for debugger inspection.
         self._session = session
         if _inner is not None:
-            self._conn = _inner
+            self._conn = (
+                _inner
+                if isinstance(_inner, AsyncConnection)
+                else AsyncConnection(_inner, session=session)
+            )
             # Native-derived wrappers resolve this in their async reconstruction
             # path so construction never synchronously re-enters LOOP.
             self._read_consistency_interval = read_consistency_interval
