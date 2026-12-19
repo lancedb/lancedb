@@ -543,3 +543,10 @@ def test_nvidia_concurrent_batches_preserve_input_order(monkeypatch):
     monkeypatch.setattr(NvidiaEmbeddings, "_client", property(lambda self: object()))
     result = func.compute_source_embeddings_with_retry(["2", None, "1"])
     assert [row[0] if row is not None else None for row in result] == [2.0, None, 1.0]
+
+
+def test_nvidia_rejects_boolean_dimension():
+    provider = get_registry().get("nvidia")
+    with pytest.raises(ValueError, match="dim"):
+        provider.create(name="local-model", dim=True)
+    assert provider.create(name="local-model", dim=1).ndims() == 1
