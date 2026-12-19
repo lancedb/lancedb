@@ -162,3 +162,34 @@ def test_instructor_rejects_malformed_instruction_pair(monkeypatch, item):
     with pytest.raises(ValueError, match="instruction and text strings"):
         func.generate_embeddings([item])
     assert model.calls == []
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "generate_embeddings",
+        "compute_source_embeddings",
+        "compute_source_embeddings_with_retry",
+    ],
+)
+def test_instructor_rejects_inconsistent_width_between_prompt_groups(
+    monkeypatch, method
+):
+    instructor = _fake_instructor(
+        monkeypatch, results=[np.ones((1, 2)), np.ones((1, 3))]
+    )
+    instructor.max_retries = 0
+    texts = [["first prompt", "a"], ["second prompt", "b"]]
+    with pytest.raises(ValueError, match="inconsistent embedding widths"):
+        getattr(instructor, method)(texts)
+
+
+def test_instructor_equal_width_prompt_groups_keep_input_order(monkeypatch):
+    instructor = _fake_instructor(
+        monkeypatch,
+        results=[np.array([[1.0, 2.0], [5.0, 6.0]]), np.array([[3.0, 4.0]])],
+    )
+    result = instructor.generate_embeddings(
+        [["first", "a"], ["second", "b"], ["first", "c"]]
+    )
+    assert result == [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
