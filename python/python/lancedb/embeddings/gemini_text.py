@@ -177,6 +177,7 @@ class GeminiText(TextEmbeddingFunction):
         texts: list[str] or np.ndarray (of str)
             The texts to embed
         """
+        texts = self.sanitize_input(texts)
         return self._generate_embeddings(texts, max_retries=0, **kwargs)
 
     def _generate_embeddings(

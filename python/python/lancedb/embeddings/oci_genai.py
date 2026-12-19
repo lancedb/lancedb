@@ -264,6 +264,7 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
             One embedding per input, in order. Empty inputs are not sent to
             the service (it rejects them) and come back as ``None``.
         """
+        texts = self.sanitize_input(texts)
         return self._generate_embeddings(texts, max_retries=0, **kwargs)
 
     def _generate_embeddings(

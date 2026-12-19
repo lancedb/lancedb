@@ -516,3 +516,15 @@ def test_oci_rejects_nonfinite_embeddings(fake_oci, value, as_array, method):
         else:
             func.compute_query_embeddings("hello")
     assert "_resolved_ndims" not in func.__dict__
+
+
+@pytest.mark.parametrize("value", ["hello", "", None])
+def test_oci_genai_direct_numpy_scalar_input(fake_oci, value):
+    model = _create()
+    result = model.generate_embeddings(np.array(value))
+    if value:
+        assert result[0][0] == len(value)
+        assert _embed_requests(fake_oci)[0].inputs == [value]
+    else:
+        assert result == [None]
+        assert _embed_requests(fake_oci) == []

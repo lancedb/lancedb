@@ -126,6 +126,7 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
         texts: list[str] or np.ndarray (of str)
             The texts to embed
         """
+        texts = self.sanitize_input(texts)
         valid_texts = []
         valid_indices = []
         for idx, text in enumerate(texts):
