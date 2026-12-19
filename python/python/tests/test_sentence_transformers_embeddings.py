@@ -411,6 +411,37 @@ async def test_async_table_reuses_the_tables_embedding_functions(two_column_mode
     assert await table.count_rows() == 3
 
 
+@pytest.mark.asyncio
+async def test_async_search_reuses_the_tables_embedding_functions(two_column_models):
+    db = await lancedb.connect_async("memory://")
+    table = await two_column_models.create_async_table(db)
+    await table.add(
+        [
+            {
+                "text_a": "hello",
+                "vector_a": [1.0, 2.0],
+                "text_b": "hello",
+                "vector_b": [1.0, 2.0],
+            }
+        ]
+    )
+    gc.collect()
+    two_column_models.loaded.clear()
+
+    for _ in range(2):
+        query = await table.search("hello", vector_column_name="vector_a")
+        assert len(await query.limit(1).to_list()) == 1
+        gc.collect()
+
+    # Repeated async searches should load only the queried column's model once.
+    assert two_column_models.loaded == ["org/model-a"]
+
+    # Subsequent writes should reuse the model already restored by search.
+    await table.add([{"text_a": "again", "text_b": "again"}])
+    gc.collect()
+    assert sorted(two_column_models.loaded) == ["org/model-a", "org/model-b"]
+
+
 @pytest.mark.parametrize(
     "method", ["compute_query_embeddings", "compute_query_embeddings_with_retry"]
 )

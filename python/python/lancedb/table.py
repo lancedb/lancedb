@@ -11956,31 +11956,41 @@ class AsyncTable:
                 return None, None
 
             metadata = schema.metadata
-            if metadata is not None and (
-                b"embedding_functions" in metadata or "embedding_functions" in metadata
-            ):
+            configs = {
+                obj["vector_column"]: obj
+                for obj in _parse_embedding_function_metadata(metadata)
+            }
+            self._embedding_function_cache.retain(configs)
+            matched = _embedding_for_column(configs, vector_column_name)
+            if matched is not None:
                 loop = asyncio.get_running_loop()
                 # Restoring embedding functions can instantiate model wrappers
                 # and load weights, so run it on the dedicated embedding
                 # executor instead of blocking the event loop.
-                funcs = await loop.run_in_executor(
+                function = await loop.run_in_executor(
                     embedding_executor(),
-                    EmbeddingFunctionRegistry.get_instance().parse_functions,
-                    metadata,
+                    self._embedding_function_cache.resolve,
+                    matched["vector_column"],
+                    matched["name"],
+                    matched["model"],
+                )
+                func: Optional[EmbeddingFunctionConfig] = EmbeddingFunctionConfig(
+                    vector_column=matched["vector_column"],
+                    source_column=matched["source_column"],
+                    function=function,
                 )
             else:
-                funcs = {}
-            func = _embedding_for_column(funcs, vector_column_name)
+                func = None
             if func is None and query_type != "auto":
                 error = ValueError(
                     f"Column '{vector_column_name}' has no registered "
                     "embedding function."
                 )
-                if len(funcs) > 0:
+                if len(configs) > 0:
                     add_note(
                         error,
                         "Embedding functions are registered for columns: "
-                        f"{list(funcs.keys())}",
+                        f"{list(configs.keys())}",
                     )
                 else:
                     add_note(
