@@ -545,11 +545,9 @@ def _(value: time):
 
 @value_to_sql.register(timedelta)
 def _(value: timedelta):
-    # Lance does not accept INTERVAL literals, so cast the exact count of the
-    # smallest unit. pandas.Timedelta, a timedelta subclass, keeps nanoseconds.
-    nanoseconds = getattr(value, "value", None)
-    if isinstance(nanoseconds, int):
-        return f"arrow_cast({nanoseconds}, 'Duration(Nanosecond)')"
+    # Timedelta.value converts to nanoseconds, which can overflow for long spans.
+    if _check_for_pandas(value) and isinstance(value, pd.Timedelta):
+        return value_to_sql(value.to_timedelta64())
     microseconds = value // timedelta(microseconds=1)
     return f"arrow_cast({microseconds}, 'Duration(Microsecond)')"
 
