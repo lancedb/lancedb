@@ -13,13 +13,14 @@ use crate::{
     data::scannable::{Scannable, WithEmbeddingsScannable},
     database::{CreateTableMode, CreateTableRequest, Database},
     embeddings::{EmbeddingDefinition, EmbeddingFunction, EmbeddingRegistry},
-    table::WriteOptions,
+    table::{NaNVectorBehavior, WriteOptions, datafusion::reject_nan::reject_nan_scannable},
 };
 
 pub struct CreateTableBuilder {
     parent: Arc<dyn Database>,
     embeddings: Vec<(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)>,
     embedding_registry: Arc<dyn EmbeddingRegistry>,
+    on_nan_vectors: NaNVectorBehavior,
     source_collect_threshold_bytes: usize,
     request: CreateTableRequest,
 }
@@ -35,10 +36,23 @@ impl CreateTableBuilder {
             parent,
             embeddings: Vec::new(),
             embedding_registry,
+            on_nan_vectors: NaNVectorBehavior::default(),
             source_collect_threshold_bytes:
                 crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             request: CreateTableRequest::new(name, data),
         }
+    }
+
+    /// Configure how to handle NaN values and null elements in vector columns.
+    ///
+    /// By default, any vectors containing NaN values or null elements will be
+    /// rejected with an error, since these vectors cannot be indexed for search.
+    /// Whole null vectors are allowed. Setting this to `Keep` will allow NaN values
+    /// and null elements to be added to the table, but these vectors will not be
+    /// indexed and will not be searchable.
+    pub fn on_nan_vectors(mut self, behavior: NaNVectorBehavior) -> Self {
+        self.on_nan_vectors = behavior;
+        self
     }
 
     pub(crate) fn with_source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
@@ -230,6 +244,10 @@ impl CreateTableBuilder {
                 self.embeddings,
             )?);
             self.request.data = wrapped_data;
+        }
+
+        if matches!(self.on_nan_vectors, NaNVectorBehavior::Error) {
+            self.request.data = reject_nan_scannable(self.request.data);
         }
 
         Ok(Table::new_with_embedding_registry(
@@ -814,5 +832,106 @@ mod tests {
             .downcast_ref::<FixedSizeListArray>()
             .unwrap();
         assert_eq!(embedding_col.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn create_table_rejects_nan_vectors_by_default_and_allows_keep() {
+        let dir = tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("vec", DataType::FixedSizeList(item.clone(), 2), true),
+        ]));
+
+        let nan_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        item.clone(),
+                        2,
+                        Arc::new(Float32Array::from(vec![1.0, f32::NAN])),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let err = conn
+            .create_table("nan_default", nan_batch.clone())
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("NaN or null"),
+            "expected NaN or null error, got: {err}"
+        );
+
+        let null_elem_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![2])),
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        item.clone(),
+                        2,
+                        Arc::new(Float32Array::from(vec![Some(1.0), None])),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let err = conn
+            .create_table("null_elem", null_elem_batch)
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("NaN or null"),
+            "expected NaN or null error, got: {err}"
+        );
+
+        // Whole-null parent vectors are allowed by default.
+        let whole_null_batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![3])),
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        item,
+                        2,
+                        Arc::new(Float32Array::from(vec![0.0, 0.0])),
+                        Some(arrow_buffer::NullBuffer::from(vec![false])),
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let tbl = conn
+            .create_table("whole_null", whole_null_batch)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(tbl.count_rows(None).await.unwrap(), 1);
+
+        // Opting into Keep allows creating with NaN vectors.
+        let kept_tbl = conn
+            .create_table("nan_keep", nan_batch)
+            .on_nan_vectors(NaNVectorBehavior::Keep)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(kept_tbl.count_rows(None).await.unwrap(), 1);
     }
 }
