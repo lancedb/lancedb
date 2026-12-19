@@ -105,6 +105,11 @@ class TransformersEmbeddingFunction(EmbeddingFunction):
             ).to(self.device)
             with torch.no_grad():
                 emb = self._model(**encoding).last_hidden_state.mean(dim=1).squeeze(0)
+            expected = (self.ndims(),)
+            if tuple(emb.shape) != expected:
+                raise ValueError(
+                    f"Pooled embedding shape {tuple(emb.shape)}, expected {expected}"
+                )
             embedding.append(emb.tolist())
 
         return embedding
