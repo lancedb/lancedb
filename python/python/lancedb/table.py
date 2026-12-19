@@ -1437,9 +1437,13 @@ def _unify_provisional_field(left: pa.Field, right: pa.Field) -> pa.Field:
         item_field = _unify_provisional_field(
             left_type.item_field, right_type.item_field
         )
-        return left.with_type(pa.map_(left_type.key_type, item_field)).with_nullable(
-            left.nullable or right.nullable
-        )
+        return left.with_type(
+            pa.map_(
+                left_type.key_field,
+                item_field,
+                keys_sorted=left_type.keys_sorted,
+            )
+        ).with_nullable(left.nullable or right.nullable)
     if (
         pa.types.is_struct(left_type)
         and pa.types.is_struct(right_type)
@@ -1496,7 +1500,13 @@ def _finalize_overwrite_null_field(
         item_field = _finalize_overwrite_null_field(
             inferred_type.item_field, existing_type.item_field, in_map=True
         )
-        return inferred.with_type(pa.map_(inferred_type.key_type, item_field))
+        return inferred.with_type(
+            pa.map_(
+                inferred_type.key_field,
+                item_field,
+                keys_sorted=inferred_type.keys_sorted,
+            )
+        )
     if pa.types.is_struct(inferred_type) and pa.types.is_struct(existing_type):
         existing_children = {field.name: field for field in existing_type}
         children = [
@@ -2643,7 +2653,6 @@ class _JsonSerializationPlan:
     arrow_field: pa.Field
     children: Optional[Dict[str, "_JsonSerializationPlan"]] = None
     item: Optional["_JsonSerializationPlan"] = None
-    map_key: Optional["_JsonSerializationPlan"] = None
     map_item: Optional["_JsonSerializationPlan"] = None
 
 
@@ -2668,19 +2677,14 @@ def _json_text_field_from_plan(plan: _JsonSerializationPlan) -> pa.Field:
         )
     if plan.item is not None:
         return _with_list_value_field(field, _json_text_field_from_plan(plan.item))
-    if plan.map_key is not None or plan.map_item is not None:
-        key_field = (
-            _json_text_field_from_plan(plan.map_key)
-            if plan.map_key is not None
-            else field.type.key_field
-        )
-        item_field = (
-            _json_text_field_from_plan(plan.map_item)
-            if plan.map_item is not None
-            else field.type.item_field
-        )
+    if plan.map_item is not None:
+        item_field = _json_text_field_from_plan(plan.map_item)
         return field.with_type(
-            pa.map_(key_field, item_field, keys_sorted=field.type.keys_sorted)
+            pa.map_(
+                field.type.key_field,
+                item_field,
+                keys_sorted=field.type.keys_sorted,
+            )
         )
     return _json_text_field(field, pa.string())
 
@@ -2704,10 +2708,9 @@ def _json_serialization_plan(field: pa.Field) -> Optional[_JsonSerializationPlan
             return _JsonSerializationPlan(field, item=item_plan)
 
     if pa.types.is_map(field.type):
-        key_plan = _json_serialization_plan(field.type.key_field)
         item_plan = _json_serialization_plan(field.type.item_field)
-        if key_plan is not None or item_plan is not None:
-            return _JsonSerializationPlan(field, map_key=key_plan, map_item=item_plan)
+        if item_plan is not None:
+            return _JsonSerializationPlan(field, map_item=item_plan)
 
     return None
 
@@ -2753,24 +2756,15 @@ def _serialize_json_value(value: Any, plan: _JsonSerializationPlan) -> Any:
                 serialized[index] = serialized_item
         return serialized if serialized is not None else value
 
-    if plan.map_key is not None or plan.map_item is not None:
+    if plan.map_item is not None:
         if isinstance(value, dict):
             serialized_dict: Optional[dict] = None
             for index, (key, item) in enumerate(value.items()):
-                serialized_key = (
-                    _serialize_json_value(key, plan.map_key)
-                    if plan.map_key is not None
-                    else key
-                )
-                serialized_item = (
-                    _serialize_json_value(item, plan.map_item)
-                    if plan.map_item is not None
-                    else item
-                )
-                if serialized_key is not key or serialized_item is not item:
+                serialized_item = _serialize_json_value(item, plan.map_item)
+                if serialized_item is not item:
                     if serialized_dict is None:
                         serialized_dict = dict(list(value.items())[:index])
-                    serialized_dict[serialized_key] = serialized_item
+                    serialized_dict[key] = serialized_item
                 elif serialized_dict is not None:
                     serialized_dict[key] = item
             return serialized_dict if serialized_dict is not None else value
@@ -2781,20 +2775,11 @@ def _serialize_json_value(value: Any, plan: _JsonSerializationPlan) -> Any:
                 if not isinstance(entry, (list, tuple)) or len(entry) != 2:
                     return value
                 key, item = entry
-                serialized_key = (
-                    _serialize_json_value(key, plan.map_key)
-                    if plan.map_key is not None
-                    else key
-                )
-                serialized_item = (
-                    _serialize_json_value(item, plan.map_item)
-                    if plan.map_item is not None
-                    else item
-                )
-                if serialized_key is not key or serialized_item is not item:
+                serialized_item = _serialize_json_value(item, plan.map_item)
+                if serialized_item is not item:
                     if serialized_entries is None:
                         serialized_entries = list(value)
-                    serialized_entries[index] = (serialized_key, serialized_item)
+                    serialized_entries[index] = (key, serialized_item)
             return serialized_entries if serialized_entries is not None else value
 
     return value

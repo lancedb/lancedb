@@ -7927,21 +7927,18 @@ def test_json_serialization_plan_handles_map_fields():
         "map_of_struct",
         "list_of_map",
         "map_of_list",
-        "json_key_map",
     }
-    assert plans["json_map"].map_key is None
+    assert "json_key_map" not in plans
     assert plans["json_map"].map_item is not None
     rebuilt = table_module._json_text_field_from_plan(plans["json_map"])
     assert pa.types.is_map(rebuilt.type)
     assert rebuilt.type.keys_sorted is True
     assert rebuilt.type.item_field.metadata == {b"ARROW:extension:name": b"arrow.json"}
 
-    assert plans["json_key_map"].map_key is not None
-    assert plans["json_key_map"].map_item is None
-    rebuilt_key = table_module._json_text_field_from_plan(plans["json_key_map"])
-    assert rebuilt_key.type.key_field.metadata == {
-        b"ARROW:extension:name": b"arrow.json"
-    }
+    raw_rows = [{"json_key_map": [({"k": 1}, "v")]}]
+    serialized_rows = table_module._serialize_json_values(raw_rows, schema)
+    assert serialized_rows[0]["json_key_map"] == [({"k": 1}, "v")]
+    assert serialized_rows[0]["json_key_map"][0][0] is raw_rows[0]["json_key_map"][0][0]
 
     assert plans["map_of_struct"].map_item is not None
     assert plans["map_of_struct"].map_item.children is not None
@@ -8020,10 +8017,44 @@ def test_serialize_json_value_map_cases():
     key_plan = table_module._json_serialization_plan(
         pa.field("mk", pa.map_(json_key, pa.string()))
     )
-    assert key_plan is not None
-    assert table_module._serialize_json_value([({"k": 1}, "v")], key_plan) == [
-        ('{"k": 1}', "v")
-    ]
+    assert key_plan is None
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+def test_map_json_key_rejects_python_object_keys(mem_db: DBConnection):
+    schema = pa.schema(
+        [
+            pa.field(
+                "m",
+                pa.map_(
+                    pa.field(
+                        "key",
+                        pa.string(),
+                        nullable=False,
+                        metadata={"ARROW:extension:name": "arrow.json"},
+                    ),
+                    pa.string(),
+                ),
+            )
+        ]
+    )
+    t = mem_db.create_table("json_key_map_rejects_object_keys", schema=schema)
+    assert (
+        t.schema.field("m").type.key_field.metadata[b"ARROW:extension:name"]
+        == b"lance.json"
+    )
+
+    with pytest.raises(pa.ArrowInvalid):
+        t.add([{"m": [({"key": 1}, "value")]}], mode="overwrite")
+    assert (
+        t.schema.field("m").type.key_field.metadata[b"ARROW:extension:name"]
+        == b"lance.json"
+    )
+    assert t.count_rows() == 0
+
+    with pytest.raises(pa.ArrowNotImplementedError):
+        t.add([{"m": [({"key": 1}, "value")]}], mode="append")
+    assert t.count_rows() == 0
 
 
 @pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
