@@ -14,7 +14,8 @@ use datafusion_common::ScalarValue;
 use lancedb::expr::{
     DfExpr, col as ldb_col, contains, expr_cast, is_in, lit as df_lit, lower, upper,
 };
-use pyo3::types::{PyBytes, PyDate, PyDateTime, PyInt};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyBytes, PyDate, PyDateTime, PyInt, PyType};
 use pyo3::{
     Bound, PyAny, PyResult,
     exceptions::{PyOverflowError, PyValueError},
@@ -198,8 +199,12 @@ pub fn expr_lit(value: Bound<'_, PyAny>) -> PyResult<PyExpr> {
     // Decimal must be checked before f64: Python's Decimal implements __float__,
     // so value.extract::<f64>() would succeed and silently truncate the value to
     // f64, losing precision. Build a Decimal128 scalar to preserve it instead.
-    if value.get_type().name()? == "Decimal" {
-        let s = value.call_method0("__str__")?.extract::<String>()?;
+    static DECIMAL: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    let decimal = DECIMAL.import(value.py(), "decimal", "Decimal")?;
+    if value.is_instance(decimal)? {
+        let s = decimal
+            .call_method1("__str__", (&value,))?
+            .extract::<String>()?;
         // Parse the decimal string into an i128 value, precision, and scale.
         let (val, precision, scale) = parse_decimal(&s)?;
         return Ok(PyExpr(df_lit(ScalarValue::Decimal128(

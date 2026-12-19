@@ -794,6 +794,13 @@ class TestExtendedTypeIntegration:
         assert result.num_rows == 1
         assert result["val"][0].as_py() == low
 
+        class Price(Decimal):
+            def __str__(self):
+                return f"${super().__str__()}"
+
+        result = table.search().where(col("val") == lit(Price(high))).to_arrow()
+        assert result["val"].to_pylist() == [high]
+
     def test_binary_integration(self, type_check_table):
         """Verify that Binary literals are correctly filtered."""
         result = (
