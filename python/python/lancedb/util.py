@@ -633,6 +633,17 @@ def _(value: pa.Scalar):
     return value_to_sql(value.as_py())
 
 
+@value_to_sql.register(pa.Date32Scalar)
+@value_to_sql.register(pa.Date64Scalar)
+def _(value: Union[pa.Date32Scalar, pa.Date64Scalar]):
+    try:
+        day = value.as_py()
+    except OverflowError:
+        # Arrow dates can extend beyond the range of datetime.date.
+        return f"arrow_cast({value.value}, 'Date{value.type.bit_width}')"
+    return value_to_sql(day)
+
+
 @value_to_sql.register(pa.TimestampScalar)
 def _(value: pa.TimestampScalar):
     if not value.is_valid:
