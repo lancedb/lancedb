@@ -74,9 +74,13 @@ pub mod update;
 mod versions;
 pub mod write_progress;
 pub use add_columns::AddColumnsBuilder;
+#[allow(deprecated)]
+pub use add_data::NaNVectorBehavior;
 #[cfg(feature = "remote")]
 pub(crate) use add_data::PreprocessingOutput;
-pub use add_data::{AddDataBuilder, AddDataMode, AddResult, NaNVectorBehavior};
+pub use add_data::{
+    AddDataBuilder, AddDataMode, AddResult, BadVectorDimensionHandling, BadVectorValueHandling,
+};
 pub use base::BaseTable;
 pub use cherry_pick::{
     BranchDiff, CherryPickError, CherryPickErrorCode, CherryPickPreview, CherryPickResult,

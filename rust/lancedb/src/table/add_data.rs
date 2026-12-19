@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 use crate::data::scannable::Scannable;
 use crate::data::scannable::scannable_with_embeddings;
 use crate::embeddings::EmbeddingRegistry;
+use crate::table::datafusion::bad_vector_dimensions::handle_bad_vector_dimensions;
+use crate::table::datafusion::bad_vector_values::handle_bad_vector_values;
 use crate::table::datafusion::cast::cast_to_table_schema;
-use crate::table::datafusion::reject_nan::reject_nan_vectors;
 use crate::table::datafusion::scannable_exec::ScannableExec;
 use crate::table::write_progress::ProgressCallback;
 use crate::table::write_progress::WriteProgress;
@@ -43,15 +44,61 @@ pub struct AddResult {
     pub version: u64,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[deprecated(
+    note = "Use `BadVectorValueHandling` and `AddDataBuilder::on_bad_vector_values` instead"
+)]
+#[derive(Debug, Clone, Copy)]
 pub enum NaNVectorBehavior {
     /// Reject any vectors containing NaN values or null elements (the default).
     /// Whole null vectors are allowed.
-    #[default]
     Error,
     /// Allow NaN values and null elements to be added, but they will not be indexed
     /// for search.
     Keep,
+}
+
+#[allow(deprecated, clippy::derivable_impls)]
+impl Default for NaNVectorBehavior {
+    fn default() -> Self {
+        Self::Error
+    }
+}
+
+/// How to handle NaN values and null elements in vector columns.
+///
+/// Whole-null vectors (where the parent row itself is null) are always
+/// preserved when the column is nullable.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub enum BadVectorValueHandling {
+    /// Reject any vectors containing NaN values or null elements (the default).
+    #[default]
+    Error,
+    /// Drop rows whose vectors contain NaN values or null elements.
+    Drop,
+    /// Replace vectors containing NaN values or null elements with a null vector.
+    ///
+    /// Returns an error if a bad vector is written to a non-nullable column.
+    Null,
+    /// Replace NaN values or null elements inside valid vectors with a fill value.
+    Fill(f64),
+}
+
+/// How to handle vectors whose length does not match the table schema's fixed
+/// vector dimension.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub enum BadVectorDimensionHandling {
+    /// Reject vectors with an unexpected length (the default).
+    #[default]
+    Error,
+    /// Drop rows whose vectors have an unexpected length.
+    Drop,
+    /// Replace vectors with an unexpected length with a null vector.
+    ///
+    /// Returns an error if a bad vector is written to a non-nullable column.
+    Null,
+    /// Replace vectors with an unexpected length with a vector filled with the
+    /// given value at the expected dimension.
+    Fill(f64),
 }
 
 /// A builder for configuring a [`crate::table::Table::add`] operation
@@ -60,7 +107,10 @@ pub struct AddDataBuilder {
     pub(crate) data: Box<dyn Scannable>,
     pub(crate) mode: AddDataMode,
     pub(crate) write_options: WriteOptions,
-    pub(crate) on_nan_vectors: NaNVectorBehavior,
+    #[allow(deprecated)]
+    pub(crate) on_nan_vectors: Option<NaNVectorBehavior>,
+    pub(crate) on_bad_vector_values: BadVectorValueHandling,
+    pub(crate) on_bad_vector_dimensions: BadVectorDimensionHandling,
     pub(crate) embedding_registry: Option<Arc<dyn EmbeddingRegistry>>,
     pub(crate) progress_callback: Option<ProgressCallback>,
     pub(crate) write_parallelism: Option<usize>,
@@ -89,7 +139,9 @@ impl AddDataBuilder {
             data,
             mode: AddDataMode::Append,
             write_options: WriteOptions::default(),
-            on_nan_vectors: NaNVectorBehavior::default(),
+            on_nan_vectors: None,
+            on_bad_vector_values: BadVectorValueHandling::default(),
+            on_bad_vector_dimensions: BadVectorDimensionHandling::default(),
             embedding_registry,
             progress_callback: None,
             write_parallelism: None,
@@ -135,8 +187,27 @@ impl AddDataBuilder {
     /// Whole null vectors are allowed. Setting this to `Keep` will allow NaN values
     /// and null elements to be added to the table, but these vectors will not be
     /// indexed and will not be searchable.
+    #[deprecated(note = "Use `on_bad_vector_values` instead")]
+    #[allow(deprecated)]
     pub fn on_nan_vectors(mut self, behavior: NaNVectorBehavior) -> Self {
-        self.on_nan_vectors = behavior;
+        self.on_nan_vectors = Some(behavior);
+        if matches!(behavior, NaNVectorBehavior::Error) {
+            self.on_bad_vector_values = BadVectorValueHandling::Error;
+        }
+        self
+    }
+
+    /// Configure how NaN values and null elements inside vector columns are handled.
+    pub fn on_bad_vector_values(mut self, handling: BadVectorValueHandling) -> Self {
+        self.on_nan_vectors = None;
+        self.on_bad_vector_values = handling;
+        self
+    }
+
+    /// Configure how vectors with lengths different from the table schema's fixed
+    /// vector dimension are handled.
+    pub fn on_bad_vector_dimensions(mut self, handling: BadVectorDimensionHandling) -> Self {
+        self.on_bad_vector_dimensions = handling;
         self
     }
 
@@ -223,15 +294,21 @@ impl AddDataBuilder {
             .map(|cb| Arc::new(WriteProgressTracker::new(cb, self.data.num_rows())));
         let plan: Arc<dyn datafusion_physical_plan::ExecutionPlan> =
             Arc::new(ScannableExec::new(self.data, tracker.clone()));
+        let plan = if overwrite {
+            plan
+        } else {
+            handle_bad_vector_dimensions(plan, table_schema, self.on_bad_vector_dimensions)?
+        };
         // Skip casting when overwriting — the input schema replaces the table schema.
         let plan = if overwrite {
             plan
         } else {
             cast_to_table_schema(plan, table_schema)?
         };
+        #[allow(deprecated)]
         let plan = match self.on_nan_vectors {
-            NaNVectorBehavior::Error => reject_nan_vectors(plan)?,
-            NaNVectorBehavior::Keep => plan,
+            Some(NaNVectorBehavior::Keep) => plan,
+            _ => handle_bad_vector_values(plan, self.on_bad_vector_values)?,
         };
 
         Ok(PreprocessingOutput {
@@ -340,9 +417,11 @@ mod tests {
         EmbeddingDefinition, EmbeddingFunction, EmbeddingRegistry, MemoryRegistry,
     };
     use crate::query::{ExecutableQuery, QueryBase, Select};
+    #[allow(deprecated)]
     use crate::table::add_data::NaNVectorBehavior;
     use crate::table::{
-        ColumnDefinition, ColumnKind, NewColumnTransform, Table, TableDefinition, WriteOptions,
+        BadVectorDimensionHandling, BadVectorValueHandling, ColumnDefinition, ColumnKind,
+        NewColumnTransform, Table, TableDefinition, WriteOptions,
     };
     use crate::test_utils::TestCustomError;
     use crate::test_utils::embeddings::MockEmbed;
@@ -1355,6 +1434,7 @@ mod tests {
             "Expected error mentioning NaN or null values, but got: {err:?}"
         );
 
+        #[allow(deprecated)]
         table
             .add(batch)
             .on_nan_vectors(NaNVectorBehavior::Keep)
@@ -1798,5 +1878,292 @@ mod tests {
                 .value(1),
             6
         );
+    }
+
+    #[tokio::test]
+    async fn test_add_bad_vector_values_and_dimensions() {
+        use arrow_array::{Float32Array, Int32Array, ListArray};
+        use arrow_buffer::OffsetBuffer;
+
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("vec", DataType::FixedSizeList(item.clone(), 2), true),
+        ]));
+
+        let list_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("vec", DataType::List(item), true),
+        ]));
+        let make_batch = |ids: Vec<i32>, rows: Vec<Vec<Option<f32>>>| {
+            let mut offsets = vec![0i32];
+            let mut vals = Vec::new();
+            for r in rows {
+                vals.extend(r);
+                offsets.push(vals.len() as i32);
+            }
+            let list = ListArray::try_new(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                OffsetBuffer::new(offsets.into()),
+                Arc::new(Float32Array::from(vals)),
+                None,
+            )
+            .unwrap();
+            RecordBatch::try_new(
+                list_schema.clone(),
+                vec![Arc::new(Int32Array::from(ids)), Arc::new(list)],
+            )
+            .unwrap()
+        };
+
+        let db = connect("memory://").execute().await.unwrap();
+        let table = db
+            .create_empty_table("bad_vecs", table_schema)
+            .execute()
+            .await
+            .unwrap();
+
+        // Batch with:
+        // id=1: [1.0, 2.0] (valid)
+        // id=2: [3.0] (bad dimension)
+        // id=3: [f32::NAN, 4.0] (bad value)
+        // id=4: [5.0, None] (bad value: null element)
+        let batch = make_batch(
+            vec![1, 2, 3, 4],
+            vec![
+                vec![Some(1.0), Some(2.0)],
+                vec![Some(3.0)],
+                vec![Some(f32::NAN), Some(4.0)],
+                vec![Some(5.0), None],
+            ],
+        );
+
+        // Default rejects
+        assert!(table.add(batch.clone()).execute().await.is_err());
+
+        // Drop bad dimensions and fill bad values with 0.0 -> 3 rows kept (ids 1, 3, 4)
+        table
+            .add(batch.clone())
+            .on_bad_vector_dimensions(BadVectorDimensionHandling::Drop)
+            .on_bad_vector_values(BadVectorValueHandling::Fill(0.0))
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), 3);
+
+        let rows: Vec<RecordBatch> = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let out = arrow_select::concat::concat_batches(&rows[0].schema(), &rows).unwrap();
+        let ids = out.column(0).as_primitive::<arrow::datatypes::Int32Type>();
+        assert_eq!(ids.values(), &[1, 3, 4]);
+        let vecs = out.column(1).as_fixed_size_list();
+        let floats = vecs
+            .values()
+            .as_primitive::<arrow::datatypes::Float32Type>();
+        assert_eq!(floats.values(), &[1.0, 2.0, 0.0, 4.0, 5.0, 0.0]);
+
+        // Null bad dimensions + Null bad values on a fresh table keeps id=1 valid and nulls ids 2,3,4
+        let null_table = db
+            .create_empty_table("bad_vecs_null", list_schema_to_table(2, true))
+            .execute()
+            .await
+            .unwrap();
+        null_table
+            .add(batch.clone())
+            .on_bad_vector_dimensions(BadVectorDimensionHandling::Null)
+            .on_bad_vector_values(BadVectorValueHandling::Null)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(null_table.count_rows(None).await.unwrap(), 4);
+        let rows: Vec<RecordBatch> = null_table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let out = arrow_select::concat::concat_batches(&rows[0].schema(), &rows).unwrap();
+        let vecs = out.column(1).as_fixed_size_list();
+        assert!(vecs.is_valid(0));
+        assert!(vecs.is_null(1));
+        assert!(vecs.is_null(2));
+        assert!(vecs.is_null(3));
+
+        // Fill(-1.0) on dimensions + Drop on values keeps id=1 ([1,2]) and id=2 ([-1,-1])
+        let fill_drop_table = db
+            .create_empty_table("bad_vecs_fill_drop", list_schema_to_table(2, true))
+            .execute()
+            .await
+            .unwrap();
+        fill_drop_table
+            .add(batch)
+            .on_bad_vector_dimensions(BadVectorDimensionHandling::Fill(-1.0))
+            .on_bad_vector_values(BadVectorValueHandling::Drop)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(fill_drop_table.count_rows(None).await.unwrap(), 2);
+        let rows: Vec<RecordBatch> = fill_drop_table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let out = arrow_select::concat::concat_batches(&rows[0].schema(), &rows).unwrap();
+        let ids = out.column(0).as_primitive::<arrow::datatypes::Int32Type>();
+        assert_eq!(ids.values(), &[1, 2]);
+        let vecs = out.column(1).as_fixed_size_list();
+        let floats = vecs
+            .values()
+            .as_primitive::<arrow::datatypes::Float32Type>();
+        assert_eq!(floats.values(), &[1.0, 2.0, -1.0, -1.0]);
+    }
+
+    fn list_schema_to_table(dim: i32, nullable: bool) -> Arc<Schema> {
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("vec", DataType::FixedSizeList(item, dim), nullable),
+        ]))
+    }
+
+    #[tokio::test]
+    async fn test_dimension_reshape_checks_extension_metadata_and_survives_embeddings() {
+        use arrow_array::{Float32Array, ListArray};
+        use arrow_buffer::OffsetBuffer;
+        use std::collections::HashMap;
+
+        let db = connect("memory://").execute().await.unwrap();
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let ext =
+            |name: &str| HashMap::from([("ARROW:extension:name".to_string(), name.to_string())]);
+        let target = Arc::new(Schema::new(vec![
+            Field::new("vector", DataType::FixedSizeList(item.clone(), 2), true)
+                .with_metadata(ext("example.destination")),
+        ]));
+        let array = ListArray::try_new(
+            item.clone(),
+            OffsetBuffer::new(vec![0_i32, 2].into()),
+            Arc::new(Float32Array::from(vec![1.0, 2.0])),
+            None,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("vector", DataType::List(item.clone()), true)
+                    .with_metadata(ext("example.source")),
+            ])),
+            vec![Arc::new(array)],
+        )
+        .unwrap();
+
+        for (i, policy) in [
+            BadVectorDimensionHandling::Error,
+            BadVectorDimensionHandling::Drop,
+            BadVectorDimensionHandling::Null,
+            BadVectorDimensionHandling::Fill(0.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let table = db
+                .create_empty_table(format!("ext_{i}"), target.clone())
+                .execute()
+                .await
+                .unwrap();
+            let err = table
+                .add(batch.clone())
+                .on_bad_vector_dimensions(policy)
+                .execute()
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidInput { .. }),
+                "{policy:?}: {err}"
+            );
+        }
+
+        // Physical vector List column on a table that also has an embedding column
+        let registry = Arc::new(MemoryRegistry::default());
+        registry
+            .register("mock_dim", Arc::new(MockEmbed::new("mock_dim", 1)))
+            .unwrap();
+        let embed_db = connect("memory://")
+            .embedding_registry(registry)
+            .execute()
+            .await
+            .unwrap();
+        let embed_table_schema = Arc::new(Schema::new(vec![
+            Field::new("vector", DataType::FixedSizeList(item.clone(), 2), true),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let short_lists = ListArray::try_new(
+            item.clone(),
+            OffsetBuffer::new(vec![0_i32, 1].into()),
+            Arc::new(Float32Array::from(vec![1.0])),
+            None,
+        )
+        .unwrap();
+        let embed_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("vector", DataType::List(item), true),
+                Field::new("text", DataType::Utf8, false),
+            ])),
+            vec![
+                Arc::new(short_lists),
+                Arc::new(arrow_array::StringArray::from(vec!["hello"])),
+            ],
+        )
+        .unwrap();
+
+        for (i, (policy, expected_rows, expected_nulls)) in [
+            (BadVectorDimensionHandling::Drop, 0_usize, 0_usize),
+            (BadVectorDimensionHandling::Null, 1, 1),
+            (BadVectorDimensionHandling::Fill(0.0), 1, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tbl = embed_db
+                .create_empty_table(format!("embed_dim_{i}"), embed_table_schema.clone())
+                .add_embedding(EmbeddingDefinition::new(
+                    "text",
+                    "mock_dim",
+                    Some("text_vec"),
+                ))
+                .unwrap()
+                .execute()
+                .await
+                .unwrap();
+            tbl.add(embed_batch.clone())
+                .on_bad_vector_dimensions(policy)
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(tbl.count_rows(None).await.unwrap(), expected_rows);
+            let out: Vec<RecordBatch> = tbl
+                .query()
+                .execute()
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let nulls: usize = out
+                .iter()
+                .map(|b| b.column_by_name("vector").unwrap().null_count())
+                .sum();
+            assert_eq!(nulls, expected_nulls, "{policy:?}");
+        }
     }
 }
