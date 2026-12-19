@@ -1348,8 +1348,7 @@ def _validate_projection_dict(columns: Mapping[str, Union[str, Expr]]) -> None:
 
 
 def _projection_to_scanner_kwargs(columns: QueryProjection) -> Dict[str, Any]:
-    # An empty projection selects all columns.
-    if not columns:
+    if columns is None:
         return {}
     if isinstance(columns, list):
         if all(isinstance(column, str) for column in columns):
@@ -3572,6 +3571,11 @@ class LanceQueryBuilder(ABC):
             Or a dictionary of column names to SQL expressions or
             :class:`~lancedb.expr.Expr` objects.
             All columns are fetched if ``select()`` is not called.
+            Passing an empty list ``[]`` or empty dictionary ``{}`` selects no
+            user columns (returning a zero-column result for plain scans, or
+            only query-generated columns such as ``_distance``, ``_score``, or
+            ``_relevance_score`` for search queries). To fetch all columns,
+            omit ``select()`` instead of passing ``[]`` or ``{}``.
             A list is copied, so changing it after this call does not change
             the query's projection; call ``select()`` again with the new list
             instead.

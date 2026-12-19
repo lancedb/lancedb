@@ -613,7 +613,8 @@ class TestExprProjection:
     @pytest.mark.asyncio
     async def test_select_empty_dict(self, simple_table, tmp_db_async):
         result = simple_table.search().select({}).to_arrow()
-        assert result.equals(simple_table.search().to_arrow())
+        assert result.schema == pa.schema([])
+        assert result.num_rows == 5
 
         async_table = await tmp_db_async.open_table(simple_table.name)
         result = await async_table.query().select({}).to_arrow()
