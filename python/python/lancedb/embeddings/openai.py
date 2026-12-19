@@ -229,6 +229,12 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
             raise
         return [valid_embeddings.get(idx, None) for idx in range(len(texts))]
 
+    def __deepcopy__(self, memo=None):
+        # Deep-copy the configuration without copying the live HTTP pool.
+        source = self.__copy__()
+        source.__dict__.pop("_openai_client", None)
+        return super(OpenAIEmbeddings, source).__deepcopy__(memo)
+
     def __getstate__(self) -> dict[str, Any]:
         # The SDK client owns an HTTP connection pool and thread locks.
         state = super().__getstate__()

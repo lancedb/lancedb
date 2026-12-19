@@ -234,3 +234,16 @@ def test_copy_endpoint_after_client_init(monkeypatch):
             assert str(other.base_url).rstrip("/") == copied.base_url
             assert provider._openai_client is client
             assert str(client.base_url).rstrip("/") == provider.base_url
+
+
+def test_openai_deep_copy_after_client_init(monkeypatch):
+    pytest.importorskip("openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
+    provider = OpenAIEmbeddings.create(default_headers={"x-test": "original"})
+    with provider._openai_client as client:
+        copied = provider.model_copy(deep=True)
+        copied.default_headers["x-test"] = "copy"
+        assert provider.default_headers["x-test"] == "original"
+        assert provider._openai_client is client
+        with copied._openai_client as other:
+            assert other is not client
