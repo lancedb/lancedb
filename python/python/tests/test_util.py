@@ -516,6 +516,8 @@ def test_update_dictionary_time_keeps_nanoseconds(tmp_path):
 def test_update_run_end_encoded_time_keeps_nanoseconds(tmp_path):
     time_type = pa.time64("ns")
     values = pc.run_end_encode(pa.array([1001, 1001, None], type=time_type))
+    assert value_to_sql(values[0]) == "arrow_cast(1001, 'Time64(Nanosecond)')"
+    assert value_to_sql(values[2]) == "NULL"
     table = lancedb.connect(tmp_path).create_table(
         "times", pa.table({"id": [1, 2], "starts": pa.array([0, 0], type=time_type)})
     )
