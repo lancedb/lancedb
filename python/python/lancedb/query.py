@@ -245,12 +245,15 @@ def _maps_to_dicts(value: Any, arrow_type: pa.DataType) -> Any:
     if value is None:
         return None
     if pa.types.is_map(arrow_type):
-        return {
-            _maps_to_dicts(key, arrow_type.key_type): _maps_to_dicts(
-                item, arrow_type.item_type
-            )
-            for key, item in value
-        }
+        result = {}
+        for key, item in value:
+            key = _maps_to_dicts(key, arrow_type.key_type)
+            if key in result:
+                raise ValueError(
+                    "Cannot convert Arrow map with a duplicate map key to a dict"
+                )
+            result[key] = _maps_to_dicts(item, arrow_type.item_type)
+        return result
     if pa.types.is_struct(arrow_type):
         return {
             field.name: _maps_to_dicts(value[field.name], field.type)
