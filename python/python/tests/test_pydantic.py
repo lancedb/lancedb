@@ -2822,3 +2822,35 @@ async def test_pydantic_map_duplicate_collection_keys(mem_db, mem_db_async):
         table.search().to_pydantic(Row)
     with pytest.raises(ValueError, match="duplicate map key"):
         await async_table.query().to_pydantic(Row)
+
+
+def test_reject_colliding_collection_keys_on_write(mem_db):
+    schema = pa.schema([("values", pa.map_(pa.list_(pa.int64()), pa.string()))])
+    data = [{"values": {(1, 2): "a", frozenset({1, 2}): "b"}}]
+    with pytest.raises(ValueError, match="duplicate map key"):
+        mem_db.create_table("colliding_keys", data, schema=schema)
+
+
+@pytest.mark.asyncio
+async def test_reject_colliding_frozenset_keys(mem_db, mem_db_async):
+    class Row(LanceModel):
+        values: dict[frozenset[int], str]
+
+    class Ordered(LanceModel):
+        values: dict[tuple[int, ...], str]
+
+    data = pa.table(
+        {
+            "values": pa.array(
+                [[([1, 2], "a"), ([2, 1], "b")]],
+                type=pa.map_(pa.list_(pa.int64()), pa.string()),
+            )
+        }
+    )
+    table = mem_db.create_table("set_keys", data)
+    async_table = await mem_db_async.create_table("set_keys", data)
+    assert table.search().to_pydantic(Ordered)[0].values == {(1, 2): "a", (2, 1): "b"}
+    with pytest.raises(ValueError, match="duplicate map key"):
+        table.search().to_pydantic(Row)
+    with pytest.raises(ValueError, match="duplicate map key"):
+        await async_table.query().to_pydantic(Row)
