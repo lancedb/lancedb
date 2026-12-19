@@ -3532,3 +3532,69 @@ def test_untrusted_model_copy_does_not_bypass_trust(monkeypatch):
     assert registry._trusted_configs == set()
     again = registry.parse_functions(metadata)["vector"].function
     assert isinstance(again, UntrustedEmbeddingFunction)
+
+
+def test_model_copy_credential_only_nested_update_removes_stale_metadata(monkeypatch):
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_trusted_configs", set())
+
+    @register("cred-only-nested-copy")
+    class CredOnlyNestedCopy(TextEmbeddingFunction):
+        default_headers: Optional[dict[str, str]] = None
+
+        def ndims(self):
+            return 4
+
+        def generate_embeddings(self, texts):
+            return [[1.0] * 4 for _ in texts]
+
+    base = CredOnlyNestedCopy.create(default_headers={"X-Request-Source": "old"})
+    copied = base.model_copy(
+        update={"default_headers": {"Authorization": "Bearer raw"}}
+    )
+
+    assert base.safe_model_dump() == {"default_headers": {"X-Request-Source": "old"}}
+    assert copied.default_headers == {"Authorization": "Bearer raw"}
+    assert "default_headers" not in copied.safe_model_dump()
+
+    class Doc(LanceModel):
+        text: str = copied.SourceField()
+        vector: Vector(4) = copied.VectorField()
+
+    restored = registry.parse_functions(Doc.to_arrow_schema().metadata)[
+        "vector"
+    ].function
+    assert not isinstance(restored, UntrustedEmbeddingFunction)
+    assert restored.default_headers is None
+
+
+def test_model_copy_alias_choices_with_extra_forbid(monkeypatch):
+    from pydantic import AliasChoices, ConfigDict, Field
+
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_trusted_configs", set())
+
+    @register("alias-choices-copy")
+    class AliasChoicesCopy(TextEmbeddingFunction):
+        model_config = ConfigDict(extra="forbid")
+        dim: int = Field(4, validation_alias=AliasChoices("dimensions", "width"))
+
+        def ndims(self):
+            return self.dim
+
+        def generate_embeddings(self, texts):
+            return [[1.0] * self.dim for _ in texts]
+
+    copied = AliasChoicesCopy.create(dimensions=4).model_copy(update={"dim": 8})
+    assert copied.safe_model_dump() == {"dimensions": 8}
+
+    metadata = registry.get_table_metadata(
+        [
+            EmbeddingFunctionConfig(
+                function=copied, source_column="text", vector_column="vector"
+            )
+        ]
+    )
+    restored = registry.parse_functions(metadata)["vector"].function
+    assert not isinstance(restored, UntrustedEmbeddingFunction)
+    assert restored.ndims() == 8
