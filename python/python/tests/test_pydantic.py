@@ -3525,3 +3525,72 @@ async def test_reject_colliding_frozenset_keys(mem_db, mem_db_async):
         table.search().to_pydantic(Row)
     with pytest.raises(ValueError, match="duplicate map key"):
         await async_table.query().to_pydantic(Row)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "routing", ["union", "root", "list_root", "path", "choices", "overlap"]
+)
+async def test_collection_key_readers(mem_db, mem_db_async, routing):
+    from typing import Union
+
+    map_type = pa.map_(pa.list_(pa.int64()), pa.string())
+    pairs = [([1, 2], "a"), ([2, 1], "b")]
+    data = pa.table({"values": pa.array([pairs], type=map_type)})
+    if routing == "union":
+
+        class Row(pydantic.BaseModel):
+            values: dict[Union[frozenset[int], str], str]
+    elif routing in ("root", "list_root"):
+        annotation = dict[frozenset[int], str]
+        if routing == "list_root":
+            annotation = list[annotation]
+            data = pa.table({"values": pa.array([[pairs]], type=pa.list_(map_type))})
+
+        class Row(LanceModel):
+            values: pydantic.RootModel[annotation]
+    elif routing == "overlap":
+
+        class Row(LanceModel):
+            selected: dict[frozenset[int], str] = pydantic.Field(alias="values")
+            values: dict[tuple[int, ...], str] = pydantic.Field(
+                default_factory=dict, alias="legacy"
+            )
+    else:
+        alias = pydantic.AliasPath("child", "values")
+        if routing == "choices":
+            alias = pydantic.AliasChoices("missing", alias)
+
+        class Row(LanceModel):
+            selected: dict[frozenset[int], str] = pydantic.Field(validation_alias=alias)
+
+        data = pa.table(
+            {
+                "child": pa.array(
+                    [{"values": pairs}], type=pa.struct([("values", map_type)])
+                )
+            }
+        )
+    table = mem_db.create_table("map_readers", data)
+    async_table = await mem_db_async.create_table("map_readers", data)
+    with pytest.raises(ValueError, match="duplicate map key"):
+        table.search().to_pydantic(Row)
+    with pytest.raises(ValueError, match="duplicate map key"):
+        await async_table.query().to_pydantic(Row)
+
+
+def test_shared_map_alias_preserves_order(mem_db):
+    class Row(LanceModel):
+        unordered: dict[frozenset[int], str] = pydantic.Field(alias="values")
+        ordered: dict[tuple[int, ...], str] = pydantic.Field(alias="values")
+
+    data = pa.table(
+        {
+            "values": pa.array(
+                [[([2, 1], "a")]], type=pa.map_(pa.list_(pa.int64()), pa.string())
+            )
+        }
+    )
+    row = mem_db.create_table("shared", data).search().to_pydantic(Row)[0]
+    assert row.ordered == {(2, 1): "a"}
+    assert row.unordered == {frozenset({1, 2}): "a"}

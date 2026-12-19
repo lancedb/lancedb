@@ -32,8 +32,6 @@ from typing import (
     Type,
     TypeVar,
     Union,
-    get_args,
-    get_origin,
     runtime_checkable,
 )
 
@@ -60,11 +58,7 @@ from .embeddings.registry import _embedding_for_column
 from .exceptions import PaginationUnsupportedError, UnsupportedMetadata
 from .query_result import AsyncQueryResult, QueryPage, QueryResult, _track_total_hits
 from .expr import Expr
-from .pydantic import (
-    _hashable_map_key,
-    _resolve_named_type,
-    _unwrap_optional_annotation,
-)
+from .pydantic import _hashable_map_key
 from .rerankers.base import Reranker
 from .rerankers.rrf import RRFReranker
 from .rerankers.util import check_reranker_result
@@ -254,51 +248,23 @@ def _has_alias_value(alias: Any, row: dict) -> bool:
     return isinstance(alias, str) and alias in row
 
 
-def _map_field_type(model, name):
-    fields = getattr(model, "model_fields", {})
-    field = fields.get(name)
-    if field is None:
-        field = next(
-            (
-                f
-                for f in fields.values()
-                if any(
-                    _single_component_alias(alias) == name
-                    for alias in _alias_choices(f.validation_alias or f.alias)
-                )
-            ),
-            None,
-        )
-    return field.annotation if field is not None else None
-
-
-def _maps_to_dicts(
-    value: Any, arrow_type: pa.DataType, annotation=None, *, map_key=False
-) -> Any:
+def _maps_to_dicts(value: Any, arrow_type: pa.DataType) -> Any:
     """Turn the maps in `value`, which Arrow returns as key-value pairs, into dicts."""
     if value is None:
         return None
-    annotation = _resolve_named_type(
-        _unwrap_optional_annotation(annotation) or annotation
-    )
-    args = get_args(annotation)
     if pa.types.is_map(arrow_type):
-        key_type, item_type = args if len(args) == 2 else (None, None)
         result = {}
         for key, item in value:
-            key = _maps_to_dicts(key, arrow_type.key_type, key_type, map_key=True)
-            key = _hashable_map_key(key)
+            key = _hashable_map_key(_maps_to_dicts(key, arrow_type.key_type))
             if key in result:
                 raise ValueError(
                     "Cannot convert Arrow map with a duplicate map key to a dict"
                 )
-            result[key] = _maps_to_dicts(item, arrow_type.item_type, item_type)
+            result[key] = _maps_to_dicts(item, arrow_type.item_type)
         return result
     if pa.types.is_struct(arrow_type):
         return {
-            field.name: _maps_to_dicts(
-                value[field.name], field.type, _map_field_type(annotation, field.name)
-            )
+            field.name: _maps_to_dicts(value[field.name], field.type)
             for field in arrow_type
         }
     if (
@@ -306,31 +272,59 @@ def _maps_to_dicts(
         or pa.types.is_large_list(arrow_type)
         or pa.types.is_fixed_size_list(arrow_type)
     ):
-        items = [
-            _maps_to_dicts(
-                item, arrow_type.value_type, args[0] if args else None, map_key=map_key
-            )
-            for item in value
-        ]
-        # Detect collisions before Pydantic discards duplicate unordered keys.
-        if map_key and get_origin(annotation) is frozenset:
-            return frozenset(_hashable_map_key(item) for item in items)
-        return items
+        return [_maps_to_dicts(item, arrow_type.value_type) for item in value]
     return value
 
 
-def _table_to_rows(table: pa.Table, model) -> List[dict]:
-    """Rows of `table` as dicts, with map values as dicts as pydantic expects."""
+def _check_map_keys(raw: Any, parsed: Any) -> None:
+    """Check each reader after validation, when its key coercions are known."""
+    if isinstance(parsed, pydantic.RootModel):
+        _check_map_keys(raw, parsed.root)
+    elif isinstance(parsed, pydantic.BaseModel) and isinstance(raw, dict):
+        model = type(parsed)
+        config = model.model_config
+        for name, field in model.model_fields.items():
+            alias = field.validation_alias or field.alias
+            choices = ()
+            if alias is not None and config.get("validate_by_alias", True):
+                choices = _alias_choices(alias)
+            if not choices or config.get(
+                "validate_by_name", config.get("populate_by_name", False)
+            ):
+                choices = (*choices, name)
+            for choice in choices:
+                if _has_alias_value(choice, raw):
+                    value = (
+                        choice.search_dict_for_path(raw)
+                        if isinstance(choice, pydantic.AliasPath)
+                        else raw[choice]
+                    )
+                    _check_map_keys(value, getattr(parsed, name))
+                    break
+    elif isinstance(raw, dict) and isinstance(parsed, dict):
+        if len(parsed) < len(raw) and any(isinstance(k, tuple) for k in raw):
+            raise ValueError(
+                "Cannot convert Arrow map with a duplicate map key to a dict"
+            )
+        for value, item in zip(raw.values(), parsed.values()):
+            _check_map_keys(value, item)
+    elif isinstance(raw, list) and isinstance(parsed, (tuple, list)):
+        for value, item in zip(raw, parsed):
+            _check_map_keys(value, item)
+
+
+def _table_to_models(model: type[T], table: pa.Table) -> List[T]:
+    """Preserve ordered keys until each Pydantic field has validated its input."""
     rows = table.to_pylist()
-    map_fields = [
-        (field, _map_field_type(model, field.name))
-        for field in table.schema
-        if type_contains_map(field.type)
-    ]
+    map_fields = [field for field in table.schema if type_contains_map(field.type)]
     for row in rows:
-        for field, annotation in map_fields:
-            row[field.name] = _maps_to_dicts(row[field.name], field.type, annotation)
-    return rows
+        for field in map_fields:
+            row[field.name] = _maps_to_dicts(row[field.name], field.type)
+    models = _rows_to_models(model, rows)
+    if map_fields:
+        for row, instance in zip(rows, models):
+            _check_map_keys(row, instance)
+    return models
 
 
 # Columns a query adds to its results next to the table's own columns.
@@ -3616,9 +3610,7 @@ class LanceQueryBuilder(ABC):
         if generated:
             # A table may store its own column under one of these names.
             generated -= set(self._table.schema.names)
-        return _rows_to_models(
-            model, _table_to_rows(tbl.drop_columns(list(generated)), model)
-        )
+        return _table_to_models(model, tbl.drop_columns(list(generated)))
 
     def to_polars(self, *, timeout: Optional[timedelta] = None) -> "pl.DataFrame":
         """
@@ -8796,9 +8788,7 @@ class AsyncQueryBase(object):
         if generated and self._table is not None:
             # A table may store its own column under one of these names.
             generated -= set((await self._table.schema()).names)
-        return _rows_to_models(
-            model, _table_to_rows(tbl.drop_columns(list(generated)), model)
-        )
+        return _table_to_models(model, tbl.drop_columns(list(generated)))
 
     async def explain_plan(self, verbose: Optional[bool] = False):
         """Return the execution plan for this query.
