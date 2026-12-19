@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 import numpy as np
 from packaging.version import Version
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
@@ -180,6 +180,13 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
                 "Cohere api_key must use a registry variable without a default"
             )
         return super().create(**kwargs)
+
+    @field_validator("output_dimension", mode="before")
+    @classmethod
+    def _reject_bool_dimension(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("output_dimension must be an integer, not bool")
+        return value
 
     @model_validator(mode="after")
     def _validate_endpoint_config(self):
