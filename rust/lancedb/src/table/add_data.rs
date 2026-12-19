@@ -2036,4 +2036,134 @@ mod tests {
             Field::new("vec", DataType::FixedSizeList(item, dim), nullable),
         ]))
     }
+
+    #[tokio::test]
+    async fn test_dimension_reshape_checks_extension_metadata_and_survives_embeddings() {
+        use arrow_array::{Float32Array, ListArray};
+        use arrow_buffer::OffsetBuffer;
+        use std::collections::HashMap;
+
+        let db = connect("memory://").execute().await.unwrap();
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let ext =
+            |name: &str| HashMap::from([("ARROW:extension:name".to_string(), name.to_string())]);
+        let target = Arc::new(Schema::new(vec![
+            Field::new("vector", DataType::FixedSizeList(item.clone(), 2), true)
+                .with_metadata(ext("example.destination")),
+        ]));
+        let array = ListArray::try_new(
+            item.clone(),
+            OffsetBuffer::new(vec![0_i32, 2].into()),
+            Arc::new(Float32Array::from(vec![1.0, 2.0])),
+            None,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("vector", DataType::List(item.clone()), true)
+                    .with_metadata(ext("example.source")),
+            ])),
+            vec![Arc::new(array)],
+        )
+        .unwrap();
+
+        for (i, policy) in [
+            BadVectorDimensionHandling::Error,
+            BadVectorDimensionHandling::Drop,
+            BadVectorDimensionHandling::Null,
+            BadVectorDimensionHandling::Fill(0.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let table = db
+                .create_empty_table(format!("ext_{i}"), target.clone())
+                .execute()
+                .await
+                .unwrap();
+            let err = table
+                .add(batch.clone())
+                .on_bad_vector_dimensions(policy)
+                .execute()
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidInput { .. }),
+                "{policy:?}: {err}"
+            );
+        }
+
+        // Physical vector List column on a table that also has an embedding column
+        let registry = Arc::new(MemoryRegistry::default());
+        registry
+            .register("mock_dim", Arc::new(MockEmbed::new("mock_dim", 1)))
+            .unwrap();
+        let embed_db = connect("memory://")
+            .embedding_registry(registry)
+            .execute()
+            .await
+            .unwrap();
+        let embed_table_schema = Arc::new(Schema::new(vec![
+            Field::new("vector", DataType::FixedSizeList(item.clone(), 2), true),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let short_lists = ListArray::try_new(
+            item.clone(),
+            OffsetBuffer::new(vec![0_i32, 1].into()),
+            Arc::new(Float32Array::from(vec![1.0])),
+            None,
+        )
+        .unwrap();
+        let embed_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("vector", DataType::List(item), true),
+                Field::new("text", DataType::Utf8, false),
+            ])),
+            vec![
+                Arc::new(short_lists),
+                Arc::new(arrow_array::StringArray::from(vec!["hello"])),
+            ],
+        )
+        .unwrap();
+
+        for (i, (policy, expected_rows, expected_nulls)) in [
+            (BadVectorDimensionHandling::Drop, 0_usize, 0_usize),
+            (BadVectorDimensionHandling::Null, 1, 1),
+            (BadVectorDimensionHandling::Fill(0.0), 1, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tbl = embed_db
+                .create_empty_table(format!("embed_dim_{i}"), embed_table_schema.clone())
+                .add_embedding(EmbeddingDefinition::new(
+                    "text",
+                    "mock_dim",
+                    Some("text_vec"),
+                ))
+                .unwrap()
+                .execute()
+                .await
+                .unwrap();
+            tbl.add(embed_batch.clone())
+                .on_bad_vector_dimensions(policy)
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(tbl.count_rows(None).await.unwrap(), expected_rows);
+            let out: Vec<RecordBatch> = tbl
+                .query()
+                .execute()
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let nulls: usize = out
+                .iter()
+                .map(|b| b.column_by_name("vector").unwrap().null_count())
+                .sum();
+            assert_eq!(nulls, expected_nulls, "{policy:?}");
+        }
+    }
 }

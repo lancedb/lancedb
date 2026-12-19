@@ -106,23 +106,22 @@ pub fn handle_bad_vector_dimensions(
         return Ok(input);
     }
 
+    if matches!(handling, BadVectorDimensionHandling::Error) {
+        return Ok(input);
+    }
+
+    for target in &targets {
+        super::cast::validate_cast_extensions(
+            target.in_field.as_ref(),
+            target.table_field.as_ref(),
+            target.in_field.name(),
+        )?;
+    }
+
     let config = Arc::new(ConfigOptions::default());
 
     match handling {
-        BadVectorDimensionHandling::Error => {
-            for target in &targets {
-                if let DataType::FixedSizeList(_, in_dim) = target.in_field.data_type() {
-                    return Err(Error::InvalidInput {
-                        message: format!(
-                            "Vector column '{}' has dimension {in_dim}, expected {}",
-                            target.in_field.name(),
-                            target.expected_dim
-                        ),
-                    });
-                }
-            }
-            wrap_dimension_projection(input, &targets, &config, false, None)
-        }
+        BadVectorDimensionHandling::Error => Ok(input),
         BadVectorDimensionHandling::Drop => {
             let expected_dims: Vec<i32> = targets.iter().map(|t| t.expected_dim).collect();
             let args: Vec<Arc<dyn PhysicalExpr>> = targets
@@ -160,14 +159,14 @@ pub fn handle_bad_vector_dimensions(
             }
         }
         BadVectorDimensionHandling::Null => {
-            wrap_dimension_projection(input, &targets, &config, true, Some(ReshapeMode::Null))
+            wrap_reshape_selected(input, &targets, &config, ReshapeMode::Null, false)
         }
-        BadVectorDimensionHandling::Fill(fill_value) => wrap_dimension_projection(
+        BadVectorDimensionHandling::Fill(fill_value) => wrap_reshape_selected(
             input,
             &targets,
             &config,
-            true,
-            Some(ReshapeMode::Fill(fill_value)),
+            ReshapeMode::Fill(fill_value),
+            false,
         ),
     }
 }
@@ -199,52 +198,6 @@ impl std::hash::Hash for ReshapeMode {
     }
 }
 
-fn wrap_dimension_projection(
-    input: Arc<dyn ExecutionPlan>,
-    targets: &[DimensionTarget],
-    config: &Arc<ConfigOptions>,
-    reshape: bool,
-    mode: Option<ReshapeMode>,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    if reshape {
-        return wrap_reshape_selected(
-            input,
-            targets,
-            config,
-            mode.expect("reshape requires mode"),
-            false,
-        );
-    }
-
-    let schema = input.schema();
-    let exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = schema
-        .fields()
-        .iter()
-        .enumerate()
-        .map(|(idx, field)| {
-            let col_expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), idx));
-            if let Some(target) = targets.iter().find(|t| t.col_idx == idx) {
-                let udf = Arc::new(datafusion_expr::ScalarUDF::from(
-                    RejectBadDimensionsUdf::new(target.expected_dim, field.name().clone()),
-                ));
-                let wrapped: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
-                    &format!("check_vector_dim({})", field.name()),
-                    udf,
-                    vec![col_expr],
-                    Arc::clone(field),
-                    config.clone(),
-                ));
-                (wrapped, field.name().clone())
-            } else {
-                (col_expr, field.name().clone())
-            }
-        })
-        .collect();
-
-    let projection = ProjectionExec::try_new(exprs, input).map_err(Error::from)?;
-    Ok(Arc::new(projection))
-}
-
 fn wrap_reshape_selected(
     input: Arc<dyn ExecutionPlan>,
     targets: &[DimensionTarget],
@@ -271,11 +224,14 @@ fn wrap_reshape_selected(
                         .clone()
                         .with_nullable(in_child_nullable || target.tbl_child.is_nullable()),
                 );
-                let out_field = Arc::new(Field::new(
-                    field.name(),
-                    DataType::FixedSizeList(Arc::clone(&out_item_field), target.expected_dim),
-                    field.is_nullable() || target.table_field.is_nullable(),
-                ));
+                let out_field = Arc::new(
+                    Field::new(
+                        field.name(),
+                        DataType::FixedSizeList(Arc::clone(&out_item_field), target.expected_dim),
+                        field.is_nullable() || target.table_field.is_nullable(),
+                    )
+                    .with_metadata(target.table_field.metadata().clone()),
+                );
                 let udf = Arc::new(datafusion_expr::ScalarUDF::from(
                     ReshapeBadDimensionsUdf::new(
                         target.expected_dim,
@@ -301,90 +257,6 @@ fn wrap_reshape_selected(
 
     let projection = ProjectionExec::try_new(exprs, input).map_err(Error::from)?;
     Ok(Arc::new(projection))
-}
-
-#[derive(Debug, Hash, PartialEq, Eq)]
-struct RejectBadDimensionsUdf {
-    expected_dim: i32,
-    col_name: String,
-    signature: Signature,
-}
-
-impl RejectBadDimensionsUdf {
-    fn new(expected_dim: i32, col_name: String) -> Self {
-        Self {
-            expected_dim,
-            col_name,
-            signature: Signature::any(1, Volatility::Immutable),
-        }
-    }
-}
-
-impl ScalarUDFImpl for RejectBadDimensionsUdf {
-    fn name(&self) -> &str {
-        "check_vector_dim"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, arg_types: &[DataType]) -> datafusion_common::Result<DataType> {
-        Ok(arg_types[0].clone())
-    }
-
-    fn invoke_with_args(
-        &self,
-        args: ScalarFunctionArgs,
-    ) -> datafusion_common::Result<ColumnarValue> {
-        let arg = &args.args[0];
-        let array = arg.to_array(args.number_rows)?;
-        let expected = self.expected_dim as usize;
-
-        match array.data_type() {
-            DataType::List(_) => {
-                check_list_dims::<i32>(&array, expected, &self.col_name)?;
-            }
-            DataType::LargeList(_) => {
-                check_list_dims::<i64>(&array, expected, &self.col_name)?;
-            }
-            other => {
-                return Err(DataFusionError::Internal(format!(
-                    "check_vector_dim expected List or LargeList, got {other}"
-                )));
-            }
-        }
-        Ok(ColumnarValue::Array(array))
-    }
-}
-
-fn check_list_dims<O: OffsetSizeTrait>(
-    array: &dyn Array,
-    expected: usize,
-    col_name: &str,
-) -> datafusion_common::Result<()> {
-    let list = array
-        .as_any()
-        .downcast_ref::<GenericListArray<O>>()
-        .ok_or_else(|| {
-            DataFusionError::Internal("expected GenericListArray in check_list_dims".to_string())
-        })?;
-    let offsets = list.value_offsets();
-    for row in 0..list.len() {
-        if list.is_null(row) {
-            continue;
-        }
-        let len = offsets[row + 1].as_usize() - offsets[row].as_usize();
-        if len != expected {
-            return Err(DataFusionError::ArrowError(
-                Box::new(arrow_schema::ArrowError::InvalidArgumentError(format!(
-                    "Vector column '{col_name}' has vector of dimension {len}, expected {expected}"
-                ))),
-                None,
-            ));
-        }
-    }
-    Ok(())
 }
 
 #[derive(Debug, Hash, PartialEq, Eq)]
@@ -656,16 +528,29 @@ fn reshape_list_to_fsl<O: OffsetSizeTrait>(
     mode: ReshapeMode,
 ) -> datafusion_common::Result<FixedSizeListArray> {
     let target_dt = out_item_field.data_type();
-    let cast_values: Arc<dyn Array> = if list.values().data_type() == target_dt {
-        Arc::clone(list.values())
+    let offsets = list.value_offsets();
+    let base = if list.is_empty() {
+        0
     } else {
-        arrow_cast::cast(list.values().as_ref(), target_dt)?
+        offsets[0].as_usize()
+    };
+    let end_offset = if list.is_empty() {
+        0
+    } else {
+        offsets[list.len()].as_usize()
+    };
+    let visible_values = list.values().slice(base, end_offset.saturating_sub(base));
+    let cast_values: Arc<dyn Array> = if visible_values.data_type() == target_dt {
+        visible_values
+    } else {
+        arrow_cast::cast(visible_values.as_ref(), target_dt)?
     };
 
     let (values, parent_nulls) = match target_dt {
         DataType::Float16 => reshape_list_typed::<O, Float16Type>(
             list,
             &cast_values,
+            base,
             expected_dim,
             half::f16::ZERO,
             half::f16::from_f64,
@@ -676,6 +561,7 @@ fn reshape_list_to_fsl<O: OffsetSizeTrait>(
         DataType::Float32 => reshape_list_typed::<O, Float32Type>(
             list,
             &cast_values,
+            base,
             expected_dim,
             0.0_f32,
             |v| v as f32,
@@ -686,6 +572,7 @@ fn reshape_list_to_fsl<O: OffsetSizeTrait>(
         DataType::Float64 => reshape_list_typed::<O, Float64Type>(
             list,
             &cast_values,
+            base,
             expected_dim,
             0.0_f64,
             |v| v,
@@ -712,6 +599,7 @@ fn reshape_list_to_fsl<O: OffsetSizeTrait>(
 fn reshape_list_typed<O: OffsetSizeTrait, T: ArrowPrimitiveType>(
     list: &GenericListArray<O>,
     cast_values: &Arc<dyn Array>,
+    base: usize,
     expected_dim: usize,
     zero: T::Native,
     from_f64: impl Fn(f64) -> T::Native,
@@ -746,8 +634,8 @@ fn reshape_list_typed<O: OffsetSizeTrait, T: ArrowPrimitiveType>(
             continue;
         }
 
-        let start = offsets[row].as_usize();
-        let end = offsets[row + 1].as_usize();
+        let start = offsets[row].as_usize() - base;
+        let end = offsets[row + 1].as_usize() - base;
         let row_len = end - start;
 
         if row_len == expected_dim {
@@ -910,11 +798,57 @@ mod tests {
             Arc::new(ScannableExec::new(Box::new(batch.clone()), None)) as Arc<dyn ExecutionPlan>
         };
 
-        // Error strategy rejects bad dimension
+        // Error strategy passes List through to cast_to_table_schema, which rejects bad dimension
         let plan =
             handle_bad_vector_dimensions(input(), &tbl_schema, BadVectorDimensionHandling::Error)
                 .unwrap();
-        assert!(collect(plan, ctx.clone()).await.is_err());
+        let cast_plan =
+            crate::table::datafusion::cast::cast_to_table_schema(plan, &tbl_schema).unwrap();
+        assert!(collect(cast_plan, ctx.clone()).await.is_err());
+
+        // Sliced List<Float64> converts only the visible slice correctly
+        let large_item = Arc::new(Field::new("item", DataType::Float64, true));
+        let large_lists = ListArray::try_new(
+            large_item.clone(),
+            OffsetBuffer::new((0_i32..=100).map(|i| i * 2).collect::<Vec<_>>().into()),
+            Arc::new(arrow_array::Float64Array::from(
+                (0..200).map(|i| i as f64).collect::<Vec<_>>(),
+            )),
+            None,
+        )
+        .unwrap();
+        let sliced_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("vec", DataType::List(large_item), true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from((0..100).collect::<Vec<_>>())),
+                Arc::new(large_lists),
+            ],
+        )
+        .unwrap()
+        .slice(50, 1);
+        let sliced_input =
+            Arc::new(ScannableExec::new(Box::new(sliced_batch), None)) as Arc<dyn ExecutionPlan>;
+        let sliced_plan = handle_bad_vector_dimensions(
+            sliced_input,
+            &tbl_schema,
+            BadVectorDimensionHandling::Fill(0.0),
+        )
+        .unwrap();
+        let sliced_out = collect(sliced_plan, ctx.clone()).await.unwrap();
+        let sliced_fsl = sliced_out[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .unwrap();
+        let sliced_vals = sliced_fsl
+            .values()
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .unwrap();
+        assert_eq!(sliced_vals.values(), &[100.0, 101.0]);
 
         // Drop strategy keeps rows 0 and 3
         let plan =

@@ -5,6 +5,9 @@
 
 pub mod bad_vector_dimensions;
 pub mod bad_vector_values;
+pub mod reject_nan {
+    pub use super::bad_vector_values::reject_nan_vectors;
+}
 mod blob_coerce;
 mod blob_materialize;
 mod blob_nulls;
