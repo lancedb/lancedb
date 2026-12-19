@@ -30,6 +30,8 @@ lance-namespace.workspace = true
 lance-namespace-impls.workspace = true
 lance-io.workspace = true
 lance-io-ffi = { workspace = true, features = ["host"] }
+lance-table.workspace = true
+lance-table-runtime.workspace = true
 object_store = { workspace = true, optional = true }
 env_logger.workspace = true
 log.workspace = true
