@@ -2778,3 +2778,393 @@ async def test_to_pydantic_rejects_duplicate_arrow_map_keys(
         table.search().to_pydantic(Row)
     with pytest.raises(ValueError, match="duplicate map key"):
         await async_table.query().to_pydantic(Row)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key_type, values",
+    [
+        (tuple[int, ...], {(): "empty", (1, 2): "pair"}),
+        (tuple[tuple[int, int], tuple[int, int]], {((1, 2), (3, 4)): "nested"}),
+        (frozenset[int], {frozenset({2, 1}): "set", frozenset(): "empty"}),
+    ],
+)
+async def test_pydantic_map_collection_keys_round_trip(
+    mem_db, mem_db_async, key_type, values
+):
+    row_type = pydantic.create_model(
+        "CollectionKeys", __base__=LanceModel, values=(dict[key_type, str], ...)
+    )
+    expected = row_type(values=values)
+    table = mem_db.create_table("collection_keys", [expected])
+    async_table = await mem_db_async.create_table("collection_keys", [expected])
+    assert table.search().to_pydantic(row_type) == [expected]
+    assert await async_table.query().to_pydantic(row_type) == [expected]
+
+
+@pytest.mark.asyncio
+async def test_pydantic_map_duplicate_collection_keys(mem_db, mem_db_async):
+    class Row(LanceModel):
+        values: dict[tuple[int, ...], str]
+
+    data = pa.table(
+        {
+            "values": pa.array(
+                [[([1, 2], "first"), ([1, 2], "second")]],
+                type=pa.map_(pa.list_(pa.int64()), pa.string()),
+            )
+        }
+    )
+    table = mem_db.create_table("duplicate_collection_keys", data)
+    async_table = await mem_db_async.create_table("duplicate_collection_keys", data)
+    assert table.search().to_arrow().to_pylist() == data.to_pylist()
+    with pytest.raises(ValueError, match="duplicate map key"):
+        table.search().to_pydantic(Row)
+    with pytest.raises(ValueError, match="duplicate map key"):
+        await async_table.query().to_pydantic(Row)
+
+
+def test_reject_colliding_collection_keys_on_write(mem_db):
+    schema = pa.schema([("values", pa.map_(pa.list_(pa.int64()), pa.string()))])
+    data = [{"values": {(1, 2): "a", frozenset({1, 2}): "b"}}]
+    with pytest.raises(ValueError, match="duplicate map key"):
+        mem_db.create_table("colliding_keys", data, schema=schema)
+
+
+@pytest.mark.asyncio
+async def test_reject_colliding_frozenset_keys(mem_db, mem_db_async):
+    class Row(LanceModel):
+        values: dict[frozenset[int], str]
+
+    class Ordered(LanceModel):
+        values: dict[tuple[int, ...], str]
+
+    data = pa.table(
+        {
+            "values": pa.array(
+                [[([1, 2], "a"), ([2, 1], "b")]],
+                type=pa.map_(pa.list_(pa.int64()), pa.string()),
+            )
+        }
+    )
+    table = mem_db.create_table("set_keys", data)
+    async_table = await mem_db_async.create_table("set_keys", data)
+    assert table.search().to_pydantic(Ordered)[0].values == {(1, 2): "a", (2, 1): "b"}
+    with pytest.raises(ValueError, match="duplicate map key"):
+        table.search().to_pydantic(Row)
+    with pytest.raises(ValueError, match="duplicate map key"):
+        await async_table.query().to_pydantic(Row)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "routing", ["union", "root", "list_root", "path", "choices", "overlap"]
+)
+async def test_collection_key_readers(mem_db, mem_db_async, routing):
+    from typing import Union
+
+    map_type = pa.map_(pa.list_(pa.int64()), pa.string())
+    pairs = [([1, 2], "a"), ([2, 1], "b")]
+    data = pa.table({"values": pa.array([pairs], type=map_type)})
+    if routing == "union":
+
+        class Row(pydantic.BaseModel):
+            values: dict[Union[frozenset[int], str], str]
+    elif routing in ("root", "list_root"):
+        annotation = dict[frozenset[int], str]
+        if routing == "list_root":
+            annotation = list[annotation]
+            data = pa.table({"values": pa.array([[pairs]], type=pa.list_(map_type))})
+
+        class Row(LanceModel):
+            values: pydantic.RootModel[annotation]
+    elif routing == "overlap":
+
+        class Row(LanceModel):
+            selected: dict[frozenset[int], str] = pydantic.Field(alias="values")
+            values: dict[tuple[int, ...], str] = pydantic.Field(
+                default_factory=dict, alias="legacy"
+            )
+    else:
+        alias = pydantic.AliasPath("child", "values")
+        if routing == "choices":
+            alias = pydantic.AliasChoices("missing", alias)
+
+        class Row(LanceModel):
+            selected: dict[frozenset[int], str] = pydantic.Field(validation_alias=alias)
+
+        data = pa.table(
+            {
+                "child": pa.array(
+                    [{"values": pairs}], type=pa.struct([("values", map_type)])
+                )
+            }
+        )
+    table = mem_db.create_table("map_readers", data)
+    async_table = await mem_db_async.create_table("map_readers", data)
+    with pytest.raises(ValueError, match="duplicate map key"):
+        table.search().to_pydantic(Row)
+    with pytest.raises(ValueError, match="duplicate map key"):
+        await async_table.query().to_pydantic(Row)
+
+
+def test_shared_map_alias_preserves_order(mem_db):
+    class Row(LanceModel):
+        unordered: dict[frozenset[int], str] = pydantic.Field(alias="values")
+        ordered: dict[tuple[int, ...], str] = pydantic.Field(alias="values")
+
+    data = pa.table(
+        {
+            "values": pa.array(
+                [[([2, 1], "a")]], type=pa.map_(pa.list_(pa.int64()), pa.string())
+            )
+        }
+    )
+    row = mem_db.create_table("shared", data).search().to_pydantic(Row)[0]
+    assert row.ordered == {(2, 1): "a"}
+    assert row.unordered == {frozenset({1, 2}): "a"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["projected", "reordered", "dataclass", "deque"])
+@pytest.mark.parametrize("collision", [True, False])
+async def test_nested_map_readers(mem_db, mem_db_async, shape, collision):
+    from collections import deque
+    from dataclasses import dataclass
+    from typing_extensions import TypedDict
+
+    values = [([1, 2], "a"), ([2, 1] if collision else [3], "b")]
+    map_type = pa.map_(pa.list_(pa.int64()), pa.string())
+    if shape == "deque":
+
+        class Row(LanceModel):
+            child: deque[dict[frozenset[int], str]]
+
+        column = pa.array([[values]], type=pa.list_(map_type))
+    else:
+        if shape == "dataclass":
+
+            @dataclass
+            class Child:
+                values: dict[frozenset[int], str]
+        elif shape == "projected":
+
+            class Child(TypedDict):
+                values: dict[frozenset[int], str]
+        else:
+
+            class Child(TypedDict):
+                values: dict[frozenset[int], str]
+                counter: int
+
+        class Row(LanceModel):
+            child: Child
+
+        column = pa.array(
+            [{"counter": 1, "values": values}],
+            type=pa.struct([("counter", pa.int64()), ("values", map_type)]),
+        )
+    data = pa.table({"child": column})
+    table = mem_db.create_table("nested_maps", data)
+    async_table = await mem_db_async.create_table("nested_maps", data)
+    if collision:
+        with pytest.raises(ValueError, match="duplicate map key"):
+            table.search().to_pydantic(Row)
+        with pytest.raises(ValueError, match="duplicate map key"):
+            await async_table.query().to_pydantic(Row)
+    else:
+        expected = {frozenset({1, 2}): "a", frozenset({3}): "b"}
+        child = [expected] if shape == "deque" else {"counter": 1, "values": expected}
+        assert table.search().to_pydantic(Row) == [Row(child=child)]
+        assert await async_table.query().to_pydantic(Row) == [Row(child=child)]
+
+
+def test_unverifiable_map_container(mem_db):
+    from typing import Iterable
+
+    class Row(LanceModel):
+        children: Iterable[dict[frozenset[int], str]]
+
+    column = pa.array(
+        [[[([1, 2], "a"), ([2, 1], "b")]]],
+        type=pa.list_(pa.map_(pa.list_(pa.int64()), pa.string())),
+    )
+    table = mem_db.create_table("lazy_maps", pa.table({"children": column}))
+    with pytest.raises(ValueError, match="duplicate map key"):
+        table.search().to_pydantic(Row)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["typed_dict", "dataclass", "extras"])
+@pytest.mark.parametrize("collision", [True, False])
+async def test_map_validation_sources(mem_db, mem_db_async, shape, collision):
+    from pydantic import Field
+    from pydantic.dataclasses import dataclass
+    from typing_extensions import Annotated, TypedDict
+
+    map_type = pa.map_(pa.list_(pa.int64()), pa.string())
+    pairs = [([1, 2], "a"), ([2, 1] if collision else [4], "b")]
+    if shape == "extras":
+
+        class Row(LanceModel):
+            model_config = pydantic.ConfigDict(extra="allow")
+            id: int
+            __pydantic_extra__: dict[str, dict[frozenset[int], str]]
+
+        data = pa.table({"id": [1], "stored": pa.array([pairs], type=map_type)})
+    else:
+        if shape == "typed_dict":
+
+            class Child(TypedDict):
+                values: Annotated[
+                    dict[frozenset[int], str], Field(validation_alias="stored")
+                ]
+        else:
+
+            @dataclass
+            class Child:
+                values: dict[frozenset[int], str] = Field(validation_alias="stored")
+
+        class Row(LanceModel):
+            child: Child
+
+        column = pa.array(
+            [{"values": [([3], "unrelated")], "stored": pairs}],
+            type=pa.struct([("values", map_type), ("stored", map_type)]),
+        )
+        data = pa.table({"child": column})
+    table = mem_db.create_table("sources", data)
+    async_table = await mem_db_async.create_table("sources", data)
+    if collision:
+        with pytest.raises(ValueError, match="duplicate map key"):
+            table.search().to_pydantic(Row)
+        with pytest.raises(ValueError, match="duplicate map key"):
+            await async_table.query().to_pydantic(Row)
+    else:
+        stored = {tuple(k): v for k, v in pairs}
+        expected = (
+            Row(id=1, stored=stored)
+            if shape == "extras"
+            else Row(child={"stored": stored})
+        )
+        assert table.search().to_pydantic(Row) == [expected]
+        assert await async_table.query().to_pydantic(Row) == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("collision", [True, False])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "union",
+        "tagged_union",
+        "deque",
+        "type_alias",
+        "annotated_list",
+        "alias_generator",
+        "dataclass_metadata",
+    ],
+)
+async def test_effective_structured_map_alias(mem_db, mem_db_async, shape, collision):
+    import dataclasses
+    from typing import Union
+    from pydantic import ConfigDict, Field, create_model
+    from pydantic.alias_generators import to_camel
+    from typing_extensions import Annotated, TypeAliasType, TypedDict
+
+    class Child(TypedDict):
+        values: Annotated[dict[frozenset[int], str], Field(validation_alias="stored")]
+
+    map_type = pa.map_(pa.list_(pa.int64()), pa.string())
+    struct_type = pa.struct([("values", map_type), ("stored", map_type)])
+    raw = {
+        "values": [([3], "safe")],
+        "stored": [([1, 2], "a"), ([2, 1] if collision else [4], "b")],
+    }
+    if shape == "union":
+        annotation = Union[Child, str]
+    elif shape in ("tagged_union", "deque"):
+        from collections import deque
+        from typing import Literal
+
+        class Tagged(Child):
+            kind: Literal["a"]
+            info: Annotated[
+                dict[str, int], Field(default_factory=lambda: {"x": 0, "y": 0})
+            ]
+
+        class Other(TypedDict):
+            kind: Literal["b"]
+
+        struct_type = pa.struct([*struct_type, ("kind", pa.string())])
+        raw["kind"] = "a"
+        if shape == "tagged_union":
+            annotation = Annotated[Union[Tagged, Other], Field(discriminator="kind")]
+        else:
+            annotation = deque[Tagged]
+            raw = [raw]
+            struct_type = pa.list_(struct_type)
+    elif shape == "type_alias":
+        annotation = TypeAliasType("Children", list[Child])
+        raw = [raw]
+        struct_type = pa.list_(struct_type)
+    elif shape == "annotated_list":
+        annotation = list[Annotated[Child, Field(description="item")]]
+        raw = [raw]
+        struct_type = pa.list_(struct_type)
+    elif shape == "alias_generator":
+
+        class GeneratedChild(TypedDict):
+            __pydantic_config__ = ConfigDict(alias_generator=to_camel)
+            my_values: dict[frozenset[int], str]
+
+        annotation = GeneratedChild
+        raw = {"my_values": raw["values"], "myValues": raw["stored"]}
+        struct_type = pa.struct([("my_values", map_type), ("myValues", map_type)])
+    else:
+
+        @dataclasses.dataclass
+        class MetadataChild:
+            values: dict[frozenset[int], str] = dataclasses.field(
+                metadata={"alias": "stored"}
+            )
+
+        annotation = MetadataChild
+    Row = create_model("Row", __base__=LanceModel, child=(annotation, ...))
+    data = pa.table({"child": pa.array([raw], type=struct_type)})
+    table = mem_db.create_table("alias_sources", data)
+    async_table = await mem_db_async.create_table("alias_sources", data)
+    if collision:
+        with pytest.raises(ValueError, match="duplicate map key"):
+            table.search().to_pydantic(Row)
+        with pytest.raises(ValueError, match="duplicate map key"):
+            await async_table.query().to_pydantic(Row)
+    else:
+        assert table.search().to_pydantic(Row) == await async_table.query().to_pydantic(
+            Row
+        )
+
+
+@pytest.mark.asyncio
+async def test_dataclass_union_map_reader(mem_db, mem_db_async):
+    from dataclasses import dataclass, field
+    from typing import Union
+
+    @dataclass
+    class Integers:
+        integers: dict[str, int] = field(metadata={"alias": "payload"})
+
+    @dataclass
+    class Strings:
+        strings: dict[str, str] = field(metadata={"alias": "payload"})
+
+    class Row(LanceModel):
+        child: Union[Integers, Strings]
+
+    child = pa.struct([("payload", pa.map_(pa.string(), pa.string()))])
+    data = pa.table({"child": pa.array([{"payload": [("a", "text")]}], type=child)})
+    expected = [Row(child=Strings(strings={"a": "text"}))]
+    table = mem_db.create_table("selected_reader", data)
+    async_table = await mem_db_async.create_table("selected_reader", data)
+    assert table.search().to_pydantic(Row) == expected
+    assert await async_table.query().to_pydantic(Row) == expected

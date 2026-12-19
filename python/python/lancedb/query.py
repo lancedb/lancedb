@@ -57,6 +57,9 @@ from .embeddings.registry import _embedding_for_column
 from .exceptions import PaginationUnsupportedError, UnsupportedMetadata
 from .query_result import AsyncQueryResult, QueryPage, QueryResult, _track_total_hits
 from .expr import Expr
+from .pydantic import (
+    _hashable_map_key,
+)
 from .rerankers.base import Reranker
 from .rerankers.rrf import RRFReranker
 from .rerankers.util import check_reranker_result
@@ -247,7 +250,7 @@ def _maps_to_dicts(value: Any, arrow_type: pa.DataType) -> Any:
     if pa.types.is_map(arrow_type):
         result = {}
         for key, item in value:
-            key = _maps_to_dicts(key, arrow_type.key_type)
+            key = _hashable_map_key(_maps_to_dicts(key, arrow_type.key_type))
             if key in result:
                 raise ValueError(
                     "Cannot convert Arrow map with a duplicate map key to a dict"
@@ -268,14 +271,151 @@ def _maps_to_dicts(value: Any, arrow_type: pa.DataType) -> Any:
     return value
 
 
-def _table_to_rows(table: pa.Table) -> List[dict]:
-    """Rows of `table` as dicts, with map values as dicts as pydantic expects."""
+def _check_struct_fields(raw, parsed, fields, config, definitions):
+    """Follow Pydantic's compiled validation paths, including generated aliases."""
+    for name, field in fields.items():
+        if isinstance(parsed, Mapping) and name not in parsed:
+            continue
+        alias = field.get("validation_alias")
+        paths = []
+        if alias is not None and config.get("validate_by_alias", True):
+            if isinstance(alias, str):
+                paths = [[alias]]
+            else:
+                paths = alias if isinstance(alias[0], list) else [alias]
+        if not paths or config.get(
+            "validate_by_name", config.get("populate_by_name", False)
+        ):
+            paths = [*paths, [name]]
+        for path in paths:
+            value = pydantic.AliasPath(*path).search_dict_for_path(raw)
+            if value is not PydanticUndefined:
+                item = (
+                    parsed[name]
+                    if isinstance(parsed, Mapping)
+                    else getattr(parsed, name)
+                )
+                _check_map_keys(value, item, field["schema"], definitions)
+                break
+
+
+def _check_map_keys(raw, parsed, schema, definitions):
+    """Check each reader after validation, when its key coercions are known."""
+    if not isinstance(raw, (dict, list)):
+        return
+    kind = schema.get("type")
+    if kind == "definitions":
+        definitions = {**definitions, **{d["ref"]: d for d in schema["definitions"]}}
+        return _check_map_keys(raw, parsed, schema["schema"], definitions)
+    if kind == "definition-ref":
+        return _check_map_keys(
+            raw, parsed, definitions[schema["schema_ref"]], definitions
+        )
+    if kind in (
+        "nullable",
+        "default",
+        "function-after",
+        "function-before",
+        "function-wrap",
+    ):
+        return _check_map_keys(raw, parsed, schema["schema"], definitions)
+    if kind == "lax-or-strict":
+        return _check_map_keys(raw, parsed, schema["lax_schema"], definitions)
+    if kind == "json-or-python":
+        return _check_map_keys(raw, parsed, schema["python_schema"], definitions)
+    if kind == "tagged-union":
+        discriminator = schema["discriminator"]
+        if isinstance(discriminator, str) and isinstance(raw, dict):
+            choice = schema["choices"].get(raw.get(discriminator))
+            if choice is not None:
+                return _check_map_keys(raw, parsed, choice, definitions)
+        return _reject_unchecked_map(raw)
+    if kind == "union" and isinstance(parsed, pydantic.BaseModel):
+        return _check_map_keys(
+            raw, parsed, type(parsed).__pydantic_core_schema__, definitions
+        )
+    if kind == "union":
+        # TypedDict outputs lose their concrete type. Do not guess between
+        # multiple structured readers when a collision could go unnoticed.
+        for choice in schema["choices"]:
+            choice = choice[0] if isinstance(choice, tuple) else choice
+            if choice["type"] not in ("str", "int", "float", "bool", "none"):
+                _check_map_keys(raw, parsed, choice, definitions)
+        return
+    if kind in ("dataclass", "model") and not isinstance(parsed, schema["cls"]):
+        return
+    if kind == "model" and isinstance(parsed, pydantic.RootModel):
+        return _check_map_keys(raw, parsed.root, schema["schema"], definitions)
+    if kind in ("model", "dataclass", "typed-dict") and isinstance(raw, dict):
+        inner = schema if kind == "typed-dict" else schema["schema"]
+        while "schema" in inner and "fields" not in inner:
+            inner = inner["schema"]
+        fields = inner.get("fields")
+        if fields is None:
+            return _reject_unchecked_map(raw)
+        if isinstance(fields, list):
+            fields = {f["name"]: f for f in fields if not f.get("init_only")}
+        _check_struct_fields(raw, parsed, fields, schema.get("config", {}), definitions)
+        extras = {}
+        if isinstance(parsed, pydantic.BaseModel):
+            extras = parsed.model_extra or {}
+        elif isinstance(parsed, Mapping):
+            extras = {k: parsed[k] for k in parsed.keys() - fields.keys()}
+        for name, item in extras.items():
+            if name in raw:
+                _check_map_keys(
+                    raw[name], item, inner.get("extras_schema", {}), definitions
+                )
+    elif isinstance(raw, dict) and isinstance(parsed, Mapping):
+        if kind not in ("dict", "any"):
+            return _reject_unchecked_map(raw)
+        if len(parsed) < len(raw) and any(isinstance(k, tuple) for k in raw):
+            raise ValueError(
+                "Cannot convert Arrow map with a duplicate map key to a dict"
+            )
+        if len(raw) != len(parsed):
+            return _reject_unchecked_map(raw)
+        for value, item in zip(raw.values(), parsed.values()):
+            _check_map_keys(value, item, schema.get("values_schema", {}), definitions)
+    elif isinstance(raw, list) and isinstance(parsed, AbcSequence):
+        if len(raw) != len(parsed):
+            return _reject_unchecked_map(raw)
+        items = schema.get("items_schema", {})
+        for i, (value, item) in enumerate(zip(raw, parsed)):
+            child = (
+                items[min(i, len(items) - 1)]
+                if isinstance(items, list) and items
+                else items
+            )
+            _check_map_keys(value, item, child or {}, definitions)
+    else:
+        _reject_unchecked_map(raw)
+
+
+def _reject_unchecked_map(value: Any) -> None:
+    """Do not silently accept a lossy conversion through an unknown container."""
+    if isinstance(value, dict):
+        if any(isinstance(key, tuple) for key in value):
+            raise ValueError("Cannot check for a duplicate map key after validation")
+        for item in value.values():
+            _reject_unchecked_map(item)
+    elif isinstance(value, list):
+        for item in value:
+            _reject_unchecked_map(item)
+
+
+def _table_to_models(model: type[T], table: pa.Table) -> List[T]:
+    """Preserve ordered keys until each Pydantic field has validated its input."""
     rows = table.to_pylist()
     map_fields = [field for field in table.schema if type_contains_map(field.type)]
     for row in rows:
         for field in map_fields:
             row[field.name] = _maps_to_dicts(row[field.name], field.type)
-    return rows
+    models = _rows_to_models(model, rows)
+    if map_fields:
+        for row, instance in zip(rows, models):
+            _check_map_keys(row, instance, model.__pydantic_core_schema__, {})
+    return models
 
 
 # Columns a query adds to its results next to the table's own columns.
@@ -3420,7 +3560,7 @@ class LanceQueryBuilder(ABC):
         if generated:
             # A table may store its own column under one of these names.
             generated -= set(self._table.schema.names)
-        return _rows_to_models(model, _table_to_rows(tbl.drop_columns(list(generated))))
+        return _table_to_models(model, tbl.drop_columns(list(generated)))
 
     def to_polars(self, *, timeout: Optional[timedelta] = None) -> "pl.DataFrame":
         """
@@ -8439,7 +8579,7 @@ class AsyncQueryBase(object):
         if generated and self._table is not None:
             # A table may store its own column under one of these names.
             generated -= set((await self._table.schema()).names)
-        return _rows_to_models(model, _table_to_rows(tbl.drop_columns(list(generated))))
+        return _table_to_models(model, tbl.drop_columns(list(generated)))
 
     async def explain_plan(self, verbose: Optional[bool] = False):
         """Return the execution plan for this query.
