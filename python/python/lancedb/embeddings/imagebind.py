@@ -157,6 +157,10 @@ class ImageBindEmbeddings(EmbeddingFunction):
                     f"ImageBind returned embedding shape {vectors.shape} for "
                     f"{modality} inputs; expected {expected_shape}"
                 )
+            if not np.isfinite(vectors).all():
+                raise ValueError(
+                    f"ImageBind returned non-finite embeddings for {modality} inputs"
+                )
             for i, vector in zip(indices, vectors):
                 embeddings[i] = vector
         return embeddings
