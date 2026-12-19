@@ -174,7 +174,7 @@ class SchemaMismatchError(HttpError, _SchemaMismatchError):
 
 
 class InvalidInputError(HttpError, ValueError):
-    """A remote HTTP request was rejected as invalid input."""
+    """A LanceDB Enterprise HTTP request was rejected as invalid input."""
 
 
 class SqlError(LanceDBClientError):
