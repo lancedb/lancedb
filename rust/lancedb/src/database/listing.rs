@@ -1609,6 +1609,9 @@ impl Database for ListingDatabase {
                 .drop_table(name, namespace_path)
                 .await;
         }
+        // The name becomes part of the path that is removed, so it is checked as it is
+        // when a table is created or opened.
+        validate_table_name(name)?;
         self.drop_tables(vec![name.to_string()]).await
     }
 
@@ -2171,6 +2174,41 @@ mod tests {
                 "opening {name:?} did not report an invalid table name"
             );
         }
+    }
+
+    /// Dropping a table under an invalid name is refused before anything is removed. The
+    /// name is joined onto the database path, so `nested/users` would otherwise reach a
+    /// dataset in a subdirectory, and the empty name the root `.lance` directory, neither
+    /// of which is a table of this database.
+    #[tokio::test]
+    async fn test_drop_table_rejects_invalid_names() {
+        let (tempdir, db) = setup_database().await;
+        let nested = tempdir.path().join("nested").join("users.lance");
+        let root = tempdir.path().join(".lance");
+        for dir in [&nested, &root] {
+            create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("data"), b"not this database's table").unwrap();
+        }
+
+        for name in INVALID_TABLE_NAMES
+            .into_iter()
+            .chain(["nested/users", ".", ".."])
+        {
+            let result = db.drop_table(name, &[]).await;
+
+            assert!(
+                matches!(result, Err(Error::InvalidTableName { .. })),
+                "dropping {name:?} did not report an invalid table name: {result:?}"
+            );
+        }
+        assert!(
+            nested.join("data").exists(),
+            "a dataset in a subdirectory was removed"
+        );
+        assert!(
+            root.join("data").exists(),
+            "the root .lance directory was removed"
+        );
     }
 
     /// A connection made to a dataset path cannot also be a database directory. The
