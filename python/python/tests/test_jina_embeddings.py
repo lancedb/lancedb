@@ -645,3 +645,19 @@ def test_jina_masked_scalar(monkeypatch):
     encode.assert_not_called()
     assert func.compute_source_embeddings(np.ma.array("visible", mask=False)) == [[1.0]]
     encode.assert_called_once_with(["visible"])
+
+
+def test_jina_direct_masked_text():
+    import numpy as np
+
+    func = JinaEmbeddings.create()
+    session = Mock()
+    func.__dict__["_session"] = session
+    session.post.return_value.json.return_value = {
+        "data": [{"index": 0, "embedding": [0.25]}]
+    }
+    assert func.generate_text_embeddings(np.ma.array("hidden", mask=True)) == [None]
+    session.post.assert_not_called()
+    batch = np.ma.array(["hidden", "visible"], mask=[True, False])
+    assert func.generate_text_embeddings(batch) == [None, [0.25]]
+    assert session.post.call_args.kwargs["json"]["input"] == ["visible"]
