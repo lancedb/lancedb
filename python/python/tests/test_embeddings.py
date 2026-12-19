@@ -3144,3 +3144,17 @@ def test_imagebind_rejects_misaligned_model_output(
         )
         with pytest.raises(ValueError, match="ImageBind returned embedding shape"):
             getattr(fake_imagebind, method)(sources[encoder])
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_query_embeddings"]
+)
+def test_imagebind_nonfinite_vector(fake_imagebind, monkeypatch, value, method):
+    monkeypatch.setattr(
+        type(fake_imagebind),
+        "generate_audio_embeddings",
+        lambda self, inputs: np.array([[1.0, 2.0], [value, 3.0]]),
+    )
+    with pytest.raises(ValueError, match="ImageBind.*non-finite.*audio"):
+        getattr(fake_imagebind, method)(["a.wav", None, "text", "b.wav"])
