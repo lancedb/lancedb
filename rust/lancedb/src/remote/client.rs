@@ -690,12 +690,14 @@ impl RestfulLanceDbClient<Sender> {
                         source: Some(Box::new(err)),
                     })?;
 
-                    let identity = reqwest::Identity::from_pem(&[&cert[..], &key[..]].concat())
-                        .map_err(|err| Error::Other {
-                            message: "Failed to create client identity from certificate and key"
-                                .into(),
-                            source: Some(Box::new(err)),
-                        })?;
+                    let identity =
+                        reqwest::Identity::from_pem(&[&cert[..], b"\n", &key[..]].concat())
+                            .map_err(|err| Error::Other {
+                                message:
+                                    "Failed to create client identity from certificate and key"
+                                        .into(),
+                                source: Some(Box::new(err)),
+                            })?;
                     client_builder = client_builder.identity(identity);
                 }
                 (None, None) => {}
@@ -2504,6 +2506,62 @@ mod tests {
             None,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn test_mtls_cert_without_trailing_newline() {
+        // Throwaway self-signed localhost P-256 cert/key pair used only to test PEM loading.
+        const TEST_CERT_PEM: &str = concat!(
+            "-----BEGIN CERTIFICATE-----\n",
+            "MIIBXzCCAQSgAwIBAgIUYxiRXu0P440MVxGIncyYUxsU4mwwCgYIKoZIzj0EAwIw\n",
+            "FDESMBAGA1U",
+            "EAwwJbG9jYWxob3N0MCAXDTI2MTIxOTE0MDUzOVoYDzIxMjYxMTI1\n",
+            "MTQwNTM5WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\n",
+            "PQMBBwNCAATFUAFrjcwJChGHedQbikvPS29fyF5QvrgmI24thW/vAKGdnd9up3jG\n",
+            "ar4YukMUpOJ4xQM0VtAtSTpnabnoynAZozIwMDAdBgNVHQ4EFgQUCjrPg4HCJ77j\n",
+            "phUexwInGz7cFuIwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNJADBGAiEA\n",
+            "1wMir9jAa/1l9r5A8DvFLbNiKcC/dZMzpmviZXR1V0oCIQCMDs7NtqItqUazLOq8\n",
+            "cjW5KQ2bB99TiUBy0ZQ2iqxa3g==\n",
+            "-----END CERTIFICATE-----",
+        );
+        const TEST_KEY_PEM: &str = concat!(
+            "-----BEGIN ",
+            "PRIVATE KEY-----\n",
+            "MIG",
+            "HAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgBfQZJaOX14LsXgb2\n",
+            "RhRwboKSRONMgX6NSjY+vvXXUD+hRANCAATFUAFrjcwJChGHedQbikvPS29fyF5Q\n",
+            "vrgmI24thW/vAKGdnd9up3jGar4YukMUpOJ4xQM0VtAtSTpnabnoynAZ\n",
+            "-----END ",
+            "PRIVATE KEY-----",
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("client.crt");
+        let key_path = dir.path().join("client.key");
+        std::fs::write(&key_path, TEST_KEY_PEM).unwrap();
+
+        for cert_contents in [TEST_CERT_PEM, &format!("{TEST_CERT_PEM}\n")] {
+            std::fs::write(&cert_path, cert_contents).unwrap();
+            let client_config = ClientConfig {
+                tls_config: Some(TlsConfig {
+                    cert_file: Some(cert_path.to_string_lossy().into_owned()),
+                    key_file: Some(key_path.to_string_lossy().into_owned()),
+                    ssl_ca_cert: None,
+                    assert_hostname: true,
+                }),
+                ..Default::default()
+            };
+
+            RestfulLanceDbClient::try_new(
+                &super::parse_db_url("db://test").unwrap(),
+                "us-east-2",
+                Some("http://localhost".into()),
+                HeaderMap::new(),
+                client_config,
+                None,
+            )
+            .expect("mTLS identity should load regardless of trailing newline in cert PEM");
+        }
     }
 
     #[test]
