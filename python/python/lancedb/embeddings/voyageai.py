@@ -487,6 +487,8 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
                     embeddings[i] = embedding
                 return embeddings
             inputs = inputs.to_pylist()
+        if isinstance(inputs, np.ndarray) and inputs.ndim == 0:
+            inputs = [inputs.item()]
         if isinstance(inputs, (list, np.ndarray)) and len(inputs) == 0:
             return []
         if not isinstance(inputs, (list, np.ndarray)) or all(
