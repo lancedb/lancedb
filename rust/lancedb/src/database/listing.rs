@@ -1700,7 +1700,15 @@ impl Database for ListingDatabase {
                 .drop_all_tables(namespace_path)
                 .await;
         }
-        let tables = self.table_names(TableNamesRequest::default()).await?;
+        // Listing returns every `<name>.lance` directory, including ones no table could be
+        // created under (`has space.lance`). Those are not this database's tables, so they are
+        // left alone, as `drop_table` refuses their names.
+        let tables = self
+            .table_names(TableNamesRequest::default())
+            .await?
+            .into_iter()
+            .filter(|name| validate_table_name(name).is_ok())
+            .collect();
         self.drop_tables(tables).await
     }
 
@@ -2426,6 +2434,40 @@ mod tests {
         }
         assert!(traversed.exists(), "a drop escaped into a subdirectory");
         assert!(root_lance.exists(), "a drop removed the root .lance dir");
+    }
+
+    /// Dropping every table leaves a `.lance` directory whose name no table could have, as
+    /// `drop_table` refuses that name. Listing still returns it, so without the filter in
+    /// `drop_all_tables` it would be removed with the tables.
+    #[tokio::test]
+    async fn test_drop_all_tables_keeps_directories_with_invalid_names() {
+        let (tempdir, db) = setup_database().await;
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        db.create_table(CreateTableRequest {
+            name: "users".to_string(),
+            namespace_path: vec![],
+            data: Box::new(RecordBatch::new_empty(schema.clone())) as Box<dyn Scannable>,
+            mode: CreateTableMode::Create,
+            write_options: Default::default(),
+            location: None,
+            namespace_client: None,
+        })
+        .await
+        .unwrap();
+        let invalid = tempdir.path().join("has space.lance");
+        create_dir_all(&invalid).unwrap();
+        std::fs::write(invalid.join("data"), b"not this database's table").unwrap();
+
+        db.drop_all_tables(&[]).await.unwrap();
+
+        assert!(
+            !tempdir.path().join("users.lance").exists(),
+            "the table was not dropped"
+        );
+        assert!(
+            invalid.join("data").exists(),
+            "a directory with an invalid table name was removed"
+        );
     }
 
     /// A connection made to a dataset path cannot also be a database directory. The
