@@ -91,7 +91,7 @@ to `OpenAIEmbeddingFunction::new_with_model` in Rust.
 | Concept | Python | TypeScript | Rust |
 | --- | --- | --- | --- |
 | Model | `name="text-embedding-3-small"` | `{ model: "text-embedding-3-small" }` | `new_with_model(api_key, "text-embedding-3-small")` |
-| Retry count | `max_retries=7` | Provider/client-specific | Provider/client-specific |
+| Retry count | `max_retries=7` | Defaults to 7 retries. Set `maxRetries` in your embedding function subclass. Use `0` to disable retries. | Provider/client-specific |
 | Batching | `batch_size=256`, `max_concurrency=4` | Provider/client-specific | Provider/client-specific |
 | API key | `api_key="..."`, environment variables, or `$var:` | `apiKey: "..."`, environment variables, or `$var:` | Constructor argument or environment variable |
 | Device | Provider-specific, for example `device="cuda"` | Provider-specific | Provider-specific |

@@ -2528,7 +2528,7 @@ export class LocalTable extends Table {
     const resolveEmbedding = async (
       metadata: string,
       emptyError: string,
-      checkDeadline?: () => void,
+      checkDeadline: () => number | undefined,
       targetColumn?: string,
     ) => {
       const entries = parseEmbeddingMetadata(metadata);
@@ -2542,7 +2542,7 @@ export class LocalTable extends Table {
         emptyError,
       );
       try {
-        checkDeadline?.();
+        checkDeadline();
         resolved.commit();
       } catch (error) {
         resolved.discard();
@@ -2550,7 +2550,10 @@ export class LocalTable extends Table {
       }
       return {
         column: entry.vectorColumn,
-        vector: await resolved.function.computeQueryEmbeddings(query),
+        vector: await resolved.function.computeQueryEmbeddingsWithRetry(
+          query,
+          checkDeadline,
+        ),
       };
     };
 

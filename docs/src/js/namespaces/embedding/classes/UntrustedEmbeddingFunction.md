@@ -52,6 +52,32 @@ readonly functionName: string;
 
 ***
 
+### maxRetries
+
+```ts
+maxRetries: number = 7;
+```
+
+Maximum number of additional attempts for a failed embedding call.
+Must be a nonnegative safe integer. Defaults to 7. Set to 0 to disable
+retries. The delay between attempts is capped at 60 seconds.
+
+Set this in your subclass to apply the same limit when LanceDB
+reconstructs the embedding function from table metadata.
+
+#### Example
+
+```ts
+// In your EmbeddingFunction subclass
+override maxRetries = 0;
+```
+
+#### Inherited from
+
+[`EmbeddingFunction`](EmbeddingFunction.md).[`maxRetries`](EmbeddingFunction.md#maxretries)
+
+***
+
 ### reasons
 
 ```ts
@@ -78,6 +104,34 @@ Compute the embeddings for a single query
 
 ***
 
+### computeQueryEmbeddingsWithRetry()
+
+```ts
+computeQueryEmbeddingsWithRetry(data): Promise<Float32Array | Float64Array | Uint8Array | number[]>
+```
+
+Compute a query embedding with up to [maxRetries](EmbeddingFunction.md#maxretries) retries.
+
+#### Parameters
+
+* **data**: `any`
+
+#### Returns
+
+`Promise`&lt;`Float32Array` \| `Float64Array` \| `Uint8Array` \| `number`[]&gt;
+
+#### Example
+
+```ts
+const vector = await func.computeQueryEmbeddingsWithRetry("hello");
+```
+
+#### Inherited from
+
+[`EmbeddingFunction`](EmbeddingFunction.md).[`computeQueryEmbeddingsWithRetry`](EmbeddingFunction.md#computequeryembeddingswithretry)
+
+***
+
 ### computeSourceEmbeddings()
 
 ```ts
@@ -93,6 +147,34 @@ Creates a vector representation for the given values.
 #### Overrides
 
 [`EmbeddingFunction`](EmbeddingFunction.md).[`computeSourceEmbeddings`](EmbeddingFunction.md#computesourceembeddings)
+
+***
+
+### computeSourceEmbeddingsWithRetry()
+
+```ts
+computeSourceEmbeddingsWithRetry(data): Promise<number[][] | Float32Array[] | Float64Array[]>
+```
+
+Compute source embeddings with up to [maxRetries](EmbeddingFunction.md#maxretries) retries.
+
+#### Parameters
+
+* **data**: `any`[]
+
+#### Returns
+
+`Promise`&lt;`number`[]&#91;&#93; \| `Float32Array`[] \| `Float64Array`[]&gt;
+
+#### Example
+
+```ts
+const vectors = await func.computeSourceEmbeddingsWithRetry(["hello", "world"]);
+```
+
+#### Inherited from
+
+[`EmbeddingFunction`](EmbeddingFunction.md).[`computeSourceEmbeddingsWithRetry`](EmbeddingFunction.md#computesourceembeddingswithretry)
 
 ***
 
@@ -152,6 +234,31 @@ or other resources that are needed for the embedding function to work.
 #### Inherited from
 
 [`EmbeddingFunction`](EmbeddingFunction.md).[`init`](EmbeddingFunction.md#init)
+
+***
+
+### isRetryableError()
+
+```ts
+protected isRetryableError(error): boolean
+```
+
+Whether an embedding failure should be retried. Authentication and table
+metadata approval errors are raised immediately. HTTP 4xx errors also fail
+immediately, except for 408, 409 and 429. Override this method to handle
+provider-specific errors.
+
+#### Parameters
+
+* **error**: `unknown`
+
+#### Returns
+
+`boolean`
+
+#### Inherited from
+
+[`EmbeddingFunction`](EmbeddingFunction.md).[`isRetryableError`](EmbeddingFunction.md#isretryableerror)
 
 ***
 

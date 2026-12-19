@@ -11,6 +11,8 @@ import { registerBuiltIn } from "./registry";
 
 const DEFAULT_MODEL = "Xenova/all-MiniLM-L6-v2";
 
+class NoValidTokensError extends Error {}
+
 export type XenovaTransformerOptions = {
   /** The wasm compatible model to use */
   model: string;
@@ -185,7 +187,7 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
       if (
         !attentionMask.data.slice(offset, offset + tokenCount).some(Boolean)
       ) {
-        throw new Error(
+        throw new NoValidTokensError(
           `Transformers embedding input at index ${index} has no valid tokens`,
         );
       }
@@ -242,6 +244,12 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
       throw new Error("Data must be a string");
     }
     return (await this.computeSourceEmbeddings([data]))[0];
+  }
+
+  protected override isRetryableError(error: unknown): boolean {
+    return (
+      !(error instanceof NoValidTokensError) && super.isRetryableError(error)
+    );
   }
 }
 
