@@ -1937,6 +1937,15 @@ belong to another branch. TypeScript exposes endpoint and transaction
 `readVersion` values as `bigint`, and reader schemas are available before
 streaming. LanceDB Enterprise tables do not support row-level deltas.
 
+If a Python consumer only needs keys or a subset of the data, pass `columns`
+to `inserted_rows()`, `updated_rows()`, or `upserted_rows()`. For example,
+`delta.upserted_rows(columns=["id", "embedding"])` skips payload columns.
+Columns come from the end snapshot and appear in the requested order, followed
+by the row ID and version columns. Pass `columns=[]` for just the three system
+columns, or omit `columns` to read all user columns. In Rust, use
+`DeltaScanOptions::with_columns` with the corresponding `*_rows_with_options`
+methods. `deleted_row_ids()` is unchanged.
+
 A `Restore` can reintroduce rows with older row-version metadata that the delta
 readers do not report as changed. For that reason, the row-level readers reject
 a nonempty range that contains a `Restore`. They also reject a range whose

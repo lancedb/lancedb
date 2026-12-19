@@ -4,6 +4,7 @@
 //! Streaming row changes between two persisted table versions, and point
 //! reads of the transaction behind one version.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
@@ -13,9 +14,12 @@ use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::stream;
 use lance::Dataset;
 use lance::dataset::VersionTransaction;
-use lance::dataset::delta::{DatasetDelta, DatasetDeltaBuilder};
+use lance::dataset::delta::{
+    DatasetDelta, DatasetDeltaBuilder, DeltaScanOptions as LanceDeltaScanOptions,
+};
 use lance::dataset::scanner::DatasetRecordBatchStream;
 use lance::dataset::transaction::{Operation, Transaction};
+use lance_core::datatypes::{escape_field_path_for_project, format_field_path};
 use lance_core::{
     ROW_CREATED_AT_VERSION, ROW_ID, ROW_ID_FIELD, ROW_LAST_UPDATED_AT_VERSION, WILDCARD,
 };
@@ -52,6 +56,27 @@ impl From<String> for DeltaRef {
         Self::Tag(tag)
     }
 }
+
+/// Options for a single inserted, updated, or upserted row stream.
+#[derive(Clone, Debug, Default)]
+pub struct DeltaScanOptions {
+    columns: Option<Vec<String>>,
+}
+
+impl DeltaScanOptions {
+    /// Select user columns from the end snapshot in the requested order.
+    ///
+    /// The stream always appends `_rowid`, `_row_created_at_version`, and
+    /// `_row_last_updated_at_version`. An empty selection returns only these
+    /// system columns. By default, all user columns are included.
+    pub fn with_columns(mut self, columns: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.columns = Some(columns.into_iter().map(Into::into).collect());
+        self
+    }
+}
+
+const ROW_CHANGE_SYSTEM_COLUMNS: [&str; 3] =
+    [ROW_ID, ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION];
 
 /// Streaming row changes between two versions of an embedded LanceDB table.
 ///
@@ -167,7 +192,16 @@ impl TableDelta {
     /// `_row_created_at_version`, and `_row_last_updated_at_version`, read as
     /// of the end version.
     pub async fn inserted_rows(&self) -> Result<DatasetRecordBatchStream> {
-        self.scan_rows(DeltaRowChange::Inserted).await
+        self.inserted_rows_with_options(&DeltaScanOptions::default())
+            .await
+    }
+
+    /// Like [`Self::inserted_rows`], with column selection applied to this read.
+    pub async fn inserted_rows_with_options(
+        &self,
+        options: &DeltaScanOptions,
+    ) -> Result<DatasetRecordBatchStream> {
+        self.scan_rows(DeltaRowChange::Inserted, options).await
     }
 
     /// Stream rows updated in `(begin_version, end_version]`.
@@ -177,7 +211,16 @@ impl TableDelta {
     /// `_row_created_at_version`, and `_row_last_updated_at_version`, read as
     /// of the end version.
     pub async fn updated_rows(&self) -> Result<DatasetRecordBatchStream> {
-        self.scan_rows(DeltaRowChange::Updated).await
+        self.updated_rows_with_options(&DeltaScanOptions::default())
+            .await
+    }
+
+    /// Like [`Self::updated_rows`], with column selection applied to this read.
+    pub async fn updated_rows_with_options(
+        &self,
+        options: &DeltaScanOptions,
+    ) -> Result<DatasetRecordBatchStream> {
+        self.scan_rows(DeltaRowChange::Updated, options).await
     }
 
     /// Stream inserted and updated rows in `(begin_version, end_version]`.
@@ -186,7 +229,16 @@ impl TableDelta {
     /// `_row_created_at_version`, and `_row_last_updated_at_version`, read as
     /// of the end version.
     pub async fn upserted_rows(&self) -> Result<DatasetRecordBatchStream> {
-        self.scan_rows(DeltaRowChange::Upserted).await
+        self.upserted_rows_with_options(&DeltaScanOptions::default())
+            .await
+    }
+
+    /// Like [`Self::upserted_rows`], with column selection applied to this read.
+    pub async fn upserted_rows_with_options(
+        &self,
+        options: &DeltaScanOptions,
+    ) -> Result<DatasetRecordBatchStream> {
+        self.scan_rows(DeltaRowChange::Upserted, options).await
     }
 
     /// Stream the ids of rows deleted in `(begin_version, end_version]`.
@@ -210,26 +262,90 @@ impl TableDelta {
         Ok(self.transactions.clone())
     }
 
-    async fn scan_rows(&self, change: DeltaRowChange) -> Result<DatasetRecordBatchStream> {
+    async fn scan_rows(
+        &self,
+        change: DeltaRowChange,
+        options: &DeltaScanOptions,
+    ) -> Result<DatasetRecordBatchStream> {
         if self.begin_version == self.end_version {
-            // Use the row-change scan projection so the empty stream exposes
-            // the same Blob descriptors and metadata as a nonempty range.
+            // An empty range is valid even without stable row IDs. Compute the
+            // scan schema without reading data, preserving Blob descriptors and
+            // the selected columns' metadata.
             let mut scanner = self.end.scan();
-            scanner.with_fragments(Vec::new()).project(&[
-                WILDCARD,
-                ROW_ID,
-                ROW_CREATED_AT_VERSION,
-                ROW_LAST_UPDATED_AT_VERSION,
-            ])?;
+            scanner.with_fragments(Vec::new());
+            if let Some(columns) = &options.columns {
+                let projection = self.empty_row_projection(columns)?;
+                scanner.project_with_transform(&projection)?;
+            } else {
+                scanner.project(&[
+                    WILDCARD,
+                    ROW_ID,
+                    ROW_CREATED_AT_VERSION,
+                    ROW_LAST_UPDATED_AT_VERSION,
+                ])?;
+            }
             return Ok(empty_stream(scanner.schema().await?));
         }
         self.ensure_row_changes_allowed()?;
+        let mut lance_options = LanceDeltaScanOptions::default();
+        if let Some(columns) = &options.columns {
+            lance_options = lance_options.with_columns(columns.iter().cloned());
+        }
         let rows = match change {
-            DeltaRowChange::Inserted => self.delta.get_inserted_rows().await?,
-            DeltaRowChange::Updated => self.delta.get_updated_rows().await?,
-            DeltaRowChange::Upserted => self.delta.get_upserted_rows().await?,
+            DeltaRowChange::Inserted => {
+                self.delta
+                    .get_inserted_rows_with_options(&lance_options)
+                    .await?
+            }
+            DeltaRowChange::Updated => {
+                self.delta
+                    .get_updated_rows_with_options(&lance_options)
+                    .await?
+            }
+            DeltaRowChange::Upserted => {
+                self.delta
+                    .get_upserted_rows_with_options(&lance_options)
+                    .await?
+            }
         };
         Ok(rows)
+    }
+
+    // Match the native delta's column resolution for equal endpoints, which
+    // LanceDB allows without stable row IDs.
+    fn empty_row_projection(&self, columns: &[String]) -> Result<Vec<(String, String)>> {
+        let schema = self.end.schema();
+        let mut names = HashSet::with_capacity(columns.len());
+        let mut projection = Vec::with_capacity(columns.len() + ROW_CHANGE_SYSTEM_COLUMNS.len());
+        for column in columns {
+            let path = schema
+                .fields
+                .iter()
+                .find(|field| field.name == *column)
+                .map(|field| vec![field])
+                .or_else(|| schema.resolve(column))
+                .ok_or_else(|| Error::InvalidInput {
+                    message: format!(
+                        "Column '{column}' not found in dataset version {}",
+                        self.end_version
+                    ),
+                })?;
+            if !names.insert(column.as_str()) {
+                return Err(Error::InvalidInput {
+                    message: format!("Duplicate column name: {column}"),
+                });
+            }
+            let names = path
+                .iter()
+                .map(|field| field.name.as_str())
+                .collect::<Vec<_>>();
+            projection.push((
+                column.clone(),
+                escape_field_path_for_project(&format_field_path(&names)),
+            ));
+        }
+        projection.extend(ROW_CHANGE_SYSTEM_COLUMNS.map(|name| (name.to_owned(), name.to_owned())));
+        Ok(projection)
     }
 
     fn ensure_row_changes_allowed(&self) -> Result<()> {
