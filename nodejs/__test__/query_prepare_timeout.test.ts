@@ -662,4 +662,205 @@ describe("query preparation timeout enforcement", () => {
     expect(recordedTimeouts[0]!).toBeGreaterThan(0);
     expect(recordedTimeouts[0]!).toBeLessThan(950);
   });
+
+  it("enforces timeoutMs on post-collect version, fetchBlobs, and Enterprise blobMode bytes", async () => {
+    const blobField = new arrow.Field(
+      "image",
+      new arrow.Struct([
+        new arrow.Field("kind", new arrow.Uint8(), false),
+        new arrow.Field("position", new arrow.Uint64(), true),
+        new arrow.Field("size", new arrow.Uint64(), true),
+        new arrow.Field("blob_id", new arrow.Uint32(), false),
+        new arrow.Field("blob_uri", new arrow.Utf8(), false),
+      ]),
+      true,
+      new Map([
+        ["lance-encoding:blob", "true"],
+        ["lance-encoding:packed", "true"],
+      ]),
+    );
+    const makeBlobBatchBuffer = (withSnapshotMeta: boolean) => {
+      const metadata = new Map<string, string>();
+      if (withSnapshotMeta) {
+        metadata.set("lancedb:query_version", "1");
+        metadata.set("lancedb:query_snapshot", `v1:${"a".repeat(64)}`);
+      }
+      const schema = new arrow.Schema(
+        [new arrow.Field("_rowid", new arrow.Uint64(), false), blobField],
+        metadata,
+      );
+      const batchTable = arrow.makeArrowTable(
+        [
+          {
+            _rowid: 0n,
+            image: Object.fromEntries([
+              ["kind", 0],
+              ["position", 0n],
+              ["size", 1n],
+              ["blob_id", 0],
+              ["blob_uri", ""],
+            ]),
+          },
+        ],
+        { schema },
+      );
+      return Buffer.from(arrow.tableToIPC(batchTable, "file"));
+    };
+
+    const makeBlobFakeTable = (opts: {
+      isNative: boolean;
+      postCollectVersionGate?: Promise<void>;
+      fetchBlobsGate?: Promise<void>;
+      snapshotIdentityGate?: Promise<void>;
+    }) => {
+      const batchBuffer = makeBlobBatchBuffer(!opts.isNative);
+      let versionCalls = 0;
+      let executeCalls = 0;
+      let fetchBlobsCalls = 0;
+      let identityCalls = 0;
+
+      const makeFakeInner = () => ({
+        execute() {
+          executeCalls += 1;
+          let sent = false;
+          return Promise.resolve({
+            schema: () => batchBuffer,
+            next: async () => {
+              if (sent) return null;
+              sent = true;
+              return batchBuffer;
+            },
+          });
+        },
+      });
+
+      const snapshot = {
+        version: async () => 1n,
+        blobColumns: async () => ["image"],
+        fetchBlobs: async () => {
+          fetchBlobsCalls += 1;
+          if (opts.fetchBlobsGate) {
+            await opts.fetchBlobsGate;
+          }
+          return [Buffer.from("A")];
+        },
+      };
+
+      const table = {
+        isNative: () => opts.isNative,
+        querySnapshot: async () => snapshot,
+        querySnapshotWithIdentity: async () => {
+          identityCalls += 1;
+          if (opts.snapshotIdentityGate) {
+            await opts.snapshotIdentityGate;
+          }
+          return snapshot;
+        },
+        version: async () => {
+          versionCalls += 1;
+          if (opts.postCollectVersionGate) {
+            await opts.postCollectVersionGate;
+          }
+          return 1n;
+        },
+      };
+
+      return {
+        table: table as unknown as NativeTable,
+        makeFakeInner,
+        getVersionCalls: () => versionCalls,
+        getExecuteCalls: () => executeCalls,
+        getFetchBlobsCalls: () => fetchBlobsCalls,
+        getIdentityCalls: () => identityCalls,
+      };
+    };
+
+    // 1. Embedded post-collect table.version() is bounded by timeoutMs.
+    const versionGate = createDeferred<void>();
+    pendingReleases.push(() => versionGate.resolve());
+    const slowVersionFake = makeBlobFakeTable({
+      isNative: true,
+      postCollectVersionGate: versionGate.promise,
+    });
+    const slowVersionQuery = new VectorQuery(
+      async () => slowVersionFake.makeFakeInner() as never,
+      { table: slowVersionFake.table, withRowId: false },
+    );
+    const versionStart = Date.now();
+    await expect(
+      slowVersionQuery.toArrow({ blobMode: "bytes", timeoutMs: 30 }),
+    ).rejects.toThrow(LanceTimeoutError);
+    expect(Date.now() - versionStart).toBeLessThan(1500);
+    expect(slowVersionFake.getVersionCalls()).toBe(1);
+    expect(slowVersionFake.getFetchBlobsCalls()).toBe(0);
+    versionGate.resolve();
+
+    // 2. Embedded snapshot.fetchBlobs() is bounded by timeoutMs.
+    const fetchGate = createDeferred<void>();
+    pendingReleases.push(() => fetchGate.resolve());
+    const slowFetchFake = makeBlobFakeTable({
+      isNative: true,
+      fetchBlobsGate: fetchGate.promise,
+    });
+    const slowFetchQuery = new VectorQuery(
+      async () => slowFetchFake.makeFakeInner() as never,
+      { table: slowFetchFake.table, withRowId: false },
+    );
+    const fetchStart = Date.now();
+    await expect(
+      slowFetchQuery.toArrow({ blobMode: "bytes", timeoutMs: 30 }),
+    ).rejects.toThrow(LanceTimeoutError);
+    expect(Date.now() - fetchStart).toBeLessThan(1500);
+    expect(slowFetchFake.getFetchBlobsCalls()).toBe(1);
+    fetchGate.resolve();
+
+    // 3. Enterprise timeoutMs: 0 fast-fails before collect(), and slow
+    //    querySnapshotWithIdentity() and fetchBlobs() are bounded by timeoutMs.
+    const zeroRemoteFake = makeBlobFakeTable({ isNative: false });
+    const zeroRemoteQuery = new VectorQuery(
+      async () => zeroRemoteFake.makeFakeInner() as never,
+      { table: zeroRemoteFake.table, withRowId: false },
+    );
+    await expect(
+      zeroRemoteQuery.toArrow({ blobMode: "bytes", timeoutMs: 0 }),
+    ).rejects.toThrow("Query timeout after 0 ms");
+    expect(zeroRemoteFake.getExecuteCalls()).toBe(0);
+
+    const identityGate = createDeferred<void>();
+    pendingReleases.push(() => identityGate.resolve());
+    const slowIdentityFake = makeBlobFakeTable({
+      isNative: false,
+      snapshotIdentityGate: identityGate.promise,
+    });
+    const slowIdentityQuery = new VectorQuery(
+      async () => slowIdentityFake.makeFakeInner() as never,
+      { table: slowIdentityFake.table, withRowId: false },
+    );
+    const identityStart = Date.now();
+    await expect(
+      slowIdentityQuery.toArrow({ blobMode: "bytes", timeoutMs: 30 }),
+    ).rejects.toThrow(LanceTimeoutError);
+    expect(Date.now() - identityStart).toBeLessThan(1500);
+    expect(slowIdentityFake.getIdentityCalls()).toBe(1);
+    expect(slowIdentityFake.getFetchBlobsCalls()).toBe(0);
+    identityGate.resolve();
+
+    const remoteFetchGate = createDeferred<void>();
+    pendingReleases.push(() => remoteFetchGate.resolve());
+    const slowRemoteFetchFake = makeBlobFakeTable({
+      isNative: false,
+      fetchBlobsGate: remoteFetchGate.promise,
+    });
+    const slowRemoteFetchQuery = new VectorQuery(
+      async () => slowRemoteFetchFake.makeFakeInner() as never,
+      { table: slowRemoteFetchFake.table, withRowId: false },
+    );
+    const remoteFetchStart = Date.now();
+    await expect(
+      slowRemoteFetchQuery.toArrow({ blobMode: "bytes", timeoutMs: 30 }),
+    ).rejects.toThrow(LanceTimeoutError);
+    expect(Date.now() - remoteFetchStart).toBeLessThan(1500);
+    expect(slowRemoteFetchFake.getFetchBlobsCalls()).toBe(1);
+    remoteFetchGate.resolve();
+  });
 });
