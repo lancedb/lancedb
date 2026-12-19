@@ -186,8 +186,6 @@ class GeminiText(TextEmbeddingFunction):
         max_retries: int = 0,
         **kwargs,
     ) -> List[np.array]:
-        from google.genai import types
-
         task_type = kwargs.get("task_type")
 
         # Gemini can't embed a null or empty text, so those rows get no embedding
@@ -200,6 +198,8 @@ class GeminiText(TextEmbeddingFunction):
         ]
         if not valid_indices:
             return results
+
+        from google.genai import types
 
         # Build content objects for embed_content
         contents = [{"parts": [{"text": texts[idx]}]} for idx in valid_indices]
