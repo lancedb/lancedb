@@ -341,6 +341,114 @@ async def test_query_to_pandas_kwargs(table, table_async):
     assert async_df["id"].tolist() == [1, 2]
 
 
+_RTE_BLOB_PANDAS_CASES = [
+    pytest.param(blob_schema, "lazy", entry, id=f"{blob_schema}-{entry}")
+    for blob_schema in ("v1", "v2")
+    for entry in ("table", "query", "explicit-rte")
+] + [pytest.param("v1", "descriptions", "explicit-rte", id="v1-descriptions")]
+
+
+def _rte_blob_pandas_schema(blob_schema):
+    blob_field = (
+        pa.field("blob", pa.large_binary(), metadata={"lance-encoding:blob": "true"})
+        if blob_schema == "v1"
+        else lancedb.blob("blob")
+    )
+    schema = pa.schema(
+        [pa.field("id", pa.int64(), nullable=False), ("value", pa.string()), blob_field]
+    )
+    options = LEGACY_BLOB_STORAGE_OPTIONS if blob_schema == "v1" else None
+    return schema, options
+
+
+@pytest.mark.parametrize(("blob_schema", "blob_mode", "entry"), _RTE_BLOB_PANDAS_CASES)
+def test_rte_blob_pandas_never_silently_reads_base(
+    tmp_db, blob_schema, blob_mode, entry
+):
+    pytest.importorskip("lance")
+    schema, options = _rte_blob_pandas_schema(blob_schema)
+    table = tmp_db.create_table(
+        "rte_blob_pandas", schema=schema, storage_options=options
+    )
+    table.add([{"id": 1, "value": "old", "blob": b"before"}])
+    table.set_unenforced_primary_key("id")
+    base_version = table.version
+    _assert_lazy_blob(table.to_pandas()["blob"].iloc[0], b"before")
+
+    table.enable_rte(lancedb.RTEWriteSpec.unsharded())
+    table.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(
+        [
+            {"id": 1, "value": "new", "blob": b"updated"},
+            {"id": 2, "value": "inserted", "blob": b"fresh"},
+        ]
+    )
+
+    fresh = table.to_pandas(columns=["id", "value"]).sort_values("id")
+    assert fresh["value"].tolist() == ["new", "inserted"]
+    query = table.search()
+    base = table.search().use_rte(False).to_pandas()
+    assert base["value"].tolist() == ["old"]
+    _assert_lazy_blob(base["blob"].iloc[0], b"before")
+    if entry == "explicit-rte":
+        query = query.use_rte(True)
+
+    with pytest.raises(NotImplementedError, match=r"blob.*RTE.*use_rte\(False\)"):
+        (table if entry == "table" else query).to_pandas(blob_mode=blob_mode)
+
+    table.checkout(base_version)
+    historical = table.to_pandas()
+    assert historical["value"].tolist() == ["old"]
+    _assert_lazy_blob(historical["blob"].iloc[0], b"before")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("blob_schema", "blob_mode", "entry"), _RTE_BLOB_PANDAS_CASES)
+async def test_async_rte_blob_pandas_never_silently_reads_base(
+    tmp_db_async, blob_schema, blob_mode, entry
+):
+    pytest.importorskip("lance")
+    schema, options = _rte_blob_pandas_schema(blob_schema)
+    table = await tmp_db_async.create_table(
+        "async_rte_blob_pandas", schema=schema, storage_options=options
+    )
+    await table.add([{"id": 1, "value": "old", "blob": b"before"}])
+    await table.set_unenforced_primary_key("id")
+    base_version = await table.version()
+    _assert_lazy_blob((await table.to_pandas())["blob"].iloc[0], b"before")
+
+    await table.enable_rte(lancedb.RTEWriteSpec.unsharded())
+    await (
+        table.merge_insert("id")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(
+            [
+                {"id": 1, "value": "new", "blob": b"updated"},
+                {"id": 2, "value": "inserted", "blob": b"fresh"},
+            ]
+        )
+    )
+
+    fresh = (await table.to_pandas(columns=["id", "value"])).sort_values("id")
+    assert fresh["value"].tolist() == ["new", "inserted"]
+    base = await table.query().use_rte(False).to_pandas()
+    assert base["value"].tolist() == ["old"]
+    _assert_lazy_blob(base["blob"].iloc[0], b"before")
+    query = table.query()
+    if entry == "explicit-rte":
+        query = query.use_rte(True)
+
+    with pytest.raises(NotImplementedError, match=r"blob.*RTE.*use_rte\(False\)"):
+        await (table if entry == "table" else query).to_pandas(blob_mode=blob_mode)
+
+    await table.checkout(base_version)
+    historical = await table.to_pandas()
+    assert historical["value"].tolist() == ["old"]
+    _assert_lazy_blob(historical["blob"].iloc[0], b"before")
+
+
 @pytest.mark.parametrize("blob_mode", ["lazy", "bytes", "descriptions"])
 def test_plain_scan_query_to_pandas_blob_modes(tmp_db, blob_mode):
     pytest.importorskip("lance")

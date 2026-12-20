@@ -158,6 +158,7 @@ from .query import (
     LanceTakeQueryBuilder,
     Query,
     _filter_to_sql,
+    _validate_blob_pandas_rte_fallback,
     _validate_u32_query_option,
 )
 from .util import (
@@ -7949,7 +7950,11 @@ class LanceTable(Table):
         if blob_mode == "bytes" and schema_has_blob_field(self.schema):
             return self.search().to_pandas(blob_mode=blob_mode, **kwargs)
 
-        return self.to_lance().to_pandas(blob_mode=blob_mode, **kwargs)
+        dataset = self.to_lance()
+        _validate_blob_pandas_rte_fallback(
+            has_rte_spec=self._table._inner._has_rte_spec_sync(dataset.version),
+        )
+        return dataset.to_pandas(blob_mode=blob_mode, **kwargs)
 
     def to_arrow(
         self,
@@ -11080,7 +11085,11 @@ class AsyncTable:
             return (await self.to_arrow()).to_pandas(**kwargs)
         if blob_mode == "bytes" and schema_has_blob_field(schema):
             return await self.query().to_pandas(blob_mode=blob_mode, **kwargs)
-        return (await self.to_lance()).to_pandas(blob_mode=blob_mode, **kwargs)
+        dataset = await self.to_lance()
+        _validate_blob_pandas_rte_fallback(
+            has_rte_spec=await self._inner._has_rte_spec(dataset.version),
+        )
+        return dataset.to_pandas(blob_mode=blob_mode, **kwargs)
 
     async def to_arrow(
         self,

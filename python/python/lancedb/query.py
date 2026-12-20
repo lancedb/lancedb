@@ -1407,6 +1407,30 @@ _RTE_SCAN_MEMORY_ERROR = (
 )
 
 
+def _validate_blob_pandas_rte_fallback(
+    *,
+    has_rte_spec: bool,
+    use_rte: Optional[bool] = None,
+    has_scan_memory_bounds: bool = False,
+) -> None:
+    if use_rte is False:
+        return
+    if not has_rte_spec:
+        if use_rte is True:
+            raise ValueError(
+                "use_rte(True) was set but the table has no RTE write spec; "
+                "install one with enable_rte or leave use_rte unset"
+            )
+        return
+    if has_scan_memory_bounds:
+        raise NotImplementedError(_RTE_SCAN_MEMORY_ERROR)
+    raise NotImplementedError(
+        "pandas conversion of blob columns with the base scanner is not "
+        "supported for RTE reads. Select only non-blob columns to read fresh "
+        "rows, or set use_rte(False) on a query to read the base table only."
+    )
+
+
 def _validate_positive_scan_memory_bound(
     value: Optional[int], name: str, *, max_value: int
 ) -> Optional[int]:
@@ -4374,22 +4398,21 @@ class LanceQueryBuilder(ABC):
             dataset = self._table.to_lance()
         except ImportError as err:
             raise _unsupported_blob_pandas_error(str(err)) from err
-        if _has_scan_memory_bounds(
-            query.io_buffer_size,
-            query.batch_readahead,
-            query.fragment_readahead,
-            query.batch_size_bytes,
-        ):
-            # Validate RTE against the exact opened dataset snapshot so a
-            # concurrent enable_rte cannot race past this guard.
-            has_rte_spec = self._table._table._inner._has_rte_spec_sync(dataset.version)
-            if query.use_rte is True and not has_rte_spec:
-                raise ValueError(
-                    "use_rte(True) was set but the table has no RTE write spec; "
-                    "install one with enable_rte or leave use_rte unset"
-                )
-            if query.use_rte is True or (query.use_rte is None and has_rte_spec):
-                raise NotImplementedError(_RTE_SCAN_MEMORY_ERROR)
+        if query.use_rte is not False:
+            # The PyLance scanner reads only the base snapshot, not the RTE
+            # overlay. Check the version it will actually read.
+            _validate_blob_pandas_rte_fallback(
+                has_rte_spec=self._table._table._inner._has_rte_spec_sync(
+                    dataset.version
+                ),
+                use_rte=query.use_rte,
+                has_scan_memory_bounds=_has_scan_memory_bounds(
+                    query.io_buffer_size,
+                    query.batch_readahead,
+                    query.fragment_readahead,
+                    query.batch_size_bytes,
+                ),
+            )
         blob_auto_row_id = self._blob_auto_row_id_enabled(schema)
         if blob_mode == "bytes":
             reject_unfetchable_blob_columns(schema, query.columns, blob_sources)
@@ -8345,22 +8368,17 @@ class AsyncQueryBase(object):
             dataset = await self._table.to_lance()
         except ImportError as err:
             raise _unsupported_blob_pandas_error(str(err)) from err
-        if _has_scan_memory_bounds(
-            query.io_buffer_size,
-            query.batch_readahead,
-            query.fragment_readahead,
-            query.batch_size_bytes,
-        ):
-            # Validate RTE against the exact opened dataset snapshot so a
-            # concurrent enable_rte cannot race past this guard.
-            has_rte_spec = await self._table._inner._has_rte_spec(dataset.version)
-            if query.use_rte is True and not has_rte_spec:
-                raise ValueError(
-                    "use_rte(True) was set but the table has no RTE write spec; "
-                    "install one with enable_rte or leave use_rte unset"
-                )
-            if query.use_rte is True or (query.use_rte is None and has_rte_spec):
-                raise NotImplementedError(_RTE_SCAN_MEMORY_ERROR)
+        if query.use_rte is not False:
+            _validate_blob_pandas_rte_fallback(
+                has_rte_spec=await self._table._inner._has_rte_spec(dataset.version),
+                use_rte=query.use_rte,
+                has_scan_memory_bounds=_has_scan_memory_bounds(
+                    query.io_buffer_size,
+                    query.batch_readahead,
+                    query.fragment_readahead,
+                    query.batch_size_bytes,
+                ),
+            )
         scanner = dataset.scanner(
             **_scanner_kwargs_for_query(
                 query,
