@@ -239,7 +239,7 @@ import {
 } from "./query";
 import { sanitizeSchema, sanitizeType } from "./sanitize";
 import { QueryParameters, toParameterBuffer } from "./sql";
-import { IntoSql, containsExtendedDate, toSQL } from "./util";
+import { IntoSql, needsUpdateSchema, toSQL } from "./util";
 export type { BasePath } from "./native";
 export { IndexConfig } from "./native";
 export {
@@ -673,7 +673,8 @@ export abstract class Table {
    * Direct column values also accept signed 64-bit `bigint`, `Float32Array`
    * with finite elements, and the Arrow vectors that queries return for vector
    * and list columns. A vector of dates, times, timestamps, decimals, structs or
-   * maps is rejected.
+   * maps is rejected. Timestamp columns accept a `Date` or a number of epoch
+   * milliseconds, which is the form queries return.
    *
    * @param opts.values The values to update. The keys are the column names and the values
    * are the values to set.
@@ -2270,14 +2271,12 @@ export class LocalTable extends Table {
         const entries = isMapObject(optsOrUpdates.values)
           ? Array.from(optsOrUpdates.values.entries())
           : Object.entries(optsOrUpdates.values);
-        const schema = entries.some(([, value]) => containsExtendedDate(value))
+        const schema = entries.some(([, value]) => needsUpdateSchema(value))
           ? await this.schema()
           : undefined;
         columns = entries.map(([name, value]) => {
           const type =
-            schema !== undefined && containsExtendedDate(value)
-              ? schema.fields.find((field) => field.name === name)?.type
-              : undefined;
+            schema !== undefined ? updateFieldType(schema, name) : undefined;
           return [name, toSQL(value, type)];
         });
         predicate = optsOrUpdates.where;
@@ -3267,6 +3266,33 @@ function isSchemaLike(value: unknown): value is SchemaLike {
     "fields" in value &&
     Array.isArray((value as { fields: unknown }).fields)
   );
+}
+
+/** Resolve a top-level or nested update column to its Arrow type. */
+function updateFieldType(schema: Schema, name: string): DataType | undefined {
+  const unquoted = unquoteColumnIdentifier(name) ?? name;
+  const top = schema.fields.find(
+    (field) => field.name === name || field.name === unquoted,
+  );
+  if (top !== undefined) {
+    return top.type;
+  }
+  const parts = unquoted.split(".");
+  if (parts.length < 2) {
+    return undefined;
+  }
+  let fields = schema.fields;
+  let type: DataType | undefined;
+  for (const part of parts) {
+    const fieldName = unquoteColumnIdentifier(part) ?? part;
+    const field = fields.find((candidate) => candidate.name === fieldName);
+    if (field === undefined) {
+      return undefined;
+    }
+    type = field.type;
+    fields = DataType.isStruct(type) ? type.children : [];
+  }
+  return type;
 }
 
 function unquoteColumnIdentifier(column: string): string | undefined {

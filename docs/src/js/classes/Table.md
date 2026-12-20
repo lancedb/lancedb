@@ -2199,7 +2199,8 @@ Update existing records in the table.
 Direct column values also accept signed 64-bit `bigint`, `Float32Array`
 with finite elements, and the Arrow vectors that queries return for vector
 and list columns. A vector of dates, times, timestamps, decimals, structs or
-maps is rejected.
+maps is rejected. Timestamp columns accept a `Date` or a number of epoch
+milliseconds, which is the form queries return.
 
 ##### Parameters
 
