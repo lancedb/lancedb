@@ -76,6 +76,32 @@ without `Retry-After`, so namespace calls use these delays. Credential refresh
 and namespace commits through the native `Dataset.open` handle bypass this
 policy. The separate RTE client keeps its own 429/503 retry budget.
 
+## Create an empty table
+
+Create a table with a schema and zero rows by passing an empty Arrow IPC stream to the namespace
+client:
+
+```java
+import com.lancedb.ArrowIpc;
+import org.apache.arrow.memory.BufferAllocator;
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.Schema;
+import org.lance.namespace.model.CreateTableRequest;
+
+import java.util.Arrays;
+
+Schema schema = new Schema(Arrays.asList(
+    Field.notNullable("id", new ArrowType.Int(64, true)),
+    Field.nullable("name", new ArrowType.Utf8())));
+CreateTableRequest request = new CreateTableRequest().id(Arrays.asList("my_table"));
+
+try (BufferAllocator allocator = new RootAllocator()) {
+    namespaceClient.createTable(request, ArrowIpc.emptyStream(schema, allocator));
+}
+```
+
 ## RTE write path
 
 Most table operations reach LanceDB through the `LanceNamespace` above, which is
