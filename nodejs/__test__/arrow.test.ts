@@ -1619,6 +1619,106 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       ]);
     });
 
+    it("will convert Arrow vectors and rows nested inside plain Maps", async function () {
+      const doc = new Struct([
+        new Field("title", new Utf8(), true),
+        new Field(
+          "pages",
+          new List(new Field("item", new Int64(), true)),
+          true,
+        ),
+      ]);
+      const sourceSchema = new Schema([
+        new Field(
+          "vector",
+          new FixedSizeList(2, new Field("item", new Float32(), true)),
+          true,
+        ),
+        new Field("doc", doc, true),
+      ]);
+      const source = makeArrowTable(
+        [{ vector: [1.5, 2], doc: { title: "a", pages: [1n, null] } }],
+        { schema: sourceSchema },
+      );
+      const [first] = tableFromIPC(await fromTableToBuffer(source)).toArray();
+
+      const mapSchema = new Schema([
+        new Field(
+          "vectors",
+          new Map_(
+            new Field(
+              "entries",
+              new Struct([
+                new Field("key", new Utf8(), false),
+                new Field(
+                  "value",
+                  new List(new Field("item", new Float32(), true)),
+                  true,
+                ),
+              ]),
+              false,
+            ),
+          ),
+          true,
+        ),
+        new Field(
+          "docs",
+          new Map_(
+            new Field(
+              "entries",
+              new Struct([
+                new Field("key", new Utf8(), false),
+                new Field("value", doc, true),
+              ]),
+              false,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      const plain = (rows: unknown) =>
+        JSON.parse(
+          JSON.stringify(rows, (_key, item) =>
+            typeof item === "bigint" ? `${item}n` : item,
+          ),
+        );
+
+      const roundTripped = makeArrowTable(
+        [
+          {
+            vectors: new Map([["v", first.vector]]),
+            docs: new Map([["d", first.doc]]),
+          },
+        ],
+        { schema: mapSchema },
+      );
+      expect(plain(roundTripped.toArray())).toEqual([
+        {
+          vectors: { v: [1.5, 2] },
+          docs: { d: { title: "a", pages: ["1n", null] } },
+        },
+      ]);
+
+      // Plain maps without Arrow values continue to pass through unchanged.
+      const plainInput = new Map([["v", [1.5, 2]]]);
+      const unchanged = makeArrowTable(
+        [
+          {
+            vectors: plainInput,
+            docs: new Map([["d", { title: "a", pages: [1n, null] }]]),
+          },
+        ],
+        { schema: mapSchema },
+      );
+      expect(plain(unchanged.toArray())).toEqual([
+        {
+          vectors: { v: [1.5, 2] },
+          docs: { d: { title: "a", pages: ["1n", null] } },
+        },
+      ]);
+      expect(plainInput.get("v")).toEqual([1.5, 2]);
+    });
+
     it("will reject Arrow map rows with a duplicate key", function () {
       const entries = vectorFromArray(
         [

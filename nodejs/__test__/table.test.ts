@@ -946,6 +946,79 @@ describe.each(arrowVersions)(
       expect(row.samples.get(1)).toBe(-0);
     });
 
+    it.each(["+010000-02-03T04:05:06.789Z", "-000001-12-31T21:00:00.123Z"])(
+      "updates temporal columns with a Date outside four-digit years (%s)",
+      async (iso) => {
+        const db = await connect(tmpDir.name);
+        const timestamp = new arrow.TimestampMillisecond("UTC");
+        const seconds = new arrow.TimestampSecond();
+        const schema = new arrow.Schema([
+          new arrow.Field("at", timestamp, true),
+          new arrow.Field("day", new arrow.DateDay(), true),
+          new arrow.Field(
+            "history",
+            new arrow.List(new arrow.Field("item", timestamp, true)),
+            true,
+          ),
+          new arrow.Field("atSeconds", seconds, true),
+          new arrow.Field(
+            "historySeconds",
+            new arrow.List(new arrow.Field("item", seconds, true)),
+            true,
+          ),
+          new arrow.Field("label", new arrow.Utf8(), true),
+        ]);
+        const at = new Date(iso);
+        const ordinary = new Date("2025-01-02T03:04:05.123Z");
+        const table = await db.createTable(
+          "extended_year_dates",
+          [
+            {
+              at,
+              day: at,
+              history: [ordinary, at],
+              atSeconds: at,
+              historySeconds: [ordinary, at],
+              label: "initial",
+            },
+          ],
+          { schema },
+        );
+
+        const values = {
+          at,
+          day: at,
+          history: [ordinary.toISOString(), at, null],
+          atSeconds: at,
+          historySeconds: [ordinary, at, null],
+          label: at,
+        };
+        await table.update({
+          values: iso.startsWith("-")
+            ? new Map(Object.entries(values))
+            : values,
+        });
+
+        const [row] = await table.query().toArray();
+        expect(row.at).toBe(at.getTime());
+        expect(row.day).toBe(
+          Math.floor(at.getTime() / 86_400_000) * 86_400_000,
+        );
+        expect(Array.from(row.history)).toEqual([
+          ordinary.getTime(),
+          at.getTime(),
+          null,
+        ]);
+        expect(row.atSeconds).toBe(Math.floor(at.getTime() / 1000) * 1000);
+        expect(Array.from(row.historySeconds)).toEqual([
+          Math.floor(ordinary.getTime() / 1000) * 1000,
+          Math.floor(at.getTime() / 1000) * 1000,
+          null,
+        ]);
+        expect(row.label).toBe(iso);
+      },
+    );
+
     it("updates arrays containing SQL expressions through values", async () => {
       const db = await connect(tmpDir.name);
       const element = new arrow.Field("item", new arrow.Float64(), true);
@@ -1736,6 +1809,74 @@ describe.each(arrowVersions)(
         { ...data[0], id: 3 },
         { ...data[1], id: 4 },
       ]);
+    });
+
+    it("writes back Map rows returned by toArray({ parseJson: true })", async () => {
+      const conn = await connect(tmpDir.name);
+      const entryValue = new arrow.Struct([
+        new arrow.Field(
+          "meta",
+          new arrow.Utf8(),
+          true,
+          new Map([["ARROW:extension:name", "arrow.json"]]),
+        ),
+        new arrow.Field(
+          "tags",
+          new arrow.List(new arrow.Field("item", new arrow.Utf8(), true)),
+          true,
+        ),
+      ]);
+      const schema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), true),
+        new arrow.Field(
+          "byKey",
+          new arrow.Map_(
+            new arrow.Field(
+              "entries",
+              new arrow.Struct([
+                new arrow.Field("key", new arrow.Utf8(), false),
+                new arrow.Field("value", entryValue, true),
+              ]),
+              false,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      const tbl = await conn.createEmptyTable("map_json_roundtrip", schema);
+      await tbl.add([
+        {
+          id: 1,
+          byKey: new Map([["a", { meta: '{"ok":true}', tags: ["x", "y"] }]]),
+        },
+      ]);
+
+      const parsedRows = await tbl.query().toArray({ parseJson: true });
+      const [row] = parsedRows;
+      expect(row.byKey).toBeInstanceOf(Map);
+      expect(row.byKey.get("a").meta).toEqual({ ok: true });
+
+      const copy = await conn.createTable(
+        "map_json_copy",
+        [
+          {
+            id: row.id,
+            byKey: new Map([
+              [
+                "a",
+                {
+                  meta: JSON.stringify(row.byKey.get("a").meta),
+                  tags: row.byKey.get("a").tags,
+                },
+              ],
+            ]),
+          },
+        ],
+        { schema },
+      );
+      const [copied] = await copy.query().toArray({ parseJson: true });
+      expect(copied.byKey.get("a").meta).toEqual({ ok: true });
+      expect([...copied.byKey.get("a").tags]).toEqual(["x", "y"]);
     });
 
     it("should be able to handle missing fields", async () => {
