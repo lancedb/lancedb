@@ -3598,3 +3598,58 @@ def test_model_copy_alias_choices_with_extra_forbid(monkeypatch):
     restored = registry.parse_functions(metadata)["vector"].function
     assert not isinstance(restored, UntrustedEmbeddingFunction)
     assert restored.ndims() == 8
+
+
+def test_model_copy_update_evicts_cached_properties(monkeypatch):
+    from functools import cached_property
+
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_variables", dict(registry._variables))
+    monkeypatch.setattr(registry, "_secret_variables", set(registry._secret_variables))
+
+    builds = []
+
+    @register("cached-prop-copy")
+    class CachedPropCopy(TextEmbeddingFunction):
+        endpoint: str = "https://old.example"
+
+        @cached_property
+        def _client(self):
+            client = {"endpoint": self.endpoint}
+            builds.append(client)
+            return client
+
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    base = CachedPropCopy.create()
+    original_client = base._client
+    assert original_client == {"endpoint": "https://old.example"}
+
+    # model_copy(update=...) must rebuild cached_property on the copy while
+    # leaving the original instance's cached client intact.
+    updated = base.model_copy(update={"endpoint": "https://new.example"})
+    assert base._client is original_client
+    assert updated._client is not original_client
+    assert updated._client == {"endpoint": "https://new.example"}
+
+    # Execution-only updates preserve the cached client without rebuilding.
+    tuned = base.model_copy(
+        update={"batch_size": 4, "max_retries": 2, "max_concurrency": 2}
+    )
+    assert tuned._client is original_client
+
+    # Real provider regression: JinaEmbeddings._session must pick up updated api_key.
+    registry.set_var("jina_copy_k1", "secret-1", secret=True)
+    registry.set_var("jina_copy_k2", "secret-2", secret=True)
+    jina = registry.get("jina").create(api_key="$var:jina_copy_k1")
+    first_session = jina._session
+    assert first_session.headers["Authorization"] == "Bearer secret-1"
+
+    jina_updated = jina.model_copy(update={"api_key": "$var:jina_copy_k2"})
+    assert jina._session is first_session
+    assert jina_updated._session is not first_session
+    assert jina_updated._session.headers["Authorization"] == "Bearer secret-2"
