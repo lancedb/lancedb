@@ -134,8 +134,17 @@ describe.each(arrowVersions as any[])("toSQL with an Arrow vector", (arrow) => {
       [[1n], new arrow.DurationSecond()],
       [[{ a: 1 }], struct],
     ] as [unknown[], unknown][]) {
-      expect(() => toSQL(vector(values, type))).toThrow(
-        `Cannot update a column from an Arrow vector of ${type}`,
+      // Also when there is no value to look at.
+      for (const items of [values, [], [null]]) {
+        expect(() => toSQL(vector(items, type))).toThrow(
+          `Cannot update a column from an Arrow vector of ${type}`,
+        );
+        expect(() => toSQL(vector([items], list(type)))).toThrow(
+          `Cannot update a column from an Arrow vector of ${list(type)}`,
+        );
+      }
+      expect(() => toSQL(vector([], list(type)))).toThrow(
+        "Cannot update a column from an Arrow vector of",
       );
     }
   });

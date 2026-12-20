@@ -203,15 +203,17 @@ describe("Embedded update with Arrow values", () => {
     });
 
     it.each([
-      ["timestamps", new TimestampMicrosecond(), new Date(0)],
-      ["structs", new Struct([new Field("a", new Int32(), true)]), { a: 1 }],
-    ])("rejects a list of %s", async (_, type, value) => {
+      ["timestamps", new TimestampMicrosecond(), [new Date(0)]],
+      ["null timestamps", new TimestampMicrosecond(), [null]],
+      ["no timestamps", new TimestampMicrosecond(), []],
+      ["structs", new Struct([new Field("a", new Int32(), true)]), [{ a: 1 }]],
+    ])("rejects a list of %s", async (_, type, items) => {
       const db = await connect(tmpDir.name);
       const schema = new Schema([
         new Field("id", new Int32()),
         new Field("items", list(type), true),
       ]);
-      const lists = await db.createTable("lists", [{ id: 1, items: [value] }], {
+      const lists = await db.createTable("lists", [{ id: 1, items }], {
         schema,
       });
       const version = await lists.version();

@@ -60,16 +60,46 @@ function toFloatLiteral(value: number): string {
 }
 
 /**
+ * Whether a SQL literal would lose the type of a value, at any depth.  Arrow
+ * returns dates, times, timestamps and durations as numbers without their unit.
+ */
+function losesTypeInSql(type: DataType): boolean {
+  if (DataType.isDictionary(type)) {
+    return losesTypeInSql(type.dictionary);
+  }
+  return (
+    DataType.isDate(type) ||
+    DataType.isTime(type) ||
+    DataType.isTimestamp(type) ||
+    DataType.isDuration(type) ||
+    DataType.isInterval(type) ||
+    DataType.isDecimal(type) ||
+    DataType.isStruct(type) ||
+    DataType.isMap(type) ||
+    DataType.isUnion(type) ||
+    // The item type of a list.
+    (type.children ?? []).some((child) => losesTypeInSql(child.type))
+  );
+}
+
+/**
  * Write a list value that a query returned, which is an Arrow vector.
  *
- * Arrow also returns dates, times, timestamps and durations as numbers, and the
- * SQL literal would lose their unit.  Only numbers of an integer or float type
- * are written, any other is rejected.
+ * The type decides what is rejected, so that a list which is empty or holds only
+ * nulls is treated like any other list of the column.
  */
 function arrowVectorToSql(vector: Vector): string {
   const type = DataType.isDictionary(vector.type)
     ? vector.type.dictionary
     : vector.type;
+  const unsupported = () =>
+    new Error(
+      `Cannot update a column from an Arrow vector of ${type}. ` +
+        "Write the row with mergeInsert, or use valuesSql.",
+    );
+  if (losesTypeInSql(type)) {
+    throw unsupported();
+  }
   // Lance only accepts literals inside brackets, see `toSqlLiteral`.
   let hasExpression = false;
   const elements = Array.from(vector as Iterable<unknown>, (item) => {
@@ -97,10 +127,7 @@ function arrowVectorToSql(vector: Vector): string {
     ) {
       return toSqlLiteral(item);
     }
-    throw new Error(
-      `Cannot update a column from an Arrow vector of ${type}. ` +
-        "Write the row with mergeInsert, or use valuesSql.",
-    );
+    throw unsupported();
   }).join(", ");
   return hasExpression ? `make_array(${elements})` : `[${elements}]`;
 }
