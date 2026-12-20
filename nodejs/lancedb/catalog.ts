@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import { Connection, LocalConnection } from "./connection";
-import { bindErrorTranslator } from "./errors";
+import { bindErrorTranslator, materializeLanceError } from "./errors";
 import { HeaderProvider } from "./header";
 import {
   JsHeaderProvider,
@@ -160,7 +160,15 @@ export async function connectCatalog(
           : headerProvider.getHeaders(),
       )
     : undefined;
-  return new Catalog(
-    await NativeCatalog.new(endpoint, nativeOptions, provider),
-  );
+  // Keep the await in a direct try/catch rather than a closure so V8 does not
+  // promote `provider` into the shared lexical context held by
+  // `JsHeaderProvider`'s ThreadsafeFunction callback (which would form an
+  // uncollectable GC cycle and keep the Node event loop alive).
+  try {
+    return new Catalog(
+      await NativeCatalog.new(endpoint, nativeOptions, provider),
+    );
+  } catch (error) {
+    throw materializeLanceError(error);
+  }
 }

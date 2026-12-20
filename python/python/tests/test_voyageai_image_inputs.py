@@ -360,3 +360,225 @@ def test_transform_input_does_not_close_caller_image_when_convert_returns_self(
         assert bytes_streams[0].closed is True
     finally:
         caller_image.close()
+
+
+def _make_padded_png_bytes(index: int, pad_bytes: int = 256 * 1024) -> bytes:
+    from PIL import Image
+    from PIL.PngImagePlugin import PngInfo
+
+    info = PngInfo()
+    info.add_text("id", f"{index:04d}")
+    info.add_text("pad", "x" * pad_bytes)
+    with BytesIO() as buffer:
+        Image.new("RGB", (1, 1), color=(index % 256, 0, 0)).save(
+            buffer, format="PNG", pnginfo=info
+        )
+        return buffer.getvalue()
+
+
+def test_voyageai_multimodal_arrow_binary_slices_without_full_copy(monkeypatch):
+    import gc
+    import time
+    import tracemalloc
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import pyarrow as pa
+
+    from lancedb.embeddings import utils
+
+    pytest.importorskip("PIL.Image")
+
+    class StatusError(Exception):
+        def __init__(self, status_code: int):
+            super().__init__(f"HTTP {status_code}")
+            self.status_code = status_code
+
+    monkeypatch.setattr(
+        utils, "time", SimpleNamespace(sleep=lambda _: None, time=time.time)
+    )
+    monkeypatch.setattr(
+        utils, "_wait_for_retry", lambda delay, stop: utils.time.sleep(delay)
+    )
+
+    # Empty and all-null binary Arrow inputs must skip client initialization.
+    monkeypatch.setattr(VoyageAIEmbeddingFunction, "client", None)
+    empty_func = (
+        get_registry().get("voyageai").create(name="voyage-multimodal-3", batch_size=1)
+    )
+    with patch.object(
+        type(empty_func),
+        "_get_client",
+        side_effect=AssertionError("client initialized"),
+    ):
+        assert (
+            empty_func.compute_source_embeddings_with_retry(
+                pa.array([], type=pa.binary())
+            )
+            == []
+        )
+        assert (
+            empty_func.compute_source_embeddings_with_retry(
+                pa.chunked_array([], type=pa.binary())
+            )
+            == []
+        )
+        assert empty_func.compute_source_embeddings_with_retry(
+            pa.array([None, None], type=pa.binary())
+        ) == [None, None]
+
+    row_count = 20
+    payloads = [_make_padded_png_bytes(i) for i in range(row_count)]
+    plain_arr = pa.array(payloads, type=pa.binary())
+    chunked_with_nulls = pa.chunked_array(
+        [
+            pa.array([], type=pa.binary()),
+            pa.array([None, payloads[0], payloads[1], None], type=pa.binary()),
+            pa.array(payloads[2:], type=pa.binary()),
+        ]
+    )
+
+    orig_transform = voyageai_module.transform_input
+    for label, arrow_inputs, expected_nulls in [
+        ("array", plain_arr, set()),
+        ("chunked_with_nulls", chunked_with_nulls, {0, 3}),
+    ]:
+        first_delta = None
+        events = []
+
+        def recording_transform(item):
+            events.append(("encode", len(item)))
+            return orig_transform(item)
+
+        def multimodal_embed(*, inputs, model, input_type, **kwargs):
+            nonlocal first_delta
+            if first_delta is None:
+                first_delta = tracemalloc.get_traced_memory()[0] - baseline
+            events.append(("embed", len(inputs)))
+            return SimpleNamespace(
+                embeddings=[[float(len(events))] for _ in range(len(inputs))]
+            )
+
+        monkeypatch.setattr(voyageai_module, "transform_input", recording_transform)
+        monkeypatch.setattr(
+            VoyageAIEmbeddingFunction,
+            "client",
+            SimpleNamespace(multimodal_embed=multimodal_embed),
+        )
+        func = (
+            get_registry()
+            .get("voyageai")
+            .create(
+                name="voyage-multimodal-3",
+                batch_size=1,
+                max_concurrency=1,
+                max_retries=1,
+            )
+        )
+        gc.collect()
+        tracemalloc.start()
+        try:
+            baseline = tracemalloc.get_traced_memory()[0]
+            result = func.compute_source_embeddings_with_retry(arrow_inputs)
+        finally:
+            tracemalloc.stop()
+
+        assert first_delta is not None
+        assert first_delta < 1.5 * 1024 * 1024, (
+            f"{label}: allocated {first_delta} bytes before first request"
+        )
+        assert len(result) == len(arrow_inputs)
+        assert {i for i, v in enumerate(result) if v is None} == expected_nulls
+        valid_count = len(arrow_inputs) - len(expected_nulls)
+        assert len(events) == 2 * valid_count
+        assert [kind for kind, _ in events] == ["encode", "embed"] * valid_count
+
+    # large_binary, fixed_size_binary, and sliced arrays preserve values and nulls.
+    seen_sizes = []
+    failed_once = False
+
+    def retry_embed(*, inputs, model, input_type, **kwargs):
+        nonlocal failed_once
+        seen_sizes.append(len(inputs))
+        if len(seen_sizes) == 2 and not failed_once:
+            failed_once = True
+            raise StatusError(429)
+        return SimpleNamespace(embeddings=[[float(i)] for i in range(len(inputs))])
+
+    monkeypatch.setattr(voyageai_module, "transform_input", orig_transform)
+    monkeypatch.setattr(
+        VoyageAIEmbeddingFunction,
+        "client",
+        SimpleNamespace(multimodal_embed=retry_embed),
+    )
+    large_arr = pa.array(
+        [None, payloads[0], payloads[1], payloads[2]], type=pa.large_binary()
+    )
+    fixed_arr = pa.array(
+        [payloads[0], None, payloads[1]], type=pa.binary(len(payloads[0]))
+    )
+    sliced_arr = pa.array(
+        [payloads[0], None, payloads[1], payloads[2]], type=pa.binary()
+    ).slice(1, 3)
+
+    retry_func = (
+        get_registry()
+        .get("voyageai")
+        .create(
+            name="voyage-multimodal-3",
+            batch_size=1,
+            max_concurrency=1,
+            max_retries=2,
+        )
+    )
+    large_res = retry_func.compute_source_embeddings_with_retry(large_arr)
+    assert [v is None for v in large_res] == [True, False, False, False]
+    assert seen_sizes == [1, 1, 1, 1]
+
+    fixed_res = retry_func.compute_source_embeddings_with_retry(fixed_arr)
+    assert [v is None for v in fixed_res] == [False, True, False]
+
+    sliced_res = retry_func.compute_source_embeddings_with_retry(sliced_arr)
+    assert [v is None for v in sliced_res] == [True, False, False]
+
+    # Token-budget splitting (batch_size=None) also slices without full-column copy.
+    monkeypatch.setattr(voyageai_module, "MULTIMODAL_TOKEN_LIMIT", 200)
+    token_sizes = []
+    token_first_delta = None
+
+    def token_embed(*, inputs, model, input_type, **kwargs):
+        nonlocal token_first_delta
+        if token_first_delta is None:
+            token_first_delta = tracemalloc.get_traced_memory()[0] - token_baseline
+        token_sizes.append(len(inputs))
+        return SimpleNamespace(embeddings=[[1.0] for _ in inputs])
+
+    monkeypatch.setattr(
+        VoyageAIEmbeddingFunction,
+        "client",
+        SimpleNamespace(multimodal_embed=token_embed),
+    )
+    auto_func = (
+        get_registry()
+        .get("voyageai")
+        .create(
+            name="voyage-multimodal-3",
+            batch_size=None,
+            max_concurrency=1,
+            max_retries=0,
+        )
+    )
+    gc.collect()
+    tracemalloc.start()
+    try:
+        token_baseline = tracemalloc.get_traced_memory()[0]
+        auto_res = auto_func.compute_source_embeddings_with_retry(plain_arr)
+    finally:
+        tracemalloc.stop()
+
+    assert token_first_delta is not None
+    assert token_first_delta < 1.5 * 1024 * 1024, (
+        f"token budget: allocated {token_first_delta} bytes before first request"
+    )
+    assert token_sizes == [2] * 10
+    assert len(auto_res) == row_count

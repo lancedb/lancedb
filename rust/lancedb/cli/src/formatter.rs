@@ -7,10 +7,10 @@ use crate::table_writer::TableWriter;
 use anyhow::Result;
 use arrow_array::types::ArrowDictionaryKeyType;
 use arrow_array::{
-    downcast_dictionary_array, Array, BinaryArray, BooleanArray, DictionaryArray,
-    FixedSizeListArray, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array,
-    LargeBinaryArray, ListArray, RecordBatch, StringArray, UInt16Array, UInt32Array, UInt64Array,
-    UInt8Array,
+    downcast_dictionary_array, Array, ArrowPrimitiveType, BinaryArray, BooleanArray,
+    DictionaryArray, FixedSizeListArray, Float32Array, Float64Array, Int16Array, Int32Array,
+    Int64Array, Int8Array, LargeBinaryArray, ListArray, PrimitiveArray, RecordBatch, StringArray,
+    UInt16Array, UInt32Array, UInt64Array, UInt8Array,
 };
 use arrow_buffer::ArrowNativeType;
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
@@ -626,7 +626,10 @@ impl ResultFormatter {
                 for field in info.schema.fields() {
                     let data_type = format_data_type(field.data_type());
                     let nullable = if field.is_nullable() { "YES" } else { "NO" };
-                    writeln!(writer, "{},{},{}", field.name(), data_type, nullable)?;
+                    write_csv_value(writer, field.name())?;
+                    write!(writer, ",")?;
+                    write_csv_value(writer, &data_type)?;
+                    writeln!(writer, ",{nullable}")?;
                 }
 
                 if !indices.is_empty() {
@@ -634,7 +637,12 @@ impl ResultFormatter {
                     writeln!(writer, "Index Name,Index Type,Columns")?;
                     for index in indices {
                         let columns = index.columns.join(";");
-                        writeln!(writer, "{},{},{}", index.name, index.index_type, columns)?;
+                        write_csv_value(writer, &index.name)?;
+                        write!(writer, ",")?;
+                        write_csv_value(writer, &index.index_type)?;
+                        write!(writer, ",")?;
+                        write_csv_value(writer, &columns)?;
+                        writeln!(writer)?;
                     }
                 }
 
@@ -1012,6 +1020,31 @@ fn format_string_value(value: &str, field: &Field) -> String {
     format!("{}...({} chars)", &value[..end], value.chars().count())
 }
 
+fn format_primitive_list<T>(array: &PrimitiveArray<T>) -> String
+where
+    T: ArrowPrimitiveType,
+    T::Native: std::fmt::Display,
+{
+    let fmt_elem = |i: usize| -> String {
+        if array.is_null(i) {
+            "NULL".to_string()
+        } else {
+            array.value(i).to_string()
+        }
+    };
+    if array.len() > 10 {
+        format!(
+            "[{}, {}, ...{} more]",
+            fmt_elem(0),
+            fmt_elem(1),
+            array.len() - 2
+        )
+    } else {
+        let values: Vec<String> = (0..array.len()).map(fmt_elem).collect();
+        format!("[{}]", values.join(", "))
+    }
+}
+
 /// Format arrow value as string
 fn format_arrow_value(column: &dyn arrow_array::Array, row_idx: usize, field: &Field) -> String {
     if column.is_null(row_idx) {
@@ -1093,31 +1126,11 @@ fn format_arrow_value(column: &dyn arrow_array::Array, row_idx: usize, field: &F
             match inner_field.data_type() {
                 DataType::Float32 => {
                     let float_array = values.as_any().downcast_ref::<Float32Array>().unwrap();
-                    if float_array.len() > 10 {
-                        let first = float_array.value(0);
-                        let second = float_array.value(1);
-                        format!("[{}, {}, ...{} more]", first, second, float_array.len() - 2)
-                    } else {
-                        // Show all values if 10 or fewer
-                        let values: Vec<String> = (0..float_array.len())
-                            .map(|i| float_array.value(i).to_string())
-                            .collect();
-                        format!("[{}]", values.join(", "))
-                    }
+                    format_primitive_list(float_array)
                 }
                 DataType::Float64 => {
                     let float_array = values.as_any().downcast_ref::<Float64Array>().unwrap();
-                    if float_array.len() > 10 {
-                        let first = float_array.value(0);
-                        let second = float_array.value(1);
-                        format!("[{}, {}, ...{} more]", first, second, float_array.len() - 2)
-                    } else {
-                        // Show all values if 10 or fewer
-                        let values: Vec<String> = (0..float_array.len())
-                            .map(|i| float_array.value(i).to_string())
-                            .collect();
-                        format!("[{}]", values.join(", "))
-                    }
+                    format_primitive_list(float_array)
                 }
                 _ => {
                     format!("[{} items]", *size)
@@ -1134,57 +1147,19 @@ fn format_arrow_value(column: &dyn arrow_array::Array, row_idx: usize, field: &F
             match inner_field.data_type() {
                 DataType::Float32 => {
                     let float_array = values.as_any().downcast_ref::<Float32Array>().unwrap();
-                    if float_array.len() > 10 {
-                        let first = float_array.value(0);
-                        let second = float_array.value(1);
-                        format!("[{}, {}, ...{} more]", first, second, float_array.len() - 2)
-                    } else {
-                        // Show all values if 10 or fewer
-                        let values: Vec<String> = (0..float_array.len())
-                            .map(|i| float_array.value(i).to_string())
-                            .collect();
-                        format!("[{}]", values.join(", "))
-                    }
+                    format_primitive_list(float_array)
                 }
                 DataType::Float64 => {
                     let float_array = values.as_any().downcast_ref::<Float64Array>().unwrap();
-                    if float_array.len() > 10 {
-                        let first = float_array.value(0);
-                        let second = float_array.value(1);
-                        format!("[{}, {}, ...{} more]", first, second, float_array.len() - 2)
-                    } else {
-                        // Show all values if 10 or fewer
-                        let values: Vec<String> = (0..float_array.len())
-                            .map(|i| float_array.value(i).to_string())
-                            .collect();
-                        format!("[{}]", values.join(", "))
-                    }
+                    format_primitive_list(float_array)
                 }
                 DataType::Int32 => {
                     let int_array = values.as_any().downcast_ref::<Int32Array>().unwrap();
-                    if int_array.len() > 10 {
-                        let first = int_array.value(0);
-                        let second = int_array.value(1);
-                        format!("[{}, {}, ...{} more]", first, second, int_array.len() - 2)
-                    } else {
-                        let values: Vec<String> = (0..int_array.len())
-                            .map(|i| int_array.value(i).to_string())
-                            .collect();
-                        format!("[{}]", values.join(", "))
-                    }
+                    format_primitive_list(int_array)
                 }
                 DataType::Int64 => {
                     let int_array = values.as_any().downcast_ref::<Int64Array>().unwrap();
-                    if int_array.len() > 10 {
-                        let first = int_array.value(0);
-                        let second = int_array.value(1);
-                        format!("[{}, {}, ...{} more]", first, second, int_array.len() - 2)
-                    } else {
-                        let values: Vec<String> = (0..int_array.len())
-                            .map(|i| int_array.value(i).to_string())
-                            .collect();
-                        format!("[{}]", values.join(", "))
-                    }
+                    format_primitive_list(int_array)
                 }
                 _ => {
                     format!("[{} items]", size)
@@ -2582,5 +2557,118 @@ Size: 2.0 MB
 ";
 
         assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn test_format_numeric_list_and_fixed_size_list_null_elements() {
+        use arrow_array::builder::{
+            FixedSizeListBuilder, Float32Builder, Int32Builder, ListBuilder,
+        };
+
+        let mut short_list = ListBuilder::new(Int32Builder::new());
+        short_list.values().append_value(1);
+        short_list.values().append_null();
+        short_list.values().append_value(3);
+        short_list.append(true);
+        let short_col = short_list.finish();
+        let short_field = Field::new("short", short_col.data_type().clone(), false);
+
+        let mut long_list = ListBuilder::new(Float32Builder::new());
+        long_list.values().append_null();
+        long_list.values().append_value(2.5);
+        for i in 2..12 {
+            long_list.values().append_value(i as f32);
+        }
+        long_list.append(true);
+        let long_col = long_list.finish();
+        let long_field = Field::new("long", long_col.data_type().clone(), false);
+
+        let mut fsl = FixedSizeListBuilder::new(Float32Builder::new(), 3);
+        fsl.values().append_value(1.5);
+        fsl.values().append_null();
+        fsl.values().append_value(3.5);
+        fsl.append(true);
+        let fsl_col = fsl.finish();
+        let fsl_field = Field::new("vec", fsl_col.data_type().clone(), false);
+
+        assert_eq!(
+            format_arrow_value(&short_col, 0, &short_field),
+            "[1, NULL, 3]"
+        );
+        assert_eq!(
+            format_arrow_value(&long_col, 0, &long_field),
+            "[NULL, 2.5, ...10 more]"
+        );
+        assert_eq!(
+            format_arrow_value(&fsl_col, 0, &fsl_field),
+            "[1.5, NULL, 3.5]"
+        );
+    }
+
+    #[test]
+    fn test_table_info_with_indices_csv_escapes_fields() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("price", DataType::Decimal128(10, 2), false),
+            Field::new(
+                "meta, \"raw\"",
+                DataType::Struct(
+                    vec![
+                        Field::new("a", DataType::Int32, false),
+                        Field::new("b", DataType::Utf8, true),
+                    ]
+                    .into(),
+                ),
+                true,
+            ),
+        ]));
+        let info = TableInfo {
+            name: "orders".to_string(),
+            schema,
+            row_count: Some(10),
+            size_bytes: None,
+            num_indices: Some(1),
+            num_fragments: Some(1),
+        };
+        let indices = vec![IndexInfo {
+            name: "idx, \"primary\"".to_string(),
+            table_name: "orders".to_string(),
+            index_type: "BTREE".to_string(),
+            columns: vec!["price".to_string(), "meta, \"raw\"".to_string()],
+        }];
+
+        let formatter = ResultFormatter::new(OutputFormat::Csv);
+        let output = formatter
+            .format(&QueryResult::TableInfoWithIndices(info, indices))
+            .unwrap();
+
+        let (schema_section, rest) = output.split_once("\n# Indices\n").unwrap();
+        let schema_csv = schema_section.split_once("# Schema\n").unwrap().1;
+        let mut schema_reader = csv::Reader::from_reader(schema_csv.as_bytes());
+        let schema_rows: Vec<csv::StringRecord> = schema_reader
+            .records()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            schema_rows,
+            vec![
+                csv::StringRecord::from(vec!["price", "DECIMAL(10, 2)", "NO"]),
+                csv::StringRecord::from(vec!["meta, \"raw\"", "STRUCT<a: INT, b: TEXT>", "YES"]),
+            ]
+        );
+
+        let indices_csv = rest.split_once("\n# Row Count:").unwrap().0;
+        let mut indices_reader = csv::Reader::from_reader(indices_csv.as_bytes());
+        let index_rows: Vec<csv::StringRecord> = indices_reader
+            .records()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            index_rows,
+            vec![csv::StringRecord::from(vec![
+                "idx, \"primary\"",
+                "BTREE",
+                "price;meta, \"raw\"",
+            ])]
+        );
     }
 }

@@ -17,7 +17,9 @@ use crate::secrets::SecretBinding;
 use crate::{Error, Result};
 
 mod retry;
-pub use retry::{FunctionErrorPolicy, FunctionRetryPolicy};
+pub use retry::{
+    FunctionErrorClassification, FunctionErrorPolicy, FunctionErrorRule, FunctionRetryPolicy,
+};
 
 /// Semantic Function type for a Blob v2 value.
 pub const FUNCTION_BLOB_V2_TYPE: &str = "blob_v2";
@@ -1242,6 +1244,25 @@ fn deserialize_registration_runtime<'de, D: Deserializer<'de>>(
     serde_json::from_value(document).map_err(de::Error::custom)
 }
 
+/// Optional settings for a Function registration.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct FunctionRegistrationOptions {
+    /// Stability declaration for the registered Function result.
+    pub result_stability: Option<FunctionResultStability>,
+    /// Version default for platform-managed error classification.
+    pub error_classification: Option<FunctionErrorClassification>,
+}
+
+/// Lock documents supplied with a checkout Function through a language binding.
+#[doc(hidden)]
+#[derive(Clone, Serialize)]
+pub struct FunctionCheckoutLock {
+    pub pyproject_toml: String,
+    pub uv_lock: String,
+}
+
 impl FunctionRegistrationRequest {
     /// Decode a registration request supplied by an SDK language binding.
     /// Nonempty environment build settings are rejected by this typed API.
@@ -1254,18 +1275,30 @@ impl FunctionRegistrationRequest {
     pub fn from_json_with_result_stability(
         json: &str,
     ) -> Result<(Self, Option<FunctionResultStability>)> {
+        let (request, options) = Self::from_json_with_options(json)?;
+        if options.error_classification.is_some() {
+            return Err(Error::InvalidInput {
+                message: "error_classification requires registration options".into(),
+            });
+        }
+        Ok((request, options.result_stability))
+    }
+
+    /// Decode a registration request and its optional version settings.
+    pub fn from_json_with_options(json: &str) -> Result<(Self, FunctionRegistrationOptions)> {
         #[derive(Deserialize)]
         struct AuthoredRequest {
             #[serde(flatten)]
             request: FunctionRegistrationRequest,
-            result_stability: Option<FunctionResultStability>,
+            #[serde(flatten)]
+            options: FunctionRegistrationOptions,
         }
 
-        let AuthoredRequest {
-            request,
-            result_stability,
-        } = from_json(json)?;
-        Ok((request, result_stability))
+        let AuthoredRequest { request, options } = from_json(json)?;
+        if let Some(classification) = &options.error_classification {
+            classification.validate_options(request.retry_policy.is_some())?;
+        }
+        Ok((request, options))
     }
 
     /// Encode the known client contract with bytewise-sorted JSON keys.
@@ -2544,6 +2577,32 @@ mod tests {
             typed.signature.fixed_initialization
         );
         assert!(read.signature().initialization.is_empty());
+    }
+
+    #[test]
+    fn registration_options_preserve_classification_and_reject_legacy_conflicts() {
+        let mut body: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/first_class_functions/v1/remote_function_registration_request.json"
+        ))
+        .unwrap();
+        body["error_classification"] = serde_json::json!({
+            "non_retryable": [{"exception_type": "builtins.ValueError"}]
+        });
+        body["result_stability"] = serde_json::json!("per_call");
+        let (request, options) =
+            FunctionRegistrationRequest::from_json_with_options(&body.to_string()).unwrap();
+        let rules = options.error_classification.unwrap();
+        assert_eq!(
+            rules.non_retryable,
+            [FunctionErrorRule::exception_type("builtins.ValueError")]
+        );
+        assert_eq!(
+            options.result_stability,
+            Some(FunctionResultStability::PerCall)
+        );
+        assert!(request.retry_policy.is_none());
+        body["retry_policy"] = serde_json::json!({"transient": true});
+        assert!(FunctionRegistrationRequest::from_json_with_options(&body.to_string()).is_err());
     }
 
     /// Initialization values are transport JSON, validated and re-encoded as

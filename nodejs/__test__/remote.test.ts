@@ -3,6 +3,8 @@
 
 import * as http from "http";
 import { RequestListener } from "http";
+import { spawn } from "node:child_process";
+import * as path from "node:path";
 import { tableFromArrays } from "apache-arrow";
 import packageJson = require("../package.json");
 import {
@@ -1656,6 +1658,7 @@ describe("remote connection", () => {
           includeQuarantined: true,
           functionVersion: "2",
           maxFailedFraction: 1,
+          errorClassification: {},
         });
         expect(job.id).toBe("refresh-1");
         expect(await job.wait()).toEqual({
@@ -1679,7 +1682,12 @@ describe("remote connection", () => {
           version: "3",
           recompute: "failed",
         });
-        await table.upgradeColumn("embedding", { version: "4" });
+        await table.upgradeColumn("embedding", {
+          version: "4",
+          errorClassification: {
+            retryable: [{ messageContains: "temporarily unavailable" }],
+          },
+        });
         await table.upgradeColumn("embedding", {
           version: "5",
           recompute: "none",
@@ -1734,7 +1742,8 @@ describe("remote connection", () => {
         JSON.parse(`{
         "column":"embedding", "retry_errors":true, "retry_job_id":"first",
         "retry_error_type":"ValueError", "include_quarantined":true,
-        "function_version":"2", "recompute":"failed", "max_failed_fraction":1
+        "function_version":"2", "recompute":"failed", "max_failed_fraction":1,
+        "error_classification":{"retryable":[],"non_retryable":[]}
       }`),
       ],
       ["/v1/jobs/wait", { ["job_id"]: "refresh-1", ["timeout_seconds"]: 20 }],
@@ -1751,7 +1760,21 @@ describe("remote connection", () => {
         probe,
         [
           "/v1/table/docs/backfill_column",
-          { column: "embedding", ["function_version"]: version, recompute },
+          {
+            column: "embedding",
+            ["function_version"]: version,
+            recompute,
+            ...(version === "4"
+              ? {
+                  ["error_classification"]: {
+                    retryable: [
+                      { ["message_contains"]: "temporarily unavailable" },
+                    ],
+                    ["non_retryable"]: [],
+                  },
+                }
+              : {}),
+          },
         ],
       ]),
       probe,
@@ -2103,7 +2126,7 @@ describe("remote connection", () => {
     ]);
   });
 
-  it("forwards structured Function refresh options and Node retry policy", async () => {
+  it("forwards structured Function refresh options and Node retry modes", async () => {
     const bodies: unknown[] = [];
     await withMockDatabase(
       (req, res) => {
@@ -2154,6 +2177,30 @@ describe("remote connection", () => {
           retryPolicy: { transient: true },
         });
         expect(job.id).toBe("j-structured");
+        const classification = {
+          nonRetryable: [{ exceptionType: "builtins.ValueError" }],
+        };
+        await table.refreshColumnAsync("embedding", {
+          errorClassification: classification,
+        });
+        await expect(
+          table.refreshColumnAsync("embedding", {
+            errorClassification: classification,
+            retryPolicy: { transient: true },
+          }),
+        ).rejects.toThrow(
+          "error_classification and retry_policy cannot be used together",
+        );
+        for (const invalid of [
+          [],
+          { retryable: [["builtins.RuntimeError", "temp"]] },
+        ]) {
+          await expect(
+            table.refreshColumnAsync("embedding", {
+              errorClassification: invalid as unknown as typeof classification,
+            }),
+          ).rejects.toThrow("invalid error_classification");
+        }
       },
     );
     expect(bodies).toEqual([
@@ -2183,6 +2230,13 @@ describe("remote connection", () => {
           ["error_codes"]: [],
           transient: true,
           ["honor_retry_after"]: true,
+        },
+      },
+      {
+        column: "embedding",
+        ["error_classification"]: {
+          retryable: [],
+          ["non_retryable"]: [{ ["exception_type"]: "builtins.ValueError" }],
         },
       },
     ]);
@@ -3316,6 +3370,83 @@ describe("remote connection", () => {
         },
       );
     });
+
+    it("does not keep the Node.js event loop alive", async () => {
+      const script = `
+import { connect, connectCatalog, NativeJsHeaderProvider } from "./dist/index.js";
+
+const db = await connect(
+  "db://test-db",
+  { apiKey: "k", hostOverride: "http://127.0.0.1:1" },
+  () => ({ "x-test": "1" }),
+);
+db.close();
+
+const catalog = await connectCatalog("http://127.0.0.1:1", {
+  apiKey: "k",
+  headerProvider: () => ({ "x-test": "2" }),
+});
+void catalog;
+
+const provider = new NativeJsHeaderProvider(async () => ({ "x-test": "3" }));
+void provider;
+`;
+
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          ["--input-type=module", "-e", script],
+          {
+            cwd: path.resolve(__dirname, ".."),
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk) => {
+          stdout += chunk.toString();
+        });
+        child.stderr.on("data", (chunk) => {
+          stderr += chunk.toString();
+        });
+
+        const timeout = setTimeout(() => {
+          child.kill();
+          reject(
+            new Error(
+              `child process did not exit in time\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+            ),
+          );
+        }, 20_000);
+
+        child.on("error", (err) => {
+          clearTimeout(timeout);
+          reject(err);
+        });
+
+        child.on("exit", (code, signal) => {
+          clearTimeout(timeout);
+          if (signal !== null) {
+            reject(
+              new Error(
+                `child process exited with signal ${signal}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+              ),
+            );
+            return;
+          }
+          if (code !== 0) {
+            reject(
+              new Error(
+                `child process exited with code ${code}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+              ),
+            );
+            return;
+          }
+          resolve();
+        });
+      });
+    }, 30_000);
   });
 
   describe("renameTable", () => {

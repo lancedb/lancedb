@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-import { isDate } from "node:util/types";
+import { isDate, isMap } from "node:util/types";
 import {
   CleanupOptions,
   CleanupPlan,
@@ -28,6 +28,7 @@ import {
   RecordBatch,
   Schema,
   type SchemaLike,
+  type Vector,
   dataTypeToJson,
   fromDataToBuffer,
   fromTableToBuffer,
@@ -45,7 +46,11 @@ import {
   runWithSignal,
   toNativeBlobDescriptor,
 } from "./blob";
-import { getRegistry } from "./embedding/registry";
+import { TableEmbeddingFunctionCache } from "./embedding/cache";
+import {
+  type EmbeddingMetadataEntry,
+  parseEmbeddingMetadata,
+} from "./embedding/registry";
 import {
   bindErrorTranslator,
   installLanceErrorTranslation,
@@ -60,10 +65,10 @@ import {
   decodeRefreshColumnJobResult,
   readFailedRows,
 } from "./function_recovery";
-import { IndexOptions } from "./indices";
+import { IndexBuildProgressEvent, IndexOptions } from "./indices";
 import { Job } from "./job";
 import { validateNonNegativeInteger } from "./materialized_view";
-import { MergeInsertBuilder } from "./merge";
+import { MergeInsertBuilder, createMergeInsertBuilder } from "./merge";
 import {
   AddColumnsResult,
   AddColumnsSql,
@@ -77,6 +82,7 @@ import {
   FunctionProvenance,
   FunctionProvenanceOptions,
   FunctionQuarantineOptions,
+  IndexBuildProgressInfo,
   IndexConfig,
   IndexStatistics,
   JobFailureInfo,
@@ -233,7 +239,7 @@ import {
 } from "./query";
 import { sanitizeSchema, sanitizeType } from "./sanitize";
 import { QueryParameters, toParameterBuffer } from "./sql";
-import { IntoSql, toSQL } from "./util";
+import { IntoSql, containsExtendedDate, toSQL } from "./util";
 export type { BasePath } from "./native";
 export { IndexConfig } from "./native";
 export {
@@ -664,9 +670,10 @@ export abstract class Table {
   /**
    * Update existing records in the table.
    *
-   * Direct column values also accept signed 64-bit `bigint` and
-   * `Float32Array` with finite elements. For example, pass the result of
-   * `toArray()` on an Arrow Float32 vector.
+   * Direct column values also accept signed 64-bit `bigint`, `Float32Array`
+   * with finite elements, and the Arrow vectors that queries return for vector
+   * and list columns. A vector of dates, times, timestamps, decimals, structs or
+   * maps is rejected.
    *
    * @param opts.values The values to update. The keys are the column names and the values
    * are the values to set.
@@ -680,8 +687,8 @@ export abstract class Table {
   abstract update(
     opts: {
       values:
-        | Map<string, IntoSql | bigint | Float32Array>
-        | Record<string, IntoSql | bigint | Float32Array>;
+        | Map<string, IntoSql | bigint | Float32Array | Vector>
+        | Record<string, IntoSql | bigint | Float32Array | Vector>;
     } & Partial<UpdateOptions>,
   ): Promise<UpdateResult>;
   /**
@@ -991,11 +998,21 @@ export abstract class Table {
 
   /**
    * Create a query that returns a subset of the rows in the table.
+   *
+   * By default, result order is unspecified. Set `preserveOrder: true` to
+   * return found rows in input order, including repeated offsets. Missing
+   * offsets are omitted. Ordered takes buffer the distinct matching rows
+   * before returning results.
+   *
    * @param offsets The offsets of the rows to return.
+   * @param options Set `preserveOrder` to return rows in input order.
    * @returns A builder that can be used to parameterize the query.
    * @throws If an offset is not a non-negative safe integer.
    */
-  abstract takeOffsets(offsets: number[]): TakeQuery;
+  abstract takeOffsets(
+    offsets: number[],
+    options?: { preserveOrder?: boolean },
+  ): TakeQuery;
 
   /**
    * Create a query that returns a subset of the rows in the table.
@@ -1100,6 +1117,12 @@ export abstract class Table {
    * See {@link Table.fetchBlobs} for row-ID validity across versions.
    * One missing or deleted row ID rejects the entire batch, including on remote
    * tables; no partial handles are returned.
+   *
+   * For Enterprise snapshot verification, upgrade every serving node and
+   * ensure gateways forward the version and snapshot identity headers.
+   * During a rolling upgrade, missing or inconsistent echoes can cause an
+   * open or a later read to fail instead of returning data from another snapshot.
+   * Batch row IDs to amortize descriptor lookups on older servers.
    */
   abstract fetchBlobFiles(
     column: string,
@@ -1302,6 +1325,9 @@ export abstract class Table {
    * `planningWorkers` and `maxExecutorProcessesPerWorker` size registered
    * Function refreshes. `retryPolicy` overrides user-code retries only when
    * repeating partial work is safe; set `maxAttempts: 1` to disable retries.
+   * `errorClassification` replaces the version's retry eligibility rules for
+   * this refresh. Use it with platform-managed retries. It is mutually
+   * exclusive with `retryPolicy`.
    * `maxConcurrency` overrides the registered default for this logical
    * execution only and is a positive integer; it is not an account-wide
    * quota. `totalCpuMillis`, `totalMemoryBytes`, and `totalGpuCount` override
@@ -1335,6 +1361,22 @@ export abstract class Table {
     column: string,
     options?: RefreshColumnOptions,
   ): Promise<Job>;
+
+  /**
+   * Resume a failed Function refresh on this table's current branch.
+   * Requires a LanceDB Enterprise server that supports job recovery.
+   * The server can reject the request if replay would be unsafe.
+   *
+   * @returns The successor job. Call its `wait()` method for the refresh result.
+   * @example
+   * ```ts
+   * const job = await table.resumeRefresh(failedJobId);
+   * const result = await job.wait();
+   * ```
+   */
+  async resumeRefresh(_jobId: string): Promise<Job<RefreshColumnJobResult>> {
+    throw new Error("resuming a Function refresh requires LanceDB Enterprise");
+  }
 
   /**
    * List the per-row errors recorded by Function refreshes on this table.
@@ -2054,8 +2096,41 @@ export abstract class Table {
   >;
 }
 
+// The callback runs from a napi threadsafe function, where an uncaught
+// exception would crash the process, so errors are reported and dropped.
+function wrapIndexProgress(
+  progress: IndexOptions["progress"],
+  method: "createIndex" | "createIndexAsync",
+): ((event: IndexBuildProgressInfo) => void) | undefined {
+  if (progress === undefined || progress === null) {
+    return undefined;
+  }
+  if (typeof progress !== "function") {
+    throw new TypeError("progress must be a function");
+  }
+  const reportError = (error: unknown) => {
+    try {
+      console.warn(`Table.${method} progress callback threw:`, error);
+    } catch {
+      // A failing logger must not stop the build or crash the process.
+    }
+  };
+  return (event) => {
+    try {
+      // The native event names its stage event with a plain string.
+      const result: unknown = progress(event as IndexBuildProgressEvent);
+      if (result !== undefined) {
+        void Promise.resolve(result).catch(reportError);
+      }
+    } catch (e) {
+      reportError(e);
+    }
+  };
+}
+
 export class LocalTable extends Table {
   private readonly inner: _NativeTable;
+  private readonly embeddingCache = new TableEmbeddingFunctionCache();
 
   constructor(inner: _NativeTable) {
     super();
@@ -2069,6 +2144,7 @@ export class LocalTable extends Table {
   }
 
   close(): void {
+    this.embeddingCache.clear();
     this.inner.close();
   }
 
@@ -2093,7 +2169,12 @@ export class LocalTable extends Table {
       throw new Error("retries must be an integer between 0 and 255");
     }
     const mode = options?.mode ?? "append";
-    const buffer = await addDataToBuffer(data, mode, () => this.inner.schema());
+    const buffer = await addDataToBuffer(
+      data,
+      mode,
+      () => this.inner.schema(),
+      this.embeddingCache,
+    );
     // Wrap the user callback so a thrown error doesn't surface as an
     // unhandled exception (the callback fires from a napi threadsafe
     // function — exceptions there crash the process).
@@ -2125,11 +2206,17 @@ export class LocalTable extends Table {
   async beginWrite(
     mode: AddDataOptions["mode"] = "append",
   ): Promise<StagedWrite> {
-    return new StagedWrite(await this.inner.beginWrite(mode));
+    return new StagedWrite(
+      await this.inner.beginWrite(mode),
+      this.embeddingCache,
+    );
   }
 
   async openWrite(writeId: string): Promise<StagedWrite> {
-    return new StagedWrite(await this.inner.openWrite(writeId));
+    return new StagedWrite(
+      await this.inner.openWrite(writeId),
+      this.embeddingCache,
+    );
   }
 
   async update(
@@ -2137,24 +2224,24 @@ export class LocalTable extends Table {
       | (Map<string, string> | Record<string, string>)
       | ({
           values:
-            | Map<string, IntoSql | bigint | Float32Array>
-            | Record<string, IntoSql | bigint | Float32Array>;
+            | Map<string, IntoSql | bigint | Float32Array | Vector>
+            | Record<string, IntoSql | bigint | Float32Array | Vector>;
         } & Partial<UpdateOptions>)
       | ({
           valuesSql: Map<string, string> | Record<string, string>;
         } & Partial<UpdateOptions>),
     options?: Partial<UpdateOptions>,
   ): Promise<UpdateResult> {
-    const isMap = (obj: unknown): obj is Map<string, string> => {
-      return obj instanceof Map;
+    const isMapObject = (obj: unknown): obj is Map<string, string> => {
+      return isMap(obj);
     };
     const isValues =
-      !isMap(optsOrUpdates) &&
+      !isMapObject(optsOrUpdates) &&
       "values" in optsOrUpdates &&
       optsOrUpdates.values != null &&
       typeof optsOrUpdates.values !== "string";
     const isValuesSql =
-      !isMap(optsOrUpdates) &&
+      !isMapObject(optsOrUpdates) &&
       "valuesSql" in optsOrUpdates &&
       optsOrUpdates.valuesSql != null &&
       typeof optsOrUpdates.valuesSql !== "string";
@@ -2163,7 +2250,7 @@ export class LocalTable extends Table {
       throw new Error("Only one of 'values' or 'valuesSql' can be provided");
     }
     if (
-      !isMap(optsOrUpdates) &&
+      !isMapObject(optsOrUpdates) &&
       !isValues &&
       !isValuesSql &&
       (("values" in optsOrUpdates && optsOrUpdates.values == null) ||
@@ -2175,30 +2262,33 @@ export class LocalTable extends Table {
     let predicate;
     let columns: [string, string][];
     switch (true) {
-      case isMap(optsOrUpdates):
+      case isMapObject(optsOrUpdates):
         columns = Array.from(optsOrUpdates.entries());
         predicate = options?.where;
         break;
-      case isValues && isMap(optsOrUpdates.values):
-        columns = Array.from(optsOrUpdates.values.entries()).map(([k, v]) => [
-          k,
-          toSQL(v),
-        ]);
+      case isValues: {
+        const entries = isMapObject(optsOrUpdates.values)
+          ? Array.from(optsOrUpdates.values.entries())
+          : Object.entries(optsOrUpdates.values);
+        const schema = entries.some(([, value]) => containsExtendedDate(value))
+          ? await this.schema()
+          : undefined;
+        columns = entries.map(([name, value]) => {
+          const type =
+            schema !== undefined && containsExtendedDate(value)
+              ? schema.fields.find((field) => field.name === name)?.type
+              : undefined;
+          return [name, toSQL(value, type)];
+        });
         predicate = optsOrUpdates.where;
         break;
-      case isValues && !isMap(optsOrUpdates.values):
-        columns = Object.entries(optsOrUpdates.values).map(([k, v]) => [
-          k,
-          toSQL(v),
-        ]);
-        predicate = optsOrUpdates.where;
-        break;
+      }
 
-      case isValuesSql && isMap(optsOrUpdates.valuesSql):
+      case isValuesSql && isMapObject(optsOrUpdates.valuesSql):
         columns = Array.from(optsOrUpdates.valuesSql.entries());
         predicate = optsOrUpdates.where;
         break;
-      case isValuesSql && !isMap(optsOrUpdates.valuesSql):
+      case isValuesSql && !isMapObject(optsOrUpdates.valuesSql):
         columns = Object.entries(optsOrUpdates.valuesSql).map(([k, v]) => [
           k,
           v,
@@ -2238,6 +2328,7 @@ export class LocalTable extends Table {
       options?.name,
       options?.train,
       options?.existOk,
+      wrapIndexProgress(options?.progress, "createIndex"),
     );
   }
 
@@ -2262,6 +2353,7 @@ export class LocalTable extends Table {
         options?.name,
         options?.train,
         options?.existOk,
+        wrapIndexProgress(options?.progress, "createIndexAsync"),
       ),
     );
   }
@@ -2315,12 +2407,15 @@ export class LocalTable extends Table {
     await this.inner.waitForIndex(indexNames, timeoutSeconds);
   }
 
-  takeOffsets(offsets: number[]): TakeQuery {
+  takeOffsets(
+    offsets: number[],
+    options?: { preserveOrder?: boolean },
+  ): TakeQuery {
     validateOffsets(offsets);
-    return new TakeQuery(this.inner.takeOffsets(offsets), {
-      table: this.inner,
-      withRowId: false,
-    });
+    return new TakeQuery(
+      this.inner.takeOffsets(offsets, options?.preserveOrder),
+      { table: this.inner, withRowId: false },
+    );
   }
 
   takeRowIds(rowIds: readonly (bigint | number)[]): TakeQuery {
@@ -2452,19 +2547,28 @@ export class LocalTable extends Table {
       metadata: string,
       emptyError: string,
       checkDeadline?: () => void,
+      targetColumn?: string,
     ) => {
-      const functions = await getRegistry().parseFunctions(
-        new Map([["embedding_functions", metadata]]),
-      );
-      checkDeadline?.();
-      // TODO: Support multiple embedding functions
-      const embeddingFunc = functions.values().next().value;
-      if (!embeddingFunc) {
+      const entries = parseEmbeddingMetadata(metadata);
+      this.embeddingCache.retain(entries.map((entry) => entry.vectorColumn));
+      const entry = selectEmbeddingEntry(entries, targetColumn);
+      if (!entry) {
         throw new Error(emptyError);
       }
+      const resolved = await this.embeddingCache.resolveDeferred(
+        entry,
+        emptyError,
+      );
+      try {
+        checkDeadline?.();
+        resolved.commit();
+      } catch (error) {
+        resolved.discard();
+        throw error;
+      }
       return {
-        column: embeddingFunc.vectorColumn,
-        vector: await embeddingFunc.function.computeQueryEmbeddings(query),
+        column: entry.vectorColumn,
+        vector: await resolved.function.computeQueryEmbeddings(query),
       };
     };
 
@@ -2484,11 +2588,12 @@ export class LocalTable extends Table {
 
     return createEmbeddingQuery(
       this.inner,
-      (metadata, checkDeadline) =>
+      (metadata, checkDeadline, targetColumn) =>
         resolveEmbedding(
           metadata,
           "No embedding functions are defined in the table",
           checkDeadline,
+          targetColumn,
         ),
       queryType === "hybrid" ? { query, columns } : undefined,
     );
@@ -2579,6 +2684,15 @@ export class LocalTable extends Table {
     options?: RefreshColumnOptions,
   ): Promise<Job> {
     return new Job(await this.inner.refreshColumnAsync(column, options));
+  }
+
+  override async resumeRefresh(
+    jobId: string,
+  ): Promise<Job<RefreshColumnJobResult>> {
+    return new Job(
+      await this.inner.resumeRefresh(jobId),
+      decodeRefreshColumnJobResult,
+    );
   }
 
   async functionErrors(
@@ -2966,10 +3080,11 @@ export class LocalTable extends Table {
 
   mergeInsert(on: string | string[]): MergeInsertBuilder {
     on = Array.isArray(on) ? on : [on];
-    return new MergeInsertBuilder(
+    return createMergeInsertBuilder(
       this.inner.mergeInsert(on),
       undefined,
       this.inner.schema(),
+      this.embeddingCache,
     );
   }
 
@@ -3154,16 +3269,89 @@ function isSchemaLike(value: unknown): value is SchemaLike {
   );
 }
 
+function unquoteColumnIdentifier(column: string): string | undefined {
+  if (column.length < 2 || !column.startsWith("`") || !column.endsWith("`")) {
+    return undefined;
+  }
+  const inner = column.slice(1, -1);
+  let result = "";
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (ch === "`") {
+      if (inner[i + 1] !== "`") {
+        return undefined;
+      }
+      result += "`";
+      i += 1;
+    } else {
+      result += ch;
+    }
+  }
+  return result;
+}
+
+function selectEmbeddingEntry(
+  entries: EmbeddingMetadataEntry[],
+  targetColumn?: string,
+): EmbeddingMetadataEntry | undefined {
+  if (targetColumn !== undefined) {
+    // Match Lance field-path parsing: decode a single-segment backtick-quoted
+    // identifier first, without falling back to the raw literal string.
+    const unquoted = unquoteColumnIdentifier(targetColumn);
+    if (unquoted !== undefined) {
+      const quoted = entries.find((entry) => entry.vectorColumn === unquoted);
+      if (quoted !== undefined) {
+        return quoted;
+      }
+    } else if (!/[.`]/.test(targetColumn)) {
+      const literal = entries.find(
+        (entry) => entry.vectorColumn === targetColumn,
+      );
+      if (literal !== undefined) {
+        return literal;
+      }
+    }
+  }
+  return entries[0];
+}
+
+function retainEmbeddingColumns(
+  embeddingCache: TableEmbeddingFunctionCache | undefined,
+  schema: Schema,
+): void {
+  if (embeddingCache === undefined) {
+    return;
+  }
+  const raw = schema.metadata.get("embedding_functions");
+  embeddingCache.retain(
+    raw === undefined
+      ? []
+      : parseEmbeddingMetadata(raw).map((entry) => entry.vectorColumn),
+  );
+}
+
 async function addDataToBuffer(
   data: Data,
   mode: AddDataOptions["mode"],
   inputSchemaBytes: () => Promise<Buffer>,
+  embeddingCache?: TableEmbeddingFunctionCache,
 ): Promise<Buffer> {
   if (mode === "overwrite" && isArrowTable(data)) {
-    return fromDataToBuffer(data, undefined, sanitizeSchema(data.schema));
+    const schema = sanitizeSchema(data.schema);
+    retainEmbeddingColumns(embeddingCache, schema);
+    return fromDataToBuffer(
+      data,
+      undefined,
+      schema,
+      embeddingCache !== undefined ? { embeddingCache } : undefined,
+    );
   }
   const schema = tableFromIPC(await inputSchemaBytes()).schema;
-  return fromDataToBuffer(data, undefined, schema, { schemaTrusted: true });
+  retainEmbeddingColumns(embeddingCache, schema);
+  return fromDataToBuffer(data, undefined, schema, {
+    schemaTrusted: true,
+    embeddingCache,
+  });
 }
 
 /**
@@ -3173,10 +3361,15 @@ async function addDataToBuffer(
  */
 export class StagedWrite {
   readonly #inner: NativeStagedWrite;
+  readonly #embeddingCache?: TableEmbeddingFunctionCache;
 
   /** @hidden */
-  constructor(inner: NativeStagedWrite) {
+  constructor(
+    inner: NativeStagedWrite,
+    embeddingCache?: TableEmbeddingFunctionCache,
+  ) {
     this.#inner = bindErrorTranslator(inner);
+    this.#embeddingCache = embeddingCache;
   }
 
   /** The opaque identifier to pass to {@link Table.openWrite}. */
@@ -3196,8 +3389,11 @@ export class StagedWrite {
    * nested field metadata are supported.
    */
   async add(data: Data, options?: { idempotencyKey?: string }): Promise<void> {
-    const buffer = await addDataToBuffer(data, this.#inner.mode, () =>
-      this.#inner.inputSchema(),
+    const buffer = await addDataToBuffer(
+      data,
+      this.#inner.mode,
+      () => this.#inner.inputSchema(),
+      this.#embeddingCache,
     );
     await this.#inner.add(buffer, options?.idempotencyKey);
   }
@@ -3262,6 +3458,21 @@ export class TableDelta {
   /** Stream inserted and updated rows in `(beginVersion, endVersion]`. */
   upsertedRows(): TableDeltaReader {
     return tableDeltaReader(() => this.#inner.upsertedRows());
+  }
+
+  /**
+   * Stream checkpoint values of rows present at begin and absent at end.
+   * Values and column names come from the begin snapshot, not the last
+   * version before deletion. Omit columns for all user columns, or use
+   * an empty list for IDs alone. The reader appends `_rowid`.
+   */
+  deletedRows(options?: { columns?: readonly string[] }): TableDeltaReader {
+    const requested = options?.columns;
+    if (requested !== undefined && !Array.isArray(requested)) {
+      throw new TypeError("columns must be an array of column names");
+    }
+    const columns = requested === undefined ? undefined : [...requested];
+    return tableDeltaReader(() => this.#inner.deletedRows(columns));
   }
 
   /** Stream deleted row IDs. Each batch has one `_rowid: uint64` column. */

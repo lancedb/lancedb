@@ -230,6 +230,16 @@ impl LanceNamespaceDatabase {
             params.enable_stable_row_ids = enable_stable_row_ids;
         }
 
+        super::listing::apply_auto_cleanup(
+            params,
+            overrides
+                .auto_cleanup_interval
+                .or(self.new_table_config.auto_cleanup_interval),
+            overrides
+                .auto_cleanup_older_than_secs
+                .or(self.new_table_config.auto_cleanup_older_than_secs),
+        )?;
+
         ensure_blob_storage_version(data_schema.as_ref(), params);
 
         Ok(())
@@ -352,7 +362,21 @@ impl Database for LanceNamespaceDatabase {
     }
 
     async fn table_names(&self, request: TableNamesRequest) -> Result<Vec<String>> {
+        self.table_names_with_prefix(request, None).await
+    }
+
+    async fn table_names_with_prefix(
+        &self,
+        request: TableNamesRequest,
+        prefix: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let prefix = prefix.filter(|p| !p.is_empty());
         if request.limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        if let Some(prefix) = prefix
+            && crate::database::prefix_past_start_after(prefix, request.start_after.as_deref())
+        {
             return Ok(Vec::new());
         }
 
@@ -370,7 +394,13 @@ impl Database for LanceNamespaceDatabase {
                     ..Default::default()
                 })
                 .await?;
-            names.extend(response.tables);
+            names.extend(response.tables.into_iter().filter(|name| {
+                prefix.is_none_or(|p| name.starts_with(p))
+                    && request
+                        .start_after
+                        .as_deref()
+                        .is_none_or(|start_after| name.as_str() > start_after)
+            }));
             let Some(token) = response.page_token.filter(|token| !token.is_empty()) else {
                 break;
             };
@@ -383,9 +413,6 @@ impl Database for LanceNamespaceDatabase {
         }
 
         names.sort();
-        if let Some(ref start_after) = request.start_after {
-            names.retain(|name| name > start_after);
-        }
         if let Some(limit) = request.limit {
             names.truncate(limit as usize);
         }
@@ -903,6 +930,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_table_names_with_prefix_filters_and_short_circuits() {
+        for namespace_path in [vec![], vec!["child".into()]] {
+            let (db, namespace) = namespace_with_pages(vec![
+                listing_page(&["zeta", "prod_users", "alpha"], Some("opaque-1")),
+                listing_page(&["prod_events", "prod", "prod_metrics"], None),
+            ]);
+            let names = db
+                .table_names_with_prefix(
+                    TableNamesRequest {
+                        namespace_path: namespace_path.clone(),
+                        start_after: Some("prod".into()),
+                        limit: Some(2),
+                    },
+                    Some("prod_"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(names, vec!["prod_events", "prod_metrics"]);
+            assert_eq!(namespace.requests.lock().unwrap().len(), 2);
+        }
+
+        // start_after past prefix range skips namespace RPCs entirely.
+        let (db, namespace) = namespace_with_pages(vec![]);
+        let names = db
+            .table_names_with_prefix(
+                TableNamesRequest {
+                    namespace_path: vec!["child".into()],
+                    start_after: Some("staging_1".into()),
+                    limit: Some(10),
+                },
+                Some("prod_"),
+            )
+            .await
+            .unwrap();
+        assert!(names.is_empty());
+        assert!(namespace.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     #[allow(deprecated)]
     async fn test_table_names_stops_on_empty_namespace_token() {
         let (db, namespace) = namespace_with_pages(vec![listing_page(&["a"], Some(""))]);
@@ -947,7 +1013,10 @@ mod tests {
     /// is covered by the listing tests).
     #[tokio::test]
     async fn request_level_creation_keys_are_taken_as_overrides() {
-        use crate::database::listing::OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS;
+        use crate::database::listing::{
+            OPT_AUTO_CLEANUP_INTERVAL, OPT_AUTO_CLEANUP_OLDER_THAN_SECS,
+            OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS,
+        };
 
         let tmp_dir = tempdir().unwrap();
         let mut properties = HashMap::new();
@@ -962,10 +1031,17 @@ mod tests {
 
         let store_params = ObjectStoreParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
-                HashMap::from([(
-                    OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS.to_string(),
-                    "true".to_string(),
-                )]),
+                HashMap::from([
+                    (
+                        OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS.to_string(),
+                        "true".to_string(),
+                    ),
+                    (OPT_AUTO_CLEANUP_INTERVAL.to_string(), "7".to_string()),
+                    (
+                        OPT_AUTO_CLEANUP_OLDER_THAN_SECS.to_string(),
+                        "3600".to_string(),
+                    ),
+                ]),
             ))),
             ..Default::default()
         };
@@ -981,15 +1057,18 @@ mod tests {
             .await
             .unwrap();
         let native = table.as_native().unwrap();
+        let manifest = &native.dataset.get().await.unwrap().manifest;
         assert!(
-            native
-                .dataset
-                .get()
-                .await
-                .unwrap()
-                .manifest
-                .uses_stable_row_ids(),
+            manifest.uses_stable_row_ids(),
             "the creation key must be honored as an override"
+        );
+        assert_eq!(
+            manifest.config.get("lance.auto_cleanup.interval"),
+            Some(&"7".to_string())
+        );
+        assert_eq!(
+            manifest.config.get("lance.auto_cleanup.older_than"),
+            Some(&"1h".to_string())
         );
 
         let table = db.open_table("t").execute().await.unwrap();
@@ -1011,7 +1090,10 @@ mod tests {
     /// store options while genuine options and the provider survive.
     #[tokio::test]
     async fn apply_new_table_config_sanitizes_request_store_options() {
-        use crate::database::listing::OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS;
+        use crate::database::listing::{
+            OPT_AUTO_CLEANUP_INTERVAL, OPT_AUTO_CLEANUP_OLDER_THAN_SECS,
+            OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS,
+        };
         use lance_io::object_store::StorageOptionsProvider;
 
         #[derive(Debug)]
@@ -1059,6 +1141,11 @@ mod tests {
                                 OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS.to_string(),
                                 "true".to_string(),
                             ),
+                            (OPT_AUTO_CLEANUP_INTERVAL.to_string(), "7".to_string()),
+                            (
+                                OPT_AUTO_CLEANUP_OLDER_THAN_SECS.to_string(),
+                                "3600".to_string(),
+                            ),
                         ]),
                         Arc::new(EmptyProvider),
                     ),
@@ -1073,6 +1160,8 @@ mod tests {
         let store_params = params.store_params.unwrap();
         let options = store_params.storage_options().cloned().unwrap();
         assert!(!options.contains_key(OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS));
+        assert!(!options.contains_key(OPT_AUTO_CLEANUP_INTERVAL));
+        assert!(!options.contains_key(OPT_AUTO_CLEANUP_OLDER_THAN_SECS));
         assert_eq!(options.get("region").map(String::as_str), Some("us-west-2"));
         assert!(
             store_params

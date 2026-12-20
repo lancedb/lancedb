@@ -1,4 +1,5 @@
-LanceDB is a database designed for retrieval, including vector, full-text, and hybrid search.
+LanceDB is the multimodal lakehouse for AI. Teams use it to store data, generate features,
+search (vector, full-text, and hybrid), curate, and stream data to training.
 It is a wrapper around Lance. There are two editions: LanceDB Embedded (in-process, like
 SQLite) and LanceDB Enterprise (a server cluster reached over HTTP).
 
@@ -88,7 +89,7 @@ Rust core changes:
 1. Add method on `Table` struct in `rust/lancedb/src/table.rs` (calls `BaseTable` trait).
 2. Add method to `BaseTable` trait in `rust/lancedb/src/table/base.rs`.
 3. Implement new trait method on `NativeTable` in `rust/lancedb/src/table/native.rs`.
-    * Test with unit test in `rust/lancedb/src/table.rs`.
+    * Test with unit test in `rust/lancedb/src/table/tests.rs`.
 4. Implement new trait method on `RemoteTable` in `rust/lancedb/src/remote/table.rs`.
     * Test with unit test in `rust/lancedb/src/remote/table.rs` against mocked endpoint.
 

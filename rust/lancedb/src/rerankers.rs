@@ -15,6 +15,8 @@ use lance::dataset::ROW_ID;
 
 use crate::error::{Error, Result};
 
+pub mod cohere;
+pub mod linear_combination;
 pub mod rrf;
 
 /// column name for reranker relevance score

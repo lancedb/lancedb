@@ -4,8 +4,6 @@
 import "reflect-metadata";
 import {
   DataType,
-  Field,
-  FixedSizeList,
   Float,
   Float32,
   type IntoVector,
@@ -173,50 +171,39 @@ export abstract class EmbeddingFunction<
   vectorField(
     optionsOrDatatype?: Partial<FieldOptions> | DataType,
   ): [DataType, Map<string, EmbeddingFunction>] {
-    let dtype: DataType | undefined;
+    let dtype: DataType;
     let vectorType: DataType;
     let dims: number | undefined = this.ndims();
 
     if (optionsOrDatatype === undefined) {
-      dtype = new Float32();
+      dtype = sanitizeType(this.embeddingDataType() ?? new Float32());
     } else if (isFieldOptions(optionsOrDatatype)) {
       // `func.vectorField({ datatype: new Float32(), dims: 10 })`
       // or `func.vectorField({ dims: 10 })`
       dims = dims ?? optionsOrDatatype.dims;
-      dtype =
-        optionsOrDatatype.datatype !== undefined
-          ? sanitizeType(optionsOrDatatype.datatype)
-          : undefined;
+      dtype = sanitizeType(
+        optionsOrDatatype.datatype ?? this.embeddingDataType() ?? new Float32(),
+      );
     } else {
       // `func.vectorField(new Float32())`
       dtype = sanitizeType(optionsOrDatatype);
     }
 
-    if (dtype !== undefined) {
-      // `func.vectorField(new FixedSizeList(dims, new Field("item", new Float32(), true)))`
-      // or `func.vectorField({datatype: new FixedSizeList(dims, new Field("item", new Float32(), true))})`
-      if (isFixedSizeList(dtype)) {
-        vectorType = dtype;
-        // `func.vectorField(new Float32())`
-        // or `func.vectorField({datatype: new Float32()})`
-      } else if (isFloat(dtype)) {
-        // No `ndims` impl and no `{dims: n}` provided;
-        if (dims === undefined) {
-          throw new Error("ndims is required for vector field");
-        }
-        vectorType = newVectorType(dims, dtype);
-      } else {
-        throw new Error(
-          "Expected FixedSizeList or Float as datatype for vector field",
-        );
-      }
-    } else {
+    // `func.vectorField(new FixedSizeList(dims, new Field("item", new Float32(), true)))`
+    // or `func.vectorField({datatype: new FixedSizeList(dims, new Field("item", new Float32(), true))})`
+    if (isFixedSizeList(dtype)) {
+      vectorType = dtype;
+      // `func.vectorField(new Float32())`
+      // or `func.vectorField({datatype: new Float32()})`
+    } else if (isFloat(dtype)) {
+      // No `ndims` impl and no `{dims: n}` provided;
       if (dims === undefined) {
         throw new Error("ndims is required for vector field");
       }
-      vectorType = new FixedSizeList(
-        dims,
-        new Field("item", new Float32(), true),
+      vectorType = newVectorType(dims, dtype);
+    } else {
+      throw new Error(
+        "Expected FixedSizeList or Float as datatype for vector field",
       );
     }
     const metadata = new Map<string, EmbeddingFunction>();
@@ -357,6 +344,122 @@ export async function embedNonNullTexts(
   return texts.map((text) =>
     text == null ? null : vectors[next++],
   ) as number[][];
+}
+
+/**
+ * Item returned in an embedding provider response list.
+ * @internal
+ */
+export interface OrderedEmbeddingItem {
+  embedding?: number[] | null;
+  index?: unknown;
+}
+
+/**
+ * Validate and reorder provider embedding items into input order.
+ * @internal
+ */
+export function extractOrderedEmbeddings(
+  providerName: string,
+  data: readonly (OrderedEmbeddingItem | null | undefined)[] | undefined,
+  expectedCount: number,
+): number[][] {
+  if (!Array.isArray(data)) {
+    throw new Error(`${providerName} returned invalid embedding response data`);
+  }
+  if (data.length !== expectedCount) {
+    throw new Error(
+      `${providerName} returned ${data.length} embeddings for ${expectedCount} inputs`,
+    );
+  }
+  if (expectedCount === 0) {
+    return [];
+  }
+
+  const unindexed: number[][] = [];
+  let indexedCount = 0;
+  for (const item of data) {
+    if (item == null || !Array.isArray(item.embedding)) {
+      throw new Error(`${providerName} returned a missing embedding`);
+    }
+    if (item.index !== undefined) {
+      indexedCount++;
+    }
+    unindexed.push(item.embedding);
+  }
+
+  if (indexedCount === 0) {
+    return unindexed;
+  }
+  if (indexedCount !== data.length) {
+    throw new Error(
+      `${providerName} returned a partially indexed embedding response`,
+    );
+  }
+
+  const ordered = new Array<number[] | undefined>(expectedCount);
+  for (let i = 0; i < data.length; i++) {
+    const index = data[i]?.index;
+    if (
+      typeof index !== "number" ||
+      !Number.isInteger(index) ||
+      index < 0 ||
+      index >= expectedCount
+    ) {
+      throw new Error(
+        `${providerName} returned an invalid embedding index: ${String(index)}`,
+      );
+    }
+    if (ordered[index] !== undefined) {
+      throw new Error(
+        `${providerName} returned a duplicate embedding index: ${index}`,
+      );
+    }
+    ordered[index] = unindexed[i];
+  }
+
+  const result: number[][] = [];
+  for (let i = 0; i < expectedCount; i++) {
+    const embedding = ordered[i];
+    if (embedding === undefined) {
+      throw new Error(
+        `${providerName} returned a missing embedding for index: ${i}`,
+      );
+    }
+    result.push(embedding);
+  }
+  return result;
+}
+
+/**
+ * Partition texts into batches bounded by item count and estimated token budget.
+ * @internal
+ */
+export function* batchTextsByTokenBudget(
+  texts: string[],
+  maxInputsPerRequest: number,
+  maxTokensPerRequest: number,
+  maxTokensPerInput: number,
+): Generator<string[]> {
+  let batch: string[] = [];
+  let tokens = 0;
+  for (const text of texts) {
+    const upperBound = Math.min(Buffer.byteLength(text), maxTokensPerInput);
+    if (
+      batch.length > 0 &&
+      (batch.length >= maxInputsPerRequest ||
+        tokens + upperBound > maxTokensPerRequest)
+    ) {
+      yield batch;
+      batch = [];
+      tokens = 0;
+    }
+    batch.push(text);
+    tokens += upperBound;
+  }
+  if (batch.length > 0) {
+    yield batch;
+  }
 }
 
 export interface FieldOptions<T extends DataType = DataType> {

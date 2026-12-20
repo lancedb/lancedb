@@ -3,8 +3,9 @@
 
 import math
 import os
+import threading
 from functools import cached_property
-from typing import List, Literal, Optional
+from typing import Any, List, Literal, Optional
 
 from pydantic import Field
 
@@ -97,9 +98,12 @@ class AssetFeedEmbeddings(TextEmbeddingFunction):
         texts = list(self.sanitize_input(texts))
         if any(text is not None and not isinstance(text, str) for text in texts):
             raise ValueError("AssetFeed embeddings support text strings only")
+        failed = threading.Event()
         request = self._request
         if max_retries > 0:
-            request = retry_with_exponential_backoff(request, max_retries=max_retries)
+            request = retry_with_exponential_backoff(
+                request, max_retries=max_retries, stop=failed
+            )
         embeddings = [None] * len(texts)
         valid = [index for index, text in enumerate(texts) if text]
         if not valid:
@@ -137,7 +141,7 @@ class AssetFeedEmbeddings(TextEmbeddingFunction):
         if self.max_concurrency > 1 and len(bounds) > 1:
             # Initialize the cached client once before starting worker threads.
             _ = self._client
-        for row, vector in zip(valid, self._run_slices(bounds, embed_slice)):
+        for row, vector in zip(valid, self._run_slices(bounds, embed_slice, failed)):
             embeddings[row] = vector
         return embeddings
 
@@ -149,6 +153,34 @@ class AssetFeedEmbeddings(TextEmbeddingFunction):
             extra_body={"dimensions": self.dim, "input_type": input_type},
         )
         return getattr(response, "data", None)
+
+    def model_copy(self, *, update=None, deep=False):
+        source = self
+        if deep or (update and not update.keys().isdisjoint({"api_key"})):
+            # Remove the live client before Pydantic copies its locks or reuses
+            # credentials from the original instance.
+            source = self.__copy__()
+            source.__dict__.pop("_client", None)
+        return super(AssetFeedEmbeddings, source).model_copy(update=update, deep=deep)
+
+    def __deepcopy__(self, memo=None):
+        # Deep-copy the configuration without copying the live HTTP pool.
+        if memo is None:
+            memo = {}
+        source = self.__copy__()
+        source.__dict__.pop("_client", None)
+        copied = super(AssetFeedEmbeddings, source).__deepcopy__(memo)
+        memo.pop(id(source), None)
+        memo[id(self)] = copied
+        return copied
+
+    def __getstate__(self) -> dict[str, Any]:
+        # The SDK client owns an HTTP connection pool and thread locks.
+        state = super().__getstate__()
+        state["__dict__"] = {
+            k: v for k, v in state["__dict__"].items() if k != "_client"
+        }
+        return state
 
     @cached_property
     def _client(self):

@@ -891,6 +891,12 @@ See [Table.fetchBlobs](Table.md#fetchblobs) for row-ID validity across versions.
 One missing or deleted row ID rejects the entire batch, including on remote
 tables; no partial handles are returned.
 
+For Enterprise snapshot verification, upgrade every serving node and
+ensure gateways forward the version and snapshot identity headers.
+During a rolling upgrade, missing or inconsistent echoes can cause an
+open or a later read to fail instead of returning data from another snapshot.
+Batch row IDs to amortize descriptor lookups on older servers.
+
 #### Parameters
 
 * **column**: `string`
@@ -1767,6 +1773,9 @@ LanceDB Enterprise it is the server's backfill job.
     `planningWorkers` and `maxExecutorProcessesPerWorker` size registered
     Function refreshes. `retryPolicy` overrides user-code retries only when
     repeating partial work is safe; set `maxAttempts: 1` to disable retries.
+    `errorClassification` replaces the version's retry eligibility rules for
+    this refresh. Use it with platform-managed retries. It is mutually
+    exclusive with `retryPolicy`.
     `maxConcurrency` overrides the registered default for this logical
     execution only and is a positive integer; it is not an account-wide
     quota. `totalCpuMillis`, `totalMemoryBytes`, and `totalGpuCount` override
@@ -1843,6 +1852,35 @@ out state and the read_consistency_interval, if any, will apply.
 #### Returns
 
 `Promise`&lt;`void`&gt;
+
+***
+
+### resumeRefresh()
+
+```ts
+resumeRefresh(_jobId): Promise<Job<RefreshColumnJobResult>>
+```
+
+Resume a failed Function refresh on this table's current branch.
+Requires a LanceDB Enterprise server that supports job recovery.
+The server can reject the request if replay would be unsafe.
+
+#### Parameters
+
+* **\_jobId**: `string`
+
+#### Returns
+
+`Promise`&lt;[`Job`](Job.md)&lt;[`RefreshColumnJobResult`](../interfaces/RefreshColumnJobResult.md)&gt;&gt;
+
+The successor job. Call its `wait()` method for the refresh result.
+
+#### Example
+
+```ts
+const job = await table.resumeRefresh(failedJobId);
+const result = await job.wait();
+```
 
 ***
 
@@ -2051,15 +2089,25 @@ for (const video of await table.takeBlobFiles("video", [5, 1, 5])) {
 ### takeOffsets()
 
 ```ts
-abstract takeOffsets(offsets): TakeQuery
+abstract takeOffsets(offsets, options?): TakeQuery
 ```
 
 Create a query that returns a subset of the rows in the table.
+
+By default, result order is unspecified. Set `preserveOrder: true` to
+return found rows in input order, including repeated offsets. Missing
+offsets are omitted. Ordered takes buffer the distinct matching rows
+before returning results.
 
 #### Parameters
 
 * **offsets**: `number`[]
     The offsets of the rows to return.
+
+* **options?**
+    Set `preserveOrder` to return rows in input order.
+
+* **options.preserveOrder?**: `boolean`
 
 #### Returns
 
@@ -2148,9 +2196,10 @@ abstract update(opts): Promise<UpdateResult>
 
 Update existing records in the table.
 
-Direct column values also accept signed 64-bit `bigint` and
-`Float32Array` with finite elements. For example, pass the result of
-`toArray()` on an Arrow Float32 vector.
+Direct column values also accept signed 64-bit `bigint`, `Float32Array`
+with finite elements, and the Arrow vectors that queries return for vector
+and list columns. A vector of dates, times, timestamps, decimals, structs or
+maps is rejected.
 
 ##### Parameters
 

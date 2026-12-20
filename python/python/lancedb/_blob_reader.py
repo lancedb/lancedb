@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-"""Seekable binary input for Functions that consume Blob V2 values lazily."""
+"""Seekable binary input for Functions that consume Blob V2 values lazily,
+and the ``Video`` parameter type."""
 
 import io
 import operator
+import pathlib
 import urllib.request
 from collections.abc import Callable
 from http import HTTPStatus
@@ -69,6 +71,22 @@ class BlobReader(io.RawIOBase):
                     raise OSError(
                         "blob range service did not return a partial response"
                     )
+                try:
+                    unit, span = (response.headers.get("Content-Range") or "").split()
+                    bounds, total = span.split("/")
+                    start, end = bounds.split("-")
+                    if unit.lower() != "bytes" or tuple(
+                        map(int, (start, end, total))
+                    ) != (
+                        offset,
+                        offset + length - 1,
+                        size,
+                    ):
+                        raise ValueError
+                except ValueError:
+                    raise OSError(
+                        "blob range service returned an invalid Content-Range"
+                    ) from None
                 data = response.read(length + 1)
                 if len(data) != length:
                     raise OSError(
@@ -79,10 +97,12 @@ class BlobReader(io.RawIOBase):
         return cls(read_range, size)
 
     def readable(self) -> bool:
-        return not self.closed
+        self._checkClosed()
+        return True
 
     def seekable(self) -> bool:
-        return not self.closed
+        self._checkClosed()
+        return True
 
     def size(self) -> int:
         """Return the blob size without reading its payload."""
@@ -147,3 +167,110 @@ class BlobReader(io.RawIOBase):
                 data = self.read(len(byte_view))
                 byte_view[: len(data)] = data
                 return len(data)
+
+
+class _FileReference:
+    """A stored file the Function worker passes by reference.
+
+    The worker passes an object that reads the file on demand. Its ``size``
+    attribute gives the file size in bytes without reading it. ``open()``
+    returns a new seekable, read-only binary file with its own position.
+    ``as_local_file()`` copies the whole file to the worker's temporary
+    storage and returns its ``pathlib.Path``, for tools that take only a
+    path. The object is valid only during the call that received it: when
+    the call returns, the files it opened are closed and its local copy is
+    removed.
+
+    A packaged Function's source refers to the worker's ``lance_blob.FileRef``
+    in place of this class. This class only declares the parameter type: it
+    does not open files on the client, so a local call needs an object with
+    the same interface.
+    """
+
+    #: The file size in bytes, known without reading the file.
+    size: int
+
+    def open(self) -> BlobReader:
+        """Open the file for binary reading; each call has its own position."""
+        raise NotImplementedError(
+            f"a {type(self).__name__} is provided by the Function worker"
+        )
+
+    def as_local_file(self) -> pathlib.Path:
+        """Copy the whole file to local temporary storage and return its path."""
+        raise NotImplementedError(
+            f"a {type(self).__name__} is provided by the Function worker"
+        )
+
+
+class Video(_FileReference):
+    """A stored video passed to a Function by reference.
+
+    Annotate a Function parameter ``Video`` (or ``Optional[Video]`` for a
+    nullable column) to declare the server's ``video`` parameter type. The
+    argument must be a whole stored ``VIDEO`` column; a null value arrives as
+    ``None``. The parameter is input-only: lists of videos and video results
+    are not supported.
+
+    The worker passes an object that reads the video on demand. Its ``size``
+    attribute gives the file size in bytes without reading it. ``open()``
+    returns a new seekable, read-only binary file with its own position,
+    which libraries such as PyAV accept. ``as_local_file()`` copies the whole
+    video to the worker's temporary storage and returns its
+    ``pathlib.Path``, for tools that take only a path. The object is valid
+    only during the call that received it: when the call returns, the files
+    it opened are closed and its local copy is removed.
+
+    A packaged Function's source refers to the worker's ``lance_blob.FileRef``
+    in place of this class. This class only declares the parameter type: it
+    does not open videos on the client, so a local call needs an object with
+    the same interface.
+
+    Examples
+    --------
+    ```python
+    from lancedb import Video, function
+
+    @function
+    def video_bytes(video: Video) -> int:
+        return video.size
+    ```
+    """
+
+
+class MCAP(_FileReference):
+    """A stored MCAP recording passed to a Function by reference.
+
+    Annotate a Function parameter ``MCAP`` (or ``Optional[MCAP]`` for a
+    nullable column) to declare the server's ``mcap`` parameter type. The
+    argument must be a stored ``MCAP`` column holding a whole recording; a
+    null value arrives as ``None``. The parameter is input-only: lists of
+    recordings and recording results are not supported. To read a time
+    window, pass its bounds as ordinary arguments.
+
+    The worker passes the same kind of object as for ``Video``: ``size``,
+    ``open()`` for a seekable binary file that reads on demand, and
+    ``as_local_file()`` for a local copy, all valid only during the call.
+    A packaged Function's source refers to the worker's ``lance_blob.FileRef``
+    in place of this class; the class does not open recordings on the client.
+
+    Examples
+    --------
+    ```python
+    from typing import Optional
+
+    from lancedb import MCAP, function
+
+    @function(pip=["mcap==1.7.0"])
+    def message_count(
+        recording: MCAP, start_ns: Optional[int], end_ns: Optional[int]
+    ) -> int:
+        from mcap.reader import make_reader
+
+        with recording.open() as file:
+            messages = make_reader(file).iter_messages(
+                start_time=start_ns, end_time=end_ns
+            )
+            return sum(1 for _ in messages)
+    ```
+    """

@@ -7,9 +7,29 @@ import {
   isArrowTable,
   tableFromIPC,
 } from "./arrow";
+import { type TableEmbeddingFunctionCache } from "./embedding/cache";
 import { parseEmbeddingMetadata } from "./embedding/registry";
 import { bindErrorTranslator } from "./errors";
 import { MergeResult, NativeMergeInsertBuilder } from "./native";
+
+const mergeInsertEmbeddingCaches = new WeakMap<
+  MergeInsertBuilder,
+  TableEmbeddingFunctionCache
+>();
+
+/** @ignore */
+export function createMergeInsertBuilder(
+  native: NativeMergeInsertBuilder,
+  schema: Schema | Promise<Schema> | undefined,
+  schemaBytes?: Promise<Buffer>,
+  embeddingCache?: TableEmbeddingFunctionCache,
+): MergeInsertBuilder {
+  const builder = new MergeInsertBuilder(native, schema, schemaBytes);
+  if (embeddingCache !== undefined) {
+    mergeInsertEmbeddingCaches.set(builder, embeddingCache);
+  }
+  return builder;
+}
 
 /** A builder used to create and run a merge insert operation */
 export class MergeInsertBuilder {
@@ -57,10 +77,11 @@ export class MergeInsertBuilder {
    * For example, "target.last_update < source.last_update"
    */
   whenMatchedUpdateAll(options?: { where: string }): MergeInsertBuilder {
-    return new MergeInsertBuilder(
+    return createMergeInsertBuilder(
       this.#native.whenMatchedUpdateAll(options?.where),
       this.#schema,
       this.#schemaBytes,
+      mergeInsertEmbeddingCaches.get(this),
     );
   }
   /**
@@ -68,10 +89,11 @@ export class MergeInsertBuilder {
    * be inserted into the target table.
    */
   whenNotMatchedInsertAll(): MergeInsertBuilder {
-    return new MergeInsertBuilder(
+    return createMergeInsertBuilder(
       this.#native.whenNotMatchedInsertAll(),
       this.#schema,
       this.#schemaBytes,
+      mergeInsertEmbeddingCaches.get(this),
     );
   }
   /**
@@ -84,10 +106,11 @@ export class MergeInsertBuilder {
   whenNotMatchedBySourceDelete(options?: {
     where: string;
   }): MergeInsertBuilder {
-    return new MergeInsertBuilder(
+    return createMergeInsertBuilder(
       this.#native.whenNotMatchedBySourceDelete(options?.where),
       this.#schema,
       this.#schemaBytes,
+      mergeInsertEmbeddingCaches.get(this),
     );
   }
 
@@ -120,10 +143,11 @@ export class MergeInsertBuilder {
    * @param useIndex - Whether to allow index use for the merge. Defaults to `true`.
    */
   useIndex(useIndex: boolean): MergeInsertBuilder {
-    return new MergeInsertBuilder(
+    return createMergeInsertBuilder(
       this.#native.useIndex(useIndex),
       this.#schema,
       this.#schemaBytes,
+      mergeInsertEmbeddingCaches.get(this),
     );
   }
   /**
@@ -137,10 +161,11 @@ export class MergeInsertBuilder {
    * RTE write spec. `false` forces the standard write path even when a spec is set.
    */
   useRTE(enable: boolean): MergeInsertBuilder {
-    return new MergeInsertBuilder(
+    return createMergeInsertBuilder(
       this.#native.useRTE(enable),
       this.#schema,
       this.#schemaBytes,
+      mergeInsertEmbeddingCaches.get(this),
     );
   }
   /**
@@ -156,10 +181,11 @@ export class MergeInsertBuilder {
    * @param validateSingleShard - Whether to check every row routes to one shard. Defaults to `true`.
    */
   validateSingleShard(validateSingleShard: boolean): MergeInsertBuilder {
-    return new MergeInsertBuilder(
+    return createMergeInsertBuilder(
       this.#native.validateSingleShard(validateSingleShard),
       this.#schema,
       this.#schemaBytes,
+      mergeInsertEmbeddingCaches.get(this),
     );
   }
   /**
@@ -202,11 +228,28 @@ export class MergeInsertBuilder {
       throw new Error("MergeInsertBuilder requires a schema");
     }
 
+    const embeddingCache = mergeInsertEmbeddingCaches.get(this);
+    if (embeddingCache !== undefined) {
+      const fullEmbeddings = schema.metadata.get("embedding_functions");
+      embeddingCache.retain(
+        fullEmbeddings === undefined
+          ? []
+          : parseEmbeddingMetadata(fullEmbeddings).map(
+              (entry) => entry.vectorColumn,
+            ),
+      );
+    }
+
     const buffer = await fromDataToBuffer(
       data,
       undefined,
       mergeSourceSchema(data, schema),
-      schemaTrusted ? { schemaTrusted: true } : undefined,
+      schemaTrusted || embeddingCache !== undefined
+        ? {
+            ...(schemaTrusted ? { schemaTrusted: true } : {}),
+            ...(embeddingCache !== undefined ? { embeddingCache } : {}),
+          }
+        : undefined,
     );
     return await this.#native.execute(
       buffer,

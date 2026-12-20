@@ -2,12 +2,12 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import os
 from collections import defaultdict
 from functools import cached_property
 from typing import List, Optional, Union
 
 import numpy as np
-import pyarrow as pa
 from pydantic import ConfigDict
 
 from ..util import attempt_import_or_raise
@@ -67,23 +67,17 @@ class ImageBindEmbeddings(EmbeddingFunction):
         return self._ndims
 
     def compute_query_embeddings(
-        self, query: Union[str], *args, **kwargs
-    ) -> List[np.ndarray]:
+        self, query: TEXT, *args, **kwargs
+    ) -> List[Optional[np.ndarray]]:
         """
-        Compute the embeddings for a given user query
+        Compute one embedding per query in input order.
 
         Parameters
         ----------
-        query : Union[str]
-            The query to embed. A query can be either text, image paths or audio paths.
+        query : TEXT
+            A single query or a batch of text, image paths, and audio paths.
         """
-        query = self.sanitize_input(query)
-        if query[0].lower().endswith(self._audio_extensions):
-            return [self.generate_audio_embeddings(query)]
-        elif query[0].lower().endswith(self._image_extensions):
-            return [self.generate_image_embeddings(query)]
-        else:
-            return [self.generate_text_embeddings(query)]
+        return self.compute_source_embeddings(query)
 
     def generate_image_embeddings(self, image: IMAGES) -> np.ndarray:
         torch = attempt_import_or_raise("torch")
@@ -133,6 +127,10 @@ class ImageBindEmbeddings(EmbeddingFunction):
         Null rows get a null embedding.
         """
         source = self.sanitize_input(source)
+        source = [
+            os.fsdecode(item) if isinstance(item, os.PathLike) else item
+            for item in source
+        ]
         indices_by_modality: dict[str, list[int]] = defaultdict(list)
         for i, value in enumerate(source):
             if value is None:
@@ -156,7 +154,19 @@ class ImageBindEmbeddings(EmbeddingFunction):
             else:
                 vectors = self.generate_text_embeddings(values)
             # The encoder squeezes a single row into one flat vector.
-            for i, vector in zip(indices, vectors.reshape(len(indices), -1)):
+            expected_shape = (len(indices), self.ndims())
+            if len(indices) == 1 and vectors.shape == (expected_shape[1],):
+                vectors = vectors.reshape(expected_shape)
+            if vectors.shape != expected_shape:
+                raise ValueError(
+                    f"ImageBind returned embedding shape {vectors.shape} for "
+                    f"{modality} inputs; expected {expected_shape}"
+                )
+            if not np.isfinite(vectors).all():
+                raise ValueError(
+                    f"ImageBind returned non-finite embeddings for {modality} inputs"
+                )
+            for i, vector in zip(indices, vectors):
                 embeddings[i] = vector
         return embeddings
 
@@ -166,13 +176,9 @@ class ImageBindEmbeddings(EmbeddingFunction):
         """
         Sanitize the input to the embedding function.
         """
-        if isinstance(input, (str, bytes)):
-            input = [input]
-        elif isinstance(input, pa.Array):
-            input = input.to_pylist()
-        elif isinstance(input, pa.ChunkedArray):
-            input = input.combine_chunks().to_pylist()
-        return input
+        if isinstance(input, (bytes, os.PathLike)):
+            return [input]
+        return super().sanitize_input(input)
 
     def get_embedding_model(self):
         """

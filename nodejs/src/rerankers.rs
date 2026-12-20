@@ -279,3 +279,63 @@ impl RRFReranker {
         record_batch_to_buffer(result).default_error()
     }
 }
+
+/// Wrapper around rust LinearCombinationReranker
+#[napi]
+pub struct LinearCombinationReranker {
+    inner: lancedb::rerankers::linear_combination::LinearCombinationReranker,
+}
+
+#[napi]
+impl LinearCombinationReranker {
+    #[napi]
+    pub async fn try_new(
+        weight: Option<f64>,
+        fill: Option<f64>,
+        return_score: Option<String>,
+    ) -> Result<Self> {
+        let weight = weight.unwrap_or(0.7);
+        let fill = fill.unwrap_or(1.0);
+        if !weight.is_finite() || !(0.0..=1.0).contains(&weight) {
+            return Err(Error::InvalidInput {
+                message: format!("weight must be between 0 and 1, got {weight}"),
+            })
+            .default_error();
+        }
+        let fill_f32 = fill as f32;
+        if !fill.is_finite() || !fill_f32.is_finite() {
+            return Err(Error::InvalidInput {
+                message: format!("fill must be finite, got {fill}"),
+            })
+            .default_error();
+        }
+        let return_score = match return_score {
+            Some(value) => value.parse().default_error()?,
+            None => lancedb::rerankers::linear_combination::ReturnScore::Relevance,
+        };
+        let inner = lancedb::rerankers::linear_combination::LinearCombinationReranker::try_new(
+            weight as f32,
+            fill_f32,
+            return_score,
+        )
+        .default_error()?;
+        Ok(Self { inner })
+    }
+
+    #[napi]
+    pub async fn rerank_hybrid(
+        &self,
+        query: String,
+        vec_results: Buffer,
+        fts_results: Buffer,
+    ) -> Result<Buffer> {
+        let vec_results = buffer_to_record_batch(vec_results).default_error()?;
+        let fts_results = buffer_to_record_batch(fts_results).default_error()?;
+        let result = self
+            .inner
+            .rerank_hybrid(&query, vec_results, fts_results)
+            .await
+            .default_error()?;
+        record_batch_to_buffer(result).default_error()
+    }
+}

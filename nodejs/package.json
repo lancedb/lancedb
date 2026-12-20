@@ -22,7 +22,8 @@
     ".": "./dist/index.js",
     "./embedding": "./dist/embedding/index.js",
     "./embedding/openai": "./dist/embedding/openai.js",
-    "./embedding/transformers": "./dist/embedding/transformers.js"
+    "./embedding/transformers": "./dist/embedding/transformers.js",
+    "./embedding/voyageai": "./dist/embedding/voyageai.js"
   },
   "types": "dist/index.d.ts",
   "files": [

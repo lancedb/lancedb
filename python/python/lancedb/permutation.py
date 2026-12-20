@@ -543,8 +543,14 @@ def _map_rows(data: Any, num_rows: int) -> list[dict[str, Any]]:
     if isinstance(data, pa.RecordBatch):
         return data.to_pylist()
     if isinstance(data, dict):
+        # A pandas Series uses labels for integer keys, even when the labels
+        # happen to be a permutation of the batch positions.
+        columns = {
+            name: getattr(values, "iloc", values) for name, values in data.items()
+        }
         return [
-            {name: values[i] for name, values in data.items()} for i in range(num_rows)
+            {name: values[i] for name, values in columns.items()}
+            for i in range(num_rows)
         ]
     return data
 
@@ -646,7 +652,10 @@ def _extract_plan_base_pin(
 
 
 def _table_to_pickle_state(
-    table: Table, *, permutation_table: Optional[Table] = None
+    table: Table,
+    *,
+    permutation_table: Optional[Table] = None,
+    preserve_memory_row_ids: bool = False,
 ) -> dict[str, Any]:
     from .remote.table import RemoteTable
 
@@ -663,18 +672,35 @@ def _table_to_pickle_state(
 
     if table._conn.uri.startswith("memory://") and permutation_table is not None:
         version, branch = _extract_plan_base_pin(permutation_table)
-        if version is not None:
-            # Export the checked handle so a concurrent RTE enable or write
-            # cannot race the check. Arrow cannot preserve its source row IDs.
+        if version is not None or preserve_memory_row_ids:
+            # Export from an independent handle, so a concurrent RTE enable
+            # or write cannot race the check.
             table = table._pin_current_snapshot()
             plan_base = table
-            if (table.version, table.current_branch()) != (version, branch):
+            if version is not None and (table.version, table.current_branch()) != (
+                version,
+                branch,
+            ):
                 plan_base = table.branches.checkout(branch or "main", version)
             if table.get_rte_spec() is not None or plan_base.get_rte_spec() is not None:
                 raise ValueError(
                     "Cannot serialize a permutation over an in-memory RTE table "
                     "for workers. Use a table in reopenable storage."
                 )
+
+            if preserve_memory_row_ids:
+                # Arrow materialization omits deleted rows and repacks fragments.
+                # Keep the IDs matched to their rows in this one snapshot scan.
+                data = plan_base.search().with_row_id(True).use_rte(False).to_arrow()
+                return {
+                    "kind": "memory",
+                    "state": {
+                        "kind": "memory",
+                        "name": table.name,
+                        "data": data.drop_columns(["_rowid"]),
+                    },
+                    "row_ids": data["_rowid"],
+                }
 
     state = table.__getstate__()
     if state.get("kind") == "memory":
@@ -713,7 +739,16 @@ def _table_from_pickle_state(state: dict[str, Any]) -> Table:
         return _lance_table_from_pickle_state(state["state"])
     if kind == "memory":
         if "state" in state:
-            return _lance_table_from_pickle_state(state["state"])
+            table = _lance_table_from_pickle_state(state["state"])
+            if "row_ids" in state:
+
+                async def restore_row_ids():
+                    await PermutationReader._restore_memory_row_ids(
+                        table, state["row_ids"].combine_chunks()
+                    )
+
+                LOOP.run(restore_row_ids())
+            return table
         # Backward compatibility for pickles written before tables carried
         # their own state.
         return connect("memory://").create_table(state["name"], state["data"])
@@ -997,7 +1032,9 @@ class Permutation:
             None
             if self.connection_factory is not None
             else _table_to_pickle_state(
-                self.base_table, permutation_table=self.permutation_table
+                self.base_table,
+                permutation_table=self.permutation_table,
+                preserve_memory_row_ids=True,
             )
         )
         base_is_memory = (
@@ -1479,7 +1516,8 @@ class Permutation:
         use the "python" or "arrow" format for nullable columns. "torch_row"
         preserves the previous NaN behavior for nullable scalar integer and
         floating columns, but rejects nulls in nested fixed-size-list and tensor
-        columns.
+        columns. If a null integer would promote the row to float64 and lose
+        precision in a scalar integer column, use "arrow" for exact values.
 
         ``lance.bfloat16`` values become ``torch.bfloat16`` tensors when the
         leaf field is ``fixed_size_binary[2]`` and carries the

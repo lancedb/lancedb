@@ -17,8 +17,10 @@ from lancedb.scannable import (
     _bounded_scanner_kwargs,
     _estimate_bytes_per_row,
     _sample_head,
+    _without_list_views,
     to_scannable,
 )
+from lancedb.table import _prepare_add_data
 
 
 def test_to_arrow_recordbatch_list():
@@ -180,6 +182,42 @@ def test_dataset_reader_respects_bounded_batch_size(tmp_path):
     assert sum(b.num_rows for b in scannable.reader()) == 40_000
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["arrow", "lance"])
+async def test_binary_vector_append_keeps_dataset_scan_bounded(tmp_path, kind):
+    dimension = 1024
+    row_count = 20_000
+    values = pa.array(np.zeros(row_count * dimension, dtype=np.uint8))
+    vector = pa.FixedSizeListArray.from_arrays(values, dimension)
+    table = pa.table({"vector": vector})
+    if kind == "arrow":
+        pq.write_table(table, tmp_path / "wide.parquet")
+        dataset = ds.dataset(tmp_path, format="parquet")
+    else:
+        lance = pytest.importorskip("lance")
+        dataset = lance.write_dataset(table, str(tmp_path / "wide.lance"))
+
+    expected = _bounded_scanner_kwargs(dataset.schema)["batch_size"]
+    prepared = await _prepare_add_data(dataset, table.schema, "append", "error", None)
+    assert prepared.rescannable
+    assert prepared.num_rows == row_count
+    batch_sizes = [batch.num_rows for batch in prepared.reader()]
+
+    assert sum(batch_sizes) == row_count
+    assert 0 < max(batch_sizes) <= expected < row_count
+    assert sum(batch.num_rows for batch in prepared.reader()) == row_count
+
+
+@pytest.mark.asyncio
+async def test_binary_vector_append_can_replay_arrow_table():
+    table = pa.table({"vector": pa.array([[1, 2], [3, 4]], pa.list_(pa.uint8(), 2))})
+    prepared = await _prepare_add_data(table, table.schema, "append", "error", None)
+    assert prepared.rescannable
+    assert prepared.num_rows == 2
+    assert prepared.reader().read_all().equals(table)
+    assert prepared.reader().read_all().equals(table)
+
+
 def test_dataset_reader_samples_variable_length_list_width(tmp_path):
     # A vector column stored without a fixed size (e.g. produced by tools that
     # don't tag list columns with their length) is invisible to the
@@ -217,6 +255,22 @@ def test_sample_head_returns_none_for_empty_dataset(tmp_path):
     dataset = ds.dataset(str(tmp_path), format="parquet")
 
     assert _sample_head(dataset.head) is None
+
+
+def test_columnar_dict_non_native_byte_order():
+    ids = np.array([1, 2], dtype=np.dtype("int32").newbyteorder())
+    vectors = np.ma.array(
+        [[1.5, 2.5], [3.5, 4.5]],
+        dtype=np.dtype("float32").newbyteorder(),
+        mask=[[False, True], [False, False]],
+    )
+
+    table = to_arrow({"id": ids, "vector": vectors})
+
+    assert table["id"].type == pa.int32()
+    assert table["id"].to_pylist() == [1, 2]
+    assert table["vector"].type == pa.list_(pa.float32(), 2)
+    assert table["vector"].to_pylist() == [[1.5, None], [3.5, 4.5]]
 
 
 def test_to_arrow_and_to_scannable_columnar_dict():
@@ -458,6 +512,56 @@ async def test_columnar_dict_async_table_operations(mem_db_async):
     iter_table = await mem_db_async.create_table("col_iter_async", data=iter(batches))
     assert (await iter_table.schema()).field("vector").type == pa.list_(pa.float32(), 2)
     assert (await iter_table.to_arrow()).sort_by("id")["id"].to_pylist() == [6, 7]
+
+
+@pytest.mark.parametrize("view", [pa.list_view, pa.large_list_view])
+def test_without_list_views_keeps_values_at_any_depth(view):
+    plain = pa.list_ if view is pa.list_view else pa.large_list
+    rows = [[1, 2], None, [], [3]]
+    ints = pa.array(rows, type=view(pa.int64()))
+    batch = pa.record_batch(
+        {
+            "ints": ints,
+            "nested": pa.array(
+                [[[1], [2, 3]], [], None, [[4]]], type=plain(view(pa.int64()))
+            ),
+            "struct": pa.StructArray.from_arrays(
+                [ints, pa.array([1, 2, 3, 4])], names=["items", "n"]
+            ),
+            "map": pa.MapArray.from_arrays(
+                pa.array([0, 1, 1, 2, 2], pa.int32()),
+                pa.array(["a", "b"]),
+                pa.array([[5, 6], None], type=view(pa.int64())),
+                type=pa.map_(pa.string(), view(pa.int64()), keys_sorted=True),
+            ),
+            "fixed": pa.FixedSizeListArray.from_arrays(
+                pa.array(
+                    [[1], [2], [3], [4], None, [], [5], [6]], type=view(pa.int64())
+                ),
+                2,
+            ),
+        }
+    )
+
+    # Slices and sparse views are rebuilt too.
+    batch = batch.slice(1, 3)
+    result = _without_list_views(batch)
+
+    assert result.to_pylist() == batch.to_pylist()
+    assert result.schema.field("ints").type == plain(pa.int64())
+    assert result.schema.field("nested").type == plain(plain(pa.int64()))
+    assert result.schema.field("struct").type == pa.struct(
+        [("items", plain(pa.int64())), ("n", pa.int64())]
+    )
+    assert result.schema.field("map").type == pa.map_(
+        pa.string(), plain(pa.int64()), keys_sorted=True
+    )
+    assert result.schema.field("fixed").type == pa.list_(plain(pa.int64()), 2)
+    assert _without_list_views(pa.Table.from_batches([batch])).to_pylist() == (
+        batch.to_pylist()
+    )
+    plain_batch = pa.record_batch({"x": [1, 2]})
+    assert _without_list_views(plain_batch) is plain_batch
 
 
 def test_duckdb_relation_matches_arrow_table_ingest(tmp_db):

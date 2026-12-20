@@ -252,6 +252,17 @@ def test_positional_parameters_keep_their_types():
     assert sent.tobytes() == vector.tobytes()
 
 
+def test_non_native_numpy_parameters():
+    vector = np.ma.array(
+        [1.5, 2.5], mask=[False, True], dtype=np.dtype("f4").newbyteorder("S")
+    )
+    count = np.array(7, dtype=np.dtype("i4").newbyteorder("S"))
+    batch = to_parameter_batch({"v": vector, "k": count})
+
+    assert batch.schema.types == [pa.list_(pa.float32(), 2), pa.int32()]
+    assert batch.to_pylist() == [{"v": [1.5, None], "k": 7}]
+
+
 def test_named_parameters_and_batches():
     half = pa.array(np.array([1.0, 2.0], dtype=np.float16))
     batch = to_parameter_batch({"vector": half, "k": 3})
@@ -279,6 +290,37 @@ def test_parameters_are_exactly_one_row(parameters):
 def test_parameters_must_be_a_collection(parameters):
     with pytest.raises(TypeError, match="query parameters"):
         to_parameter_batch(parameters)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(np.array([], dtype=np.float32), id="numpy-float32"),
+        pytest.param(np.array([], dtype=np.int64), id="numpy-int64"),
+        pytest.param(pa.array([], type=pa.float32()), id="pyarrow-array"),
+        pytest.param(pa.chunked_array([], type=pa.float32()), id="chunked-empty"),
+        pytest.param(
+            pa.chunked_array([pa.array([], type=pa.float32())]),
+            id="chunked-empty-chunk",
+        ),
+    ],
+)
+@pytest.mark.parametrize("named", [False, True], ids=["positional", "named"])
+def test_empty_vector_parameter_raises_value_error(value, named):
+    parameters = {"vector": value} if named else [value]
+    with pytest.raises(ValueError, match="vector query parameter must not be empty"):
+        to_parameter_batch(parameters)
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["positional", "named"])
+def test_empty_list_scalar_parameter_is_preserved(named):
+    scalar = pa.scalar([], type=pa.list_(pa.float32()))
+    batch = to_parameter_batch({"items": scalar} if named else [scalar])
+    assert batch is not None
+    assert batch.num_rows == 1
+    assert batch.schema.names == ["items" if named else "1"]
+    assert batch.schema.types == [pa.list_(pa.float32())]
+    assert batch.column(0).to_pylist() == [[]]
 
 
 @pytest.mark.asyncio

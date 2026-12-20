@@ -130,6 +130,16 @@ def test_dataset_adapter_expression_head_zero_row_id_filter(tmp_path, use_scanne
     assert head(0).schema == expected
 
 
+def test_dataset_adapter_projected_schema_does_not_evaluate_filter(tmp_path):
+    data = pa.table({"raw": ["bad"], "id": [1]})
+    table = lancedb.connect(tmp_path).create_table("test", data)
+    filt = pc.field("raw").cast(pa.int64()) > 0
+
+    expected = pa.dataset.dataset(data).scanner(columns=["id"], filter=filt)
+    scanner = PyarrowDatasetAdapter(table).scanner(columns=["id"], filter=filt)
+    assert scanner.projected_schema == expected.projected_schema
+
+
 def test_dataset_adapter_expression_head_zero_does_not_consume_batches():
     schema = pa.schema({"x": pa.int64()})
     reads = []
@@ -328,3 +338,21 @@ def test_dataset_adapter_readahead_survives_concurrent_rte_enable(
     )
     out = scanner.to_table()
     assert sorted(out["id"].to_pylist()) == [1, 2, 3]
+
+
+@pytest.mark.parametrize("filt", [None, "a > 0", pc.field("a") > 0])
+def test_dataset_adapter_empty_columns_projection(tmp_path, filt):
+    data = pa.table({"a": [1, 2], "b": ["x", "y"]})
+    table = lancedb.connect(tmp_path).create_table("empty_cols", data)
+    adapter = PyarrowDatasetAdapter(table)
+
+    expected = pa.dataset.dataset(data).to_table(columns=[])
+    result = adapter.to_table(columns=[], filter=filt)
+    assert result.schema == expected.schema
+    assert result.num_columns == 0
+    assert result.num_rows == 2
+
+    scanner = adapter.scanner(columns=[], filter=filt)
+    assert scanner.projected_schema == expected.schema
+    assert scanner.head(0).schema == expected.schema
+    assert adapter.head(0, columns=[], filter=filt).schema == expected.schema

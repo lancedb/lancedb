@@ -436,3 +436,276 @@ async fn test_remote_interrupted_stream_never_publishes_next_page_token() {
     ));
     server.await.unwrap();
 }
+
+fn sample_vector_batch(ids: &[i32], distances: &[f32]) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("_distance", DataType::Float32, true),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(ids.to_vec())),
+            Arc::new(arrow_array::Float32Array::from(distances.to_vec())),
+        ],
+    )
+    .unwrap()
+}
+
+fn make_lpt1_token_for_version(version: u64) -> String {
+    use lance::dataset::SnapshotIdentity;
+    use lance::dataset::scanner::pagination::{
+        CursorState, PageTokenV1, ScanResumePoint, encode_page_token,
+    };
+    let snap = SnapshotIdentity::parse(&format!("v1:{}", "a".repeat(64))).unwrap();
+    let tok = PageTokenV1::new(
+        version,
+        &snap,
+        "b".repeat(64),
+        2,
+        CursorState::ScanKeyset(ScanResumePoint {
+            frag_ord: 0,
+            frag_id: 0,
+            row_off: 1,
+        }),
+    );
+    encode_page_token(&tok).unwrap()
+}
+
+#[tokio::test]
+async fn test_remote_vector_pagination_wire_and_client_validation() {
+    #[derive(Debug, Default)]
+    struct SeenReq {
+        path: String,
+        body: serde_json::Value,
+        has_min_version: bool,
+        has_min_read_version: bool,
+        has_min_timestamp: bool,
+    }
+
+    let seen: Arc<Mutex<Vec<SeenReq>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = seen.clone();
+    let call_num = Arc::new(AtomicUsize::new(0));
+    let call_num_clone = call_num.clone();
+    let page2_token = make_lpt1_token_for_version(10);
+    let page2_token_resp = page2_token.clone();
+
+    let table = Arc::new(RemoteTable::new_mock_with_consistency_interval(
+        "vec_items".to_string(),
+        move |req: reqwest::Request| {
+            let path = req.url().path().to_string();
+            let headers = req.headers();
+            let has_min_version = headers.contains_key(&MIN_VERSION_HEADER);
+            let has_min_read_version = headers.contains_key(&MIN_READ_VERSION_HEADER);
+            let has_min_timestamp = headers.contains_key(&MIN_TIMESTAMP_HEADER);
+            let body_bytes = req.body().and_then(|b| b.as_bytes()).unwrap_or_default();
+            let body: serde_json::Value = serde_json::from_slice(body_bytes).unwrap();
+            seen_clone.lock().unwrap().push(SeenReq {
+                path: path.clone(),
+                body,
+                has_min_version,
+                has_min_read_version,
+                has_min_timestamp,
+            });
+
+            if path.ends_with("/describe/") {
+                let describe_json = serde_json::json!({
+                    "version": 10,
+                    "schema": {
+                        "fields": [
+                            { "name": "id", "type": { "type": "int32" }, "nullable": false }
+                        ]
+                    }
+                });
+                return http::Response::builder()
+                    .status(200)
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(&VERSION_HEADER, "999")
+                    .body(serde_json::to_vec(&describe_json).unwrap())
+                    .unwrap();
+            }
+
+            let n = call_num_clone.fetch_add(1, Ordering::SeqCst);
+            match n {
+                0 => {
+                    let payload = ipc_stream_bytes(&[sample_vector_batch(&[1, 2], &[0.1, 0.2])]);
+                    http::Response::builder()
+                        .status(200)
+                        .header(CONTENT_TYPE, ARROW_STREAM_CONTENT_TYPE)
+                        .header(&VERSION_HEADER, "10")
+                        .header(&PAGINATION_VERSION_HEADER, "1")
+                        .header(&NEXT_PAGE_TOKEN_HEADER, page2_token_resp.as_str())
+                        .body(payload)
+                        .unwrap()
+                }
+                _ => {
+                    let payload = ipc_stream_bytes(&[sample_vector_batch(&[3], &[0.3])]);
+                    http::Response::builder()
+                        .status(200)
+                        .header(CONTENT_TYPE, ARROW_STREAM_CONTENT_TYPE)
+                        .header(&VERSION_HEADER, "999")
+                        .header(&PAGINATION_VERSION_HEADER, "1")
+                        .body(payload)
+                        .unwrap()
+                }
+            }
+        },
+        Some(std::time::Duration::from_secs(5)),
+    ));
+
+    {
+        let mut state = table.freshness.lock().unwrap();
+        state.min_version = Some(7);
+        state.min_read_version = Some(8);
+        state.checkout_baseline = Some(std::time::SystemTime::now());
+    }
+
+    // Client-side rejections must fail BEFORE issuing any HTTP request.
+    let err = remote_query(table.clone())
+        .nearest_to(Vec::<f32>::new())
+        .unwrap()
+        .paginate(2)
+        .execute_page()
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }));
+
+    let err = remote_query(table.clone())
+        .nearest_to(&[1.0_f32, 0.0])
+        .unwrap()
+        .add_query_vector(&[0.0_f32, 1.0])
+        .unwrap()
+        .paginate(2)
+        .execute_page()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.pagination_error(),
+        Some(PaginationError::Unsupported { .. })
+    ));
+
+    let err = remote_query(table.clone())
+        .nearest_to(&[1.0_f32, 0.0])
+        .unwrap()
+        .query_parallelism(1)
+        .unwrap()
+        .paginate(2)
+        .execute_page()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.pagination_error(),
+        Some(PaginationError::Unsupported { .. })
+    ));
+
+    let err = remote_query(table.clone())
+        .limit(5)
+        .nearest_to(&[1.0_f32, 0.0])
+        .unwrap()
+        .paginate(2)
+        .execute_page()
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }));
+
+    let err = remote_query(table.clone())
+        .scan_in_order(true)
+        .nearest_to(&[1.0_f32, 0.0])
+        .unwrap()
+        .paginate(2)
+        .execute_page()
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }));
+
+    let err = remote_query(table.clone())
+        .nearest_to(&[1.0_f32, 0.0])
+        .unwrap()
+        .only_if("id IN (SELECT id FROM other_table)")
+        .paginate(2)
+        .execute_page()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.pagination_error(),
+        Some(PaginationError::Unsupported { .. })
+    ));
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "client rejections must not send HTTP"
+    );
+
+    // Page 1: sends vector params + page_size + max_results, omits `k`, sends freshness headers.
+    let p1 = remote_query(table.clone())
+        .nearest_to(&[1.0_f32, 0.5])
+        .unwrap()
+        .column("vec")
+        .distance_type(crate::DistanceType::Cosine)
+        .nprobes(12)
+        .unwrap()
+        .refine_factor(4)
+        .distance_range(Some(0.0), Some(1.5))
+        .paginate(2)
+        .max_results(5)
+        .execute_page()
+        .await
+        .unwrap();
+    assert_eq!(p1.num_rows(), 2);
+    assert_eq!(p1.next_page_token.as_deref(), Some(page2_token.as_str()));
+
+    // Page 2a: Select::Columns + disable_scoring_autoprojection with invalidated schema_cache
+    // must strip `_distance` with ZERO `/describe/` HTTP requests and ZERO freshness headers.
+    table.invalidate_schema_cache();
+    let mut p2_cols_q = remote_query(table.clone())
+        .select(crate::query::Select::columns(&["id"]))
+        .nearest_to(&[1.0_f32, 0.5])
+        .unwrap()
+        .paginate(2)
+        .page_token(page2_token.clone());
+    p2_cols_q.request.base.disable_scoring_autoprojection = true;
+    let p2_cols = p2_cols_q.execute_page().await.unwrap();
+    assert!(p2_cols.schema.field_with_name("_distance").is_err());
+
+    // Page 2b: Select::All + disable_scoring_autoprojection with invalidated schema_cache
+    // must issue an UNFENCED `/describe/` pinned to token version 10 (ZERO freshness headers,
+    // no FreshnessState mutation, no schema_cache pollution) and strip `_distance`.
+    table.invalidate_schema_cache();
+    let mut p2_all_q = remote_query(table.clone())
+        .nearest_to(&[1.0_f32, 0.5])
+        .unwrap()
+        .paginate(2)
+        .page_token(page2_token.clone());
+    p2_all_q.request.base.disable_scoring_autoprojection = true;
+    let p2_all = p2_all_q.execute_page().await.unwrap();
+    assert!(p2_all.schema.field_with_name("_distance").is_err());
+    assert_eq!(table.freshness.lock().unwrap().min_read_version, Some(10));
+
+    let recorded = seen.lock().unwrap();
+    // Expect: [0] Page 1 /query/, [1] Page 2a /query/ (NO /describe/), [2] Page 2b /query/, [3] Page 2b /describe/
+    assert_eq!(recorded.len(), 4, "recorded={recorded:?}");
+    assert!(recorded[0].path.ends_with("/query/"));
+    assert!(recorded[0].body.get("k").is_none());
+    assert_eq!(recorded[0].body["page_size"], 2);
+    assert_eq!(recorded[0].body["max_results"], 5);
+    assert_eq!(recorded[0].body["vector"], serde_json::json!([1.0, 0.5]));
+    assert_eq!(recorded[0].body["vector_column"], "vec");
+    assert_eq!(recorded[0].body["nprobes"], 12);
+    assert_eq!(recorded[0].body["refine_factor"], 4);
+    assert!(recorded[0].has_min_version);
+
+    assert!(recorded[1].path.ends_with("/query/"));
+    assert!(recorded[1].body.get("k").is_none());
+    assert_eq!(recorded[1].body["page_token"], page2_token);
+    assert!(!recorded[1].has_min_version);
+    assert!(!recorded[1].has_min_read_version);
+    assert!(!recorded[1].has_min_timestamp);
+
+    assert!(recorded[2].path.ends_with("/query/"));
+    assert!(!recorded[2].has_min_version);
+
+    assert!(recorded[3].path.ends_with("/describe/"));
+    assert_eq!(recorded[3].body["version"], 10);
+    assert!(!recorded[3].has_min_version);
+    assert!(!recorded[3].has_min_read_version);
+    assert!(!recorded[3].has_min_timestamp);
+}

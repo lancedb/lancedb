@@ -12,6 +12,7 @@ from lancedb._wal_hybrid import (
     _PK_MARKER,
     _PK_POSITION_MARKER,
     WAL_ROW_ID_UNSUPPORTED,
+    PkFusion,
     _pk_columns,
     with_pk_fallback,
 )
@@ -190,9 +191,9 @@ def test_fallback_retries_on_the_key_and_remembers_it():
     table = mock.Mock()
     attempts = []
 
-    def run():
-        attempts.append(len(attempts))
-        if len(attempts) == 1:
+    def run(force_pk_fusion):
+        attempts.append(force_pk_fusion)
+        if not force_pk_fusion:
             raise _REFUSAL
         return "fused"
 
@@ -201,12 +202,13 @@ def test_fallback_retries_on_the_key_and_remembers_it():
     )
 
     assert result == "fused"
-    assert len(attempts) == 2
+    assert attempts == [False, True]
     table._note_hybrid_pk_fusion.assert_called_once()
 
 
 def test_fallback_explains_the_refusal_to_a_caller_who_asked_for_row_ids():
-    def run():
+    def run(force_pk_fusion):
+        assert not force_pk_fusion
         raise _REFUSAL
 
     with pytest.raises(NotImplementedError, match="use_rte") as info:
@@ -222,13 +224,23 @@ def test_fallback_explains_the_refusal_to_a_caller_who_asked_for_row_ids():
     ids=["other_error", "already_fused"],
 )
 def test_fallback_reraises_what_it_cannot_retry(error, fused):
-    def run():
+    def run(force_pk_fusion):
+        assert not force_pk_fusion
         raise error
 
     table = mock.Mock()
-    with pytest.raises(type(error)):
+    with pytest.raises(type(error)) as info:
         with_pk_fallback(run, table, fused=lambda: fused, caller_requested_row_id=False)
+    assert info.value is error
     table._note_hybrid_pk_fusion.assert_not_called()
+
+
+def test_wal_hybrid_without_primary_key_refuses_to_fuse():
+    rows = pa.table({"text": ["alpha"]})
+    fusion = PkFusion.for_query(rows.schema, None, caller_requested_row_id=False)
+
+    with pytest.raises(ValueError, match="needs an unenforced primary key"):
+        fusion.stamp(rows, rows)
 
 
 def _pk_hybrid_data() -> pa.Table:
@@ -337,6 +349,98 @@ def _native_rte_hybrid_table(path):
         )
     )
     return table
+
+
+def _native_rte_hybrid_fresh_data():
+    # Write into the fresh tier, not the base table, so bypassing the RTE
+    # can't accidentally satisfy the hybrid query.
+    return pa.table(
+        {"id": ["d"], "text": ["alpha delta"], "vector": [[0.75, 0.25]]},
+        schema=_pk_hybrid_data().schema,
+    )
+
+
+def _native_rte_hybrid_upsert(table):
+    return (
+        table.merge_insert([]).when_matched_update_all().when_not_matched_insert_all()
+    )
+
+
+@pytest.mark.parametrize("use_rte", [None, True])
+def test_sync_native_wal_hybrid_retries_without_learned_hint(tmp_path, use_rte):
+    table = _native_rte_hybrid_table(tmp_path)
+    _native_rte_hybrid_upsert(table).execute(_native_rte_hybrid_fresh_data())
+
+    def query():
+        return (
+            table.search(query_type="hybrid", fts_columns=["text"])
+            .vector([1.0, 0.0])
+            .text("alpha")
+            .select(["text"])
+            .limit(4)
+        )
+
+    hybrid = query()
+    if use_rte is not None:
+        hybrid.use_rte(use_rte)
+    result = hybrid.to_arrow()
+    assert set(result.column_names) == {"text", "_relevance_score"}
+    assert set(result["text"].to_pylist()) == {
+        "alpha beta",
+        "alpha gamma",
+        "delta epsilon",
+        "alpha delta",
+    }
+    assert result.num_rows == 4
+    assert hybrid.to_batches(1).read_all().equals(result)
+
+    base = query().use_rte(False).with_row_id(True).to_arrow()
+    assert "_rowid" in base.column_names
+    assert "alpha delta" not in base["text"].to_pylist()
+    with pytest.raises(NotImplementedError, match="fresh tier"):
+        hybrid.with_row_id(True).to_arrow()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_rte", [None, True])
+async def test_async_native_wal_hybrid_retries_without_learned_hint(tmp_path, use_rte):
+    table = _native_rte_hybrid_table(tmp_path)
+    db = await lancedb.connect_async(tmp_path)
+    async_table = await db.open_table(table.name)
+    await _native_rte_hybrid_upsert(async_table).execute(
+        _native_rte_hybrid_fresh_data()
+    )
+
+    def query():
+        return (
+            async_table.vector_search([1.0, 0.0])
+            .nearest_to_text("alpha", columns=["text"])
+            .select(["text"])
+            .limit(4)
+        )
+
+    hybrid = query()
+    if use_rte is not None:
+        hybrid.use_rte(use_rte)
+    result = await hybrid.to_arrow()
+    assert set(result.column_names) == {"text", "_relevance_score"}
+    assert set(result["text"].to_pylist()) == {
+        "alpha beta",
+        "alpha gamma",
+        "delta epsilon",
+        "alpha delta",
+    }
+    assert result.num_rows == 4
+    reader = await hybrid.to_batches(max_batch_length=1)
+    assert pa.Table.from_batches(await reader.read_all(), schema=reader.schema).equals(
+        result
+    )
+
+    base = await query().use_rte(False).with_row_id().to_arrow()
+    assert "_rowid" in base.column_names
+    assert "alpha delta" not in base["text"].to_pylist()
+    with pytest.raises(NotImplementedError, match="fresh tier"):
+        await hybrid.with_row_id().to_arrow()
 
 
 @pytest.mark.parametrize("use_rte", [None, True, False])

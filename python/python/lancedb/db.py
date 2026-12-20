@@ -54,6 +54,7 @@ from lancedb.background_loop import LOOP
 
 from . import __version__
 from .server_info import ServerInfo
+from ._function_checkout import CheckoutProject
 from ._lancedb import _append_doc_url, connect as lancedb_connect  # type: ignore
 from .functions import FunctionVersion, FunctionDefinition
 from .graph import (
@@ -1231,6 +1232,42 @@ class DBConnection(EnforceOverrides):
             return job.wait()
         return job.wait(progress=progress)
 
+    def create_function_from_checkout(
+        self,
+        project: CheckoutProject,
+        module: str,
+        export: str,
+        *,
+        namespace_path: Optional[List[str]] = None,
+        progress: Any = False,
+    ) -> FunctionVersion:
+        """Build and register a Function exported by a committed uv project.
+
+        The named export must be a `FunctionDefinition.from_module` definition.
+        Dependencies come from the project's lock. The project and dependencies
+        are installed before the Function runs. Use a trusted project because
+        the authoring environment imports the selected module locally.
+        """
+        job = self.create_function_from_checkout_async(
+            project, module, export, namespace_path=namespace_path
+        )
+        if progress is False or progress is None:
+            return job.wait()
+        return job.wait(progress=progress)
+
+    def create_function_from_checkout_async(
+        self,
+        project: CheckoutProject,
+        module: str,
+        export: str,
+        *,
+        namespace_path: Optional[List[str]] = None,
+    ) -> Job[FunctionVersion]:
+        """Submit a checkout Function and return its registration job."""
+        raise NotImplementedError(
+            "Checkout Function registration requires LanceDB Enterprise"
+        )
+
     def create_function_async(
         self,
         definition: FunctionDefinition,
@@ -2012,7 +2049,11 @@ class LanceDBConnection(DBConnection):
         # synchronous for debugger inspection.
         self._session = session
         if _inner is not None:
-            self._conn = _inner
+            self._conn = (
+                _inner
+                if isinstance(_inner, AsyncConnection)
+                else AsyncConnection(_inner, session=session)
+            )
             # Native-derived wrappers resolve this in their async reconstruction
             # path so construction never synchronously re-enters LOOP.
             self._read_consistency_interval = read_consistency_interval
@@ -4306,6 +4347,37 @@ class AsyncConnection(object):
         [DBConnection.list_gpu_classes][lancedb.db.DBConnection.list_gpu_classes].
         """
         return await self._inner.list_gpu_classes()
+
+    async def create_function_from_checkout(
+        self,
+        project: CheckoutProject,
+        module: str,
+        export: str,
+        *,
+        namespace_path: Optional[List[str]] = None,
+    ) -> FunctionVersion:
+        """Build a checkout Function and wait for its registered version."""
+        job = await self.create_function_from_checkout_async(
+            project, module, export, namespace_path=namespace_path
+        )
+        return await job.wait()
+
+    async def create_function_from_checkout_async(
+        self,
+        project: CheckoutProject,
+        module: str,
+        export: str,
+        *,
+        namespace_path: Optional[List[str]] = None,
+    ) -> AsyncJob[FunctionVersion]:
+        """Submit an exported checkout Function through Flight SQL."""
+        if not isinstance(project, CheckoutProject):
+            raise TypeError("project must be a CheckoutProject")
+        request, lock = await asyncio.to_thread(project._prepare, module, export)
+        inner = await self._inner.create_function_async(
+            request.to_canonical_json(), namespace_path, checkout_project=lock
+        )
+        return _typed_job(inner, _function_registration_decoder())
 
     async def create_function_async(
         self,
