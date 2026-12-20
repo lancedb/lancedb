@@ -27,8 +27,6 @@ _CLIENT_CONFIG_FIELDS = frozenset(
 # https://www.ibm.com/docs/en/watsonx/saas?topic=models-supported-encoder
 CURRENT_MODELS: dict[str, int] = {
     "ibm/granite-embedding-278m-multilingual": 768,
-    "ibm/slate-125m-english-rtrvr-v2": 768,
-    "ibm/slate-30m-english-rtrvr-v2": 384,
     "intfloat/multilingual-e5-large": 1024,
 }
 
@@ -38,7 +36,9 @@ CURRENT_MODELS: dict[str, int] = {
 # advertised to new users.
 MODELS_DIMS: dict[str, int] = {
     **CURRENT_MODELS,
-    # Deprecated — withdrawal announced but still functional until the dates above.
+    # Deprecated — withdrawal scheduled for 12 January 2027.
+    "ibm/slate-125m-english-rtrvr-v2": 768,
+    "ibm/slate-30m-english-rtrvr-v2": 384,
     "sentence-transformers/all-minilm-l6-v2": 384,
     # Pre-v2 legacy names retained for metadata compatibility only.
     "ibm/slate-125m-english-rtrvr": 768,
