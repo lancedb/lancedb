@@ -284,6 +284,7 @@ Input and routing limits:
 - `MergeInsertIntoTable` does not support tables with the Realtime Engine (RTE) enabled. `CreateTableIndex` supports a single column and cannot replace an existing index.
 - Unsupported operation options (for example `retries` on `add`, `timeoutMs` on `mergeInsert`, or `waitTimeoutSeconds` on `createIndex`) throw `NotSupportedError` before sending a mutation request.
 - `InsertIntoTable` and `MergeInsertIntoTable` each buffer the complete Arrow IPC input in client memory for one request. Keep inputs within client memory and server request limits. For larger inputs, omit that operation on a connection with direct write access. Separate appends commit independently, and splitting a merge can change which rows it deletes.
+- If the namespace omits the commit version, a successful `delete` returns `{ version: 0, numDeletedRows: 0 }`. When `result.version === 0`, treat both values as unknown. A zero count alone does not mean that no rows were deleted. If you need to verify the result, read the affected rows from a fresh snapshot of the same branch.
 - A transport failure can occur after a server-side commit. Do not assume retrying is safe, and do not expect an automatic fallback write.
 
 ## Best practices {#best-practices}
