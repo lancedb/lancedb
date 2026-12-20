@@ -1117,6 +1117,60 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       }
     });
 
+    it("rejects invalid and out-of-range dates in map values", () => {
+      const mapOf = (type: unknown) =>
+        new Map_(
+          new Field(
+            "entries",
+            new Struct([
+              new Field("key", new Utf8(), false),
+              new Field("value", type, true),
+            ]),
+            false,
+          ),
+          false,
+        );
+      const date32 = new DateDay();
+      const date64 = new DateMillisecond();
+      const cases = [
+        {
+          type: mapOf(date32),
+          value: new Date("invalid"),
+          error: /Invalid Date/,
+        },
+        { type: mapOf(date32), value: "2025-01-02", error: /expected a Date/ },
+        {
+          type: mapOf(date32),
+          value: 86_400_000 * 2 ** 31,
+          error: /out of range for a date32/,
+        },
+        {
+          type: mapOf(date64),
+          value: 1n << 63n,
+          error: /out of range for a date64/,
+        },
+        {
+          type: mapOf(
+            new Struct([
+              new Field(
+                "days",
+                new List(new Field("item", date32, true)),
+                true,
+              ),
+            ]),
+          ),
+          value: { days: [new Date("invalid")] },
+          error: /Invalid Date/,
+        },
+      ];
+      for (const { type, value, error } of cases) {
+        const schema = new Schema([new Field("days", type, true)]);
+        expect(() =>
+          makeArrowTable([{ days: new Map([["a", value]]) }], { schema }),
+        ).toThrow(error);
+      }
+    });
+
     // Arrow's builder stores these in a date32 column as 1970-01-01, and
     // Arrow 15 rounds dates before 1970 toward zero (a date32 one day late,
     // a date64 2^32 ms late).  CI resolves `apache-arrow` to 19 and later;
