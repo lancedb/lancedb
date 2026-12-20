@@ -3,8 +3,9 @@
 
 """Tests for the type-safe expression builder API."""
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from enum import Enum
 from uuid import UUID
 
 import numpy as np
@@ -808,6 +809,52 @@ class TestExtendedTypeIntegration:
 
         for filt in (col("id") == lit(second), col("id").isin([second])):
             assert table.search().where(filt).select(["x"]).to_list() == [{"x": 2}]
+
+    @pytest.mark.parametrize(
+        "column, first, second",
+        [
+            (
+                pa.array(["red", "blue"]).dictionary_encode(),
+                Enum("Color", {"RED": "red"}).RED,
+                Enum("Color", {"BLUE": "blue"}).BLUE,
+            ),
+            (
+                pa.array([time(9, 30), time(17, 0, 0, 1)]),
+                time(9, 30),
+                time(17, 0, 0, 1),
+            ),
+            (
+                pa.array([-1500, 2000], pa.duration("ms")),
+                timedelta(seconds=-1.5),
+                timedelta(seconds=2),
+            ),
+        ],
+        ids=["enum", "time", "timedelta"],
+    )
+    def test_enum_time_and_timedelta_integration(self, mem_db, column, first, second):
+        table = mem_db.create_table("t", pa.table({"id": [1, 2], "x": column}))
+
+        for filt in (
+            col("x") == lit(second),
+            col("x").isin([second]),
+            col("x") != first,
+        ):
+            for where in (filt, filt.to_sql()):
+                rows = table.search().where(where).select(["id"]).to_list()
+                assert rows == [{"id": 2}]
+
+    def test_pandas_timedelta_nanoseconds(self, mem_db):
+        pd = pytest.importorskip("pandas")
+        durations = pa.array([0, 1], type=pa.duration("ns"))
+        table = mem_db.create_table("t", pa.table({"id": [1, 2], "x": durations}))
+
+        filt = col("x") == lit(pd.Timedelta(1, unit="ns"))
+
+        assert table.search().where(filt).select(["id"]).to_list() == [{"id": 2}]
+
+    def test_lit_rejects_time_with_timezone(self):
+        with pytest.raises(ValueError, match="timezone"):
+            lit(time(9, 30, tzinfo=timezone.utc))
 
     def test_decimal_integration(self, tmp_path):
         """A Decimal literal must retain full 128-bit precision in a filter.
