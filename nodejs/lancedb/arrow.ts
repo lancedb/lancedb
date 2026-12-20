@@ -49,7 +49,11 @@ import {
   tableFromIPC,
 } from "apache-arrow";
 import { Buffers } from "apache-arrow/data";
-import { isLargeList, typedArrayToArrowType } from "./arrow_type";
+import {
+  isArrowVector,
+  isLargeList,
+  typedArrayToArrowType,
+} from "./arrow_type";
 import {
   blobToRead,
   coerceBlobValue,
@@ -988,6 +992,10 @@ export class MakeArrowTableOptions {
  * A boolean column rejects a string, also inside lists, maps and structs,
  * instead of storing it as `false` (`"true"` included).
  *
+ * Rows returned by a query can be passed back as they are.  The Arrow vectors
+ * and rows that `toArray()` returns for list, struct and map values are read as
+ * arrays, records and `Map`s.
+ *
  * If the input is empty then a schema must be provided to create an empty table.
  *
  * When a schema is not specified then data types will be inferred.  The inference
@@ -1095,6 +1103,8 @@ export function makeArrowTableInternal(
       options?.embeddingFunction,
     );
   }
+
+  data = plainRecords(data);
 
   if (schema !== undefined) {
     // Validate blob values up front and give every one the full
@@ -1353,6 +1363,102 @@ function isObject(value: unknown): value is Record<string, unknown> {
     !(value instanceof Buffer) &&
     !ArrayBuffer.isView(value)
   );
+}
+
+/** Whether a value is the proxy Arrow returns for one struct value. */
+function isStructRow(value: object): value is Record<string, unknown> {
+  return isArrowRow(value) && !isMapRow(value);
+}
+
+// Both kinds of row have the tag "Row", in every supported version of Arrow.
+function isArrowRow(value: object): boolean {
+  return Object.prototype.toString.call(value) === "[object Row]";
+}
+
+function isMapRow(value: object): value is Iterable<[unknown, unknown]> {
+  return (
+    isArrowRow(value) &&
+    (value as Record<symbol, unknown>)[Symbol.for("keys")] !== undefined
+  );
+}
+
+/**
+ * Whether the first item that is not null is an object.  Lists of numbers are
+ * told apart by that item alone, and without calling an element getter.
+ */
+function startsWithObject(values: unknown[]): boolean {
+  for (let i = 0; i < values.length; i++) {
+    const item = Object.getOwnPropertyDescriptor(values, i);
+    if (item?.get !== undefined) {
+      return false;
+    }
+    if (item?.value != null) {
+      return typeof item.value === "object";
+    }
+  }
+  return false;
+}
+
+/**
+ * Replaces the Arrow vectors and rows that a query returns for list, struct and
+ * map values with arrays, records and `Map`s, at any depth.  A value that holds
+ * none is returned itself, so the caller's data is never mutated.
+ */
+function plainValue(value: unknown): unknown {
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    ArrayBuffer.isView(value)
+  ) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    if (!startsWithObject(value)) {
+      return value;
+    }
+    const out = value.map(plainValue);
+    return out.some((item, i) => item !== value[i]) ? out : value;
+  }
+  if (isMapRow(value)) {
+    return new Map(
+      Array.from(value, ([key, item]) => [plainValue(key), plainValue(item)]),
+    );
+  }
+  if (isArrowVector(value)) {
+    return Array.from(value, plainValue);
+  }
+  return isStructValue(value) ? plainRecord(value) : value;
+}
+
+function plainRecord(record: Record<string, unknown>): Record<string, unknown> {
+  if (!isObject(record)) {
+    return record;
+  }
+  let out: Record<string, unknown> | undefined = isStructRow(record)
+    ? { ...record }
+    : undefined;
+  for (const [name, value] of Object.entries(out ?? record)) {
+    const plain = plainValue(value);
+    if (plain !== value) {
+      out ??= { ...record };
+      out[name] = plain;
+    }
+  }
+  return out ?? record;
+}
+
+function plainRecords(
+  data: Array<Record<string, unknown>>,
+): Array<Record<string, unknown>> {
+  let out: Array<Record<string, unknown>> | undefined;
+  for (const [row, record] of data.entries()) {
+    const plain = plainRecord(record);
+    if (plain !== record) {
+      out ??= [...data];
+      out[row] = plain;
+    }
+  }
+  return out ?? data;
 }
 
 /**
@@ -2908,15 +3014,17 @@ function isPlainStructField(field: Field): boolean {
 }
 
 /**
- * Only plain records are filled in. Any other value is left for schema
- * inference to reject, rather than being turned into a struct of nulls.
+ * Only plain records and struct rows are filled in. Any other value is left for
+ * schema inference to reject, rather than being turned into a struct of nulls.
  */
 function isStructValue(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null) {
     return false;
   }
   const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
+  return (
+    prototype === Object.prototype || prototype === null || isStructRow(value)
+  );
 }
 
 /**
