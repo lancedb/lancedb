@@ -4449,9 +4449,9 @@ class Table(ABC):
         >>> import lancedb # doctest: +SKIP
         >>> db = lancedb.connect("/data/lance") # doctest: +SKIP
         >>> img_table = db.open_table("images") # doctest: +SKIP
-        >>> img_table.search([1, 2, 3, 4], vector_column_name="vector") # doctest: +SKIP
+        >>> (img_table.search([1, 2, 3, 4], vector_column_name="vector")
         ...     .where("my_col != 7", prefilter=True)
-        ...     .to_pandas()
+        ...     .to_pandas())  # doctest: +SKIP
 
         Scalar indices can only speed up scans for basic filters using
         equality, comparison, range (e.g. ``my_col BETWEEN 0 AND 100``), and set
