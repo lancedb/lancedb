@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::embeddings::EmbeddingDefinition;
 use crate::error::{Error, Result};
 
-pub(crate) const COLUMN_DEFINITIONS_META_KEY: &str = "lancedb::column_definitions";
+pub(super) const COLUMN_DEFINITIONS_META_KEY: &str = "lancedb::column_definitions";
 
 /// Defines the type of column
 #[derive(Debug, Clone, Serialize, Deserialize)]
