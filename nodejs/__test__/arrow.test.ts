@@ -1060,6 +1060,63 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       }
     });
 
+    it.each([
+      { value: new Date("2500-01-01T00:00:00Z"), unit: TimeUnit.NANOSECOND },
+      { value: -9_223_372_036_855, unit: TimeUnit.NANOSECOND },
+      { value: 1n << 63n, unit: TimeUnit.MILLISECOND },
+    ])("rejects out-of-range timestamp values ($value)", ({ value, unit }) => {
+      const schema = new Schema([new Field("at", new Timestamp(unit), true)]);
+      expect(() => makeArrowTable([{ at: value }], { schema })).toThrow(
+        /out of range/,
+      );
+    });
+
+    it("rejects overflowing timestamps even when other values use Arrow's builder", () => {
+      const schema = new Schema([
+        new Field("at", new Timestamp(TimeUnit.NANOSECOND), true),
+      ]);
+      const rows = [{ at: 0.5 }, { at: new Date("2500-01-01T00:00:00Z") }];
+      expect(() => makeArrowTable(rows, { schema })).toThrow(/out of range/);
+    });
+
+    it("rejects overflowing timestamps in maps and nested map values", () => {
+      const timestamp = new Timestamp(TimeUnit.NANOSECOND);
+      const mapOf = (type: unknown) =>
+        new Map_(
+          new Field(
+            "entries",
+            new Struct([
+              new Field("key", new Utf8(), false),
+              new Field("value", type, true),
+            ]),
+            false,
+          ),
+          false,
+        );
+      const outOfRange = new Date("2500-01-01T00:00:00Z");
+      const cases = [
+        { type: mapOf(timestamp), value: new Map([["event", outOfRange]]) },
+        {
+          type: mapOf(timestamp),
+          value: new Map([["event", 9_223_372_036_854.777]]),
+        },
+        {
+          type: mapOf(new Struct([new Field("at", timestamp, true)])),
+          value: new Map([["event", { at: outOfRange }]]),
+        },
+        {
+          type: new List(new Field("item", mapOf(timestamp), true)),
+          value: [new Map([["event", outOfRange]])],
+        },
+      ];
+      for (const { type, value } of cases) {
+        const schema = new Schema([new Field("timestamps", type, true)]);
+        expect(() =>
+          makeArrowTable([{ timestamps: value }], { schema }),
+        ).toThrow(/out of range/);
+      }
+    });
+
     // Arrow's builder stores these in a date32 column as 1970-01-01, and
     // Arrow 15 rounds dates before 1970 toward zero (a date32 one day late,
     // a date64 2^32 ms late).  CI resolves `apache-arrow` to 19 and later;
