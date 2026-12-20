@@ -8,7 +8,7 @@ import {
   LocalConnection,
   cleanseStorageOptions,
 } from "./connection";
-import { materializeLanceError } from "./errors";
+import { InvalidInputError, materializeLanceError } from "./errors";
 
 import {
   type ConnectNamespaceOptions,
@@ -727,10 +727,14 @@ export function connectNamespace(
  *
  * @example
  * ```ts
- * const db = await connectNamespace("rest", {
- *   uri: "https://catalog.example.com",
- *   headers: { "x-api-key": process.env.CATALOG_KEY ?? "" },
- * });
+ * const db = await connectNamespace(
+ *   "rest",
+ *   {
+ *     uri: "https://catalog.example.com",
+ *     headers: { "x-api-key": process.env.CATALOG_KEY ?? "" },
+ *   },
+ *   { pushdownOperations: ["InsertIntoTable", "MergeInsertIntoTable"] },
+ * );
  * ```
  */
 export function connectNamespace(
@@ -783,6 +787,30 @@ export async function connectNamespace(
     ...options,
     storageOptions: cleanseStorageOptions(options?.storageOptions),
   };
+
+  const names = finalOptions.pushdownOperations;
+  if (names !== undefined) {
+    const input: unknown = names;
+    if (!Array.isArray(input)) {
+      throw new InvalidInputError(
+        "pushdownOperations must be an array of strings",
+      );
+    }
+    const copy: NonNullable<
+      ConnectNamespaceOptions["pushdownOperations"]
+    >[number][] = [];
+    const length = names.length;
+    for (let i = 0; i < length; i++) {
+      const name = Object.hasOwn(names, i) ? names[i] : undefined;
+      if (typeof name !== "string") {
+        throw new InvalidInputError(
+          `pushdownOperations[${i}] must be a string`,
+        );
+      }
+      copy.push(name);
+    }
+    finalOptions.pushdownOperations = copy;
+  }
 
   let nativeConn: LanceDbConnection;
   try {
