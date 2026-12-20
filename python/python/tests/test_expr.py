@@ -5,6 +5,7 @@
 
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from uuid import UUID
 
 import numpy as np
 import pyarrow as pa
@@ -796,6 +797,17 @@ class TestExtendedTypeIntegration:
 
         assert result.to_list() == [{"id": 1}]
         assert lit(pd.NaT).to_sql() == lit(None).to_sql()
+
+    def test_uuid_integration(self):
+        db = lancedb.connect("memory://")
+        first, second = UUID(int=1), UUID(int=2)
+        ids = pa.array([first.bytes, second.bytes], type=pa.binary(16))
+        if hasattr(pa, "uuid"):  # added in pyarrow 18
+            ids = ids.cast(pa.uuid())
+        table = db.create_table("ids", pa.table({"id": ids, "x": [1, 2]}))
+
+        for filt in (col("id") == lit(second), col("id").isin([second])):
+            assert table.search().where(filt).select(["x"]).to_list() == [{"x": 2}]
 
     def test_decimal_integration(self, tmp_path):
         """A Decimal literal must retain full 128-bit precision in a filter.

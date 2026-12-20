@@ -23,6 +23,7 @@ import sys
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Iterable, Union
+from uuid import UUID
 
 import pyarrow as pa
 
@@ -69,7 +70,7 @@ def _coerce(value: "ExprLike") -> "Expr":
 
 
 # Type alias used in annotations.
-ExprLike = Union["Expr", bool, int, float, str, bytes, date, datetime, Decimal]
+ExprLike = Union["Expr", bool, int, float, str, bytes, date, datetime, Decimal, UUID]
 
 
 class Expr:
@@ -313,7 +314,7 @@ def col(name: str) -> Expr:
 
 
 def lit(
-    value: Union[bool, int, float, str, bytes, date, datetime, Decimal, None],
+    value: Union[bool, int, float, str, bytes, date, datetime, Decimal, UUID, None],
 ) -> Expr:
     """Create a literal (constant) value expression.
 
@@ -321,7 +322,8 @@ def lit(
     ----------
     value:
         A Python ``bool``, ``int``, ``float``, ``str``, ``bytes``, ``date``,
-        ``datetime``, ``Decimal``, or ``None`` for SQL NULL. NumPy boolean,
+        ``datetime``, ``Decimal``, ``UUID``, or ``None`` for SQL NULL. A ``UUID``
+        becomes its 16 bytes, which is how UUID columns store it. NumPy boolean,
         integer and floating point scalars are converted with ``.item()``.
         pandas ``NaT`` is converted to SQL NULL.
         ``np.timedelta64`` is not supported. ``np.longdouble`` is not supported
@@ -339,6 +341,9 @@ def lit(
         # timedelta64 subclasses np.integer, but .item() would lose its unit.
         if not isinstance(value, np.timedelta64):
             value = value.item()
+
+    if isinstance(value, UUID):
+        value = value.bytes
 
     if value is not None and not isinstance(
         value, (bool, int, float, str, bytes, date, datetime, Decimal)
