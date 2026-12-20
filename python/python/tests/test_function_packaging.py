@@ -23,7 +23,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 
-from lancedb import blob, col
+from lancedb import Video, blob, col
 from lancedb.functions import (
     Table,
     BlobWriter,
@@ -1082,6 +1082,175 @@ def test_blob_reader_annotation_does_not_shadow_body_globals(
     packaged = namespace["read_blob"]
     assert get_type_hints(packaged)["video"] is worker.BlobReader
     assert packaged(worker.BlobReader()) == 7
+
+
+def worker_blob_module(monkeypatch):
+    """A worker's lance_blob, with distinct reader and file reference types."""
+    worker = types.ModuleType("lance_blob")
+    worker.BlobReader = type("BlobReader", (), {})
+    worker.FileRef = type("FileRef", (), {})
+    monkeypatch.setitem(sys.modules, "lance_blob", worker)
+    return worker
+
+
+@pytest.mark.parametrize("class_function", [False, True])
+@pytest.mark.parametrize("postponed", [False, True])
+@pytest.mark.parametrize(
+    ("annotation", "nullable"),
+    [
+        ("Video", False),
+        ("V", False),
+        ('"V"', False),
+        ("V | None", True),
+        ("Optional[V]", True),
+        ('Optional["V"]', True),
+        ("MaybeVideo", True),
+        ("lancedb.Video", False),
+        ("lancedb.Video | None", True),
+    ],
+)
+def test_video_annotations_resolve_to_the_worker_file_ref(
+    helper_package, monkeypatch, class_function, postponed, annotation, nullable
+):
+    parameters = f"video: {annotation}, blob: BlobReader, frame: int"
+    definition = (
+        f"class probe:\n"
+        f"    def __call__(self, {parameters}) -> int:\n"
+        f"        return frame\n"
+        if class_function
+        else f"def probe({parameters}) -> int:\n    return frame\n"
+    )
+    module = helper_package(
+        "fx_video_annotations",
+        {
+            "__init__.py": (
+                ("from __future__ import annotations\n" if postponed else "")
+                + "import lancedb\n"
+                "from typing import Optional\n"
+                "from lancedb import BlobReader, Video, Video as V\n"
+                "from lancedb.functions import function\n"
+                "MaybeVideo = Optional[V]\n\n"
+                f"@function\n{definition}"
+            )
+        },
+    )
+    video, blob, frame = module.probe.registration_request.signature.inputs
+    assert (video.name, video.arrow_type, video.nullable, video.blob_access) == (
+        "video",
+        "video",
+        nullable,
+        "reader",
+    )
+    assert (blob.arrow_type, blob.blob_access) == ("blob_v2", "reader")
+    assert (frame.arrow_type, frame.blob_access) == ("int64", None)
+    encoded = json.loads(module.probe.registration_request.to_canonical_json())
+    assert encoded["signature"]["inputs"][0] == {
+        "name": "video",
+        "arrow_type": "video",
+        "nullable": nullable,
+        "blob_access": "reader",
+    }
+
+    source = artifact(module.probe).decode()
+    assert "from lance_blob import FileRef as _lance_video" in source
+    assert "Video" not in source and "lancedb" not in source
+
+    worker = worker_blob_module(monkeypatch)
+    namespace = {}
+    exec(compile(source, "user_function.py", "exec"), namespace)
+    packaged = namespace["probe"]
+    if class_function:
+        packaged = packaged.__call__
+    assert get_type_hints(packaged) == {
+        "video": Optional[worker.FileRef] if nullable else worker.FileRef,
+        "blob": worker.BlobReader,
+        "frame": int,
+        "return": int,
+    }
+
+
+def test_video_references_in_the_body_bind_the_worker_file_ref(
+    helper_package, monkeypatch
+):
+    module = helper_package(
+        "fx_video_globals",
+        {
+            "__init__.py": """
+                from lancedb import Video
+                from lancedb.functions import function
+
+                _lance_video = 7
+
+                @function
+                def probe(video: Video) -> int:
+                    return _lance_video if isinstance(video, Video) else 0
+            """
+        },
+    )
+    worker = worker_blob_module(monkeypatch)
+    namespace = {}
+    exec(compile(artifact(module.probe), "user_function.py", "exec"), namespace)
+    packaged = namespace["probe"]
+    assert get_type_hints(packaged)["video"] is worker.FileRef
+    assert packaged(worker.FileRef()) == 7
+
+
+def test_video_parameters_are_called_locally_with_any_reference():
+    class LocalVideo:
+        size = 11
+
+    @function
+    def video_bytes(video: Video) -> int:
+        return video.size
+
+    assert video_bytes(LocalVideo()) == 11
+    with pytest.raises(NotImplementedError, match="provided by the Function worker"):
+        Video().open()
+
+
+def test_video_parameter_refusals(helper_package):
+    def probe(video: Video) -> int:
+        return 0
+
+    with pytest.raises(TypeError, match="input_schema cannot describe it"):
+        function(
+            probe,
+            input_schema=pa.schema([pa.field("video", pa.int64())]),
+            output_schema=pa.field("result", pa.int64(), nullable=False),
+        )
+    with pytest.raises(TypeError, match="unsupported Function annotation"):
+
+        @function
+        def videos(video: list[Video]) -> int:
+            return 0
+
+    with pytest.raises(TypeError, match="unsupported Function annotation"):
+
+        @function
+        def copy(video: int) -> Video:
+            return video
+
+    with pytest.raises(ValueError, match="cannot open BlobReader or Video"):
+        function(probe).dry_run(module_batch([0], name="video"))
+
+    module = helper_package(
+        "fx_video_module",
+        {
+            "__init__.py": """
+                from typing import Optional
+
+                from lancedb import Video
+
+                def probe(video: Optional[Video]) -> int:
+                    return 0
+            """
+        },
+    )
+    for worker_api in (False, True):
+        with pytest.raises(TypeError, match="not supported in a module entry"):
+            FunctionDefinition.from_module(
+                module.probe, worker_api=worker_api, code=[module]
+            )
 
 
 @pytest.mark.parametrize(
