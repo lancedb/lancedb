@@ -329,6 +329,17 @@ def lit(
         ``np.timedelta64`` is not supported. ``np.longdouble`` is not supported
         on platforms where it is wider than ``float64``.
 
+    Notes
+    -----
+    A timezone-aware ``datetime`` is compared as an instant, whatever timezone
+    the column has. A naive one is compared as wall-clock time in the column's
+    timezone.
+
+    Selecting an aware ``datetime`` literal returns ``timestamp[us, tz=UTC]``.
+    Cast the literal for another type: ``pa.timestamp("us", tz="Asia/Tokyo")``
+    gives the same instant in that timezone, and ``pa.timestamp("us")`` gives
+    the UTC time without a timezone.
+
     Examples
     --------
     >>> from lancedb.expr import col, lit
