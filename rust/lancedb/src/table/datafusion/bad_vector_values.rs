@@ -66,6 +66,17 @@ pub fn handle_bad_vector_values(
     input: Arc<dyn ExecutionPlan>,
     handling: BadVectorValueHandling,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    handle_bad_vector_values_for_table(input, None, handling)
+}
+
+/// Applies the configured [`BadVectorValueHandling`] strategy to all vector
+/// columns in `input`, using `table_schema` (when present) to determine target
+/// column nullability for [`BadVectorValueHandling::Null`].
+pub(crate) fn handle_bad_vector_values_for_table(
+    input: Arc<dyn ExecutionPlan>,
+    table_schema: Option<&arrow_schema::Schema>,
+    handling: BadVectorValueHandling,
+) -> Result<Arc<dyn ExecutionPlan>> {
     if let BadVectorValueHandling::Fill(fill_value) = handling
         && fill_value.is_nan()
     {
@@ -92,6 +103,7 @@ pub fn handle_bad_vector_values(
         BadVectorValueHandling::Error => wrap_vector_projection(
             input,
             &schema,
+            None,
             &config,
             "reject_nan",
             REJECT_NAN_UDF.clone(),
@@ -99,6 +111,7 @@ pub fn handle_bad_vector_values(
         BadVectorValueHandling::Null => wrap_vector_projection(
             input,
             &schema,
+            table_schema,
             &config,
             "null_bad_vectors",
             NULL_BAD_VECTORS_UDF.clone(),
@@ -107,7 +120,7 @@ pub fn handle_bad_vector_values(
             let udf = Arc::new(datafusion_expr::ScalarUDF::from(FillBadVectorsUdf::new(
                 fill_value,
             )));
-            wrap_vector_projection(input, &schema, &config, "fill_bad_vectors", udf)
+            wrap_vector_projection(input, &schema, None, &config, "fill_bad_vectors", udf)
         }
         BadVectorValueHandling::Drop => {
             let args: Vec<Arc<dyn PhysicalExpr>> = vector_cols
@@ -132,6 +145,7 @@ pub fn handle_bad_vector_values(
 fn wrap_vector_projection(
     input: Arc<dyn ExecutionPlan>,
     schema: &arrow_schema::SchemaRef,
+    table_schema: Option<&arrow_schema::Schema>,
     config: &Arc<ConfigOptions>,
     fn_name: &str,
     udf: Arc<datafusion_expr::ScalarUDF>,
@@ -143,11 +157,24 @@ fn wrap_vector_projection(
         .map(|(idx, field)| {
             let col_expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), idx));
             if is_vector_field(field) {
+                let return_field = match table_schema
+                    .and_then(|target| target.field_with_name(field.name()).ok())
+                {
+                    Some(target_field) if target_field.is_nullable() != field.is_nullable() => {
+                        Arc::new(
+                            field
+                                .as_ref()
+                                .clone()
+                                .with_nullable(target_field.is_nullable()),
+                        )
+                    }
+                    _ => Arc::clone(field),
+                };
                 let wrapped: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
                     &format!("{fn_name}({})", field.name()),
                     udf.clone(),
                     vec![col_expr],
-                    Arc::clone(field),
+                    return_field,
                     config.clone(),
                 ));
                 (wrapped, field.name().clone())
