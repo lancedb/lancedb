@@ -97,10 +97,12 @@ class BlobReader(io.RawIOBase):
         return cls(read_range, size)
 
     def readable(self) -> bool:
-        return not self.closed
+        self._checkClosed()
+        return True
 
     def seekable(self) -> bool:
-        return not self.closed
+        self._checkClosed()
+        return True
 
     def size(self) -> int:
         """Return the blob size without reading its payload."""
