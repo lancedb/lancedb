@@ -7,6 +7,8 @@ import {
   isFloat32Array,
   isUint8Array,
 } from "node:util/types";
+import { DataType, type Vector } from "apache-arrow";
+import { isArrowVector } from "./arrow_type";
 
 export type IntoSql =
   | string
@@ -22,7 +24,10 @@ export type IntoSql =
 const INT64_MIN = -(1n << 63n);
 const INT64_MAX = (1n << 63n) - 1n;
 
-export function toSQL(value: IntoSql | bigint | Float32Array): string {
+export function toSQL(value: IntoSql | bigint | Float32Array | Vector): string {
+  if (isArrowVector(value)) {
+    return arrowVectorToSql(value as Vector);
+  }
   if (typeof value === "bigint") {
     if (value < INT64_MIN || value > INT64_MAX) {
       throw new RangeError(
@@ -41,13 +46,63 @@ export function toSQL(value: IntoSql | bigint | Float32Array): string {
             "Float32Array update values must contain only finite numbers",
           );
         }
-        // A float literal for every element keeps SQL array inference independent of magnitude.
-        return Object.is(element, -0) ? "-0.0" : element.toExponential();
+        return toFloatLiteral(element);
       },
     );
     return `[${elements.join(", ")}]`;
   }
   return toSqlLiteral(value);
+}
+
+/** A float literal for every element keeps SQL array inference independent of magnitude. */
+function toFloatLiteral(value: number): string {
+  return Object.is(value, -0) ? "-0.0" : value.toExponential();
+}
+
+/**
+ * Write a list value that a query returned, which is an Arrow vector.
+ *
+ * Arrow also returns dates, times, timestamps and durations as numbers, and the
+ * SQL literal would lose their unit.  Only numbers of an integer or float type
+ * are written, any other is rejected.
+ */
+function arrowVectorToSql(vector: Vector): string {
+  const type = DataType.isDictionary(vector.type)
+    ? vector.type.dictionary
+    : vector.type;
+  // Lance only accepts literals inside brackets, see `toSqlLiteral`.
+  let hasExpression = false;
+  const elements = Array.from(vector as Iterable<unknown>, (item) => {
+    if (isArrowVector(item)) {
+      hasExpression = true;
+      return arrowVectorToSql(item as Vector);
+    }
+    if (typeof item === "bigint" && DataType.isInt(type)) {
+      hasExpression = true;
+      return `CAST('${item}' AS ${type.isSigned ? "BIGINT" : "BIGINT UNSIGNED"})`;
+    }
+    if (typeof item === "number" && DataType.isFloat(type)) {
+      if (Number.isFinite(item)) {
+        return toFloatLiteral(item);
+      }
+      hasExpression = true;
+      return toSqlLiteral(item);
+    }
+    if (
+      item === null ||
+      typeof item === "string" ||
+      typeof item === "boolean" ||
+      isUint8Array(item) ||
+      (typeof item === "number" && DataType.isInt(type))
+    ) {
+      return toSqlLiteral(item);
+    }
+    throw new Error(
+      `Cannot update a column from an Arrow vector of ${type}. ` +
+        "Write the row with mergeInsert, or use valuesSql.",
+    );
+  }).join(", ");
+  return hasExpression ? `make_array(${elements})` : `[${elements}]`;
 }
 
 function toSqlLiteral(value: IntoSql): string {
