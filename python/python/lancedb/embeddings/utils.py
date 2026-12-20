@@ -86,8 +86,8 @@ AUDIO = Union[str, bytes, List[str], List[bytes], pa.Array, pa.ChunkedArray, np.
 
 class RateLimiter:
     def __init__(self, max_calls: int = 1, period: float = 1.0):
-        if math.isnan(period):
-            raise ValueError("period must not be NaN")
+        if not math.isfinite(period):
+            raise ValueError("period must be finite, got NaN or infinity")
         self.period = period
         self.max_calls = max(1, min(sys.maxsize, math.floor(max_calls)))
 
@@ -96,8 +96,8 @@ class RateLimiter:
         self._lock = threading.RLock()
 
     def _check_sleep(self) -> float:
-        if math.isnan(self.period):
-            raise ValueError("period must not be NaN")
+        if not math.isfinite(self.period):
+            raise ValueError("period must be finite, got NaN or infinity")
         current_time = time.monotonic()
         period_remaining = (self._last_reset + self.period) - current_time
 

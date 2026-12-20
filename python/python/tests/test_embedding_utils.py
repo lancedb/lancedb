@@ -559,3 +559,13 @@ def test_retry_malformed_metadata_allows_transient_error():
         retry_with_exponential_backoff(request, initial_delay=0, max_retries=1)()
         == "ok"
     )
+
+
+@pytest.mark.parametrize("period", [float("inf"), float("-inf")])
+def test_rate_limiter_infinite_period(period):
+    with pytest.raises(ValueError, match="finite"):
+        RateLimiter(period=period)
+    limiter = RateLimiter()
+    limiter.period = period
+    with pytest.raises(ValueError, match="finite"):
+        limiter(lambda: None)()
