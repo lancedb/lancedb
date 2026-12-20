@@ -516,6 +516,59 @@ def test_create_table_all_null_vector_column(mem_db: DBConnection):
     assert table.count_rows() == 2
 
 
+@pytest.mark.parametrize(
+    ("list_type", "values"),
+    [
+        (pa.list_(pa.float32()), [[], []]),
+        (pa.large_list(pa.float32()), [[], []]),
+        (pa.list_(pa.int64()), [[], []]),
+        (pa.list_(pa.float32()), [[], None]),
+    ],
+)
+def test_create_table_all_empty_vector_column(mem_db: DBConnection, list_type, values):
+    # A vector column can arrive with only empty lists (or empty lists mixed
+    # with nulls), e.g. placeholder rows before embeddings are populated.
+    # Schema inference must not infer a 0-dim FixedSizeList and should keep the
+    # column as a variable-length list.
+    data = pa.table(
+        {
+            "id": pa.array([1, 2]),
+            "vector": pa.array(values, type=list_type),
+        }
+    )
+
+    table = mem_db.create_table("all_empty_vector", data=data, mode="overwrite")
+
+    vector_field = table.schema.field("vector")
+    assert vector_field.type == list_type
+
+    result = table.to_arrow()
+    assert result.num_rows == 2
+    assert result.column("vector").to_pylist() == values
+    assert table.count_rows() == 2
+
+
+def test_create_table_mostly_empty_vector_column_drop_bad_vectors(
+    mem_db: DBConnection,
+):
+    # When empty lists outnumber valid vectors, modal dimension inference
+    # should ignore length-0 rows and infer the non-empty vector dimension so
+    # on_bad_vectors="drop" removes the empty rows.
+    data = pa.table(
+        {
+            "id": pa.array([1, 2, 3]),
+            "vector": pa.array([[], [], [1.0, 2.0]], type=pa.list_(pa.float32())),
+        }
+    )
+
+    table = mem_db.create_table("mostly_empty_vector", data=data, on_bad_vectors="drop")
+
+    assert table.schema.field("vector").type == pa.list_(pa.float32(), 2)
+    result = table.to_arrow()
+    assert result.column("id").to_pylist() == [3]
+    assert result.column("vector").to_pylist() == [[1.0, 2.0]]
+
+
 @pytest.mark.asyncio
 async def test_create_table_async_infers_large_int_vectors(
     mem_db_async: AsyncConnection,

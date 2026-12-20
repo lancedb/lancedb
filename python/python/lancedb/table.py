@@ -10428,10 +10428,11 @@ def _infer_target_schema(
             # Use the most common length of the list as the dimensions
             dim = _modal_list_size(peeked.column(i))
 
-            if dim is None:
-                # Every list entry is null (e.g. embeddings not computed yet),
-                # so the dimension is unknowable. Leave the column as a
-                # variable-length list instead of guessing a fixed size.
+            if dim is None or dim <= 0:
+                # Every list entry is null or empty (e.g. embeddings not
+                # computed yet), so the dimension is unknowable. Leave the
+                # column as a variable-length list instead of guessing a fixed
+                # size.
                 continue
 
             # Determine target type based on value type
@@ -10496,10 +10497,16 @@ def _infer_target_schema(
 
 
 def _modal_list_size(arr: Union[pa.ListArray, pa.ChunkedArray]) -> Optional[int]:
-    # Use the most common length of the list as the dimensions. pyarrow's
-    # `mode` skips nulls, so an all-null column yields an empty result; return
-    # None in that case so the caller can keep a variable-length list.
-    modes = pc.mode(pc.list_value_length(arr))
+    # Use the most common positive length of the list as the dimensions.
+    # pyarrow's `mode` skips nulls, and filtering to positive lengths avoids
+    # inferring an invalid 0-dim fixed-size list when rows are empty. Return
+    # None when no positive-length entry exists so the caller keeps a
+    # variable-length list.
+    lengths = pc.list_value_length(arr)
+    lengths = pc.filter(lengths, pc.greater(lengths, 0))
+    if len(lengths) == 0:
+        return None
+    modes = pc.mode(lengths)
     if len(modes) == 0:
         return None
     return modes[0].as_py()["mode"]
