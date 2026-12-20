@@ -65,12 +65,17 @@ class WatsonxReranker(Reranker):
         https://cloud.ibm.com/docs/apis/watsonx-ai#text-rerank
 
     Supported rerank models:
-        https://dataplatform.cloud.ibm.com/docs/content/wsj/analyze-data/fm-models-embed.html?context=wx#rerank
+        GET https://us-south.ml.cloud.ibm.com/ml/v1/foundation_model_specs?version=2026-12-20&filters=function_rerank
+        Use the region from your service URL.
+
+    ``_relevance_score`` calibration depends on the model.  Re-tune fixed score
+    cutoffs when changing models, or pin ``model_name`` explicitly.
 
     Parameters
     ----------
     model_name : str, default "intfloat/multilingual-e5-large"
-        The ID of the rerank model to use.
+        The ID of the rerank model to use.  Query the model list API above for
+        the models available in your service region.
     column : str, default "text"
         The name of the column to use as input to the reranker.
     top_n : int, optional
