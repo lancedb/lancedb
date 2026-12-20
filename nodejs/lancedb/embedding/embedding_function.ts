@@ -4,8 +4,6 @@
 import "reflect-metadata";
 import {
   DataType,
-  Field,
-  FixedSizeList,
   Float,
   Float32,
   type IntoVector,
@@ -173,50 +171,39 @@ export abstract class EmbeddingFunction<
   vectorField(
     optionsOrDatatype?: Partial<FieldOptions> | DataType,
   ): [DataType, Map<string, EmbeddingFunction>] {
-    let dtype: DataType | undefined;
+    let dtype: DataType;
     let vectorType: DataType;
     let dims: number | undefined = this.ndims();
 
     if (optionsOrDatatype === undefined) {
-      dtype = new Float32();
+      dtype = sanitizeType(this.embeddingDataType() ?? new Float32());
     } else if (isFieldOptions(optionsOrDatatype)) {
       // `func.vectorField({ datatype: new Float32(), dims: 10 })`
       // or `func.vectorField({ dims: 10 })`
       dims = dims ?? optionsOrDatatype.dims;
-      dtype =
-        optionsOrDatatype.datatype !== undefined
-          ? sanitizeType(optionsOrDatatype.datatype)
-          : undefined;
+      dtype = sanitizeType(
+        optionsOrDatatype.datatype ?? this.embeddingDataType() ?? new Float32(),
+      );
     } else {
       // `func.vectorField(new Float32())`
       dtype = sanitizeType(optionsOrDatatype);
     }
 
-    if (dtype !== undefined) {
-      // `func.vectorField(new FixedSizeList(dims, new Field("item", new Float32(), true)))`
-      // or `func.vectorField({datatype: new FixedSizeList(dims, new Field("item", new Float32(), true))})`
-      if (isFixedSizeList(dtype)) {
-        vectorType = dtype;
-        // `func.vectorField(new Float32())`
-        // or `func.vectorField({datatype: new Float32()})`
-      } else if (isFloat(dtype)) {
-        // No `ndims` impl and no `{dims: n}` provided;
-        if (dims === undefined) {
-          throw new Error("ndims is required for vector field");
-        }
-        vectorType = newVectorType(dims, dtype);
-      } else {
-        throw new Error(
-          "Expected FixedSizeList or Float as datatype for vector field",
-        );
-      }
-    } else {
+    // `func.vectorField(new FixedSizeList(dims, new Field("item", new Float32(), true)))`
+    // or `func.vectorField({datatype: new FixedSizeList(dims, new Field("item", new Float32(), true))})`
+    if (isFixedSizeList(dtype)) {
+      vectorType = dtype;
+      // `func.vectorField(new Float32())`
+      // or `func.vectorField({datatype: new Float32()})`
+    } else if (isFloat(dtype)) {
+      // No `ndims` impl and no `{dims: n}` provided;
       if (dims === undefined) {
         throw new Error("ndims is required for vector field");
       }
-      vectorType = new FixedSizeList(
-        dims,
-        new Field("item", new Float32(), true),
+      vectorType = newVectorType(dims, dtype);
+    } else {
+      throw new Error(
+        "Expected FixedSizeList or Float as datatype for vector field",
       );
     }
     const metadata = new Map<string, EmbeddingFunction>();
