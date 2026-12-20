@@ -69,7 +69,7 @@ class WatsonxReranker(Reranker):
 
     Parameters
     ----------
-    model_name : str, default "cross-encoder/ms-marco-minilm-l-12-v2"
+    model_name : str, default "intfloat/multilingual-e5-large"
         The ID of the rerank model to use.
     column : str, default "text"
         The name of the column to use as input to the reranker.
@@ -98,7 +98,7 @@ class WatsonxReranker(Reranker):
 
     def __init__(
         self,
-        model_name: str = "cross-encoder/ms-marco-minilm-l-12-v2",
+        model_name: str = "intfloat/multilingual-e5-large",
         column: str = "text",
         top_n: Optional[int] = None,
         return_score: str = "relevance",
