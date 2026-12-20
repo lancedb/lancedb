@@ -2546,9 +2546,8 @@ impl<S: HttpSend> RemoteTable<S> {
         let streams = if let Some((deadline, timeout)) = deadline {
             tokio::time::timeout_at(deadline, streams)
                 .await
-                .map_err(|_| Error::Other {
+                .map_err(|_| Error::Timeout {
                     message: format!("Query timeout after {} ms", timeout.as_millis()),
-                    source: None,
                 })??
         } else {
             streams.await?
