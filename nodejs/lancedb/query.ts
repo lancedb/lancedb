@@ -19,6 +19,7 @@ import {
   tableFromIPC,
   vectorFromArray,
 } from "./arrow";
+import { isArrowVector } from "./arrow_type";
 import { isBlobDescriptorField, isBlobField } from "./blob";
 import {
   InvalidInputError,
@@ -395,15 +396,6 @@ function isIterable(value: object): value is Iterable<unknown> {
 function isMapRow(value: unknown): value is Iterable<[unknown, unknown]> {
   return (
     isObject(value) && typeof value.toArray === "function" && isIterable(value)
-  );
-}
-
-function isArrowVector(value: unknown): value is Iterable<unknown> {
-  return (
-    isObject(value) &&
-    typeof value.length === "number" &&
-    typeof value.get === "function" &&
-    isIterable(value)
   );
 }
 

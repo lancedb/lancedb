@@ -1547,6 +1547,130 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       ).toThrow(/field items\[0\]\.bytes at row 0/);
     });
 
+    it("will accept the rows of an Arrow table as records", async function () {
+      const doc = new Struct([
+        new Field("title", new Utf8(), true),
+        new Field(
+          "pages",
+          new List(new Field("item", new Int64(), true)),
+          true,
+        ),
+      ]);
+      const entries = new Struct([
+        new Field("key", new Utf8(), false),
+        new Field("value", doc, true),
+      ]);
+      const schema = new Schema([
+        new Field(
+          "vector",
+          new FixedSizeList(2, new Field("item", new Float32(), true)),
+          true,
+        ),
+        new Field("doc", doc, true),
+        new Field("docs", new List(new Field("item", doc, true)), true),
+        new Field(
+          "byName",
+          new Map_(new Field("entries", entries, false)),
+          true,
+        ),
+      ]);
+      const value = { title: "a", pages: [1n, null] };
+      const table = makeArrowTable(
+        [
+          {
+            vector: [1.5, 2],
+            doc: value,
+            docs: [value, null],
+            byName: new Map([["x", value]]),
+          },
+          { vector: null, doc: null, docs: [], byName: null },
+        ],
+        { schema },
+      );
+      const plain = (rows: unknown) =>
+        JSON.parse(
+          JSON.stringify(rows, (_key, item) =>
+            typeof item === "bigint" ? `${item}n` : item,
+          ),
+        );
+      const expected = plain(table.toArray());
+      expect(expected[0].docs[0]).toEqual({ title: "a", pages: ["1n", null] });
+
+      // Rows made by the version of Arrow under test, also after a spread.
+      const rows = tableFromIPC(await fromTableToBuffer(table)).toArray();
+      for (const records of [
+        rows,
+        rows.map((row: Record<string, unknown>) => ({ ...row })),
+      ]) {
+        expect(plain(makeArrowTable(records, { schema }).toArray())).toEqual(
+          expected,
+        );
+      }
+
+      const [first] = rows;
+      const inferred = makeArrowTable([
+        { vector: first.vector, doc: first.doc },
+      ]);
+      expect(inferred.getChild("vector")?.type.toString()).toBe(
+        "FixedSizeList[2]<Float32>",
+      );
+      expect(plain(inferred.toArray())).toEqual([
+        { vector: [1.5, 2], doc: { title: "a", pages: ["1n", null] } },
+      ]);
+    });
+
+    it("will reject Arrow map rows with a duplicate key", function () {
+      const entries = vectorFromArray(
+        [
+          { key: "x", value: 1 },
+          { key: "x", value: 2 },
+        ],
+        new Struct([
+          new Field("key", new Utf8(), false),
+          new Field("value", new Int32(), true),
+        ]),
+      );
+      const map = arrowMakeData({
+        type: new Map_(new Field("entries", entries.type, false)),
+        length: 1,
+        nullCount: 0,
+        valueOffsets: Int32Array.of(0, 2),
+        child: entries.data[0],
+      });
+      const nested = arrowMakeData({
+        type: new Struct([new Field("map", map.type, true)]),
+        length: 1,
+        nullCount: 0,
+        children: [map],
+      });
+
+      for (const [name, data] of Object.entries({ map, nested })) {
+        const schema = new Schema([new Field(name, data.type, true)]);
+        const source = new ArrowTable(
+          schema,
+          new ArrowRecordBatch(
+            schema,
+            arrowMakeData({
+              type: new Struct(schema.fields),
+              length: 1,
+              nullCount: 0,
+              children: [data],
+            }),
+          ),
+        );
+        const [row] = source.toArray();
+        expect([...(name === "map" ? row.map : row.nested.map)]).toEqual([
+          ["x", 1],
+          ["x", 2],
+        ]);
+        for (const record of [row, { ...row }]) {
+          expect(() => makeArrowTable([record], { schema })).toThrow(
+            "Cannot convert an Arrow map with a duplicate key to a Map",
+          );
+        }
+      }
+    });
+
     it("will ignore generated dictionary IDs when comparing inferred types", function () {
       const table = makeArrowTable([{ str: "a" }, { str: "b" }], {
         dictionaryEncodeStrings: true,
