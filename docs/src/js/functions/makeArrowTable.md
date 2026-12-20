@@ -56,6 +56,9 @@ A value that only some records leave out is null.  Writing it to a column that
 is not nullable fails, like an explicit null.  The same applies to a field that a
 struct inside a list or map leaves out.
 
+An empty object in a struct column is a struct whose fields are all null, not a
+null struct.  If no record sets a field of the struct, a schema is required.
+
 A field that is not part of the provided schema is an error, at any depth.  A
 field whose value is `undefined` is ignored.
 
