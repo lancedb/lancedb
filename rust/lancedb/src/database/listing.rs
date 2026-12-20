@@ -927,35 +927,15 @@ impl ListingDatabase {
 
         // An interval of 0 explicitly disables auto cleanup and takes precedence
         // over older_than, including values already present in the request.
-        let auto_cleanup_interval = overrides
-            .auto_cleanup_interval
-            .or(self.new_table_config.auto_cleanup_interval);
-        let auto_cleanup_older_than_secs = overrides
-            .auto_cleanup_older_than_secs
-            .or(self.new_table_config.auto_cleanup_older_than_secs);
-        if auto_cleanup_interval == Some(0) {
-            write_params.auto_cleanup = None;
-        } else {
-            if let Some(interval) = auto_cleanup_interval {
-                let mut auto_cleanup = write_params.auto_cleanup.unwrap_or_default();
-                auto_cleanup.interval = interval as usize;
-                write_params.auto_cleanup = Some(auto_cleanup);
-            }
-            if let Some(older_than_secs) = auto_cleanup_older_than_secs {
-                let older_than = i64::try_from(older_than_secs)
-                    .ok()
-                    .and_then(chrono::TimeDelta::try_seconds)
-                    .ok_or_else(|| Error::InvalidInput {
-                        message: format!(
-                            "auto_cleanup_older_than_secs={} is out of range",
-                            older_than_secs
-                        ),
-                    })?;
-                let mut auto_cleanup = write_params.auto_cleanup.unwrap_or_default();
-                auto_cleanup.older_than = older_than;
-                write_params.auto_cleanup = Some(auto_cleanup);
-            }
-        }
+        apply_auto_cleanup(
+            &mut write_params,
+            overrides
+                .auto_cleanup_interval
+                .or(self.new_table_config.auto_cleanup_interval),
+            overrides
+                .auto_cleanup_older_than_secs
+                .or(self.new_table_config.auto_cleanup_older_than_secs),
+        )?;
 
         ensure_blob_storage_version(&data_schema, &mut write_params);
 
@@ -1731,6 +1711,42 @@ impl Database for ListingDatabase {
     }
 }
 
+/// Apply auto cleanup settings to write parameters.
+///
+/// An interval of zero disables cleanup and takes precedence over the age.
+pub(crate) fn apply_auto_cleanup(
+    params: &mut lance::dataset::WriteParams,
+    interval: Option<u64>,
+    older_than_secs: Option<u64>,
+) -> Result<()> {
+    if interval == Some(0) {
+        params.auto_cleanup = None;
+        return Ok(());
+    }
+
+    if let Some(interval) = interval {
+        let interval = usize::try_from(interval).map_err(|_| Error::InvalidInput {
+            message: format!("auto_cleanup_interval={} is out of range", interval),
+        })?;
+        let auto_cleanup = params.auto_cleanup.get_or_insert_with(Default::default);
+        auto_cleanup.interval = interval;
+    }
+    if let Some(older_than_secs) = older_than_secs {
+        let older_than = i64::try_from(older_than_secs)
+            .ok()
+            .and_then(chrono::TimeDelta::try_seconds)
+            .ok_or_else(|| Error::InvalidInput {
+                message: format!(
+                    "auto_cleanup_older_than_secs={} is out of range",
+                    older_than_secs
+                ),
+            })?;
+        let auto_cleanup = params.auto_cleanup.get_or_insert_with(Default::default);
+        auto_cleanup.older_than = older_than;
+    }
+    Ok(())
+}
+
 /// Parse the request-level `new_table_*` creation keys into overrides and
 /// strip them from the store options in one step: every create path that
 /// honors them must also keep them out of the object store.
@@ -1857,6 +1873,107 @@ mod tests {
             .map(|b| b.num_rows())
             .sum();
         assert_eq!(rows, 2, "the table must live in the session's store");
+    }
+
+    #[test]
+    fn request_cleanup_overrides_are_applied_and_removed_from_storage_options() {
+        let mut params = lance::dataset::WriteParams {
+            store_params: Some(ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_static_options(HashMap::from([
+                        (OPT_AUTO_CLEANUP_INTERVAL.to_string(), "7".to_string()),
+                        (
+                            OPT_AUTO_CLEANUP_OLDER_THAN_SECS.to_string(),
+                            "3600".to_string(),
+                        ),
+                        ("region".to_string(), "us-west-2".to_string()),
+                    ])),
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let overrides = take_request_creation_overrides(&mut params).unwrap();
+        apply_auto_cleanup(
+            &mut params,
+            overrides.auto_cleanup_interval,
+            overrides.auto_cleanup_older_than_secs,
+        )
+        .unwrap();
+        assert_eq!(params.auto_cleanup.as_ref().unwrap().interval, 7);
+        assert_eq!(
+            params.auto_cleanup.as_ref().unwrap().older_than,
+            chrono::TimeDelta::try_hours(1).unwrap()
+        );
+        let options = params
+            .store_params
+            .unwrap()
+            .storage_options()
+            .cloned()
+            .unwrap();
+        assert_eq!(options.get("region").map(String::as_str), Some("us-west-2"));
+        assert!(!options.contains_key(OPT_AUTO_CLEANUP_INTERVAL));
+        assert!(!options.contains_key(OPT_AUTO_CLEANUP_OLDER_THAN_SECS));
+    }
+
+    #[test]
+    fn zero_cleanup_interval_overrides_request_age() {
+        let mut params = lance::dataset::WriteParams {
+            auto_cleanup: Some(Default::default()),
+            ..Default::default()
+        };
+        apply_auto_cleanup(&mut params, Some(0), Some(u64::MAX)).unwrap();
+        assert!(params.auto_cleanup.is_none());
+    }
+
+    #[tokio::test]
+    async fn request_cleanup_overrides_connection_defaults_on_create() {
+        let (_tempdir, mut db) = setup_database().await;
+        db.new_table_config = NewTableConfig {
+            auto_cleanup_interval: Some(10),
+            auto_cleanup_older_than_secs: Some(7200),
+            ..Default::default()
+        };
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let store_params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([
+                    (OPT_AUTO_CLEANUP_INTERVAL.to_string(), "7".to_string()),
+                    (
+                        OPT_AUTO_CLEANUP_OLDER_THAN_SECS.to_string(),
+                        "3600".to_string(),
+                    ),
+                ]),
+            ))),
+            ..Default::default()
+        };
+        let table = db
+            .create_table(CreateTableRequest {
+                name: "overrides".to_string(),
+                namespace_path: vec![],
+                data: Box::new(RecordBatch::new_empty(schema)) as Box<dyn Scannable>,
+                mode: CreateTableMode::Create,
+                write_options: WriteOptions {
+                    lance_write_params: Some(lance::dataset::WriteParams {
+                        store_params: Some(store_params),
+                        ..Default::default()
+                    }),
+                },
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        let table = table.as_any().downcast_ref::<NativeTable>().unwrap();
+        let config = &table.manifest().await.unwrap().config;
+        assert_eq!(
+            config.get("lance.auto_cleanup.interval"),
+            Some(&"7".to_string())
+        );
+        assert_eq!(
+            config.get("lance.auto_cleanup.older_than"),
+            Some(&"1h".to_string())
+        );
     }
 
     mod strip_new_table_creation_keys {
