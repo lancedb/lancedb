@@ -893,6 +893,7 @@ describe.each(arrowVersions)(
       async (iso) => {
         const db = await connect(tmpDir.name);
         const timestamp = new arrow.TimestampMillisecond("UTC");
+        const seconds = new arrow.TimestampSecond();
         const schema = new arrow.Schema([
           new arrow.Field("at", timestamp, true),
           new arrow.Field("day", new arrow.DateDay(), true),
@@ -901,13 +902,28 @@ describe.each(arrowVersions)(
             new arrow.List(new arrow.Field("item", timestamp, true)),
             true,
           ),
+          new arrow.Field("atSeconds", seconds, true),
+          new arrow.Field(
+            "historySeconds",
+            new arrow.List(new arrow.Field("item", seconds, true)),
+            true,
+          ),
           new arrow.Field("label", new arrow.Utf8(), true),
         ]);
         const at = new Date(iso);
         const ordinary = new Date("2025-01-02T03:04:05.123Z");
         const table = await db.createTable(
           "extended_year_dates",
-          [{ at, day: at, history: [ordinary, at], label: "initial" }],
+          [
+            {
+              at,
+              day: at,
+              history: [ordinary, at],
+              atSeconds: at,
+              historySeconds: [ordinary, at],
+              label: "initial",
+            },
+          ],
           { schema },
         );
 
@@ -915,6 +931,8 @@ describe.each(arrowVersions)(
           at,
           day: at,
           history: [ordinary.toISOString(), at, null],
+          atSeconds: at,
+          historySeconds: [ordinary, at, null],
           label: at,
         };
         await table.update({
@@ -931,6 +949,12 @@ describe.each(arrowVersions)(
         expect(Array.from(row.history)).toEqual([
           ordinary.getTime(),
           at.getTime(),
+          null,
+        ]);
+        expect(row.atSeconds).toBe(Math.floor(at.getTime() / 1000) * 1000);
+        expect(Array.from(row.historySeconds)).toEqual([
+          Math.floor(ordinary.getTime() / 1000) * 1000,
+          Math.floor(at.getTime() / 1000) * 1000,
           null,
         ]);
         expect(row.label).toBe(iso);

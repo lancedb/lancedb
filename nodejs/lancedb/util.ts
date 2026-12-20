@@ -7,7 +7,7 @@ import {
   isFloat32Array,
   isUint8Array,
 } from "node:util/types";
-import { DataType, DateUnit } from "apache-arrow";
+import { DataType, DateUnit, TimeUnit } from "apache-arrow";
 import { isLargeList } from "./arrow_type";
 
 export type IntoSql =
@@ -106,9 +106,16 @@ function toSqlLiteral(value: IntoSql, type?: DataType): string {
   } else if (isDate(value)) {
     const iso = Date.prototype.toISOString.call(value);
     if (isTemporalColumn(type)) {
-      // Arrow's SQL parser requires four-digit years. A typed timestamp
-      // literal preserves the epoch milliseconds without parsing the year.
+      // Use a typed epoch literal to bypass Arrow's four-digit year parser.
       const millis = Date.prototype.getTime.call(value);
+      if (
+        type !== undefined &&
+        DataType.isTimestamp(type) &&
+        type.unit === TimeUnit.SECOND
+      ) {
+        // Ingestion floors fractional seconds, including before the epoch.
+        return `arrow_cast(${Math.floor(millis / 1000)}, 'Timestamp(Second, Some("UTC"))')`;
+      }
       return `arrow_cast(${millis}, 'Timestamp(Millisecond, Some("UTC"))')`;
     }
     return `'${iso}'`;
