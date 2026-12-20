@@ -3064,6 +3064,12 @@ class LanceQueryBuilder(ABC):
         and also the "_distance" column which is the distance between the query
         vector and the returned vector.
 
+        On Embedded tables, Blob exports that require the base scanner (such as
+        lazy Blob exports) raise ``NotImplementedError`` with real-time reads.
+        Select only non-Blob columns to export current rows, or call
+        ``use_rte(False)`` on the query for a base-only Blob export that
+        excludes un-compacted writes.
+
         Parameters
         ----------
         flatten: Optional[Union[int, bool]]
@@ -8197,6 +8203,12 @@ class AsyncQueryBase(object):
         [to_batches][lancedb.query.AsyncQueryBase.to_batches] and convert each batch to
         pandas separately.
 
+        On Embedded tables, Blob exports that require the base scanner (such as
+        lazy Blob exports) raise ``NotImplementedError`` with real-time reads.
+        Select only non-Blob columns to export current rows, or call
+        ``use_rte(False)`` on the query for a base-only Blob export that
+        excludes un-compacted writes.
+
         Examples
         --------
 
@@ -10658,6 +10670,12 @@ class BaseQueryBuilder(object):
         expect a large number of results, you may want to use
         [to_batches][lancedb.query.AsyncQueryBase.to_batches] and convert each batch to
         pandas separately.
+
+        On Embedded tables, Blob exports that require the base scanner (such as
+        lazy Blob exports) raise ``NotImplementedError`` with real-time reads.
+        Select only non-Blob columns to export current rows, or call
+        ``use_rte(False)`` on the query for a base-only Blob export that
+        excludes un-compacted writes.
 
         Examples
         --------

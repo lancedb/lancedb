@@ -3729,6 +3729,12 @@ class Table(ABC):
         For larger results, iterate over ``table.search().to_batches()``
         and convert each batch with ``batch.to_pandas()``.
 
+        On Embedded tables, Blob exports that require the base scanner (such as
+        lazy Blob exports) raise ``NotImplementedError`` with real-time reads.
+        Pass only non-Blob columns in ``columns`` to export current rows. For a
+        base-only Blob export, use ``use_rte(False)`` on a query before calling
+        its ``to_pandas()``. This excludes un-compacted writes.
+
         Parameters
         ----------
         blob_mode: str, default "lazy"
@@ -7912,6 +7918,12 @@ class LanceTable(Table):
     ) -> "pd.DataFrame":
         """Return the table as a pandas DataFrame.
 
+        On Embedded tables, Blob exports that require the base scanner (such as
+        lazy Blob exports) raise ``NotImplementedError`` with real-time reads.
+        Pass only non-Blob columns in ``columns`` to export current rows. For a
+        base-only Blob export, use ``use_rte(False)`` on a query before calling
+        its ``to_pandas()``. This excludes un-compacted writes.
+
         Parameters
         ----------
         blob_mode: str, default "lazy"
@@ -11047,6 +11059,12 @@ class AsyncTable:
         **kwargs,
     ) -> "pd.DataFrame":
         """Return the table as a pandas DataFrame.
+
+        On Embedded tables, Blob exports that require the base scanner (such as
+        lazy Blob exports) raise ``NotImplementedError`` with real-time reads.
+        Pass only non-Blob columns in ``columns`` to export current rows. For a
+        base-only Blob export, use ``use_rte(False)`` on a query before calling
+        its ``to_pandas()``. This excludes un-compacted writes.
 
         Parameters
         ----------
