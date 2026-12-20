@@ -76,6 +76,14 @@ class SentenceTransformerEmbeddings(TextEmbeddingFunction):
         """
         return self.get_embedding_model()
 
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if update and not update.keys().isdisjoint(
+            ("name", "revision", "trust_remote_code", "device")
+        ):
+            copied._ndims = None
+        return copied
+
     def ndims(self):
         if self._ndims is None:
             self._ndims = len(self.generate_embeddings(["foo"])[0])
