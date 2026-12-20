@@ -2422,6 +2422,63 @@ def test_open_clip_transfers_text_tokens_once(monkeypatch):
     provider._model.encode_text.assert_called_once_with(tokens.to.return_value)
 
 
+@pytest.mark.parametrize(
+    ("update", "expected_width"),
+    [
+        ({"name": "second-model"}, 3),
+        ({"pretrained": "second-checkpoint"}, 3),
+        ({"device": "cuda"}, 2),
+    ],
+    ids=["model", "checkpoint", "device"],
+)
+def test_open_clip_model_copy_reloads_backend(monkeypatch, update, expected_width):
+    from lancedb.embeddings import open_clip
+
+    def load(name, *, pretrained):
+        model = MagicMock()
+        width = 2 if (name, pretrained) == ("first-model", "first-checkpoint") else 3
+        model.encode_text.return_value.cpu.return_value.numpy.return_value = np.ones(
+            (1, width)
+        )
+        return model, None, MagicMock()
+
+    backend = SimpleNamespace(
+        create_model_and_transforms=MagicMock(side_effect=load),
+        get_tokenizer=MagicMock(side_effect=lambda _: MagicMock()),
+    )
+    modules = {"open_clip": backend, "torch": SimpleNamespace(no_grad=nullcontext)}
+    monkeypatch.setattr(
+        open_clip, "attempt_import_or_raise", lambda name, *_: modules[name]
+    )
+    provider = (
+        get_registry()
+        .get("open-clip")
+        .create(name="first-model", pretrained="first-checkpoint", normalize=False)
+    )
+    assert provider.ndims() == 2
+
+    updated = provider.model_copy(update=update)
+
+    assert updated.ndims() == expected_width
+    assert updated.compute_query_embeddings("hello")[0].shape == (expected_width,)
+    backend.create_model_and_transforms.assert_called_with(
+        updated.name, pretrained=updated.pretrained
+    )
+    backend.get_tokenizer.assert_called_with(updated.name)
+    assert updated._tokenizer is not provider._tokenizer
+    assert updated._preprocess is not provider._preprocess
+    updated._model.to.assert_called_once_with(updated.device)
+    updated._model.eval.assert_called_once_with()
+    provider._model.to.assert_called_once_with("cpu")
+    assert provider.ndims() == 2
+    assert provider.compute_query_embeddings("hello")[0].shape == (2,)
+
+    unchanged_backend = updated.model_copy(update={"batch_size": 2})
+    assert unchanged_backend.ndims() == expected_width
+    assert unchanged_backend._model is updated._model
+    assert backend.create_model_and_transforms.call_count == 2
+
+
 def test_open_clip_opens_percent_encoded_file_uri(tmp_path):
     """OpenCLIP should decode local file URIs before opening them."""
     Image = pytest.importorskip("PIL.Image")
