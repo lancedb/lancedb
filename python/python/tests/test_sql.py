@@ -292,6 +292,37 @@ def test_parameters_must_be_a_collection(parameters):
         to_parameter_batch(parameters)
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(np.array([], dtype=np.float32), id="numpy-float32"),
+        pytest.param(np.array([], dtype=np.int64), id="numpy-int64"),
+        pytest.param(pa.array([], type=pa.float32()), id="pyarrow-array"),
+        pytest.param(pa.chunked_array([], type=pa.float32()), id="chunked-empty"),
+        pytest.param(
+            pa.chunked_array([pa.array([], type=pa.float32())]),
+            id="chunked-empty-chunk",
+        ),
+    ],
+)
+@pytest.mark.parametrize("named", [False, True], ids=["positional", "named"])
+def test_empty_vector_parameter_raises_value_error(value, named):
+    parameters = {"vector": value} if named else [value]
+    with pytest.raises(ValueError, match="vector query parameter must not be empty"):
+        to_parameter_batch(parameters)
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["positional", "named"])
+def test_empty_list_scalar_parameter_is_preserved(named):
+    scalar = pa.scalar([], type=pa.list_(pa.float32()))
+    batch = to_parameter_batch({"items": scalar} if named else [scalar])
+    assert batch is not None
+    assert batch.num_rows == 1
+    assert batch.schema.names == ["items" if named else "1"]
+    assert batch.schema.types == [pa.list_(pa.float32())]
+    assert batch.column(0).to_pylist() == [[]]
+
+
 @pytest.mark.asyncio
 async def test_async_execute_query_sends_parameters_as_a_batch():
     native = FakeNativeConnection()
