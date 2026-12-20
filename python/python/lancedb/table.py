@@ -161,6 +161,7 @@ from .query import (
     _validate_u32_query_option,
 )
 from .util import (
+    _arrow_scalar_to_query_vector,
     _series_to_query_vector,
     _unwrap_rank1_tensor_type,
     add_note,
@@ -684,6 +685,7 @@ _VectorSearchInput = Union[
     PathLike[str],
     _ImageSearchInput,
     _ArrowSearchInput,
+    pa.ListScalar,
     "pd.Series",
     "pl.Series",
 ]
@@ -5003,8 +5005,9 @@ class Table(ABC):
 
             - If "auto" then the query type is inferred from the query;
 
-                - If `query` is a list, tuple, NumPy array, Arrow array, or a
-                pandas or polars Series of numbers, the query type is "vector";
+                - If `query` is a list, tuple, NumPy array, Arrow array, Arrow
+                list scalar, or a pandas or polars Series of numbers, the query
+                type is "vector";
 
                 - If `query` is a PIL.Image.Image then either do vector search,
                 or raise an error if no corresponding embedding function is found.
@@ -5046,7 +5049,7 @@ class Table(ABC):
             - and also the "_distance" column which is the distance between the query
             vector and the returned vector.
         """
-        query = _series_to_query_vector(query)
+        query = _arrow_scalar_to_query_vector(_series_to_query_vector(query))
         if isinstance(query, FullTextQuery):
             query_type = "fts"
         if (
@@ -11857,7 +11860,9 @@ class AsyncTable:
     @overload
     async def search(
         self,
-        query: Union[VEC, "PIL.Image.Image", Tuple, "pd.Series", "pl.Series"],
+        query: Union[
+            VEC, "PIL.Image.Image", Tuple, pa.ListScalar, "pd.Series", "pl.Series"
+        ],
         vector_column_name: Optional[str] = None,
         query_type: Literal["auto"] = ...,
         ordering_field_name: Optional[str] = None,
@@ -11890,6 +11895,7 @@ class AsyncTable:
             "PIL.Image.Image",
             Tuple,
             FullTextQuery,
+            pa.ListScalar,
             "pd.Series",
             "pl.Series",
         ],
@@ -11912,6 +11918,7 @@ class AsyncTable:
                 "PIL.Image.Image",
                 Tuple,
                 FullTextQuery,
+                pa.ListScalar,
                 "pd.Series",
                 "pl.Series",
             ]
@@ -11963,8 +11970,9 @@ class AsyncTable:
 
             - If "auto" then the query type is inferred from the query;
 
-                - If `query` is a list, tuple, NumPy array, Arrow array, or a
-                pandas or polars Series of numbers, the query type is "vector";
+                - If `query` is a list, tuple, NumPy array, Arrow array, Arrow
+                list scalar, or a pandas or polars Series of numbers, the query
+                type is "vector";
 
                 - If `query` is a PIL.Image.Image then either do vector search,
                 or raise an error if no corresponding embedding function is found.
@@ -12004,7 +12012,7 @@ class AsyncTable:
             operator = FullTextOperator(operator)
             if not isinstance(query, str) or query_type not in ("auto", "fts"):
                 raise ValueError("operator requires a string full-text query")
-        query = _series_to_query_vector(query)
+        query = _arrow_scalar_to_query_vector(_series_to_query_vector(query))
         if query is None:
             builder = self.query()
             if fast_search is not None:

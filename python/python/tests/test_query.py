@@ -7652,3 +7652,89 @@ async def test_search_object_numeric_series(mem_db, mem_db_async):
 
     text = pd.Series(["2", "0"], dtype=object)
     assert _series_to_query_vector(text) is text
+
+
+def _arrow_fixed_size_list_cell(values):
+    # Indexing a vector column of an Arrow table returns a FixedSizeListScalar.
+    table = pa.table({"vector": pa.array([values], pa.list_(pa.float32(), 2))})
+    return table["vector"][0]
+
+
+def _arrow_list_cell(values):
+    return pa.array([values], pa.list_(pa.float64()))[0]
+
+
+def _arrow_large_list_cell(values):
+    return pa.array([values], pa.large_list(pa.float32()))[0]
+
+
+@pytest.mark.parametrize(
+    "to_scalar",
+    [_arrow_fixed_size_list_cell, _arrow_list_cell, _arrow_large_list_cell],
+)
+@pytest.mark.asyncio
+async def test_search_arrow_list_scalar_query_vector(
+    mem_db, mem_db_async: AsyncConnection, to_scalar
+):
+    data = [{"id": i, "vector": [float(i), 0.0]} for i in range(3)]
+    table = mem_db.create_table("items", data)
+    query = to_scalar([2.0, 0.0])
+    for query_type in ("auto", "vector"):
+        rows = table.search(query, query_type=query_type).limit(2).to_list()
+        assert [r["id"] for r in rows] == [2, 1]
+
+    table_async = await mem_db_async.create_table("items", data)
+    for query_type in ("auto", "vector"):
+        builder = await table_async.search(query, query_type=query_type)
+        assert [r["id"] for r in await builder.limit(2).to_list()] == [2, 1]
+
+
+def test_search_vector_from_table_row(mem_db):
+    data = [{"id": i, "vector": [float(i), 0.0]} for i in range(3)]
+    table = mem_db.create_table("items", data)
+    query = table.to_arrow()["vector"][2]
+    rows = table.search(query).limit(2).to_list()
+    assert [r["id"] for r in rows] == [2, 1]
+
+
+def test_search_arrow_list_scalar_query_batch(mem_db):
+    data = [{"id": i, "vector": [float(i), 0.0]} for i in range(3)]
+    table = mem_db.create_table("items", data)
+    batch = pa.array([[[2.0, 0.0], [0.0, 0.0]]], pa.list_(pa.list_(pa.float32(), 2)))[0]
+    rows = table.search(batch).limit(1).to_list()
+    assert [(r["query_index"], r["id"]) for r in rows] == [(0, 2), (1, 0)]
+
+
+@pytest.mark.asyncio
+async def test_search_arrow_list_scalar_rejects_null_and_empty(
+    mem_db, mem_db_async: AsyncConnection
+):
+    data = [{"id": i, "vector": [float(i), 0.0]} for i in range(3)]
+    table = mem_db.create_table("items", data)
+    table_async = await mem_db_async.create_table("items", data)
+    null_vector = pa.scalar(None, pa.list_(pa.float32(), 2))
+    with pytest.raises(ValueError, match="must not be null"):
+        table.search(null_vector)
+    with pytest.raises(ValueError, match="must not be null"):
+        await table_async.search(null_vector)
+    with pytest.raises(ValueError, match="must not be empty"):
+        table.search(pa.array([[]], pa.list_(pa.float32()))[0])
+
+
+@pytest.mark.asyncio
+async def test_search_arrow_list_scalar_is_not_embedded(
+    mem_db, mem_db_async: AsyncConnection
+):
+    func = MockTextEmbeddingFunction.create(max_retries=0)
+    config = EmbeddingFunctionConfig(
+        source_column="text", vector_column="vector", function=func
+    )
+    data = [{"text": "hello world"}, {"text": "goodbye world"}]
+    table = mem_db.create_table("docs", data, embedding_functions=[config])
+    table_async = await mem_db_async.create_table(
+        "docs", data, embedding_functions=[config]
+    )
+    query = table.to_arrow()["vector"][1]
+    assert table.search(query).limit(1).to_list()[0]["text"] == "goodbye world"
+    builder = await table_async.search(query)
+    assert (await builder.limit(1).to_list())[0]["text"] == "goodbye world"

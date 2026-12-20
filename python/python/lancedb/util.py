@@ -368,6 +368,35 @@ def _series_to_query_vector(query: Any) -> Any:
     return query
 
 
+_ARROW_LIST_SCALAR_TYPES = tuple(
+    t
+    for t in (
+        pa.ListScalar,
+        pa.LargeListScalar,
+        pa.FixedSizeListScalar,
+        getattr(pa, "ListViewScalar", None),
+        getattr(pa, "LargeListViewScalar", None),
+    )
+    if t is not None
+)
+
+
+def _arrow_scalar_to_query_vector(query: Any) -> Any:
+    """Convert a PyArrow list scalar to the Arrow array it holds.
+
+    Indexing a vector column of a PyArrow table or array returns a list scalar,
+    such as a ``FixedSizeListScalar``. A list scalar of vectors becomes a batch.
+    Anything else, including a map scalar, is returned unchanged.
+    """
+    if not isinstance(query, _ARROW_LIST_SCALAR_TYPES) or isinstance(
+        query, pa.MapScalar
+    ):
+        return query
+    if not query.is_valid:
+        raise ValueError("Query vector must not be null")
+    return query.values
+
+
 def _is_variable_vector_list(dtype: pa.DataType) -> bool:
     return (
         pa.types.is_list(dtype)
