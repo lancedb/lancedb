@@ -3455,6 +3455,21 @@ export class TableDelta {
     return tableDeltaReader(() => this.#inner.upsertedRows());
   }
 
+  /**
+   * Stream checkpoint values of rows present at begin and absent at end.
+   * Values and column names come from the begin snapshot, not the last
+   * version before deletion. Omit columns for all user columns, or use
+   * an empty list for IDs alone. The reader appends `_rowid`.
+   */
+  deletedRows(options?: { columns?: readonly string[] }): TableDeltaReader {
+    const requested = options?.columns;
+    if (requested !== undefined && !Array.isArray(requested)) {
+      throw new TypeError("columns must be an array of column names");
+    }
+    const columns = requested === undefined ? undefined : [...requested];
+    return tableDeltaReader(() => this.#inner.deletedRows(columns));
+  }
+
   /** Stream deleted row IDs. Each batch has one `_rowid: uint64` column. */
   deletedRowIds(): TableDeltaReader {
     return tableDeltaReader(() => this.#inner.deletedRowIds());

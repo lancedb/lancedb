@@ -132,3 +132,112 @@ def test_delta_projected_empty_range(tmp_path, stable_row_ids):
         empty.upserted_rows(columns=["missing"])
     with pytest.raises(ValueError, match="Duplicate column name"):
         empty.upserted_rows(columns=["id", "id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True], ids=["sync", "async"])
+async def test_deleted_rows_use_checkpoint_values(tmp_path, async_api):
+    db = (
+        await lancedb.connect_async(tmp_path)
+        if async_api
+        else lancedb.connect(tmp_path)
+    )
+    table = await _resolve(
+        db.create_table(
+            "events",
+            [
+                {"id": 1, "external key": "A", "info": {"score": 8}, "payload": b"x"},
+                {
+                    "id": 2,
+                    "external key": "keep",
+                    "info": {"score": 9},
+                    "payload": b"y",
+                },
+            ],
+            storage_options={"new_table_enable_stable_row_ids": "true"},
+        )
+    )
+    await _resolve(table.tags.create("checkpoint", 1))
+    await _resolve(table.alter_columns({"path": "external key", "rename": "renamed"}))
+    if async_api:
+        await table.update({"renamed": "B"}, where="id = 1")
+    else:
+        table.update(where="id = 1", values={"renamed": "B"})
+    await _resolve(
+        table.add([{"id": 3, "renamed": "new", "info": {"score": 10}, "payload": b"z"}])
+    )
+    await _resolve(table.delete("id = 1 OR id = 3"))
+    await _resolve(table.drop_columns(["payload"]))
+    delta = await _resolve(table.delta("checkpoint"))
+    await _resolve(table.tags.update("checkpoint", delta.end_version))
+    await _resolve(table.delete("id = 2"))
+
+    columns = ["info.score", "external key", "payload"]
+    records = await _read(delta.deleted_rows(columns=tuple(columns)))
+    assert records.column_names == columns + ["_rowid"]
+    assert records["external key"].to_pylist() == ["A"]
+    assert records["info.score"].to_pylist() == [8]
+    assert records["payload"].to_pylist() == [b"x"]
+    deleted_ids = await _read(delta.deleted_row_ids())
+    assert records.select(["_rowid"]).equals(deleted_ids, check_metadata=False)
+    assert (await _read(delta.deleted_rows(columns=[]))).equals(deleted_ids)
+    all_columns = await _read(delta.deleted_rows())
+    assert all_columns.column_names == [
+        "id",
+        "external key",
+        "info",
+        "payload",
+        "_rowid",
+    ]
+    assert all_columns["id"].to_pylist() == [1]
+
+    with pytest.raises(ValueError, match="not found in dataset version 1"):
+        await _resolve(delta.deleted_rows(columns=["renamed"]))
+    with pytest.raises(ValueError, match="Duplicate column name"):
+        await _resolve(delta.deleted_rows(columns=["id", "id"]))
+    with pytest.raises(TypeError, match="sequence of column names"):
+        await _resolve(delta.deleted_rows(columns="id"))
+
+
+def test_deleted_rows_blob_and_empty_schemas(tmp_path):
+    db = lancedb.connect(tmp_path)
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("context", pa.json_()),
+            lancedb.blob("payload"),
+        ]
+    )
+    table = db.create_table(
+        "events",
+        schema=schema,
+        storage_options={"new_table_enable_stable_row_ids": "true"},
+    )
+    table.add([{"id": 1, "context": '{"a":1}', "payload": b"x" * (256 * 1024)}])
+    begin = table.version
+    equal = table.delta(begin, begin)
+    table.add([{"id": 2, "context": '{"a":2}', "payload": b"nothing"}])
+    appended = table.delta(begin)
+    table.delete("id = 1")
+    changed = table.delta(begin)
+
+    projected = changed.deleted_rows(columns=["context", "id"]).read_all()
+    assert projected.column_names == ["context", "id", "_rowid"]
+    assert projected["context"].to_pylist() == ['{"a":1}']
+    assert projected.schema.field("context").type == pa.json_()
+    assert changed.deleted_rows().schema == equal.deleted_rows().schema
+    assert changed.deleted_rows().read_all().num_rows == 1
+    for delta in (equal, appended):
+        empty = delta.deleted_rows(columns=["context", "id"]).read_all()
+        assert empty.num_rows == 0
+        assert empty.schema == projected.schema
+        assert delta.deleted_rows(columns=[]).schema.names == ["_rowid"]
+
+
+def test_deleted_rows_require_stable_ids_for_nonempty_range(tmp_path):
+    table = lancedb.connect(tmp_path).create_table("events", [{"id": 1}])
+    begin = table.version
+    assert table.delta(begin, begin).deleted_rows().read_all().num_rows == 0
+    table.delete("id = 1")
+    with pytest.raises(ValueError, match="stable row ids"):
+        table.delta(begin).deleted_rows()

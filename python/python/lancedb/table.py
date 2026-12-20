@@ -14633,11 +14633,22 @@ class TableDelta:
             LOOP.run(self._async.upserted_rows(columns=columns))
         )
 
+    def deleted_rows(
+        self, *, columns: Optional[Sequence[str]] = None
+    ) -> pa.RecordBatchReader:
+        """Stream checkpoint values of rows present at begin and absent at end.
+
+        Columns come from the begin snapshot, not the last version before
+        deletion. Omit ``columns`` for all user columns, or pass ``columns=[]``
+        for IDs alone. The reader appends ``_rowid`` to the requested columns.
+        """
+        return _record_batch_reader(LOOP.run(self._async.deleted_rows(columns=columns)))
+
     def deleted_row_ids(self) -> pa.RecordBatchReader:
         """Stream the ``_rowid`` values of rows deleted in the range.
 
-        Each batch carries one ``_rowid`` column of type ``uint64``. Deleted
-        rows are not reconstructed from earlier versions.
+        Each batch carries one ``_rowid`` column of type ``uint64``. To read
+        checkpoint values, use [deleted_rows][lancedb.table.TableDelta.deleted_rows].
         """
         return _record_batch_reader(LOOP.run(self._async.deleted_row_ids()))
 
@@ -14694,6 +14705,18 @@ class AsyncTableDelta:
         """Stream inserted and updated rows in ``(begin_version, end_version]``."""
         return AsyncRecordBatchReader(
             await self._inner.upserted_rows(columns=_delta_column_names(columns))
+        )
+
+    async def deleted_rows(
+        self, *, columns: Optional[Sequence[str]] = None
+    ) -> AsyncRecordBatchReader:
+        """Stream checkpoint values of rows present at begin and absent at end.
+
+        See [TableDelta.deleted_rows][lancedb.table.TableDelta.deleted_rows]
+        for projection and snapshot semantics.
+        """
+        return AsyncRecordBatchReader(
+            await self._inner.deleted_rows(columns=_delta_column_names(columns))
         )
 
     async def deleted_row_ids(self) -> AsyncRecordBatchReader:

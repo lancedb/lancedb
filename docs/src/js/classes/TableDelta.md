@@ -55,6 +55,29 @@ Stream deleted row IDs. Each batch has one `_rowid: uint64` column.
 
 ***
 
+### deletedRows()
+
+```ts
+deletedRows(options?): TableDeltaReader
+```
+
+Stream checkpoint values of rows present at begin and absent at end.
+Values and column names come from the begin snapshot, not the last
+version before deletion. Omit columns for all user columns, or use
+an empty list for IDs alone. The reader appends `_rowid`.
+
+#### Parameters
+
+* **options?**
+
+* **options.columns?**: readonly `string`[]
+
+#### Returns
+
+[`TableDeltaReader`](../interfaces/TableDeltaReader.md)
+
+***
+
 ### insertedRows()
 
 ```ts
