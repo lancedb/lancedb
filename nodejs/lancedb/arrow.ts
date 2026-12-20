@@ -161,12 +161,22 @@ export type TableLike =
   | ArrowTable
   | { schema: SchemaLike; batches: RecordBatchLike[] };
 
+/** A query vector or a promise that resolves to one, including native Float16Array views. */
 export type IntoVector =
   | Float32Array
   | Float64Array
   | Uint8Array
+  | (ArrayBufferView &
+      ArrayLike<number> & { readonly [Symbol.toStringTag]: "Float16Array" })
   | number[]
-  | Promise<Float32Array | Float64Array | Uint8Array | number[]>;
+  | Promise<
+      | Float32Array
+      | Float64Array
+      | Uint8Array
+      | (ArrayBufferView &
+          ArrayLike<number> & { readonly [Symbol.toStringTag]: "Float16Array" })
+      | number[]
+    >;
 
 export type MultiVector = IntoVector[];
 
@@ -196,7 +206,7 @@ export function isIntoVector(value: unknown): value is IntoVector {
  * for passing to the Rust NAPI layer without precision loss.
  */
 export function extractVectorBuffer(
-  vector: Float32Array | Float64Array | Uint8Array,
+  vector: Exclude<Awaited<IntoVector>, number[]>,
 ): { data: Uint8Array; dtype: string } | null {
   const tag = typedArrayTag(vector);
   if (tag === "Float16Array") {
