@@ -32,6 +32,7 @@ use datafusion::prelude::SessionContext;
 use datafusion_physical_plan::expressions::Column;
 use datafusion_physical_plan::projection::ProjectionExec;
 use datafusion_physical_plan::{ExecutionPlan, PhysicalExpr};
+use futures::{StreamExt, TryStreamExt, stream};
 use lance::Dataset;
 use lance::dataset::mem_wal::scanner::{InMemoryMemTableRef, InMemoryMemTables};
 use lance::dataset::mem_wal::{
@@ -261,14 +262,23 @@ fn exclusion_watermarks(
     details: &MemWalIndexDetails,
     index_names: &[String],
 ) -> HashMap<Uuid, u64> {
+    let mut catchup_by_name: HashMap<&str, _> = HashMap::new();
+    if !index_names.is_empty() && !details.compacted_sstables.is_empty() {
+        catchup_by_name.reserve(details.index_catchup.len());
+        // Preserve first-match semantics when duplicate index names exist.
+        for icp in &details.index_catchup {
+            catchup_by_name
+                .entry(icp.index_name.as_str())
+                .or_insert(icp);
+        }
+    }
+
     let mut exclude: HashMap<Uuid, u64> = HashMap::new();
     for entry in &details.compacted_sstables {
         let mut watermark = entry.generation;
         for name in index_names {
-            match details
-                .index_catchup
-                .iter()
-                .find(|icp| icp.index_name == *name)
+            match catchup_by_name
+                .get(name.as_str())
                 .and_then(|icp| icp.caught_up_generation_for_shard(&entry.shard_id))
             {
                 Some(caught_up) => watermark = watermark.min(caught_up),
@@ -286,10 +296,9 @@ fn exclusion_watermarks(
 /// Assemble the per-shard snapshots (SSTables) and the
 /// in-memory memtables (active + frozen) for the table.
 ///
-/// Snapshots for all shards come from their on-disk manifests; for the shard
-/// with a live cached `ShardWriter` (this session's in-flight writes) the
-/// writer's authoritative in-memory manifest and memtables override the
-/// on-disk view so a read sees data not yet flushed.
+/// For a single shard, a live writer can supply the entire read context.
+/// Otherwise load manifests concurrently before sampling the writer, so a
+/// freeze during storage I/O cannot leave us holding only the old memtable.
 async fn build_read_context(
     table: &NativeTable,
     dataset: &Dataset,
@@ -299,55 +308,85 @@ async fn build_read_context(
     let exclude = exclusion_watermarks(details, index_names);
 
     let shard_ids = dataset.list_mem_wal_latest_shard_ids().await?;
-    // Use the dataset's own object store (not `ObjectStore::from_uri`, which
-    // builds a fresh registry and would miss `memory://` and custom-registered
-    // stores). The base path matches `list_mem_wal_latest_shard_ids`.
-    let store = dataset.object_store(None).await?;
-    let base_path = dataset.branch_location().path;
-    let scan_batch_size = ShardWriterConfig::default().manifest_scan_batch_size;
-
-    let mut snapshots: Vec<ShardSnapshot> = Vec::new();
-    for shard_id in shard_ids {
-        let manifest_store = ShardManifestStore::new(
-            store.clone(),
-            &base_path,
-            &details.dir_id,
-            shard_id,
-            scan_batch_size,
-        );
-        if let Some(manifest) = manifest_store.latest().await? {
-            snapshots.push(snapshot_from_manifest(shard_id, &manifest, &exclude));
-        }
-    }
 
     // WAL-only writers (enable_memtable=false) keep no in-memory memtable, and
-    // `in_memory_memtable_refs` errors in that mode; the on-disk manifests above
-    // already cover their flushed SSTables, so skip the live-writer snapshot. (Lance
-    // forbids maintained indexes in WAL-only mode, so only plain scans reach here.)
+    // `in_memory_memtable_refs` errors in that mode; on-disk manifests cover
+    // their flushed SSTables, so skip the live-writer snapshot. (Lance forbids
+    // maintained indexes in WAL-only mode, so only plain scans reach here.)
     let wal_only = details
         .writer_config_defaults
         .get("enable_memtable")
         .map(|v| v == "false")
         .unwrap_or(false);
 
-    // Override the active shard with the cached writer's in-memory view.
-    let mut in_memory: HashMap<Uuid, InMemoryMemTables> = HashMap::new();
+    let mut in_memory = HashMap::new();
+    let writer = table.dataset.shard_writer();
     if !wal_only
-        && let Some((shard_id, manifest, memtables)) = table
-            .dataset
-            .shard_writer()
-            .read_snapshot(&details.dir_id)
+        && let [only] = shard_ids.as_slice()
+        && let Some((id, Some(manifest), memtables)) = writer.read_snapshot(&details.dir_id).await?
+        && id == *only
+    {
+        if let Some(memtables) = memtables {
+            in_memory.insert(id, memtables);
+        }
+        return Ok((
+            vec![snapshot_from_manifest(id, &manifest, &exclude)],
+            in_memory,
+        ));
+    }
+
+    let mut snapshots: Vec<ShardSnapshot> = if shard_ids.is_empty() {
+        Vec::new()
+    } else {
+        // Use the dataset's own object store (not `ObjectStore::from_uri`, which
+        // builds a fresh registry and would miss `memory://` and custom-registered
+        // stores). The base path matches `list_mem_wal_latest_shard_ids`.
+        let store = dataset.object_store(None).await?;
+        let base_path = dataset.branch_location().path;
+        let scan_batch_size = ShardWriterConfig::default().manifest_scan_batch_size;
+        let io_parallelism = store.io_parallelism();
+
+        // `.buffered` keeps snapshot order and first-error order aligned with
+        // the sorted shard ID list while bounding concurrent shard fetches.
+        stream::iter(shard_ids)
+            .map(|shard_id| {
+                let store = store.clone();
+                let base_path = &base_path;
+                let dir_id = &details.dir_id;
+                let exclude = &exclude;
+                async move {
+                    let manifest_store = ShardManifestStore::new(
+                        store,
+                        base_path,
+                        dir_id,
+                        shard_id,
+                        scan_batch_size,
+                    );
+                    let manifest = manifest_store.latest().await?;
+                    Ok::<_, Error>(manifest.map(|m| snapshot_from_manifest(shard_id, &m, exclude)))
+                }
+            })
+            .buffered(io_parallelism)
+            .try_collect::<Vec<_>>()
             .await?
+            .into_iter()
+            .flatten()
+            .collect()
+    };
+
+    // Overlay the live writer only after the on-disk reads have finished.
+    if !wal_only
+        && let Some((id, manifest, memtables)) = writer.read_snapshot(&details.dir_id).await?
     {
         if let Some(manifest) = manifest {
-            let snapshot = snapshot_from_manifest(shard_id, &manifest, &exclude);
-            match snapshots.iter_mut().find(|s| s.shard_id == shard_id) {
-                Some(existing) => *existing = snapshot,
-                None => snapshots.push(snapshot),
+            let snapshot = snapshot_from_manifest(id, &manifest, &exclude);
+            match snapshots.binary_search_by_key(&id, |s| s.shard_id) {
+                Ok(i) => snapshots[i] = snapshot,
+                Err(i) => snapshots.insert(i, snapshot),
             }
         }
         if let Some(memtables) = memtables {
-            in_memory.insert(shard_id, memtables);
+            in_memory.insert(id, memtables);
         }
     }
 
@@ -1323,3 +1362,6 @@ mod tests {
         assert_eq!(cols, vec!["meta", "_doc_index"]);
     }
 }
+
+#[cfg(test)]
+mod manifest_io_tests;
