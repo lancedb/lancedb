@@ -683,8 +683,8 @@ Annotate a row Function parameter with `VideoClip` to accept a `VIDEO`
 value, whole or a clip, or with `MCAPClip` to accept an `MCAP` value. The
 parameters declare the SQL `video_clip` and `mcap_clip` types. The argument
 can be a stored column or a clip written in the query, such as
-`video_clip(v, start, end)`. This requires an Enterprise deployment with clip
-Function parameters; an older deployment rejects the registration.
+`video_clip(v, start, end)`. This requires a server with clip Function
+parameters; an older server rejects the registration.
 
 The Function receives one object, or `None` for a null value:
 
