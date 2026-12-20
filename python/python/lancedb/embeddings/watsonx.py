@@ -62,6 +62,17 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
     Supported embedding models:
         https://dataplatform.cloud.ibm.com/docs/content/wsj/analyze-data/fm-models-embed.html?context=wx
 
+    Legacy and deprecated model IDs retained for existing table metadata:
+        ``ibm/slate-125m-english-rtrvr-v2``
+        ``ibm/slate-30m-english-rtrvr-v2``
+        ``ibm/slate-125m-english-rtrvr``
+        ``ibm/slate-30m-english-rtrvr``
+        ``sentence-transformers/all-minilm-l6-v2``
+        ``sentence-transformers/all-minilm-l12-v2``
+
+    IBM model lifecycle (deprecation and withdrawal dates):
+        https://dataplatform.cloud.ibm.com/docs/content/wsj/analyze-data/fm-model-lifecycle.html?context=wx
+
     Parameters
     ----------
     name : str, default "ibm/slate-125m-english-rtrvr"
