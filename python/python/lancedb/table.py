@@ -1922,6 +1922,60 @@ class _EmbeddingFunctionCache:
                 del self._entries[column]
 
 
+def _mixed_lance_models_to_arrow(
+    data: list, target_schema: pa.Schema
+) -> Optional[pa.Table]:
+    if not data or not isinstance(data[0], LanceModel):
+        return None
+    model_types = dict.fromkeys(type(row) for row in data)
+    if len(model_types) == 1:
+        return None
+    if not all(issubclass(model_type, LanceModel) for model_type in model_types):
+        raise TypeError("Expected only LanceModel instances in the batch")
+
+    schemas = {model_type: model_type.to_arrow_schema() for model_type in model_types}
+    rows = _serialize_json_values(
+        [model_to_dict(row, by_alias=False) for row in data], target_schema
+    )
+    try:
+        # The first model's schema alone can drop values declared by later models.
+        unified = pa.unify_schemas(list(schemas.values()))
+    except (pa.ArrowInvalid, pa.ArrowTypeError):
+        # Models can legitimately declare different types for the same column.
+        # Convert each in its own schema before aligning to the target, so a
+        # Python value cannot be truncated by the first model's Arrow builder.
+        groups = {model_type: [] for model_type in model_types}
+        for i, (model, row) in enumerate(zip(data, rows)):
+            groups[type(model)].append((i, row))
+        tables = []
+        order = []
+        for model_type, group in groups.items():
+            indices, model_rows = zip(*group)
+            source = pa.Table.from_pylist(model_rows, schema=schemas[model_type])
+            tables.append(
+                _cast_to_target_schema(
+                    source.to_reader(), target_schema, allow_subschema=True
+                ).read_all()
+            )
+            order.extend(indices)
+        return pa.concat_tables(tables, promote_options="default").take(
+            np.argsort(order)
+        )
+
+    source_schema = pa.schema(
+        [
+            field.with_nullable(True)
+            if any(
+                schema.get_field_index(field.name) == -1 for schema in schemas.values()
+            )
+            else field
+            for field in unified
+        ],
+        metadata=unified.metadata,
+    )
+    return pa.Table.from_pylist(rows, schema=source_schema)
+
+
 async def _prepare_add_data(
     data: DATA,
     schema: pa.Schema,
@@ -1962,6 +2016,10 @@ async def _prepare_add_data(
             target_schema = _preserve_overwrite_fields(data.schema, schema)
             data = _cast_to_target_schema(data, target_schema)
     else:
+        if isinstance(data, list):
+            mixed_models = _mixed_lance_models_to_arrow(data, schema)
+            if mixed_models is not None:
+                data = mixed_models
         data = _serialize_json_values(data, schema)
         typed_table = _rows_to_arrow(data, schema)
         if typed_table is not None:

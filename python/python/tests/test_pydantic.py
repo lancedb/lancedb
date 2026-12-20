@@ -2778,3 +2778,112 @@ async def test_to_pydantic_rejects_duplicate_arrow_map_keys(
         table.search().to_pydantic(Row)
     with pytest.raises(ValueError, match="duplicate map key"):
         await async_table.query().to_pydantic(Row)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True])
+@pytest.mark.parametrize("row_order", ["base_first", "subclass_first", "homogeneous"])
+async def test_add_mixed_lance_models_preserves_fields(
+    mem_db, mem_db_async, row_order, async_api
+):
+    class Event(LanceModel):
+        id: int
+
+    class TaggedEvent(Event):
+        tag: str | None = Field(default=None, alias="event_tag")
+
+    tagged = TaggedEvent(id=2, event_tag="paid")
+    if row_order == "base_first":
+        rows = [Event(id=1), tagged]
+    elif row_order == "subclass_first":
+        rows = [tagged, Event(id=1)]
+    else:
+        rows = [TaggedEvent(id=1), tagged]
+    expected = [{"id": 1, "tag": None}, {"id": 2, "tag": "paid"}]
+
+    if async_api:
+        table = await mem_db_async.create_table("events", schema=TaggedEvent)
+        await table.add(rows)
+        reopened = await mem_db_async.open_table("events")
+        result = await reopened.to_arrow()
+    else:
+        table = mem_db.create_table("events", schema=TaggedEvent)
+        table.add(rows)
+        result = mem_db.open_table("events").to_arrow()
+    assert result.sort_by("id").to_pylist() == expected
+
+
+def test_add_mixed_lance_models_rejects_unknown_column(mem_db):
+    class Event(LanceModel):
+        id: int
+
+    class TaggedEvent(Event):
+        tag: str | None = None
+
+    table = mem_db.create_table("events", schema=Event)
+    table.add([Event(id=0)])
+
+    with pytest.raises(ValueError, match="field 'tag' does not exist"):
+        table.add([Event(id=1), TaggedEvent(id=2, tag="not in the table")])
+
+    reopened = mem_db.open_table("events")
+    assert reopened.to_arrow().to_pylist() == [{"id": 0}]
+
+
+@pytest.mark.parametrize("nullable", [False, True])
+def test_add_mixed_lance_models_honors_target_nullability(mem_db, nullable):
+    class Event(LanceModel):
+        id: int
+
+    class TaggedEvent(Event):
+        tag: str
+
+    schema = TaggedEvent.to_arrow_schema()
+    table = mem_db.create_table(
+        "events", schema=schema.set(1, schema.field("tag").with_nullable(nullable))
+    )
+    rows = [Event(id=1), TaggedEvent(id=2, tag="paid")]
+
+    if nullable:
+        table.add(rows)
+        assert table.to_arrow().sort_by("id").to_pylist() == [
+            {"id": 1, "tag": None},
+            {"id": 2, "tag": "paid"},
+        ]
+    else:
+        with pytest.raises((ValueError, RuntimeError), match="tag"):
+            table.add(rows)
+        assert table.to_arrow().num_rows == 0
+
+
+def test_add_mixed_lance_models_safely_casts_compatible_types(mem_db):
+    class FloatEvent(LanceModel):
+        id: int
+        amount: float
+
+    class TaggedIntEvent(LanceModel):
+        id: int
+        amount: int
+        tag: str | None = None
+
+    schema = FloatEvent.to_arrow_schema().append(pa.field("tag", pa.string()))
+    table = mem_db.create_table("events", schema=schema)
+    table.add(
+        [
+            FloatEvent(id=1, amount=1.5),
+            TaggedIntEvent(id=2, amount=2, tag="paid"),
+            FloatEvent(id=3, amount=3.5),
+        ]
+    )
+    reopened = mem_db.open_table("events")
+    assert reopened.to_arrow().to_pylist() == [
+        {"id": 1, "amount": 1.5, "tag": None},
+        {"id": 2, "amount": 2.0, "tag": "paid"},
+        {"id": 3, "amount": 3.5, "tag": None},
+    ]
+
+    with pytest.raises(ValueError, match="not in range"):
+        table.add(
+            [FloatEvent(id=4, amount=4.5), TaggedIntEvent(id=5, amount=2**53 + 1)]
+        )
+    assert mem_db.open_table("events").count_rows() == 3
