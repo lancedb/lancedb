@@ -686,15 +686,9 @@ def _from_iterable(
             _validate_batch_extensions(batch.schema, schema, target_schema)
             if target_schema is not None:
                 batch = _align_batch_columns(batch, schema)
-            if resolved_nulls or (
-                batch.schema != schema
-                and (
-                    normalized_lists
-                    or any(_has_list_view(field.type) for field in batch.schema)
-                )
-            ):
-                _check_no_added_children(batch.schema, schema)
             if resolved_nulls or batch.schema != schema:
+                # Arrow can drop struct children that are not in the stream schema.
+                _check_no_added_children(batch.schema, schema)
                 batch = _without_list_views(batch)
             if batch.schema != schema:
                 try:
