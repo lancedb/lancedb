@@ -928,6 +928,37 @@ def test_create_table_does_not_modify_storage_options(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_auto_cleanup_storage_options_are_persisted_in_manifest(tmp_path):
+    import lance
+
+    configured = await lancedb.connect_async(
+        tmp_path / "configured",
+        storage_options={
+            "auto_cleanup_interval": "7",
+            "auto_cleanup_older_than_secs": "3600",
+        },
+    )
+    await configured.create_table("items", data=[{"id": 1}])
+
+    manifest = lance.dataset(tmp_path / "configured" / "items.lance")
+    assert manifest.config()["lance.auto_cleanup.interval"] == "7"
+    assert manifest.config()["lance.auto_cleanup.older_than"] == "1h"
+
+    disabled = await lancedb.connect_async(
+        tmp_path / "disabled",
+        storage_options={
+            "auto_cleanup_interval": "0",
+            "auto_cleanup_older_than_secs": "3600",
+        },
+    )
+    await disabled.create_table("items", data=[{"id": 1}])
+
+    disabled_manifest = lance.dataset(tmp_path / "disabled" / "items.lance")
+    assert "lance.auto_cleanup.interval" not in disabled_manifest.config()
+    assert "lance.auto_cleanup.older_than" not in disabled_manifest.config()
+
+
+@pytest.mark.asyncio
 async def test_create_table_v2_manifest_paths_async(tmp_path):
     db_with_v2_paths = await lancedb.connect_async(
         tmp_path, storage_options={"new_table_enable_v2_manifest_paths": "true"}
