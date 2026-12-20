@@ -1688,6 +1688,71 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       }
     });
 
+    it("will store an empty object as a struct with null fields", function () {
+      const expected = [{ a: null }, { a: 1 }, null];
+      const records = [{ value: {} }, { value: { a: 1 } }, { value: null }];
+      const schema = new Schema([
+        new Field("value", new Struct([new Field("a", new Float64(), true)])),
+      ]);
+      for (const options of [undefined, { schema }]) {
+        for (const order of [
+          [0, 1, 2],
+          [1, 0, 2],
+          [2, 0, 1],
+        ]) {
+          const table = makeArrowTable(
+            order.map((i) => records[i]),
+            options,
+          );
+          expect(
+            table
+              .getChild("value")
+              ?.toJSON()
+              .map((row) => row && row.toJSON()),
+          ).toEqual(order.map((i) => expected[i]));
+        }
+      }
+    });
+
+    it("will accept an empty object inside nested structs and lists", function () {
+      const inner = new Struct([new Field("a", new Float64(), true)]);
+      const schema = new Schema([
+        new Field("outer", new Struct([new Field("inner", inner, true)]), true),
+        new Field("items", new List(new Field("item", inner, true)), true),
+      ]);
+      const table = makeArrowTable(
+        [{ outer: { inner: {} }, items: [{}, { a: 1 }] }],
+        { schema },
+      );
+      expect(JSON.parse(JSON.stringify(table.toArray()))).toEqual([
+        { outer: { inner: { a: null } }, items: [{ a: null }, { a: 1 }] },
+      ]);
+    });
+
+    it("will reject an empty object for a field that is not a struct", function () {
+      const text = new Field("item", new Utf8(), true);
+      for (const [type, value, path] of [
+        [new Utf8(), {}, "value"],
+        [new Binary(), {}, "value"],
+        [new List(text), [{}], "value[0]"],
+        [new Struct([text]), { item: {} }, "value.item"],
+      ] as const) {
+        const schema = new Schema([new Field("value", type, true)]);
+        expect(() => makeArrowTable([{ value }], { schema })).toThrow(
+          `Unsupported object value for field ${path} at row 0`,
+        );
+      }
+      for (const [first, second, types] of [
+        ["x", {}, "Utf8 but found Struct"],
+        [{}, "x", "Struct but found Utf8"],
+        [[{}], ["x"], "List[1] but found List<Utf8>"],
+      ] as const) {
+        expect(() =>
+          makeArrowTable([{ value: first }, { value: second }]),
+        ).toThrow(`Previously inferred type ${types} for field value at row 1`);
+      }
+    });
+
     it("will reject non-object values for struct fields in a schema", function () {
       const schema = new Schema([
         new Field("value", new Struct([new Field("nested", new Int32())])),
