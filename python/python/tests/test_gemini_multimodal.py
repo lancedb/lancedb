@@ -318,3 +318,20 @@ def test_gemini_multimodal_arrow_binary_slices_without_full_copy(monkeypatch):
     mixed = pa.array([None, b"", payloads[0], None, payloads[1]], type=pa.binary())
     with pytest.raises(ValueError, match=r"index 4"):
         bad_func.compute_source_embeddings_with_retry(mixed)
+
+
+@pytest.mark.parametrize("inputs", [["hello"], pa.array([b"image"])])
+@pytest.mark.parametrize(
+    ("response", "message"),
+    [
+        (None, "0 embeddings for 1 inputs"),
+        (SimpleNamespace(), "0 embeddings for 1 inputs"),
+        (SimpleNamespace(embeddings=42), "invalid embeddings payload"),
+        (SimpleNamespace(embeddings={0: _embedding(1)}), "invalid embeddings payload"),
+    ],
+)
+def test_multimodal_response_payload(gemini, inputs, response, message):
+    model, embed_content = gemini
+    embed_content.return_value = response
+    with pytest.raises(ValueError, match=message):
+        model.compute_source_embeddings(inputs)

@@ -86,8 +86,8 @@ AUDIO = Union[str, bytes, List[str], List[bytes], pa.Array, pa.ChunkedArray, np.
 
 class RateLimiter:
     def __init__(self, max_calls: int = 1, period: float = 1.0):
-        if math.isnan(period):
-            raise ValueError("period must not be NaN")
+        if not math.isfinite(period):
+            raise ValueError("period must be finite, got NaN or infinity")
         self.period = period
         self.max_calls = max(1, min(sys.maxsize, math.floor(max_calls)))
 
@@ -96,8 +96,8 @@ class RateLimiter:
         self._lock = threading.RLock()
 
     def _check_sleep(self) -> float:
-        if math.isnan(self.period):
-            raise ValueError("period must not be NaN")
+        if not math.isfinite(self.period):
+            raise ValueError("period must be finite, got NaN or infinity")
         current_time = time.monotonic()
         period_remaining = (self._last_reset + self.period) - current_time
 
@@ -179,7 +179,13 @@ class FunctionWrapper:
         return self
 
     def batch_size(self, batch_size):
-        self._batch_size = batch_size
+        if batch_size is not None and (
+            isinstance(batch_size, bool)
+            or not isinstance(batch_size, (int, np.integer))
+            or batch_size <= 0
+        ):
+            raise ValueError("batch_size must be a positive integer")
+        self._batch_size = int(batch_size) if batch_size is not None else None
         return self
 
     def show_progress(self):
@@ -188,15 +194,18 @@ class FunctionWrapper:
 
     def to_batches(self, arr):
         length = len(arr)
+        if not length:
+            return
+        batch_size = self._batch_size or length
 
         def _chunker(arr):
-            for start_i in range(0, len(arr), self._batch_size):
-                yield arr[start_i : start_i + self._batch_size]
+            for start_i in range(0, len(arr), batch_size):
+                yield arr[start_i : start_i + batch_size]
 
         if self._progress:
             from tqdm.auto import tqdm
 
-            yield from tqdm(_chunker(arr), total=math.ceil(length / self._batch_size))
+            yield from tqdm(_chunker(arr), total=math.ceil(length / batch_size))
         else:
             yield from _chunker(arr)
 

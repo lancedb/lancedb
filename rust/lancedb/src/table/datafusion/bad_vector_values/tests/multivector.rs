@@ -313,3 +313,26 @@ async fn test_fill_bad_multivector_values_f16_and_f64() {
         .unwrap();
     assert_eq!(out64.values(), &[1.0, -2.0, -2.0, 3.0]);
 }
+
+#[tokio::test]
+async fn test_handle_bad_multivector_values_scannable_rejects_nan() {
+    use arrow_schema::Schema;
+    use futures::TryStreamExt;
+
+    let vectors = make_fsl(2, Float32Array::from(vec![f32::NAN, 1.0]), None);
+    let mv = make_multivectors(vectors, vec![0i32, 1], None);
+    let schema = Arc::new(Schema::new(vec![Arc::new(Field::new(
+        "mv",
+        mv.data_type().clone(),
+        true,
+    ))]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(mv)]).unwrap();
+    let mut wrapped =
+        handle_bad_vector_values_scannable(Box::new(batch), BadVectorValueHandling::Error);
+    let err = wrapped
+        .scan_as_stream()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("NaN or null"));
+}

@@ -17,7 +17,7 @@ use candle_core::{CpuStorage, Device, Layout, Storage, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::bert::{BertModel, DTYPE};
 use hf_hub::{Repo, RepoType, api::sync::Api};
-use tokenizers::{PaddingParams, tokenizer::Tokenizer};
+use tokenizers::{Encoding, PaddingParams, tokenizer::Tokenizer};
 
 /// Compute embeddings using huggingface sentence-transformers.
 pub struct SentenceTransformersEmbeddingsBuilder {
@@ -48,6 +48,7 @@ pub struct SentenceTransformersEmbeddings {
     model: BertModel,
     tokenizer: Tokenizer,
     device: Device,
+    normalize: bool,
     n_dims: Option<usize>,
 }
 
@@ -56,6 +57,7 @@ impl std::fmt::Debug for SentenceTransformersEmbeddings {
         f.debug_struct("SentenceTransformersEmbeddings")
             .field("tokenizer", &self.tokenizer)
             .field("device", &self.device)
+            .field("normalize", &self.normalize)
             .field("n_dims", &self.n_dims)
             .finish()
     }
@@ -92,6 +94,8 @@ impl SentenceTransformersEmbeddingsBuilder {
         self
     }
 
+    /// Whether to scale each embedding to unit length.
+    /// Defaults to true.
     pub fn normalize(mut self, normalize: bool) -> Self {
         self.normalize = normalize;
         self
@@ -187,6 +191,7 @@ impl SentenceTransformersEmbeddingsBuilder {
             model,
             tokenizer,
             device,
+            normalize: self.normalize,
             n_dims: self.n_dims,
         })
     }
@@ -237,6 +242,40 @@ impl SentenceTransformersEmbeddings {
         Ok((n_dims, dtype))
     }
 
+    /// Token ids and attention mask of one text. The mask is 0 for padding.
+    fn token_tensors(&self, encoding: &Encoding) -> crate::Result<(Tensor, Tensor)> {
+        Ok((
+            Tensor::new(encoding.get_ids(), &self.device)?,
+            Tensor::new(encoding.get_attention_mask(), &self.device)?,
+        ))
+    }
+
+    /// Mean of each text's token embeddings, leaving out padding.
+    fn embed_tokens(
+        &self,
+        token_ids: &[Tensor],
+        attention_masks: &[Tensor],
+    ) -> candle_core::Result<Tensor> {
+        let token_ids = Tensor::stack(token_ids, 0)?;
+        let attention_mask = Tensor::stack(attention_masks, 0)?;
+        let token_type_ids = token_ids.zeros_like()?;
+        let hidden = self
+            .model
+            .forward(&token_ids, &token_type_ids, Some(&attention_mask))?;
+
+        let mask = attention_mask.to_dtype(hidden.dtype())?.unsqueeze(2)?;
+        let n_tokens = mask.sum(1)?.maximum(1e-9)?;
+        let mean = hidden
+            .broadcast_mul(&mask)?
+            .sum(1)?
+            .broadcast_div(&n_tokens)?;
+        if !self.normalize {
+            return Ok(mean);
+        }
+        let norm = mean.sqr()?.sum_keepdim(1)?.sqrt()?.maximum(1e-12)?;
+        mean.broadcast_div(&norm)
+    }
+
     fn compute_inner(&self, source: Arc<dyn Array>) -> crate::Result<(Arc<dyn Array>, DataType)> {
         if source.is_nullable() {
             return Err(crate::Error::InvalidInput {
@@ -256,7 +295,7 @@ impl SentenceTransformersEmbeddings {
             }
             Ok(())
         };
-        let tokens = match source.data_type() {
+        let (token_ids, attention_masks) = match source.data_type() {
             DataType::Utf8 => {
                 check_nulls(&*source)?;
                 source
@@ -270,10 +309,9 @@ impl SentenceTransformersEmbeddings {
                                 message: format!("failed to encode value: {}", e),
                             }
                         })?;
-                        let token = token.get_ids().to_vec();
-                        Ok(Tensor::new(token.as_slice(), &self.device)?)
+                        self.token_tensors(&token)
                     })
-                    .collect::<crate::Result<Vec<_>>>()?
+                    .collect::<crate::Result<(Vec<_>, Vec<_>)>>()?
             }
             DataType::LargeUtf8 => {
                 check_nulls(&*source)?;
@@ -289,11 +327,9 @@ impl SentenceTransformersEmbeddings {
                                 message: format!("failed to encode value: {}", e),
                             }
                         })?;
-
-                        let token = token.get_ids().to_vec();
-                        Ok(Tensor::new(token.as_slice(), &self.device)?)
+                        self.token_tensors(&token)
                     })
-                    .collect::<crate::Result<Vec<_>>>()?
+                    .collect::<crate::Result<(Vec<_>, Vec<_>)>>()?
             }
             DataType::Utf8View => {
                 return Err(crate::Error::Runtime {
@@ -307,25 +343,13 @@ impl SentenceTransformersEmbeddings {
             }
         };
 
-        let embeddings = Tensor::stack(&tokens, 0)
-            .and_then(|tokens| {
-                let token_type_ids = tokens.zeros_like()?;
-                self.model.forward(&tokens, &token_type_ids, None)
-            })
+        let embeddings = self
+            .embed_tokens(&token_ids, &attention_masks)
             // TODO: it'd be nice to support other devices
-            .and_then(|tokens| tokens.to_device(&Device::Cpu))
+            .and_then(|embeddings| embeddings.to_device(&Device::Cpu))
             .map_err(|e| crate::Error::Runtime {
                 message: format!("failed to compute embeddings: {}", e),
             })?;
-        let (_, n_tokens, _) = embeddings.dims3().map_err(|e| crate::Error::Runtime {
-            message: format!("failed to get embeddings dimensions: {}", e),
-        })?;
-
-        let embeddings = (embeddings.sum(1).unwrap() / (n_tokens as f64)).map_err(|e| {
-            crate::Error::Runtime {
-                message: format!("failed to compute mean embeddings: {}", e),
-            }
-        })?;
         let dims = embeddings.shape().dims().len();
         let (arr, dtype): (Arc<dyn Array>, DataType) = match dims {
             2 => {
@@ -469,5 +493,95 @@ fn from_cpu_storage<T: ArrowPrimitiveType>(
             }
             builder.finish()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::StringArray;
+    use candle_nn::VarMap;
+    use candle_transformers::models::bert::Config;
+    use tokenizers::{
+        PaddingStrategy, models::wordlevel::WordLevel, pre_tokenizers::whitespace::Whitespace,
+    };
+
+    /// A small randomly initialized model. Instances that share `weights` differ
+    /// only in padding and normalization.
+    fn test_model(
+        weights: &VarMap,
+        padded_len: usize,
+        normalize: bool,
+    ) -> SentenceTransformersEmbeddings {
+        let vocab = ["[PAD]", "[UNK]", "red", "apple"]
+            .into_iter()
+            .zip(0u32..)
+            .map(|(word, id)| (word.to_string(), id))
+            .collect();
+        let words = WordLevel::builder()
+            .vocab(vocab)
+            .unk_token("[UNK]".to_string())
+            .build()
+            .unwrap();
+        let mut tokenizer = Tokenizer::new(words);
+        tokenizer.with_pre_tokenizer(Whitespace {});
+        tokenizer.with_padding(Some(PaddingParams {
+            strategy: PaddingStrategy::Fixed(padded_len),
+            ..Default::default()
+        }));
+
+        let config = Config {
+            vocab_size: 4,
+            hidden_size: 8,
+            num_hidden_layers: 1,
+            num_attention_heads: 2,
+            intermediate_size: 16,
+            max_position_embeddings: 16,
+            ..Default::default()
+        };
+        let vb = VarBuilder::from_varmap(weights, DTYPE, &Device::Cpu);
+        SentenceTransformersEmbeddings {
+            model: BertModel::load(vb, &config).unwrap(),
+            tokenizer,
+            device: Device::Cpu,
+            normalize,
+            n_dims: None,
+        }
+    }
+
+    fn embed(model: &SentenceTransformersEmbeddings, text: &str) -> Vec<f32> {
+        let source = Arc::new(StringArray::from(vec![text]));
+        let embedding = model.compute_query_embeddings(source).unwrap();
+        embedding.as_primitive::<Float32Type>().values().to_vec()
+    }
+
+    fn assert_close(actual: &[f32], expected: &[f32]) {
+        assert_eq!(actual.len(), expected.len());
+        for (a, e) in actual.iter().zip(expected) {
+            assert!((a - e).abs() < 1e-5, "{actual:?} != {expected:?}");
+        }
+    }
+
+    #[test]
+    fn padding_does_not_change_embeddings() {
+        let weights = VarMap::new();
+        let unpadded = embed(&test_model(&weights, 2, false), "red apple");
+        let padded = embed(&test_model(&weights, 16, false), "red apple");
+        assert_close(&padded, &unpadded);
+    }
+
+    #[test]
+    fn normalize_scales_embeddings_to_unit_length() {
+        let weights = VarMap::new();
+        let raw = embed(&test_model(&weights, 16, false), "red apple");
+        let normalized = embed(&test_model(&weights, 16, true), "red apple");
+
+        let norm = raw.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!(
+            (norm - 1.0).abs() > 1e-3,
+            "raw embedding already has unit length"
+        );
+        let expected = raw.iter().map(|v| v / norm).collect::<Vec<_>>();
+        assert_close(&normalized, &expected);
     }
 }

@@ -4,7 +4,7 @@
 
 from functools import lru_cache
 from logging import warning
-from typing import List, Union, Optional, Any, Callable, Tuple
+from typing import Literal, List, Union, Optional, Any, Callable, Tuple
 from urllib.error import HTTPError
 from urllib.parse import urlparse
 from urllib.request import url2pathname
@@ -42,7 +42,8 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
     device : str
         The device for inference (default "auto").
     dtype : str
-        Data type for model weights (default "bfloat16").
+        Data type for model weights: "float16", "float32", "float64" or
+        "bfloat16" (default).
     use_token_pooling : bool
         DEPRECATED. Whether to use token pooling. Use `pooling_strategy` instead.
     pooling_strategy : str, optional
@@ -65,7 +66,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
 
     model_name: str = "Metric-AI/ColQwen2.5-3b-multilingual-v1.0"
     device: str = "auto"
-    dtype: str = "bfloat16"
+    dtype: Literal["float16", "float32", "float64", "bfloat16"] = "bfloat16"
     use_token_pooling: bool = True
     pooling_strategy: Optional[str] = "hierarchical"
     pooling_func: Optional[Any] = None

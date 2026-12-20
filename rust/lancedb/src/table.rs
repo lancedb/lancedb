@@ -115,7 +115,7 @@ pub use refresh::{
 pub use rte::RTEWriteSpec;
 pub use rte_stats::{MemtableStats, RTEStats, SsTableStats, TableShardStats};
 pub use schema_evolution::{
-    AddColumnsResult, AlterColumnsResult, DropColumnsResult, FieldMetadataUpdate,
+    AddColumnsResult, AlterColumnsResult, DropColumnsResult, FieldMetadataUpdate, MetadataUpdate,
     UpdateFieldMetadataResult,
 };
 #[doc(hidden)]
@@ -840,6 +840,88 @@ impl Table {
         updates: &[FieldMetadataUpdate],
     ) -> Result<UpdateFieldMetadataResult> {
         self.inner.update_field_metadata(updates).await
+    }
+
+    /// Get the table's custom metadata map (stored in the Lance manifest).
+    ///
+    /// Unlike [`Table::config`] (which stores table-level settings such as
+    /// `lance.auto_cleanup.interval`) and [`Table::schema_metadata`] (which
+    /// returns metadata attached to the Arrow schema), this map holds
+    /// user-defined table-level key-value metadata.
+    pub async fn metadata(&self) -> Result<HashMap<String, String>> {
+        self.inner.metadata().await
+    }
+
+    /// Get the table's configuration map (table-level Lance settings).
+    pub async fn config(&self) -> Result<HashMap<String, String>> {
+        self.inner.config().await
+    }
+
+    /// Get the table's Arrow schema metadata map.
+    pub async fn schema_metadata(&self) -> Result<HashMap<String, String>> {
+        self.inner.schema_metadata().await
+    }
+
+    /// Update the table's custom metadata map and return the updated map.
+    ///
+    /// Distinguishes table-level custom metadata from table configuration
+    /// ([`Table::update_config`]) and Arrow schema metadata
+    /// ([`Table::update_schema_metadata`]). By default, updates merge with
+    /// existing entries; use [`MetadataUpdate::remove`] to delete keys or
+    /// [`MetadataUpdate::replace`] to replace the entire map.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use lancedb::{Table, table::MetadataUpdate};
+    /// # async fn manage_metadata(table: &Table) -> lancedb::Result<()> {
+    /// // Merge new keys while removing an obsolete one; returns the resulting map
+    /// let meta = table
+    ///     .update_metadata(MetadataUpdate::new().set("owner", "ml").remove("legacy"))
+    ///     .await?;
+    /// assert_eq!(meta.get("owner").map(String::as_str), Some("ml"));
+    ///
+    /// // Replace the custom metadata map without changing table configuration.
+    /// let meta = table
+    ///     .update_metadata(MetadataUpdate::new().set("owner", "ml").replace())
+    ///     .await?;
+    /// assert_eq!(meta.len(), 1);
+    ///
+    /// // Set the cleanup interval in commits.
+    /// let cfg = table
+    ///     .update_config(MetadataUpdate::new().set("lance.auto_cleanup.interval", "20"))
+    ///     .await?;
+    /// assert_eq!(cfg.get("lance.auto_cleanup.interval").map(String::as_str), Some("20"));
+    ///
+    /// // Update Arrow schema metadata independently of table metadata and config
+    /// let schema_meta = table
+    ///     .update_schema_metadata(MetadataUpdate::new().set("schema_rev", "2"))
+    ///     .await?;
+    /// let _ = schema_meta;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn update_metadata(&self, update: MetadataUpdate) -> Result<HashMap<String, String>> {
+        self.inner.update_metadata(update).await
+    }
+
+    /// Update the table's configuration map and return the updated map.
+    pub async fn update_config(&self, update: MetadataUpdate) -> Result<HashMap<String, String>> {
+        self.inner.update_config(update).await
+    }
+
+    /// Update the table's Arrow schema metadata map and return the updated map.
+    ///
+    /// Reserved LanceDB schema metadata keys cannot be edited or removed.
+    /// [`MetadataUpdate::replace`] replaces custom entries and preserves reserved keys.
+    /// To preserve the `embedding_functions` entry used by Python and TypeScript
+    /// for automatic embedding discovery, merge your changes without
+    /// `replace()` or include that entry in the replacement map.
+    pub async fn update_schema_metadata(
+        &self,
+        update: MetadataUpdate,
+    ) -> Result<HashMap<String, String>> {
+        self.inner.update_schema_metadata(update).await
     }
 
     /// Remove columns from the table.

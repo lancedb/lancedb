@@ -532,6 +532,7 @@ def test_without_list_views_keeps_values_at_any_depth(view):
                 pa.array([0, 1, 1, 2, 2], pa.int32()),
                 pa.array(["a", "b"]),
                 pa.array([[5, 6], None], type=view(pa.int64())),
+                type=pa.map_(pa.string(), view(pa.int64()), keys_sorted=True),
             ),
             "fixed": pa.FixedSizeListArray.from_arrays(
                 pa.array(
@@ -552,7 +553,9 @@ def test_without_list_views_keeps_values_at_any_depth(view):
     assert result.schema.field("struct").type == pa.struct(
         [("items", plain(pa.int64())), ("n", pa.int64())]
     )
-    assert result.schema.field("map").type == pa.map_(pa.string(), plain(pa.int64()))
+    assert result.schema.field("map").type == pa.map_(
+        pa.string(), plain(pa.int64()), keys_sorted=True
+    )
     assert result.schema.field("fixed").type == pa.list_(plain(pa.int64()), 2)
     assert _without_list_views(pa.Table.from_batches([batch])).to_pylist() == (
         batch.to_pylist()

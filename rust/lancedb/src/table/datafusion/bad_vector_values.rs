@@ -25,6 +25,9 @@ use crate::table::BadVectorValueHandling;
 use crate::{Error, Result};
 
 mod multivector;
+mod scannable;
+
+pub(crate) use scannable::handle_bad_vector_values_scannable;
 
 use multivector::{
     fill_bad_multivectors, mark_bad_multivector_rows, multivectors_have_bad_values,

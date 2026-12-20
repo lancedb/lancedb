@@ -215,6 +215,7 @@ def _type_without_list_views(data_type: pa.DataType) -> pa.DataType:
             data_type.item_field.with_type(
                 _type_without_list_views(data_type.item_type)
             ),
+            keys_sorted=data_type.keys_sorted,
         )
     value_field = data_type.value_field.with_type(
         _type_without_list_views(data_type.value_type)
@@ -282,6 +283,19 @@ def _schema_without_list_views(schema: pa.Schema) -> pa.Schema:
         [field.with_type(_type_without_list_views(field.type)) for field in schema],
         metadata=schema.metadata,
     )
+
+
+def _iterator_list_schema(
+    schema: pa.Schema, target_schema: Optional[pa.Schema]
+) -> pa.Schema:
+    # Keep an explicitly declared view type. Otherwise the first batch must
+    # advertise regular list types so later batches never cast into a view.
+    if not any(_has_list_view(field.type) for field in schema) or (
+        target_schema is not None
+        and any(_has_list_view(field.type) for field in target_schema)
+    ):
+        return schema
+    return _schema_without_list_views(schema)
 
 
 def _without_list_views(data: Union[pa.RecordBatch, pa.Table]):
@@ -651,6 +665,12 @@ def _from_iterable(
     if first_item is None:
         raise ValueError("Cannot create table from empty iterator")
     first = to_arrow(first_item)
+    first_schema = first.schema
+    normalized_lists = (
+        _iterator_list_schema(first_schema, target_schema) is not first_schema
+    )
+    if normalized_lists:
+        first = _without_list_views(first)
     resolved_nulls = False
     if target_schema is not None:
         resolved = _resolve_null_types(first.schema, target_schema)
@@ -668,7 +688,10 @@ def _from_iterable(
                 batch = _align_batch_columns(batch, schema)
             if resolved_nulls or (
                 batch.schema != schema
-                and any(_has_list_view(field.type) for field in batch.schema)
+                and (
+                    normalized_lists
+                    or any(_has_list_view(field.type) for field in batch.schema)
+                )
             ):
                 _check_no_added_children(batch.schema, schema)
             if resolved_nulls or batch.schema != schema:

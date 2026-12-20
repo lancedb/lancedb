@@ -2086,6 +2086,113 @@ pub async fn test_field_metadata_update() {
 }
 
 #[tokio::test]
+async fn test_table_metadata_config_and_schema_metadata() {
+    let tmp_dir = tempdir().unwrap();
+    let uri = tmp_dir.path().to_str().unwrap();
+
+    let conn = ConnectBuilder::new(uri)
+        .read_consistency_interval(Duration::from_secs(0))
+        .execute()
+        .await
+        .unwrap();
+    let table = conn
+        .create_table("my_table", some_sample_data())
+        .execute()
+        .await
+        .unwrap();
+
+    assert!(table.metadata().await.unwrap().is_empty());
+    assert!(table.schema_metadata().await.unwrap().is_empty());
+
+    // Table metadata: set, merge, remove, replace
+    let updated = table
+        .update_metadata(
+            MetadataUpdate::new()
+                .set("owner", "ml")
+                .set("env", "staging"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.get("owner"), Some(&"ml".to_string()));
+    assert_eq!(updated.get("env"), Some(&"staging".to_string()));
+    assert_eq!(table.metadata().await.unwrap(), updated);
+
+    let updated = table
+        .update_metadata(MetadataUpdate::new().set("env", "prod").remove("owner"))
+        .await
+        .unwrap();
+    assert_eq!(updated.get("owner"), None);
+    assert_eq!(updated.get("env"), Some(&"prod".to_string()));
+
+    let updated = table
+        .update_metadata(MetadataUpdate::new().set("fresh", "true").replace())
+        .await
+        .unwrap();
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated.get("fresh"), Some(&"true".to_string()));
+
+    // Schema metadata: set, remove, replace
+    let updated_schema = table
+        .update_schema_metadata(MetadataUpdate::new().set("k1", "v1").set("k2", "v2"))
+        .await
+        .unwrap();
+    assert_eq!(updated_schema, table.schema_metadata().await.unwrap());
+    let base: &dyn BaseTable = table.base_table().as_ref();
+    assert_eq!(base.schema_metadata().await.unwrap(), updated_schema);
+    let updated_schema = table
+        .update_schema_metadata(MetadataUpdate::new().remove("k1"))
+        .await
+        .unwrap();
+    assert_eq!(updated_schema.get("k1"), None);
+    assert_eq!(updated_schema.get("k2"), Some(&"v2".to_string()));
+
+    // Table config: set, remove
+    let base_config = table.config().await.unwrap();
+    let updated_cfg = table
+        .update_config(MetadataUpdate::new().set("custom_key", "custom_val"))
+        .await
+        .unwrap();
+    assert_eq!(updated_cfg.len(), base_config.len() + 1);
+    assert_eq!(
+        updated_cfg.get("custom_key"),
+        Some(&"custom_val".to_string())
+    );
+    let updated_cfg = table
+        .update_config(MetadataUpdate::new().remove("custom_key"))
+        .await
+        .unwrap();
+    assert_eq!(updated_cfg, base_config);
+}
+
+#[tokio::test]
+async fn test_table_metadata_update_preserves_function_bindings() {
+    let table = computed_columns::test_support::bound_table().await;
+    let key = computed_columns::FUNCTION_BINDINGS_META_KEY;
+    let initial = table.schema_metadata().await.unwrap();
+
+    table
+        .update_schema_metadata(MetadataUpdate::new().set("old", "value"))
+        .await
+        .unwrap();
+    for update in [
+        MetadataUpdate::new().remove(key),
+        MetadataUpdate::new().set(key, "invalid").replace(),
+    ] {
+        let error = table.update_schema_metadata(update).await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+    }
+
+    let updated = table
+        .update_schema_metadata(MetadataUpdate::new().set("current", "value").replace())
+        .await
+        .unwrap();
+    assert_eq!(updated[key], initial[key]);
+    assert_eq!(updated["current"], "value");
+    assert!(!updated.contains_key("old"));
+    assert_eq!(table.schema_metadata().await.unwrap(), updated);
+}
+
+#[tokio::test]
 async fn test_set_unenforced_primary_key() {
     let tmp_dir = tempdir().unwrap();
     let uri = tmp_dir.path().to_str().unwrap();

@@ -53,7 +53,7 @@ use crate::utils::{PatchReadParam, PatchStoreParam, PatchWriteParam, public_fts_
 use super::add_data::{AddDataBuilder, AddDataMode, AddResult};
 use super::base::BaseTable;
 use super::dataset::DatasetConsistencyWrapper;
-use super::definition::TableDefinition;
+use super::definition::{COLUMN_DEFINITIONS_META_KEY, TableDefinition};
 use super::delete::DeleteResult;
 use super::delta::{DeltaRef, TableDelta};
 use super::merge::{MergeInsertBuilder, MergeResult};
@@ -62,7 +62,7 @@ use super::query::AnyQuery;
 use super::refresh::RefreshColumnResult;
 use super::rte::RTEWriteSpec;
 use super::schema_evolution::{
-    AddColumnsResult, AlterColumnsResult, DropColumnsResult, FieldMetadataUpdate,
+    AddColumnsResult, AlterColumnsResult, DropColumnsResult, FieldMetadataUpdate, MetadataUpdate,
     UpdateFieldMetadataResult,
 };
 use super::staged_write::StagedWriteId;
@@ -1412,9 +1412,9 @@ impl NativeTable {
     pub async fn delete_config_keys(&self, delete_keys: &[&str]) -> Result<()> {
         self.dataset.ensure_mutable()?;
         let mut dataset = (*self.dataset.get().await?).clone();
-        // TODO: update this when we implement metadata APIs
-        #[allow(deprecated)]
-        dataset.delete_config_keys(delete_keys).await?;
+        dataset
+            .update_config(delete_keys.iter().map(|key| (*key, None::<&str>)))
+            .await?;
         self.dataset.update(dataset);
         Ok(())
     }
@@ -1426,9 +1426,10 @@ impl NativeTable {
     ) -> Result<()> {
         self.dataset.ensure_mutable()?;
         let mut dataset = (*self.dataset.get().await?).clone();
-        // TODO: update this when we implement metadata APIs
-        #[allow(deprecated)]
-        dataset.replace_schema_metadata(upsert_values).await?;
+        dataset
+            .update_schema_metadata(upsert_values)
+            .replace()
+            .await?;
         self.dataset.update(dataset);
         Ok(())
     }
@@ -2156,6 +2157,80 @@ impl BaseTable for NativeTable {
         let result = schema_evolution::execute_update_field_metadata(self, updates).await?;
         self.bump_freshness();
         Ok(result)
+    }
+
+    async fn metadata(&self) -> Result<HashMap<String, String>> {
+        let dataset = self.dataset.get().await?;
+        Ok(dataset.metadata().clone())
+    }
+
+    async fn config(&self) -> Result<HashMap<String, String>> {
+        let dataset = self.dataset.get().await?;
+        Ok(dataset.config().clone())
+    }
+
+    async fn update_metadata(&self, update: MetadataUpdate) -> Result<HashMap<String, String>> {
+        self.dataset.ensure_mutable()?;
+        self.ensure_not_a_view("update metadata on").await?;
+        let mut dataset = (*self.dataset.get().await?).clone();
+        let builder = dataset.update_metadata(update.metadata);
+        let updated = if update.replace {
+            builder.replace().await?
+        } else {
+            builder.await?
+        };
+        self.dataset.update(dataset);
+        self.bump_freshness();
+        Ok(updated)
+    }
+
+    async fn update_config(&self, update: MetadataUpdate) -> Result<HashMap<String, String>> {
+        self.dataset.ensure_mutable()?;
+        self.ensure_not_a_view("update config on").await?;
+        let mut dataset = (*self.dataset.get().await?).clone();
+        let builder = dataset.update_config(update.metadata);
+        let updated = if update.replace {
+            builder.replace().await?
+        } else {
+            builder.await?
+        };
+        self.dataset.update(dataset);
+        self.bump_freshness();
+        Ok(updated)
+    }
+
+    async fn update_schema_metadata(
+        &self,
+        mut update: MetadataUpdate,
+    ) -> Result<HashMap<String, String>> {
+        self.dataset.ensure_mutable()?;
+        self.ensure_not_a_view("update schema metadata on").await?;
+        let mut dataset = (*self.dataset.get().await?).clone();
+        for key in [
+            computed_columns::FUNCTION_BINDINGS_META_KEY,
+            COLUMN_DEFINITIONS_META_KEY,
+            crate::materialized_view::DEFINITION_META_KEY,
+        ] {
+            if update.metadata.contains_key(key) {
+                return Err(Error::InvalidInput {
+                    message: format!("cannot edit reserved schema metadata key '{key}'"),
+                });
+            }
+            if update.replace
+                && let Some(value) = dataset.schema().metadata.get(key)
+            {
+                update.metadata.insert(key.to_owned(), Some(value.clone()));
+            }
+        }
+        let builder = dataset.update_schema_metadata(update.metadata);
+        let updated = if update.replace {
+            builder.replace().await?
+        } else {
+            builder.await?
+        };
+        self.dataset.update(dataset);
+        self.bump_freshness();
+        Ok(updated)
     }
 
     async fn drop_columns(&self, columns: &[&str]) -> Result<DropColumnsResult> {

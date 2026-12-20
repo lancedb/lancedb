@@ -189,12 +189,15 @@ class JinaEmbeddings(ImageEmbeddingFunction):
         self, inputs: Union[TEXT, IMAGES], *args, **kwargs
     ) -> List[Union[np.array, None]]:
         inputs = self.sanitize_input(inputs)
+        return self._embed_present(inputs, self._compute_source_embeddings)
+
+    def _embed_present(self, inputs, encode):
         # A null row has no embedding. Send only the other rows to Jina, then put
         # None back in place of each null row.
         present = [i for i, value in enumerate(inputs) if value is not None]
         embeddings: List[Union[np.array, None]] = [None] * len(inputs)
         if present:
-            computed = self._compute_source_embeddings([inputs[i] for i in present])
+            computed = encode([inputs[i] for i in present])
             if len(computed) != len(present):
                 raise ValueError(
                     f"{type(self).__name__} returned {len(computed)} embeddings "
@@ -248,7 +251,11 @@ class JinaEmbeddings(ImageEmbeddingFunction):
 
     def generate_text_embeddings(
         self, texts: Union[List[str], np.ndarray], *args, **kwargs
-    ) -> List[np.array]:
+    ) -> List[Optional[np.array]]:
+        if isinstance(texts, np.ma.MaskedArray):
+            return self._embed_present(
+                self.sanitize_input(texts), self._generate_embeddings
+            )
         return self._generate_embeddings(input=texts)
 
     def _generate_embeddings(

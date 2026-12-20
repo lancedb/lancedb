@@ -657,7 +657,8 @@ def _(value: pa.TimestampScalar):
 
 
 @value_to_sql.register(pa.DictionaryScalar)
-def _(value: pa.DictionaryScalar):
+@value_to_sql.register(pa.RunEndEncodedScalar)
+def _(value: Union[pa.DictionaryScalar, pa.RunEndEncodedScalar]):
     # Decode to an Arrow scalar so the typed serializers keep its precision.
     return value_to_sql(value.value if value.is_valid else None)
 
