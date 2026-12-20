@@ -4,6 +4,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 import copy
+from functools import cached_property
 import inspect
 from concurrent.futures import ThreadPoolExecutor, wait
 import re
@@ -63,6 +64,7 @@ _NESTED_CREDENTIAL_NAME = re.compile(
 
 
 _STRIPPED = object()
+_EXECUTION_CONFIG_FIELDS = frozenset({"max_retries", "batch_size", "max_concurrency"})
 
 
 def _strip_hardcoded_credentials(
@@ -594,6 +596,16 @@ class EmbeddingFunction(BaseModel, ABC):
             }
             runtime_update = {**update, **type(self)._resolve_variables(known)}
         copied = super().model_copy(update=runtime_update, deep=deep)
+        if update and not set(update).issubset(_EXECUTION_CONFIG_FIELDS):
+            # Shallow copies inherit already-populated @cached_property entries
+            # (such as HTTP sessions or API clients bound to old credentials or
+            # endpoints), so drop them whenever provider configuration fields
+            # are updated. Execution-only updates (batch_size, max_retries,
+            # max_concurrency) keep cached clients intact.
+            for cls in type(copied).__mro__:
+                for attr, descriptor in cls.__dict__.items():
+                    if isinstance(descriptor, cached_property):
+                        copied.__dict__.pop(descriptor.attrname or attr, None)
         if not hasattr(self, "_original_args"):
             return copied
         if trusted_update:
