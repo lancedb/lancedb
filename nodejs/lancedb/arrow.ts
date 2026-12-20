@@ -1438,6 +1438,19 @@ function plainValue(value: unknown): unknown {
     }
     return map;
   }
+  if (isPlainMap(value)) {
+    let changed = false;
+    const entries: [unknown, unknown][] = [];
+    for (const [key, item] of value) {
+      const plainKey = plainValue(key);
+      const plainItem = plainValue(item);
+      if (plainKey !== key || plainItem !== item) {
+        changed = true;
+      }
+      entries.push([plainKey, plainItem]);
+    }
+    return changed ? new Map(entries) : value;
+  }
   if (isArrowVector(value)) {
     return Array.from(value, plainValue);
   }
