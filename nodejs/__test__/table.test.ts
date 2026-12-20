@@ -888,6 +888,55 @@ describe.each(arrowVersions)(
       expect(await table.countRows()).toBe(1);
     });
 
+    it.each(["+010000-02-03T04:05:06.789Z", "-000001-12-31T21:00:00.123Z"])(
+      "updates temporal columns with a Date outside four-digit years (%s)",
+      async (iso) => {
+        const db = await connect(tmpDir.name);
+        const timestamp = new arrow.TimestampMillisecond("UTC");
+        const schema = new arrow.Schema([
+          new arrow.Field("at", timestamp, true),
+          new arrow.Field("day", new arrow.DateDay(), true),
+          new arrow.Field(
+            "history",
+            new arrow.List(new arrow.Field("item", timestamp, true)),
+            true,
+          ),
+          new arrow.Field("label", new arrow.Utf8(), true),
+        ]);
+        const at = new Date(iso);
+        const ordinary = new Date("2025-01-02T03:04:05.123Z");
+        const table = await db.createTable(
+          "extended_year_dates",
+          [{ at, day: at, history: [ordinary, at], label: "initial" }],
+          { schema },
+        );
+
+        const values = {
+          at,
+          day: at,
+          history: [ordinary.toISOString(), at, null],
+          label: at,
+        };
+        await table.update({
+          values: iso.startsWith("-")
+            ? new Map(Object.entries(values))
+            : values,
+        });
+
+        const [row] = await table.query().toArray();
+        expect(row.at).toBe(at.getTime());
+        expect(row.day).toBe(
+          Math.floor(at.getTime() / 86_400_000) * 86_400_000,
+        );
+        expect(Array.from(row.history)).toEqual([
+          ordinary.getTime(),
+          at.getTime(),
+          null,
+        ]);
+        expect(row.label).toBe(iso);
+      },
+    );
+
     it("updates arrays containing SQL expressions through values", async () => {
       const db = await connect(tmpDir.name);
       const element = new arrow.Field("item", new arrow.Float64(), true);

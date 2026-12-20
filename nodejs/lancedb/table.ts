@@ -238,7 +238,7 @@ import {
 } from "./query";
 import { sanitizeSchema, sanitizeType } from "./sanitize";
 import { QueryParameters, toParameterBuffer } from "./sql";
-import { IntoSql, toSQL } from "./util";
+import { IntoSql, containsExtendedDate, toSQL } from "./util";
 export type { BasePath } from "./native";
 export { IndexConfig } from "./native";
 export {
@@ -2264,20 +2264,23 @@ export class LocalTable extends Table {
         columns = Array.from(optsOrUpdates.entries());
         predicate = options?.where;
         break;
-      case isValues && isMapObject(optsOrUpdates.values):
-        columns = Array.from(optsOrUpdates.values.entries()).map(([k, v]) => [
-          k,
-          toSQL(v),
-        ]);
+      case isValues: {
+        const entries = isMapObject(optsOrUpdates.values)
+          ? Array.from(optsOrUpdates.values.entries())
+          : Object.entries(optsOrUpdates.values);
+        const schema = entries.some(([, value]) => containsExtendedDate(value))
+          ? await this.schema()
+          : undefined;
+        columns = entries.map(([name, value]) => {
+          const type =
+            schema !== undefined && containsExtendedDate(value)
+              ? schema.fields.find((field) => field.name === name)?.type
+              : undefined;
+          return [name, toSQL(value, type)];
+        });
         predicate = optsOrUpdates.where;
         break;
-      case isValues && !isMapObject(optsOrUpdates.values):
-        columns = Object.entries(optsOrUpdates.values).map(([k, v]) => [
-          k,
-          toSQL(v),
-        ]);
-        predicate = optsOrUpdates.where;
-        break;
+      }
 
       case isValuesSql && isMapObject(optsOrUpdates.valuesSql):
         columns = Array.from(optsOrUpdates.valuesSql.entries());

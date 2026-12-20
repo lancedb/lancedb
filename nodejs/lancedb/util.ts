@@ -7,6 +7,8 @@ import {
   isFloat32Array,
   isUint8Array,
 } from "node:util/types";
+import { DataType, DateUnit } from "apache-arrow";
+import { isLargeList } from "./arrow_type";
 
 export type IntoSql =
   | string
@@ -22,7 +24,19 @@ export type IntoSql =
 const INT64_MIN = -(1n << 63n);
 const INT64_MAX = (1n << 63n) - 1n;
 
-export function toSQL(value: IntoSql | bigint | Float32Array): string {
+/** Whether the update needs the destination type to serialize an extended date. */
+export function containsExtendedDate(value: unknown): boolean {
+  if (isDate(value)) {
+    const year = Date.prototype.getUTCFullYear.call(value);
+    return year < 0 || year > 9999;
+  }
+  return Array.isArray(value) && value.some(containsExtendedDate);
+}
+
+export function toSQL(
+  value: IntoSql | bigint | Float32Array,
+  type?: DataType,
+): string {
   if (typeof value === "bigint") {
     if (value < INT64_MIN || value > INT64_MAX) {
       throw new RangeError(
@@ -47,10 +61,32 @@ export function toSQL(value: IntoSql | bigint | Float32Array): string {
     );
     return `[${elements.join(", ")}]`;
   }
-  return toSqlLiteral(value);
+  return toSqlLiteral(value, type);
 }
 
-function toSqlLiteral(value: IntoSql): string {
+function isTemporalColumn(type: DataType | undefined): boolean {
+  return (
+    type !== undefined && (DataType.isDate(type) || DataType.isTimestamp(type))
+  );
+}
+
+function temporalCastType(type: DataType | undefined): string | undefined {
+  if (type === undefined) return undefined;
+  if (DataType.isDate(type)) {
+    return type.unit === DateUnit.DAY ? "Date32" : "Date64";
+  }
+  if (DataType.isTimestamp(type)) {
+    const unit = ["Second", "Millisecond", "Microsecond", "Nanosecond"][
+      type.unit
+    ];
+    const zone =
+      type.timezone == null ? "None" : `Some(${JSON.stringify(type.timezone)})`;
+    return `Timestamp(${unit}, ${zone})`;
+  }
+  return undefined;
+}
+
+function toSqlLiteral(value: IntoSql, type?: DataType): string {
   if (typeof value === "string") {
     return `'${value.replace(/'/g, "''")}'`;
   } else if (typeof value === "number") {
@@ -68,16 +104,42 @@ function toSqlLiteral(value: IntoSql): string {
   } else if (value === null) {
     return "NULL";
   } else if (isDate(value)) {
-    return `'${Date.prototype.toISOString.call(value)}'`;
+    const iso = Date.prototype.toISOString.call(value);
+    if (isTemporalColumn(type)) {
+      // Arrow's SQL parser requires four-digit years. A typed timestamp
+      // literal preserves the epoch milliseconds without parsing the year.
+      const millis = Date.prototype.getTime.call(value);
+      return `arrow_cast(${millis}, 'Timestamp(Millisecond, Some("UTC"))')`;
+    }
+    return `'${iso}'`;
   } else if (Array.isArray(value)) {
-    const elements = value.map(toSqlLiteral).join(", ");
+    const childType =
+      type !== undefined &&
+      (DataType.isList(type) ||
+        DataType.isFixedSizeList(type) ||
+        isLargeList(type))
+        ? type.children[0].type
+        : undefined;
+    const temporalType = temporalCastType(childType);
+    const elements = value
+      .map((item) => {
+        const literal = toSqlLiteral(item, childType);
+        // make_array needs a common type even when a date list mixes typed
+        // Date expressions, ISO strings, and nulls.
+        return temporalType === undefined
+          ? literal
+          : `arrow_cast(${literal}, ${toSqlLiteral(temporalType)})`;
+      })
+      .join(", ");
     // Lance only accepts literals inside brackets. Nested arrays and casts
     // for non-finite numbers are expressions.
-    const hasExpression = value.some(
-      (item) =>
-        Array.isArray(item) ||
-        (typeof item === "number" && !Number.isFinite(item)),
-    );
+    const hasExpression =
+      temporalType !== undefined ||
+      value.some(
+        (item) =>
+          Array.isArray(item) ||
+          (typeof item === "number" && !Number.isFinite(item)),
+      );
     return hasExpression ? `make_array(${elements})` : `[${elements}]`;
   } else if (Buffer.isBuffer(value)) {
     return `X'${value.toString("hex")}'`;
