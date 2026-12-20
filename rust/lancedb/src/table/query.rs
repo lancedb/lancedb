@@ -1709,7 +1709,7 @@ async fn execute_namespace_query(
     // Convert AnyQuery to namespace QueryTableRequest, carrying the
     // handle's branch and explicitly pinned version so the server reads
     // the selected snapshot.
-    let (branch, version) = namespace_snapshot_selectors(table)?;
+    let (branch, version) = namespace_snapshot_selectors(table).await?;
     let mut ns_request = convert_to_namespace_query(query, branch, version)?;
     if ns_request.vector_column.is_none() {
         ns_request.vector_column = resolved_vector_column;
@@ -1785,39 +1785,41 @@ fn count_not_implemented(error: &lance::Error) -> bool {
     }
 }
 
-/// The narrowest column to project for a QueryTable count fallback, so
-/// the response scales with the cheapest column instead of the widest
-/// payload. Fixed-width scalars rank by byte width; variable-width and
-/// nested types rank last.
-fn cheapest_count_column(schema: &arrow_schema::Schema) -> Option<String> {
-    fn width(data_type: &arrow_schema::DataType) -> u64 {
+/// The narrowest bounded column to project for a QueryTable count
+/// fallback, so the response scales with a fixed-width scalar instead of
+/// user payloads. Only fixed-width scalars of at most 32 bytes qualify:
+/// variable-width types (binary, text, lists, structs) and embedding
+/// vectors scale with payload width, so a schema without a bounded
+/// column returns `None` and the count fails clearly instead of
+/// transferring payloads.
+fn bounded_count_column(schema: &arrow_schema::Schema) -> Option<String> {
+    fn width(data_type: &arrow_schema::DataType) -> Option<u64> {
         use arrow_schema::DataType;
         match data_type {
-            DataType::Boolean | DataType::Int8 | DataType::UInt8 => 1,
-            DataType::Int16 | DataType::UInt16 | DataType::Float16 => 2,
-            DataType::Int32 | DataType::UInt32 | DataType::Float32 | DataType::Date32 => 4,
+            DataType::Boolean | DataType::Int8 | DataType::UInt8 => Some(1),
+            DataType::Int16 | DataType::UInt16 | DataType::Float16 => Some(2),
+            DataType::Int32 | DataType::UInt32 | DataType::Float32 | DataType::Date32 => Some(4),
+            DataType::Time32(_) => Some(4),
             DataType::Int64
             | DataType::UInt64
             | DataType::Float64
             | DataType::Date64
             | DataType::Timestamp(_, _)
-            | DataType::Time64(_) => 8,
-            DataType::Time32(_) => 4,
-            DataType::Decimal128(_, _) => 16,
-            DataType::Decimal256(_, _) => 32,
-            DataType::FixedSizeBinary(n) => (*n).max(0) as u64,
-            DataType::FixedSizeList(field, n) => {
-                width(field.data_type()).saturating_mul((*n).max(0) as u64)
-            }
-            _ => u64::MAX / 2,
+            | DataType::Time64(_)
+            | DataType::Duration(_) => Some(8),
+            DataType::Decimal128(_, _) => Some(16),
+            DataType::Decimal256(_, _) => Some(32),
+            DataType::FixedSizeBinary(n) if (1..=32).contains(n) => Some(*n as u64),
+            _ => None,
         }
     }
     schema
         .fields()
         .iter()
         .enumerate()
-        .min_by_key(|(index, field)| (width(field.data_type()), *index))
-        .map(|(_, field)| field.name().clone())
+        .filter_map(|(index, field)| width(field.data_type()).map(|w| (w, index, field)))
+        .min_by_key(|(w, index, _)| (*w, *index))
+        .map(|(_, _, field)| field.name().clone())
 }
 
 /// Count rows through the namespace server when the table is admitted
@@ -1835,8 +1837,11 @@ fn cheapest_count_column(schema: &arrow_schema::Schema) -> Option<String> {
 /// (code 0) by native REST namespaces, or as a Python
 /// `UnsupportedOperationError` by QueryTable-only language-bridge
 /// clients — fall back to a QueryTable count projecting only the
-/// cheapest column, whose response does not scale with payload width.
-/// Authorization failures never fall back: they propagate.
+/// narrowest bounded scalar column, whose response does not scale with
+/// payload width. When the schema has no bounded column (for example
+/// only a binary payload or an embedding vector), the count fails
+/// clearly rather than transferring payloads. Authorization failures
+/// never fall back: they propagate.
 pub(crate) async fn count_rows_via_namespace(
     table: &NativeTable,
     filter: Option<&str>,
@@ -1851,7 +1856,7 @@ pub(crate) async fn count_rows_via_namespace(
     let Some(namespace_client) = table.namespace_client.clone() else {
         return Ok(None);
     };
-    let (branch, version) = namespace_snapshot_selectors(table)?;
+    let (branch, version) = namespace_snapshot_selectors(table).await?;
     let mut table_id = table.namespace.clone();
     table_id.push(table.name.clone());
     let request = CountTableRowsRequest {
@@ -1877,8 +1882,13 @@ pub(crate) async fn count_rows_via_namespace(
     }
     let dataset = table.dataset.get().await?;
     let arrow_schema = arrow_schema::Schema::from(dataset.schema());
-    let Some(column) = cheapest_count_column(&arrow_schema) else {
-        return Ok(None);
+    let Some(column) = bounded_count_column(&arrow_schema) else {
+        return Err(Error::NotSupported {
+            message: "namespace count_table_rows is not supported by this server and the \
+                      table has no narrow scalar column for a bounded QueryTable count \
+                      fallback; execute the count locally"
+                .to_string(),
+        });
     };
     let query = AnyQuery::Query(QueryRequest {
         filter: filter.map(|sql| QueryFilter::Sql(sql.to_string())),
@@ -1993,8 +2003,19 @@ fn namespace_fts_query(fts: &FullTextSearchQuery) -> Result<Box<QueryTableReques
 /// server-side); `version` is set only for an explicitly checked-out
 /// version, so live handles read the branch's latest. Sampled atomically
 /// from the dataset wrapper so a concurrent checkout cannot tear the pair.
-fn namespace_snapshot_selectors(table: &NativeTable) -> Result<(Option<String>, Option<i64>)> {
+///
+/// A pinned version is forwarded by branch name, which can identify a
+/// replacement branch after deletion and recreation. Before returning a
+/// pinned selector, validate the snapshot's branch incarnation against
+/// storage (the same check Embedded scans apply) so dispatch fails
+/// clearly instead of silently reading replacement data.
+async fn namespace_snapshot_selectors(
+    table: &NativeTable,
+) -> Result<(Option<String>, Option<i64>)> {
     let (branch, version) = table.dataset.snapshot_selectors();
+    if version.is_some() {
+        table.dataset.validate_snapshot_branch().await?;
+    }
     let version = version
         .map(|version| {
             i64::try_from(version).map_err(|_| Error::NotSupported {
@@ -8354,6 +8375,105 @@ mod tests {
         for size in recording.response_sizes.lock().unwrap().iter() {
             assert!(*size < 1024 * 1024, "count response was {size} bytes");
         }
+    }
+
+    #[tokio::test]
+    async fn test_count_rows_payload_only_schema_fails_clearly_without_scalar_count() {
+        use arrow_array::BinaryArray;
+        use arrow_schema::{DataType, Field, Schema};
+        use lance_namespace_impls::DirectoryNamespaceBuilder;
+        use std::sync::Mutex;
+
+        // Delegates query_table but leaves count_table_rows at the
+        // trait default (NotSupported), exercising the fallback.
+        #[derive(Debug)]
+        struct QueryOnlyNamespace {
+            inner: Arc<dyn LanceNamespace>,
+            requests: Mutex<Vec<NsQueryTableRequest>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LanceNamespace for QueryOnlyNamespace {
+            fn namespace_id(&self) -> String {
+                self.inner.namespace_id()
+            }
+
+            async fn query_table(
+                &self,
+                request: NsQueryTableRequest,
+            ) -> lance::Result<bytes::Bytes> {
+                self.requests.lock().unwrap().push(request.clone());
+                self.inner.query_table(request).await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let db = crate::connect(uri).execute().await.unwrap();
+        let payloads: Vec<Vec<u8>> = (0..16u8).map(|i| vec![i; 1024 * 1024]).collect();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "payload",
+            DataType::Binary,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(BinaryArray::from_iter_values(
+                payloads.iter().map(|p| p.as_slice()),
+            ))],
+        )
+        .unwrap();
+        let tbl = db.create_table("items", batch).execute().await.unwrap();
+
+        let dir_ns: Arc<dyn LanceNamespace> =
+            Arc::new(DirectoryNamespaceBuilder::new(uri).build().await.unwrap());
+        let recording = Arc::new(QueryOnlyNamespace {
+            inner: dir_ns,
+            requests: Mutex::new(Vec::new()),
+        });
+        let mut native = tbl.as_native().unwrap().clone();
+        native.namespace_client = Some(recording.clone());
+        native
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+
+        // No bounded scalar column exists, so the count fails clearly
+        // instead of transferring every payload through QueryTable.
+        let error = count_rows_via_namespace(&native, None).await.unwrap_err();
+        assert!(
+            matches!(&error, Error::NotSupported { message } if message.contains("bounded QueryTable count")),
+            "unexpected error: {error}"
+        );
+        assert!(recording.requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_bounded_count_column_rejects_payload_widths() {
+        use arrow_schema::{DataType, Field, Schema};
+
+        let payload_only = Schema::new(vec![Field::new("payload", DataType::Binary, false)]);
+        assert_eq!(bounded_count_column(&payload_only), None);
+
+        let vector_only = Schema::new(vec![Field::new(
+            "vector",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 768),
+            false,
+        )]);
+        assert_eq!(bounded_count_column(&vector_only), None);
+
+        let wide_binary = Schema::new(vec![Field::new(
+            "hash",
+            DataType::FixedSizeBinary(64),
+            false,
+        )]);
+        assert_eq!(bounded_count_column(&wide_binary), None);
+
+        let mixed = Schema::new(vec![
+            Field::new("payload", DataType::Binary, false),
+            Field::new("id", DataType::Int64, false),
+            Field::new("flag", DataType::Boolean, false),
+        ]);
+        assert_eq!(bounded_count_column(&mixed), Some("flag".to_string()));
     }
 
     #[test]

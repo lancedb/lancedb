@@ -366,6 +366,25 @@ impl DatasetConsistencyWrapper {
             .flatten()
     }
 
+    /// Verify the visible snapshot's branch still exists with the same
+    /// incarnation it had when the snapshot was selected.
+    ///
+    /// Branch name plus version number can identify a replacement branch
+    /// after deletion and recreation, so a namespace request addressed by
+    /// name/version alone could silently read replacement data. Callers
+    /// that forward a pinned version to a namespace server validate first:
+    /// `branch_identifier` compares the branch's current identifier
+    /// against the one captured in the dataset state and errors when the
+    /// branch was deleted and recreated (the same check Embedded scans
+    /// apply). Main has no incarnation to validate.
+    pub async fn validate_snapshot_branch(&self) -> Result<()> {
+        let dataset = { self.state.lock()?.dataset.clone() };
+        if dataset.manifest().branch.is_some() {
+            dataset.branch_identifier().await?;
+        }
+        Ok(())
+    }
+
     /// The (branch, pinned version) selectors of the visible snapshot,
     /// sampled under one lock so a concurrent checkout on a shared clone
     /// cannot tear the pair. `branch` is the snapshot manifest's branch

@@ -311,15 +311,16 @@ def _querytable_pushdown_configured(
     )
 
 
-def _cheapest_count_column(schema: pa.Schema) -> Optional[str]:
-    """The narrowest column for a QueryTable count fallback.
+def _bounded_count_column(schema: pa.Schema) -> Optional[str]:
+    """The narrowest bounded column for a QueryTable count fallback.
 
-    Fixed-width scalars rank by byte width; variable-width and nested
-    types rank last, so the count response scales with the cheapest
-    column instead of the widest payload.
+    Only fixed-width scalars of at most 32 bytes qualify: variable-width
+    types (binary, text, lists, structs) and embedding vectors scale
+    with payload width, so a schema without a bounded column returns
+    None and the count fails clearly instead of transferring payloads.
     """
 
-    def width(data_type: pa.DataType) -> int:
+    def width(data_type: pa.DataType) -> Optional[int]:
         if (
             pa.types.is_boolean(data_type)
             or pa.types.is_int8(data_type)
@@ -347,24 +348,27 @@ def _cheapest_count_column(schema: pa.Schema) -> Optional[str]:
             or pa.types.is_date64(data_type)
             or pa.types.is_timestamp(data_type)
             or pa.types.is_time64(data_type)
+            or pa.types.is_duration(data_type)
         ):
             return 8
         if pa.types.is_decimal128(data_type):
             return 16
         if pa.types.is_decimal256(data_type):
             return 32
-        if pa.types.is_fixed_size_binary(data_type):
-            return max(data_type.byte_width, 0)
-        if pa.types.is_fixed_size_list(data_type):
-            return width(data_type.value_type) * max(data_type.list_size, 0)
-        return 1 << 62
-
-    if not schema.names:
+        if pa.types.is_fixed_size_binary(data_type) and (
+            1 <= data_type.byte_width <= 32
+        ):
+            return data_type.byte_width
         return None
-    return min(
-        enumerate(schema),
-        key=lambda item: (width(item[1].type), item[0]),
-    )[1].name
+
+    candidates = [
+        (field_width, index, field.name)
+        for index, field in enumerate(schema)
+        if (field_width := width(field.type)) is not None
+    ]
+    if not candidates:
+        return None
+    return min(candidates)[2]
 
 
 def _count_query(filter_sql: Optional[str]) -> Query:
@@ -7806,9 +7810,14 @@ class LanceTable(Table):
                vector    type
         0  [1.1, 0.9]  vector
         """
-        LOOP.run(self._table.checkout(version))
-        self._checkout_version = self.version
-        self._branch = self.current_branch()
+        try:
+            LOOP.run(self._table.checkout(version))
+            self._checkout_version = self.version
+            self._branch = self.current_branch()
+        finally:
+            # Mirror the native pin even when the transition fails partway,
+            # so later reads cannot silently select another version.
+            self._sync_checkout_version_from_native()
 
     def checkout_latest(self):
         """Checkout the latest version of the table. This is an in-place operation.
@@ -7816,9 +7825,12 @@ class LanceTable(Table):
         The table will be set back into standard mode, and will track the latest
         version of the table.
         """
-        LOOP.run(self._table.checkout_latest())
-        self._checkout_version = None
-        self._branch = self.current_branch()
+        try:
+            LOOP.run(self._table.checkout_latest())
+            self._checkout_version = None
+            self._branch = self.current_branch()
+        finally:
+            self._sync_checkout_version_from_native()
 
     def _ensure_mutable(self):
         # Writes routed through pylance bypass the native pinned-version check,
@@ -7882,9 +7894,14 @@ class LanceTable(Table):
         """
         if version is not None:
             self.checkout(version)
-        LOOP.run(self._table.restore())
-        self._checkout_version = None
-        self._branch = self.current_branch()
+        try:
+            LOOP.run(self._table.restore())
+            self._checkout_version = None
+            self._branch = self.current_branch()
+        finally:
+            # A failed restore can leave the native handle pinned to the
+            # checked-out snapshot; mirror that pin instead of clearing it.
+            self._sync_checkout_version_from_native()
 
     def count_rows(self, filter: Optional[Union[str, Expr]] = None) -> int:
         # Dispatch at this level: the inner AsyncTable holds no namespace
@@ -7896,13 +7913,14 @@ class LanceTable(Table):
             from lancedb.namespace import _count_via_namespace
 
             branch, version = self._querytable_selectors()
+            self._validate_snapshot_branch_incarnation(version)
             return _count_via_namespace(
                 self._namespace_client,
                 self._namespace_path + [self.name],
                 sql,
                 branch=branch,
                 version=version,
-                cheapest_column=_cheapest_count_column(self.schema),
+                bounded_column=_bounded_count_column(self.schema),
             )
         return LOOP.run(self._table.count_rows(filter))
 
@@ -7926,6 +7944,11 @@ class LanceTable(Table):
 
     def head(self, n=5) -> pa.Table:
         """Return the first n rows of the table."""
+        is_open = getattr(self._table, "is_open", None)
+        if is_open is not None and not is_open():
+            # Keep the closed-table error first: delegating to the async
+            # head raises it before any limit validation.
+            return LOOP.run(self._table.head(n))
         n = _validate_u32_query_option(n, "limit")
         query = Query(limit=n)
         if self._uses_python_query_pushdown(query):
@@ -9124,11 +9147,33 @@ class LanceTable(Table):
     def _querytable_selectors(self) -> tuple[Optional[str], Optional[int]]:
         """The (branch, pinned version) selectors for QueryTable pushdown.
 
-        ``_checkout_version`` is set only by an explicit checkout (including
-        branch checkout with a version), so live handles send no version
-        and the server reads the branch's latest.
+        Selectors come from the authoritative native snapshot state, so a
+        partial failure that leaves the native handle pinned (for example
+        a restore that checks out a tag and then rejects the cross-branch
+        restore) is reflected here instead of silently reading the
+        branch's latest rows. Live handles send no version and the server
+        reads the branch's latest.
         """
+        table = getattr(self, "_table", None)
+        if table is not None and hasattr(table, "_querytable_selectors"):
+            return table._querytable_selectors()
         return self.current_branch(), self._checkout_version
+
+    def _sync_checkout_version_from_native(self) -> None:
+        """Mirror the native pin after a transition, success or failure."""
+        table = getattr(self, "_table", None)
+        if table is not None and hasattr(table, "_sync_checkout_version_from_native"):
+            table._sync_checkout_version_from_native()
+            self._checkout_version = table._checkout_version
+            self._branch = self.current_branch()
+
+    def _validate_snapshot_branch_incarnation(
+        self, version: Optional[int] = None
+    ) -> None:
+        """Fail clearly if a forwarded pinned version's branch was replaced."""
+        validate = getattr(self._table, "_validate_snapshot_branch_incarnation", None)
+        if validate is not None:
+            LOOP.run(validate(version))
 
     def _ensure_analyze_plan_allowed(self) -> None:
         branch, version = self._querytable_selectors()
@@ -9162,6 +9207,10 @@ class LanceTable(Table):
         pinned = getattr(query, "_namespace_pinned_version", None)
         if pinned is not None:
             version = pinned
+        # A forwarded version is addressed by branch name, which can
+        # identify a replacement branch after deletion and recreation;
+        # fail clearly instead of reading replacement data.
+        self._validate_snapshot_branch_incarnation(version)
         return _execute_server_side_query(
             self._namespace_client, table_id, query, branch=branch, version=version
         )
@@ -10718,8 +10767,48 @@ class AsyncTable:
         return self
 
     def _querytable_selectors(self) -> tuple[Optional[str], Optional[int]]:
-        """The (branch, pinned version) selectors for QueryTable pushdown."""
+        """The (branch, pinned version) selectors for QueryTable pushdown.
+
+        Selectors come from the authoritative native snapshot state when
+        available, so a partial failure that leaves the native handle
+        pinned (for example a restore that checks out a tag and then
+        rejects the cross-branch restore) is reflected here instead of
+        silently reading the branch's latest rows.
+        """
+        native = getattr(self._inner, "_snapshot_selectors", None)
+        if native is not None:
+            selectors = native()
+            if selectors is not None:
+                return selectors[0], selectors[1]
         return self.current_branch(), self._checkout_version
+
+    def _sync_checkout_version_from_native(self) -> None:
+        """Mirror the native pin after a transition, success or failure."""
+        native = getattr(self._inner, "_snapshot_selectors", None)
+        if native is not None:
+            selectors = native()
+            if selectors is not None:
+                self._checkout_version = selectors[1]
+
+    async def _validate_snapshot_branch_incarnation(
+        self, version: Optional[int] = None
+    ) -> None:
+        """Fail clearly if a forwarded pinned version's branch was replaced.
+
+        A forwarded version is addressed by branch name, which can
+        identify a replacement branch after deletion and recreation.
+        Validate the snapshot's branch incarnation against storage (the
+        same check Embedded scans apply) before dispatch. ``version``
+        is the effective forwarded version; live reads forward none and
+        need no validation.
+        """
+        if version is None:
+            version = self._querytable_selectors()[1]
+        if version is None:
+            return
+        validate = getattr(self._inner, "_validate_snapshot_branch", None)
+        if validate is not None:
+            await validate()
 
     def _ensure_analyze_plan_allowed(self) -> None:
         branch, version = self._querytable_selectors()
@@ -11015,13 +11104,14 @@ class AsyncTable:
             from lancedb.namespace import _count_via_namespace
 
             branch, version = self._querytable_selectors()
+            await self._validate_snapshot_branch_incarnation(version)
             return _count_via_namespace(
                 self._namespace_client,
                 self._namespace_path + [self.name],
                 sql,
                 branch=branch,
                 version=version,
-                cheapest_column=_cheapest_count_column(await self.schema()),
+                bounded_column=_bounded_count_column(await self.schema()),
             )
         return await self._inner.count_rows(sql)
 
@@ -11034,6 +11124,11 @@ class AsyncTable:
         n: int, default 5
             The number of rows to return.
         """
+        inner_is_open = getattr(self._inner, "is_open", None)
+        if inner_is_open is not None and not inner_is_open():
+            # Keep the closed-table error first: building a native query
+            # raises it before any limit validation.
+            self._inner.query()
         n = _validate_u32_query_option(n, "limit")
         query = Query(limit=n)
         if self._uses_python_query_pushdown(query):
@@ -11270,7 +11365,7 @@ class AsyncTable:
             and not self._route_pushdown_to_rust
             and not await _table_has_rte_spec(self)
         ):
-            tbl = self._execute_python_query_pushdown(Query()).read_all()
+            tbl = (await self._execute_python_query_pushdown(Query())).read_all()
             if blob_mode == "descriptions":
                 tbl = strip_auto_row_ids(tbl, row_addressable_blob_v2_paths(schema))
             return tbl
@@ -12414,7 +12509,9 @@ class AsyncTable:
                 async_query._inner.ordered_results(False)
         return async_query
 
-    def _execute_python_query_pushdown(self, query: Query) -> pa.RecordBatchReader:
+    async def _execute_python_query_pushdown(
+        self, query: Query
+    ) -> pa.RecordBatchReader:
         from lancedb.namespace import _execute_server_side_query
 
         table_id = self._namespace_path + [self.name]
@@ -12422,6 +12519,10 @@ class AsyncTable:
         pinned = getattr(query, "_namespace_pinned_version", None)
         if pinned is not None:
             version = pinned
+        # A forwarded version is addressed by branch name, which can
+        # identify a replacement branch after deletion and recreation;
+        # fail clearly instead of reading replacement data.
+        await self._validate_snapshot_branch_incarnation(version)
         return _execute_server_side_query(
             self._namespace_client, table_id, query, branch=branch, version=version
         )
@@ -12443,7 +12544,7 @@ class AsyncTable:
             )
             and not await _table_has_rte_spec(self)
         ):
-            return self._execute_python_query_pushdown(query)
+            return await self._execute_python_query_pushdown(query)
 
         # The sync table calls into this method, so we need to map the
         # query to the async version of the query and run that here. This is only
@@ -12477,7 +12578,7 @@ class AsyncTable:
             )
             and not await _table_has_rte_spec(self)
         ):
-            return self._execute_python_query_pushdown(query).read_all()
+            return (await self._execute_python_query_pushdown(query)).read_all()
 
         async_query = self._sync_query_to_async(query)
         async_query._blob_row_id_prepared = query._blob_row_id_prepared
@@ -13718,9 +13819,15 @@ class AsyncTable:
                 )
             else:
                 raise
-        # Record the resolved pin so QueryTable pushdown sends this version
-        # (tags and timestamps resolve to a concrete version here).
-        self._checkout_version = await self.version()
+        finally:
+            # Mirror the native pin even when the transition fails
+            # partway, so later reads cannot silently select another
+            # version. On success this records the resolved pin (tags
+            # and timestamps resolve to a concrete version natively).
+            self._sync_checkout_version_from_native()
+        native = getattr(self._inner, "_snapshot_selectors", None)
+        if native is None or native() is None:
+            self._checkout_version = await self.version()
 
     async def checkout_latest(self):
         """
@@ -13730,8 +13837,13 @@ class AsyncTable:
         is None
         It can also be used to undo a `[Self::checkout]` operation
         """
-        await self._inner.checkout_latest()
-        self._checkout_version = None
+        try:
+            await self._inner.checkout_latest()
+        finally:
+            self._sync_checkout_version_from_native()
+        native = getattr(self._inner, "_snapshot_selectors", None)
+        if native is None or native() is None:
+            self._checkout_version = None
 
     async def restore(self, version: Optional[int | str] = None):
         """
@@ -13750,8 +13862,18 @@ class AsyncTable:
         Once the operation concludes the table will no longer be in a checked
         out state and the read_consistency_interval, if any, will apply.
         """
-        await self._inner.restore(version)
-        self._checkout_version = None
+        try:
+            await self._inner.restore(version)
+        finally:
+            # A failed restore can leave the native handle pinned to the
+            # checked-out snapshot (the native restore checks the tag out
+            # before rejecting a cross-branch restore); mirror that pin
+            # instead of clearing it, so later reads keep selecting the
+            # snapshot the native handle is pinned to.
+            self._sync_checkout_version_from_native()
+        native = getattr(self._inner, "_snapshot_selectors", None)
+        if native is None or native() is None:
+            self._checkout_version = None
 
     def take_offsets(
         self,

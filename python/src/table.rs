@@ -2318,6 +2318,29 @@ impl Table {
             .unwrap_or_else(|| inner.current_branch()))
     }
 
+    /// The authoritative `(branch, pinned version)` selectors of the
+    /// visible native snapshot, sampled atomically. `None` for tables
+    /// without a local dataset (Enterprise), where the Python pin mirror
+    /// remains the selector source.
+    pub fn _snapshot_selectors(&self) -> PyResult<Option<(Option<String>, Option<u64>)>> {
+        let inner = self.inner_ref()?;
+        Ok(inner.dataset().map(|dataset| dataset.snapshot_selectors()))
+    }
+
+    /// Verify the visible snapshot's branch still exists with the same
+    /// incarnation it had when selected, so a namespace request addressed
+    /// by branch name and version cannot silently read a replacement
+    /// branch. Errors when the branch was deleted and recreated.
+    pub fn _validate_snapshot_branch(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            if let Some(dataset) = inner.dataset() {
+                dataset.validate_snapshot_branch().await.infer_error()?;
+            }
+            Ok(())
+        })
+    }
+
     /// Serialize the original branch identity as opaque pickle state.
     pub fn _tracking_branch_identifier(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();

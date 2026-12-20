@@ -507,7 +507,7 @@ def _count_via_namespace(
     *,
     branch: Optional[str] = None,
     version: Optional[int] = None,
-    cheapest_column: Optional[str] = None,
+    bounded_column: Optional[str] = None,
 ) -> int:
     """Count rows on the namespace server without transferring payloads.
 
@@ -520,9 +520,12 @@ def _count_via_namespace(
     both count. Clients that do not implement the operation —
     including QueryTable-only clients whose inherited
     ``count_table_rows`` raises ``UnsupportedOperationError`` — fall
-    back to a QueryTable count projecting only the cheapest column,
-    whose response does not scale with payload width. Authorization
-    and other errors propagate.
+    back to a QueryTable count projecting only the narrowest bounded
+    scalar column, whose response does not scale with payload width.
+    When the schema has no bounded column (for example only a binary
+    payload or an embedding vector), the count fails clearly rather
+    than transferring payloads. Authorization and other errors
+    propagate.
     """
     from lance_namespace_urllib3_client.models.count_table_rows_request import (
         CountTableRowsRequest,
@@ -537,18 +540,28 @@ def _count_via_namespace(
         kwargs["predicate"] = filter_sql
     try:
         response = namespace_client.count_table_rows(CountTableRowsRequest(**kwargs))
-    except (AttributeError, NotImplementedError):
-        if cheapest_column is None:
-            raise
+    except (AttributeError, NotImplementedError) as exc:
+        if bounded_column is None:
+            raise RuntimeError(
+                "namespace count_table_rows is not supported by this server and "
+                "the table has no narrow scalar column for a bounded QueryTable "
+                "count fallback; execute the count locally"
+            ) from exc
     except Exception as exc:
-        if cheapest_column is None or not _is_unsupported_count_error(exc):
+        if not _is_unsupported_count_error(exc):
             raise
+        if bounded_column is None:
+            raise RuntimeError(
+                "namespace count_table_rows is not supported by this server and "
+                "the table has no narrow scalar column for a bounded QueryTable "
+                "count fallback; execute the count locally"
+            ) from exc
     else:
         return _normalize_count_table_rows_response(response)
     from lancedb.query import Query
 
     query = Query(filter=filter_sql) if filter_sql is not None else Query()
-    query.columns = [cheapest_column]
+    query.columns = [bounded_column]
     reader = _execute_server_side_query(
         namespace_client, table_id, query, branch=branch, version=version
     )

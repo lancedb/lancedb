@@ -4070,22 +4070,20 @@ def test_count_via_namespace_unsupported_falls_back_to_query_table():
 
     # count_table_rows is inherited: it raises
     # UnsupportedOperationError("Not supported: count_table_rows").
-    count = _count_via_namespace(
-        QueryOnlyNamespace(), ["t"], None, cheapest_column="id"
-    )
+    count = _count_via_namespace(QueryOnlyNamespace(), ["t"], None, bounded_column="id")
     assert count == 3
     assert len(requests) == 1
     assert requests[0].columns.column_names == ["id"]
 
 
 def test_count_via_namespace_unsupported_without_fallback_column_raises():
-    from lance_namespace import UnsupportedOperationError
-
     class QueryOnlyNamespace(LanceNamespace):
         def namespace_id(self):
             return "query-only"
 
-    with pytest.raises(UnsupportedOperationError):
+    # Without a bounded fallback column the count fails clearly instead
+    # of transferring payloads through QueryTable.
+    with pytest.raises(RuntimeError, match="bounded QueryTable count"):
         _count_via_namespace(QueryOnlyNamespace(), ["t"], None)
 
 
@@ -4104,7 +4102,7 @@ def test_count_via_namespace_authorization_failure_propagates():
             raise AssertionError("authorization failure must not fall back")
 
     with pytest.raises(PermissionDeniedError):
-        _count_via_namespace(DeniedNamespace(), ["t"], None, cheapest_column="id")
+        _count_via_namespace(DeniedNamespace(), ["t"], None, bounded_column="id")
 
 
 def test_namespace_count_rows_does_not_transfer_payloads(tmp_path):
@@ -4286,3 +4284,158 @@ def test_live_branch_hybrid_commit_between_legs_stays_pinned(tmp_path):
     versions = {request.version for request in requests}
     assert len(versions) == 1
     assert versions != {None}
+
+
+@pytest.mark.asyncio
+async def test_async_failed_restore_keeps_native_pin(tmp_path):
+    """A failed restore must not silently change later reads (gatekeeper)."""
+    pytest.importorskip("lance.namespace")
+    from lancedb.namespace import AsyncLanceNamespaceDBConnection
+
+    source = lancedb.connect(tmp_path).create_table("t", [{"id": 10}])
+    exp = source.branches.create("exp")
+    exp.tags.create("exp_v1", 1)
+    exp.add([{"id": 99}])
+
+    ns = _RecordingDirectoryNamespace(tmp_path)
+    db = AsyncLanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    table = await db.open_table("t")
+    with pytest.raises(ValueError, match="cannot restore"):
+        await table.restore("exp_v1")
+    # The native handle stays pinned to exp@1 after the failed restore;
+    # Python dispatch must send that pin instead of reading latest.
+    assert await table.version() == 1
+    result = await table.to_arrow()
+    assert result["id"].to_pylist() == [10]
+    assert ns.requests[-1].branch == "exp"
+    assert ns.requests[-1].version == 1
+    assert await table.count_rows() == 1
+
+
+def test_sync_failed_restore_keeps_native_pin(tmp_path):
+    """Sync counterpart: a failed restore keeps reading the pinned snapshot."""
+    pytest.importorskip("lance.namespace")
+    source = lancedb.connect(tmp_path).create_table("t", [{"id": 10}])
+    exp = source.branches.create("exp")
+    exp.tags.create("exp_v1", 1)
+    exp.add([{"id": 99}])
+
+    ns = _RecordingDirectoryNamespace(tmp_path)
+    db = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    table = db.open_table("t")
+    with pytest.raises(ValueError, match="cannot restore"):
+        table.restore("exp_v1")
+    assert table.version == 1
+    assert table.to_arrow()["id"].to_pylist() == [10]
+    assert ns.requests[-1].branch == "exp"
+    assert ns.requests[-1].version == 1
+
+
+def test_pinned_branch_recreation_fails_clearly_python_dispatch(tmp_path):
+    """A pinned snapshot must not silently retarget a recreated branch."""
+    pytest.importorskip("lance.namespace")
+    source = lancedb.connect(tmp_path).create_table("t", [{"id": 10}])
+    exp = source.branches.create("exp")
+    exp.add([{"id": 99}])
+
+    ns = _RecordingDirectoryNamespace(tmp_path)
+    db = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    pinned = db.open_table("t", branch="exp", version=2)
+    assert pinned.to_arrow()["id"].to_pylist() == [10, 99]
+
+    source.branches.delete("exp")
+    source.branches.create("exp", from_version=1).add([{"id": 777}])
+
+    with pytest.raises(RuntimeError, match="deleted and recreated"):
+        pinned.to_arrow()
+    with pytest.raises(RuntimeError, match="deleted and recreated"):
+        pinned.count_rows()
+
+
+def test_pinned_branch_recreation_fails_clearly_rust_dispatch(tmp_path):
+    """Rust-routed dispatch applies the same branch-incarnation check."""
+    pytest.importorskip("lance.namespace")
+    setup = lancedb.connect_namespace("dir", {"root": str(tmp_path)})
+    source = setup.create_table("t", [{"id": 10}])
+    exp = source.branches.create("exp")
+    exp.add([{"id": 99}])
+
+    db = lancedb.connect_namespace(
+        "dir",
+        {"root": str(tmp_path)},
+        namespace_client_pushdown_operations=["QueryTable"],
+    )
+    pinned = db.open_table("t", branch="exp", version=2)
+    assert pinned.to_arrow()["id"].to_pylist() == [10, 99]
+
+    source.branches.delete("exp")
+    source.branches.create("exp", from_version=1).add([{"id": 777}])
+
+    with pytest.raises(RuntimeError, match="deleted and recreated"):
+        pinned.to_arrow()
+    with pytest.raises(RuntimeError, match="deleted and recreated"):
+        pinned.count_rows()
+
+
+class _QueryTableOnlyRecordingNamespace(_RecordingDirectoryNamespace):
+    """Recording namespace without the scalar count operation."""
+
+    def count_table_rows(self, request):
+        from lance_namespace import UnsupportedOperationError
+
+        raise UnsupportedOperationError("Not supported: count_table_rows")
+
+
+def test_payload_only_count_fails_clearly_python_dispatch(tmp_path):
+    """Payload-only schemas have no bounded fallback column (gatekeeper)."""
+    pytest.importorskip("lance.namespace")
+    lancedb.connect(tmp_path).create_table(
+        "t", [{"payload": bytes([i]) * 1024 * 1024} for i in range(16)]
+    )
+    ns = _QueryTableOnlyRecordingNamespace(tmp_path)
+    db = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    table = db.open_table("t")
+
+    with pytest.raises(RuntimeError, match="bounded QueryTable count"):
+        table.count_rows()
+    # No QueryTable request may transfer the payloads.
+    assert ns.requests == []
+
+
+def test_vector_only_count_fails_clearly_python_dispatch(tmp_path):
+    """An embedding-vector-only schema likewise has no bounded column."""
+    pytest.importorskip("lance.namespace")
+    lancedb.connect(tmp_path).create_table(
+        "t", [{"vector": [float(i), 0.0]} for i in range(4)]
+    )
+    ns = _QueryTableOnlyRecordingNamespace(tmp_path)
+    db = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    table = db.open_table("t")
+
+    with pytest.raises(RuntimeError, match="bounded QueryTable count"):
+        table.count_rows()
+    assert ns.requests == []
+
+
+def test_payload_only_count_uses_scalar_rust_dispatch(tmp_path):
+    """With a scalar count operation, payload-only counts stay O(1)."""
+    pytest.importorskip("lance.namespace")
+    lancedb.connect(tmp_path).create_table(
+        "t", [{"payload": bytes([i]) * 1024 * 1024} for i in range(16)]
+    )
+    db = lancedb.connect_namespace(
+        "dir",
+        {"root": str(tmp_path)},
+        namespace_client_pushdown_operations=["QueryTable"],
+    )
+    assert db.open_table("t").count_rows() == 16
