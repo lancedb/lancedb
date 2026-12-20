@@ -35,7 +35,10 @@ need a wider date range and can accept less precision.
 A date column takes a `Date` or integer epoch milliseconds (a date64 column
 also a `bigint`); a date32 column keeps the UTC day of the value.  Other
 values, such as a string or an Invalid Date, are rejected instead of being
-stored as 1970-01-01.
+stored as 1970-01-01. The same validation applies inside maps, including
+checks for values outside the date column's storage range. Convert date
+strings to valid `Date` values before passing rows to `createTable`,
+`add`, or `mergeInsert`.
 
 Integer, time and duration columns of any width accept both `number` and
 `bigint` values, also inside lists, maps and structs.  Float columns accept
