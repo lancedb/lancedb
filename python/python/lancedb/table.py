@@ -161,6 +161,7 @@ from .query import (
     _validate_u32_query_option,
 )
 from .util import (
+    _series_to_query_vector,
     _unwrap_rank1_tensor_type,
     add_note,
     fs_from_uri,
@@ -677,7 +678,14 @@ class _ArrowSearchInput(Protocol):
 
 
 _VectorSearchInput = Union[
-    list, np.ndarray, Tuple, PathLike[str], _ImageSearchInput, _ArrowSearchInput
+    list,
+    np.ndarray,
+    Tuple,
+    PathLike[str],
+    _ImageSearchInput,
+    _ArrowSearchInput,
+    "pd.Series",
+    "pl.Series",
 ]
 
 
@@ -4984,8 +4992,8 @@ class Table(ABC):
 
             - If "auto" then the query type is inferred from the query;
 
-                - If `query` is a list, tuple, NumPy array, or Arrow array, the
-                query type is "vector";
+                - If `query` is a list, tuple, NumPy array, Arrow array, or a
+                pandas or polars Series of numbers, the query type is "vector";
 
                 - If `query` is a PIL.Image.Image then either do vector search,
                 or raise an error if no corresponding embedding function is found.
@@ -5027,6 +5035,7 @@ class Table(ABC):
             - and also the "_distance" column which is the distance between the query
             vector and the returned vector.
         """
+        query = _series_to_query_vector(query)
         if isinstance(query, FullTextQuery):
             query_type = "fts"
         if (
@@ -11830,7 +11839,7 @@ class AsyncTable:
     @overload
     async def search(
         self,
-        query: Union[VEC, "PIL.Image.Image", Tuple],
+        query: Union[VEC, "PIL.Image.Image", Tuple, "pd.Series", "pl.Series"],
         vector_column_name: Optional[str] = None,
         query_type: Literal["auto"] = ...,
         ordering_field_name: Optional[str] = None,
@@ -11856,7 +11865,16 @@ class AsyncTable:
     @overload
     async def search(
         self,
-        query: Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery],
+        query: Union[
+            VEC,
+            str,
+            PathLike[str],
+            "PIL.Image.Image",
+            Tuple,
+            FullTextQuery,
+            "pd.Series",
+            "pl.Series",
+        ],
         vector_column_name: Optional[str] = None,
         query_type: Literal["vector"] = ...,
         ordering_field_name: Optional[str] = None,
@@ -11869,7 +11887,16 @@ class AsyncTable:
     async def search(
         self,
         query: Optional[
-            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
+            Union[
+                VEC,
+                str,
+                PathLike[str],
+                "PIL.Image.Image",
+                Tuple,
+                FullTextQuery,
+                "pd.Series",
+                "pl.Series",
+            ]
         ] = None,
         vector_column_name: Optional[str] = None,
         query_type: QueryType = "auto",
@@ -11918,8 +11945,8 @@ class AsyncTable:
 
             - If "auto" then the query type is inferred from the query;
 
-                - If `query` is a list, tuple, NumPy array, or Arrow array, the
-                query type is "vector";
+                - If `query` is a list, tuple, NumPy array, Arrow array, or a
+                pandas or polars Series of numbers, the query type is "vector";
 
                 - If `query` is a PIL.Image.Image then either do vector search,
                 or raise an error if no corresponding embedding function is found.
@@ -11959,6 +11986,7 @@ class AsyncTable:
             operator = FullTextOperator(operator)
             if not isinstance(query, str) or query_type not in ("auto", "fts"):
                 raise ValueError("operator requires a string full-text query")
+        query = _series_to_query_vector(query)
         if query is None:
             builder = self.query()
             if fast_search is not None:
@@ -11983,31 +12011,43 @@ class AsyncTable:
                 return None, None
 
             metadata = schema.metadata
-            if metadata is not None and (
-                b"embedding_functions" in metadata or "embedding_functions" in metadata
-            ):
-                loop = asyncio.get_running_loop()
-                # Restoring embedding functions can instantiate model wrappers
-                # and load weights, so run it on the dedicated embedding
-                # executor instead of blocking the event loop.
-                funcs = await loop.run_in_executor(
-                    embedding_executor(),
-                    EmbeddingFunctionRegistry.get_instance().parse_functions,
-                    metadata,
+            configs = {
+                obj["vector_column"]: obj
+                for obj in _parse_embedding_function_metadata(metadata)
+            }
+            matched = _embedding_for_column(configs, vector_column_name)
+
+            def resolve_embedding() -> Optional[EmbeddingFunctionConfig]:
+                self._embedding_function_cache.retain(configs)
+                if matched is None:
+                    return None
+                function = self._embedding_function_cache.resolve(
+                    matched["vector_column"],
+                    matched["name"],
+                    matched["model"],
                 )
-            else:
-                funcs = {}
-            func = _embedding_for_column(funcs, vector_column_name)
+                return EmbeddingFunctionConfig(
+                    vector_column=matched["vector_column"],
+                    source_column=matched["source_column"],
+                    function=function,
+                )
+
+            loop = asyncio.get_running_loop()
+            # Restoring embedding functions (and pruning the shared cache) can
+            # wait on the cache lock while another search or write loads
+            # weights, so run both on the dedicated embedding executor instead
+            # of blocking the event loop.
+            func = await loop.run_in_executor(embedding_executor(), resolve_embedding)
             if func is None and query_type != "auto":
                 error = ValueError(
                     f"Column '{vector_column_name}' has no registered "
                     "embedding function."
                 )
-                if len(funcs) > 0:
+                if len(configs) > 0:
                     add_note(
                         error,
                         "Embedding functions are registered for columns: "
-                        f"{list(funcs.keys())}",
+                        f"{list(configs.keys())}",
                     )
                 else:
                     add_note(
@@ -14633,11 +14673,22 @@ class TableDelta:
             LOOP.run(self._async.upserted_rows(columns=columns))
         )
 
+    def deleted_rows(
+        self, *, columns: Optional[Sequence[str]] = None
+    ) -> pa.RecordBatchReader:
+        """Stream checkpoint values of rows present at begin and absent at end.
+
+        Columns come from the begin snapshot, not the last version before
+        deletion. Omit ``columns`` for all user columns, or pass ``columns=[]``
+        for IDs alone. The reader appends ``_rowid`` to the requested columns.
+        """
+        return _record_batch_reader(LOOP.run(self._async.deleted_rows(columns=columns)))
+
     def deleted_row_ids(self) -> pa.RecordBatchReader:
         """Stream the ``_rowid`` values of rows deleted in the range.
 
-        Each batch carries one ``_rowid`` column of type ``uint64``. Deleted
-        rows are not reconstructed from earlier versions.
+        Each batch carries one ``_rowid`` column of type ``uint64``. To read
+        checkpoint values, use [deleted_rows][lancedb.table.TableDelta.deleted_rows].
         """
         return _record_batch_reader(LOOP.run(self._async.deleted_row_ids()))
 
@@ -14694,6 +14745,18 @@ class AsyncTableDelta:
         """Stream inserted and updated rows in ``(begin_version, end_version]``."""
         return AsyncRecordBatchReader(
             await self._inner.upserted_rows(columns=_delta_column_names(columns))
+        )
+
+    async def deleted_rows(
+        self, *, columns: Optional[Sequence[str]] = None
+    ) -> AsyncRecordBatchReader:
+        """Stream checkpoint values of rows present at begin and absent at end.
+
+        See [TableDelta.deleted_rows][lancedb.table.TableDelta.deleted_rows]
+        for projection and snapshot semantics.
+        """
+        return AsyncRecordBatchReader(
+            await self._inner.deleted_rows(columns=_delta_column_names(columns))
         )
 
     async def deleted_row_ids(self) -> AsyncRecordBatchReader:

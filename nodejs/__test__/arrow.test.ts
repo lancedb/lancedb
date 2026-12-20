@@ -1117,6 +1117,60 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       }
     });
 
+    it("rejects invalid and out-of-range dates in map values", () => {
+      const mapOf = (type: unknown) =>
+        new Map_(
+          new Field(
+            "entries",
+            new Struct([
+              new Field("key", new Utf8(), false),
+              new Field("value", type, true),
+            ]),
+            false,
+          ),
+          false,
+        );
+      const date32 = new DateDay();
+      const date64 = new DateMillisecond();
+      const cases = [
+        {
+          type: mapOf(date32),
+          value: new Date("invalid"),
+          error: /Invalid Date/,
+        },
+        { type: mapOf(date32), value: "2025-01-02", error: /expected a Date/ },
+        {
+          type: mapOf(date32),
+          value: 86_400_000 * 2 ** 31,
+          error: /out of range for a date32/,
+        },
+        {
+          type: mapOf(date64),
+          value: 1n << 63n,
+          error: /out of range for a date64/,
+        },
+        {
+          type: mapOf(
+            new Struct([
+              new Field(
+                "days",
+                new List(new Field("item", date32, true)),
+                true,
+              ),
+            ]),
+          ),
+          value: { days: [new Date("invalid")] },
+          error: /Invalid Date/,
+        },
+      ];
+      for (const { type, value, error } of cases) {
+        const schema = new Schema([new Field("days", type, true)]);
+        expect(() =>
+          makeArrowTable([{ days: new Map([["a", value]]) }], { schema }),
+        ).toThrow(error);
+      }
+    });
+
     // Arrow's builder stores these in a date32 column as 1970-01-01, and
     // Arrow 15 rounds dates before 1970 toward zero (a date32 one day late,
     // a date64 2^32 ms late).  CI resolves `apache-arrow` to 19 and later;
@@ -1493,6 +1547,130 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       ).toThrow(/field items\[0\]\.bytes at row 0/);
     });
 
+    it("will accept the rows of an Arrow table as records", async function () {
+      const doc = new Struct([
+        new Field("title", new Utf8(), true),
+        new Field(
+          "pages",
+          new List(new Field("item", new Int64(), true)),
+          true,
+        ),
+      ]);
+      const entries = new Struct([
+        new Field("key", new Utf8(), false),
+        new Field("value", doc, true),
+      ]);
+      const schema = new Schema([
+        new Field(
+          "vector",
+          new FixedSizeList(2, new Field("item", new Float32(), true)),
+          true,
+        ),
+        new Field("doc", doc, true),
+        new Field("docs", new List(new Field("item", doc, true)), true),
+        new Field(
+          "byName",
+          new Map_(new Field("entries", entries, false)),
+          true,
+        ),
+      ]);
+      const value = { title: "a", pages: [1n, null] };
+      const table = makeArrowTable(
+        [
+          {
+            vector: [1.5, 2],
+            doc: value,
+            docs: [value, null],
+            byName: new Map([["x", value]]),
+          },
+          { vector: null, doc: null, docs: [], byName: null },
+        ],
+        { schema },
+      );
+      const plain = (rows: unknown) =>
+        JSON.parse(
+          JSON.stringify(rows, (_key, item) =>
+            typeof item === "bigint" ? `${item}n` : item,
+          ),
+        );
+      const expected = plain(table.toArray());
+      expect(expected[0].docs[0]).toEqual({ title: "a", pages: ["1n", null] });
+
+      // Rows made by the version of Arrow under test, also after a spread.
+      const rows = tableFromIPC(await fromTableToBuffer(table)).toArray();
+      for (const records of [
+        rows,
+        rows.map((row: Record<string, unknown>) => ({ ...row })),
+      ]) {
+        expect(plain(makeArrowTable(records, { schema }).toArray())).toEqual(
+          expected,
+        );
+      }
+
+      const [first] = rows;
+      const inferred = makeArrowTable([
+        { vector: first.vector, doc: first.doc },
+      ]);
+      expect(inferred.getChild("vector")?.type.toString()).toBe(
+        "FixedSizeList[2]<Float32>",
+      );
+      expect(plain(inferred.toArray())).toEqual([
+        { vector: [1.5, 2], doc: { title: "a", pages: ["1n", null] } },
+      ]);
+    });
+
+    it("will reject Arrow map rows with a duplicate key", function () {
+      const entries = vectorFromArray(
+        [
+          { key: "x", value: 1 },
+          { key: "x", value: 2 },
+        ],
+        new Struct([
+          new Field("key", new Utf8(), false),
+          new Field("value", new Int32(), true),
+        ]),
+      );
+      const map = arrowMakeData({
+        type: new Map_(new Field("entries", entries.type, false)),
+        length: 1,
+        nullCount: 0,
+        valueOffsets: Int32Array.of(0, 2),
+        child: entries.data[0],
+      });
+      const nested = arrowMakeData({
+        type: new Struct([new Field("map", map.type, true)]),
+        length: 1,
+        nullCount: 0,
+        children: [map],
+      });
+
+      for (const [name, data] of Object.entries({ map, nested })) {
+        const schema = new Schema([new Field(name, data.type, true)]);
+        const source = new ArrowTable(
+          schema,
+          new ArrowRecordBatch(
+            schema,
+            arrowMakeData({
+              type: new Struct(schema.fields),
+              length: 1,
+              nullCount: 0,
+              children: [data],
+            }),
+          ),
+        );
+        const [row] = source.toArray();
+        expect([...(name === "map" ? row.map : row.nested.map)]).toEqual([
+          ["x", 1],
+          ["x", 2],
+        ]);
+        for (const record of [row, { ...row }]) {
+          expect(() => makeArrowTable([record], { schema })).toThrow(
+            "Cannot convert an Arrow map with a duplicate key to a Map",
+          );
+        }
+      }
+    });
+
     it("will ignore generated dictionary IDs when comparing inferred types", function () {
       const table = makeArrowTable([{ str: "a" }, { str: "b" }], {
         dictionaryEncodeStrings: true,
@@ -1631,6 +1809,71 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
 
         expect(values?.nullCount).toBe(1);
         expect(values?.get(nullIndex)).toBeNull();
+      }
+    });
+
+    it("will store an empty object as a struct with null fields", function () {
+      const expected = [{ a: null }, { a: 1 }, null];
+      const records = [{ value: {} }, { value: { a: 1 } }, { value: null }];
+      const schema = new Schema([
+        new Field("value", new Struct([new Field("a", new Float64(), true)])),
+      ]);
+      for (const options of [undefined, { schema }]) {
+        for (const order of [
+          [0, 1, 2],
+          [1, 0, 2],
+          [2, 0, 1],
+        ]) {
+          const table = makeArrowTable(
+            order.map((i) => records[i]),
+            options,
+          );
+          expect(
+            table
+              .getChild("value")
+              ?.toJSON()
+              .map((row) => row && row.toJSON()),
+          ).toEqual(order.map((i) => expected[i]));
+        }
+      }
+    });
+
+    it("will accept an empty object inside nested structs and lists", function () {
+      const inner = new Struct([new Field("a", new Float64(), true)]);
+      const schema = new Schema([
+        new Field("outer", new Struct([new Field("inner", inner, true)]), true),
+        new Field("items", new List(new Field("item", inner, true)), true),
+      ]);
+      const table = makeArrowTable(
+        [{ outer: { inner: {} }, items: [{}, { a: 1 }] }],
+        { schema },
+      );
+      expect(JSON.parse(JSON.stringify(table.toArray()))).toEqual([
+        { outer: { inner: { a: null } }, items: [{ a: null }, { a: 1 }] },
+      ]);
+    });
+
+    it("will reject an empty object for a field that is not a struct", function () {
+      const text = new Field("item", new Utf8(), true);
+      for (const [type, value, path] of [
+        [new Utf8(), {}, "value"],
+        [new Binary(), {}, "value"],
+        [new List(text), [{}], "value[0]"],
+        [new Struct([text]), { item: {} }, "value.item"],
+      ] as const) {
+        const schema = new Schema([new Field("value", type, true)]);
+        expect(() => makeArrowTable([{ value }], { schema })).toThrow(
+          `Unsupported object value for field ${path} at row 0`,
+        );
+      }
+      for (const [first, second, types] of [
+        ["x", {}, "Utf8 but found Struct"],
+        [{}, "x", "Struct but found Utf8"],
+        [[{}], ["x"], "List[1] but found List<Utf8>"],
+      ] as const) {
+        expect(() =>
+          makeArrowTable([{ value: first }, { value: second }]),
+        ).toThrow(`Previously inferred type ${types} for field value at row 1`);
       }
     });
 

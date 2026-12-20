@@ -49,7 +49,11 @@ import {
   tableFromIPC,
 } from "apache-arrow";
 import { Buffers } from "apache-arrow/data";
-import { isLargeList, typedArrayToArrowType } from "./arrow_type";
+import {
+  isArrowVector,
+  isLargeList,
+  typedArrayToArrowType,
+} from "./arrow_type";
 import {
   blobToRead,
   coerceBlobValue,
@@ -704,13 +708,14 @@ function holdsCheckedValues(type: DataType): boolean {
     holdsList(type) ||
     DataType.isBool(type) ||
     DataType.isTimestamp(type) ||
+    DataType.isDate(type) ||
     (type.children ?? []).some((child) => holdsCheckedValues(child.type))
   );
 }
 
 /**
  * Throws if a list value is a string, number, boolean or bigint, or a Bool
- * value is a string, or a timestamp exceeds its signed storage range.
+ * value is a string, or a date or timestamp cannot be stored in its column.
  * Checks also apply inside lists, structs and maps. Arrow's list
  * builder reads any value by length and index, so it would store "abc" as
  * ["a", "b", "c"] and a number or boolean as an empty list.  Its Bool builder
@@ -725,6 +730,10 @@ function checkArrowBuilderValues(
   if (value === null || value === undefined) return;
   if (DataType.isTimestamp(type)) {
     checkedTimestampTicks(value, type);
+    return;
+  }
+  if (DataType.isDate(type)) {
+    checkedDateTicks(value, type);
     return;
   }
   if (DataType.isBool(type)) {
@@ -951,7 +960,10 @@ export class MakeArrowTableOptions {
  * A date column takes a `Date` or integer epoch milliseconds (a date64 column
  * also a `bigint`); a date32 column keeps the UTC day of the value.  Other
  * values, such as a string or an Invalid Date, are rejected instead of being
- * stored as 1970-01-01.
+ * stored as 1970-01-01. The same validation applies inside maps, including
+ * checks for values outside the date column's storage range. Convert date
+ * strings to valid `Date` values before passing rows to `createTable`,
+ * `add`, or `mergeInsert`.
  *
  * Integer, time and duration columns of any width accept both `number` and
  * `bigint` values, also inside lists, maps and structs.  Float columns accept
@@ -969,6 +981,9 @@ export class MakeArrowTableOptions {
  * is not nullable fails, like an explicit null.  The same applies to a field that a
  * struct inside a list or map leaves out.
  *
+ * An empty object in a struct column is a struct whose fields are all null, not a
+ * null struct.  If no record sets a field of the struct, a schema is required.
+ *
  * A field that is not part of the provided schema is an error, at any depth.  A
  * field whose value is `undefined` is ignored.
  *
@@ -979,6 +994,11 @@ export class MakeArrowTableOptions {
  *
  * A boolean column rejects a string, also inside lists, maps and structs,
  * instead of storing it as `false` (`"true"` included).
+ *
+ * Rows returned by a query can be passed back as they are.  The Arrow vectors
+ * and rows that `toArray()` returns for list, struct and map values are read as
+ * arrays, records and `Map`s.  A map with a duplicate key is rejected, because a
+ * `Map` cannot hold it.
  *
  * If the input is empty then a schema must be provided to create an empty table.
  *
@@ -1087,6 +1107,8 @@ export function makeArrowTableInternal(
       options?.embeddingFunction,
     );
   }
+
+  data = plainRecords(data);
 
   if (schema !== undefined) {
     // Validate blob values up front and give every one the full
@@ -1347,6 +1369,112 @@ function isObject(value: unknown): value is Record<string, unknown> {
   );
 }
 
+/** Whether a value is the proxy Arrow returns for one struct value. */
+function isStructRow(value: object): value is Record<string, unknown> {
+  return isArrowRow(value) && !isMapRow(value);
+}
+
+// Both kinds of row have the tag "Row", in every supported version of Arrow.
+function isArrowRow(value: object): boolean {
+  return Object.prototype.toString.call(value) === "[object Row]";
+}
+
+function isMapRow(value: object): value is Iterable<[unknown, unknown]> {
+  return (
+    isArrowRow(value) &&
+    (value as Record<symbol, unknown>)[Symbol.for("keys")] !== undefined
+  );
+}
+
+/**
+ * Whether the first item that is not null is an object.  Lists of numbers are
+ * told apart by that item alone, and without calling an element getter.
+ */
+function startsWithObject(values: unknown[]): boolean {
+  for (let i = 0; i < values.length; i++) {
+    const item = Object.getOwnPropertyDescriptor(values, i);
+    if (item?.get !== undefined) {
+      return false;
+    }
+    if (item?.value != null) {
+      return typeof item.value === "object";
+    }
+  }
+  return false;
+}
+
+/**
+ * Replaces the Arrow vectors and rows that a query returns for list, struct and
+ * map values with arrays, records and `Map`s, at any depth.  A value that holds
+ * none is returned itself, so the caller's data is never mutated.
+ */
+function plainValue(value: unknown): unknown {
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    ArrayBuffer.isView(value)
+  ) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    if (!startsWithObject(value)) {
+      return value;
+    }
+    const out = value.map(plainValue);
+    return out.some((item, i) => item !== value[i]) ? out : value;
+  }
+  if (isMapRow(value)) {
+    const entries = Array.from(value, ([key, item]): [unknown, unknown] => [
+      plainValue(key),
+      plainValue(item),
+    ]);
+    const map = new Map(entries);
+    // Arrow allows a key to repeat, and a Map would keep only its last entry.
+    if (map.size !== entries.length) {
+      throw new Error(
+        "Cannot convert an Arrow map with a duplicate key to a Map. " +
+          "Pass an Arrow table to keep every entry.",
+      );
+    }
+    return map;
+  }
+  if (isArrowVector(value)) {
+    return Array.from(value, plainValue);
+  }
+  return isStructValue(value) ? plainRecord(value) : value;
+}
+
+function plainRecord(record: Record<string, unknown>): Record<string, unknown> {
+  if (!isObject(record)) {
+    return record;
+  }
+  let out: Record<string, unknown> | undefined = isStructRow(record)
+    ? { ...record }
+    : undefined;
+  for (const [name, value] of Object.entries(out ?? record)) {
+    const plain = plainValue(value);
+    if (plain !== value) {
+      out ??= { ...record };
+      out[name] = plain;
+    }
+  }
+  return out ?? record;
+}
+
+function plainRecords(
+  data: Array<Record<string, unknown>>,
+): Array<Record<string, unknown>> {
+  let out: Array<Record<string, unknown>> | undefined;
+  for (const [row, record] of data.entries()) {
+    const plain = plainRecord(record);
+    if (plain !== record) {
+      out ??= [...data];
+      out[row] = plain;
+    }
+  }
+  return out ?? data;
+}
+
 /**
  * Whether a record sets `key`.  Inherited keys count, except those that come
  * from `Object.prototype`, which every plain record would otherwise appear to
@@ -1562,6 +1690,42 @@ function holdsTimestamps(type: DataType): type is Timestamp | Date_ | List {
 
 const MILLIS_PER_DAY = 86_400_000;
 
+/** Convert and range-check a date before either Arrow writer stores it. */
+function checkedDateTicks(value: unknown, type: Date_): number | bigint {
+  const days = type.unit === DateUnit.DAY;
+  let millis: number | bigint;
+  if (utilTypes.isDate(value)) {
+    millis = value.getTime();
+    if (Number.isNaN(millis)) {
+      throw new Error("Cannot store an Invalid Date in a date column");
+    }
+  } else if (typeof value === "number" && Number.isInteger(value)) {
+    millis = value;
+  } else if (typeof value === "bigint" && !days) {
+    millis = value;
+  } else {
+    const shown =
+      typeof value === "string" ? JSON.stringify(value) : String(value);
+    throw new Error(
+      `Cannot store ${shown} in a date column: expected a Date or ` +
+        "integer epoch milliseconds",
+    );
+  }
+  if (days) {
+    const day = Math.floor((millis as number) / MILLIS_PER_DAY);
+    if (day < -(2 ** 31) || day >= 2 ** 31) {
+      throw new Error(`Date ${millis} ms is out of range for a date32 column`);
+    }
+    return day;
+  }
+
+  const ms = BigInt(millis);
+  if (ms !== BigInt.asIntN(64, ms)) {
+    throw new Error(`Date ${ms} ms is out of range for a date64 column`);
+  }
+  return ms;
+}
+
 /**
  * Build a date vector by writing the days (date32) or milliseconds (date64)
  * directly.
@@ -1586,38 +1750,11 @@ function makeDateVector(values: unknown[], type: Date_): Vector {
       validity.push(false);
       continue;
     }
-    let millis: number | bigint;
-    if (utilTypes.isDate(value)) {
-      millis = value.getTime();
-      if (Number.isNaN(millis)) {
-        throw new Error("Cannot store an Invalid Date in a date column");
-      }
-    } else if (typeof value === "number" && Number.isInteger(value)) {
-      millis = value;
-    } else if (typeof value === "bigint" && !days) {
-      millis = value;
+    const ticks = checkedDateTicks(value, type);
+    if (data instanceof Int32Array) {
+      data[i] = ticks as number;
     } else {
-      const shown =
-        typeof value === "string" ? JSON.stringify(value) : String(value);
-      throw new Error(
-        `Cannot store ${shown} in a date column: expected a Date or ` +
-          "integer epoch milliseconds",
-      );
-    }
-    if (days) {
-      const day = Math.floor((millis as number) / MILLIS_PER_DAY);
-      if (day < -(2 ** 31) || day >= 2 ** 31) {
-        throw new Error(
-          `Date ${millis} ms is out of range for a date32 column`,
-        );
-      }
-      data[i] = day;
-    } else {
-      const ms = BigInt(millis);
-      if (ms !== BigInt.asIntN(64, ms)) {
-        throw new Error(`Date ${ms} ms is out of range for a date64 column`);
-      }
-      data[i] = ms;
+      data[i] = ticks as bigint;
     }
     validity.push(true);
   }
@@ -2891,15 +3028,17 @@ function isPlainStructField(field: Field): boolean {
 }
 
 /**
- * Only plain records are filled in. Any other value is left for schema
- * inference to reject, rather than being turned into a struct of nulls.
+ * Only plain records and struct rows are filled in. Any other value is left for
+ * schema inference to reject, rather than being turned into a struct of nulls.
  */
 function isStructValue(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null) {
     return false;
   }
   const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
+  return (
+    prototype === Object.prototype || prototype === null || isStructRow(value)
+  );
 }
 
 /**

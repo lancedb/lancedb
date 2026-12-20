@@ -84,6 +84,24 @@ IMAGES = Union[
 AUDIO = Union[str, bytes, List[str], List[bytes], pa.Array, pa.ChunkedArray, np.ndarray]
 
 
+def _validated_embedding_rows(result: np.ndarray, count: int, provider: str) -> list:
+    if (
+        not isinstance(result, np.ndarray)
+        or result.ndim != 2
+        or result.shape[0] != count
+        or result.shape[1] == 0
+        or result.dtype.kind not in ("i", "u", "f")
+    ):
+        raise ValueError(
+            f"{provider} returned invalid embeddings for {count} "
+            "texts; "
+            "expected a numeric matrix with one non-empty row per text"
+        )
+    if not np.isfinite(result).all():
+        raise ValueError(f"{provider} returned non-finite embedding values")
+    return result.tolist()
+
+
 class RateLimiter:
     def __init__(self, max_calls: int = 1, period: float = 1.0):
         if not math.isfinite(period):

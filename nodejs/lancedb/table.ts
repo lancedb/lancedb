@@ -28,6 +28,7 @@ import {
   RecordBatch,
   Schema,
   type SchemaLike,
+  type Vector,
   dataTypeToJson,
   fromDataToBuffer,
   fromTableToBuffer,
@@ -669,9 +670,10 @@ export abstract class Table {
   /**
    * Update existing records in the table.
    *
-   * Direct column values also accept signed 64-bit `bigint` and
-   * `Float32Array` with finite elements. For example, pass the result of
-   * `toArray()` on an Arrow Float32 vector.
+   * Direct column values also accept signed 64-bit `bigint`, `Float32Array`
+   * with finite elements, and the Arrow vectors that queries return for vector
+   * and list columns. A vector of dates, times, timestamps, decimals, structs or
+   * maps is rejected.
    *
    * @param opts.values The values to update. The keys are the column names and the values
    * are the values to set.
@@ -685,8 +687,8 @@ export abstract class Table {
   abstract update(
     opts: {
       values:
-        | Map<string, IntoSql | bigint | Float32Array>
-        | Record<string, IntoSql | bigint | Float32Array>;
+        | Map<string, IntoSql | bigint | Float32Array | Vector>
+        | Record<string, IntoSql | bigint | Float32Array | Vector>;
     } & Partial<UpdateOptions>,
   ): Promise<UpdateResult>;
   /**
@@ -2222,8 +2224,8 @@ export class LocalTable extends Table {
       | (Map<string, string> | Record<string, string>)
       | ({
           values:
-            | Map<string, IntoSql | bigint | Float32Array>
-            | Record<string, IntoSql | bigint | Float32Array>;
+            | Map<string, IntoSql | bigint | Float32Array | Vector>
+            | Record<string, IntoSql | bigint | Float32Array | Vector>;
         } & Partial<UpdateOptions>)
       | ({
           valuesSql: Map<string, string> | Record<string, string>;
@@ -3456,6 +3458,21 @@ export class TableDelta {
   /** Stream inserted and updated rows in `(beginVersion, endVersion]`. */
   upsertedRows(): TableDeltaReader {
     return tableDeltaReader(() => this.#inner.upsertedRows());
+  }
+
+  /**
+   * Stream checkpoint values of rows present at begin and absent at end.
+   * Values and column names come from the begin snapshot, not the last
+   * version before deletion. Omit columns for all user columns, or use
+   * an empty list for IDs alone. The reader appends `_rowid`.
+   */
+  deletedRows(options?: { columns?: readonly string[] }): TableDeltaReader {
+    const requested = options?.columns;
+    if (requested !== undefined && !Array.isArray(requested)) {
+      throw new TypeError("columns must be an array of column names");
+    }
+    const columns = requested === undefined ? undefined : [...requested];
+    return tableDeltaReader(() => this.#inner.deletedRows(columns));
   }
 
   /** Stream deleted row IDs. Each batch has one `_rowid: uint64` column. */

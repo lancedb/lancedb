@@ -230,6 +230,16 @@ impl LanceNamespaceDatabase {
             params.enable_stable_row_ids = enable_stable_row_ids;
         }
 
+        super::listing::apply_auto_cleanup(
+            params,
+            overrides
+                .auto_cleanup_interval
+                .or(self.new_table_config.auto_cleanup_interval),
+            overrides
+                .auto_cleanup_older_than_secs
+                .or(self.new_table_config.auto_cleanup_older_than_secs),
+        )?;
+
         ensure_blob_storage_version(data_schema.as_ref(), params);
 
         Ok(())
@@ -1003,7 +1013,10 @@ mod tests {
     /// is covered by the listing tests).
     #[tokio::test]
     async fn request_level_creation_keys_are_taken_as_overrides() {
-        use crate::database::listing::OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS;
+        use crate::database::listing::{
+            OPT_AUTO_CLEANUP_INTERVAL, OPT_AUTO_CLEANUP_OLDER_THAN_SECS,
+            OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS,
+        };
 
         let tmp_dir = tempdir().unwrap();
         let mut properties = HashMap::new();
@@ -1018,10 +1031,17 @@ mod tests {
 
         let store_params = ObjectStoreParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
-                HashMap::from([(
-                    OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS.to_string(),
-                    "true".to_string(),
-                )]),
+                HashMap::from([
+                    (
+                        OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS.to_string(),
+                        "true".to_string(),
+                    ),
+                    (OPT_AUTO_CLEANUP_INTERVAL.to_string(), "7".to_string()),
+                    (
+                        OPT_AUTO_CLEANUP_OLDER_THAN_SECS.to_string(),
+                        "3600".to_string(),
+                    ),
+                ]),
             ))),
             ..Default::default()
         };
@@ -1037,15 +1057,18 @@ mod tests {
             .await
             .unwrap();
         let native = table.as_native().unwrap();
+        let manifest = &native.dataset.get().await.unwrap().manifest;
         assert!(
-            native
-                .dataset
-                .get()
-                .await
-                .unwrap()
-                .manifest
-                .uses_stable_row_ids(),
+            manifest.uses_stable_row_ids(),
             "the creation key must be honored as an override"
+        );
+        assert_eq!(
+            manifest.config.get("lance.auto_cleanup.interval"),
+            Some(&"7".to_string())
+        );
+        assert_eq!(
+            manifest.config.get("lance.auto_cleanup.older_than"),
+            Some(&"1h".to_string())
         );
 
         let table = db.open_table("t").execute().await.unwrap();
@@ -1067,7 +1090,10 @@ mod tests {
     /// store options while genuine options and the provider survive.
     #[tokio::test]
     async fn apply_new_table_config_sanitizes_request_store_options() {
-        use crate::database::listing::OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS;
+        use crate::database::listing::{
+            OPT_AUTO_CLEANUP_INTERVAL, OPT_AUTO_CLEANUP_OLDER_THAN_SECS,
+            OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS,
+        };
         use lance_io::object_store::StorageOptionsProvider;
 
         #[derive(Debug)]
@@ -1115,6 +1141,11 @@ mod tests {
                                 OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS.to_string(),
                                 "true".to_string(),
                             ),
+                            (OPT_AUTO_CLEANUP_INTERVAL.to_string(), "7".to_string()),
+                            (
+                                OPT_AUTO_CLEANUP_OLDER_THAN_SECS.to_string(),
+                                "3600".to_string(),
+                            ),
                         ]),
                         Arc::new(EmptyProvider),
                     ),
@@ -1129,6 +1160,8 @@ mod tests {
         let store_params = params.store_params.unwrap();
         let options = store_params.storage_options().cloned().unwrap();
         assert!(!options.contains_key(OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS));
+        assert!(!options.contains_key(OPT_AUTO_CLEANUP_INTERVAL));
+        assert!(!options.contains_key(OPT_AUTO_CLEANUP_OLDER_THAN_SECS));
         assert_eq!(options.get("region").map(String::as_str), Some("us-west-2"));
         assert!(
             store_params

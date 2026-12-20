@@ -19,6 +19,7 @@ import {
   tableFromIPC,
   vectorFromArray,
 } from "./arrow";
+import { isArrowVector } from "./arrow_type";
 import { isBlobDescriptorField, isBlobField } from "./blob";
 import {
   InvalidInputError,
@@ -398,15 +399,6 @@ function isMapRow(value: unknown): value is Iterable<[unknown, unknown]> {
   );
 }
 
-function isArrowVector(value: unknown): value is Iterable<unknown> {
-  return (
-    isObject(value) &&
-    typeof value.length === "number" &&
-    typeof value.get === "function" &&
-    isIterable(value)
-  );
-}
-
 function isMapEntry(value: unknown): value is [unknown, unknown] {
   return Array.isArray(value) && value.length === 2;
 }
@@ -558,6 +550,20 @@ export interface FullTextSearchOptions {
   columns?: string | string[];
 }
 
+function toFloat32QueryVector(vector: Awaited<IntoVector>): Float32Array {
+  if (!Array.isArray(vector)) {
+    return Float32Array.from(vector);
+  }
+  return Float32Array.from(vector, (component, index) => {
+    if (typeof component !== "number") {
+      throw new TypeError(
+        `Query vector component at index ${index} must be a number`,
+      );
+    }
+    return component;
+  });
+}
+
 function nearestToNative(
   inner: NativeQuery,
   vector: Awaited<IntoVector>,
@@ -566,7 +572,7 @@ function nearestToNative(
   if (raw) {
     return inner.nearestToRaw(raw.data, raw.dtype);
   }
-  return inner.nearestTo(Float32Array.from(vector as number[]));
+  return inner.nearestTo(toFloat32QueryVector(vector));
 }
 
 type QueryEmbedding = {
@@ -592,7 +598,7 @@ function addQueryVectorToNative(
   if (raw) {
     inner.addQueryVectorRaw(raw.data, raw.dtype);
   } else {
-    inner.addQueryVector(Float32Array.from(vector as number[]));
+    inner.addQueryVector(toFloat32QueryVector(vector));
   }
 }
 

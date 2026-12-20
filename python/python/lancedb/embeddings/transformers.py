@@ -64,6 +64,17 @@ class TransformersEmbeddingFunction(EmbeddingFunction):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._load_model()
+
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if update and not update.keys().isdisjoint(
+            {"name", "device", "trust_remote_code", "revision"}
+        ):
+            copied._load_model()
+        return copied
+
+    def _load_model(self):
         self._ndims = None
         transformers = attempt_import_or_raise("transformers")
         self._tokenizer = transformers.AutoTokenizer.from_pretrained(
