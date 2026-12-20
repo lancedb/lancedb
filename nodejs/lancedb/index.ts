@@ -263,6 +263,10 @@ export { MergeInsertBuilder, WriteExecutionOptions } from "./merge";
 
 export * as embedding from "./embedding";
 export { permutationBuilder, PermutationBuilder } from "./permutation";
+export {
+  PermutationReader,
+  type PermutationReaderOptions,
+} from "./permutation_reader";
 export { Scannable, ScannableOptions } from "./scannable";
 export * as rerankers from "./rerankers";
 export {
