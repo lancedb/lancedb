@@ -920,6 +920,32 @@ describe.each(arrowVersions)(
       expect(await table.countRows()).toBe(1);
     });
 
+    it("preserves signed zero in floating-point updates", async () => {
+      const db = await connect(tmpDir.name);
+      const schema = new arrow.Schema([
+        new arrow.Field("f32", new arrow.Float32(), true),
+        new arrow.Field("f64", new arrow.Float64(), true),
+        new arrow.Field(
+          "samples",
+          new arrow.List(new arrow.Field("item", new arrow.Float64(), true)),
+          true,
+        ),
+      ]);
+      const table = await db.createTable(
+        "signed_zero",
+        [{ f32: 1, f64: 1, samples: [1, 1] }],
+        { schema },
+      );
+
+      await table.update({ values: { f32: -0, f64: -0, samples: [0, -0] } });
+
+      const [row] = await table.query().toArray();
+      expect(row.f32).toBe(-0);
+      expect(row.f64).toBe(-0);
+      expect(row.samples.get(0)).toBe(0);
+      expect(row.samples.get(1)).toBe(-0);
+    });
+
     it.each(["+010000-02-03T04:05:06.789Z", "-000001-12-31T21:00:00.123Z"])(
       "updates temporal columns with a Date outside four-digit years (%s)",
       async (iso) => {

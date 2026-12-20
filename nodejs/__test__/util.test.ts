@@ -9,6 +9,8 @@ test.each([
   ["string", "'string'"],
   [123, "123"],
   [1.11, "1.11"],
+  [-0, "-0.0"],
+  [[0, -0], "[0, -0.0]"],
   [true, "TRUE"],
   [false, "FALSE"],
   [null, "NULL"],
