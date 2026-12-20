@@ -354,7 +354,14 @@ def _series_to_query_vector(query: Any) -> Any:
         len(values) == 0
         or values.dtype.kind in "biuf"
         or (
-            values.dtype == object and any(_is_nested_vector_element(v) for v in values)
+            values.dtype == object
+            and (
+                any(_is_nested_vector_element(v) for v in values)
+                or all(
+                    isinstance(v, (int, float, np.integer, np.floating, np.bool_))
+                    for v in values
+                )
+            )
         )
     ):
         return values
