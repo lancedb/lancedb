@@ -332,6 +332,15 @@ def _is_nested_vector_element(value: Any) -> bool:
     )
 
 
+def _is_variable_vector_list(dtype: pa.DataType) -> bool:
+    return (
+        pa.types.is_list(dtype)
+        or pa.types.is_large_list(dtype)
+        or pa.types.is_list_view(dtype)
+        or pa.types.is_large_list_view(dtype)
+    )
+
+
 def _validate_query_vector(query: Any) -> None:
     """Reject empty vector inputs before vector-column inference or execution."""
     if isinstance(query, (list, tuple)):
@@ -359,7 +368,11 @@ def _validate_query_vector(query: Any) -> None:
         dtype = _unwrap_rank1_tensor_type(query.type)
         if pa.types.is_fixed_size_list(dtype) and dtype.list_size == 0:
             raise ValueError("Query vector must not be empty")
-        if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+        if pa.types.is_list_view(dtype) or pa.types.is_large_list_view(dtype):
+            # PyArrow 16 has no list_value_length kernel for views.
+            if any(row.is_valid and len(row) == 0 for row in query):
+                raise ValueError("Query vector must not be empty")
+        elif pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
             import pyarrow.compute as pc
 
             if pc.any(pc.equal(pc.list_value_length(query), 0)).as_py():
@@ -395,7 +408,7 @@ def _query_vector_dim(query: Optional[Any]) -> Optional[int]:
         dtype = _unwrap_rank1_tensor_type(query.type)
         if pa.types.is_fixed_size_list(dtype):
             return dtype.list_size
-        if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+        if _is_variable_vector_list(dtype):
             first = query[0].as_py()
             return len(first) if first is not None else None
         return len(query)
