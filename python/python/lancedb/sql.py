@@ -82,6 +82,11 @@ def _parameter_array(value: Any) -> pa.Array:
             )
         value = pa.array(value)
     if isinstance(value, pa.Array):
+        if len(value) == 0:
+            raise ValueError(
+                "a vector query parameter must not be empty; "
+                "use a pyarrow.Scalar for an empty list parameter"
+            )
         return pa.FixedSizeListArray.from_arrays(value, len(value))
     return pa.array([value])
 
