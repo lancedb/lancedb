@@ -9,6 +9,7 @@ import {
   cleanseStorageOptions,
 } from "./connection";
 import { InvalidInputError, materializeLanceError } from "./errors";
+import { validateU32Integer } from "./materialized_view";
 
 import {
   type ConnectNamespaceOptions,
@@ -392,6 +393,9 @@ export async function tokenize(
   query: string,
   options?: Partial<TokenizeOptions>,
 ): Promise<FtsToken[]> {
+  validateU32Integer(options?.maxTokenLength, "maxTokenLength");
+  validateU32Integer(options?.ngramMinLength, "ngramMinLength");
+  validateU32Integer(options?.ngramMaxLength, "ngramMaxLength");
   return await nativeTokenize(
     query,
     options?.baseTokenizer,
