@@ -274,7 +274,11 @@ impl Connection {
         let batches = ipc_file_to_batches(buf.to_vec())
             .map_err(|e| napi::Error::from_reason(format!("Failed to read IPC file: {}", e)))?;
         let mode = Self::parse_create_mode_str(&mode)?;
-        let mut builder = self.get_inner()?.create_table(&name, batches).mode(mode);
+        let mut builder = self
+            .get_inner()?
+            .create_table(&name, batches)
+            .mode(mode)
+            .keep_bad_vector_values();
 
         builder = builder.namespace(namespace_path.unwrap_or_default());
 

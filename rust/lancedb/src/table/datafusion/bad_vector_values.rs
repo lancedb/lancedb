@@ -10,16 +10,23 @@ use std::sync::{Arc, LazyLock};
 use arrow_array::types::{Float16Type, Float32Type, Float64Type};
 use arrow_array::{Array, ArrowPrimitiveType, BooleanArray, FixedSizeListArray, PrimitiveArray};
 use arrow_buffer::{BooleanBuffer, NullBuffer, bit_chunk_iterator::BitChunks};
-use arrow_schema::{DataType, Field, FieldRef};
+use arrow_schema::{DataType, Field, FieldRef, SchemaRef};
 use datafusion_common::DataFusionError;
 use datafusion_common::config::ConfigOptions;
+use datafusion_execution::TaskContext;
 use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
 use datafusion_physical_expr::ScalarFunctionExpr;
 use datafusion_physical_plan::expressions::Column;
 use datafusion_physical_plan::filter::FilterExec;
 use datafusion_physical_plan::projection::ProjectionExec;
-use datafusion_physical_plan::{ExecutionPlan, PhysicalExpr};
+use datafusion_physical_plan::{ExecutionPlan, PhysicalExpr, execute_stream};
+use futures::TryStreamExt;
+use lance_datafusion::exec::OneShotExec;
 
+use crate::arrow::{
+    SendableRecordBatchStream, SendableRecordBatchStreamExt, SimpleRecordBatchStream,
+};
+use crate::data::scannable::Scannable;
 use crate::table::BadVectorValueHandling;
 use crate::{Error, Result};
 
@@ -152,6 +159,64 @@ fn wrap_vector_projection(
 
     let projection = ProjectionExec::try_new(exprs, input).map_err(Error::from)?;
     Ok(Arc::new(projection))
+}
+
+/// Wraps a [`Scannable`] so any stream read through it applies `handling` to
+/// vector columns using [`handle_bad_vector_values`].
+pub(crate) fn handle_bad_vector_values_scannable(
+    inner: Box<dyn Scannable>,
+    handling: BadVectorValueHandling,
+) -> Box<dyn Scannable> {
+    let schema = inner.schema();
+    if !schema.fields().iter().any(|f| is_vector_field(f)) {
+        return inner;
+    }
+    Box::new(BadVectorValuesScannable {
+        inner,
+        schema,
+        handling,
+    })
+}
+
+struct BadVectorValuesScannable {
+    inner: Box<dyn Scannable>,
+    schema: SchemaRef,
+    handling: BadVectorValueHandling,
+}
+
+impl Scannable for BadVectorValuesScannable {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+
+    fn scan_as_stream(&mut self) -> SendableRecordBatchStream {
+        let schema = self.schema.clone();
+        let inner_stream = self.inner.scan_as_stream().into_df_stream();
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(OneShotExec::new(inner_stream));
+        let wrapped = match handle_bad_vector_values(plan, self.handling)
+            .and_then(|p| execute_stream(p, Arc::new(TaskContext::default())).map_err(Error::from))
+        {
+            Ok(stream) => stream,
+            Err(err) => {
+                return Box::pin(SimpleRecordBatchStream {
+                    schema,
+                    stream: futures::stream::once(std::future::ready(Err(err))),
+                });
+            }
+        };
+        Box::pin(SimpleRecordBatchStream {
+            schema,
+            stream: wrapped.map_err(Error::from),
+        })
+    }
+
+    fn num_rows(&self) -> Option<usize> {
+        self.inner.num_rows()
+    }
+
+    fn rescannable(&self) -> bool {
+        self.inner.rescannable()
+    }
 }
 
 /// A scalar UDF that passes through FixedSizeList arrays unchanged, but errors

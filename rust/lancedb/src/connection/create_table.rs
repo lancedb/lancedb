@@ -13,13 +13,17 @@ use crate::{
     data::scannable::{Scannable, WithEmbeddingsScannable},
     database::{CreateTableMode, CreateTableRequest, Database},
     embeddings::{EmbeddingDefinition, EmbeddingFunction, EmbeddingRegistry},
-    table::WriteOptions,
+    table::{
+        BadVectorValueHandling, WriteOptions,
+        datafusion::bad_vector_values::handle_bad_vector_values_scannable,
+    },
 };
 
 pub struct CreateTableBuilder {
     parent: Arc<dyn Database>,
     embeddings: Vec<(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)>,
     embedding_registry: Arc<dyn EmbeddingRegistry>,
+    on_bad_vector_values: Option<BadVectorValueHandling>,
     source_collect_threshold_bytes: usize,
     request: CreateTableRequest,
 }
@@ -35,10 +39,45 @@ impl CreateTableBuilder {
             parent,
             embeddings: Vec::new(),
             embedding_registry,
+            on_bad_vector_values: Some(BadVectorValueHandling::Error),
             source_collect_threshold_bytes:
                 crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             request: CreateTableRequest::new(name, data),
         }
+    }
+
+    /// Configure how NaN values and null elements in vector columns are handled.
+    ///
+    /// By default, any vectors containing NaN values or null elements will be
+    /// rejected with an error ([`BadVectorValueHandling::Error`]), since these
+    /// vectors cannot be indexed for search. Whole null vectors are always
+    /// allowed. Call [`CreateTableBuilder::keep_bad_vector_values`] to write NaN
+    /// values and null elements as-is.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use arrow_array::RecordBatch;
+    /// # use lancedb::{Connection, table::BadVectorValueHandling};
+    /// # async fn create(db: &Connection, data: Vec<RecordBatch>) -> lancedb::Result<()> {
+    /// let table = db
+    ///     .create_table("my_table", data)
+    ///     .on_bad_vector_values(BadVectorValueHandling::Drop)
+    ///     .execute()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn on_bad_vector_values(mut self, handling: BadVectorValueHandling) -> Self {
+        self.on_bad_vector_values = Some(handling);
+        self
+    }
+
+    /// Allow NaN values and null elements inside vector columns to be written
+    /// as-is without indexing or searchability.
+    pub fn keep_bad_vector_values(mut self) -> Self {
+        self.on_bad_vector_values = None;
+        self
     }
 
     pub(crate) fn with_source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
@@ -230,6 +269,10 @@ impl CreateTableBuilder {
                 self.embeddings,
             )?);
             self.request.data = wrapped_data;
+        }
+
+        if let Some(handling) = self.on_bad_vector_values {
+            self.request.data = handle_bad_vector_values_scannable(self.request.data, handling);
         }
 
         Ok(Table::new_with_embedding_registry(
@@ -814,5 +857,106 @@ mod tests {
             .downcast_ref::<FixedSizeListArray>()
             .unwrap();
         assert_eq!(embedding_col.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn create_table_rejects_nan_vectors_by_default_and_allows_keep() {
+        let dir = tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("vec", DataType::FixedSizeList(item.clone(), 2), true),
+        ]));
+
+        let nan_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        item.clone(),
+                        2,
+                        Arc::new(Float32Array::from(vec![1.0, f32::NAN])),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let err = conn
+            .create_table("nan_default", nan_batch.clone())
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("NaN or null"),
+            "expected NaN or null error, got: {err}"
+        );
+
+        let null_elem_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![2])),
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        item.clone(),
+                        2,
+                        Arc::new(Float32Array::from(vec![Some(1.0), None])),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let err = conn
+            .create_table("null_elem", null_elem_batch)
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("NaN or null"),
+            "expected NaN or null error, got: {err}"
+        );
+
+        // Whole-null parent vectors are allowed by default.
+        let whole_null_batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![3])),
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        item,
+                        2,
+                        Arc::new(Float32Array::from(vec![0.0, 0.0])),
+                        Some(arrow_buffer::NullBuffer::from(vec![false])),
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let tbl = conn
+            .create_table("whole_null", whole_null_batch)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(tbl.count_rows(None).await.unwrap(), 1);
+
+        // Opting into keep_bad_vector_values allows creating with NaN vectors.
+        let kept_tbl = conn
+            .create_table("nan_keep", nan_batch)
+            .keep_bad_vector_values()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(kept_tbl.count_rows(None).await.unwrap(), 1);
     }
 }
