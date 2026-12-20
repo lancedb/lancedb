@@ -20,8 +20,9 @@ operators::
 from __future__ import annotations
 
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from enum import Enum
 from typing import Iterable, Union
 from uuid import UUID
 
@@ -70,7 +71,21 @@ def _coerce(value: "ExprLike") -> "Expr":
 
 
 # Type alias used in annotations.
-ExprLike = Union["Expr", bool, int, float, str, bytes, date, datetime, Decimal, UUID]
+ExprLike = Union[
+    "Expr",
+    bool,
+    int,
+    float,
+    str,
+    bytes,
+    date,
+    datetime,
+    time,
+    timedelta,
+    Decimal,
+    UUID,
+    Enum,
+]
 
 
 class Expr:
@@ -314,7 +329,21 @@ def col(name: str) -> Expr:
 
 
 def lit(
-    value: Union[bool, int, float, str, bytes, date, datetime, Decimal, UUID, None],
+    value: Union[
+        bool,
+        int,
+        float,
+        str,
+        bytes,
+        date,
+        datetime,
+        time,
+        timedelta,
+        Decimal,
+        UUID,
+        Enum,
+        None,
+    ],
 ) -> Expr:
     """Create a literal (constant) value expression.
 
@@ -322,8 +351,11 @@ def lit(
     ----------
     value:
         A Python ``bool``, ``int``, ``float``, ``str``, ``bytes``, ``date``,
-        ``datetime``, ``Decimal``, ``UUID``, or ``None`` for SQL NULL. A ``UUID``
-        becomes its 16 bytes, which is how UUID columns store it. NumPy boolean,
+        ``datetime``, ``time`` without a timezone, ``timedelta``, ``Decimal``,
+        ``UUID``, ``Enum`` member, or ``None`` for SQL NULL. A ``UUID`` becomes
+        its 16 bytes, which is how UUID columns store it. An ``Enum`` member
+        becomes its value. A ``time`` can only be compared with microsecond time
+        columns, the type Arrow gives Python ``time`` values. NumPy boolean,
         integer and floating point scalars are converted with ``.item()``.
         pandas ``NaT`` is converted to SQL NULL.
         ``np.timedelta64`` is not supported. ``np.longdouble`` is not supported
@@ -342,11 +374,16 @@ def lit(
         if not isinstance(value, np.timedelta64):
             value = value.item()
 
+    # Write the member's value, as ingestion and update() do.
+    if isinstance(value, Enum):
+        return lit(value.value)
+
     if isinstance(value, UUID):
         value = value.bytes
 
     if value is not None and not isinstance(
-        value, (bool, int, float, str, bytes, date, datetime, Decimal)
+        value,
+        (bool, int, float, str, bytes, date, datetime, time, timedelta, Decimal),
     ):
         raise TypeError(f"Unsupported literal type: {type(value).__name__}")
 
@@ -359,6 +396,19 @@ def lit(
             dtype = pa.timestamp(unit, tz="UTC" if value.tzinfo else None)
             ticks = int(value.asm8.view("i8"))
             return Expr(expr_lit(ticks).cast(dtype), literal_value=value)
+        elif isinstance(value, pd.Timedelta):
+            unit = getattr(value, "unit", "ns")
+            ticks = int(value.asm8.view("i8"))
+            return Expr(expr_lit(ticks).cast(pa.duration(unit)), literal_value=value)
+
+    if isinstance(value, (time, timedelta)):
+        if isinstance(value, time) and value.utcoffset() is not None:
+            raise ValueError(
+                "time values with a timezone cannot be used as literals, "
+                "because Arrow time columns do not store one"
+            )
+        scalar = pa.scalar(value)
+        return Expr(expr_lit(scalar.value).cast(scalar.type), literal_value=value)
 
     return Expr(expr_lit(value), literal_value=value)
 
