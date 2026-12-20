@@ -1712,6 +1712,74 @@ describe.each(arrowVersions)(
       ]);
     });
 
+    it("writes back Map rows returned by toArray({ parseJson: true })", async () => {
+      const conn = await connect(tmpDir.name);
+      const entryValue = new arrow.Struct([
+        new arrow.Field(
+          "meta",
+          new arrow.Utf8(),
+          true,
+          new Map([["ARROW:extension:name", "arrow.json"]]),
+        ),
+        new arrow.Field(
+          "tags",
+          new arrow.List(new arrow.Field("item", new arrow.Utf8(), true)),
+          true,
+        ),
+      ]);
+      const schema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), true),
+        new arrow.Field(
+          "byKey",
+          new arrow.Map_(
+            new arrow.Field(
+              "entries",
+              new arrow.Struct([
+                new arrow.Field("key", new arrow.Utf8(), false),
+                new arrow.Field("value", entryValue, true),
+              ]),
+              false,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      const tbl = await conn.createEmptyTable("map_json_roundtrip", schema);
+      await tbl.add([
+        {
+          id: 1,
+          byKey: new Map([["a", { meta: '{"ok":true}', tags: ["x", "y"] }]]),
+        },
+      ]);
+
+      const parsedRows = await tbl.query().toArray({ parseJson: true });
+      const [row] = parsedRows;
+      expect(row.byKey).toBeInstanceOf(Map);
+      expect(row.byKey.get("a").meta).toEqual({ ok: true });
+
+      const copy = await conn.createTable(
+        "map_json_copy",
+        [
+          {
+            id: row.id,
+            byKey: new Map([
+              [
+                "a",
+                {
+                  meta: JSON.stringify(row.byKey.get("a").meta),
+                  tags: row.byKey.get("a").tags,
+                },
+              ],
+            ]),
+          },
+        ],
+        { schema },
+      );
+      const [copied] = await copy.query().toArray({ parseJson: true });
+      expect(copied.byKey.get("a").meta).toEqual({ ok: true });
+      expect([...copied.byKey.get("a").tags]).toEqual(["x", "y"]);
+    });
+
     it("should be able to handle missing fields", async () => {
       const schema = new arrow.Schema([
         new arrow.Field("id", new arrow.Int32(), true),
