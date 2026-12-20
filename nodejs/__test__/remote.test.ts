@@ -1257,7 +1257,7 @@ describe("remote connection", () => {
     });
   });
 
-  it("should accept overall timeout configuration", async () => {
+  it("should accept per-attempt and overall timeouts", async () => {
     await connect("db://test", {
       apiKey: "fake",
       clientConfig: {
@@ -1274,9 +1274,26 @@ describe("remote connection", () => {
           connectTimeout: 10,
           readTimeout: 20,
           poolIdleTimeout: 300,
+          overallTimeout: 90,
         },
       },
     });
+  });
+
+  it("sends the remaining overall timeout when listing tables", async () => {
+    let timeout: string | undefined;
+    await withMockDatabase(
+      (req, res) => {
+        timeout = req.headers["x-request-timeout-ms"] as string | undefined;
+        res.writeHead(200).end(JSON.stringify({ tables: ["items"] }));
+      },
+      async (db) => {
+        expect(await db.tableNames()).toEqual(["items"]);
+      },
+      { clientConfig: { timeoutConfig: { timeout: 30, overallTimeout: 5 } } },
+    );
+    expect(Number(timeout)).toBeGreaterThan(0);
+    expect(Number(timeout)).toBeLessThanOrEqual(5000);
   });
 
   it("should pass down apiKey and userAgent", async () => {

@@ -20,7 +20,7 @@ mod write_tests;
 use self::insert::{RemoteWriteExec, WriteOp};
 use self::receipt::JobReceipt;
 use super::client::RequestResultExt;
-use super::client::{HttpSend, RestfulLanceDbClient, Sender};
+use super::client::{HttpSend, REQUEST_TIMEOUT_HEADER, RestfulLanceDbClient, Sender};
 use super::db::ServerVersion;
 use super::sql::SqlClient;
 use super::{ARROW_FILE_CONTENT_TYPE, ARROW_STREAM_CONTENT_TYPE, extract_job_id};
@@ -105,7 +105,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::sync::RwLock;
 
-const REQUEST_TIMEOUT_HEADER: HeaderName = HeaderName::from_static("x-request-timeout-ms");
 const MIN_VERSION_HEADER: HeaderName = HeaderName::from_static("x-lancedb-min-version");
 const MIN_TIMESTAMP_HEADER: HeaderName = HeaderName::from_static("x-lancedb-min-timestamp");
 const MIN_READ_VERSION_HEADER: HeaderName = HeaderName::from_static("x-lancedb-min-read-version");

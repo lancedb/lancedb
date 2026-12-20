@@ -1140,6 +1140,7 @@ describe("duration and timeout validation", () => {
       "connectTimeout",
       "readTimeout",
       "poolIdleTimeout",
+      "overallTimeout",
     ] as const) {
       for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
         const err = await connect("db://test", {

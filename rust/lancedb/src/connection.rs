@@ -2121,6 +2121,7 @@ impl ConnectBuilder {
     ///    .client_config(ClientConfig {
     ///      timeout_config: TimeoutConfig {
     ///        connect_timeout: Some(std::time::Duration::from_secs(5)),
+    ///        overall_timeout: Some(std::time::Duration::from_secs(30)),
     ///        ..Default::default()
     ///      },
     ///      retry_config: RetryConfig {

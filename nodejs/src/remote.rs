@@ -9,12 +9,15 @@ use napi_derive::*;
 use crate::error::NapiErrorExt;
 
 /// Timeout configuration for the Enterprise HTTP client.
+///
+/// For example, `{ timeout: 3, overallTimeout: 8 }` allows up to 3 seconds
+/// per attempt and 8 seconds in total, including backoff.
 #[napi(object)]
 #[derive(Debug)]
 pub struct TimeoutConfig {
-    /// The overall timeout for the entire request in seconds. This includes
-    /// connection, send, and read time. If the entire request doesn't complete
-    /// within this time, it will fail. Default is None (no overall timeout).
+    /// The timeout for one HTTP attempt in seconds, including connection,
+    /// send, and read time. Each retry gets a fresh timeout, subject to
+    /// `overallTimeout`. By default, there is no per-attempt timeout.
     /// This can also be set via the environment variable `LANCE_CLIENT_TIMEOUT`,
     /// as an integer number of seconds.
     pub timeout: Option<f64>,
@@ -36,6 +39,12 @@ pub struct TimeoutConfig {
     /// `LANCE_CLIENT_CONNECTION_TIMEOUT` environment variable accepts a value
     /// in whole seconds.
     pub pool_idle_timeout: Option<f64>,
+    /// Total time in seconds for a retryable Enterprise HTTP request, including
+    /// all attempts, backoff delays, and reading the response. Each page of a
+    /// table listing, for example, gets its own time limit. By default there
+    /// is no overall timeout. You can also set `LANCE_CLIENT_OVERALL_TIMEOUT`
+    /// in whole seconds.
+    pub overall_timeout: Option<f64>,
 }
 
 /// Retry configuration for the remote HTTP client.
@@ -143,6 +152,7 @@ impl TryFrom<TimeoutConfig> for lancedb::remote::TimeoutConfig {
                 config.pool_idle_timeout,
                 "poolIdleTimeout",
             )?,
+            overall_timeout: parse_optional_duration(config.overall_timeout, "overallTimeout")?,
         })
     }
 }
