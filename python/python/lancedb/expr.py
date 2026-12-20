@@ -357,7 +357,7 @@ def lit(
         becomes its value. A ``time`` can only be compared with microsecond time
         columns, the type Arrow gives Python ``time`` values. NumPy boolean,
         integer and floating point scalars are converted with ``.item()``.
-        pandas ``NaT`` is converted to SQL NULL.
+        pandas ``NA`` and ``NaT`` are converted to SQL NULL.
         ``np.timedelta64`` is not supported. ``np.longdouble`` is not supported
         on platforms where it is wider than ``float64``.
 
@@ -392,14 +392,8 @@ def lit(
     if isinstance(value, UUID):
         value = value.bytes
 
-    if value is not None and not isinstance(
-        value,
-        (bool, int, float, str, bytes, date, datetime, time, timedelta, Decimal),
-    ):
-        raise TypeError(f"Unsupported literal type: {type(value).__name__}")
-
     if _check_for_pandas(value):
-        if value is pd.NaT:
+        if value is pd.NA or value is pd.NaT:
             value = None
         elif isinstance(value, pd.Timestamp):
             # Preserve nanoseconds and dates outside the nanosecond range.
@@ -411,6 +405,12 @@ def lit(
             unit = getattr(value, "unit", "ns")
             ticks = int(value.asm8.view("i8"))
             return Expr(expr_lit(ticks).cast(pa.duration(unit)), literal_value=value)
+
+    if value is not None and not isinstance(
+        value,
+        (bool, int, float, str, bytes, date, datetime, time, timedelta, Decimal),
+    ):
+        raise TypeError(f"Unsupported literal type: {type(value).__name__}")
 
     if isinstance(value, (time, timedelta)):
         if isinstance(value, time) and value.utcoffset() is not None:
