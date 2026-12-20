@@ -76,7 +76,7 @@ from ._function_dry_run import (
 )
 from .schema import blob as _blob_field
 from .schema import is_blob_v2_field as _is_blob_v2_field
-from ._blob_reader import BlobReader, Video
+from ._blob_reader import MCAP, BlobReader, Video
 from ._blob_writer import BlobWriter, _BLOB_WRITER_METADATA_KEY, _mark_blob_writer
 from ._lancedb import _validate_conda_requirement
 from .secrets import EnvVarSecret
@@ -1646,7 +1646,7 @@ _IMAGE_REFERENCE = re.compile(r"^[^/@\s]+/[^@\s]+@sha256:[0-9a-f]{64}$")
 _FUNCTION_BLOB_V2_TYPE = "blob_v2"
 # Input-only parameter types the worker passes as a `lance_blob.FileRef`,
 # keyed by the annotation that declares each.
-_FILE_REFERENCE_TYPES = {Video: "video"}
+_FILE_REFERENCE_TYPES = {Video: "video", MCAP: "mcap"}
 
 
 def _file_reference_type(annotation: Any) -> Optional[str]:
@@ -4554,8 +4554,10 @@ def function(
     stored ``VIDEO`` column, annotate the parameter ``Video``: the worker
     passes a reference whose ``open()`` returns a seekable file and whose
     ``as_local_file()`` returns a local copy; see ``lancedb.Video``.
-    A ``Video`` parameter needs a synchronous row Function declared from its
-    annotations, not ``input_schema`` or a module entry.
+    Annotate the parameter ``MCAP`` to pass a stored ``MCAP`` recording the
+    same way; see ``lancedb.MCAP``. These parameters need a synchronous row
+    Function declared from its annotations, not ``input_schema`` or a module
+    entry.
 
     **Functions and classes.** A decorated function is called once per row,
     or once per batch when its parameters are annotated ``pyarrow.Array`` or

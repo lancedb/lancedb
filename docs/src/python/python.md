@@ -771,6 +771,11 @@ call. The SDK does not open videos on the client.
 
 ::: lancedb.Video
 
+`lancedb.MCAP` declares the server's `mcap` parameter type for a stored
+`MCAP` column holding a whole recording, with the same worker reference.
+
+::: lancedb.MCAP
+
 ::: lancedb.functions.BlobWriter
 
 ::: lancedb.functions.FunctionArtifact

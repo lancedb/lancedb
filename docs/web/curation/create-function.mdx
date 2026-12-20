@@ -636,6 +636,45 @@ synchronous row Function declared from its annotations, not `input_schema`
 or a module entry. A Function cannot return a video or take a list of
 videos, and computed columns cannot bind a video parameter yet.
 
+### Read a stored MCAP recording {#mcap}
+
+Annotate a row Function parameter with `MCAP` to pass a stored `MCAP` column
+that holds a whole recording. The parameter declares the SQL `mcap` type and
+reaches the Function as the same kind of reference as `Video`: `size`,
+`open()`, and `as_local_file()`, valid only during the call, with `None` for
+a null value. This requires an Enterprise deployment with MCAP Function
+parameters; an older deployment rejects the registration.
+
+The Function always receives the whole recording. To read a time window,
+pass its bounds as ordinary `int64` arguments, such as `start_ns` and
+`end_ns`: Unix-epoch nanoseconds on the message log time, start inclusive and
+end exclusive, with `NULL` leaving that side open.
+
+<CodeGroup>
+```python Python icon="python"
+from typing import Optional
+
+from lancedb import MCAP, function
+
+
+@function(pip=["mcap==1.7.0"])
+def message_count(
+    recording: MCAP, start_ns: Optional[int], end_ns: Optional[int]
+) -> int:
+    from mcap.reader import make_reader
+
+    with recording.open() as file:
+        messages = make_reader(file).iter_messages(
+            start_time=start_ns, end_time=end_ns
+        )
+        return sum(1 for _ in messages)
+```
+</CodeGroup>
+
+The same rules as for `Video` apply: a synchronous row Function declared from
+its annotations, input only, no lists of recordings, and no computed-column
+bindings yet.
+
 ## What to read next {#next}
 
 <CardGroup cols={2}>
