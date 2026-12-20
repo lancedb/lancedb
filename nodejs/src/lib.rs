@@ -25,7 +25,7 @@ mod listing;
 pub mod merge;
 pub mod otel;
 pub mod permutation;
-mod permutation_reader;
+pub mod permutation_reader;
 mod query;
 pub mod remote;
 mod rerankers;
