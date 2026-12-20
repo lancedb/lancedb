@@ -897,8 +897,14 @@ impl ListingDatabase {
             if !self.storage_options.is_empty() {
                 self.inherit_storage_options(&mut storage_options);
             }
-            let accessor = if let Some(ref provider) = self.storage_options_provider {
-                StorageOptionsAccessor::with_initial_and_provider(storage_options, provider.clone())
+            // Preserve request-level provider if no connection-level provider exists
+            let request_provider = store_params
+                .storage_options_accessor
+                .as_ref()
+                .and_then(|a| a.provider().cloned());
+            let provider = self.storage_options_provider.clone().or(request_provider);
+            let accessor = if let Some(provider) = provider {
+                StorageOptionsAccessor::with_initial_and_provider(storage_options, provider)
             } else {
                 StorageOptionsAccessor::with_static_options(storage_options)
             };
@@ -5362,5 +5368,72 @@ mod tests {
             .session()
             .cache_diagnostics();
         assert_eq!(explicit_diag.index.backend.capacity_bytes, Some(4096));
+    }
+
+    #[tokio::test]
+    async fn test_create_table_preserves_request_storage_options_provider() {
+        #[derive(Debug)]
+        struct TestProvider;
+
+        #[async_trait::async_trait]
+        impl StorageOptionsProvider for TestProvider {
+            async fn fetch_storage_options(
+                &self,
+            ) -> lance_core::Result<Option<HashMap<String, String>>> {
+                Ok(Some(HashMap::from([(
+                    "provider_key".into(),
+                    "provider_val".into(),
+                )])))
+            }
+
+            fn provider_id(&self) -> String {
+                "test-create-table-provider".into()
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let db = crate::connect(dir.path().to_str().unwrap())
+            .storage_option("conn_key", "conn_val")
+            .storage_option("expires_at_millis", "1")
+            .execute()
+            .await
+            .unwrap();
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1]))]).unwrap();
+        let table = db
+            .create_table("items", batch)
+            .storage_options_provider(Arc::new(TestProvider))
+            .execute()
+            .await
+            .unwrap();
+
+        let dataset = table.as_native().unwrap().dataset.get().await.unwrap();
+        let accessor = dataset
+            .storage_options_accessor()
+            .expect("table should have storage options accessor");
+        assert_eq!(
+            accessor.provider().map(|p| p.provider_id()),
+            Some("test-create-table-provider".to_string()),
+            "request-level storage_options_provider must not be discarded when connection has static storage_options"
+        );
+        assert_eq!(
+            accessor
+                .initial_storage_options()
+                .and_then(|opts| opts.get("conn_key").cloned()),
+            Some("conn_val".to_string()),
+            "connection-level storage_options must still be inherited"
+        );
+
+        let opts = table
+            .latest_storage_options()
+            .await
+            .unwrap()
+            .expect("table should refresh storage options from provider");
+        assert_eq!(
+            opts.get("provider_key").map(String::as_str),
+            Some("provider_val"),
+        );
     }
 }
