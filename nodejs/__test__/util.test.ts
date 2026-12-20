@@ -101,12 +101,42 @@ test.each([
   const expected =
     unit === TimeUnit.SECOND
       ? `arrow_cast(${Math.floor(millis / 1000)}, 'Timestamp(Second, Some("UTC"))')`
-      : `arrow_cast(${millis}, 'Timestamp(Millisecond, Some("UTC"))')`;
+      : unit === TimeUnit.MILLISECOND
+        ? `arrow_cast(${millis}, 'Timestamp(Millisecond, Some("UTC"))')`
+        : unit === TimeUnit.MICROSECOND
+          ? `arrow_cast(${BigInt(millis) * 1_000n}, 'Timestamp(Microsecond, Some("UTC"))')`
+          : `arrow_cast(${BigInt(millis) * 1_000_000n}, 'Timestamp(Nanosecond, Some("UTC"))')`;
   expect(toSQL(millis, type)).toBe(expected);
   expect(toSQL(millis)).toBe(String(millis));
   expect(
     toSQL([millis, null], new List(new Field("item", type, true))),
   ).toContain(expected);
+});
+
+test.each([
+  [TimeUnit.MICROSECOND, "1500", "Microsecond"],
+  [TimeUnit.NANOSECOND, "1500000", "Nanosecond"],
+])(
+  "toSQL preserves fractional epoch milliseconds at %s precision",
+  (unit, ticks, unitName) => {
+    const type = new Timestamp(unit);
+    expect(toSQL(1.5, type)).toBe(
+      `arrow_cast(${ticks}, 'Timestamp(${unitName}, Some("UTC"))')`,
+    );
+    expect(toSQL(-1.5, type)).toBe(
+      `arrow_cast(-${ticks}, 'Timestamp(${unitName}, Some("UTC"))')`,
+    );
+  },
+);
+
+test("toSQL floors fractional seconds, including before the epoch", () => {
+  const type = new Timestamp(TimeUnit.SECOND);
+  expect(toSQL(1500, type)).toBe(
+    `arrow_cast(1, 'Timestamp(Second, Some("UTC"))')`,
+  );
+  expect(toSQL(-1500, type)).toBe(
+    `arrow_cast(-2, 'Timestamp(Second, Some("UTC"))')`,
+  );
 });
 
 test("toSQL rejects a non-finite timestamp number", () => {

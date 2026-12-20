@@ -179,13 +179,65 @@ function temporalCastType(type: DataType | undefined): string | undefined {
   return undefined;
 }
 
+const TIMESTAMP_UNIT_NAME = [
+  "Second",
+  "Millisecond",
+  "Microsecond",
+  "Nanosecond",
+] as const;
+
+/** Scale epoch milliseconds to the destination timestamp unit without float rounding. */
+function millisToTimestampTicks(millis: number, unit: TimeUnit): bigint {
+  if (unit === TimeUnit.SECOND) {
+    // Ingestion floors fractional seconds, including before the epoch.
+    return BigInt(Math.floor(millis / 1000));
+  }
+  if (unit === TimeUnit.MILLISECOND) {
+    return Number.isInteger(millis)
+      ? BigInt(millis)
+      : BigInt(Math.trunc(millis));
+  }
+  const scale = unit === TimeUnit.MICROSECOND ? 1_000n : 1_000_000n;
+  if (Number.isInteger(millis)) {
+    if (!Number.isSafeInteger(millis)) {
+      throw new RangeError(
+        "Timestamp update values must be safe epoch milliseconds",
+      );
+    }
+    return BigInt(millis) * scale;
+  }
+  // Keep the integer millisecond and the fractional remainder separate so a
+  // current-era instant does not lose precision when scaled in IEEE doubles.
+  const whole = Math.trunc(millis);
+  if (!Number.isSafeInteger(whole)) {
+    throw new RangeError(
+      "Timestamp update values must be safe epoch milliseconds",
+    );
+  }
+  const fraction = millis - whole;
+  return BigInt(whole) * scale + BigInt(Math.round(fraction * Number(scale)));
+}
+
+function assertTimestampTicks(ticks: bigint, type: DataType): void {
+  if (ticks !== BigInt.asIntN(64, ticks)) {
+    throw new RangeError(
+      `Timestamp value ${ticks} is out of range for ${type}`,
+    );
+  }
+}
+
 /** SQL for an instant given as epoch milliseconds, matching Date ingestion. */
 function timestampMillisSql(millis: number, type: DataType): string {
-  if (DataType.isTimestamp(type) && type.unit === TimeUnit.SECOND) {
-    // Ingestion floors fractional seconds, including before the epoch.
-    return `arrow_cast(${Math.floor(millis / 1000)}, 'Timestamp(Second, Some("UTC"))')`;
+  if (!DataType.isTimestamp(type)) {
+    // Date columns still ingest through a millisecond timestamp literal.
+    return `arrow_cast(${millis}, 'Timestamp(Millisecond, Some("UTC"))')`;
   }
-  return `arrow_cast(${millis}, 'Timestamp(Millisecond, Some("UTC"))')`;
+  const ticks = millisToTimestampTicks(millis, type.unit);
+  assertTimestampTicks(ticks, type);
+  const unit = TIMESTAMP_UNIT_NAME[type.unit];
+  // Cast at the destination precision so representable fractional milliseconds
+  // survive on microsecond and nanosecond columns.
+  return `arrow_cast(${ticks}, 'Timestamp(${unit}, Some("UTC"))')`;
 }
 
 function toSqlLiteral(value: IntoSql, type?: DataType): string {

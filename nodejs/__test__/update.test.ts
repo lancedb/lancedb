@@ -404,4 +404,100 @@ describe("Embedded update with query timestamp numbers", () => {
     const [row] = await table.query().toArray();
     expect(row.n).toBe(7);
   });
+
+  it.each([TimeUnit.MICROSECOND, TimeUnit.NANOSECOND])(
+    "preserves fractional epoch milliseconds (%s)",
+    async (unit) => {
+      const db = await connect(tmpDir.name);
+      const schema = new Schema([
+        new Field("id", new Int32()),
+        new Field("ts", new Timestamp(unit), true),
+      ]);
+      const table = await db.createTable(
+        "fractional",
+        [
+          { id: 1, ts: 1.5 },
+          { id: 2, ts: 0 },
+        ],
+        { schema },
+      );
+      const [source] = await table.query().where("id = 1").toArray();
+      expect(source.ts).toBe(1.5);
+      await table.update({ where: "id = 2", values: { ts: source.ts } });
+      const [updated] = await table.query().where("id = 2").toArray();
+      expect(updated.ts).toBe(source.ts);
+    },
+  );
+
+  it("resolves a quoted identifier before choosing its type", async () => {
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field("`n`", new Timestamp(TimeUnit.SECOND), true),
+      new Field("n", new Int64(), true),
+    ]);
+    const table = await db.createTable("quoted", [{ "`n`": 0, n: 1n }], {
+      schema,
+    });
+    await table.update({ values: { "`n`": 123_000 } });
+    const [updated] = await table.query().toArray();
+    expect(updated.n).toBe(123_000n);
+  });
+
+  it("resolves a quoted nested segment that contains a dot", async () => {
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field(
+        "meta",
+        new Struct([
+          new Field("a.b", new Timestamp(TimeUnit.MICROSECOND), true),
+        ]),
+        true,
+      ),
+    ]);
+    const table = await db.createTable(
+      "quoted_nested",
+      [
+        { id: 1, meta: { "a.b": instant } },
+        { id: 2, meta: { "a.b": other } },
+      ],
+      { schema },
+    );
+    const [row] = await table.query().where("id = 1").toArray();
+    expect(row.meta["a.b"]).toBe(instant.getTime());
+
+    await table.update({
+      where: "id = 2",
+      values: { "meta.`a.b`": row.meta["a.b"] },
+    });
+
+    const [updated] = await table.query().where("id = 2").toArray();
+    expect(updated.meta["a.b"]).toBe(row.meta["a.b"]);
+  });
+
+  it("resolves escaped backticks in a quoted identifier", async () => {
+    const db = await connect(tmpDir.name);
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field("ts`us", new Timestamp(TimeUnit.MICROSECOND), true),
+    ]);
+    const table = await db.createTable(
+      "escaped",
+      [
+        { id: 1, "ts`us": instant },
+        { id: 2, "ts`us": other },
+      ],
+      { schema },
+    );
+    const [row] = await table.query().where("id = 1").toArray();
+    expect(row["ts`us"]).toBe(instant.getTime());
+
+    await table.update({
+      where: "id = 2",
+      values: { "`ts``us`": row["ts`us"] },
+    });
+
+    const [updated] = await table.query().where("id = 2").toArray();
+    expect(updated["ts`us"]).toBe(row["ts`us"]);
+  });
 });
