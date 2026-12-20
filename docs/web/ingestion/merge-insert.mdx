@@ -285,9 +285,10 @@ as input, and an update that omits both columns leaves the existing embedding un
 - TypeScript checks vector dimensions and passes NaN and null elements through this
   merge validation stage. Clean vector components before writing data intended for search.
 
-Supply merge keys and values in the target scalar types. Merge can widen compatible numeric
-types before matching. Round or truncate fractional values explicitly before constructing
-integer columns, and parse numeric strings into numbers before merging.
+Supply merge keys and values in the target types. Merge can widen compatible numeric types
+before matching, including list elements. Round or truncate fractional values explicitly before
+constructing integer columns, and parse numeric strings into numbers before merging. Prepare
+temporal values in the target type and unit before writing. Merge can widen Date32 to Date64.
 
 Rust's `when_matched_update_all_expr` and
 `when_not_matched_by_source_delete_expr` accept DataFusion expressions for

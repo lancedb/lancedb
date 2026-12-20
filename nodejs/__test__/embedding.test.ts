@@ -1472,13 +1472,13 @@ describe("embedding functions", () => {
       expect(await rows(table)).toEqual(expected);
     }
 
-    // A merge does not convert numbers, it rejects them.
+    // A merge rejects lossy numeric casts.
     const merged = await db.createTable("merged", expected, { schema });
     const merge = () => merged.mergeInsert("id").whenMatchedUpdateAll();
     await merge().execute(sources.largeUtf8);
     expect(await rows(merged)).toEqual(expected);
     await expect(merge().execute(sources.float64)).rejects.toThrow(
-      "should have type int32 but type was double",
+      "cannot safely cast merge field 'id' from Float64 to Int32",
     );
     expect(await rows(merged)).toEqual(expected);
   });
