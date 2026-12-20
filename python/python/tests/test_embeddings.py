@@ -3297,6 +3297,35 @@ def test_imagebind_path_objects(fake_imagebind, method):
     )
 
 
+@pytest.mark.parametrize(
+    "method", ["compute_query_embeddings", "compute_source_embeddings"]
+)
+def test_imagebind_byte_paths(fake_imagebind, method):
+    embed = getattr(fake_imagebind, method)
+    model = fake_imagebind.embedding_model
+
+    embed(b"cat.jpg")
+    model.assert_called_with({"vision": ["cat.jpg"]})
+    embed([b"song.wav"])
+    model.assert_called_with({"audio": ["song.wav"]})
+
+    result = embed([b"song.WAV", None, "bird", b"cat.jpg"])
+    assert result[1] is None
+    np.testing.assert_array_equal(
+        [result[0], result[2], result[3]], [[8, 2], [4, 0], [7, 1]]
+    )
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_query_embeddings", "compute_source_embeddings"]
+)
+@pytest.mark.parametrize("value", [b"unknown.bin", b"raw\x00.jpg"])
+def test_imagebind_rejects_invalid_bytes(fake_imagebind, method, value):
+    with pytest.raises(ValueError, match="image or audio path"):
+        getattr(fake_imagebind, method)(["bird", value])
+    fake_imagebind.embedding_model.assert_not_called()
+
+
 def test_model_copy_update_written_to_metadata(monkeypatch):
     registry = get_registry()
     monkeypatch.setattr(registry, "_trusted_configs", set())
