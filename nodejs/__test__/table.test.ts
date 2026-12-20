@@ -1213,6 +1213,30 @@ describe.each(arrowVersions)(
       },
     );
 
+    it("stores an empty object in a struct column", async () => {
+      const conn = await connect(tmpDir.name);
+      const docs = await conn.createTable("docs", [
+        { id: 1, metadata: { source: "a.pdf" } },
+        { id: 2, metadata: {} },
+      ]);
+      await docs.add([{ id: 3, metadata: {} }]);
+      await docs
+        .mergeInsert("id")
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute([
+          { id: 1, metadata: {} },
+          { id: 4, metadata: {} },
+        ]);
+
+      const rows = await docs.query().toArray();
+      expect(
+        rows
+          .map((row) => [row.id, row.metadata?.toJSON()])
+          .sort(([a], [b]) => a - b),
+      ).toEqual([1, 2, 3, 4].map((id) => [id, { source: null }]));
+    });
+
     it("rejects unknown fields of structs inside lists and maps", async () => {
       const db = await connect(tmpDir.name);
       const item = new arrow.Struct([
