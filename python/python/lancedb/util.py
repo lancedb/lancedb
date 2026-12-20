@@ -13,7 +13,7 @@ import re
 import sys
 import warnings
 from collections.abc import Sequence
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from functools import singledispatch
@@ -568,6 +568,10 @@ def _(value: datetime):
     # pandas.NaT is a datetime instance, and the only one not equal to itself.
     if value != value:
         return value_to_sql(None)
+    offset = value.utcoffset()
+    if offset is not None and offset % timedelta(minutes=1):
+        # Arrow's timestamp parser accepts offsets only in whole minutes.
+        value = value.astimezone(timezone.utc)
     return f"'{value.isoformat()}'"
 
 

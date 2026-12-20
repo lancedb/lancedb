@@ -1,13 +1,48 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from uuid import UUID
 
 import lancedb
 import numpy as np
 import pyarrow as pa
 import pytest
+
+
+@pytest.mark.parametrize(
+    "offset,utc_at",
+    [
+        (timedelta(seconds=30), "2025-01-02T03:03:35.123456+00:00"),
+        (-timedelta(seconds=30, microseconds=5), "2025-01-02T03:04:35.123461+00:00"),
+    ],
+)
+@pytest.mark.parametrize("zone", [None, "UTC", "America/New_York"])
+def test_update_datetime_with_subminute_offset(mem_db, offset, utc_at, zone):
+    dtype = pa.timestamp("us", tz=zone)
+    value = datetime(2025, 1, 2, 3, 4, 5, 123456, tzinfo=timezone(offset))
+    expected = pa.array([datetime.fromisoformat(utc_at)], type=dtype)
+    table = mem_db.create_table("events", pa.table({"at": pa.array([0], type=dtype)}))
+
+    table.update(values={"at": value})
+
+    assert table.to_arrow()["at"].combine_chunks().equals(expected)
+
+
+@pytest.mark.asyncio
+async def test_update_pandas_timestamp_with_subminute_offset_async(tmp_path):
+    pd = pytest.importorskip("pandas")
+    value = pd.Timestamp(
+        datetime(2025, 1, 2, 3, 4, 5, tzinfo=timezone(timedelta(seconds=30)))
+    ) + pd.Timedelta(123, unit="ns")
+    dtype = pa.timestamp("ns", tz="UTC")
+    expected = pa.array([value.tz_convert("UTC").value], type=dtype)
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("events", pa.table({"at": pa.array([0], type=dtype)}))
+
+    await table.update({"at": value})
+
+    assert (await table.to_arrow())["at"].combine_chunks().equals(expected)
 
 
 ARRAY_VALUES = [
