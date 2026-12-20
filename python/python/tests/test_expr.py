@@ -1065,6 +1065,20 @@ class TestExprDatetimeTimezoneIntegration:
         assert len(result) == 1
         assert result[0]["id"] == 1
 
+    @pytest.mark.parametrize("tz", ["America/New_York", "+05:30"])
+    def test_table_in_other_timezone(self, mem_db, tz):
+        """An aware lit is compared as an instant, whatever zone the column has."""
+        hours = [datetime(2024, 7, 1, h, tzinfo=timezone.utc) for h in (9, 10, 11)]
+        ts = pa.array(hours, type=pa.timestamp("us", tz=tz))
+        table = mem_db.create_table("t", pa.table({"id": [1, 2, 3], "ts": ts}))
+
+        def matches(expr):
+            return table.search().where(expr).to_arrow()["id"].to_pylist()
+
+        assert matches(col("ts") < lit(hours[1])) == [1]
+        assert matches(col("ts") == lit(hours[1])) == [2]
+        assert matches(col("ts").isin([hours[0], hours[2]])) == [1, 3]
+
     def test_table_tz_literal_naive(self, tmp_path):
         """UTC table + naive lit uses wall-clock equality (10:00 == 10:00 UTC)."""
         db = lancedb.connect(str(tmp_path / "tz_naive"))

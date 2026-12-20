@@ -360,6 +360,12 @@ def lit(
             ticks = int(value.asm8.view("i8"))
             return Expr(expr_lit(ticks).cast(dtype), literal_value=value)
 
+    if isinstance(value, datetime) and value.utcoffset() is not None:
+        # expr_lit returns the UTC wall clock without a zone. A column in another
+        # zone would read that as its own local time, so attach the zone here.
+        utc = pa.timestamp("us", tz="UTC")
+        return Expr(expr_lit(value).cast(utc), literal_value=value)
+
     return Expr(expr_lit(value), literal_value=value)
 
 
