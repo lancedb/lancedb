@@ -30,6 +30,7 @@ class _FakeTokenizer:
 class _FakeTensor:
     def __init__(self, array):
         self.array = np.asarray(array, dtype=float)
+        self.shape = self.array.shape
 
     def mean(self, dim):
         return _FakeTensor(self.array.mean(axis=dim))
@@ -196,3 +197,37 @@ def test_transformers_passes_trust_remote_code_to_tokenizer_and_model(
     }
     assert fake_transformers.tokenizer_calls == [(("custom/model",), expected_kwargs)]
     assert fake_transformers.model_calls == [(("custom/model",), expected_kwargs)]
+
+
+@pytest.mark.parametrize("shape", [(1, 2, NDIMS + 1), (1, 2, 0), (1, 2, 2, 2)])
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_query_embeddings"]
+)
+def test_transformers_wrong_pooled_shape(fake_transformers, shape, method):
+    func = get_registry().get("huggingface").create(name="fake-model")
+    hidden = _FakeTensor(np.ones(shape))
+
+    class WrongShapeModel(_FakeModel):
+        def __call__(self, length):
+            return SimpleNamespace(last_hidden_state=hidden)
+
+    func._model = WrongShapeModel(fake_transformers.torch)
+    with pytest.raises(ValueError, match="embedding shape.*expected"):
+        getattr(func, method)("hello")
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize(
+    "method", ["compute_query_embeddings", "compute_source_embeddings"]
+)
+def test_hf_bad_values(fake_transformers, value, method):
+    func = get_registry().get("huggingface").create(name="fake-model")
+
+    class InvalidModel(_FakeModel):
+        def __call__(self, length):
+            hidden = np.full((1, 2, NDIMS), value)
+            return SimpleNamespace(last_hidden_state=_FakeTensor(hidden))
+
+    func._model = InvalidModel(fake_transformers.torch)
+    with pytest.raises(ValueError, match="non-finite"):
+        getattr(func, method)("hello")

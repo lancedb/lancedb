@@ -23,6 +23,8 @@ def _make_fake_mlx_modules() -> tuple[ModuleType, ModuleType, ModuleType]:
 
     mlx_core.array = np.array  # type: ignore[attr-defined]
     mlx_core.float32 = np.float32  # type: ignore[attr-defined]
+    mlx_core.abs = np.abs  # type: ignore[attr-defined]
+    mlx_core.max = np.max  # type: ignore[attr-defined]
     mlx_core.multiply = np.multiply  # type: ignore[attr-defined]
     mlx_core.arange = np.arange  # type: ignore[attr-defined]
     mlx_core.broadcast_to = np.broadcast_to  # type: ignore[attr-defined]
@@ -234,6 +236,15 @@ def test_bert_modules_call_super_init(
     assert isinstance(bert.embeddings, gte_mlx_module.nn.Module)
 
 
+def test_pool_ignores_nonfinite_padding(gte_mlx_module):
+    hidden = np.array(
+        [[[1.0, 2.0], [np.nan, np.inf]], [[np.nan, np.nan], [np.nan, np.nan]]]
+    )
+    mask = np.array([[1.0, 0.0], [0.0, 0.0]])
+    pooled = gte_mlx_module.average_pool(hidden, mask)
+    np.testing.assert_array_equal(pooled, [[1.0, 2.0], [0.0, 0.0]])
+
+
 def test_average_pool_clamps_zero_attention_mask(gte_mlx_module: Any):
     mx = gte_mlx_module.mx
     hidden = np.array(
@@ -354,3 +365,32 @@ def test_model_run_normalizes_tiny_nonzero_vectors(
     assert np.all(np.isfinite(result))
     np.testing.assert_allclose(np.linalg.norm(result, axis=1), 1.0, atol=1e-6)
     np.testing.assert_allclose(result[0], [0.6, 0.8, 0.0, 0.0], atol=1e-6)
+
+
+@pytest.mark.parametrize("normalize", [False, True])
+def test_gte_normalization_setting(gte_mlx_module, monkeypatch, normalize):
+    from lancedb.embeddings.gte import GteEmbeddings
+
+    model = gte_mlx_module.Model()
+    hidden = np.tile(np.array([3.0, 4.0, 0.0, 0.0], dtype=np.float32), (1, 3, 1))
+    monkeypatch.setattr(model, "model", lambda **tokens: (hidden, None))
+    monkeypatch.setattr(GteEmbeddings, "embedding_model", property(lambda self: model))
+    provider = GteEmbeddings.model_construct(mlx=True, normalize=normalize)
+    result = provider.generate_embeddings(["hello"])
+    expected = [0.6, 0.8, 0.0, 0.0] if normalize else [3.0, 4.0, 0.0, 0.0]
+    np.testing.assert_allclose(result, [expected])
+
+
+def test_model_run_normalizes_extreme_scales(gte_mlx_module, monkeypatch):
+    model = gte_mlx_module.Model()
+    rows = np.array(
+        [[3e20, 4e20, 0, 0], [3e-30, 4e-30, 0, 0], [0, 0, 0, 0]], dtype=np.float32
+    )
+    hidden = np.repeat(rows[:, None, :], 3, axis=1)
+    monkeypatch.setattr(model, "model", lambda **tokens: (hidden, None))
+    batch = ["large", "small", "zero"]
+    result = model.run(batch)
+    np.testing.assert_allclose(
+        result, [[0.6, 0.8, 0, 0], [0.6, 0.8, 0, 0], [0, 0, 0, 0]], atol=1e-6
+    )
+    np.testing.assert_allclose(model.run(batch, normalize=False), rows, rtol=1e-6)

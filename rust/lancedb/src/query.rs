@@ -67,6 +67,8 @@ pub use lance::dataset::scanner::{
     HitRelation, MetadataRequest, QueryMetadata, TotalHits, TrackTotalHits,
 };
 pub use metadata::{MetadataAccessError, MetadataHandle, QueryResult, UnsupportedMetadata};
+#[cfg(feature = "remote")]
+pub(crate) use pagination::ValidatedPagination;
 pub use pagination::{PaginationError, QueryPage};
 pub(crate) use pagination::{PaginationRequest, collect_query_page, validate_pagination_request};
 pub(crate) mod wal_fusion; // WAL-PK-FUSION: delete with the module.
@@ -2194,7 +2196,7 @@ impl VectorQueryRequest {
 #[derive(Debug, Clone)]
 pub struct VectorQuery {
     parent: Arc<dyn BaseTable>,
-    request: VectorQueryRequest,
+    pub(crate) request: VectorQueryRequest,
 }
 
 impl VectorQuery {
@@ -2607,6 +2609,7 @@ impl VectorQuery {
             options.reject_scan_memory_bounds_for(
                 "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
             )?;
+            self.reject_enterprise_hybrid_query_parallelism()?;
         }
         // WAL-PK-FUSION: without the fallback, this body is `run_hybrid`'s,
         // with its `pk_fusion` branches taken as `None`.
@@ -2647,18 +2650,21 @@ impl VectorQuery {
             .map_or(&[][..], wal_fusion::PkFusion::columns);
         let row_id_alias =
             alias_non_identity_row_id_projection(&mut fts_query.request.select, reserved);
-        if row_id_alias.is_some() {
-            alias_non_identity_row_id_projection(&mut vector_query.request.base.select, reserved);
-        }
         // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
         match &pk_fusion {
             None => {
+                if row_id_alias.is_some() {
+                    alias_non_identity_row_id_projection(
+                        &mut vector_query.request.base.select,
+                        reserved,
+                    );
+                }
                 fts_query = fts_query.with_row_id();
                 vector_query = vector_query.with_row_id();
             }
             Some(pk_fusion) => {
-                pk_fusion.prepare_leg(&mut fts_query.request.select);
-                pk_fusion.prepare_leg(&mut vector_query.request.base.select);
+                pk_fusion.prepare_leg(&mut fts_query.request.select)?;
+                vector_query.request.base.select = fts_query.request.select.clone();
             }
         }
 
@@ -2855,7 +2861,8 @@ impl VectorQuery {
         }
 
         vec_results = hybrid::normalize_scores(vec_results, DIST_COL, None)?;
-        fts_results = hybrid::normalize_scores(fts_results, SCORE_COL, None)?;
+        // Higher-is-better FTS scores tie at the best normalized value.
+        fts_results = hybrid::normalize_scores_with_tie(fts_results, SCORE_COL, None, 1.0)?;
 
         let mut results = reranker
             .rerank_hybrid(fts_query, vec_results, fts_results)
@@ -2891,11 +2898,26 @@ impl VectorQuery {
         Ok(results)
     }
 
+    /// Reject an explicit `query_parallelism` before either hybrid leg is sent.
+    ///
+    /// The vector leg rejects it on its own, but the legs run concurrently, so
+    /// without this check the text leg could already have reached the server.
+    fn reject_enterprise_hybrid_query_parallelism(&self) -> Result<()> {
+        self.request.validate_query_parallelism()?;
+        if self.request.query_parallelism.is_some() {
+            return Err(Error::NotSupported {
+                message: "Enterprise vector search does not support query_parallelism".into(),
+            });
+        }
+        Ok(())
+    }
+
     async fn hybrid_output_schema(&self, options: QueryExecutionOptions) -> Result<SchemaRef> {
         if self.parent.as_native().is_none() {
             options.reject_scan_memory_bounds_for(
                 "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
             )?;
+            self.reject_enterprise_hybrid_query_parallelism()?;
         }
         // WAL-PK-FUSION: without the fallback, this body is
         // `run_hybrid_output_schema(None, options)`.
@@ -2919,18 +2941,21 @@ impl VectorQuery {
             .map_or(&[][..], wal_fusion::PkFusion::columns);
         let row_id_alias =
             alias_non_identity_row_id_projection(&mut fts_query.request.select, reserved);
-        if row_id_alias.is_some() {
-            alias_non_identity_row_id_projection(&mut vector_query.request.base.select, reserved);
-        }
         // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
         match &pk_fusion {
             None => {
+                if row_id_alias.is_some() {
+                    alias_non_identity_row_id_projection(
+                        &mut vector_query.request.base.select,
+                        reserved,
+                    );
+                }
                 fts_query = fts_query.with_row_id();
                 vector_query = vector_query.with_row_id();
             }
             Some(pk_fusion) => {
-                pk_fusion.prepare_leg(&mut fts_query.request.select);
-                pk_fusion.prepare_leg(&mut vector_query.request.base.select);
+                pk_fusion.prepare_leg(&mut fts_query.request.select)?;
+                vector_query.request.base.select = fts_query.request.select.clone();
             }
         }
 
@@ -3234,11 +3259,14 @@ impl ExecutableQuery for VectorQuery {
         options: QueryExecutionOptions,
         fields: MetadataRequest,
     ) -> Result<QueryResult> {
+        options.validate_scan_memory_bounds()?;
         if self.request.base.pagination.is_some() {
-            let _ = validate_pagination_request(&AnyQuery::VectorQuery(self.request.clone()))?;
-            return Err(Error::pagination_unsupported(
-                "vector and hybrid search cursor pagination is not supported",
-            ));
+            let query = AnyQuery::VectorQuery(self.request.clone());
+            let _ = validate_pagination_request(&query)?;
+            return self
+                .parent
+                .query_with_metadata(&query, options, fields)
+                .await;
         }
         if fields.total_hits != TrackTotalHits::Off {
             return Err(Error::metadata_unsupported(
@@ -3273,12 +3301,9 @@ impl ExecutableQuery for VectorQuery {
     ) -> Result<SchemaRef> {
         options.validate_scan_memory_bounds()?;
         if self.request.base.pagination.is_some() {
-            if self.parent.as_native().is_none() {
-                options.reject_scan_memory_bounds_for(
-                    "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
-                )?;
-            }
-            let _ = validate_pagination_request(&AnyQuery::VectorQuery(self.request.clone()))?;
+            let query = AnyQuery::VectorQuery(self.request.clone());
+            let _ = validate_pagination_request(&query)?;
+            return self.parent.paginated_output_schema(&query, options).await;
         }
         if self.request.base.full_text_search.is_some() {
             return self.hybrid_output_schema(options).await;
@@ -6538,6 +6563,43 @@ mod tests {
             .await
             .unwrap();
         table
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_search_normalizes_single_fts_match_to_one() {
+        #[derive(Debug, Default)]
+        struct CaptureFts(std::sync::Mutex<Vec<RecordBatch>>);
+
+        #[async_trait::async_trait]
+        impl Reranker for CaptureFts {
+            async fn rerank_hybrid(
+                &self,
+                query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                self.0.lock().unwrap().push(fts_results.clone());
+                RRFReranker::default()
+                    .rerank_hybrid(query, vector_results, fts_results)
+                    .await
+            }
+        }
+
+        let table = rank_window_table(&[(0, "apple", [0.0, 0.0]), (1, "banana", [1.0, 0.0])]).await;
+
+        for norm in [NormalizeMethod::Score, NormalizeMethod::Rank] {
+            let reranker = Arc::new(CaptureFts::default());
+            collect_hybrid(
+                rank_window_query(&table)
+                    .norm(norm)
+                    .rerank(reranker.clone()),
+            )
+            .await;
+            let captured = reranker.0.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            let scores = captured[0][SCORE_COL].as_primitive::<Float32Type>();
+            assert_eq!(scores.values().as_ref(), &[1.0]);
+        }
     }
 
     fn rank_window_query(table: &Table) -> VectorQuery {

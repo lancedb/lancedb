@@ -1453,7 +1453,7 @@ impl NativeTable {
     }
 }
 
-pub(crate) fn validate_embedded_add(table_schema: &Schema, add: &AddDataBuilder) -> Result<()> {
+pub fn validate_embedded_add(table_schema: &Schema, add: &AddDataBuilder) -> Result<()> {
     computed_columns::ensure_supported_function_metadata(table_schema)?;
     let input_schema = add.data.schema();
     computed_columns::ensure_not_written(
@@ -1924,15 +1924,10 @@ impl BaseTable for NativeTable {
         fields: crate::query::MetadataRequest,
     ) -> Result<crate::query::QueryResult> {
         match query {
-            AnyQuery::Query(request) => {
-                query::execute_with_metadata(self, request, options, fields).await
-            }
+            AnyQuery::Query(_) => query::execute_with_metadata(self, query, options, fields).await,
             AnyQuery::VectorQuery(_) => {
                 if query.base().pagination.is_some() {
-                    let _ = crate::query::validate_pagination_request(query)?;
-                    return Err(Error::pagination_unsupported(
-                        "vector and hybrid search cursor pagination is not supported",
-                    ));
+                    return query::execute_with_metadata(self, query, options, fields).await;
                 }
                 if fields.total_hits != crate::query::TrackTotalHits::Off {
                     return Err(Error::metadata_unsupported(

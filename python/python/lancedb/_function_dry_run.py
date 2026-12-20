@@ -156,6 +156,7 @@ def _dry_run(
         _write_batch(root / "initialization.arrow", initialization)
         _write_batch(root / "batch.arrow", batch)
         retry = request.retry_policy
+        classification = request.error_classification
         _write_json(
             root / "request.json",
             {
@@ -164,6 +165,11 @@ def _dry_run(
                 "error_policy": error_policy,
                 "retry_policy": retry.model_dump(mode="json", exclude_none=True)
                 if retry is not None
+                else None,
+                "error_classification": classification.model_dump(
+                    mode="json", exclude_none=True
+                )
+                if classification is not None
                 else None,
                 "author_directory": str(Path.cwd().resolve()),
                 "sdk_module": str(Path(__file__).resolve()),
@@ -347,6 +353,7 @@ def _run_worker(directory: str) -> None:
             outputs,
             error_policy=request["error_policy"],
             retry_policy=request["retry_policy"],
+            error_classification=request.get("error_classification"),
         )
         response["stage"] = "batch"
         _write_json(state, response)

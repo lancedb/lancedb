@@ -3,10 +3,11 @@
 
 import math
 import os
+import threading
 from functools import cached_property
 from typing import List, Literal, Optional
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction, _slice_bounds
@@ -78,6 +79,13 @@ class NvidiaEmbeddings(TextEmbeddingFunction):
     batch_size: int = Field(default=32, gt=0)
     truncate: Literal["END", "NONE"] = "END"
 
+    @field_validator("dim", mode="before")
+    @classmethod
+    def _reject_bool_dimension(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("dim must be an integer, not bool")
+        return value
+
     @model_validator(mode="after")
     def _validate_dimensions(self):
         dimensions = MODEL_DIMENSIONS.get(self.name)
@@ -132,9 +140,12 @@ class NvidiaEmbeddings(TextEmbeddingFunction):
         texts = list(self.sanitize_input(texts))
         if any(text is not None and not isinstance(text, str) for text in texts):
             raise ValueError("NVIDIA embeddings support text strings only")
+        failed = threading.Event()
         request = self._request
         if max_retries > 0:
-            request = retry_with_exponential_backoff(request, max_retries=max_retries)
+            request = retry_with_exponential_backoff(
+                request, max_retries=max_retries, stop=failed
+            )
         embeddings = [None] * len(texts)
         valid = [index for index, text in enumerate(texts) if text]
         if not valid:
@@ -172,7 +183,7 @@ class NvidiaEmbeddings(TextEmbeddingFunction):
         if self.max_concurrency > 1 and len(bounds) > 1:
             # Initialize the cached client before starting worker threads.
             _ = self._client
-        for row, vector in zip(valid, self._run_slices(bounds, embed_slice)):
+        for row, vector in zip(valid, self._run_slices(bounds, embed_slice, failed)):
             embeddings[row] = vector
         return embeddings
 

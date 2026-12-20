@@ -189,7 +189,7 @@ def test_jina_preserves_http_error_before_parsing_json(monkeypatch):
     response.status_code = 401
     response._content = b"Unauthorized"
     func._session.post.return_value = response
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", Mock())
+    monkeypatch.setattr("lancedb.embeddings.utils._wait_for_retry", Mock())
 
     with pytest.raises(requests.HTTPError) as exc:
         func.compute_source_embeddings_with_retry(["hello"])
@@ -602,3 +602,46 @@ def test_jina_numpy_array_inputs_serialize_as_json_without_pillow(monkeypatch) -
         np.array(["hello", None, "world"], dtype=object)
     ) == [[0.0, 0.5], None, [1.0, 0.5]]
     assert sent_payloads[-1] == {"input": ["hello", "world"], "model": func.name}
+
+
+@pytest.mark.parametrize(
+    "vector",
+    [
+        None,
+        [],
+        "bad",
+        [None],
+        [True],
+        [float("nan")],
+        [float("inf")],
+        [-float("inf")],
+        [1, "bad"],
+    ],
+)
+@pytest.mark.parametrize(
+    "method", ["compute_query_embeddings", "compute_source_embeddings"]
+)
+def test_jina_rejects_invalid_vector_values(vector, method):
+    func = jina_with_response([{"index": 0, "embedding": vector}])
+    with pytest.raises(ValueError, match="invalid embedding at index 0"):
+        getattr(func, method)("hello")
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_jina_ragged_response(reverse):
+    data = [{"index": 0, "embedding": [1.0]}, {"index": 1, "embedding": [2.0, 3.0]}]
+    func = jina_with_response(data[::-1] if reverse else data)
+    with pytest.raises(ValueError, match="Jina.*inconsistent.*dimensions"):
+        func.compute_source_embeddings(["first", None, "last"])
+
+
+def test_jina_masked_scalar(monkeypatch):
+    import numpy as np
+
+    func = JinaEmbeddings.create()
+    encode = Mock(return_value=[[1.0]])
+    monkeypatch.setattr(JinaEmbeddings, "_compute_source_embeddings", encode)
+    assert func.compute_source_embeddings(np.ma.array("hidden", mask=True)) == [None]
+    encode.assert_not_called()
+    assert func.compute_source_embeddings(np.ma.array("visible", mask=False)) == [[1.0]]
+    encode.assert_called_once_with(["visible"])

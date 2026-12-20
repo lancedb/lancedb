@@ -6382,6 +6382,7 @@ dependencies = [
  "env_logger",
  "futures",
  "half",
+ "lance",
  "lance-core",
  "lance-index",
  "lance-namespace",
@@ -6393,6 +6394,8 @@ dependencies = [
  "napi-derive",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -6416,6 +6419,8 @@ dependencies = [
  "lance-io-ffi",
  "lance-namespace",
  "lance-namespace-impls",
+ "lance-table",
+ "lance-table-runtime",
  "lancedb",
  "libc",
  "log",

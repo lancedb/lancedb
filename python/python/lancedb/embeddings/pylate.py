@@ -137,6 +137,19 @@ class PylateEmbeddings(EmbeddingFunction):
                     f"{type(self).__name__} returned {len(encoded)} embeddings "
                     f"for {len(present)} inputs"
                 )
+            dims = self.ndims()
             for i, embedding in zip(present, encoded):
-                embeddings[i] = np.asarray(embedding, dtype=np.float32).tolist()
+                raw = np.asarray(embedding)
+                if (
+                    raw.ndim != 2
+                    or raw.shape[1] != dims
+                    or raw.dtype.kind not in ("i", "u", "f")
+                    or not np.isfinite(raw).all()
+                    or np.any(raw > np.finfo(np.float32).max)
+                    or np.any(raw < -np.finfo(np.float32).max)
+                ):
+                    raise ValueError(
+                        f"PyLate returned invalid token embeddings at index {i}"
+                    )
+                embeddings[i] = raw.astype(np.float32).tolist()
         return embeddings

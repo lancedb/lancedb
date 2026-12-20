@@ -6,12 +6,12 @@ import os
 from functools import cached_property
 from math import inf
 from numbers import Real
-from typing import List, Optional, Dict, Union
+from typing import List, Optional, Dict
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
-from .utils import MissingApiKeyError, MissingEmbeddingConfigError
+from .utils import TEXT, MissingApiKeyError, MissingEmbeddingConfigError
 
 import numpy as np
 
@@ -111,11 +111,16 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
         """
         return list(CURRENT_MODELS.keys())
 
-    def ndims(self):
-        return self._ndims
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if update and "name" in update:
+            # The SDK client is constructed for a specific model ID.
+            copied.__dict__.pop("_watsonx_client", None)
+            if hasattr(self, "_original_args"):
+                copied._original_args = {**copied._original_args, "name": copied.name}
+        return copied
 
-    @cached_property
-    def _ndims(self):
+    def ndims(self):
         if self.name not in MODELS_DIMS:
             raise ValueError(
                 f"Unknown model '{self.name}'. "
@@ -125,11 +130,11 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
 
     def generate_embeddings(
         self,
-        texts: Union[List[str], np.ndarray],
+        texts: TEXT,
         *args,
         **kwargs,
     ) -> List[List[float]]:
-        text_list = list(texts)
+        text_list = list(self.sanitize_input(texts))
         if not text_list:
             return []
         if args:
@@ -167,6 +172,11 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
                 raise ValueError(
                     f"Invalid watsonx response at embedding index {i}. "
                     "Expected a non-empty list of finite numbers."
+                )
+            if len(embedding) != len(embeddings[0]):
+                raise ValueError(
+                    f"Invalid watsonx embedding width at index {i}: "
+                    f"expected {len(embeddings[0])}, got {len(embedding)}"
                 )
         return embeddings
 

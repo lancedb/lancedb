@@ -613,7 +613,8 @@ class TestExprProjection:
     @pytest.mark.asyncio
     async def test_select_empty_dict(self, simple_table, tmp_db_async):
         result = simple_table.search().select({}).to_arrow()
-        assert result.equals(simple_table.search().to_arrow())
+        assert result.schema == pa.schema([])
+        assert result.num_rows == 5
 
         async_table = await tmp_db_async.open_table(simple_table.name)
         result = await async_table.query().select({}).to_arrow()
@@ -771,6 +772,18 @@ class TestExtendedTypeIntegration:
         assert result.num_rows == 1
         assert result["date"][0].as_py() == date(2024, 1, 1)
 
+    @pytest.mark.parametrize("tz", [None, "America/New_York"])
+    def test_pandas_timestamp_nanoseconds(self, tz):
+        pd = pytest.importorskip("pandas")
+        db = lancedb.connect("memory://")
+        timestamps = pa.array([-1, 0, 1], type=pa.timestamp("ns", tz))
+        table = db.create_table("events", pa.table({"id": [1, 2, 3], "ts": timestamps}))
+
+        for ticks, expected in [(-1, 1), (0, 2), (1, 3)]:
+            instant = pd.Timestamp(ticks, unit="ns", tz=tz)
+            rows = table.search().where(col("ts") == lit(instant)).select(["id"])
+            assert rows.to_list() == [{"id": expected}]
+
     def test_decimal_integration(self, tmp_path):
         """A Decimal literal must retain full 128-bit precision in a filter.
 
@@ -792,6 +805,13 @@ class TestExtendedTypeIntegration:
         result = table.search().where(col("val") < lit(high)).to_arrow()
         assert result.num_rows == 1
         assert result["val"][0].as_py() == low
+
+        class Price(Decimal):
+            def __str__(self):
+                return f"${super().__str__()}"
+
+        result = table.search().where(col("val") == lit(Price(high))).to_arrow()
+        assert result["val"].to_pylist() == [high]
 
     def test_binary_integration(self, type_check_table):
         """Verify that Binary literals are correctly filtered."""
@@ -947,6 +967,39 @@ class TestExprDatetimeTimezoneIntegration:
         result = table.search().where(col("ts") == lit(ts)).to_list()
         assert len(result) == 1
         assert result[0]["id"] == 1
+
+    @pytest.mark.parametrize(
+        "ts", [datetime.max, datetime.max.replace(tzinfo=timezone.utc)]
+    )
+    def test_lit_preserves_last_microsecond(self, tmp_path, ts):
+        db = lancedb.connect(str(tmp_path))
+        table = db.create_table(
+            "t", [{"ts": ts - timedelta(microseconds=1)}, {"ts": ts}]
+        )
+        result = table.search().where(col("ts") == lit(ts)).to_list()
+        assert result == [{"ts": ts}]
+
+    @pytest.mark.parametrize(
+        "year, offset",
+        [
+            (1, None),
+            (1, timedelta(hours=1)),
+            (2500, None),
+            (2500, timedelta(hours=5, minutes=30)),
+        ],
+    )
+    def test_lit_preserves_microseconds_far_from_epoch(self, tmp_path, year, offset):
+        ts = datetime(year, 1, 1, microsecond=1)
+        value = ts if offset is None else (ts + offset).replace(tzinfo=timezone(offset))
+        expr = lit(value)
+        assert ts.isoformat(sep=" ") in expr.to_sql()
+
+        db = lancedb.connect(str(tmp_path))
+        table = db.create_table(
+            "t", [{"ts": ts}, {"ts": ts + timedelta(microseconds=1)}]
+        )
+        result = table.search().where(col("ts") == expr).to_list()
+        assert result == [{"ts": ts}]
 
     def test_both_same_timezone_match(self, tmp_path):
         """Table UTC + lit UTC for the same instant must match."""

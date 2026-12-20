@@ -252,6 +252,17 @@ def test_positional_parameters_keep_their_types():
     assert sent.tobytes() == vector.tobytes()
 
 
+def test_non_native_numpy_parameters():
+    vector = np.ma.array(
+        [1.5, 2.5], mask=[False, True], dtype=np.dtype("f4").newbyteorder("S")
+    )
+    count = np.array(7, dtype=np.dtype("i4").newbyteorder("S"))
+    batch = to_parameter_batch({"v": vector, "k": count})
+
+    assert batch.schema.types == [pa.list_(pa.float32(), 2), pa.int32()]
+    assert batch.to_pylist() == [{"v": [1.5, None], "k": 7}]
+
+
 def test_named_parameters_and_batches():
     half = pa.array(np.array([1.0, 2.0], dtype=np.float16))
     batch = to_parameter_batch({"vector": half, "k": 3})

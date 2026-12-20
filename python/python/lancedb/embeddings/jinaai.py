@@ -7,7 +7,6 @@ import io
 import base64
 from functools import cached_property
 from urllib.parse import urlparse
-from urllib.request import url2pathname
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, List, Union, Optional, Any, Dict
 
@@ -17,7 +16,7 @@ import pyarrow as pa
 from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
 from .registry import register
-from .utils import api_key_not_found_help, TEXT, IMAGES
+from .utils import api_key_not_found_help, TEXT, IMAGES, _file_uri_to_path
 
 if TYPE_CHECKING:
     import PIL
@@ -107,7 +106,7 @@ class JinaEmbeddings(ImageEmbeddingFunction):
         elif isinstance(inputs, pa.ChunkedArray):
             inputs = inputs.combine_chunks().to_pylist()
         elif isinstance(inputs, np.ndarray):
-            inputs = [inputs.item()] if inputs.ndim == 0 else inputs.tolist()
+            inputs = [inputs.tolist()] if inputs.ndim == 0 else inputs.tolist()
         elif not isinstance(inputs, list):
             PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
             if isinstance(inputs, PIL_Image.Image):
@@ -139,7 +138,7 @@ class JinaEmbeddings(ImageEmbeddingFunction):
                 with PIL_Image.open(image) as pil_image:
                     return self._encode_pil_image(pil_image)
             if parsed.scheme == "file":
-                with PIL_Image.open(url2pathname(parsed.path)) as pil_image:
+                with PIL_Image.open(_file_uri_to_path(parsed)) as pil_image:
                     return self._encode_pil_image(pil_image)
             if parsed.scheme in ("http", "https"):
                 with (
@@ -285,6 +284,7 @@ class JinaEmbeddings(ImageEmbeddingFunction):
             raise RuntimeError("Jina API returned a malformed embeddings response")
 
         embeddings = {}
+        width = None
         for item in resp["data"]:
             if not isinstance(item, dict):
                 raise ValueError(
@@ -299,7 +299,24 @@ class JinaEmbeddings(ImageEmbeddingFunction):
                 raise ValueError(
                     f"Jina embedding item at index {index} is missing 'embedding'"
                 )
-            embeddings[index] = item["embedding"]
+            vector = item["embedding"]
+            if (
+                not isinstance(vector, list)
+                or not vector
+                or any(
+                    type(value) not in (int, float) or not -np.inf < value < np.inf
+                    for value in vector
+                )
+            ):
+                raise ValueError(f"Jina returned an invalid embedding at index {index}")
+            if width is None:
+                width = len(vector)
+            elif len(vector) != width:
+                raise ValueError(
+                    f"Jina returned inconsistent dimensions at index {index}: "
+                    f"expected {width}, got {len(vector)}"
+                )
+            embeddings[index] = vector
         if len(embeddings) != len(input):
             raise ValueError(
                 f"Jina returned {len(embeddings)} embeddings for {len(input)} inputs"

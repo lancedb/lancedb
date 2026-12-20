@@ -849,8 +849,9 @@ In TypeScript, `toArray()` and `toArrow()` accept a `blobMode` option:
 | `"descriptions"` | Default. Returns descriptors. |
 | `"bytes"` | Returns each top-level blob as bytes, or `null` for a null blob. Blobs nested in a struct or list keep their descriptors. |
 
-With `"bytes"`, the rows and the bytes come from the same table version. If the
-table changes while the query runs, the query runs again, up to three times:
+With `"bytes"`, Embedded queries pin one table snapshot for both rows and bytes.
+Changing the table handle's branch or version does not affect a query already
+in progress:
 
 <CodeGroup>
     <CodeBlock filename="TypeScript" language="TypeScript" icon="square-js">
@@ -858,10 +859,10 @@ table changes while the query runs, the query runs again, up to three times:
     </CodeBlock>
 </CodeGroup>
 
-{/* Draft for the Enterprise TypeScript bytes release. Replace the retry guidance above only after SDK and serving-node rollout.
+{/* Draft for the Enterprise TypeScript bytes release. Publish this Enterprise guidance only after SDK and serving-node rollout.
 
-Local queries retry up to three times if the table changes while they run.
-Remote queries instead bind payload fetches to the version and immutable
+Embedded queries pin one table snapshot for rows and bytes.
+Remote queries bind payload fetches to the version and immutable
 snapshot identity from the executed query response. They do not rerun the query
 against a newer version to recover missing payloads. Both `toArray()` and
 `toArrow()` discover Blob fields from that response, including fields added
@@ -1936,6 +1937,15 @@ API accepts versions and tags on the current branch only, and rejects tags that
 belong to another branch. TypeScript exposes endpoint and transaction
 `readVersion` values as `bigint`, and reader schemas are available before
 streaming. LanceDB Enterprise tables do not support row-level deltas.
+
+If a Python consumer only needs keys or a subset of the data, pass `columns`
+to `inserted_rows()`, `updated_rows()`, or `upserted_rows()`. For example,
+`delta.upserted_rows(columns=["id", "embedding"])` skips payload columns.
+Columns come from the end snapshot and appear in the requested order, followed
+by the row ID and version columns. Pass `columns=[]` for just the three system
+columns, or omit `columns` to read all user columns. In Rust, use
+`DeltaScanOptions::with_columns` with the corresponding `*_rows_with_options`
+methods. `deleted_row_ids()` is unchanged.
 
 A `Restore` can reintroduce rows with older row-version metadata that the delta
 readers do not report as changed. For that reason, the row-level readers reject

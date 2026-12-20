@@ -292,11 +292,10 @@ const LANCE_EXTENSION: &str = "lance";
 /// The table a listed child directory holds, or `None` if it is not a table at all.
 ///
 /// Only directories are considered, so a loose object named like a table is not one.
-fn table_name(location: &object_store::path::Path, dir_suffix: &str) -> Option<String> {
+fn table_name<'a>(location: &'a object_store::path::Path, dir_suffix: &str) -> Option<&'a str> {
     location
         .filename()?
         .strip_suffix(dir_suffix)
-        .map(String::from)
         .filter(|name| !name.is_empty())
 }
 const ENGINE: &str = "engine";
@@ -1089,8 +1088,28 @@ impl Database for ListingDatabase {
 
     #[allow(deprecated)]
     async fn table_names(&self, request: TableNamesRequest) -> Result<Vec<String>> {
+        self.table_names_with_prefix(request, None).await
+    }
+
+    async fn table_names_with_prefix(
+        &self,
+        request: TableNamesRequest,
+        prefix: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let prefix = prefix.filter(|p| !p.is_empty());
+        if request.limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        if let Some(prefix) = prefix
+            && crate::database::prefix_past_start_after(prefix, request.start_after.as_deref())
+        {
+            return Ok(Vec::new());
+        }
         if !request.namespace_path.is_empty() {
-            return self.namespace_database().table_names(request).await;
+            return self
+                .namespace_database()
+                .table_names_with_prefix(request, prefix)
+                .await;
         }
         // Only child directories can be tables, the same rule `list_tables` lists by: a
         // loose object named like a table is not one, and a name handed back for it is a
@@ -1104,15 +1123,16 @@ impl Database for ListingDatabase {
             .common_prefixes
             .iter()
             .filter_map(|location| table_name(location, &dir_suffix))
+            .filter(|name| prefix.is_none_or(|p| name.starts_with(p)))
+            .filter(|name| {
+                request
+                    .start_after
+                    .as_deref()
+                    .is_none_or(|start_after| *name > start_after)
+            })
+            .map(String::from)
             .collect::<Vec<String>>();
         f.sort();
-        if let Some(start_after) = request.start_after {
-            let index = f
-                .iter()
-                .position(|name| name.as_str() > start_after.as_str())
-                .unwrap_or(f.len());
-            f.drain(0..index);
-        }
         if let Some(limit) = request.limit {
             f.truncate(limit as usize);
         }
@@ -1172,7 +1192,7 @@ impl Database for ListingDatabase {
                     .result
                     .common_prefixes
                     .iter()
-                    .filter_map(|location| table_name(location, &dir_suffix)),
+                    .filter_map(|location| table_name(location, &dir_suffix).map(String::from)),
             );
             // Children that are not tables leave the page short of the limit, so keep
             // going until the page is full or the database runs out.
@@ -1589,6 +1609,9 @@ impl Database for ListingDatabase {
                 .drop_table(name, namespace_path)
                 .await;
         }
+        // The name becomes a path under the database root and is removed recursively,
+        // so a name that could escape its directory must be refused before the drop.
+        validate_table_name(name)?;
         self.drop_tables(vec![name.to_string()]).await
     }
 
@@ -2151,6 +2174,29 @@ mod tests {
                 "opening {name:?} did not report an invalid table name"
             );
         }
+    }
+
+    /// Dropping a table under an invalid name is refused too. The name is joined onto
+    /// the database root and removed recursively, so `bad/name` or an empty name would
+    /// otherwise reach a directory outside the table it names.
+    #[tokio::test]
+    async fn test_drop_table_rejects_invalid_names() {
+        let (tempdir, db) = setup_database().await;
+        let traversed = tempdir.path().join("bad").join("name.lance");
+        let root_lance = tempdir.path().join(".lance");
+        create_dir_all(&traversed).unwrap();
+        create_dir_all(&root_lance).unwrap();
+
+        for name in INVALID_TABLE_NAMES {
+            let result = db.drop_table(name, &[]).await;
+
+            assert!(
+                matches!(result, Err(Error::InvalidTableName { .. })),
+                "dropping {name:?} did not report an invalid table name"
+            );
+        }
+        assert!(traversed.exists(), "a drop escaped into a subdirectory");
+        assert!(root_lance.exists(), "a drop removed the root .lance dir");
     }
 
     /// A connection made to a dataset path cannot also be a database directory. The

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Optional
 
 import lancedb
+import numpy as np
 import pyarrow as pa
 import pytest
 from lancedb.embeddings import CohereEmbeddingFunction, get_registry
@@ -239,7 +240,8 @@ def test_foundry_cohere_retries_only_failed_batch(foundry_cohere, monkeypatch):
     options, requests, statuses = foundry_cohere
     backoffs = []
     monkeypatch.setattr(
-        "lancedb.embeddings.utils.time", SimpleNamespace(sleep=backoffs.append)
+        "lancedb.embeddings.utils._wait_for_retry",
+        lambda delay, stop: backoffs.append(delay),
     )
     func = CohereEmbeddingFunction.create(**options, max_retries=1)
     texts = [f"document {index}" for index in range(96)] + ["matching document"]
@@ -300,7 +302,10 @@ def test_foundry_cohere_concurrent_batches_preserve_input_order(
 
 def test_foundry_cohere_rejects_invalid_inputs_and_vectors(foundry_cohere, monkeypatch):
     options, requests, _ = foundry_cohere
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", pytest.fail)
+    monkeypatch.setattr(
+        "lancedb.embeddings.utils._wait_for_retry",
+        lambda *_: pytest.fail("unexpected retry"),
+    )
     func = CohereEmbeddingFunction.create(**options)
     with pytest.raises(ValueError, match="unexpected dimension"):
         func.compute_query_embeddings_with_retry("wrong dimension")
@@ -328,7 +333,8 @@ def test_foundry_cohere_does_not_retry_or_follow_endpoint_redirect(
     table.add([{"text": "seed", "vector": [0.0] * 256}])
     backoffs = []
     monkeypatch.setattr(
-        "lancedb.embeddings.utils.time", SimpleNamespace(sleep=backoffs.append)
+        "lancedb.embeddings.utils._wait_for_retry",
+        lambda delay, stop: backoffs.append(delay),
     )
     statuses["redirected text"] = 307
 
@@ -494,3 +500,80 @@ def test_cohere_v1_rejects_wrong_total_from_sdk_batching(monkeypatch):
 
     with pytest.raises(ValueError, match="v1 returned an unexpected number"):
         func.compute_source_embeddings([str(i) for i in range(97)])
+
+
+@pytest.mark.parametrize(
+    "vector",
+    [
+        None,
+        [],
+        "bad",
+        [None, 1],
+        [True, 1],
+        [float("nan"), 1],
+        [float("inf"), 1],
+        [-float("inf"), 1],
+        [1, "bad"],
+    ],
+)
+@pytest.mark.parametrize("api", ["v1", "v2"])
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_query_embeddings"]
+)
+def test_cohere_rejects_invalid_vector_values(monkeypatch, vector, api, method):
+    if api == "v1":
+        _mock_v1_client(monkeypatch, lambda texts: SimpleNamespace(embeddings=[vector]))
+        func = CohereEmbeddingFunction.create()
+    else:
+        func = CohereEmbeddingFunction.model_construct(
+            base_url="https://example.com", output_dimension=2, api_key="key"
+        )
+        func.__dict__["_v2_client"] = SimpleNamespace(
+            embed=lambda **kwargs: SimpleNamespace(
+                embeddings=SimpleNamespace(float=[vector])
+            )
+        )
+    with pytest.raises(ValueError, match=f"{api} returned an invalid vector"):
+        getattr(func, method)("hello")
+
+
+@pytest.mark.parametrize("texts", [["hello"], np.array("hello"), "hello"])
+@pytest.mark.parametrize("input_type", [None, "search_query"])
+def test_cohere_v1_direct_generation_uses_source_input_type(
+    monkeypatch, texts, input_type
+):
+    calls = []
+
+    def embed(*, texts, model, input_type):
+        calls.append((texts, input_type))
+        return SimpleNamespace(embeddings=[[1.0, 2.0] for _ in texts])
+
+    monkeypatch.setattr(CohereEmbeddingFunction, "_init_client", lambda self: None)
+    monkeypatch.setattr(CohereEmbeddingFunction, "client", SimpleNamespace(embed=embed))
+    func = get_registry().get("cohere").create(source_input_type="classification")
+    kwargs = {} if input_type is None else {"input_type": input_type}
+    assert func.generate_embeddings(texts, **kwargs) == [[1.0, 2.0]]
+    assert calls == [(["hello"], input_type or "classification")]
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_cohere_v1_consistent_width(monkeypatch, batch_size):
+    def respond(texts):
+        return SimpleNamespace(embeddings=[[1.0] * len(t) for t in texts])
+
+    _mock_v1_client(monkeypatch, respond)
+    func = CohereEmbeddingFunction.create(batch_size=batch_size)
+    with pytest.raises(ValueError, match="dimension"):
+        func.compute_source_embeddings(["ab", None, "c"])
+    assert func.compute_source_embeddings(["ab", None, "cd"]) == [
+        [1.0, 1.0],
+        None,
+        [1.0, 1.0],
+    ]
+
+
+def test_cohere_rejects_boolean_dimension():
+    settings = dict(name="deployment", base_url="https://example.com", api_key="key")
+    with pytest.raises(ValueError, match="output_dimension"):
+        CohereEmbeddingFunction(**settings, output_dimension=True)
+    assert CohereEmbeddingFunction(**settings, output_dimension=1).ndims() == 1

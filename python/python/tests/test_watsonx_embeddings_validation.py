@@ -122,7 +122,7 @@ def test_missing_credentials_are_not_retried(env, error, match):
             "lancedb.embeddings.watsonx.attempt_import_or_raise",
             side_effect=fake_import,
         ),
-        patch("time.sleep") as sleep,
+        patch("lancedb.embeddings.utils._wait_for_retry") as sleep,
         pytest.raises(error, match=match),
     ):
         func.compute_source_embeddings_with_retry(["hello"])
@@ -194,3 +194,50 @@ def test_whitespace_only_credentials_or_scope_raises(env, init_kwargs, match):
     if match == "WATSONX_API_KEY":
         mock_ibm.Credentials.assert_not_called()
     mock_foundation.Embeddings.assert_not_called()
+
+
+@pytest.mark.parametrize("texts", [np.array("hello"), "hello"])
+def test_watsonx_direct_generation_accepts_single_text(texts):
+    func, _, _, mock_client = _make_embeddings(
+        env={"WATSONX_API_KEY": "key", "WATSONX_PROJECT_ID": "proj"}
+    )
+    mock_client.embed_documents.side_effect = lambda texts: [[0.5, 1.0] for _ in texts]
+    assert func.generate_embeddings(texts) == [[0.5, 1.0]]
+    mock_client.embed_documents.assert_called_once_with(texts=["hello"])
+
+
+def test_watsonx_model_switch():
+    _, foundation, _, fake_import = _mock_watsonx_sdk()
+    first = "ibm/slate-30m-english-rtrvr-v2"
+    second = "intfloat/multilingual-e5-large"
+    provider = WatsonxEmbeddings(name=first, api_key="test", project_id="project")
+    with patch(
+        "lancedb.embeddings.watsonx.attempt_import_or_raise", side_effect=fake_import
+    ):
+        assert provider.ndims() == 384
+        original = provider._watsonx_client
+        copied = provider.model_copy(update={"name": second})
+        assert copied.ndims() == 1024
+        _ = copied._watsonx_client
+        assert provider._watsonx_client is original
+        assert [c.kwargs["model_id"] for c in foundation.Embeddings.call_args_list] == [
+            first,
+            second,
+        ]
+
+
+def test_watsonx_copy_preserves_model_id_in_metadata():
+    original = WatsonxEmbeddings.create(name="ibm/slate-30m-english-rtrvr-v2")
+    copied = original.model_copy(update={"name": "intfloat/multilingual-e5-large"})
+    assert copied.safe_model_dump() == {"name": copied.name}
+    assert original.safe_model_dump() == {"name": original.name}
+
+
+@pytest.mark.parametrize("method", ["generate_embeddings", "compute_source_embeddings"])
+def test_watsonx_ragged_batch(method):
+    func, _, _, client = _make_embeddings(
+        env={"WATSONX_API_KEY": "key", "WATSONX_PROJECT_ID": "proj"}
+    )
+    client.embed_documents.return_value = [[1.0, 2.0], [3.0]]
+    with pytest.raises(ValueError, match="watsonx.*index 1.*expected 2"):
+        getattr(func, method)(["first", "second"])

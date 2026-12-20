@@ -27,6 +27,7 @@ from typing import Iterable, Union
 import pyarrow as pa
 
 from lancedb._lancedb import PyExpr, expr_col, expr_lit, expr_func
+from lancedb.dependencies import _check_for_pandas, pandas as pd
 
 __all__ = ["Expr", "col", "lit", "func"]
 
@@ -342,6 +343,14 @@ def lit(
         value, (bool, int, float, str, bytes, date, datetime, Decimal)
     ):
         raise TypeError(f"Unsupported literal type: {type(value).__name__}")
+
+    # The datetime path rounds down to microseconds. Use the Timestamp's
+    # own unit so dates outside the nanosecond range still fit.
+    if _check_for_pandas(value) and isinstance(value, pd.Timestamp):
+        unit = getattr(value, "unit", "ns")  # pandas < 2 always used nanoseconds
+        dtype = pa.timestamp(unit, tz="UTC" if value.tzinfo else None)
+        ticks = int(value.asm8.view("i8"))
+        return Expr(expr_lit(ticks).cast(dtype), literal_value=value)
 
     return Expr(expr_lit(value), literal_value=value)
 

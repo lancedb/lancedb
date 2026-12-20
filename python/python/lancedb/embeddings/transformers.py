@@ -105,7 +105,17 @@ class TransformersEmbeddingFunction(EmbeddingFunction):
             ).to(self.device)
             with torch.no_grad():
                 emb = self._model(**encoding).last_hidden_state.mean(dim=1).squeeze(0)
-            embedding.append(emb.tolist())
+            expected = (self.ndims(),)
+            if tuple(emb.shape) != expected:
+                raise ValueError(
+                    f"Pooled embedding shape {tuple(emb.shape)}, expected {expected}"
+                )
+            vector = emb.tolist()
+            if not np.isfinite(vector).all():
+                raise ValueError(
+                    "Transformer returned non-finite pooled embedding values"
+                )
+            embedding.append(vector)
 
         return embedding
 

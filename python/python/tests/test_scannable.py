@@ -257,6 +257,22 @@ def test_sample_head_returns_none_for_empty_dataset(tmp_path):
     assert _sample_head(dataset.head) is None
 
 
+def test_columnar_dict_non_native_byte_order():
+    ids = np.array([1, 2], dtype=np.dtype("int32").newbyteorder())
+    vectors = np.ma.array(
+        [[1.5, 2.5], [3.5, 4.5]],
+        dtype=np.dtype("float32").newbyteorder(),
+        mask=[[False, True], [False, False]],
+    )
+
+    table = to_arrow({"id": ids, "vector": vectors})
+
+    assert table["id"].type == pa.int32()
+    assert table["id"].to_pylist() == [1, 2]
+    assert table["vector"].type == pa.list_(pa.float32(), 2)
+    assert table["vector"].to_pylist() == [[1.5, None], [3.5, 4.5]]
+
+
 def test_to_arrow_and_to_scannable_columnar_dict():
     from types import MappingProxyType
     from lancedb.common import data_to_reader

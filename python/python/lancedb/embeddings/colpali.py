@@ -7,8 +7,10 @@ from logging import warning
 from typing import List, Union, Optional, Any, Callable, Tuple
 from urllib.error import HTTPError
 from urllib.parse import urlparse
+from urllib.request import url2pathname
 import numpy as np
 import io
+import os
 import warnings
 from pydantic import Field
 
@@ -51,7 +53,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
     pooling_func : typing.Callable, optional
         A function to use for pooling when `pooling_strategy` is "lambda".
     pool_factor : int
-        Factor to reduce sequence length if token pooling is enabled (default 2).
+        Positive reduction factor for hierarchical token pooling (default 2).
     quantization_config : Optional[BitsAndBytesConfig]
         Quantization configuration for the model. (default None, bitsandbytes needed)
     batch_size : int
@@ -67,7 +69,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
     use_token_pooling: bool = True
     pooling_strategy: Optional[str] = "hierarchical"
     pooling_func: Optional[Any] = None
-    pool_factor: int = 2
+    pool_factor: int = Field(default=2, gt=0)
     quantization_config: Optional[Any] = None
     batch_size: int = Field(default=2, gt=0)
     offload_folder: Optional[str] = None
@@ -89,9 +91,13 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             )
             self.pooling_strategy = None
 
-        if self.pooling_strategy == "lambda" and self.pooling_func is None:
+        if self.pooling_strategy not in (None, "hierarchical", "lambda"):
             raise ValueError(
-                "pooling_func must be provided when pooling_strategy is 'lambda'"
+                "pooling_strategy must be 'hierarchical', 'lambda' or None"
+            )
+        if self.pooling_strategy == "lambda" and not callable(self.pooling_func):
+            raise ValueError(
+                "pooling_func must be callable when pooling_strategy is 'lambda'"
             )
 
         device = self.device
@@ -108,9 +114,13 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             dtype = "float32"  # Avoid NaNs on MPS
 
         load_model = self._load_model
+        # Mutable pooling callables and BitsAndBytesConfig cannot always
+        # serve as lru_cache keys.
+        try:
+            hash(self.pooling_func)
+        except TypeError:
+            load_model = self._load_model.__wrapped__
         if self.quantization_config is not None:
-            # BitsAndBytesConfig is mutable and unhashable. Load it without
-            # using it as an lru_cache key; keep caching unquantized models.
             load_model = self._load_model.__wrapped__
 
         (
@@ -245,6 +255,11 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         if `pool` is set and pooling is enabled.
         """
         torch = attempt_import_or_raise("torch", "torch")
+        if len(embeddings) != len(attention_mask):
+            raise ValueError(
+                f"ColPali returned {len(embeddings)} embeddings for "
+                f"{len(attention_mask)} attention masks"
+            )
         mask = attention_mask.bool()
         embeddings = [item[item_mask] for item, item_mask in zip(embeddings, mask)]
         if pool and self.pooling_strategy and self._token_pooler is not None:
@@ -264,6 +279,13 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             result.append(item.numpy().astype(dtype).tolist())
         return result
 
+    def _check_batch_size(self, embeddings, expected):
+        if len(embeddings) != expected:
+            raise ValueError(
+                f"{type(self).__name__} returned {len(embeddings)} embeddings "
+                f"for {expected} inputs"
+            )
+
     def generate_text_embeddings(self, text: TEXT) -> List[List[List[float]]]:
         """
         Generate embeddings for text input.
@@ -280,17 +302,22 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             with torch.no_grad():
                 query_embeddings = self._model(**batch_queries)
             query_embeddings = torch.nan_to_num(query_embeddings)
-            all_embeddings.extend(
-                self._process_embeddings(
-                    query_embeddings, batch_queries["attention_mask"]
-                )
+            vectors = self._process_embeddings(
+                query_embeddings, batch_queries["attention_mask"]
             )
+            self._check_batch_size(vectors, len(batch_text))
+            all_embeddings.extend(vectors)
         return all_embeddings
 
     def sanitize_input(self, images: IMAGES):
         if isinstance(images, bytes):
             return [images]
-        return super().sanitize_input(images)
+        images = super().sanitize_input(images)
+        if not isinstance(images, (list, tuple, np.ndarray)):
+            PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
+            if isinstance(images, PIL_Image.Image):
+                return [images]
+        return images
 
     def _prepare_images(self, images: IMAGES) -> List:
         """
@@ -302,7 +329,8 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         try:
             for image in images:
                 if isinstance(image, str):
-                    if urlparse(image).scheme in ("http", "https"):
+                    parsed = urlparse(image)
+                    if parsed.scheme in ("http", "https"):
                         image_bytes = self._fetch_image_url(image)
                         with (
                             io.BytesIO(image_bytes) as stream,
@@ -310,7 +338,17 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
                         ):
                             pil_images.append(im.copy())
                     else:
-                        with PIL_Image.open(image) as im:
+                        path = image
+                        if parsed.scheme == "file":
+                            uri_path = parsed.path
+                            if parsed.netloc and parsed.netloc.lower() != "localhost":
+                                if os.name != "nt":
+                                    raise ValueError(
+                                        "file URI authority must be localhost on POSIX"
+                                    )
+                                uri_path = f"//{parsed.netloc}{uri_path}"
+                            path = url2pathname(uri_path)
+                        with PIL_Image.open(path) as im:
                             pil_images.append(im.copy())
                 elif isinstance(image, bytes):
                     with io.BytesIO(image) as stream, PIL_Image.open(stream) as im:
@@ -336,17 +374,18 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
 
         for i in range(0, len(pil_images), self.batch_size):
             batch_images = pil_images[i : i + self.batch_size]
+            expected = len(batch_images)
             batch_images = self._processor.process_images(batch_images).to(
                 self._model.device
             )
             with torch.no_grad():
                 image_embeddings = self._model(**batch_images)
             image_embeddings = torch.nan_to_num(image_embeddings)
-            all_embeddings.extend(
-                self._process_embeddings(
-                    image_embeddings, batch_images["attention_mask"], pool=True
-                )
+            vectors = self._process_embeddings(
+                image_embeddings, batch_images["attention_mask"], pool=True
             )
+            self._check_batch_size(vectors, expected)
+            all_embeddings.extend(vectors)
         return all_embeddings
 
     def compute_query_embeddings(
@@ -359,21 +398,28 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             raise ValueError(
                 "Query must be a string, image to image search is not supported"
             )
-        return self.generate_text_embeddings([query])
+        embeddings = self.generate_text_embeddings([query])
+        self._check_batch_size(embeddings, 1)
+        return embeddings
 
     def compute_source_embeddings(
         self, images: IMAGES, *args, **kwargs
     ) -> List[Optional[List[List[float]]]]:
         """
-        Compute embeddings for a batch of source images. Null rows get a null
+        Compute embeddings for a single source image or a batch. Null rows get a null
         embedding.
 
         Parameters
         ----------
-        images : Union[str, bytes, List, pa.Array, pa.ChunkedArray, np.ndarray]
-            Batch of images (paths, URLs, bytes, or PIL Images).
+        images : str, bytes, PIL.Image.Image, list, Arrow array, or NumPy array
+            A single image or a batch of images (paths, URLs, bytes, or PIL images).
+            Apache Arrow arrays and chunked arrays are supported.
         """
         images = self.sanitize_input(images)
         valid = [image for image in images if image is not None]
-        rows = iter(self.generate_image_embeddings(valid))
+        if not valid:
+            return [None] * len(images)
+        embeddings = self.generate_image_embeddings(valid)
+        self._check_batch_size(embeddings, len(valid))
+        rows = iter(embeddings)
         return [None if image is None else next(rows) for image in images]

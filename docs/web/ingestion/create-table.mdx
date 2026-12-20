@@ -166,9 +166,13 @@ policies run. A NaN or null element then fails the write under every policy, and
 its existing rows. To use `"drop"`, `"fill"` or `"null"` here, pass the column as an Arrow
 `list<fixed_size_list<float32>>` array.
 
-Rust and TypeScript have no `on_bad_vectors` option. Their `add` rejects a vector or multivector
-column with NaN or null elements, so clean or repair the data before you write it. In Rust you can
-store such vectors anyway with `AddDataBuilder::on_nan_vectors(NaNVectorBehavior::Keep)`.
+In Rust, `AddDataBuilder::on_bad_vector_values` configures `Error` (default), `Drop`, `Null`, or
+`Fill` for both vector and multivector columns, and `on_bad_vector_dimensions` handles dimension
+mismatches for fixed-size vector columns. Whole-null and empty multivector rows are kept; a
+non-null multivector row is bad if any inner vector is null or contains a NaN or null element, and
+`Fill` replaces null inner vectors with the fill value. TypeScript has no `on_bad_vectors` option;
+its `add` rejects a vector or multivector column with NaN or null elements, so clean or repair the
+data before you write it.
 
 Python's `on_bad_vectors` policies allow positive and negative infinity. Cosine search can omit rows
 whose vectors contain infinity, and vector search rejects query vectors with infinite components.

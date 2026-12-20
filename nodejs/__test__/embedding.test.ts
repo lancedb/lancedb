@@ -8,7 +8,7 @@ import {
 } from "apache-arrow";
 import * as tmp from "tmp";
 
-import { blob, connect, embedding } from "../lancedb";
+import { Index, blob, connect, embedding } from "../lancedb";
 import {
   Binary,
   Bool,
@@ -171,6 +171,127 @@ describe("embedding functions", () => {
     // otherwise it'll be a TypedArray or Vector
     const vector0 = JSON.parse(JSON.stringify(arr[0].vector));
     expect(vector0).toEqual([1, 2, 3]);
+  });
+
+  describe.each([
+    { type: new Float16(), values: [1.5, -2.5, 7] },
+    { type: new Int32(), values: [null, 0, 7] },
+  ])("embeddings from $type sources", ({ type, values }) => {
+    it.each(["create", "append", "overwrite", "merge insert"] as const)(
+      "uses the same source values with or without supplied vectors on %s",
+      async (operation) => {
+        const calls: { values: (number | null)[]; isArray: boolean }[] = [];
+        @register("numeric-source")
+        class NumericEmbedding extends EmbeddingFunction<number | null> {
+          ndims() {
+            return 1;
+          }
+          embeddingDataType() {
+            return new Float32();
+          }
+          async computeSourceEmbeddings(values: (number | null)[]) {
+            calls.push({
+              values: Array.from(values),
+              isArray: Array.isArray(values),
+            });
+            return Array.from(values, (value) => [value ?? -99]);
+          }
+        }
+
+        const model = new NumericEmbedding();
+        const schema = LanceSchema({
+          id: new Int32(),
+          value: model.sourceField(type),
+          vector: model.vectorField(),
+        });
+        const data = values.map((value, id) => ({ id, value }));
+        const db = await connect(tmpDir.name);
+
+        const runWrite = async (name: string, records: Data) => {
+          if (operation === "create") {
+            return db.createTable(name, records, { schema });
+          }
+          const table = await db.createEmptyTable(name, schema);
+          if (operation === "append") {
+            await table.add(records);
+          } else if (operation === "overwrite") {
+            await table.add([{ id: 99, value: 1, vector: [999] }]);
+            await table.add(records, { mode: "overwrite" });
+          } else {
+            await table.add([{ id: 0, value: 1, vector: [999] }]);
+            await table
+              .mergeInsert("id")
+              .whenMatchedUpdateAll()
+              .whenNotMatchedInsertAll()
+              .execute(records);
+          }
+          return table;
+        };
+
+        // Supplying the last vector shouldn't change the embeddings of the first two rows.
+        const mixed = await runWrite("mixed", [
+          ...data.slice(0, -1),
+          { ...data[2], vector: [7] },
+        ]);
+        const generated = await runWrite("generated", data);
+        const expected = values.map((value) => [value ?? -99]);
+        const readVectors = async (table: LanceTable) => {
+          const rows = await table.query().toArray();
+          return rows
+            .sort((a, b) => a.id - b.id)
+            .map((row) => Array.from(row.vector as Iterable<number>));
+        };
+        expect(await readVectors(mixed)).toEqual(expected);
+        if (type instanceof Float16) {
+          const winner = await generated
+            .vectorSearch([-2.5])
+            .limit(1)
+            .toArray();
+          expect(winner.map((row) => row.id)).toEqual([1]);
+        }
+        expect(await readVectors(generated)).toEqual(expected);
+        expect(calls).toEqual([
+          { values: values.slice(0, -1), isArray: true },
+          { values, isArray: true },
+        ]);
+      },
+    );
+  });
+
+  it("passes logical source values from sliced Arrow batches to an explicit embedding", async () => {
+    class NumericEmbedding extends EmbeddingFunction<number | null> {
+      ndims() {
+        return 1;
+      }
+      embeddingDataType() {
+        return new Float32();
+      }
+      async computeSourceEmbeddings(values: (number | null)[]) {
+        return values.map((value) => [value ?? -99]);
+      }
+    }
+    const first = pinnedVectorFromArray([42, null, -2.5], new Float16()).slice(
+      1,
+    );
+    const second = pinnedVectorFromArray([8, 7, null, 9], new Float16()).slice(
+      1,
+      3,
+    );
+    const data = new Table({ value: first.concat(second) });
+    expect(data.batches).toHaveLength(2);
+
+    const db = await connect(tmpDir.name);
+    const table = await db.createTable("arrow_input", data, {
+      embeddingFunction: {
+        function: new NumericEmbedding(),
+        sourceColumn: "value",
+      },
+    });
+    const rows = await table.query().toArray();
+    expect(rows.map((row) => row.value)).toEqual([null, -2.5, 7, null]);
+    expect(
+      rows.map((row) => Array.from(row.vector as Iterable<number>)),
+    ).toEqual([[-99], [-2.5], [7], [-99]]);
   });
 
   it("rejects embeddings whose length differs from the column", async () => {
@@ -609,6 +730,547 @@ describe("embedding functions", () => {
       expect(override.map((row) => row.id)).toEqual([2]);
     },
   );
+
+  describe("multi-embedding column selection", () => {
+    it("selects the matching embedding model for same-dimension vector and hybrid searches", async () => {
+      const queryCalls: string[] = [];
+
+      @register("multi_same_dim_a")
+      class ModelA extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+        embeddingDataType() {
+          return new Float32();
+        }
+        async computeSourceEmbeddings(values: string[]) {
+          return values.map((v) => (v === "a1" ? [1, 0] : [0, 1]));
+        }
+        async computeQueryEmbeddings(text: string) {
+          queryCalls.push(`A:${text}`);
+          return [1, 0];
+        }
+      }
+
+      @register("multi_same_dim_b")
+      class ModelB extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+        embeddingDataType() {
+          return new Float32();
+        }
+        async computeSourceEmbeddings(values: string[]) {
+          return values.map((v) => (v === "b1" ? [1, 0] : [0, 1]));
+        }
+        async computeQueryEmbeddings(text: string) {
+          queryCalls.push(`B:${text}`);
+          return [0, 1];
+        }
+      }
+
+      const modelA = new ModelA();
+      const modelB = new ModelB();
+      const schema = LanceSchema({
+        id: new Int32(),
+        textA: modelA.sourceField(new Utf8()),
+        vecA: modelA.vectorField(),
+        textB: modelB.sourceField(new Utf8()),
+        vecB: modelB.vectorField(),
+      });
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable(
+        "multi_same_dim",
+        [
+          { id: 1, textA: "a1", textB: "b1" },
+          { id: 2, textA: "a2", textB: "b2" },
+        ],
+        { schema },
+      );
+      await table.createIndex("textB", { config: Index.fts() });
+
+      const vecRes = await (table.search("hello", "vector") as VectorQuery)
+        .column("vecB")
+        .select(["id"])
+        .limit(1)
+        .toArray();
+      expect(vecRes.map((row) => row.id)).toEqual([2]);
+
+      const hybridRes = await (
+        table.search("hello", "hybrid", "textB") as VectorQuery
+      )
+        .column("vecB")
+        .select(["id"])
+        .limit(1)
+        .toArray();
+      expect(hybridRes.map((row) => row.id)).toEqual([2]);
+
+      // Neither query should have invoked ModelA.
+      expect(queryCalls).toEqual(["B:hello", "B:hello"]);
+    });
+
+    it("selects the matching embedding model when vector columns have different dimensions", async () => {
+      @register("multi_diff_dim_a")
+      class TwoDimModel extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+        embeddingDataType() {
+          return new Float32();
+        }
+        async computeSourceEmbeddings(values: string[]) {
+          return values.map((v) => (v === "a1" ? [1, 0] : [0, 1]));
+        }
+        async computeQueryEmbeddings() {
+          return [1, 0];
+        }
+      }
+
+      @register("multi_diff_dim_b")
+      class ThreeDimModel extends EmbeddingFunction<string> {
+        ndims() {
+          return 3;
+        }
+        embeddingDataType() {
+          return new Float32();
+        }
+        async computeSourceEmbeddings(values: string[]) {
+          return values.map((v) => (v === "b1" ? [1, 0, 0] : [0, 1, 0]));
+        }
+        async computeQueryEmbeddings() {
+          return [0, 1, 0];
+        }
+      }
+
+      const modelA = new TwoDimModel();
+      const modelB = new ThreeDimModel();
+      const schema = LanceSchema({
+        id: new Int32(),
+        textA: modelA.sourceField(new Utf8()),
+        vecA: modelA.vectorField(),
+        textB: modelB.sourceField(new Utf8()),
+        vecB: modelB.vectorField(),
+      });
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable(
+        "multi_diff_dim",
+        [
+          { id: 1, textA: "a1", textB: "b1" },
+          { id: 2, textA: "a2", textB: "b2" },
+        ],
+        { schema },
+      );
+
+      const resA = await (table.search("q", "vector") as VectorQuery)
+        .column("vecA")
+        .select(["id"])
+        .limit(1)
+        .toArray();
+      expect(resA.map((row) => row.id)).toEqual([1]);
+
+      const resB = await (table.search("q", "vector") as VectorQuery)
+        .column("vecB")
+        .select(["id"])
+        .limit(1)
+        .toArray();
+      expect(resB.map((row) => row.id)).toEqual([2]);
+    });
+
+    it("invalidates cached query embedding when reusing a VectorQuery after switching column()", async () => {
+      const calls: string[] = [];
+
+      @register("multi_cache_iso_a")
+      class ModelA extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+        embeddingDataType() {
+          return new Float32();
+        }
+        async computeSourceEmbeddings(values: string[]) {
+          return values.map((v) => (v === "a1" ? [1, 0] : [0, 1]));
+        }
+        async computeQueryEmbeddings() {
+          calls.push("A");
+          return [1, 0];
+        }
+      }
+
+      @register("multi_cache_iso_b")
+      class ModelB extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+        embeddingDataType() {
+          return new Float32();
+        }
+        async computeSourceEmbeddings(values: string[]) {
+          return values.map((v) => (v === "b1" ? [1, 0] : [0, 1]));
+        }
+        async computeQueryEmbeddings() {
+          calls.push("B");
+          return [0, 1];
+        }
+      }
+
+      const modelA = new ModelA();
+      const modelB = new ModelB();
+      const schema = LanceSchema({
+        id: new Int32(),
+        textA: modelA.sourceField(new Utf8()),
+        vecA: modelA.vectorField(),
+        textB: modelB.sourceField(new Utf8()),
+        vecB: modelB.vectorField(),
+      });
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable(
+        "multi_cache_iso",
+        [
+          { id: 1, textA: "a1", textB: "b1" },
+          { id: 2, textA: "a2", textB: "b2" },
+        ],
+        { schema },
+      );
+
+      const builder = table.search("hello", "vector") as VectorQuery;
+      const first = await builder
+        .column("vecA")
+        .select(["id"])
+        .limit(1)
+        .toArray();
+      expect(first.map((row) => row.id)).toEqual([1]);
+
+      const second = await builder
+        .column("vecB")
+        .select(["id"])
+        .limit(1)
+        .toArray();
+      expect(second.map((row) => row.id)).toEqual([2]);
+      expect(calls).toEqual(["A", "B"]);
+
+      // Forward target column through addQueryVector(promise) as well.
+      const chained = (table.search("hello", "vector") as VectorQuery)
+        .addQueryVector(Promise.resolve([0, 1]))
+        .column("vecB")
+        .select(["id"])
+        .limit(1);
+      const chainedRows = await chained.toArray();
+      const query0 = chainedRows.filter((row) => row.query_index === 0);
+      expect(query0.map((row) => row.id)).toEqual([2]);
+      expect(calls).toEqual(["A", "B", "B"]);
+    });
+
+    it("matches backtick-quoted and literal column names and falls back on unembedded columns", async () => {
+      const calls: string[] = [];
+
+      @register("multi_quote_a")
+      class ModelA extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+        embeddingDataType() {
+          return new Float32();
+        }
+        async computeSourceEmbeddings(values: string[]) {
+          return values.map((v) =>
+            v === "a1" ? [1, 0] : v === "a2" ? [0, 1] : [0, 0],
+          );
+        }
+        async computeQueryEmbeddings() {
+          calls.push("A");
+          return [1, 0];
+        }
+      }
+
+      @register("multi_quote_b")
+      class ModelB extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+        embeddingDataType() {
+          return new Float32();
+        }
+        async computeSourceEmbeddings(values: string[]) {
+          return values.map((v) =>
+            v === "b1" ? [1, 0] : v === "b2" ? [0, 1] : [0, 0],
+          );
+        }
+        async computeQueryEmbeddings() {
+          calls.push("B");
+          return [0, 1];
+        }
+      }
+
+      const modelA = new ModelA();
+      const modelB = new ModelB();
+      const schema = LanceSchema({
+        id: new Int32(),
+        textA: modelA.sourceField(new Utf8()),
+        vecA: modelA.vectorField(),
+        textB: modelB.sourceField(new Utf8()),
+        "vec`b": modelB.vectorField(),
+        other: new FixedSizeList(2, new Field("item", new Float32(), true)),
+      });
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable(
+        "multi_quote",
+        [
+          { id: 1, textA: "a1", textB: "b1", other: [1, 0] },
+          { id: 2, textA: "a2", textB: "b2", other: [0, 1] },
+        ],
+        { schema },
+      );
+
+      // Backtick-quoted field path with doubled internal backtick matches literal "vec`b".
+      const quotedRes = await (table.search("q", "vector") as VectorQuery)
+        .column("`vec``b`")
+        .select(["id"])
+        .limit(1)
+        .toArray();
+      expect(quotedRes.map((row) => row.id)).toEqual([2]);
+
+      // Unembedded column falls back to the first embedding entry (vecA -> ModelA: [1, 0]).
+      const fallbackRes = await (table.search("q", "vector") as VectorQuery)
+        .column("other")
+        .select(["id"])
+        .limit(1)
+        .toArray();
+      expect(fallbackRes.map((row) => row.id)).toEqual([1]);
+
+      // Backtick-quoted identifiers decode as field paths before matching metadata.
+      const escapedSchema = LanceSchema({
+        id: new Int32(),
+        textLit: modelA.sourceField(new Utf8()),
+        alternate: modelA.vectorField(),
+        textQuoted: modelB.sourceField(new Utf8()),
+        "`alternate`": modelB.vectorField(),
+      });
+      const escapedTable = await db.createTable(
+        "multi_quote_literal",
+        [
+          { id: 1, textLit: "a1", textQuoted: "b3" },
+          { id: 2, textLit: "a3", textQuoted: "b2" },
+          { id: 3, textLit: "a2", textQuoted: "b1" },
+        ],
+        { schema: escapedSchema },
+      );
+
+      // Single backticks resolve to column "alternate" (ModelA: [1, 0]).
+      calls.length = 0;
+      const singleQuotedRes = await (
+        escapedTable.search("q", "vector") as VectorQuery
+      )
+        .column("`alternate`")
+        .select(["id"])
+        .limit(1)
+        .toArray();
+      expect(calls).toEqual(["A"]);
+      expect(singleQuotedRes.map((row) => row.id)).toEqual([1]);
+
+      // Triple backticks decode to literal column "`alternate`" (ModelB: [0, 1]).
+      calls.length = 0;
+      const tripleQuotedRes = await (
+        escapedTable.search("q", "vector") as VectorQuery
+      )
+        .column("```alternate```")
+        .select(["id"])
+        .limit(1)
+        .toArray();
+      expect(calls).toEqual(["B"]);
+      expect(tripleQuotedRes.map((row) => row.id)).toEqual([2]);
+
+      // Backtick-quoted spaced column matches literal "vec b"; unquoted "vec.b"
+      // addresses nested struct field vec.b and falls back to entries[0] (ModelA).
+      const dottedSchema = LanceSchema({
+        id: new Int32(),
+        textA: modelA.sourceField(new Utf8()),
+        vecA: modelA.vectorField(),
+        textB: modelB.sourceField(new Utf8()),
+        "vec b": modelB.vectorField(),
+        vec: new Struct([
+          new Field(
+            "b",
+            new FixedSizeList(2, new Field("item", new Float32(), true)),
+            true,
+          ),
+        ]),
+      });
+      const dottedTable = await db.createTable(
+        "multi_quote_dotted",
+        [
+          { id: 1, textA: "a1", textB: "b3", vec: { b: [1, 0] } },
+          { id: 2, textA: "a3", textB: "b2", vec: { b: [0, 0] } },
+          { id: 3, textA: "a2", textB: "b1", vec: { b: [0, 1] } },
+        ],
+        { schema: dottedSchema },
+      );
+
+      calls.length = 0;
+      const quotedSpacedRes = await (
+        dottedTable.search("q", "vector") as VectorQuery
+      )
+        .column("`vec b`")
+        .select(["id"])
+        .limit(1)
+        .toArray();
+      expect(calls).toEqual(["B"]);
+      expect(quotedSpacedRes.map((row) => row.id)).toEqual([2]);
+
+      calls.length = 0;
+      const unquotedDottedRes = await (
+        dottedTable.search("q", "vector") as VectorQuery
+      )
+        .column("vec.b")
+        .select(["id"])
+        .limit(1)
+        .toArray();
+      expect(calls).toEqual(["A"]);
+      expect(unquotedDottedRes.map((row) => row.id)).toEqual([1]);
+    });
+
+    it("does not initialize unrelated or failing embedding columns and reuses cached instances", async () => {
+      let initA = 0;
+      let initB = 0;
+      let failA = false;
+
+      @register("multi_isolate_a", { safeToRestore: true })
+      class FailingModelA extends EmbeddingFunction<string> {
+        async init() {
+          initA += 1;
+          if (failA) {
+            throw new Error("ModelA should not be initialized");
+          }
+        }
+        ndims() {
+          return 2;
+        }
+        embeddingDataType() {
+          return new Float32();
+        }
+        async computeSourceEmbeddings(values: string[]) {
+          return values.map(() => [1, 0]);
+        }
+        async computeQueryEmbeddings() {
+          return [1, 0];
+        }
+      }
+
+      @register("multi_isolate_b", { safeToRestore: true })
+      class HealthyModelB extends EmbeddingFunction<string> {
+        async init() {
+          initB += 1;
+        }
+        ndims() {
+          return 2;
+        }
+        embeddingDataType() {
+          return new Float32();
+        }
+        async computeSourceEmbeddings(values: string[]) {
+          return values.map((v) => (v === "b1" ? [1, 0] : [0, 1]));
+        }
+        async computeQueryEmbeddings() {
+          return [0, 1];
+        }
+      }
+
+      const modelA = new FailingModelA();
+      const modelB = new HealthyModelB();
+      const schema = LanceSchema({
+        id: new Int32(),
+        textA: modelA.sourceField(new Utf8()),
+        vecA: modelA.vectorField(),
+        textB: modelB.sourceField(new Utf8()),
+        vecB: modelB.vectorField(),
+      });
+      const db = await connect(tmpDir.name);
+      await db.createTable(
+        "multi_isolate",
+        [
+          { id: 1, textA: "a1", textB: "b1" },
+          { id: 2, textA: "a2", textB: "b2" },
+        ],
+        { schema },
+      );
+
+      failA = true;
+      initA = 0;
+      initB = 0;
+
+      // Reopen table so TableEmbeddingFunctionCache starts cold and must restore from metadata.
+      const reopened = await db.openTable("multi_isolate");
+      const first = await (reopened.search("q", "vector") as VectorQuery)
+        .column("vecB")
+        .select(["id"])
+        .limit(1)
+        .toArray();
+      const second = await (reopened.search("q", "vector") as VectorQuery)
+        .column("vecB")
+        .select(["id"])
+        .limit(1)
+        .toArray();
+
+      expect(first.map((row) => row.id)).toEqual([2]);
+      expect(second.map((row) => row.id)).toEqual([2]);
+      expect(initA).toBe(0);
+      expect(initB).toBe(1);
+
+      // Switching between columns and interleaving table.add() must not evict or re-init cached entries.
+      failA = false;
+      const switchToA = await (reopened.search("q", "vector") as VectorQuery)
+        .column("vecA")
+        .select(["id"])
+        .limit(1)
+        .toArray();
+      expect(switchToA.length).toBe(1);
+      expect(initA).toBe(1);
+      expect(initB).toBe(1);
+
+      const switchToB = await (reopened.search("q", "vector") as VectorQuery)
+        .column("vecB")
+        .select(["id"])
+        .limit(1)
+        .toArray();
+      expect(switchToB.map((row) => row.id)).toEqual([2]);
+      expect(initA).toBe(1);
+      expect(initB).toBe(1);
+
+      await reopened.add([{ id: 3, textA: "a3", textB: "b3" }]);
+
+      const afterAddB = await (reopened.search("q", "vector") as VectorQuery)
+        .column("vecB")
+        .select(["id"])
+        .limit(2)
+        .toArray();
+      expect(afterAddB.map((row) => row.id).sort()).toEqual([2, 3]);
+      expect(initA).toBe(1);
+      expect(initB).toBe(1);
+
+      const afterAddA = await (reopened.search("q", "vector") as VectorQuery)
+        .column("vecA")
+        .select(["id"])
+        .limit(1)
+        .toArray();
+      expect(afterAddA.length).toBe(1);
+      expect(initA).toBe(1);
+      expect(initB).toBe(1);
+
+      // Also succeed when the unrelated column's model is no longer registered.
+      getRegistry().reset();
+      getRegistry().register("multi_isolate_b", { safeToRestore: true })(
+        HealthyModelB,
+      );
+      const reopenedUnregistered = await db.openTable("multi_isolate");
+      const res = await (
+        reopenedUnregistered.search("q", "vector") as VectorQuery
+      )
+        .column("vecB")
+        .select(["id"])
+        .limit(1)
+        .toArray();
+      expect(res.map((row) => row.id)).toEqual([2]);
+    });
+  });
 
   it("should be able to append and upsert using embedding function", async () => {
     @register()

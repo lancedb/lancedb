@@ -2135,7 +2135,7 @@ def test_embedding_retry_preserves_provider_error(max_retries, kind):
     func = cls.create(max_retries=max_retries)
     compute = getattr(func, f"compute_{kind}_embeddings_with_retry")
     inputs = "hello" if kind == "query" else ["hello"]
-    with patch("time.sleep") as sleep:
+    with patch("lancedb.embeddings.utils._wait_for_retry") as sleep:
         with pytest.raises(TimeoutError) as exc:
             compute(inputs)
     assert exc.value is original
@@ -2159,7 +2159,7 @@ def test_permanent_embedding_error_is_not_retried(tmp_path, status):
     db = lancedb.connect(tmp_path)
     table = db.create_table("t", schema=Schema)
 
-    with patch("time.sleep") as mock_sleep:
+    with patch("lancedb.embeddings.utils._wait_for_retry") as mock_sleep:
         with pytest.raises(Exception, match="The model `typo-embed` does not exist"):
             table.add([{"text": "hello"}])
         assert len(calls) == 1
@@ -2184,7 +2184,7 @@ def test_transient_embedding_error_is_retried_in_table_add(tmp_path):
     db = lancedb.connect(tmp_path)
     table = db.create_table("t", schema=Schema)
 
-    with patch("time.sleep") as mock_sleep:
+    with patch("lancedb.embeddings.utils._wait_for_retry") as mock_sleep:
         with pytest.raises(Exception, match="provider unavailable"):
             table.add([{"text": "hello"}])
 
@@ -2391,6 +2391,31 @@ def test_ollama_embeddings_pickle():
     assert restored.name == "nomic-embed-text"
     assert restored.host == "http://localhost:11434"
     assert "_ollama_client" not in restored.__dict__
+
+
+def test_open_clip_transfers_text_tokens_once(monkeypatch):
+    from lancedb.embeddings import open_clip
+
+    monkeypatch.setattr(
+        open_clip,
+        "attempt_import_or_raise",
+        lambda _: SimpleNamespace(no_grad=nullcontext),
+    )
+    provider = open_clip.OpenClipEmbeddings.model_construct(
+        device="cuda", normalize=False
+    )
+    tokens = MagicMock()
+    provider._tokenizer = MagicMock(return_value=tokens)
+    provider._model = MagicMock()
+    provider._model.encode_text.return_value.cpu.return_value.numpy.return_value = (
+        np.array([[1.0, 2.0]])
+    )
+
+    np.testing.assert_array_equal(
+        provider.compute_query_embeddings("hello"), [[1.0, 2.0]]
+    )
+    tokens.to.assert_called_once_with("cuda")
+    provider._model.encode_text.assert_called_once_with(tokens.to.return_value)
 
 
 def test_open_clip_opens_percent_encoded_file_uri(tmp_path):
@@ -2746,6 +2771,24 @@ def test_imagebind_file_extension_case(fake_imagebind, value, modality):
     assert list(model.call_args.args[0]) == [modality]
 
 
+@pytest.mark.parametrize(
+    "queries, expected",
+    [
+        ("cat.jpg", [[7.0, 1.0]]),
+        (["cat", "kitten"], [[3.0, 0.0], [6.0, 0.0]]),
+        (
+            ["cat.jpg", "purr.WAV", "cat", "kitten.png"],
+            [[7.0, 1.0], [8.0, 2.0], [3.0, 0.0], [10.0, 1.0]],
+        ),
+        ([], []),
+    ],
+)
+def test_imagebind_query_embeddings(fake_imagebind, queries, expected):
+    embeddings = fake_imagebind.compute_query_embeddings(queries)
+
+    assert [embedding.tolist() for embedding in embeddings] == expected
+
+
 def test_colpali_source_embeddings_skip_null_rows(monkeypatch):
     from lancedb.embeddings import colpali
 
@@ -3066,3 +3109,128 @@ def test_embeddings_in_half_float_column(tmp_db, dtype, multivector):
     value_type = vectors.type.value_type
     assert (value_type.value_type if multivector else value_type) == pa.float16()
     assert vectors.to_pylist() == [expected, None]
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "compute_source_embeddings",
+        "compute_source_embeddings_with_retry",
+        "compute_query_embeddings",
+        "compute_query_embeddings_with_retry",
+    ],
+)
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("cat", [3.0, 0.0]),
+        ("cat.png", [7.0, 1.0]),
+        ("purr.wav", [8.0, 2.0]),
+        (None, None),
+    ],
+)
+def test_imagebind_numpy_scalar_input(fake_imagebind, method, value, expected):
+    result = getattr(fake_imagebind, method)(np.array(value, dtype=object))
+    assert len(result) == 1
+    if expected is None:
+        assert result == [None]
+    else:
+        assert result[0].tolist() == expected
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "compute_source_embeddings",
+        "compute_source_embeddings_with_retry",
+        "compute_query_embeddings",
+        "compute_query_embeddings_with_retry",
+    ],
+)
+@pytest.mark.parametrize(
+    "encoder",
+    [
+        "generate_text_embeddings",
+        "generate_image_embeddings",
+        "generate_audio_embeddings",
+    ],
+)
+def test_imagebind_rejects_misaligned_model_output(
+    fake_imagebind, monkeypatch, method, encoder
+):
+    sources = {
+        "generate_text_embeddings": ["cat", "dog"],
+        "generate_image_embeddings": ["cat.png", "dog.png"],
+        "generate_audio_embeddings": ["cat.wav", "dog.wav"],
+    }
+    for returned in (np.ones((1, 4)), np.ones(4), np.ones((2, 3)), np.ones((4, 1))):
+        monkeypatch.setattr(
+            type(fake_imagebind), encoder, lambda self, inputs: returned
+        )
+        with pytest.raises(ValueError, match="ImageBind returned embedding shape"):
+            getattr(fake_imagebind, method)(sources[encoder])
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_query_embeddings"]
+)
+def test_imagebind_nonfinite_vector(fake_imagebind, monkeypatch, value, method):
+    monkeypatch.setattr(
+        type(fake_imagebind),
+        "generate_audio_embeddings",
+        lambda self, inputs: np.array([[1.0, 2.0], [value, 3.0]]),
+    )
+    with pytest.raises(ValueError, match="ImageBind.*non-finite.*audio"):
+        getattr(fake_imagebind, method)(["a.wav", None, "text", "b.wav"])
+
+
+@pytest.mark.parametrize("modality", ["text", "image"])
+@pytest.mark.parametrize("normalize", [False, True])
+def test_openclip_nonfinite_features(monkeypatch, modality, normalize):
+    from lancedb.embeddings import open_clip
+
+    class Features(np.ndarray):
+        def norm(self, *, dim, keepdim):
+            return np.linalg.norm(self, axis=dim, keepdims=keepdim)
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return np.asarray(self)
+
+    monkeypatch.setattr(
+        open_clip,
+        "attempt_import_or_raise",
+        lambda _: SimpleNamespace(no_grad=nullcontext),
+    )
+    provider = open_clip.OpenClipEmbeddings.model_construct(normalize=normalize)
+    provider._tokenizer = MagicMock()
+    provider._model = MagicMock()
+    features = np.array([[0.0, 0.0 if normalize else np.inf]]).view(Features)
+    provider._model.encode_text.return_value = features
+    provider._model.encode_image.return_value = features
+    with (
+        np.errstate(invalid="ignore"),
+        pytest.raises(ValueError, match="OpenCLIP.*non-finite"),
+    ):
+        if modality == "text":
+            provider.generate_text_embeddings("hello")
+        else:
+            provider._encode_and_normalize_image(MagicMock())
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_query_embeddings", "compute_source_embeddings"]
+)
+def test_imagebind_path_objects(fake_imagebind, method):
+    from pathlib import Path
+
+    embed = getattr(fake_imagebind, method)
+    np.testing.assert_array_equal(embed(Path("cat.PNG"))[0], [7, 1])
+    result = embed([Path("a.wav"), None, "bird", Path("b.jpg")])
+    assert result[1] is None
+    np.testing.assert_array_equal(
+        [result[0], result[2], result[3]], [[5, 2], [4, 0], [5, 1]]
+    )
