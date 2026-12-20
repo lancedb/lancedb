@@ -226,6 +226,58 @@ def test_watsonx_model_switch():
         ]
 
 
+@pytest.mark.parametrize(
+    ("update", "check_target", "expected_key", "expected_value"),
+    [
+        ({"api_key": "new-key"}, "credentials", "api_key", "new-key"),
+        (
+            {"url": "https://eu-de.ml.cloud.ibm.com"},
+            "credentials",
+            "url",
+            "https://eu-de.ml.cloud.ibm.com",
+        ),
+        ({"project_id": "new-project"}, "embeddings", "project_id", "new-project"),
+        (
+            {"project_id": None, "space_id": "new-space"},
+            "embeddings",
+            "space_id",
+            "new-space",
+        ),
+        (
+            {"params": {"truncate_input_tokens": 256}},
+            "embeddings",
+            "params",
+            {"truncate_input_tokens": 256},
+        ),
+    ],
+)
+def test_watsonx_model_copy_refreshes_client_for_settings_changes(
+    update, check_target, expected_key, expected_value
+):
+    ibm, foundation, _, fake_import = _mock_watsonx_sdk()
+    provider = WatsonxEmbeddings(
+        name="ibm/slate-30m-english-rtrvr-v2",
+        api_key="old-key",
+        url="https://us-south.ml.cloud.ibm.com",
+        project_id="old-project",
+        params={"truncate_input_tokens": 128},
+    )
+    with patch(
+        "lancedb.embeddings.watsonx.attempt_import_or_raise", side_effect=fake_import
+    ):
+        original = provider._watsonx_client
+        copied = provider.model_copy(update=update)
+        _ = copied._watsonx_client
+        assert provider._watsonx_client is original
+        call_list = (
+            ibm.Credentials.call_args_list
+            if check_target == "credentials"
+            else foundation.Embeddings.call_args_list
+        )
+        assert len(call_list) == 2
+        assert call_list[-1].kwargs[expected_key] == expected_value
+
+
 def test_watsonx_copy_preserves_model_id_in_metadata():
     original = WatsonxEmbeddings.create(name="ibm/slate-30m-english-rtrvr-v2")
     copied = original.model_copy(update={"name": "intfloat/multilingual-e5-large"})
