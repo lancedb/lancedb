@@ -26,6 +26,7 @@ import {
   MaterializedViewSelect,
   normalizeSelect,
   validateNonNegativeInteger,
+  validateU32Integer,
 } from "./materialized_view";
 import { Connection as LanceDbConnection } from "./native";
 import type {
@@ -156,7 +157,7 @@ export interface OpenTableOptions {
    */
   storageOptions?: Record<string, string>;
   /**
-   * Set the size of the index cache, specified as a number of entries
+   * Set the size of the index cache to an integer from 0 to 4294967295 entries.
    *
    * @deprecated Use session-level cache configuration instead.
    * Create a Session with custom cache sizes and pass it to the connect() function.
@@ -861,6 +862,8 @@ export class LocalConnection extends Connection {
     if (options?.version !== undefined && options.version !== null) {
       validateNonNegativeInteger(options.version, "version");
     }
+    const indexCacheSize = options?.indexCacheSize ?? undefined;
+    validateU32Integer(indexCacheSize, "indexCacheSize");
     // "main" is the default branch, so treat it as no branch. Pass branch and
     // version into the native OpenTableBuilder so the selected snapshot is
     // resolved on initial load without opening latest main first.
@@ -872,7 +875,7 @@ export class LocalConnection extends Connection {
       name,
       namespacePath ?? [],
       cleanseStorageOptions(options?.storageOptions),
-      options?.indexCacheSize,
+      indexCacheSize,
       cleanseBaseStoreParams(options?.baseStoreParams),
       options?.allowExternalBlobOutsideBases,
       branch,
