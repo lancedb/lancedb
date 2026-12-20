@@ -28,7 +28,12 @@ import pyarrow.fs as pa_fs
 import pydantic
 
 from ._lancedb import validate_table_name as native_validate_table_name
-from .dependencies import _check_for_pandas, pandas as pd
+from .dependencies import (
+    _check_for_pandas,
+    _check_for_polars,
+    pandas as pd,
+    polars as pl,
+)
 
 
 def safe_import_adlfs():
@@ -330,6 +335,30 @@ def _is_nested_vector_element(value: Any) -> bool:
     return isinstance(value, Sequence) or (
         _check_for_pandas(value) and getattr(value, "ndim", None) == 1
     )
+
+
+def _series_to_query_vector(query: Any) -> Any:
+    """Convert a pandas or polars Series of numbers or vectors to a NumPy array.
+
+    Indexing a polars List or Array column returns a Series. Anything else,
+    including a Series of strings, is returned unchanged.
+    """
+    if not (
+        (_check_for_pandas(query) and isinstance(query, pd.Series))
+        or (_check_for_polars(query) and isinstance(query, pl.Series))
+    ):
+        return query
+    # Copy, so that later changes to the Series do not reach the query.
+    values = np.array(query.to_numpy())
+    if (
+        len(values) == 0
+        or values.dtype.kind in "biuf"
+        or (
+            values.dtype == object and any(_is_nested_vector_element(v) for v in values)
+        )
+    ):
+        return values
+    return query
 
 
 def _is_variable_vector_list(dtype: pa.DataType) -> bool:
