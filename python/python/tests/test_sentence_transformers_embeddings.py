@@ -580,3 +580,27 @@ def test_sentence_transformers_rejects_invalid_model_output(
     func = SentenceTransformerEmbeddings(max_retries=0)
     with pytest.raises(ValueError, match="SentenceTransformer.*returned"):
         getattr(func, method)(["text"])
+
+
+@pytest.mark.parametrize("provider", ["sentence-transformers", "gte-text"])
+def test_copy_refreshes_text_dimensions(monkeypatch, provider):
+    from unittest.mock import Mock
+
+    cls = get_registry().get(provider)
+    calls = []
+
+    def load(self):
+        calls.append(self.name)
+        model = Mock(spec=["encode"])
+        model.encode.return_value = np.zeros((1, 2 if self.name == "first" else 4))
+        return model
+
+    monkeypatch.setattr(cls, "embedding_model", property(load))
+    original = cls.create(name="first")
+    assert original.ndims() == 2
+    copied = original.model_copy(update={"name": "second"})
+    assert copied.ndims() == 4
+    assert copied.safe_model_dump()["name"] == "second"
+    assert original.ndims() == 2
+    assert original.model_copy(update={"batch_size": 2}).ndims() == 2
+    assert calls == ["first", "second"]

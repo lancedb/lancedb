@@ -90,6 +90,12 @@ class GteEmbeddings(TextEmbeddingFunction):
         """
         return self.get_embedding_model()
 
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if update and not update.keys().isdisjoint(("name", "device", "mlx")):
+            copied._ndims = None
+        return copied
+
     def ndims(self):
         if self.mlx is True:
             self._ndims = self.embedding_model.dims
