@@ -1085,6 +1085,7 @@ def _map_input_type(
     values: list,
     *,
     use_target_for_nulls: bool = False,
+    allow_replacement: bool = False,
     partial_merge: bool = False,
 ) -> pa.DataType:
     """The type of `values` with the map and struct layout of `target_type`.
@@ -1107,14 +1108,21 @@ def _map_input_type(
             for value in present
             for pair in (value.items() if isinstance(value, dict) else value)
         ]
-        if use_target_for_nulls and not pairs:
-            return target_type
+        if not pairs:
+            if use_target_for_nulls or not allow_replacement:
+                return target_type
+            return pa.map_(
+                target_type.key_type,
+                pa.field(target_type.item_field.name, pa.null(), nullable=True),
+                keys_sorted=target_type.keys_sorted,
+            )
         pa.array([key for key, _ in pairs]).cast(target_type.key_type)
         item_values = [item for _, item in pairs]
         item_type = _map_input_type(
             target_type.item_type,
             item_values,
             use_target_for_nulls=use_target_for_nulls,
+            allow_replacement=allow_replacement,
         )
         item_field = (
             target_type.item_field
@@ -1153,6 +1161,7 @@ def _map_input_type(
                         types.get(name, pa.null()),
                         [value.get(name) for value in present],
                         use_target_for_nulls=use_target_for_nulls,
+                        allow_replacement=allow_replacement,
                         partial_merge=partial_merge,
                     ),
                 )
@@ -1164,6 +1173,7 @@ def _map_input_type(
             target_type.value_type,
             [item for value in present for item in value],
             use_target_for_nulls=use_target_for_nulls,
+            allow_replacement=allow_replacement,
         )
     )
 
@@ -1196,6 +1206,7 @@ def _set_map_columns(
                 target_type,
                 map_values,
                 use_target_for_nulls=use_target_for_nulls,
+                allow_replacement=allow_replacement,
                 partial_merge=partial_merge,
             )
             column = pa.array(map_values, type=input_type)
