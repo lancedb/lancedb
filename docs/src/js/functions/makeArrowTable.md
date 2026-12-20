@@ -69,7 +69,8 @@ instead of storing it as `false` (`"true"` included).
 
 Rows returned by a query can be passed back as they are.  The Arrow vectors
 and rows that `toArray()` returns for list, struct and map values are read as
-arrays, records and `Map`s.
+arrays, records and `Map`s.  A map with a duplicate key is rejected, because a
+`Map` cannot hold it.
 
 If the input is empty then a schema must be provided to create an empty table.
 
