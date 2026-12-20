@@ -192,6 +192,30 @@ def test_gte_encodes_single_text_as_one_input(monkeypatch, mlx, as_input):
     assert encode.call_args.args[0] == ["hello"]
 
 
+@pytest.mark.parametrize("mlx", [False, True])
+@pytest.mark.parametrize(
+    "result",
+    [
+        np.zeros((1, 3)),
+        np.zeros(2),
+        np.zeros((2, 0)),
+        np.array([[1.0], [np.nan]]),
+        np.array([["a"], ["b"]]),
+    ],
+)
+def test_gte_invalid_backend_output(monkeypatch, mlx, result):
+    from unittest.mock import Mock
+    from lancedb.embeddings.gte import GteEmbeddings
+
+    embedder = GteEmbeddings.model_construct(mlx=mlx)
+    model = Mock()
+    backend = model.run if mlx else model.encode
+    backend.return_value = result
+    monkeypatch.setattr(GteEmbeddings, "embedding_model", property(lambda self: model))
+    with pytest.raises(ValueError, match="GTE"):
+        embedder.generate_embeddings(["first", "second"])
+
+
 def test_each_model_is_loaded_once_across_columns(monkeypatch):
     loaded = []
 
