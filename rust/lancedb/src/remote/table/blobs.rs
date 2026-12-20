@@ -1664,6 +1664,11 @@ impl<S: HttpSend> RemoteTable<S> {
             if identity.is_none() {
                 *identity = resolved.identity.clone();
             }
+            if !read_snapshot.freshness_state.pinned {
+                read_snapshot
+                    .freshness
+                    .observe_version(&self.freshness, resolved.version);
+            }
             let array = self
                 .fetch_blobs_locations_batch(
                     column,
@@ -2065,6 +2070,11 @@ impl<S: HttpSend> RemoteTable<S> {
             }
             if identity.is_none() {
                 *identity = resolved.identity.clone();
+            }
+            if !snapshot.freshness_state.pinned {
+                snapshot
+                    .freshness
+                    .observe_version(&self.freshness, resolved.version);
             }
             for (row_id, item) in chunk.iter().zip(resolved.items.iter()) {
                 let location = match item {
@@ -2811,6 +2821,12 @@ impl<S: HttpSend> RemoteTable<S> {
             }
             if snapshot.identity.is_none() {
                 snapshot.identity = resolved.identity.clone();
+            }
+            if !snapshot.read.freshness_state.pinned {
+                snapshot
+                    .read
+                    .freshness
+                    .observe_version(&self.freshness, resolved.version);
             }
             for (row_id, item) in chunk.iter().zip(resolved.items.iter()) {
                 let item = item.as_ref().ok_or_else(|| Error::InvalidInput {
@@ -3756,6 +3772,9 @@ async fn probe_blob_file<T: BlobRangeRequester + 'static>(
         }),
     }
 }
+
+#[cfg(test)]
+mod freshness_tests;
 
 #[cfg(test)]
 mod tests {
