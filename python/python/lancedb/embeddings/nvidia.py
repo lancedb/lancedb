@@ -106,6 +106,13 @@ class NvidiaEmbeddings(TextEmbeddingFunction):
     def endpoints(self) -> List[str]:
         return [] if self.base_url.rstrip("/") == NVIDIA_BASE_URL else [self.base_url]
 
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if update:
+            # The cached client was built with the original connection settings.
+            copied.__dict__.pop("_client", None)
+        return copied
+
     def ndims(self) -> int:
         return self.dim if self.dim is not None else MODEL_DIMENSIONS[self.name][0]
 
