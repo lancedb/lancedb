@@ -3795,6 +3795,22 @@ impl TableDelta {
         })
     }
 
+    #[pyo3(signature=(columns=None))]
+    pub fn deleted_rows<'py>(
+        self_: PyRef<'py, Self>,
+        columns: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self_.inner.clone();
+        future_into_py(self_.py(), async move {
+            let options = delta_scan_options(columns);
+            let stream = inner
+                .deleted_rows_with_options(&options)
+                .await
+                .infer_error()?;
+            Ok(crate::arrow::RecordBatchStream::new(stream.into()))
+        })
+    }
+
     pub fn deleted_row_ids(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner.clone();
         future_into_py(self_.py(), async move {

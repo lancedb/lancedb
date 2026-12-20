@@ -1961,7 +1961,18 @@ Columns come from the end snapshot and appear in the requested order, followed
 by the row ID and version columns. Pass `columns=[]` for just the three system
 columns, or omit `columns` to read all user columns. In Rust, use
 `DeltaScanOptions::with_columns` with the corresponding `*_rows_with_options`
-methods. `deleted_row_ids()` is unchanged.
+methods.
+
+To remove records from a downstream index keyed by your own application ID,
+use `delta.deleted_rows(columns=["id"])` in Python or
+`delta.deletedRows({ columns: ["id"] })` in TypeScript. In Rust, use
+`deleted_rows_with_options(&DeltaScanOptions::default().with_columns(["id"]))`.
+These readers return checkpoint values for rows present at the begin snapshot
+but absent at the end. A row whose key changed from A to B and was then
+deleted returns A. Rows inserted and deleted within the range are not returned.
+The result appends `_rowid` to the selected columns. Omit the projection to
+read all user columns, or keep using `deleted_row_ids()` (`deletedRowIds()`
+in TypeScript) to read only row IDs without fetching row data.
 
 A `Restore` can reintroduce rows with older row-version metadata that the delta
 readers do not report as changed. For that reason, the row-level readers reject
