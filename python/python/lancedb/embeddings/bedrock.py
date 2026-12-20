@@ -90,6 +90,21 @@ class _BedrockEmbeddingFunction(EmbeddingFunction):
 
     model_config = ConfigDict(ignored_types=(cached_property,))
 
+    def model_copy(self, *, update=None, deep=False):
+        source = self
+        if deep or (
+            update
+            and not update.keys().isdisjoint(
+                {"region", "profile_name", "assumed_role", "role_session_name"}
+            )
+        ):
+            # Remove the live client before Pydantic tries to copy its locks.
+            source = self.__copy__()
+            source.__dict__.pop("client", None)
+        return super(_BedrockEmbeddingFunction, source).model_copy(
+            update=update, deep=deep
+        )
+
     def _invoke_model(
         self, body: str, *, max_retries: int = 0, stop: threading.Event | None = None
     ) -> object:
