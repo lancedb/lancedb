@@ -324,3 +324,34 @@ def test_ollama_host_change(monkeypatch):
     assert provider.ndims() == 3
     assert provider.generate_embeddings(["text"]) == [[1.0] * 3]
     assert hosts == ["http://first", "http://second"]
+
+
+@pytest.mark.parametrize("copy_provider", [False, True], ids=["assignment", "copy"])
+def test_ollama_client_options_change(ollama_embeddings, copy_provider):
+    import httpx
+
+    provider, requests = ollama_embeddings
+    assert provider.ndims() == 2
+
+    def respond(request):
+        return httpx.Response(200, json={"embeddings": [[1.0, 2.0, 3.0]]})
+
+    kwargs = {"transport": httpx.MockTransport(respond), "trust_env": False}
+    old_client = provider._ollama_client
+    if copy_provider:
+        updated = provider.model_copy(update={"ollama_client_kwargs": kwargs})
+    else:
+        provider.ollama_client_kwargs = kwargs
+        updated = provider
+    try:
+        assert updated.ndims() == 3
+        assert updated.generate_embeddings(["hello"]) == [[1.0, 2.0, 3.0]]
+        assert len(requests) == 1
+        if copy_provider:
+            assert provider.ndims() == 2
+            assert provider.generate_embeddings(["hello"]) == [[0.0, 5.0]]
+    finally:
+        if copy_provider:
+            updated._ollama_client._client.close()
+        else:
+            old_client._client.close()

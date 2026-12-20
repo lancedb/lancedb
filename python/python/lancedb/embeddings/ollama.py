@@ -48,7 +48,11 @@ class OllamaEmbeddings(TextEmbeddingFunction):
 
     def ndims(self) -> int:
         cached = self.__dict__.get("_dimension_cache")
-        if cached is not None and cached[0] == (self.name, self.host, self.options):
+        if cached is not None and cached[0] == (
+            self.name,
+            self._client_config(),
+            self.options,
+        ):
             return cached[1]
         return len(self.generate_embeddings(["foo"])[0])
 
@@ -87,7 +91,7 @@ class OllamaEmbeddings(TextEmbeddingFunction):
         ]
         embeddings: list[Union[np.array, None]] = [None] * len(texts)
         if valid_indices:
-            config = (self.name, self.host, copy.deepcopy(self.options))
+            config = (self.name, self._client_config(), copy.deepcopy(self.options))
             computed = self._compute_embedding([texts[idx] for idx in valid_indices])
             if len(computed) != len(valid_indices):
                 raise ValueError(
@@ -132,12 +136,16 @@ class OllamaEmbeddings(TextEmbeddingFunction):
     def __setstate__(self, state: dict[str, Any]) -> None:
         super().__setstate__(state)
 
+    def _client_config(self) -> tuple[str, dict]:
+        return self.host, dict(self.ollama_client_kwargs or {})
+
     @property
     def _ollama_client(self) -> "ollama.Client":
+        config = self._client_config()
         cached = self.__dict__.get("_ollama_client")
-        if cached is None or cached[0] != self.host:
+        if cached is None or cached[0] != config:
             ollama = attempt_import_or_raise("ollama")
-            client = ollama.Client(host=self.host, **(self.ollama_client_kwargs or {}))
-            cached = (self.host, client)
+            host, kwargs = config
+            cached = (config, ollama.Client(host=host, **kwargs))
             self.__dict__["_ollama_client"] = cached
         return cached[1]
