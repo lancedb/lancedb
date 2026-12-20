@@ -240,9 +240,8 @@ impl LanceNamespaceDatabase {
             params.auto_cleanup = None;
         } else {
             if let Some(interval) = auto_cleanup_interval {
-                let mut auto_cleanup = params.auto_cleanup.unwrap_or_default();
+                let auto_cleanup = params.auto_cleanup.get_or_insert_with(Default::default);
                 auto_cleanup.interval = interval as usize;
-                params.auto_cleanup = Some(auto_cleanup);
             }
             if let Some(older_than_secs) = auto_cleanup_older_than_secs {
                 let older_than = i64::try_from(older_than_secs)
@@ -254,9 +253,8 @@ impl LanceNamespaceDatabase {
                             older_than_secs
                         ),
                     })?;
-                let mut auto_cleanup = params.auto_cleanup.unwrap_or_default();
+                let auto_cleanup = params.auto_cleanup.get_or_insert_with(Default::default);
                 auto_cleanup.older_than = older_than;
-                params.auto_cleanup = Some(auto_cleanup);
             }
         }
 
