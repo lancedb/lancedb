@@ -5,30 +5,42 @@ import {
   Data,
   SchemaLike,
   TableLike,
+  ensureNestedFieldsExist,
   fromTableToStreamBuffer,
   isArrowTable,
   makeArrowTable,
+  resolveBlobInputs,
 } from "./arrow";
 import {
   Table as ArrowTable,
   fromTableToBuffer,
   makeEmptyTable,
 } from "./arrow";
+import type { LanceReadParams, LanceWriteParams } from "./connection_params";
 import { EmbeddingFunctionConfig, getRegistry } from "./embedding/registry";
+import { bindErrorTranslator } from "./errors";
+import { Job } from "./job";
+import { Listing, ListingOptions, validateListingOptions } from "./listing";
+import {
+  MaterializedView,
+  MaterializedViewSelect,
+  normalizeSelect,
+  validateNonNegativeInteger,
+} from "./materialized_view";
 import { Connection as LanceDbConnection } from "./native";
 import type {
   CreateNamespaceResponse,
   DescribeNamespaceResponse,
   DropNamespaceResponse,
-  ListNamespacesResponse,
+  JobInfo,
 } from "./native";
+import { ViewDescription, viewDescriptionFromNative } from "./view";
 export type {
   CreateNamespaceResponse,
   DescribeNamespaceResponse,
   DropNamespaceResponse,
-  ListNamespacesResponse,
 };
-import { sanitizeTable } from "./sanitize";
+import { sanitizeSchema, sanitizeTable } from "./sanitize";
 import { LocalTable, Table } from "./table";
 
 export interface CreateTableOptions {
@@ -40,8 +52,11 @@ export interface CreateTableOptions {
    * happen.  Any provided data will be ignored.
    *
    * If this is set to "overwrite" then any existing table will be replaced.
+   *
+   * If this is set to "exist_ok" then an existing table is opened and any
+   * provided data is ignored.
    */
-  mode: "create" | "overwrite";
+  mode: "create" | "overwrite" | "exist_ok";
   /**
    * If this is true and the table already exists and the mode is "create"
    * then no error will be raised.
@@ -79,11 +94,58 @@ export interface CreateTableOptions {
    */
   enableV2ManifestPaths?: boolean;
 
+  /**
+   * The schema of the new table.
+   *
+   * If the data is an Arrow table, its columns keep the types they have there,
+   * also if this schema declares others.  Build the Arrow columns with the types
+   * you want to store.  Arrays of records are converted to this schema: a
+   * field that no record sets is null, and a struct that a record leaves out
+   * gets null children.  Pass `null` for an optional struct whose children
+   * are not nullable.
+   */
   schema?: SchemaLike;
   embeddingFunction?: EmbeddingFunctionConfig;
+
+  /** Lance write parameters for the initial table creation write (Embedded only). */
+  writeParams?: LanceWriteParams;
+
+  /**
+   * Allow writing external blob URIs whose path falls outside the connection's
+   * registered `base_paths`. Defaults to `false`.
+   *
+   * Note: This stores a URI reference rather than copying blob bytes; the
+   * referenced object must remain accessible at that URI when reading later.
+   *
+   * @example
+   * ```ts
+   * const db = await lancedb.connect("/path/to/db");
+   * await db.createTable("docs", data, {
+   *   allowExternalBlobOutsideBases: true,
+   * });
+   * const tbl = await db.openTable("docs", undefined, {
+   *   allowExternalBlobOutsideBases: true,
+   * });
+   * ```
+   */
+  allowExternalBlobOutsideBases?: boolean;
 }
 
 export interface OpenTableOptions {
+  /**
+   * Open the table scoped to this branch instead of the default branch.
+   *
+   * Reads and writes on the returned table operate in the branch's context.
+   */
+  branch?: string;
+  /**
+   * Open the table pinned to this version, producing a read-only view.
+   *
+   * Composes with {@link OpenTableOptions.branch}: when both are set, opens
+   * that branch at the version; otherwise opens `main` at the version. Call
+   * `checkoutLatest` to return to a writable state.
+   */
+  version?: number;
   /**
    * Configuration for object storage.
    *
@@ -105,11 +167,36 @@ export interface OpenTableOptions {
    *
    * This cache applies to the entire opened table, across all indices.
    * Setting this value higher will increase performance on larger datasets
-   * at the expense of more RAM
+   * at the expense of more RAM. Setting this creates an independent
+   * table-scoped cache instead of sharing the connection's `Session`
+   * caches; omit it to retain aggregate cache budgeting across tables.
    */
   indexCacheSize?: number;
+  /**
+   * Explicit external storage prefix grants and independent storage options
+   * for shallow clones or multi-base tables.
+   *
+   * Unlike {@link OpenTableOptions.storageOptions}, each entry applies only
+   * to its matching base prefix and never inherits primary table credentials.
+   * Not supported for LanceDB Enterprise connections.
+   */
+  baseStoreParams?: Record<string, Record<string, string>>;
+  /**
+   * Allow reading unregistered external blob references (`base_id = 0`) and
+   * ungranted storage bases from trusted legacy tables.
+   *
+   * Prefer {@link OpenTableOptions.baseStoreParams} for tables with registered
+   * storage bases. Not supported for LanceDB Enterprise connections.
+   */
+  allowExternalBlobOutsideBases?: boolean;
+  /** Lance read parameters for opening the table (Embedded only). */
+  readParams?: LanceReadParams;
 }
 
+/**
+ * @deprecated Use {@link ListingOptions} with {@link Connection.listTables}
+ * instead.
+ */
 export interface TableNamesOptions {
   /**
    * If present, only return names that come lexicographically after the
@@ -119,14 +206,7 @@ export interface TableNamesOptions {
    * the last table name from the previous page.
    */
   startAfter?: string;
-  /** An optional limit to the number of results to return. */
-  limit?: number;
-}
-
-export interface ListNamespacesOptions {
-  /** Token from a previous response for pagination. */
-  pageToken?: string;
-  /** An optional limit to the number of results to return. */
+  /** The maximum number of names to return. Omitted returns all names; zero returns none. */
   limit?: number;
 }
 
@@ -142,6 +222,19 @@ export interface DropNamespaceOptions {
   mode?: "skip" | "fail";
   /** Refuse to drop if non-empty (restrict) or drop recursively (cascade). */
   behavior?: "restrict" | "cascade";
+}
+
+export interface RenameTableOptions {
+  /**
+   * The namespace path of the table being renamed. Defaults to the root
+   * namespace (`[]`) when omitted.
+   */
+  namespacePath?: string[];
+  /**
+   * The namespace path to move the table to as part of the rename. When
+   * omitted the table stays in `namespacePath`.
+   */
+  newNamespacePath?: string[];
 }
 
 /**
@@ -194,6 +287,7 @@ export abstract class Connection {
    * @param {Partial<TableNamesOptions>} options - options to control the
    * paging / start point (backwards compatibility)
    *
+   * @deprecated Use {@link Connection.listTables} instead.
    */
   abstract tableNames(options?: Partial<TableNamesOptions>): Promise<string[]>;
   /**
@@ -204,11 +298,25 @@ export abstract class Connection {
    * @param {Partial<TableNamesOptions>} options - options to control the
    * paging / start point
    *
+   * @deprecated Use {@link Connection.listTables} instead.
    */
   abstract tableNames(
     namespacePath?: string[],
     options?: Partial<TableNamesOptions>,
   ): Promise<string[]>;
+
+  /** Lazily list tables in a namespace, requesting 100 per page by default.
+   * @example
+   * ```ts
+   * for await (const name of conn.listTables([], { pageLimit: 20 })) {
+   *   console.log(name);
+   * }
+   * ```
+   */
+  abstract listTables(
+    namespacePath?: string[],
+    options?: ListingOptions,
+  ): Listing<string>;
 
   /**
    * Open a table in the database.
@@ -216,6 +324,127 @@ export abstract class Connection {
    * @param {string[]} namespacePath - The namespace path of the table (defaults to root namespace)
    * @param {Partial<OpenTableOptions>} options - Additional options
    */
+  /**
+   * Define a materialized view named `name` over the table `source`.
+   *
+   * LanceDB Embedded creation and refresh require a source build with the
+   * `experimental-functions` Cargo feature, disabled in published packages.
+   * LanceDB Enterprise operations do not require this feature.
+   *
+   * The view is populated before creation returns. Set `withNoData` to create
+   * only its definition and empty backing table. The view is a normal table:
+   * it can be queried, indexed and searched, and it appears in `tableNames`.
+   */
+  abstract createMaterializedView(
+    name: string,
+    source: string,
+    options?: {
+      select?: MaterializedViewSelect;
+      where?: string;
+      limit?: number;
+      withNoData?: boolean;
+      totalCpuMillis?: number;
+      totalMemoryBytes?: number;
+      totalGpuCount?: number;
+      gpuClass?: string;
+      gpuCount?: number;
+    },
+  ): Promise<MaterializedView>;
+
+  /**
+   * Open the materialized view named `name`.
+   *
+   * Rejects a table that exists but is not a materialized view.
+   */
+  abstract openMaterializedView(name: string): Promise<MaterializedView>;
+
+  /**
+   * The names of the materialized views in this database.
+   *
+   * Iterate lazily with `for await...of`. Local listings inspect table schemas
+   * one page at a time. Options control page size and the starting token.
+   * See {@link Listing} for pagination state and error behavior.
+   */
+  abstract listMaterializedViews(options?: ListingOptions): Listing<string>;
+
+  /**
+   * Drop the materialized view named `name`.
+   *
+   * Remote drops wait for the SQL command to remove the catalog binding.
+   * Physical cleanup continues in the background.
+   *
+   * Rejects a table that exists but is not a materialized view.
+   */
+  abstract dropMaterializedView(
+    name: string,
+    namespacePath?: string[],
+  ): Promise<void>;
+
+  /**
+   * Start dropping the materialized view named `name` and return its job.
+   * Remote jobs have type `query` and use the SQL query ID as `id`. Waiting
+   * confirms catalog removal; physical cleanup continues in the background.
+   *
+   * Rejects a table that exists but is not a materialized view.
+   */
+  abstract dropMaterializedViewAsync(
+    name: string,
+    namespacePath?: string[],
+  ): Promise<Job>;
+
+  /**
+   * Create a view: a named query the database plans on every read.
+   *
+   * The query is planned once, at creation, so one that cannot be planned is
+   * rejected now rather than at the first read. A view holds no rows, and its
+   * readers see its sources as they are at read time.
+   *
+   * There is no replace: a name already taken is an error, and changing a
+   * view is a drop followed by a create.
+   */
+  abstract createView(
+    name: string,
+    query: string,
+    namespacePath?: string[],
+  ): Promise<ViewDescription>;
+
+  /**
+   * What this database records about the view named `name`: its defining
+   * query and the schema that query resolved to.
+   */
+  abstract describeView(
+    name: string,
+    namespacePath?: string[],
+  ): Promise<ViewDescription>;
+
+  /**
+   * Drop the view named `name` and wait for catalog removal.
+   *
+   * The tables it reads are untouched: a view holds no rows of its own. Use
+   * {@link dropViewAsync} to retain its SQL query job. Completion confirms
+   * catalog removal; physical cleanup continues in the background.
+   */
+  abstract dropView(name: string, namespacePath?: string[]): Promise<void>;
+
+  /**
+   * Drop a view and return its SQL query job.
+   * The job has type `query` and its ID is the SQL query UUID. Waiting confirms
+   * catalog removal; physical cleanup continues in the background.
+   */
+  abstract dropViewAsync(name: string, namespacePath?: string[]): Promise<Job>;
+
+  /**
+   * The names of the views in one namespace.
+   *
+   * Names only; a definition comes from {@link describeView}.
+   * Iterate lazily with `for await...of`. See {@link Listing} for pagination
+   * state and error behavior; options control page size and the starting token.
+   */
+  abstract listViews(
+    namespacePath?: string[],
+    options?: ListingOptions,
+  ): Listing<string>;
+
   abstract openTable(
     name: string,
     namespacePath?: string[],
@@ -296,11 +525,13 @@ export abstract class Connection {
    */
   abstract dropTable(name: string, namespacePath?: string[]): Promise<void>;
 
-  abstract renameTable(
-    oldName: string,
-    newName: string,
-    namespacePath?: string[],
-  ): Promise<void>;
+  /**
+   * Start dropping a table and return its cleanup job.
+   *
+   * The table may become unavailable before its data files are removed. Wait
+   * on the returned job to know when cleanup has finished.
+   */
+  abstract dropTableAsync(name: string, namespacePath?: string[]): Promise<Job>;
 
   /**
    * Drop all tables in the database.
@@ -320,23 +551,11 @@ export abstract class Connection {
     namespacePath: string[],
   ): Promise<DescribeNamespaceResponse>;
 
-  /**
-   * List the immediate child namespaces under the given parent.
-   *
-   * Results may be paginated. To retrieve subsequent pages, pass the
-   * `pageToken` returned by a previous call.
-   *
-   * @param {string[]} namespacePath - The parent namespace path. Defaults
-   *   to the root namespace if omitted.
-   * @param {Partial<ListNamespacesOptions>} options - Pagination options
-   *   (`pageToken`, `limit`).
-   * @returns {Promise<ListNamespacesResponse>} Child namespace names and
-   *   an optional token for fetching the next page.
-   */
+  /** Lazily list immediate child namespaces, 100 per page by default. */
   abstract listNamespaces(
     namespacePath?: string[],
-    options?: Partial<ListNamespacesOptions>,
-  ): Promise<ListNamespacesResponse>;
+    options?: ListingOptions,
+  ): Listing<string>;
 
   /**
    * Create a new namespace at the given path.
@@ -397,6 +616,69 @@ export abstract class Connection {
       isShallow?: boolean;
     },
   ): Promise<Table>;
+
+  /**
+   * Rename a table.
+   *
+   * Supported in LanceDB Enterprise and by namespace backends that implement
+   * renaming. Directory namespaces support renaming tables resolved through their
+   * manifest, including tables within or across child namespaces. LanceDB Embedded
+   * connections and directory-listing root tables reject with a "not supported" error.
+   *
+   * @param {string} currentName - The current name of the table.
+   * @param {string} newName - The new name for the table.
+   * @param {RenameTableOptions} options - Optional namespace paths. When
+   *   `newNamespacePath` is omitted the table stays in `namespacePath`.
+   */
+  abstract renameTable(
+    currentName: string,
+    newName: string,
+    options?: RenameTableOptions,
+  ): Promise<void>;
+
+  /**
+   * Open a server-side job by id, returning a handle with its record already
+   * populated. Rejects when the server has no such job, the way
+   * {@link Connection.openTable} does for a missing table.
+   *
+   * The returned {@link Job} answers for its own state, specification,
+   * result, failure and event history, so there is no separate
+   * connection-level call for any of them.
+   */
+  abstract openJob<T = void>(jobId: string): Promise<Job<T>>;
+
+  /**
+   * Iterate lazily over server-side jobs across the database's tables.
+   * Use `for await...of`. Options control page size and the starting token.
+   * See {@link Listing} for pagination state and error behavior.
+   */
+  abstract listJobs(options?: ListingOptions): Listing<JobInfo>;
+
+  /**
+   * Request cancellation of a server-side job by id.
+   *
+   * Resolves to true if the server accepted the cancellation, false if no
+   * such job exists. Cancelling an already-terminal job is a no-op success.
+   */
+  abstract cancelJob(jobId: string): Promise<boolean>;
+
+  /**
+   * Pause a server-side job by id.
+   *
+   * The job's workers drain and it stays parked until resumed. Resolves to
+   * "pausing", "already_paused", or "committing" -- a job finalizing its
+   * results cannot be parked; retry shortly.
+   */
+  abstract pauseJob(jobId: string): Promise<string>;
+
+  /**
+   * Resume a paused server-side job by id.
+   *
+   * Its workers pick their work back up from checkpoints. Resolves to
+   * "resumed", "still_pausing" -- the pause's worker drain is not confirmed
+   * yet; retry shortly -- or "not_paused".
+   */
+  abstract resumeJob(jobId: string): Promise<string>;
 }
 
 /** @hideconstructor */
@@ -406,7 +688,7 @@ export class LocalConnection extends Connection {
   /** @hidden */
   constructor(inner: LanceDbConnection) {
     super();
-    this.inner = inner;
+    this.inner = bindErrorTranslator(inner);
   }
 
   isOpen(): boolean {
@@ -436,13 +718,138 @@ export class LocalConnection extends Connection {
     } else {
       // First argument is options object (backwards compatibility)
       namespacePath = undefined;
-      tableNamesOptions = namespacePathOrOptions;
+      tableNamesOptions = namespacePathOrOptions ?? options;
     }
 
     return this.inner.tableNames(
       namespacePath ?? [],
       tableNamesOptions?.startAfter,
-      tableNamesOptions?.limit,
+      normalizeTableListingLimit(tableNamesOptions?.limit),
+    );
+  }
+
+  async createMaterializedView(
+    name: string,
+    source: string,
+    options?: {
+      select?: MaterializedViewSelect;
+      where?: string;
+      limit?: number;
+      withNoData?: boolean;
+      totalCpuMillis?: number;
+      totalMemoryBytes?: number;
+      totalGpuCount?: number;
+      gpuClass?: string;
+      gpuCount?: number;
+    },
+  ): Promise<MaterializedView> {
+    validateNonNegativeInteger(options?.limit, "limit");
+    for (const [name, value] of [
+      ["totalCpuMillis", options?.totalCpuMillis],
+      ["totalMemoryBytes", options?.totalMemoryBytes],
+      ["totalGpuCount", options?.totalGpuCount],
+      ["gpuCount", options?.gpuCount],
+    ] as const) {
+      validateNonNegativeInteger(value, name);
+      if (value === 0 && name !== "totalGpuCount") {
+        throw new Error(`${name} must be positive`);
+      }
+    }
+    if (
+      options?.totalGpuCount !== undefined &&
+      options.totalGpuCount > 4294967295
+    ) {
+      throw new Error("totalGpuCount exceeds 4294967295");
+    }
+    if (options?.gpuCount !== undefined && options.gpuCount > 4294967295) {
+      throw new Error("gpuCount exceeds 4294967295");
+    }
+    const innerTable = await this.inner.createMaterializedView(
+      name,
+      source,
+      normalizeSelect(options?.select),
+      options?.where,
+      options?.limit,
+      options?.withNoData ?? false,
+      options?.totalCpuMillis,
+      options?.totalMemoryBytes,
+      options?.totalGpuCount,
+      options?.gpuClass,
+      options?.gpuCount,
+    );
+    return new MaterializedView(new LocalTable(innerTable));
+  }
+
+  async openMaterializedView(name: string): Promise<MaterializedView> {
+    const innerTable = await this.inner.openMaterializedView(name);
+    return new MaterializedView(new LocalTable(innerTable));
+  }
+
+  listMaterializedViews(options: ListingOptions = {}): Listing<string> {
+    const { pageToken, pageLimit } = validateListingOptions(options);
+    return new Listing(this.inner.listMaterializedViews(pageToken, pageLimit));
+  }
+
+  async dropMaterializedView(
+    name: string,
+    namespacePath?: string[],
+  ): Promise<void> {
+    return this.inner.dropMaterializedView(name, namespacePath ?? []);
+  }
+
+  async dropMaterializedViewAsync(
+    name: string,
+    namespacePath?: string[],
+  ): Promise<Job> {
+    return new Job(
+      await this.inner.dropMaterializedViewAsync(name, namespacePath ?? []),
+    );
+  }
+
+  async createView(
+    name: string,
+    query: string,
+    namespacePath?: string[],
+  ): Promise<ViewDescription> {
+    return viewDescriptionFromNative(
+      await this.inner.createView(name, query, namespacePath ?? []),
+    );
+  }
+
+  async describeView(
+    name: string,
+    namespacePath?: string[],
+  ): Promise<ViewDescription> {
+    return viewDescriptionFromNative(
+      await this.inner.describeView(name, namespacePath ?? []),
+    );
+  }
+
+  async dropView(name: string, namespacePath?: string[]): Promise<void> {
+    return this.inner.dropView(name, namespacePath ?? []);
+  }
+
+  async dropViewAsync(name: string, namespacePath?: string[]): Promise<Job> {
+    return new Job(await this.inner.dropViewAsync(name, namespacePath ?? []));
+  }
+
+  listViews(
+    namespacePath?: string[],
+    options: ListingOptions = {},
+  ): Listing<string> {
+    const { pageToken, pageLimit } = validateListingOptions(options);
+    return new Listing(
+      this.inner.listViews(namespacePath ?? [], pageToken, pageLimit),
+    );
+  }
+
+  listTables(
+    namespacePath?: string[],
+    options: ListingOptions = {},
+  ): Listing<string> {
+    const { pageToken, pageLimit } = validateListingOptions(options);
+    return new Listing(
+      this.inner.listTables(namespacePath ?? [], pageToken, pageLimit),
     );
   }
 
@@ -451,11 +858,26 @@ export class LocalConnection extends Connection {
     namespacePath?: string[],
     options?: Partial<OpenTableOptions>,
   ): Promise<Table> {
+    if (options?.version !== undefined && options.version !== null) {
+      validateNonNegativeInteger(options.version, "version");
+    }
+    // "main" is the default branch, so treat it as no branch. Pass branch and
+    // version into the native OpenTableBuilder so the selected snapshot is
+    // resolved on initial load without opening latest main first.
+    const branch =
+      options?.branch != null && options.branch !== "main"
+        ? options.branch
+        : undefined;
     const innerTable = await this.inner.openTable(
       name,
       namespacePath ?? [],
       cleanseStorageOptions(options?.storageOptions),
       options?.indexCacheSize,
+      cleanseBaseStoreParams(options?.baseStoreParams),
+      options?.allowExternalBlobOutsideBases,
+      branch,
+      options?.version,
+      options?.readParams,
     );
 
     return new LocalTable(innerTable);
@@ -471,13 +893,20 @@ export class LocalConnection extends Connection {
       isShallow?: boolean;
     },
   ): Promise<Table> {
+    const targetNamespacePath = options?.targetNamespacePath ?? [];
+    const sourceVersion = options?.sourceVersion;
+    if (sourceVersion !== undefined && sourceVersion !== null) {
+      validateNonNegativeInteger(sourceVersion, "sourceVersion");
+    }
+    const sourceTag = options?.sourceTag ?? null;
+    const isShallow = options?.isShallow ?? true;
     const innerTable = await this.inner.cloneTable(
       targetTableName,
       sourceUri,
-      options?.targetNamespacePath ?? [],
-      options?.sourceVersion ?? null,
-      options?.sourceTag ?? null,
-      options?.isShallow ?? true,
+      targetNamespacePath,
+      sourceVersion ?? null,
+      sourceTag,
+      isShallow,
     );
 
     return new LocalTable(innerTable);
@@ -486,23 +915,24 @@ export class LocalConnection extends Connection {
   private getStorageOptions(
     options?: Partial<CreateTableOptions>,
   ): Record<string, string> | undefined {
+    let storageOptions = options?.storageOptions;
     if (options?.dataStorageVersion !== undefined) {
-      if (options.storageOptions === undefined) {
-        options.storageOptions = {};
-      }
-      options.storageOptions["newTableDataStorageVersion"] =
-        options.dataStorageVersion;
+      storageOptions = {
+        ...storageOptions,
+        newTableDataStorageVersion: options.dataStorageVersion,
+      };
     }
 
     if (options?.enableV2ManifestPaths !== undefined) {
-      if (options.storageOptions === undefined) {
-        options.storageOptions = {};
-      }
-      options.storageOptions["newTableEnableV2ManifestPaths"] =
-        options.enableV2ManifestPaths ? "true" : "false";
+      storageOptions = {
+        ...storageOptions,
+        newTableEnableV2ManifestPaths: options.enableV2ManifestPaths
+          ? "true"
+          : "false",
+      };
     }
 
-    return cleanseStorageOptions(options?.storageOptions);
+    return cleanseStorageOptions(storageOptions);
   }
 
   async createTable(
@@ -535,7 +965,7 @@ export class LocalConnection extends Connection {
     } else {
       // Third argument is options object (backwards compatibility)
       namespacePath = undefined;
-      createOptions = namespacePathOrOptions;
+      createOptions = namespacePathOrOptions ?? options;
     }
 
     return this._createTableImpl(name, data, namespacePath, createOptions);
@@ -560,6 +990,8 @@ export class LocalConnection extends Connection {
       mode,
       namespacePath ?? [],
       storageOptions,
+      options?.writeParams,
+      options?.allowExternalBlobOutsideBases,
     );
 
     return new LocalTable(innerTable);
@@ -582,7 +1014,13 @@ export class LocalConnection extends Connection {
     } else {
       // Third argument is options object (backwards compatibility)
       namespacePath = undefined;
-      createOptions = namespacePathOrOptions;
+      createOptions = namespacePathOrOptions ?? options;
+    }
+
+    if (createOptions?.allowExternalBlobOutsideBases) {
+      throw new Error(
+        "allowExternalBlobOutsideBases is only supported when creating a table with data",
+      );
     }
 
     let mode: string = createOptions?.mode ?? "create";
@@ -607,6 +1045,7 @@ export class LocalConnection extends Connection {
       mode,
       namespacePath ?? [],
       storageOptions,
+      createOptions?.writeParams,
     );
     return new LocalTable(innerTable);
   }
@@ -615,12 +1054,8 @@ export class LocalConnection extends Connection {
     return this.inner.dropTable(name, namespacePath ?? []);
   }
 
-  async renameTable(
-    oldName: string,
-    newName: string,
-    namespacePath?: string[],
-  ): Promise<void> {
-    return this.inner.renameTable(oldName, newName, namespacePath ?? []);
+  async dropTableAsync(name: string, namespacePath?: string[]): Promise<Job> {
+    return new Job(await this.inner.dropTableAsync(name, namespacePath ?? []));
   }
 
   async dropAllTables(namespacePath?: string[]): Promise<void> {
@@ -635,12 +1070,11 @@ export class LocalConnection extends Connection {
 
   listNamespaces(
     namespacePath?: string[],
-    options?: Partial<ListNamespacesOptions>,
-  ): Promise<ListNamespacesResponse> {
-    return this.inner.listNamespaces(
-      namespacePath ?? [],
-      options?.pageToken,
-      options?.limit,
+    options: ListingOptions = {},
+  ): Listing<string> {
+    const { pageToken, pageLimit } = validateListingOptions(options);
+    return new Listing(
+      this.inner.listNamespaces(namespacePath ?? [], pageToken, pageLimit),
     );
   }
 
@@ -665,6 +1099,47 @@ export class LocalConnection extends Connection {
       options?.behavior,
     );
   }
+
+  async renameTable(
+    currentName: string,
+    newName: string,
+    options?: RenameTableOptions,
+  ): Promise<void> {
+    return this.inner.renameTable(
+      currentName,
+      newName,
+      options?.namespacePath ?? [],
+      options?.newNamespacePath,
+    );
+  }
+
+  async openJob<T = void>(jobId: string): Promise<Job<T>> {
+    return new Job<T>(await this.inner.openJob(jobId));
+  }
+
+  listJobs(options: ListingOptions = {}): Listing<JobInfo> {
+    const { pageToken, pageLimit } = validateListingOptions(options);
+    return new Listing(this.inner.listJobs(pageToken, pageLimit));
+  }
+
+  async cancelJob(jobId: string): Promise<boolean> {
+    return this.inner.cancelJob(jobId);
+  }
+
+  async pauseJob(jobId: string): Promise<string> {
+    return this.inner.pauseJob(jobId);
+  }
+
+  async resumeJob(jobId: string): Promise<string> {
+    return this.inner.resumeJob(jobId);
+  }
+}
+
+function normalizeTableListingLimit(limit?: number): number | undefined {
+  validateNonNegativeInteger(limit, "limit");
+  // The native binding takes u32: larger JS numbers otherwise wrap to zero or
+  // a smaller page size. A listing limit is an upper bound, so saturate it.
+  return limit === undefined ? undefined : Math.min(limit, 0xffffffff);
 }
 
 /**
@@ -681,6 +1156,21 @@ export function cleanseStorageOptions(
     if (value !== undefined) {
       const newKey = camelToSnakeCase(key);
       result[newKey] = value;
+    }
+  }
+  return result;
+}
+
+function cleanseBaseStoreParams(
+  baseStoreParams?: Record<string, Record<string, string>>,
+): Record<string, Record<string, string>> | undefined {
+  if (baseStoreParams === undefined) {
+    return undefined;
+  }
+  const result: Record<string, Record<string, string>> = {};
+  for (const [prefix, options] of Object.entries(baseStoreParams)) {
+    if (options !== undefined) {
+      result[prefix] = cleanseStorageOptions(options) ?? {};
     }
   }
   return result;
@@ -719,24 +1209,37 @@ async function parseTableData(
     mode = "exist_ok";
   }
 
+  const schema = options?.schema ? sanitizeSchema(options.schema) : undefined;
   let table: ArrowTable;
   if (isArrowTable(data)) {
     table = sanitizeTable(data);
+    if (schema?.metadata?.has("embedding_functions")) {
+      const names = new Set(schema.fields.map((field) => field.name));
+      const unknown = table.schema.fields.find(({ name }) => !names.has(name));
+      if (unknown !== undefined) {
+        throw new Error(`Found field not in schema: ${unknown.name}`);
+      }
+    }
   } else {
-    table = makeArrowTable(data as Record<string, unknown>[], options);
+    let records = data as Record<string, unknown>[];
+    if (schema !== undefined) {
+      records = ensureNestedFieldsExist(records, schema);
+    }
+    records = await resolveBlobInputs(records, schema);
+    table = makeArrowTable(records, options);
   }
   if (streaming) {
     const buf = await fromTableToStreamBuffer(
       table,
       options?.embeddingFunction,
-      options?.schema,
+      schema,
     );
     return { buf, mode };
   } else {
     const buf = await fromTableToBuffer(
       table,
       options?.embeddingFunction,
-      options?.schema,
+      schema,
     );
     return { buf, mode };
   }

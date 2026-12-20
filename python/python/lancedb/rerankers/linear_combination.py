@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
-from collections import defaultdict
-from numpy import nan
+import math
+
 import pyarrow as pa
 
 from .base import Reranker
@@ -13,6 +13,17 @@ class LinearCombinationReranker(Reranker):
     """
     Reranks the results using a linear combination of the scores from the
     vector and FTS search. For missing scores, fill with `fill` value.
+
+    When an input table contains duplicate `_rowid` values, the first
+    occurrence is kept (or the first occurrence per `(query_index, _rowid)`
+    for single-sided batched vector results when `query_index` is a non-null
+    integer column absent from FTS results). Sort or
+    deduplicate each input table before reranking if another duplicate should
+    take precedence. Each side uses only its own score column (`_distance` for
+    vector results and `_score` for FTS results) and ignores opposite-side
+    score columns, filling missing opposite-side entries with the configured
+    `fill` penalty or nulls when `return_score="all"`.
+
     Parameters
     ----------
     weight : float, default 0.7
@@ -20,6 +31,7 @@ class LinearCombinationReranker(Reranker):
     fill : float, default 1.0
         The score to give to results that are only in one of the two result sets.
         This is treated as penalty, so a higher value means a lower score.
+        The same weighting and penalty apply when one result set is empty.
         TODO: We should just hardcode this--
         its pretty confusing as we invert scores to calculate final score
     return_score : str, default "relevance"
@@ -27,16 +39,41 @@ class LinearCombinationReranker(Reranker):
         The type of score to return. If "relevance", will return only the relevance
         score. If "all", will return all scores from the vector and FTS search along
         with the relevance score.
+
+    Raises
+    ------
+    ValueError
+        If `weight` is not between 0 and 1, inclusive, if `fill` is not finite,
+        or if `_rowid` contains nulls (including single-sided result sets when
+        `_rowid` is present; filter out null `_rowid` rows before reranking).
     """
 
     def __init__(
         self, weight: float = 0.7, fill: float = 1.0, return_score="relevance"
     ):
-        if weight < 0 or weight > 1:
-            raise ValueError("weight must be between 0 and 1.")
-        super().__init__(return_score)
         self.weight = weight
         self.fill = fill
+        super().__init__(return_score)
+
+    @property
+    def weight(self):
+        return self._weight
+
+    @weight.setter
+    def weight(self, weight):
+        if not 0 <= weight <= 1:
+            raise ValueError("weight must be between 0 and 1.")
+        self._weight = weight
+
+    @property
+    def fill(self):
+        return self._fill
+
+    @fill.setter
+    def fill(self, fill):
+        if not math.isfinite(fill):
+            raise ValueError("fill must be finite")
+        self._fill = fill
 
     def __str__(self):
         return f"LinearCombinationReranker(weight={self.weight}, fill={self.fill})"
@@ -51,80 +88,220 @@ class LinearCombinationReranker(Reranker):
 
         return combined_results
 
+    @staticmethod
+    def _has_batch_query_index(vector_results: pa.Table, fts_results: pa.Table) -> bool:
+        if (
+            "query_index" not in vector_results.column_names
+            or "query_index" in fts_results.column_names
+        ):
+            return False
+        field = vector_results.schema.field("query_index")
+        return (
+            pa.types.is_integer(field.type)
+            and vector_results["query_index"].null_count == 0
+        )
+
+    @staticmethod
+    def _dedup_single_side(
+        table: pa.Table, *, by_query_index: bool = False
+    ) -> pa.Table:
+        if len(table) == 0 or "_rowid" not in table.column_names:
+            return table
+        if table["_rowid"].null_count:
+            raise ValueError("'_rowid' must not contain nulls for linear combination")
+        keys = (
+            zip(table["query_index"].to_pylist(), table["_rowid"].to_pylist())
+            if by_query_index
+            else table["_rowid"].to_pylist()
+        )
+        seen = set()
+        keep_indices = []
+        for index, key in enumerate(keys):
+            if key not in seen:
+                seen.add(key)
+                keep_indices.append(index)
+        if len(keep_indices) == len(table):
+            return table
+        return table.take(keep_indices)
+
+    @staticmethod
+    def _set_missing_score_column(table: pa.Table, col_name: str) -> pa.Table:
+        col_index = table.schema.get_field_index(col_name)
+        if col_index >= 0:
+            col_field = table.schema.field(col_index).with_nullable(True)
+            return table.set_column(
+                col_index,
+                col_field,
+                pa.nulls(len(table), type=col_field.type),
+            )
+        return table.append_column(
+            col_name,
+            pa.nulls(len(table), type=pa.float32()),
+        )
+
     def merge_results(
         self, vector_results: pa.Table, fts_results: pa.Table, fill: float
     ):
-        # If one is empty then return the other and add _relevance_score
-        # column equal the existing vector or fts score
+        # Apply the same missing-score penalty whether one row or an entire
+        # result set is missing its vector distance or FTS score.
+        missing_fts_score = 1 - fill
         if len(vector_results) == 0:
-            results = fts_results.append_column(
-                "_relevance_score",
-                pa.array(fts_results["_score"], type=pa.float32()),
+            fts_results = self._dedup_single_side(fts_results)
+            missing_vector_score = self._invert_score(fill)
+            results = self._set_relevance_scores(
+                fts_results,
+                pa.array(
+                    [
+                        None
+                        if score is None
+                        else self._combine_score(missing_vector_score, score)
+                        for score in fts_results["_score"].to_pylist()
+                    ],
+                    type=pa.float32(),
+                ),
             )
+            results = self._sort_by_relevance_score(results)
             if self.score == "relevance":
                 results = self._keep_relevance_score(results)
             elif self.score == "all":
-                results = results.append_column(
-                    "_distance",
-                    pa.array([nan] * len(fts_results), type=pa.float32()),
-                )
+                results = self._set_missing_score_column(results, "_distance")
             return results
 
         if len(fts_results) == 0:
+            vector_results = self._dedup_single_side(
+                vector_results,
+                by_query_index=self._has_batch_query_index(vector_results, fts_results),
+            )
             # invert the distance to relevance score
-            results = vector_results.append_column(
-                "_relevance_score",
+            results = self._set_relevance_scores(
+                vector_results,
                 pa.array(
                     [
-                        self._invert_score(distance)
+                        None
+                        if distance is None
+                        else self._combine_score(
+                            self._invert_score(distance), missing_fts_score
+                        )
                         for distance in vector_results["_distance"].to_pylist()
                     ],
                     type=pa.float32(),
                 ),
             )
+            results = self._sort_by_relevance_score(results)
             if self.score == "relevance":
                 results = self._keep_relevance_score(results)
             elif self.score == "all":
-                results = results.append_column(
-                    "_score",
-                    pa.array([nan] * len(vector_results), type=pa.float32()),
-                )
+                results = self._set_missing_score_column(results, "_score")
             return results
-        results = defaultdict()
-        for vector_result in vector_results.to_pylist():
-            results[vector_result["_rowid"]] = vector_result
-        for fts_result in fts_results.to_pylist():
-            row_id = fts_result["_rowid"]
-            if row_id in results:
-                results[row_id]["_score"] = fts_result["_score"]
-            else:
-                results[row_id] = fts_result
 
-        combined_list = []
-        for row_id, result in results.items():
-            vector_score = self._invert_score(result.get("_distance", fill))
-            fts_score = result.get("_score", fill)
-            result["_relevance_score"] = self._combine_score(vector_score, fts_score)
-            combined_list.append(result)
+        # A null ID would merge unrelated hits under the same None key.
+        if vector_results["_rowid"].null_count or fts_results["_rowid"].null_count:
+            raise ValueError("'_rowid' must not contain nulls for linear combination")
 
-        relevance_score_schema = pa.schema(
+        # Convert only the values used for scoring to Python. The payload stays
+        # in Arrow so types such as time64[ns] keep their full precision.
+        vector_scores = vector_results.select(
             [
-                pa.field("_relevance_score", pa.float32()),
+                name
+                for name in ("_rowid", "_distance")
+                if name in vector_results.column_names
             ]
         )
-        combined_schema = pa.unify_schemas(
-            [vector_results.schema, fts_results.schema, relevance_score_schema]
+        fts_scores = fts_results.select(
+            [name for name in ("_rowid", "_score") if name in fts_results.column_names]
         )
-        tbl = pa.Table.from_pylist(combined_list, schema=combined_schema).sort_by(
-            [("_relevance_score", "descending")]
-        )
+        has_vector_distance = "_distance" in vector_results.column_names
+        has_fts_score = "_score" in fts_results.column_names
+
+        # Track vector and FTS membership separately so duplicate _rowids keep
+        # their first occurrence and pre-existing opposite-side columns cannot
+        # turn a missing side into None.
+        results = {}
+        for index, vector_result in enumerate(vector_scores.to_pylist()):
+            row_id = vector_result["_rowid"]
+            if row_id not in results:
+                results[row_id] = [index, vector_result, None]
+
+        seen_fts_ids = set()
+        for index, fts_result in enumerate(fts_scores.to_pylist(), len(vector_results)):
+            row_id = fts_result["_rowid"]
+            if row_id in seen_fts_ids:
+                continue
+            seen_fts_ids.add(row_id)
+            if row_id in results:
+                results[row_id][2] = fts_result
+            else:
+                results[row_id] = [index, None, fts_result]
+
+        relevance_scores = []
+        for _, vector_result, fts_result in results.values():
+            # Convert vector distance to a relevance score in [0, 1] where
+            # higher is better.  Missing vector entries are penalised with
+            # `_invert_score(fill)` = 1 - fill (= 0.0 for the default fill=1).
+            distance = (
+                vector_result["_distance"]
+                if vector_result is not None and has_vector_distance
+                else fill
+            )
+            # FTS scores (BM25) are already in a "higher = more relevant" space.
+            # Missing FTS entries are penalised symmetrically: we use
+            # `1 - fill` so that the same `fill` value drives both missing-vector
+            # and missing-FTS penalties in the same direction.
+            fts_score = (
+                fts_result["_score"]
+                if fts_result is not None and has_fts_score
+                else missing_fts_score
+            )
+            if distance is None or fts_score is None:
+                relevance_scores.append(None)
+                continue
+            relevance_scores.append(
+                self._combine_score(self._invert_score(distance), fts_score)
+            )
+
+        tbl = pa.concat_tables(
+            [vector_results, fts_results], **self._concat_tables_args
+        ).take([index for index, _, _ in results.values()])
+        if self.score == "all":
+            for col_name, entry_idx in (("_distance", 1), ("_score", 2)):
+                if col_name in tbl.column_names:
+                    col_index = tbl.schema.get_field_index(col_name)
+                    col_field = tbl.schema.field(col_index).with_nullable(True)
+                    tbl = tbl.set_column(
+                        col_index,
+                        col_field,
+                        pa.array(
+                            [
+                                entry[entry_idx].get(col_name)
+                                if entry[entry_idx] is not None
+                                else None
+                                for entry in results.values()
+                            ],
+                            type=col_field.type,
+                        ),
+                    )
+        relevance = pa.array(relevance_scores, type=pa.float32())
+        relevance_index = tbl.schema.get_field_index("_relevance_score")
+        if relevance_index >= 0:
+            tbl = tbl.set_column(
+                relevance_index,
+                tbl.schema.field(relevance_index).with_type(relevance.type),
+                relevance,
+            )
+        else:
+            tbl = tbl.append_column("_relevance_score", relevance)
+        tbl = self._sort_by_relevance_score(tbl)
         if self.score == "relevance":
             tbl = self._keep_relevance_score(tbl)
         return tbl
 
     def _combine_score(self, vector_score, fts_score):
-        # these scores represent distance
-        return 1 - (self.weight * vector_score + (1 - self.weight) * fts_score)
+        # Both vector_score (inverted distance) and fts_score are in a
+        # "higher = more relevant" space.  A straight weighted average gives
+        # higher _relevance_score to better matches, as expected.
+        # Previously this returned `1 - (...)` which inverted the final
+        # ranking so that the *least* relevant document ranked first.
+        return self.weight * vector_score + (1 - self.weight) * fts_score
 
     def _invert_score(self, dist: float):
         # Invert the score between relevance and distance

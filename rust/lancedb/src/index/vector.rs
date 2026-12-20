@@ -23,17 +23,12 @@ impl VectorIndex {
             .fields
             .iter()
             .map(|field_id| {
-                manifest
-                    .schema
-                    .field_by_id(*field_id)
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "field {field_id} of index {} must exist in schema",
-                            index.name
-                        )
-                    })
-                    .name
-                    .clone()
+                manifest.schema.field_path(*field_id).unwrap_or_else(|_| {
+                    panic!(
+                        "field {field_id} of index {} must exist in schema",
+                        index.name
+                    )
+                })
             })
             .collect();
         Self {
@@ -54,8 +49,8 @@ macro_rules! impl_distance_type_setter {
         /// grouped in partitions with similar vectors according to this distance type) and to
         /// calculate a subvector's code during quantization.
         ///
-        /// The metric type used to train an index MUST match the metric type used to search the
-        /// index.  Failure to do so will yield inaccurate results.
+        /// The index can serve searches that use this metric. See
+        /// [`crate::query::VectorQuery::distance_type`] for query selection and fallback.
         pub fn distance_type(mut self, distance_type: DistanceType) -> Self {
             self.distance_type = distance_type;
             self
@@ -130,7 +125,7 @@ macro_rules! impl_pq_params_setter {
         /// This value controls how much the vector is compressed during the quantization step.
         /// The more sub vectors there are the less the vector is compressed.  The default is
         /// the dimension of the vector divided by 16.  If the dimension is not evenly divisible
-        /// by 16 we use the dimension divded by 8.
+        /// by 16 we use the dimension divided by 8.
         ///
         /// The above two cases are highly preferred.  Having 8 or 16 values per subvector allows
         /// us to use efficient SIMD instructions.
@@ -367,6 +362,9 @@ impl IvfRqIndexBuilder {
     impl_distance_type_setter!();
     impl_ivf_params_setter!();
 
+    /// Set the number of bits used to encode each vector dimension.
+    ///
+    /// If unset, uses Lance's default (currently 5). Set to 1 for maximum compression.
     pub fn num_bits(mut self, num_bits: u32) -> Self {
         self.num_bits = Some(num_bits);
         self

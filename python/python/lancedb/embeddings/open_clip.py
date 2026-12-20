@@ -2,29 +2,28 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
-import concurrent.futures
 import io
 import os
 import urllib.parse as urlparse
-from typing import TYPE_CHECKING, List, Union
+from contextlib import nullcontext
+from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
 import numpy as np
 import pyarrow as pa
-from pydantic import PrivateAttr
-from tqdm import tqdm
+from pydantic import Field, PrivateAttr
 
 from ..util import attempt_import_or_raise
-from .base import EmbeddingFunction
+from .base import ImageEmbeddingFunction
 from .registry import register
-from .utils import IMAGES, url_retrieve
+from .utils import IMAGES, _file_uri_to_path
 
 if TYPE_CHECKING:
     import PIL
     import torch
 
 
-@register("open-clip")
-class OpenClipEmbeddings(EmbeddingFunction):
+@register("open-clip", safe_to_restore=True)
+class OpenClipEmbeddings(ImageEmbeddingFunction):
     """
     An embedding function that uses the OpenClip API
     For multi-modal text-to-image search
@@ -35,7 +34,7 @@ class OpenClipEmbeddings(EmbeddingFunction):
     name: str = "ViT-B-32"
     pretrained: str = "laion2b_s34b_b79k"
     device: str = "cpu"
-    batch_size: int = 64
+    batch_size: int = Field(default=64, gt=0)
     normalize: bool = True
     _model = PrivateAttr()
     _preprocess = PrivateAttr()
@@ -48,9 +47,19 @@ class OpenClipEmbeddings(EmbeddingFunction):
             self.name, pretrained=self.pretrained
         )
         model.to(self.device)
+        # open_clip returns the model in training mode, which keeps dropout,
+        # stochastic depth and batch norm in their training behaviour.
+        model.eval()
         self._model, self._preprocess = model, preprocess
         self._tokenizer = open_clip.get_tokenizer(self.name)
         self._ndims = None
+
+    def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
+        # `pretrained` picks the checkpoint, which may be any URL, so it stands
+        # in for the revision.
+        if self._uses_default("name", "pretrained"):
+            return []
+        return [(self.name, self.pretrained)]
 
     def ndims(self):
         if self._ndims is None:
@@ -58,115 +67,140 @@ class OpenClipEmbeddings(EmbeddingFunction):
         return self._ndims
 
     def compute_query_embeddings(
-        self, query: Union[str, "PIL.Image.Image"], *args, **kwargs
+        self, query: Union[str, os.PathLike[str], "PIL.Image.Image"], *args, **kwargs
     ) -> List[np.ndarray]:
         """
         Compute the embeddings for a given user query
 
         Parameters
         ----------
-        query : Union[str, PIL.Image.Image]
-            The query to embed. A query can be either text or an image.
+        query : Union[str, os.PathLike[str], PIL.Image.Image]
+            Strings are text queries. Pass a path object or a PIL image for an
+            image query.
         """
         if isinstance(query, str):
             return [self.generate_text_embeddings(query)]
-        else:
-            PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
-            if isinstance(query, PIL_Image.Image):
-                return [self.generate_image_embedding(query)]
-            else:
-                raise TypeError("OpenClip supports str or PIL Image as query")
+        PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
+        if isinstance(query, (os.PathLike, PIL_Image.Image)):
+            return [self.generate_image_embedding(query)]
+        raise TypeError("OpenCLIP queries must be text, a path object, or a PIL image")
 
     def generate_text_embeddings(self, text: str) -> np.ndarray:
         torch = attempt_import_or_raise("torch")
         text = self.sanitize_input(text)
         text = self._tokenizer(text)
-        text.to(self.device)
         with torch.no_grad():
             text_features = self._model.encode_text(text.to(self.device))
-            if self.normalize:
-                text_features /= text_features.norm(dim=-1, keepdim=True)
-            return text_features.cpu().numpy().squeeze()
+            return self._feature_vector(text_features)
 
-    def sanitize_input(self, images: IMAGES) -> Union[List[bytes], np.ndarray]:
+    def sanitize_input(
+        self, images: Union[IMAGES, os.PathLike[str], "PIL.Image.Image"]
+    ) -> Union[List[bytes], np.ndarray]:
         """
         Sanitize the input to the embedding function.
         """
-        if isinstance(images, (str, bytes)):
+        if isinstance(images, (str, bytes, os.PathLike)):
             images = [images]
         elif isinstance(images, pa.Array):
             images = images.to_pylist()
         elif isinstance(images, pa.ChunkedArray):
             images = images.combine_chunks().to_pylist()
+        elif not isinstance(images, (list, np.ndarray)):
+            PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
+            if isinstance(images, PIL_Image.Image):
+                images = [images]
         return images
 
     def compute_source_embeddings(
-        self, images: IMAGES, *args, **kwargs
-    ) -> List[np.array]:
+        self,
+        images: Union[IMAGES, os.PathLike[str], "PIL.Image.Image"],
+        *args,
+        **kwargs,
+    ) -> List[Optional[np.array]]:
         """
         Get the embeddings for the given images
         """
-        images = self.sanitize_input(images)
-        embeddings = []
-        for i in range(0, len(images), self.batch_size):
-            j = min(i + self.batch_size, len(images))
-            batch = images[i:j]
-            embeddings.extend(self._parallel_get(batch))
-        return embeddings
+        return self._embed_images_in_batches(
+            images,
+            self.generate_image_embedding,
+            batch_size=self.batch_size,
+            max_retries=0,
+        )
 
-    def _parallel_get(self, images: Union[List[str], List[bytes]]) -> List[np.ndarray]:
-        """
-        Issue concurrent requests to retrieve the image data
-        """
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            futures = [
-                executor.submit(self.generate_image_embedding, image)
-                for image in images
-            ]
-            return [future.result() for future in tqdm(futures)]
+    def compute_source_embeddings_with_retry(
+        self,
+        images: Union[IMAGES, os.PathLike[str], "PIL.Image.Image"],
+        *args,
+        **kwargs,
+    ) -> List[Optional[np.array]]:
+        return self._embed_images_in_batches(
+            images,
+            self.generate_image_embedding,
+            batch_size=self.batch_size,
+            max_retries=self.max_retries,
+        )
 
     def generate_image_embedding(
-        self, image: Union[str, bytes, "PIL.Image.Image"]
+        self, image: Union[str, bytes, os.PathLike[str], "PIL.Image.Image"]
     ) -> np.ndarray:
         """
         Generate the embedding for a single image
 
         Parameters
         ----------
-        image : Union[str, bytes, PIL.Image.Image]
-            The image to embed. If the image is a str, it is treated as a uri.
-            If the image is bytes, it is treated as the raw image bytes.
+        image : Union[str, bytes, os.PathLike[str], PIL.Image.Image]
+            The image to embed. Accepts a filesystem path, a URI, encoded image
+            bytes, or a PIL image.
         """
         torch = attempt_import_or_raise("torch")
         # TODO handle retry and errors for https
-        image = self._to_pil(image)
-        image = self._preprocess(image).unsqueeze(0)
+        pil_image = self._to_pil(image)
+        # Close images opened here while leaving caller-owned PIL images open.
+        image_context = nullcontext(pil_image) if pil_image is image else pil_image
+        with image_context as opened:
+            image_tensor = self._preprocess(opened).unsqueeze(0)
         with torch.no_grad():
-            return self._encode_and_normalize_image(image)
+            return self._encode_and_normalize_image(image_tensor)
 
-    def _to_pil(self, image: Union[str, bytes]):
+    def _to_pil(self, image: Union[str, bytes, os.PathLike[str], "PIL.Image.Image"]):
         PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
         if isinstance(image, bytes):
             return PIL_Image.open(io.BytesIO(image))
         if isinstance(image, PIL_Image.Image):
             return image
-        elif isinstance(image, str):
+        if isinstance(image, os.PathLike):
+            return PIL_Image.open(image)
+        if isinstance(image, str):
+            # On Windows a drive prefix can look like a URI scheme.
+            if os.path.splitdrive(image)[0]:
+                return PIL_Image.open(image)
             parsed = urlparse.urlparse(image)
-            # TODO handle drive letter on windows.
+            if not parsed.scheme:
+                return PIL_Image.open(image)
             if parsed.scheme == "file":
-                return PIL_Image.open(parsed.path)
-            elif parsed.scheme == "":
-                return PIL_Image.open(image if os.name == "nt" else parsed.path)
-            elif parsed.scheme.startswith("http"):
-                return PIL_Image.open(io.BytesIO(url_retrieve(image)))
-            else:
-                raise NotImplementedError("Only local and http(s) urls are supported")
+                return PIL_Image.open(_file_uri_to_path(parsed))
+            if parsed.scheme in ("http", "https"):
+                return PIL_Image.open(io.BytesIO(self._fetch_image_url(image)))
+            raise NotImplementedError(
+                "Only filesystem paths and HTTP(S) URLs are supported"
+            )
+        raise TypeError(
+            "OpenCLIP images must be a path, URI, encoded bytes, or a PIL image"
+        )
 
     def _encode_and_normalize_image(self, image_tensor: "torch.Tensor"):
         """
         encode a single image tensor and optionally normalize the output
         """
         image_features = self._model.encode_image(image_tensor.to(self.device))
+        return self._feature_vector(image_features)
+
+    def _feature_vector(self, features: "torch.Tensor") -> np.ndarray:
         if self.normalize:
-            image_features /= image_features.norm(dim=-1, keepdim=True)
-        return image_features.cpu().numpy().squeeze()
+            features /= features.norm(dim=-1, keepdim=True)
+        vector = features.cpu().numpy()
+        if vector.ndim == 2 and vector.shape[0] == 1:
+            vector = vector[0]
+        if not np.isfinite(vector).all():
+            raise ValueError("OpenCLIP returned a non-finite feature vector")
+        return vector

@@ -1,0 +1,41 @@
+---
+title: Gemini
+sidebarTitle: Gemini
+---
+
+import { PyEmbeddingGeminiUsage } from '/snippets/integrations.mdx';
+
+With Google's Gemini, you can represent text (words, sentences, and blocks of text) in a vectorized form, making it easier to compare and contrast embeddings. For example, two texts that share a similar subject matter or sentiment should have similar embeddings, which can be identified through mathematical comparison techniques such as cosine similarity. For more on how and why you should use embeddings, refer to the Embeddings guide.
+The Gemini Embedding Model API supports various task types:
+
+| Task Type               | Description                                                                                                                                                |
+|-------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `retrieval_query`       | Specifies the given text is a query in a search/retrieval setting.                                                                                         |
+| `retrieval_document`    | Specifies the given text is a document in a search/retrieval setting. Using this task type requires a title but is automatically provided by Embeddings API |
+| `semantic_similarity`   | Specifies the given text will be used for Semantic Textual Similarity (STS).                                                                               |
+| `classification`        | Specifies that the embeddings will be used for classification.                                                                                             |
+| `clustering`             | Specifies that the embeddings will be used for clustering.                                                                                                 |
+
+
+Usage Example:
+
+<CodeGroup>
+  <CodeBlock filename="Python" language="Python" icon="python">
+    {PyEmbeddingGeminiUsage}
+  </CodeBlock>
+</CodeGroup>
+
+## Search text and media with Gemini Embedding 2 {#gemini-embedding-2}
+
+Use `get_registry().get("gemini-multimodal").create()` with the Python SDK to
+embed text and media in the same vector space. Install `google-genai` and set
+`GOOGLE_API_KEY`. Use a string source column for text or a binary source column
+for encoded media. Set `mime_type` to match the binary column, for example
+`image/jpeg` for JPEG images. You can then search an image table with a text
+query. See the [Python API reference](https://lancedb.github.io/lancedb/python/python/#lancedb.embeddings.GeminiMultimodal)
+for a complete example.
+
+`gemini-multimodal` uses the stable `gemini-embedding-2` model. Start with a
+new vector column or re-embed your rows when moving from `gemini-text`, since
+the two models use different embedding spaces. For supported MIME types and
+input limits, see the [Gemini API embedding guide](https://ai.google.dev/gemini-api/docs/embeddings#supported-modalities).

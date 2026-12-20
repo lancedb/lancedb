@@ -1,15 +1,499 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import singledispatch
 import sys
-from typing import Callable, Iterator, Optional
+from typing import Callable, Iterable, Iterator, Optional, Union
 from lancedb.arrow import to_arrow
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.dataset as ds
 
+from ._lancedb import _validate_arrow_extensions
 from .pydantic import LanceModel
+from .schema import is_blob_like_field
+
+
+def _validate_batch_extensions(
+    batch_schema: pa.Schema,
+    stream_schema: pa.Schema,
+    target_schema: Optional[pa.Schema],
+) -> None:
+    # An unannotated first batch can inherit the destination's declaration.
+    _validate_arrow_extensions(
+        batch_schema, stream_schema if target_schema is None else target_schema
+    )
+
+
+def _has_required_child(data_type: pa.DataType) -> bool:
+    # Arrow cannot cast null struct rows to a struct whose children are not
+    # nullable, so such columns keep the null type.
+    if pa.types.is_struct(data_type):
+        children = list(data_type)
+    elif pa.types.is_map(data_type):
+        children = [data_type.item_field]
+    elif (
+        pa.types.is_list(data_type)
+        or pa.types.is_large_list(data_type)
+        or pa.types.is_fixed_size_list(data_type)
+    ):
+        children = [data_type.value_field]
+    else:
+        return False
+    return any(
+        not child.nullable or _has_required_child(child.type) for child in children
+    )
+
+
+def _resolve_null_field(inferred: pa.Field, target: pa.Field) -> pa.Field:
+    inferred_type, target_type = inferred.type, target.type
+    if pa.types.is_null(inferred_type):
+        if (
+            isinstance(target_type, pa.BaseExtensionType)
+            or b"ARROW:extension:name" in (target.metadata or {})
+            or is_blob_like_field(target)
+            or _has_required_child(target_type)
+        ):
+            return inferred
+        return inferred.with_type(target_type).with_nullable(True)
+    if pa.types.is_struct(inferred_type) and pa.types.is_struct(target_type):
+        children = {field.name: field for field in target_type}
+        resolved = [
+            _resolve_null_field(field, children[field.name])
+            if field.name in children
+            else field
+            for field in inferred_type
+        ]
+        if resolved == list(inferred_type):
+            return inferred
+        # Children the batch did not supply stay absent, so a partial merge
+        # leaves their stored values alone.
+        return inferred.with_type(pa.struct(resolved))
+    if (
+        pa.types.is_map(inferred_type)
+        and pa.types.is_map(target_type)
+        and inferred_type.key_type == target_type.key_type
+    ):
+        item = _resolve_null_field(inferred_type.item_field, target_type.item_field)
+        return inferred.with_type(pa.map_(inferred_type.key_field, item))
+    for is_list, make in (
+        (pa.types.is_list, pa.list_),
+        (pa.types.is_large_list, pa.large_list),
+    ):
+        if is_list(inferred_type) and is_list(target_type):
+            value = _resolve_null_field(
+                inferred_type.value_field, target_type.value_field
+            )
+            return inferred.with_type(make(value))
+    return inferred
+
+
+def _resolve_null_types(schema: pa.Schema, target_schema: pa.Schema) -> pa.Schema:
+    """Give columns that were inferred as null the type of the target column.
+
+    A batch whose column is all None (or only empty lists) is inferred as
+    ``null``. When that batch is the first one of an iterator, its schema is
+    the schema of the whole stream, so later batches with real values could not
+    be cast to it.
+    """
+    targets = {field.name: field for field in target_schema}
+    return pa.schema(
+        [
+            _resolve_null_field(field, targets[field.name])
+            if field.name in targets
+            else field
+            for field in schema
+        ],
+        metadata=schema.metadata,
+    )
+
+
+def _is_list_like(data_type: pa.DataType) -> bool:
+    return (
+        pa.types.is_list(data_type)
+        or pa.types.is_large_list(data_type)
+        or pa.types.is_fixed_size_list(data_type)
+        or pa.types.is_list_view(data_type)
+        or pa.types.is_large_list_view(data_type)
+    )
+
+
+def _added_child(
+    data_type: pa.DataType, stream_type: pa.DataType, path: str
+) -> Optional[str]:
+    if pa.types.is_struct(data_type) and pa.types.is_struct(stream_type):
+        children = {field.name: field for field in stream_type}
+        for field in data_type:
+            child_path = f"{path}.{field.name}"
+            if field.name not in children:
+                return child_path
+            found = _added_child(field.type, children[field.name].type, child_path)
+            if found is not None:
+                return found
+        return None
+    if pa.types.is_map(data_type) and pa.types.is_map(stream_type):
+        return _added_child(
+            data_type.key_type, stream_type.key_type, path
+        ) or _added_child(data_type.item_type, stream_type.item_type, path)
+    # A later batch may use another list kind, its values are cast to the stream's.
+    if _is_list_like(data_type) and _is_list_like(stream_type):
+        return _added_child(data_type.value_type, stream_type.value_type, path)
+    return None
+
+
+def _duplicate_child(data_type: pa.DataType, path: str) -> Optional[str]:
+    if pa.types.is_struct(data_type):
+        names = [field.name for field in data_type]
+        for i, name in enumerate(names):
+            if name in names[:i]:
+                return f"{path}.{name}"
+        for field in data_type:
+            found = _duplicate_child(field.type, f"{path}.{field.name}")
+            if found is not None:
+                return found
+        return None
+    if pa.types.is_map(data_type):
+        return _duplicate_child(data_type.key_type, path) or _duplicate_child(
+            data_type.item_type, path
+        )
+    if _is_list_like(data_type):
+        return _duplicate_child(data_type.value_type, path)
+    return None
+
+
+def _check_no_added_children(schema: pa.Schema, stream_schema: pa.Schema) -> None:
+    """Reject struct children that a later batch has but the stream schema lacks.
+
+    Casting the batch to the stream schema would drop their values. A struct
+    with the same child twice is rejected too, since the cast keeps only one.
+    """
+    for field in schema:
+        path = _duplicate_child(field.type, field.name)
+        if path is not None:
+            raise ValueError(
+                f"Input iterator yielded a batch with field '{path}' more than once"
+            )
+    stream_fields = {field.name: field for field in stream_schema}
+    for field in schema:
+        if field.name not in stream_fields:
+            continue
+        path = _added_child(field.type, stream_fields[field.name].type, field.name)
+        if path is not None:
+            raise ValueError(
+                f"Input iterator yielded a batch with field '{path}' that is "
+                "not in the first batch"
+            )
+
+
+def _has_list_view(data_type: pa.DataType) -> bool:
+    if pa.types.is_list_view(data_type) or pa.types.is_large_list_view(data_type):
+        return True
+    if pa.types.is_struct(data_type):
+        return any(_has_list_view(field.type) for field in data_type)
+    if pa.types.is_map(data_type):
+        return _has_list_view(data_type.key_type) or _has_list_view(data_type.item_type)
+    if _is_list_like(data_type):
+        return _has_list_view(data_type.value_type)
+    return False
+
+
+def _type_without_list_views(data_type: pa.DataType) -> pa.DataType:
+    if not _has_list_view(data_type):
+        return data_type
+    if pa.types.is_struct(data_type):
+        return pa.struct(
+            [
+                field.with_type(_type_without_list_views(field.type))
+                for field in data_type
+            ]
+        )
+    if pa.types.is_map(data_type):
+        return pa.map_(
+            data_type.key_field.with_type(_type_without_list_views(data_type.key_type)),
+            data_type.item_field.with_type(
+                _type_without_list_views(data_type.item_type)
+            ),
+            keys_sorted=data_type.keys_sorted,
+        )
+    value_field = data_type.value_field.with_type(
+        _type_without_list_views(data_type.value_type)
+    )
+    if pa.types.is_fixed_size_list(data_type):
+        return pa.list_(value_field, data_type.list_size)
+    if pa.types.is_large_list(data_type) or pa.types.is_large_list_view(data_type):
+        return pa.large_list(value_field)
+    return pa.list_(value_field)
+
+
+def _array_without_list_views(array: pa.Array) -> pa.Array:
+    """Rebuild list view arrays as list arrays, keeping every value.
+
+    PyArrow's cast from a list view to a list can lose the contents of the rows.
+    """
+    data_type = array.type
+    if not _has_list_view(data_type):
+        return array
+    target = _type_without_list_views(data_type)
+    mask = array.is_null() if array.null_count else None
+    if pa.types.is_list_view(data_type) or pa.types.is_large_list_view(data_type):
+        # flatten() skips the values behind null rows and applies the slice.
+        values = _array_without_list_views(array.flatten())
+        lengths = pc.fill_null(pc.list_value_length(array), 0).cast(pa.int64())
+        offsets = pa.concat_arrays(
+            [pa.array([0], pa.int64()), pc.cumulative_sum(lengths)]
+        )
+        if pa.types.is_list_view(data_type):
+            offsets = offsets.cast(pa.int32())
+            return pa.ListArray.from_arrays(offsets, values, type=target, mask=mask)
+        return pa.LargeListArray.from_arrays(offsets, values, type=target, mask=mask)
+    if pa.types.is_struct(data_type):
+        children = [
+            _array_without_list_views(array.field(i))
+            for i in range(array.type.num_fields)
+        ]
+        return pa.StructArray.from_arrays(children, fields=list(target), mask=mask)
+    if pa.types.is_fixed_size_list(data_type):
+        size = data_type.list_size
+        values = array.values.slice(array.offset * size, len(array) * size)
+        return pa.FixedSizeListArray.from_arrays(
+            _array_without_list_views(values), type=target, mask=mask
+        )
+    # Offsets start at the slice, so they are rebased onto the sliced values.
+    first = array.offsets[0].as_py()
+    offsets = pc.subtract(array.offsets, first)
+    count = array.offsets[-1].as_py() - first
+    if pa.types.is_map(data_type):
+        return pa.MapArray.from_arrays(
+            offsets,
+            _array_without_list_views(array.keys.slice(first, count)),
+            _array_without_list_views(array.items.slice(first, count)),
+            type=target,
+            mask=mask,
+        )
+    values = _array_without_list_views(array.values.slice(first, count))
+    if pa.types.is_large_list(data_type):
+        return pa.LargeListArray.from_arrays(offsets, values, type=target, mask=mask)
+    return pa.ListArray.from_arrays(offsets, values, type=target, mask=mask)
+
+
+def _schema_without_list_views(schema: pa.Schema) -> pa.Schema:
+    return pa.schema(
+        [field.with_type(_type_without_list_views(field.type)) for field in schema],
+        metadata=schema.metadata,
+    )
+
+
+def _iterator_list_schema(
+    schema: pa.Schema, target_schema: Optional[pa.Schema]
+) -> pa.Schema:
+    # Keep an explicitly declared view type. Otherwise the first batch must
+    # advertise regular list types so later batches never cast into a view.
+    if not any(_has_list_view(field.type) for field in schema) or (
+        target_schema is not None
+        and any(_has_list_view(field.type) for field in target_schema)
+    ):
+        return schema
+    return _schema_without_list_views(schema)
+
+
+def _without_list_views(data: Union[pa.RecordBatch, pa.Table]):
+    """Rebuild the list view columns of a batch or table as list columns."""
+    if not any(_has_list_view(field.type) for field in data.schema):
+        return data
+    schema = _schema_without_list_views(data.schema)
+    if isinstance(data, pa.Table):
+        batches = [_without_list_views(batch) for batch in data.to_batches()]
+        return pa.Table.from_batches(batches, schema=schema)
+    columns = [_array_without_list_views(column) for column in data.columns]
+    return pa.RecordBatch.from_arrays(columns, schema=schema)
+
+
+def _checked_batches(
+    batches: Iterable[pa.RecordBatch],
+    stream_schema: pa.Schema,
+    target_schema: Optional[pa.Schema],
+) -> Iterator[pa.RecordBatch]:
+    for batch in batches:
+        _validate_batch_extensions(batch.schema, stream_schema, target_schema)
+        yield batch
+
+
+def _table_from_batches(
+    batches: list[pa.RecordBatch], target_schema: Optional[pa.Schema]
+) -> pa.Table:
+    schema = batches[0].schema
+    return pa.Table.from_batches(
+        [
+            _align_batch_columns(batch, schema)
+            for batch in _checked_batches(batches, schema, target_schema)
+        ],
+        schema=schema,
+    )
+
+
+def _align_batch_columns(batch, schema: pa.Schema):
+    names = batch.schema.names
+    if names != schema.names and sorted(names) == sorted(schema.names):
+        if len(set(names)) == len(names):
+            aligned = batch.select(schema.names)
+            # Reordering must not introduce a cast that can drop values.
+            if not aligned.schema.equals(schema):
+                raise ValueError(
+                    "Reordered append batch has different field types."
+                    f"\nExpected:\n{schema}\nGot:\n{aligned.schema}"
+                )
+            return aligned
+    return batch
+
+
+# pyarrow's default scanner settings are tuned for narrow rows. For wide rows
+# (e.g. embedding columns) they buffer a huge read-ahead window in host memory
+# and can OOM the client during bulk ingestion. We size the scanner so the
+# estimated in-flight memory stays within a budget, while leaving narrow
+# datasets on pyarrow's defaults (no throughput regression).
+_SCAN_MEMORY_BUDGET_BYTES = 1024 * 1024 * 1024  # ~1 GiB in-flight target
+_TARGET_BATCH_BYTES = 16 * 1024 * 1024  # ~16 MiB per batch
+_MIN_BATCH_ROWS = 512
+# pyarrow defaults (see arrow/dataset ScanOptions); we never exceed these.
+_PA_DEFAULT_BATCH_ROWS = 131_072
+_PA_DEFAULT_BATCH_READAHEAD = 16
+_PA_DEFAULT_FRAGMENT_READAHEAD = 4
+# Read-ahead used for wide rows. pyarrow reads a whole parquet row group at a
+# time and keeps `batch_readahead` of them resident, so read-ahead depth (not
+# batch size) dominates peak memory for wide data; keep both small but leave a
+# little prefetch for throughput. Tuned empirically against embedding datasets.
+_WIDE_BATCH_READAHEAD = 2
+_WIDE_FRAGMENT_READAHEAD = 1
+# Estimate for variable-width columns (string/binary/list) whose true width is
+# unknown from the schema alone. Only needs to be large enough to flag "wide".
+_VARIABLE_WIDTH_ESTIMATE = 128
+# Rows peeked from a rescannable source to refine the list-length guess for
+# variable-length list columns (e.g. embeddings stored as `list<float32>`
+# instead of `list<float32, N>`), whose per-row width the schema can't tell us.
+_SAMPLE_ROWS = 10
+
+
+def _observed_list_length(sample: pa.ChunkedArray) -> Optional[int]:
+    """Average element count per row observed in a list/large_list sample."""
+    if len(sample) == 0:
+        return None
+    mean = pc.mean(pc.list_value_length(sample)).as_py()
+    return None if mean is None else max(1, round(mean))
+
+
+def _estimate_field_width(
+    dtype: pa.DataType, sample: Optional[pa.ChunkedArray] = None
+) -> int:
+    if pa.types.is_fixed_size_list(dtype):
+        return dtype.list_size * _estimate_field_width(dtype.value_type)
+    if pa.types.is_struct(dtype):
+        return sum(
+            _estimate_field_width(
+                dtype.field(i).type,
+                pc.struct_field(sample, [i]) if sample is not None else None,
+            )
+            for i in range(dtype.num_fields)
+        )
+    if pa.types.is_dictionary(dtype):
+        return _estimate_field_width(dtype.value_type)
+    if pa.types.is_fixed_size_binary(dtype):
+        return dtype.byte_width
+    if pa.types.is_boolean(dtype):
+        return 1
+    if (pa.types.is_list(dtype) or pa.types.is_large_list(dtype)) and (
+        sample is not None
+    ):
+        observed_length = _observed_list_length(sample)
+        if observed_length is not None:
+            return observed_length * _estimate_field_width(dtype.value_type)
+    # Fixed-width scalars (ints, floats, temporal, decimal) expose bit_width;
+    # variable-width types (string, binary, list, map, ...) raise ValueError.
+    try:
+        return max(1, dtype.bit_width // 8)
+    except (ValueError, AttributeError):
+        return _VARIABLE_WIDTH_ESTIMATE
+
+
+def _estimate_bytes_per_row(
+    schema: pa.Schema, sample: Optional[pa.Table] = None
+) -> int:
+    return max(
+        1,
+        sum(
+            _estimate_field_width(
+                field.type, sample.column(field.name) if sample is not None else None
+            )
+            for field in schema
+        ),
+    )
+
+
+def _sample_head(head: Callable[..., pa.Table]) -> Optional[pa.Table]:
+    """Best-effort peek at a few rows to refine the bytes-per-row estimate.
+
+    Uses a tight batch size and no read-ahead so the peek itself can't trigger
+    the wide-row memory blowup this module exists to avoid. Returns None (fall
+    back to the schema-only estimate) if sampling isn't possible for any
+    reason, e.g. an empty dataset.
+    """
+    try:
+        sample = head(
+            _SAMPLE_ROWS,
+            batch_size=_SAMPLE_ROWS,
+            batch_readahead=1,
+            fragment_readahead=1,
+        )
+    except Exception:
+        return None
+    return sample if sample.num_rows > 0 else None
+
+
+def _bounded_scanner_kwargs(
+    schema: pa.Schema, sample: Optional[pa.Table] = None
+) -> dict:
+    """Scanner kwargs that cap in-flight memory for wide rows.
+
+    Narrow datasets keep pyarrow's defaults unchanged (no throughput
+    regression). For wide rows (e.g. embedding columns) pyarrow's default
+    read-ahead buffers many large batches/row-groups at once, which can OOM the
+    client during bulk ingestion, so we shrink the batch size and read-ahead to
+    keep the estimated in-flight memory near the budget.
+
+    Read-ahead (not just batch size) has to drop: pyarrow reads a whole parquet
+    row group at a time and keeps `batch_readahead`/`fragment_readahead` of them
+    resident, so a small batch size alone still pins large row-group buffers.
+
+    `sample`, if given, is a small (see `_SAMPLE_ROWS`) table of rows from the
+    source used to refine the estimate for variable-length list columns (e.g.
+    embeddings stored without a fixed size), whose width the schema alone
+    can't tell us.
+    """
+    bytes_per_row = _estimate_bytes_per_row(schema, sample)
+
+    # If pyarrow's defaults already stay within budget, leave them alone so
+    # narrow datasets keep their throughput. A "unit" of in-flight memory is one
+    # default-sized batch, held `batch_readahead + fragment_readahead` deep.
+    default_in_flight = (
+        _PA_DEFAULT_BATCH_ROWS
+        * bytes_per_row
+        * (_PA_DEFAULT_BATCH_READAHEAD + _PA_DEFAULT_FRAGMENT_READAHEAD)
+    )
+    if default_in_flight <= _SCAN_MEMORY_BUDGET_BYTES:
+        return {}
+
+    # Wide rows: cap batch bytes and pull read-ahead down so only a couple of
+    # large row-group buffers are resident at once.
+    batch_size = min(
+        _PA_DEFAULT_BATCH_ROWS,
+        max(_MIN_BATCH_ROWS, _TARGET_BATCH_BYTES // bytes_per_row),
+    )
+    return {
+        "batch_size": batch_size,
+        "batch_readahead": _WIDE_BATCH_READAHEAD,
+        "fragment_readahead": _WIDE_FRAGMENT_READAHEAD,
+    }
 
 
 @dataclass
@@ -24,19 +508,95 @@ class Scannable:
     rescannable: bool = True
 
 
+def _dataset_scanner_kwargs(data) -> dict:
+    return _bounded_scanner_kwargs(data.schema, _sample_head(data.head))
+
+
 @singledispatch
 def to_scannable(data) -> Scannable:
+    before = len(_registered_modules)
+    _register_optional_converters()
+    if len(_registered_modules) != before:
+        converter = to_scannable.dispatch(type(data))
+        if converter is not to_scannable.dispatch(object):
+            return converter(data)
     # Fallback: try iterable protocol
     if hasattr(data, "__iter__"):
         return _from_iterable(iter(data))
     raise NotImplementedError(f"to_scannable not implemented for type {type(data)}")
 
 
+def _to_scannable_for_append(data, target_schema: pa.Schema) -> Scannable:
+    converter = to_scannable.dispatch(type(data))
+    if converter is to_scannable.dispatch(object):
+        _register_optional_converters()
+        converter = to_scannable.dispatch(type(data))
+    if converter is to_scannable.dispatch(object) and hasattr(data, "__iter__"):
+        return _from_iterable(iter(data), target_schema=target_schema)
+    return converter(data)
+
+
+def _same_reader_type(left: pa.DataType, right: pa.DataType) -> bool:
+    """Compare stream types while allowing nested field nullability differences."""
+    if isinstance(left, pa.BaseExtensionType) and isinstance(
+        right, pa.BaseExtensionType
+    ):
+        return left.extension_name == right.extension_name and _same_reader_type(
+            left.storage_type, right.storage_type
+        )
+    if left.equals(right):
+        return True
+    if left.id != right.id:
+        return False
+    if isinstance(left, pa.DictionaryType) and isinstance(right, pa.DictionaryType):
+        return (
+            left.index_type == right.index_type
+            and left.ordered == right.ordered
+            and _same_reader_type(left.value_type, right.value_type)
+        )
+    if left.num_fields == 0 or left.num_fields != right.num_fields:
+        return False
+    if pa.types.is_fixed_size_list(left) and left.list_size != right.list_size:
+        return False
+    if pa.types.is_union(left) and (
+        left.mode != right.mode or left.type_codes != right.type_codes
+    ):
+        return False
+    if pa.types.is_map(left) and left.keys_sorted != right.keys_sorted:
+        return False
+    return all(
+        left.field(i).name == right.field(i).name
+        and _same_reader_type(left.field(i).type, right.field(i).type)
+        for i in range(left.num_fields)
+    )
+
+
+def _check_reader_batch_types(reader: pa.RecordBatchReader) -> pa.RecordBatchReader:
+    schema = reader.schema
+
+    def batches():
+        for batch in reader:
+            # The Arrow C stream advertises one schema for every batch. A type
+            # mismatch can otherwise reinterpret the batch's buffers as that type.
+            if batch.schema.names != schema.names or not all(
+                _same_reader_type(actual, expected)
+                for actual, expected in zip(batch.schema.types, schema.types)
+            ):
+                raise ValueError(
+                    "Input RecordBatchReader yielded a batch with different field types"
+                    f"\nExpected:\n{schema}\nGot:\n{batch.schema}"
+                )
+            yield batch
+
+    return pa.RecordBatchReader.from_batches(schema, batches())
+
+
 @to_scannable.register(pa.RecordBatchReader)
 def _from_reader(data: pa.RecordBatchReader) -> Scannable:
-    # RecordBatchReader can only be consumed once - not rescannable
+    # RecordBatchReader can only be consumed once - not rescannable.
+    reader = _check_reader_batch_types(data)
     return Scannable(
-        schema=data.schema, num_rows=None, reader=lambda: data, rescannable=False
+        schema=reader.schema, num_rows=None, reader=lambda: reader, rescannable=False
     )
 
 
@@ -56,10 +616,11 @@ def _from_table(data: pa.Table) -> Scannable:
 
 @to_scannable.register(ds.Dataset)
 def _from_dataset(data: ds.Dataset) -> Scannable:
+    scanner_kwargs = _dataset_scanner_kwargs(data)
     return Scannable(
         schema=data.schema,
         num_rows=data.count_rows(),
-        reader=lambda: data.scanner().to_reader(),
+        reader=lambda: data.scanner(**scanner_kwargs).to_reader(),
     )
 
 
@@ -84,9 +645,12 @@ def _from_list(data: list) -> Scannable:
     )
 
 
-@to_scannable.register(dict)
-def _from_dict(data: dict) -> Scannable:
-    raise ValueError("Cannot add a single dictionary to a table. Use a list.")
+@to_scannable.register(Mapping)
+def _from_dict(data: Mapping) -> Scannable:
+    table = to_arrow(data)
+    return Scannable(
+        schema=table.schema, num_rows=table.num_rows, reader=table.to_reader
+    )
 
 
 @to_scannable.register(LanceModel)
@@ -94,26 +658,53 @@ def _from_lance_model(data: LanceModel) -> Scannable:
     raise ValueError("Cannot add a single LanceModel to a table. Use a list.")
 
 
-def _from_iterable(data: Iterator) -> Scannable:
+def _from_iterable(
+    data: Iterator, *, target_schema: Optional[pa.Schema] = None
+) -> Scannable:
     first_item = next(data, None)
     if first_item is None:
         raise ValueError("Cannot create table from empty iterator")
     first = to_arrow(first_item)
+    first_schema = first.schema
+    normalized_lists = (
+        _iterator_list_schema(first_schema, target_schema) is not first_schema
+    )
+    if normalized_lists:
+        first = _without_list_views(first)
+    resolved_nulls = False
+    if target_schema is not None:
+        resolved = _resolve_null_types(first.schema, target_schema)
+        if not resolved.equals(first.schema):
+            first = first.cast(resolved)
+            resolved_nulls = True
     schema = first.schema
 
     def iter():
         yield from first.to_batches()
         for item in data:
             batch = to_arrow(item)
+            _validate_batch_extensions(batch.schema, schema, target_schema)
+            if target_schema is not None:
+                batch = _align_batch_columns(batch, schema)
+            if resolved_nulls or (
+                batch.schema != schema
+                and (
+                    normalized_lists
+                    or any(_has_list_view(field.type) for field in batch.schema)
+                )
+            ):
+                _check_no_added_children(batch.schema, schema)
+            if resolved_nulls or batch.schema != schema:
+                batch = _without_list_views(batch)
             if batch.schema != schema:
                 try:
                     batch = batch.cast(schema)
-                except pa.lib.ArrowInvalid:
+                except pa.ArrowInvalid as error:
                     raise ValueError(
                         f"Input iterator yielded a batch with schema that "
                         f"does not match the schema of other batches.\n"
-                        f"Expected:\n{schema}\nGot:\n{batch.schema}"
-                    )
+                        f"Expected:\n{schema}\nGot:\n{batch.schema}\n{error}"
+                    ) from error
             yield from batch.to_batches()
 
     reader = pa.RecordBatchReader.from_batches(schema, iter())
@@ -123,10 +714,39 @@ def _from_iterable(data: Iterator) -> Scannable:
 _registered_modules: set[str] = set()
 
 
+def _hf_batches(data):
+    if data._indices is None:
+        yield from data.data.to_batches()
+    else:
+        for table in data.with_format("arrow").iter(batch_size=1000):
+            yield from table.to_batches()
+
+
+def _is_duckdb_relation(data) -> bool:
+    for mod_name in ("duckdb", "_duckdb"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            rel_cls = getattr(mod, "DuckDBPyRelation", None)
+            if rel_cls is not None and isinstance(data, rel_cls):
+                return True
+    return False
+
+
+def _duckdb_relation_to_arrow(data) -> pa.Table:
+    if hasattr(data, "to_arrow_table"):
+        return data.to_arrow_table()
+    if hasattr(data, "fetch_arrow_table"):
+        return data.fetch_arrow_table()
+    result = data.arrow()
+    if isinstance(result, pa.RecordBatchReader):
+        return result.read_all()
+    return result
+
+
 def _register_optional_converters():
     """Register converters for optional dependencies that are already imported."""
 
-    if "pandas" in sys.modules and "pandas" not in _registered_modules:
+    if sys.modules.get("pandas") is not None and "pandas" not in _registered_modules:
         _registered_modules.add("pandas")
         import pandas as pd
 
@@ -139,7 +759,7 @@ def _register_optional_converters():
         def _from_pandas(data: pd.DataFrame) -> Scannable:
             return to_scannable(_arrow_from_pandas(data))
 
-    if "polars" in sys.modules and "polars" not in _registered_modules:
+    if sys.modules.get("polars") is not None and "polars" not in _registered_modules:
         _registered_modules.add("polars")
         import polars as pl
 
@@ -161,7 +781,22 @@ def _register_optional_converters():
                 schema=arrow.schema, num_rows=arrow.num_rows, reader=arrow.to_reader
             )
 
-    if "datasets" in sys.modules and "datasets" not in _registered_modules:
+    if sys.modules.get("duckdb") is not None and "duckdb" not in _registered_modules:
+        _registered_modules.add("duckdb")
+        import duckdb
+
+        @to_arrow.register(duckdb.DuckDBPyRelation)
+        def _arrow_from_duckdb(data: duckdb.DuckDBPyRelation) -> pa.Table:
+            return _duckdb_relation_to_arrow(data)
+
+        @to_scannable.register(duckdb.DuckDBPyRelation)
+        def _from_duckdb(data: duckdb.DuckDBPyRelation) -> Scannable:
+            return to_scannable(_arrow_from_duckdb(data))
+
+    if (
+        sys.modules.get("datasets") is not None
+        and "datasets" not in _registered_modules
+    ):
         _registered_modules.add("datasets")
         from datasets import Dataset as HFDataset
         from datasets import DatasetDict as HFDatasetDict
@@ -170,25 +805,47 @@ def _register_optional_converters():
         def _from_hf_dataset(data: HFDataset) -> Scannable:
             table = data.data.table  # Access underlying Arrow table
             return Scannable(
-                schema=table.schema, num_rows=len(data), reader=table.to_reader
+                schema=table.schema,
+                num_rows=len(data),
+                reader=(
+                    table.to_reader
+                    if data._indices is None
+                    else lambda: pa.RecordBatchReader.from_batches(
+                        table.schema, _hf_batches(data)
+                    )
+                ),
             )
 
         @to_scannable.register(HFDatasetDict)
         def _from_hf_dataset_dict(data: HFDatasetDict) -> Scannable:
             # HuggingFace DatasetDict: combine all splits with a 'split' column
-            schema = data[list(data.keys())[0]].features.arrow_schema
-            if "split" not in schema.names:
+            split_schema = None
+            for dataset in data.values():
+                if split_schema is None:
+                    split_schema = dataset.features.arrow_schema
+                elif split_schema != dataset.features.arrow_schema:
+                    # Columns are combined by position, so splits with
+                    # reordered or different columns would mix up values.
+                    raise TypeError(
+                        "All datasets in a HuggingFace DatasetDict must have "
+                        "the same schema"
+                    )
+            if split_schema is None:
+                raise ValueError("Cannot create table from empty DatasetDict")
+            schema = split_schema
+            has_split_column = "split" in schema.names
+            if not has_split_column:
                 schema = schema.append(pa.field("split", pa.string()))
 
             def gen():
                 for split_name, dataset in data.items():
-                    for batch in dataset.data.to_batches():
-                        split_arr = pa.array(
-                            [split_name] * len(batch), type=pa.string()
-                        )
-                        yield pa.RecordBatch.from_arrays(
-                            list(batch.columns) + [split_arr], schema=schema
-                        )
+                    for batch in _hf_batches(dataset):
+                        columns = list(batch.columns)
+                        if not has_split_column:
+                            columns.append(
+                                pa.array([split_name] * len(batch), type=pa.string())
+                            )
+                        yield pa.RecordBatch.from_arrays(columns, schema=schema)
 
             total_rows = sum(len(dataset) for dataset in data.values())
             return Scannable(
@@ -197,16 +854,17 @@ def _register_optional_converters():
                 reader=lambda: pa.RecordBatchReader.from_batches(schema, gen()),
             )
 
-    if "lance" in sys.modules and "lance" not in _registered_modules:
+    if sys.modules.get("lance") is not None and "lance" not in _registered_modules:
         _registered_modules.add("lance")
         import lance
 
         @to_scannable.register(lance.LanceDataset)
         def _from_lance(data: lance.LanceDataset) -> Scannable:
+            scanner_kwargs = _dataset_scanner_kwargs(data)
             return Scannable(
                 schema=data.schema,
                 num_rows=data.count_rows(),
-                reader=lambda: data.scanner().to_reader(),
+                reader=lambda: data.scanner(**scanner_kwargs).to_reader(),
             )
 
 

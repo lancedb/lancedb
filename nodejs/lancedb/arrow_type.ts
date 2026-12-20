@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The LanceDB Authors
+
+import {
+  DataType,
+  Float32,
+  Float64,
+  Int8,
+  Int16,
+  Int32,
+  Uint8,
+  Uint16,
+  Uint32,
+} from "apache-arrow";
+
+const TYPED_ARRAY_PROTOTYPE: object = Object.getPrototypeOf(
+  Int8Array.prototype,
+);
+const TYPED_ARRAY_TAG = Object.getOwnPropertyDescriptor(
+  TYPED_ARRAY_PROTOTYPE,
+  Symbol.toStringTag,
+)!.get!;
+const TYPED_ARRAY_LENGTH = Object.getOwnPropertyDescriptor(
+  TYPED_ARRAY_PROTOTYPE,
+  "length",
+)!.get!;
+
+/** Arrow 15–20 do not expose the LargeList predicate. */
+export function isLargeList(type: DataType): boolean {
+  return (
+    "isLargeList" in DataType &&
+    typeof DataType.isLargeList === "function" &&
+    DataType.isLargeList(type)
+  );
+}
+
+function elementTypeForTag(tag: string): DataType | undefined {
+  switch (tag) {
+    case "Float32Array":
+      return new Float32();
+    case "Float64Array":
+      return new Float64();
+    case "Uint8Array":
+      return new Uint8();
+    case "Uint16Array":
+      return new Uint16();
+    case "Uint32Array":
+      return new Uint32();
+    case "Int8Array":
+      return new Int8();
+    case "Int16Array":
+      return new Int16();
+    case "Int32Array":
+      return new Int32();
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Map a JS TypedArray instance to the corresponding Arrow element type and
+ * length. Returns undefined when the view is not a supported TypedArray.
+ */
+export function typedArrayToArrowType(
+  value: ArrayBufferView,
+): { elementType: DataType; length: number } | undefined {
+  if (!ArrayBuffer.isView(value) || Buffer.isBuffer(value)) {
+    return undefined;
+  }
+  const tag = TYPED_ARRAY_TAG.call(value) as string | undefined;
+  if (tag === undefined) {
+    return undefined;
+  }
+  const elementType = elementTypeForTag(tag);
+  if (elementType === undefined) {
+    return undefined;
+  }
+  return {
+    elementType,
+    length: TYPED_ARRAY_LENGTH.call(value) as number,
+  };
+}

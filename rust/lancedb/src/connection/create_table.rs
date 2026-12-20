@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+use lance::dataset::WriteParams;
+use lance::table::format::BasePath;
 use lance_io::object_store::StorageOptionsProvider;
 
 use crate::{
@@ -11,13 +13,18 @@ use crate::{
     data::scannable::{Scannable, WithEmbeddingsScannable},
     database::{CreateTableMode, CreateTableRequest, Database},
     embeddings::{EmbeddingDefinition, EmbeddingFunction, EmbeddingRegistry},
-    table::WriteOptions,
+    table::{
+        BadVectorValueHandling, WriteOptions,
+        datafusion::bad_vector_values::handle_bad_vector_values_scannable,
+    },
 };
 
 pub struct CreateTableBuilder {
     parent: Arc<dyn Database>,
     embeddings: Vec<(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)>,
     embedding_registry: Arc<dyn EmbeddingRegistry>,
+    on_bad_vector_values: Option<BadVectorValueHandling>,
+    source_collect_threshold_bytes: usize,
     request: CreateTableRequest,
 }
 
@@ -32,8 +39,50 @@ impl CreateTableBuilder {
             parent,
             embeddings: Vec::new(),
             embedding_registry,
+            on_bad_vector_values: Some(BadVectorValueHandling::Error),
+            source_collect_threshold_bytes:
+                crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             request: CreateTableRequest::new(name, data),
         }
+    }
+
+    /// Configure how NaN values and null elements in vector columns are handled.
+    ///
+    /// By default, any vectors containing NaN values or null elements will be
+    /// rejected with an error ([`BadVectorValueHandling::Error`]), since these
+    /// vectors cannot be indexed for search. Whole null vectors are always
+    /// allowed. Call [`CreateTableBuilder::keep_bad_vector_values`] to write NaN
+    /// values and null elements as-is.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use arrow_array::RecordBatch;
+    /// # use lancedb::{Connection, table::BadVectorValueHandling};
+    /// # async fn create(db: &Connection, data: Vec<RecordBatch>) -> lancedb::Result<()> {
+    /// let table = db
+    ///     .create_table("my_table", data)
+    ///     .on_bad_vector_values(BadVectorValueHandling::Drop)
+    ///     .execute()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn on_bad_vector_values(mut self, handling: BadVectorValueHandling) -> Self {
+        self.on_bad_vector_values = Some(handling);
+        self
+    }
+
+    /// Allow NaN values and null elements inside vector columns to be written
+    /// as-is without indexing or searchability.
+    pub fn keep_bad_vector_values(mut self) -> Self {
+        self.on_bad_vector_values = None;
+        self
+    }
+
+    pub(crate) fn with_source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
+        self.source_collect_threshold_bytes = bytes;
+        self
     }
 
     /// Set the mode for creating the table
@@ -45,9 +94,73 @@ impl CreateTableBuilder {
     }
 
     /// Apply the given write options when writing the initial data
+    ///
+    /// LanceDB Enterprise connections reject explicit Lance write parameters with
+    /// [`Error::NotSupported`] instead of silently using server defaults.
     pub fn write_options(mut self, write_options: WriteOptions) -> Self {
         self.request.write_options = write_options;
         self
+    }
+
+    /// Register additional base paths in the new table's manifest.
+    ///
+    /// The bases are written in the same commit that creates the table, so a
+    /// create with data stays a single atomic operation. Blob URIs that fall
+    /// under a registered base are stored relative to it instead of as absolute
+    /// URIs; see [`Table::fetch_blobs`].
+    ///
+    /// Set [`BasePath::id`] to `0` to let Lance assign an ID, or to a unique
+    /// non-zero value. Pass an empty list to leave the request unchanged.
+    ///
+    /// When supplying IDs for multiple bases, use distinct explicit non-zero
+    /// IDs. The pinned Lance release can collide when one base asks for
+    /// automatic allocation (`0`) and another supplies an explicit ID: the
+    /// create fails, the table name can remain listed but unopenable, and
+    /// retrying with distinct explicit IDs succeeds. Automatic allocation for
+    /// every base is supported.
+    ///
+    /// LanceDB Embedded only.
+    ///
+    /// [`Table::fetch_blobs`]: crate::table::Table::fetch_blobs
+    pub fn initial_bases(mut self, bases: Vec<BasePath>) -> Self {
+        let empty = bases.is_empty();
+        self.update_lance_write_params(!empty, |params| {
+            params.initial_bases = (!empty).then_some(bases);
+        });
+        self
+    }
+
+    /// Store blob URIs that sit outside registered blob bases.
+    ///
+    /// The row keeps a reference, so the object has to stay readable.
+    /// [`Table::fetch_blobs`] reads from that location. Defaults to `false`.
+    ///
+    /// The opt-in covers only the rows written by this create. A later `add`
+    /// must enable it again.
+    ///
+    /// LanceDB Embedded only.
+    ///
+    /// [`Table::fetch_blobs`]: crate::table::Table::fetch_blobs
+    pub fn allow_external_blob_outside_bases(mut self, allow: bool) -> Self {
+        self.update_lance_write_params(allow, |params| {
+            params.allow_external_blob_outside_bases = allow;
+        });
+        self
+    }
+
+    /// Apply `update` to the Lance write parameters, creating them only when
+    /// `create` is set. A no-op call on a request that has no write parameters
+    /// leaves it that way, so default creation does not look customized.
+    fn update_lance_write_params(&mut self, create: bool, update: impl FnOnce(&mut WriteParams)) {
+        if !create && self.request.write_options.lance_write_params.is_none() {
+            return;
+        }
+        update(
+            self.request
+                .write_options
+                .lance_write_params
+                .get_or_insert_default(),
+        );
     }
 
     /// Set an option for the storage layer.
@@ -69,6 +182,8 @@ impl CreateTableBuilder {
     }
 
     /// Set multiple options for the storage layer.
+    ///
+    /// Table-level storage options are not supported by LanceDB Enterprise connections.
     ///
     /// Options already set on the connection will be inherited by the table,
     /// but can be overridden here.
@@ -156,18 +271,24 @@ impl CreateTableBuilder {
             self.request.data = wrapped_data;
         }
 
+        if let Some(handling) = self.on_bad_vector_values {
+            self.request.data = handle_bad_vector_values_scannable(self.request.data, handling);
+        }
+
         Ok(Table::new_with_embedding_registry(
             parent.create_table(self.request).await?,
             parent,
             embedding_registry,
-        ))
+        )
+        .with_source_collect_threshold_bytes(self.source_collect_threshold_bytes))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use arrow_array::{
-        Array, FixedSizeListArray, Float32Array, RecordBatch, RecordBatchIterator, record_batch,
+        Array, FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator,
+        cast::AsArray, record_batch, types::Int32Type,
     };
     use arrow_schema::{ArrowError, DataType, Field, Schema};
     use futures::TryStreamExt;
@@ -200,6 +321,35 @@ mod tests {
         let table = db.open_table("name").execute().await.unwrap();
         assert_eq!(table.schema().await.unwrap(), schema);
         assert_eq!(table.count_rows(None).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn create_table_in_named_memory_database() {
+        let db = connect("memory://foo").execute().await.unwrap();
+        let batch = record_batch!(("id", Int64, [1, 2, 3])).unwrap();
+
+        let table = db.create_table("my_table", batch).execute().await.unwrap();
+
+        assert_eq!(table.uri().await.unwrap(), "memory://foo/my_table.lance");
+        assert_eq!(table.count_rows(None).await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn create_table_with_default_blob_base_options() {
+        // Explicit empty bases and opt-out follow the ordinary create path: no
+        // write parameters are attached just because the fluent methods ran.
+        let db = connect("memory://").execute().await.unwrap();
+        let batch = record_batch!(("id", Int64, [1, 2, 3])).unwrap();
+
+        let table = db
+            .create_table("no_bases", batch)
+            .initial_bases(Vec::new())
+            .allow_external_blob_outside_bases(false)
+            .execute()
+            .await
+            .unwrap();
+
+        assert_eq!(table.count_rows(None).await.unwrap(), 3);
     }
 
     async fn test_create_table_with_data<T>(data: T)
@@ -397,6 +547,105 @@ mod tests {
 
     #[tokio::test]
     #[rstest::rstest]
+    #[case::non_nullable_list_item(DataType::new_fixed_size_list(DataType::Float32, 2, false))]
+    #[case::renamed_list_item(DataType::FixedSizeList(
+        Arc::new(Field::new("element", DataType::Float32, true)),
+        2
+    ))]
+    #[case::string_view(DataType::Utf8View)]
+    async fn test_create_table_exist_ok_with_lance_normalized_type(#[case] data_type: DataType) {
+        let tmp_dir = tempdir().unwrap();
+        let uri = tmp_dir.path().to_str().unwrap();
+        let db = connect(uri).execute().await.unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("x", data_type.clone(), false)]));
+        db.create_empty_table("test", schema.clone())
+            .execute()
+            .await
+            .unwrap();
+        db.create_empty_table("test", schema)
+            .mode(CreateTableMode::exist_ok(|req| req))
+            .execute()
+            .await
+            .unwrap();
+
+        let nullable_schema = Arc::new(Schema::new(vec![Field::new("x", data_type, true)]));
+        let result = db
+            .create_empty_table("test", nullable_schema)
+            .mode(CreateTableMode::exist_ok(|req| req))
+            .execute()
+            .await;
+        assert!(matches!(result, Err(Error::Schema { .. })));
+    }
+
+    /// `exist_ok` must reopen the table at the requested location, not the one at the
+    /// default location of a table with the same name.
+    #[tokio::test]
+    #[rstest::rstest]
+    #[case::original_schema(false)]
+    #[case::normalized_schema(true)]
+    async fn test_create_table_exist_ok_opens_requested_location(#[case] nullable_item: bool) {
+        let tmp_dir = tempdir().unwrap();
+        let db = connect(tmp_dir.path().join("db").to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let location = tmp_dir.path().join("elsewhere").join("test.lance");
+        let location = location.to_str().unwrap();
+
+        let item = Arc::new(Field::new("item", DataType::Float32, nullable_item));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("vector", DataType::FixedSizeList(item.clone(), 2), false),
+        ]));
+        let batch_with_id = |id: i32| {
+            let vector = FixedSizeListArray::new(
+                item.clone(),
+                2,
+                Arc::new(Float32Array::from(vec![1.0, 2.0])),
+                None,
+            );
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int32Array::from(vec![id])), Arc::new(vector)],
+            )
+            .unwrap()
+        };
+        db.create_table("test", batch_with_id(10))
+            .execute()
+            .await
+            .unwrap();
+        db.create_table("test", batch_with_id(20))
+            .location(location)
+            .execute()
+            .await
+            .unwrap();
+
+        let table = db
+            .create_empty_table("test", schema.clone())
+            .location(location)
+            .mode(CreateTableMode::exist_ok(|req| req))
+            .execute()
+            .await
+            .unwrap();
+
+        assert_eq!(table.uri().await.unwrap(), location);
+        let batches = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let ids = batches
+            .iter()
+            .flat_map(|batch| batch["id"].as_primitive::<Int32Type>().values().to_vec())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [20]);
+    }
+
+    #[tokio::test]
+    #[rstest::rstest]
     #[case(LanceFileVersion::Legacy)]
     #[case(LanceFileVersion::Stable)]
     async fn test_create_table_with_storage_version(
@@ -427,10 +676,9 @@ mod tests {
             .await
             .unwrap()
             .data_storage_format
-            .lance_file_version()
-            .unwrap();
+            .lance_file_format();
         // Compare resolved versions since Stable/Next are aliases that resolve at storage time
-        assert_eq!(storage_format.resolve(), data_storage_version.resolve());
+        assert_eq!(storage_format, data_storage_version.resolve());
     }
 
     /// Helper to get the auto cleanup config keys from a table's manifest
@@ -867,5 +1115,106 @@ mod tests {
             .downcast_ref::<FixedSizeListArray>()
             .unwrap();
         assert_eq!(embedding_col.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn create_table_rejects_nan_vectors_by_default_and_allows_keep() {
+        let dir = tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("vec", DataType::FixedSizeList(item.clone(), 2), true),
+        ]));
+
+        let nan_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        item.clone(),
+                        2,
+                        Arc::new(Float32Array::from(vec![1.0, f32::NAN])),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let err = conn
+            .create_table("nan_default", nan_batch.clone())
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("NaN or null"),
+            "expected NaN or null error, got: {err}"
+        );
+
+        let null_elem_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![2])),
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        item.clone(),
+                        2,
+                        Arc::new(Float32Array::from(vec![Some(1.0), None])),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let err = conn
+            .create_table("null_elem", null_elem_batch)
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("NaN or null"),
+            "expected NaN or null error, got: {err}"
+        );
+
+        // Whole-null parent vectors are allowed by default.
+        let whole_null_batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![3])),
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        item,
+                        2,
+                        Arc::new(Float32Array::from(vec![0.0, 0.0])),
+                        Some(arrow_buffer::NullBuffer::from(vec![false])),
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let tbl = conn
+            .create_table("whole_null", whole_null_batch)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(tbl.count_rows(None).await.unwrap(), 1);
+
+        // Opting into keep_bad_vector_values allows creating with NaN vectors.
+        let kept_tbl = conn
+            .create_table("nan_keep", nan_batch)
+            .keep_bad_vector_values()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(kept_tbl.count_rows(None).await.unwrap(), 1);
     }
 }

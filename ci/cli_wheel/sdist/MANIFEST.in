@@ -1,0 +1,6 @@
+include Cargo.toml Cargo.lock rust-toolchain.toml CLI_VERSION
+graft rust
+# Cargo reads the manifests and targets of sibling workspace members when resolving the lockfile.
+recursive-include nodejs *.toml *.rs
+recursive-include python *.toml *.rs
+recursive-include docs/web-tests *.toml *.rs

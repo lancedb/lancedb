@@ -1,15 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+};
 
 use crate::{
     arrow::RecordBatchStream, error::PythonErrorExt, runtime::future_into_py, table::Table,
 };
-use arrow::pyarrow::{PyArrowType, ToPyArrow};
+use arrow::{
+    array::{Array, ArrayData, UInt64Array},
+    datatypes::DataType,
+    pyarrow::{PyArrowType, ToPyArrow},
+};
+use lance_table::{
+    format::RowIdMeta,
+    rowids::{RowIdSequence, write_row_ids},
+    transaction::{Operation, Transaction},
+};
+use lance_table_runtime::{CommitBuilder, TableSession};
 use lancedb::{
     dataloader::permutation::{
-        builder::{PermutationBuilder as LancePermutationBuilder, ShuffleStrategy},
+        builder::{
+            PermutationBuilder as LancePermutationBuilder, PermutationPersistMode,
+            PermutationPersistOptions, ShuffleStrategy,
+        },
         reader::PermutationReader,
         split::{SplitSizes, SplitStrategy},
     },
@@ -17,7 +33,7 @@ use lancedb::{
 };
 use pyo3::{
     Bound, PyAny, PyRef, PyRefMut, PyResult, Python,
-    exceptions::PyRuntimeError,
+    exceptions::{PyRuntimeError, PyValueError},
     pyclass, pymethods,
     types::{PyAnyMethods, PyDict, PyDictMethods, PyType},
 };
@@ -79,13 +95,14 @@ impl PyAsyncPermutationBuilder {
 
 #[pymethods]
 impl PyAsyncPermutationBuilder {
-    #[pyo3(signature = (*, ratios=None, counts=None, fixed=None, seed=None, split_names=None))]
+    #[pyo3(signature = (*, ratios=None, counts=None, fixed=None, seed=None, clump_size=None, split_names=None))]
     pub fn split_random(
         slf: PyRefMut<'_, Self>,
         ratios: Option<Vec<f64>>,
         counts: Option<Vec<u64>>,
         fixed: Option<u64>,
         seed: Option<u64>,
+        clump_size: Option<u64>,
         split_names: Option<Vec<String>>,
     ) -> PyResult<Self> {
         // Check that exactly one split type is provided
@@ -111,18 +128,26 @@ impl PyAsyncPermutationBuilder {
         };
 
         slf.modify(|builder| {
-            builder.with_split_strategy(SplitStrategy::Random { seed, sizes }, split_names)
+            builder.with_split_strategy(
+                SplitStrategy::Random {
+                    seed,
+                    sizes,
+                    clump_size,
+                },
+                split_names,
+            )
         })
     }
 
-    #[pyo3(signature = (columns, split_weights, *, discard_weight=0, split_names=None))]
+    #[pyo3(signature = (columns, split_weights, *, discard_weight=None, split_names=None))]
     pub fn split_hash(
         slf: PyRefMut<'_, Self>,
         columns: Vec<String>,
         split_weights: Vec<u64>,
-        discard_weight: u64,
+        discard_weight: Option<u64>,
         split_names: Option<Vec<String>>,
     ) -> PyResult<Self> {
+        let discard_weight = discard_weight.unwrap_or(0);
         slf.modify(|builder| {
             builder.with_split_strategy(
                 SplitStrategy::Hash {
@@ -170,6 +195,50 @@ impl PyAsyncPermutationBuilder {
         })
     }
 
+    #[pyo3(signature = (num_samples, *, ratios=None, counts=None, fixed=None, seed=None, split_names=None))]
+    pub fn bootstrap_sample(
+        slf: PyRefMut<'_, Self>,
+        num_samples: u64,
+        ratios: Option<Vec<f64>>,
+        counts: Option<Vec<u64>>,
+        fixed: Option<u64>,
+        seed: Option<u64>,
+        split_names: Option<Vec<String>>,
+    ) -> PyResult<Self> {
+        // Check that exactly one split type is provided
+        let split_args_count = [ratios.is_some(), counts.is_some(), fixed.is_some()]
+            .iter()
+            .filter(|&&x| x)
+            .count();
+
+        if split_args_count != 1 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "Exactly one of 'ratios', 'counts', or 'fixed' must be provided",
+            ));
+        }
+
+        let sizes = if let Some(ratios) = ratios {
+            SplitSizes::Percentages(ratios)
+        } else if let Some(counts) = counts {
+            SplitSizes::Counts(counts)
+        } else if let Some(fixed) = fixed {
+            SplitSizes::Fixed(fixed)
+        } else {
+            unreachable!("One of the split arguments must be provided");
+        };
+
+        slf.modify(|builder| {
+            builder.with_split_strategy(
+                SplitStrategy::Bootstrap {
+                    num_samples,
+                    sizes,
+                    seed,
+                },
+                split_names,
+            )
+        })
+    }
+
     pub fn split_calculated(
         slf: PyRefMut<'_, Self>,
         calculation: String,
@@ -192,6 +261,41 @@ impl PyAsyncPermutationBuilder {
 
     pub fn filter(slf: PyRefMut<'_, Self>, filter: String) -> PyResult<Self> {
         slf.modify(|builder| builder.with_filter(filter))
+    }
+
+    pub fn use_scalar_index(slf: PyRefMut<'_, Self>, enabled: bool) -> PyResult<Self> {
+        slf.modify(|builder| builder.with_use_scalar_index(enabled))
+    }
+
+    /// Store the permutation table in a database.
+    ///
+    /// This is only supported for embedded databases. The destination table is
+    /// created in the selected namespace, and an existing table is replaced only
+    /// when ``mode="overwrite"`` is explicit.
+    #[pyo3(signature = (db, table_name, *, namespace_path=None, mode="create"))]
+    pub fn persist(
+        slf: PyRefMut<'_, Self>,
+        db: PyRef<'_, crate::connection::Connection>,
+        table_name: String,
+        namespace_path: Option<Vec<String>>,
+        mode: &str,
+    ) -> PyResult<Self> {
+        let mode = match mode {
+            "create" => PermutationPersistMode::Create,
+            "overwrite" => PermutationPersistMode::Overwrite,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "Invalid mode {other}; expected 'create' or 'overwrite'"
+                )));
+            }
+        };
+        let database = db.database()?;
+        let options = PermutationPersistOptions {
+            namespace_path: namespace_path.unwrap_or_default(),
+            mode,
+        };
+
+        slf.modify(|builder| builder.persist_with_options(database, table_name, options))
     }
 
     pub fn execute(slf: PyRefMut<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
@@ -239,6 +343,105 @@ impl PyPermutationReader {
 
 #[pymethods]
 impl PyPermutationReader {
+    /// Restore the source row IDs on a fresh memory table rebuilt from its
+    /// Arrow rows. Use stable IDs so they remain independent of how that
+    /// write divided the data into fragments.
+    #[staticmethod]
+    fn _restore_memory_row_ids<'py>(
+        table: Bound<'py, PyAny>,
+        row_ids: PyArrowType<ArrayData>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let table = table_from_py(table)?;
+        let inner = table.borrow().inner_ref()?.clone();
+        if row_ids.0.data_type() != &DataType::UInt64 {
+            return Err(PyValueError::new_err("Expected uint64 permutation row IDs"));
+        }
+        let ids = UInt64Array::from(row_ids.0);
+        future_into_py(table.py(), async move {
+            let dataset = inner
+                .dataset()
+                .ok_or_else(|| PyValueError::new_err("Expected a native in-memory table"))?
+                .get()
+                .await
+                .infer_error()?;
+            let manifest = dataset.manifest();
+            if !dataset.uri().starts_with("memory://")
+                || manifest.version != 1
+                || manifest.uses_stable_row_ids()
+            {
+                return Err(PyValueError::new_err(
+                    "Can only restore row IDs on a fresh in-memory table",
+                ));
+            }
+            if ids.null_count() != 0 {
+                return Err(PyValueError::new_err(
+                    "In-memory permutation row IDs must be non-null",
+                ));
+            }
+            let values: &[u64] = ids.values();
+            // The ordinary storage-order scan produces ascending IDs. Only
+            // allocate a set to validate uniqueness for other row orderings.
+            let highest = if values.windows(2).all(|pair| pair[0] < pair[1]) {
+                values.last().copied()
+            } else {
+                let unique = values.iter().copied().collect::<HashSet<_>>();
+                if unique.len() != values.len() {
+                    return Err(PyValueError::new_err(
+                        "In-memory permutation row IDs must be unique",
+                    ));
+                }
+                unique.into_iter().max()
+            };
+            let next_row_id = match highest {
+                Some(id) => id.checked_add(1).ok_or_else(|| {
+                    PyValueError::new_err("In-memory permutation row ID is out of range")
+                })?,
+                None => 0,
+            };
+
+            let mut remaining = values;
+            let mut fragments = manifest.fragments.as_ref().clone();
+            for fragment in &mut fragments {
+                let row_count = fragment.physical_rows.ok_or_else(|| {
+                    PyValueError::new_err("Missing row count in rebuilt in-memory table")
+                })?;
+                let (fragment_ids, rest) =
+                    remaining.split_at_checked(row_count).ok_or_else(|| {
+                        PyValueError::new_err("In-memory table and its row IDs differ in length")
+                    })?;
+                fragment.row_id_meta = Some(RowIdMeta::Inline(
+                    write_row_ids(&RowIdSequence::from(fragment_ids)).into(),
+                ));
+                remaining = rest;
+            }
+            if !remaining.is_empty() {
+                return Err(PyValueError::new_err(
+                    "In-memory table and its row IDs differ in length",
+                ));
+            }
+            let transaction = Transaction::new(
+                manifest.version,
+                Operation::Merge {
+                    fragments,
+                    schema: manifest.schema.clone(),
+                    preserves_nullability: true,
+                },
+                None,
+            );
+            let session = dataset.session();
+            let table_session: &TableSession = session.as_ref().as_ref();
+            CommitBuilder::new(dataset.uri())
+                .with_session(Arc::new(table_session.clone()))
+                .with_max_retries(0)
+                .with_stable_row_id_migration_activation(next_row_id)
+                .execute(transaction)
+                .await
+                .map_err(lancedb::error::Error::from)
+                .infer_error()?;
+            inner.base_table().checkout_latest().await.infer_error()
+        })
+    }
+
     #[classmethod]
     pub fn from_tables<'py>(
         cls: &Bound<'py, PyType>,
@@ -260,7 +463,9 @@ impl PyPermutationReader {
                     .await
                     .infer_error()?
             } else {
-                PermutationReader::identity(base_table).await
+                PermutationReader::identity(base_table)
+                    .await
+                    .infer_error()?
             };
             Ok(Self::from_reader(reader))
         })

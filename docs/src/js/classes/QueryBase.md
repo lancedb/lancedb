@@ -38,13 +38,19 @@ protected inner: NativeQueryType | Promise<NativeQueryType>;
 ### analyzePlan()
 
 ```ts
-analyzePlan(): Promise<string>
+analyzePlan(distributedMetrics?): Promise<string>
 ```
 
 Executes the query and returns the physical query plan annotated with runtime metrics.
 
 This is useful for debugging and performance analysis, as it shows how the query was executed
 and includes metrics such as elapsed time, rows processed, and I/O statistics.
+
+#### Parameters
+
+* **distributedMetrics?**: [`AnalyzePlanDistributedMetrics`](../type-aliases/AnalyzePlanDistributedMetrics.md)
+    How distributed worker metrics are displayed for remote query plans.
+    Defaults to `"aggregate"`.
 
 #### Returns
 
@@ -75,6 +81,56 @@ AnalyzeExec verbose=true, metrics=[]
        KNNVectorDistance: metric=l2, metrics=[output_rows=1, elapsed_compute=114.333µs, output_batches=1]
         LanceScan: uri=/path/to/data, projection=[vector], row_id=true, row_addr=false, ordered=false, metrics=[output_rows=1, elapsed_compute=103.626µs, bytes_read=549, iops=2, requests=2]
 ```
+
+***
+
+### batchReadahead()
+
+```ts
+batchReadahead(readahead): this
+```
+
+Set how many batches an Embedded scan decodes ahead of the reader.
+
+Applies to the same calls and has the same limits as
+[QueryBase#ioBufferSize](QueryBase.md#iobuffersize).
+
+#### Parameters
+
+* **readahead**: `undefined` \| `null` \| `number` \| `bigint`
+    A positive number of batches, as a safe integer or a
+    `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the default.
+
+#### Returns
+
+`this`
+
+***
+
+### batchSizeBytes()
+
+```ts
+batchSizeBytes(size): this
+```
+
+Set a target size in bytes for each batch an Embedded scan reads.
+
+This is a soft target, not a hard cap. A scan still returns rows larger
+than the target, and tables written with Lance file format 2.0 ignore
+the setting and log a warning. The row limit from
+`maxBatchLength` still applies, and a batch ends at whichever limit it
+reaches first. Applies to the same calls and has the same limits as
+[QueryBase#ioBufferSize](QueryBase.md#iobuffersize).
+
+#### Parameters
+
+* **size**: `undefined` \| `null` \| `number` \| `bigint`
+    A positive number of bytes, as a safe integer or a
+    `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the default.
+
+#### Returns
+
+`this`
 
 ***
 
@@ -140,6 +196,68 @@ const plan = await table.query().nearestTo([0.5, 0.2]).explainPlan();
 
 ***
 
+### fragmentReadahead()
+
+```ts
+fragmentReadahead(readahead): this
+```
+
+Set how many fragments an Embedded scan reads from storage at the same
+time.
+
+This also applies when the scan keeps storage order. Set it to `1` to
+read one fragment at a time. Applies to the same calls and has the same
+limits as [QueryBase#ioBufferSize](QueryBase.md#iobuffersize).
+
+#### Parameters
+
+* **readahead**: `undefined` \| `null` \| `number` \| `bigint`
+    A positive number of fragments, as a safe integer or
+    a `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the
+    default.
+
+#### Returns
+
+`this`
+
+***
+
+### ioBufferSize()
+
+```ts
+ioBufferSize(size): this
+```
+
+Set the most bytes an Embedded scan buffers from storage before it waits
+for the reader to catch up.
+
+This bounds the storage I/O buffer only, not the memory of the whole
+process. The setting applies to `toArrow`, `toArray`, batch iteration,
+`toResult`, `toPage`, `explainPlan`, `analyzePlan` and `outputSchema`.
+
+Only Embedded base-table scans support it. On an Enterprise table the
+query fails with `NotSupportedError` before any request is sent. On
+a table with an RTE write spec the query fails the same way unless it
+calls `useRTE(false)` to scan the base table.
+
+#### Parameters
+
+* **size**: `undefined` \| `null` \| `number` \| `bigint`
+    A positive number of bytes, as a safe integer or a
+    `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the default.
+
+#### Returns
+
+`this`
+
+#### Example
+
+```ts
+const rows = await table.query().ioBufferSize(32 * 1024 * 1024).toArray();
+```
+
+***
+
 ### outputSchema()
 
 ```ts
@@ -178,16 +296,24 @@ You can also use this method to create new "dynamic" columns based on your exist
 For example, you may not care about "a" or "b" but instead simply want "a + b".  This is often
 seen in the SELECT clause of an SQL query (e.g. `SELECT a+b FROM my_table`).
 
-To create dynamic columns you can pass in a Map<string, string>.  A column will be returned
-for each entry in the map.  The key provides the name of the column.  The value is
-an SQL string used to specify how the column is calculated.
+To create dynamic columns you can pass in a Map<string, string | Expr>.  A column will be
+returned for each entry in the map.  The key provides the name of the column.  The value is
+an SQL string or an `Expr` that specifies how the column is calculated.  An `Expr` built
+with `col` keeps the exact, case-sensitive column name.
 
 For example, an SQL query might state `SELECT a + b AS combined, c`.  The equivalent
-input to this method would be:
+input to this method would be `new Map([["combined", "a + b"], ["c", "c"]])`.
+
+Columns will always be returned in the order given, even if that order is different than
+the order used when adding the data.
+
+Note that you can pass in a `Record<string, string | Expr>` (e.g. an object literal). This
+method uses `Object.entries` which should preserve the insertion order of the object.
+However, object insertion order is easy to get wrong and `Map` is more foolproof.
 
 #### Parameters
 
-* **columns**: `string` \| `string`[] \| `Record`&lt;`string`, `string`&gt; \| `Map`&lt;`string`, `string`&gt;
+* **columns**: `string` \| `string`[] \| `Map`&lt;`string`, `string` \| [`Expr`](Expr.md)&gt; \| `Record`&lt;`string`, `string` \| [`Expr`](Expr.md)&gt;
 
 #### Returns
 
@@ -196,14 +322,8 @@ input to this method would be:
 #### Example
 
 ```ts
-new Map([["combined", "a + b"], ["c", "c"]])
-
-Columns will always be returned in the order given, even if that order is different than
-the order used when adding the data.
-
-Note that you can pass in a `Record<string, string>` (e.g. an object literal). This method
-uses `Object.entries` which should preserve the insertion order of the object.  However,
-object insertion order is easy to get wrong and `Map` is more foolproof.
+table.query().select(new Map([["combined", "a + b"], ["c", "c"]]));
+table.query().select({ id: "id", doubled: col("unitPrice").mul(2) });
 ```
 
 ***
@@ -245,6 +365,49 @@ Collect the results as an Arrow
 #### See
 
 ArrowTable.
+
+Empty results retain the query's output schema.
+
+***
+
+### toResult()
+
+```ts
+toResult(options?): Promise<QueryResult>
+```
+
+Stream one execution and read its metadata after successful exhaustion.
+Tracking is off by default. Set `trackTotalHits` to `true` for an exact count
+before offset and limit, or to a positive integer for a capped count.
+At the cap, `totalHits.relation` is `"gte"`.
+
+Embedded supports counts for unfiltered scans, scans with deterministic scalar
+filters, and row-level full-text searches for a single term or a positive OR
+of terms with supported prefilters. Requesting a count on an Enterprise table
+or an unsupported query, such as vector or hybrid search, throws
+`UnsupportedMetadataError`.
+
+Counting can continue after the last data batch. Consume the iterator to EOF
+or await `result.finish()` before calling `result.metadata()`.
+
+#### Parameters
+
+* **options?**
+
+* **options.timeoutMs?**: `number`
+
+* **options.trackTotalHits?**: `number` \| `bigint` \| `boolean`
+
+#### Returns
+
+`Promise`&lt;[`QueryResult`](QueryResult.md)&gt;
+
+#### Example
+
+```ts
+const result = await table.query().limit(1).toResult({ trackTotalHits: 100n });
+const hits = (await result.finish()).totalHits;
+```
 
 ***
 

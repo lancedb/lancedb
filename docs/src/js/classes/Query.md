@@ -33,13 +33,19 @@ protected inner: Query | Promise<Query>;
 ### analyzePlan()
 
 ```ts
-analyzePlan(): Promise<string>
+analyzePlan(distributedMetrics?): Promise<string>
 ```
 
 Executes the query and returns the physical query plan annotated with runtime metrics.
 
 This is useful for debugging and performance analysis, as it shows how the query was executed
 and includes metrics such as elapsed time, rows processed, and I/O statistics.
+
+#### Parameters
+
+* **distributedMetrics?**: [`AnalyzePlanDistributedMetrics`](../type-aliases/AnalyzePlanDistributedMetrics.md)
+    How distributed worker metrics are displayed for remote query plans.
+    Defaults to `"aggregate"`.
 
 #### Returns
 
@@ -74,6 +80,64 @@ AnalyzeExec verbose=true, metrics=[]
 #### Inherited from
 
 `StandardQueryBase.analyzePlan`
+
+***
+
+### batchReadahead()
+
+```ts
+batchReadahead(readahead): this
+```
+
+Set how many batches an Embedded scan decodes ahead of the reader.
+
+Applies to the same calls and has the same limits as
+[QueryBase#ioBufferSize](QueryBase.md#iobuffersize).
+
+#### Parameters
+
+* **readahead**: `undefined` \| `null` \| `number` \| `bigint`
+    A positive number of batches, as a safe integer or a
+    `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the default.
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.batchReadahead`
+
+***
+
+### batchSizeBytes()
+
+```ts
+batchSizeBytes(size): this
+```
+
+Set a target size in bytes for each batch an Embedded scan reads.
+
+This is a soft target, not a hard cap. A scan still returns rows larger
+than the target, and tables written with Lance file format 2.0 ignore
+the setting and log a warning. The row limit from
+`maxBatchLength` still applies, and a batch ends at whichever limit it
+reaches first. Applies to the same calls and has the same limits as
+[QueryBase#ioBufferSize](QueryBase.md#iobuffersize).
+
+#### Parameters
+
+* **size**: `undefined` \| `null` \| `number` \| `bigint`
+    A positive number of bytes, as a safe integer or a
+    `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the default.
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.batchSizeBytes`
 
 ***
 
@@ -150,17 +214,31 @@ const plan = await table.query().nearestTo([0.5, 0.2]).explainPlan();
 ### fastSearch()
 
 ```ts
-fastSearch(): this
+fastSearch(enabled?): this
 ```
 
-Skip searching un-indexed data. This can make search faster, but will miss
-any data that is not yet indexed.
+Control whether this query skips unindexed data. Skipping it can make
+search faster at the cost of missing rows that have not been indexed yet.
 
-Use [Table#optimize](Table.md#optimize) to index all un-indexed data.
+Without a call to this method, Enterprise uses the deployment default
+and Embedded allows searching unindexed data. Use [Table#optimize](Table.md#optimize)
+to index unindexed data.
+
+#### Parameters
+
+* **enabled?**: `boolean`
+    Pass `false` to allow searching unindexed data.
+    Defaults to `true` when called without an argument.
 
 #### Returns
 
 `this`
+
+#### Example
+
+```ts
+const results = await table.vectorSearch(vector).fastSearch(false).toArray();
+```
 
 #### Inherited from
 
@@ -198,6 +276,36 @@ Use `where` instead
 
 ***
 
+### fragmentReadahead()
+
+```ts
+fragmentReadahead(readahead): this
+```
+
+Set how many fragments an Embedded scan reads from storage at the same
+time.
+
+This also applies when the scan keeps storage order. Set it to `1` to
+read one fragment at a time. Applies to the same calls and has the same
+limits as [QueryBase#ioBufferSize](QueryBase.md#iobuffersize).
+
+#### Parameters
+
+* **readahead**: `undefined` \| `null` \| `number` \| `bigint`
+    A positive number of fragments, as a safe integer or
+    a `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the
+    default.
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.fragmentReadahead`
+
+***
+
 ### fullTextSearch()
 
 ```ts
@@ -217,6 +325,46 @@ fullTextSearch(query, options?): this
 #### Inherited from
 
 `StandardQueryBase.fullTextSearch`
+
+***
+
+### ioBufferSize()
+
+```ts
+ioBufferSize(size): this
+```
+
+Set the most bytes an Embedded scan buffers from storage before it waits
+for the reader to catch up.
+
+This bounds the storage I/O buffer only, not the memory of the whole
+process. The setting applies to `toArrow`, `toArray`, batch iteration,
+`toResult`, `toPage`, `explainPlan`, `analyzePlan` and `outputSchema`.
+
+Only Embedded base-table scans support it. On an Enterprise table the
+query fails with `NotSupportedError` before any request is sent. On
+a table with an RTE write spec the query fails the same way unless it
+calls `useRTE(false)` to scan the base table.
+
+#### Parameters
+
+* **size**: `undefined` \| `null` \| `number` \| `bigint`
+    A positive number of bytes, as a safe integer or a
+    `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the default.
+
+#### Returns
+
+`this`
+
+#### Example
+
+```ts
+const rows = await table.query().ioBufferSize(32 * 1024 * 1024).toArray();
+```
+
+#### Inherited from
+
+`StandardQueryBase.ioBufferSize`
 
 ***
 
@@ -245,6 +393,28 @@ called then every valid row from the table will be returned.
 
 ***
 
+### maxResults()
+
+```ts
+maxResults(maxResults): this
+```
+
+Cap the total number of rows emitted across all pages.
+
+#### Parameters
+
+* **maxResults**: `number`
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.maxResults`
+
+***
+
 ### nearestTo()
 
 ```ts
@@ -254,6 +424,8 @@ nearestTo(vector): VectorQuery
 Find the nearest vectors to the given query vector.
 
 This converts the query from a plain query to a vector query.
+The returned builder starts with the options set on this query, even if
+the vector is provided as a promise.
 
 This method will attempt to convert the input to the query vector
 expected by the embedding model.  If the input cannot be converted
@@ -307,11 +479,18 @@ a default `limit` of 10 will be used.
 nearestToText(query, columns?): Query
 ```
 
+Add a full text search to this query.
+
 #### Parameters
 
 * **query**: `string` \| [`FullTextQuery`](../interfaces/FullTextQuery.md)
+    the text to search for, or a structured [FullTextQuery](../interfaces/FullTextQuery.md)
 
 * **columns?**: `string`[]
+    the columns to search. For a [FullTextQuery](../interfaces/FullTextQuery.md) these
+    must match the query's own column(s), in the same order for a
+    [MultiMatchQuery](MultiMatchQuery.md), or a "Conflicting columns" error is thrown.
+    Omit them to search the query's own columns.
 
 #### Returns
 
@@ -336,6 +515,10 @@ This is useful for pagination.
 #### Returns
 
 `this`
+
+#### Throws
+
+Error if `offset` is not an integer between 0 and 4294967295.
 
 #### Inherited from
 
@@ -367,6 +550,30 @@ This query builder.
 
 ***
 
+### orderedResults()
+
+```ts
+orderedResults(ordered): this
+```
+
+Require vector or full-text hits in rank order (the default).
+Set false when you only need the selected rows and scores. The engine
+may then return the hits in any order. Explicit sort keys take precedence.
+
+#### Parameters
+
+* **ordered**: `boolean`
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.orderedResults`
+
+***
+
 ### outputSchema()
 
 ```ts
@@ -390,6 +597,87 @@ An Arrow Schema describing the output columns.
 
 ***
 
+### pageToken()
+
+```ts
+pageToken(token): this
+```
+
+Resume a cursor-paginated query from the previous page's opaque token.
+
+#### Parameters
+
+* **token**: `string`
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.pageToken`
+
+***
+
+### paginate()
+
+```ts
+paginate(pageSize, options?): this
+```
+
+Enable snapshot-bound cursor pagination returning at most `pageSize` rows per page.
+
+Execute paginated queries with [toPage](Query.md#topage) or [toResult](Query.md#toresult).
+Cannot be combined with explicit [limit](Query.md#limit) or [offset](Query.md#offset);
+use `options.maxResults` or [maxResults](Query.md#maxresults) for a total cap across pages.
+
+#### Parameters
+
+* **pageSize**: `number`
+
+* **options?**
+
+* **options.maxResults?**: `number`
+
+* **options.pageToken?**: `string`
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.paginate`
+
+***
+
+### rerank()
+
+```ts
+rerank(reranker): this
+```
+
+Apply a reranker to the candidates from a full-text search.
+Call `fullTextSearch` or `nearestToText` first. The reranker must implement
+[Reranker.rerankFts](../namespaces/rerankers/interfaces/Reranker.md#rerankfts).
+
+#### Parameters
+
+* **reranker**: [`Reranker`](../namespaces/rerankers/interfaces/Reranker.md)
+
+#### Returns
+
+`this`
+
+#### Example
+
+```typescript
+const reranker = await rerankers.RRFReranker.create();
+const rows = await table.query().fullTextSearch("dog").rerank(reranker).toArray();
+```
+
+***
+
 ### select()
 
 ```ts
@@ -409,16 +697,24 @@ You can also use this method to create new "dynamic" columns based on your exist
 For example, you may not care about "a" or "b" but instead simply want "a + b".  This is often
 seen in the SELECT clause of an SQL query (e.g. `SELECT a+b FROM my_table`).
 
-To create dynamic columns you can pass in a Map<string, string>.  A column will be returned
-for each entry in the map.  The key provides the name of the column.  The value is
-an SQL string used to specify how the column is calculated.
+To create dynamic columns you can pass in a Map<string, string | Expr>.  A column will be
+returned for each entry in the map.  The key provides the name of the column.  The value is
+an SQL string or an `Expr` that specifies how the column is calculated.  An `Expr` built
+with `col` keeps the exact, case-sensitive column name.
 
 For example, an SQL query might state `SELECT a + b AS combined, c`.  The equivalent
-input to this method would be:
+input to this method would be `new Map([["combined", "a + b"], ["c", "c"]])`.
+
+Columns will always be returned in the order given, even if that order is different than
+the order used when adding the data.
+
+Note that you can pass in a `Record<string, string | Expr>` (e.g. an object literal). This
+method uses `Object.entries` which should preserve the insertion order of the object.
+However, object insertion order is easy to get wrong and `Map` is more foolproof.
 
 #### Parameters
 
-* **columns**: `string` \| `string`[] \| `Record`&lt;`string`, `string`&gt; \| `Map`&lt;`string`, `string`&gt;
+* **columns**: `string` \| `string`[] \| `Map`&lt;`string`, `string` \| [`Expr`](Expr.md)&gt; \| `Record`&lt;`string`, `string` \| [`Expr`](Expr.md)&gt;
 
 #### Returns
 
@@ -427,14 +723,8 @@ input to this method would be:
 #### Example
 
 ```ts
-new Map([["combined", "a + b"], ["c", "c"]])
-
-Columns will always be returned in the order given, even if that order is different than
-the order used when adding the data.
-
-Note that you can pass in a `Record<string, string>` (e.g. an object literal). This method
-uses `Object.entries` which should preserve the insertion order of the object.  However,
-object insertion order is easy to get wrong and `Map` is more foolproof.
+table.query().select(new Map([["combined", "a + b"], ["c", "c"]]));
+table.query().select({ id: "id", doubled: col("unitPrice").mul(2) });
 ```
 
 #### Inherited from
@@ -485,9 +775,169 @@ Collect the results as an Arrow
 
 ArrowTable.
 
+Empty results retain the query's output schema.
+
 #### Inherited from
 
 `StandardQueryBase.toArrow`
+
+***
+
+### toPage()
+
+```ts
+toPage(options?): Promise<QueryPage>
+```
+
+Execute one page of a cursor-paginated query.
+
+Requires StandardQueryBase#paginate to be configured on the query.
+
+#### Parameters
+
+* **options?**
+
+* **options.timeoutMs?**: `number`
+
+* **options.trackTotalHits?**: `number` \| `bigint` \| `boolean`
+
+#### Returns
+
+`Promise`&lt;[`QueryPage`](QueryPage.md)&gt;
+
+#### Inherited from
+
+`StandardQueryBase.toPage`
+
+***
+
+### toResult()
+
+```ts
+toResult(options?): Promise<QueryResult>
+```
+
+Stream one execution and read its metadata after successful exhaustion.
+Tracking is off by default. Set `trackTotalHits` to `true` for an exact count
+before offset and limit, or to a positive integer for a capped count.
+At the cap, `totalHits.relation` is `"gte"`.
+
+Embedded supports counts for unfiltered scans, scans with deterministic scalar
+filters, and row-level full-text searches for a single term or a positive OR
+of terms with supported prefilters. Requesting a count on an Enterprise table
+or an unsupported query, such as vector or hybrid search, throws
+`UnsupportedMetadataError`.
+
+Counting can continue after the last data batch. Consume the iterator to EOF
+or await `result.finish()` before calling `result.metadata()`.
+
+#### Parameters
+
+* **options?**
+
+* **options.timeoutMs?**: `number`
+
+* **options.trackTotalHits?**: `number` \| `bigint` \| `boolean`
+
+#### Returns
+
+`Promise`&lt;[`QueryResult`](QueryResult.md)&gt;
+
+#### Example
+
+```ts
+const result = await table.query().limit(1).toResult({ trackTotalHits: 100n });
+const hits = (await result.finish()).totalHits;
+```
+
+#### Inherited from
+
+`StandardQueryBase.toResult`
+
+***
+
+### useRTE()
+
+```ts
+useRTE(enable): this
+```
+
+Control RTE read routing for this query.
+
+By default (unset), when the table carries an RTE write spec (see
+[Table#enableRTE](Table.md#enablerte)), reads are routed through the LSM scanner so
+they also return data written via the `mergeInsert` LSM path that has not yet
+been compacted into the base table (the active/frozen in-memory memtables and
+the SSTables), deduplicated by primary key; a table without a spec
+reads the base table.
+
+#### Parameters
+
+* **enable**: `boolean`
+    `true` forces the LSM scanner and errors if the table has no
+    RTE write spec. `false` bypasses the RTE and reads the base table only,
+    even when a spec is present.
+    Note: the LSM scanner does not support every query shape (e.g. reranking,
+    hybrid search, `orderBy`). On an RTE table those shapes error unless
+    `useRTE(false)` is set, because a base-only read would silently exclude
+    un-compacted RTE data.
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.useRTE`
+
+***
+
+### useScalarIndex()
+
+```ts
+useScalarIndex(enabled): this
+```
+
+Control whether the filter may be evaluated with scalar indexes.
+
+By default, an Embedded query uses a scalar index on a filtered column
+when one is available. `useScalarIndex(false)` evaluates the filter by
+scanning the column data instead, which can be faster for reads that
+select a large share of the table, such as training-data loaders. The
+query returns the same rows either way, with one exception: with
+`fastSearch()` on a table that is only partly indexed, the scalar index
+also limits results to indexed rows, so turning it off makes matching
+unindexed rows visible as well. Turn off `fastSearch()` when comparing
+the index with a scan. Vector and full-text search
+indexes are not affected.
+
+LanceDB Enterprise tables do not support `useScalarIndex(false)` yet and
+raise an error. Queries routed through the RTE scanner (see
+StandardQueryBase#useRTE) ignore it.
+
+#### Parameters
+
+* **enabled**: `boolean` = `true`
+    `false` evaluates the filter without scalar indexes.
+    `true` (the default) keeps the default behavior.
+
+#### Returns
+
+`this`
+
+#### Example
+
+```ts
+const rows = await table
+  .query()
+  .where("label = 'cat'")
+  .useScalarIndex(false)
+  .toArray();
+```
+
+#### Inherited from
+
+`StandardQueryBase.useScalarIndex`
 
 ***
 
@@ -499,25 +949,45 @@ where(predicate): this
 
 A filter statement to be applied to this query.
 
-The filter should be supplied as an SQL query string.  For example:
+Full-text-only queries apply the filter before retrieving matches. Vector
+and hybrid queries also prefilter by default. Call
+[VectorQuery.postfilter](VectorQuery.md#postfilter) to filter their candidates after retrieval.
+
+The filter may be an SQL query string or an expression built with `col`,
+which preserves case-sensitive column names. For example:
 
 #### Parameters
 
-* **predicate**: `string`
+* **predicate**: `string` \| [`Expr`](Expr.md)
 
 #### Returns
 
 `this`
 
-#### Example
+#### Examples
 
 ```ts
 x > 10
 y > 0 AND y < 100
 x > 5 OR y = 'test'
+```
+
+```ts
+table.query().where(col("firstName").eq("Alice"));
+```
 
 Filtering performance can often be improved by creating a scalar index
 on the filter column(s).
+
+Calling this multiple times combines the filters with a logical AND rather
+than replacing the previous filter.
+
+```ts
+const results = await table
+  .search("puppy", "fts")
+  .where("category = 'pet'")
+  .limit(1)
+  .toArray();
 ```
 
 #### Inherited from

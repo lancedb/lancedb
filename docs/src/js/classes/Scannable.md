@@ -10,7 +10,7 @@ A data source that can be scanned as a stream of Arrow `RecordBatch`es.
 
 `Scannable` wraps the schema + optional row count + rescannable flag and
 a callback that yields batches one at a time. It is passed to consumers
-(e.g. `Table.add`, `createTable`, `mergeInsert` — follow-up work) that
+(e.g. `Table.add`, `createTable`, `mergeInsert` in follow-up work) that
 need to pull data without materializing the full dataset in JS memory.
 
 Batches cross the JS↔Rust boundary as Arrow IPC Stream messages; a fresh
@@ -57,7 +57,7 @@ fresh batch iterator on each call.
 
 The factory is invoked once per scan. Each iterator yields
 `RecordBatch`es matching the declared schema. Use this when you need
-direct control over the pull loop — for example, to wrap a streaming
+direct control over the pull loop, for example, to wrap a streaming
 source whose batches are produced lazily.
 
 #### Parameters
@@ -100,8 +100,8 @@ async generators, or already-an-iterator inputs) because their
 scan. For replayable sources outside this shape, use
 `fromFactory(schema, () => createIter(), { rescannable: true })`.
 
-Note: when `opts.rescannable` is `true`, the constructor calls
-`[Symbol.iterator]()` once on the input to perform the structural check.
+When `opts.rescannable` is `true`, this method calls `[Symbol.asyncIterator]()`
+or `[Symbol.iterator]()` once and closes any fresh iterator it receives.
 
 #### Parameters
 

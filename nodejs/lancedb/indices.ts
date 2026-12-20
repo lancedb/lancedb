@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { materializeLanceError } from "./errors";
 import { Index as LanceDbIndex } from "./native";
 
 /**
@@ -11,8 +12,9 @@ export interface IvfPqOptions {
    * The number of IVF partitions to create.
    *
    * This value should generally scale with the number of rows in the dataset.
-   * By default the number of partitions is the square root of the number of
-   * rows.
+   * When set, this takes precedence over `targetPartitionSize`. When omitted,
+   * the partition count is derived from `targetPartitionSize`, which defaults
+   * to 8192 rows for this index type.
    *
    * If this value is too large then the first part of the search (picking the
    * right partition) will be slow.  If this value is too small then the second
@@ -21,12 +23,27 @@ export interface IvfPqOptions {
   numPartitions?: number;
 
   /**
+   * The target number of rows in each IVF partition.
+   *
+   * This is an alternative to `numPartitions`. When it is set and
+   * `numPartitions` is not, the number of partitions is derived by dividing
+   * the number of rows by this value. When both are set, `numPartitions` is
+   * used and this value is ignored. When neither is set, the target is
+   * 8192 rows.
+   *
+   * Larger partitions mean fewer of them, which makes the first part of the
+   * search (picking the right partitions) faster and the second part
+   * (searching within a partition) slower.
+   */
+  targetPartitionSize?: number;
+
+  /**
    * Number of sub-vectors of PQ.
    *
    * This value controls how much the vector is compressed during the quantization step.
    * The more sub vectors there are the less the vector is compressed.  The default is
    * the dimension of the vector divided by 16.  If the dimension is not evenly divisible
-   * by 16 we use the dimension divded by 8.
+   * by 16 we use the dimension divided by 8.
    *
    * The above two cases are highly preferred.  Having 8 or 16 values per subvector allows
    * us to use efficient SIMD instructions.
@@ -55,8 +72,8 @@ export interface IvfPqOptions {
    * (vectors are grouped in partitions with similar vectors according to this
    * distance type) and to calculate a subvector's code during quantization.
    *
-   * The distance type used to train an index MUST match the distance type used
-   * to search the index.  Failure to do so will yield inaccurate results.
+   * The index can serve searches that use this metric. See
+   * {@link VectorQuery.distanceType} for index selection and fallback.
    *
    * The following distance types are available:
    *
@@ -117,8 +134,9 @@ export interface IvfRqOptions {
    * The number of IVF partitions to create.
    *
    * This value should generally scale with the number of rows in the dataset.
-   * By default the number of partitions is the square root of the number of
-   * rows.
+   * When set, this takes precedence over `targetPartitionSize`. When omitted,
+   * the partition count is derived from `targetPartitionSize`, which defaults
+   * to 4096 rows for this index type.
    *
    * If this value is too large then the first part of the search (picking the
    * right partition) will be slow. If this value is too small then the second
@@ -127,11 +145,27 @@ export interface IvfRqOptions {
   numPartitions?: number;
 
   /**
+   * The target number of rows in each IVF partition.
+   *
+   * This is an alternative to `numPartitions`. When it is set and
+   * `numPartitions` is not, the number of partitions is derived by dividing
+   * the number of rows by this value. When both are set, `numPartitions` is
+   * used and this value is ignored. When neither is set, the target is
+   * 4096 rows.
+   *
+   * Larger partitions mean fewer of them, which makes the first part of the
+   * search (picking the right partitions) faster and the second part
+   * (searching within a partition) slower.
+   */
+  targetPartitionSize?: number;
+
+  /**
    * Number of bits per dimension for residual quantization.
    *
    * This value controls how much each residual component is compressed. The more
    * bits, the more accurate the index will be but the slower search. Typical values
-   * are small integers; the default is 1 bit per dimension.
+   * are small integers. If unset, uses Lance's default (currently 5 bits per
+   * dimension). Set to 1 for maximum compression.
    */
   numBits?: number;
 
@@ -144,8 +178,8 @@ export interface IvfRqOptions {
    * (vectors are grouped in partitions with similar vectors according to this
    * distance type) and during quantization.
    *
-   * The distance type used to train an index MUST match the distance type used
-   * to search the index. Failure to do so will yield inaccurate results.
+   * The index can serve searches that use this metric. See
+   * {@link VectorQuery.distanceType} for index selection and fallback.
    *
    * The following distance types are available:
    *
@@ -183,6 +217,84 @@ export interface IvfRqOptions {
   sampleRate?: number;
 }
 
+export interface IvfSqOptions {
+  /**
+   * The number of IVF partitions to create.
+   *
+   * This value should generally scale with the number of rows in the dataset.
+   * When set, this takes precedence over `targetPartitionSize`. When omitted,
+   * the partition count is derived from `targetPartitionSize`.
+   *
+   * If this value is too large then the first part of the search (picking the
+   * right partition) will be slow. If this value is too small then the second
+   * part of the search (searching within a partition) will be slow.
+   */
+  numPartitions?: number;
+
+  /**
+   * The target number of rows in each IVF partition.
+   *
+   * This is an alternative to `numPartitions`. When it is set and
+   * `numPartitions` is not, the number of partitions is derived by dividing
+   * the number of rows by this value. When both are set, `numPartitions` is
+   * used and this value is ignored.
+   *
+   * Larger partitions mean fewer of them, which makes the first part of the
+   * search (picking the right partitions) faster and the second part
+   * (searching within a partition) slower.
+   */
+  targetPartitionSize?: number;
+
+  /**
+   * Distance type to use to build the index.
+   *
+   * Default value is "l2".
+   *
+   * This is used when training the index to calculate the IVF partitions
+   * (vectors are grouped in partitions with similar vectors according to this
+   * distance type) and during quantization.
+   *
+   * The index can serve searches that use this metric. See
+   * {@link VectorQuery.distanceType} for index selection and fallback.
+   *
+   * The following distance types are available:
+   *
+   * "l2" - Euclidean distance.
+   * "cosine" - Cosine distance.
+   * "dot" - Dot product.
+   */
+  distanceType?: "l2" | "cosine" | "dot";
+
+  /**
+   * Max iterations to train IVF kmeans.
+   *
+   * When training an IVF index we use kmeans to calculate the partitions. This
+   * parameter controls how many iterations of kmeans to run.
+   *
+   * The default value is 50.
+   */
+  maxIterations?: number;
+
+  /**
+   * The number of vectors, per partition, to sample when training IVF kmeans.
+   *
+   * When an IVF index is trained, we need to calculate partitions. These are
+   * groups of vectors that are similar to each other. To do this we use an
+   * algorithm called kmeans.
+   *
+   * Running kmeans on a large dataset can be slow. To speed this up we run
+   * kmeans on a random sample of the data. This parameter controls the size of
+   * the sample. The total number of vectors used to train the index is
+   * `sample_rate * num_partitions`.
+   *
+   * Increasing this value might improve the quality of the index but in most
+   * cases the default should be sufficient.
+   *
+   * The default value is 256.
+   */
+  sampleRate?: number;
+}
+
 /**
  * Options to create an `HNSW_PQ` index
  */
@@ -214,6 +326,8 @@ export interface HnswPqOptions {
   /**
    * The number of IVF partitions to create.
    *
+   * When set, this takes precedence over `targetPartitionSize`.
+   *
    * For HNSW, we recommend a small number of partitions. Setting this to 1 works
    * well for most tables. For very large tables, training just one HNSW graph
    * will require too much memory. Each partition becomes its own HNSW graph, so
@@ -223,12 +337,27 @@ export interface HnswPqOptions {
   numPartitions?: number;
 
   /**
+   * The target number of rows in each IVF partition.
+   *
+   * This is an alternative to `numPartitions`. When it is set and
+   * `numPartitions` is not, the number of partitions is derived by dividing
+   * the number of rows by this value. When both are set, `numPartitions` is
+   * used and this value is ignored. When neither is set, the target is
+   * 1,048,576 rows.
+   *
+   * Larger partitions mean fewer of them, which makes the first part of the
+   * search (picking the right partitions) faster and the second part
+   * (searching within a partition) slower.
+   */
+  targetPartitionSize?: number;
+
+  /**
    * Number of sub-vectors of PQ.
    *
    * This value controls how much the vector is compressed during the quantization step.
    * The more sub vectors there are the less the vector is compressed.  The default is
    * the dimension of the vector divided by 16.  If the dimension is not evenly divisible
-   * by 16 we use the dimension divded by 8.
+   * by 16 we use the dimension divided by 8.
    *
    * The above two cases are highly preferred.  Having 8 or 16 values per subvector allows
    * us to use efficient SIMD instructions.
@@ -330,6 +459,8 @@ export interface HnswSqOptions {
   /**
    * The number of IVF partitions to create.
    *
+   * When set, this takes precedence over `targetPartitionSize`.
+   *
    * For HNSW, we recommend a small number of partitions. Setting this to 1 works
    * well for most tables. For very large tables, training just one HNSW graph
    * will require too much memory. Each partition becomes its own HNSW graph, so
@@ -337,6 +468,21 @@ export interface HnswSqOptions {
    *
    */
   numPartitions?: number;
+
+  /**
+   * The target number of rows in each IVF partition.
+   *
+   * This is an alternative to `numPartitions`. When it is set and
+   * `numPartitions` is not, the number of partitions is derived by dividing
+   * the number of rows by this value. When both are set, `numPartitions` is
+   * used and this value is ignored. When neither is set, the target is
+   * 1,048,576 rows.
+   *
+   * Larger partitions mean fewer of them, which makes the first part of the
+   * search (picking the right partitions) faster and the second part
+   * (searching within a partition) slower.
+   */
+  targetPartitionSize?: number;
 
   /**
    * Max iterations to train kmeans.
@@ -406,14 +552,30 @@ export interface IvfFlatOptions {
    * The number of IVF partitions to create.
    *
    * This value should generally scale with the number of rows in the dataset.
-   * By default the number of partitions is the square root of the number of
-   * rows.
+   * When set, this takes precedence over `targetPartitionSize`. When omitted,
+   * the partition count is derived from `targetPartitionSize`, which defaults
+   * to 4096 rows for this index type.
    *
    * If this value is too large then the first part of the search (picking the
    * right partition) will be slow.  If this value is too small then the second
    * part of the search (searching within a partition) will be slow.
    */
   numPartitions?: number;
+
+  /**
+   * The target number of rows in each IVF partition.
+   *
+   * This is an alternative to `numPartitions`. When it is set and
+   * `numPartitions` is not, the number of partitions is derived by dividing
+   * the number of rows by this value. When both are set, `numPartitions` is
+   * used and this value is ignored. When neither is set, the target is
+   * 4096 rows.
+   *
+   * Larger partitions mean fewer of them, which makes the first part of the
+   * search (picking the right partitions) faster and the second part
+   * (searching within a partition) slower.
+   */
+  targetPartitionSize?: number;
 
   /**
    * Distance type to use to build the index.
@@ -424,8 +586,8 @@ export interface IvfFlatOptions {
    * (vectors are grouped in partitions with similar vectors according to this
    * distance type).
    *
-   * The distance type used to train an index MUST match the distance type used
-   * to search the index.  Failure to do so will yield inaccurate results.
+   * The index can serve searches that use this metric. See
+   * {@link VectorQuery.distanceType} for index selection and fallback.
    *
    * The following distance types are available:
    *
@@ -486,6 +648,39 @@ export interface IvfFlatOptions {
   sampleRate?: number;
 }
 
+export type BaseTokenizer =
+  | "simple"
+  | "whitespace"
+  | "raw"
+  | "ngram"
+  | "code"
+  | "icu"
+  | "icu/split"
+  | `jieba/${string}`
+  | `lindera/${string}`;
+
+/**
+ * Options to create a Bloom filter index.
+ */
+export interface BloomFilterOptions {
+  /**
+   * The number of rows covered by each Bloom filter. Must be a positive safe integer.
+   *
+   * Defaults to 8192, unless overridden by Lance's
+   * `LANCE_BLOOMFILTER_DEFAULT_NUMBER_OF_ITEMS` environment variable.
+   */
+  numberOfItems?: number;
+
+  /**
+   * The desired false-positive probability. Must be finite and strictly between zero and one.
+   * Lower values use more space.
+   *
+   * Defaults to 0.00057, unless overridden by Lance's
+   * `LANCE_BLOOMFILTER_DEFAULT_PROBABILITY` environment variable.
+   */
+  probability?: number;
+}
+
 /**
  * Options to create a full text search index
  */
@@ -509,8 +704,14 @@ export interface FtsOptions {
    * "whitespace" - Whitespace tokenizer. This tokenizer splits the text into tokens using whitespace as a delimiter.
    *
    * "raw" - Raw tokenizer. This tokenizer does not split the text into tokens and indexes the entire text as a single token.
+   *
+   * "code" - Code tokenizer. This tokenizer keeps snake_case and camelCase identifiers as single tokens.
+   *
+   * "icu" - ICU dictionary-based word segmentation.
+   *
+   * "icu/split" - ICU segmentation with simple-style delimiter splitting.
    */
-  baseTokenizer?: "simple" | "whitespace" | "raw" | "ngram";
+  baseTokenizer?: BaseTokenizer;
 
   /**
    * language for stemming and stop words
@@ -540,6 +741,16 @@ export interface FtsOptions {
   removeStopWords?: boolean;
 
   /**
+   * Custom stop words that replace the built-in list for `language`.
+   *
+   * This option only affects tokenization when `removeStopWords` is true.
+   *
+   * `undefined` keeps the built-in language list. An empty array explicitly
+   * replaces it with no stop words.
+   */
+  customStopWords?: string[];
+
+  /**
    * whether to remove punctuation
    */
   asciiFolding?: boolean;
@@ -558,12 +769,91 @@ export interface FtsOptions {
    * whether to only index the prefix of the token for ngram tokenizer
    */
   prefixOnly?: boolean;
+
+  /**
+   * Number of documents per compressed posting block.
+   *
+   * The default is 128. Supported values are 128 and 256. A value of 256 uses
+   * the experimental FTS V3 format and may introduce breaking changes.
+   */
+  blockSize?: 128 | 256;
+
+  /**
+   * The analyzer family to use.
+   *
+   * "code" selects the code analyzer, which is the same as
+   * `baseTokenizer: "code"`. "text" selects a text-family analyzer with the
+   * selected `baseTokenizer`. When it is not set, the analyzer is inferred
+   * from `baseTokenizer`.
+   *
+   * "code" cannot be combined with a `baseTokenizer` other than "simple" or
+   * "code", and "text" cannot be combined with `baseTokenizer: "code"`.
+   */
+  analyzer?: "text" | "code";
+
+  /**
+   * Split code identifiers such as `camelCase` and `snake_case` into subwords.
+   *
+   * Setting this to true requires the code analyzer. The default is false, so
+   * `analyzer: "code"` alone keeps identifiers whole.
+   *
+   * Note: with the default `preserveOriginal`, partial-identifier AND and
+   * phrase queries on JSON columns can miss matches
+   * (https://github.com/lance-format/lance/issues/9674). Spell phrase queries
+   * with the same identifier boundaries as the indexed text
+   * (https://github.com/lance-format/lance/issues/9658).
+   */
+  splitIdentifiers?: boolean;
+
+  /**
+   * Split identifier subwords at letter and number boundaries, for example
+   * `utf8` into `utf` and `8`.
+   *
+   * The code analyzer default is true, but this only takes effect when
+   * `splitIdentifiers` is true.
+   */
+  splitOnNumerics?: boolean;
+
+  /**
+   * Also index the complete identifier next to its subwords.
+   *
+   * The code analyzer default is true, but this only takes effect when
+   * `splitIdentifiers` is true.
+   */
+  preserveOriginal?: boolean;
+
+  /**
+   * Index code operators such as `::`, `->` and `!=`.
+   *
+   * The code analyzer default is false.
+   */
+  indexOperators?: boolean;
+}
+
+/**
+ * Options to create an `RTREE` index
+ */
+export interface RTreeOptions {
+  /**
+   * The maximum number of entries in each R-tree page.
+   *
+   * Must be at least 2. The default is 4096.
+   */
+  pageSize?: number;
 }
 
 export class Index {
   private readonly inner: LanceDbIndex;
   private constructor(inner: LanceDbIndex) {
     this.inner = inner;
+  }
+
+  private static fromNative(build: () => LanceDbIndex): Index {
+    try {
+      return new Index(build());
+    } catch (error) {
+      throw materializeLanceError(error);
+    }
   }
 
   /**
@@ -589,7 +879,7 @@ export class Index {
    * currently is also a memory intensive operation.
    */
   static ivfPq(options?: Partial<IvfPqOptions>) {
-    return new Index(
+    return Index.fromNative(() =>
       LanceDbIndex.ivfPq(
         options?.distanceType,
         options?.numPartitions,
@@ -597,6 +887,7 @@ export class Index {
         options?.numBits,
         options?.maxIterations,
         options?.sampleRate,
+        options?.targetPartitionSize,
       ),
     );
   }
@@ -618,13 +909,40 @@ export class Index {
    * currently is also a memory intensive operation.
    */
   static ivfRq(options?: Partial<IvfRqOptions>) {
-    return new Index(
+    return Index.fromNative(() =>
       LanceDbIndex.ivfRq(
         options?.distanceType,
         options?.numPartitions,
         options?.numBits,
         options?.maxIterations,
         options?.sampleRate,
+        options?.targetPartitionSize,
+      ),
+    );
+  }
+
+  /**
+   * Create an IvfSq index
+   *
+   * IVF-SQ (Scalar Quantization) compresses vectors using scalar quantization
+   * and organizes the quantized vectors into IVF partitions. It offers a
+   * balance between search speed and storage efficiency while keeping good
+   * recall.
+   *
+   * The partitioning process is called IVF and the `num_partitions` parameter
+   * controls how many groups to create.
+   *
+   * Note that training an IVF SQ index on a large dataset is a slow operation and
+   * currently is also a memory intensive operation.
+   */
+  static ivfSq(options?: Partial<IvfSqOptions>) {
+    return Index.fromNative(() =>
+      LanceDbIndex.ivfSq(
+        options?.distanceType,
+        options?.numPartitions,
+        options?.maxIterations,
+        options?.sampleRate,
+        options?.targetPartitionSize,
       ),
     );
   }
@@ -646,12 +964,13 @@ export class Index {
    * currently is also a memory intensive operation.
    */
   static ivfFlat(options?: Partial<IvfFlatOptions>) {
-    return new Index(
+    return Index.fromNative(() =>
       LanceDbIndex.ivfFlat(
         options?.distanceType,
         options?.numPartitions,
         options?.maxIterations,
         options?.sampleRate,
+        options?.targetPartitionSize,
       ),
     );
   }
@@ -676,7 +995,7 @@ export class Index {
    * block size may be added in the future.
    */
   static btree() {
-    return new Index(LanceDbIndex.btree());
+    return Index.fromNative(() => LanceDbIndex.btree());
   }
 
   /**
@@ -688,18 +1007,177 @@ export class Index {
    * is small (i.e., less than a few hundreds).
    */
   static bitmap() {
-    return new Index(LanceDbIndex.bitmap());
+    return Index.fromNative(() => LanceDbIndex.bitmap());
   }
 
   /**
    * Create a label list index.
    *
    * LabelList index is a scalar index that can be used on `List<T>` columns to
-   * support queries with `array_contains_all` and `array_contains_any`
+   * support queries with `array_has_all` and `array_has_any`
    * using an underlying bitmap index.
    */
   static labelList() {
-    return new Index(LanceDbIndex.labelList());
+    return Index.fromNative(() => LanceDbIndex.labelList());
+  }
+
+  /**
+   * Create an FM-Index.
+   *
+   * An FM-Index is a scalar index on string or binary columns that accelerates
+   * substring search, i.e. `contains(col, 'needle')`. Unlike the tokenized
+   * full-text-search index, it matches arbitrary substrings of the raw bytes.
+   */
+  static fm() {
+    return Index.fromNative(() => LanceDbIndex.fm());
+  }
+
+  /**
+   * Create an RTree index.
+   *
+   * An RTree index is a scalar index on a GeoArrow geometry column, that is, a
+   * column whose Arrow field metadata sets `ARROW:extension:name` to a GeoArrow
+   * type such as `geoarrow.point`, `geoarrow.polygon` or `geoarrow.wkb`. It
+   * stores the bounding box of each geometry and accelerates spatial filters.
+   *
+   * The index accelerates `ST_Intersects`, `ST_Contains`, `ST_Within`,
+   * `ST_Touches`, `ST_Crosses`, `ST_Overlaps`, `ST_Covers` and `ST_CoveredBy`
+   * between the indexed column and a constant geometry, in either argument
+   * order, for example
+   * `ST_Within(geom, ST_GeomFromText('POLYGON ((...))'))`, as well as
+   * `geom IS NULL`. These filters can be combined with other conditions using
+   * `AND`.
+   *
+   * See the R-tree section of https://docs.lancedb.com/indexing/scalar-index
+   * for storing geometry, the other spatial functions, and spatial filters on
+   * vector search.
+   *
+   * Remote tables send the `RTREE` index type to the server, which must
+   * support it.
+   *
+   * @example
+   * ```ts
+   * await table.createIndex("geom", { config: Index.rtree() });
+   * await table
+   *   .query()
+   *   .where("ST_Intersects(geom, ST_GeomFromText('POLYGON ((0 0, 4 0, 0 4, 0 0))'))")
+   *   .toArray();
+   * ```
+   */
+  static rtree(options?: Partial<RTreeOptions>) {
+    const pageSize = options?.pageSize;
+    // napi converts a number to u32 by wrapping, so -1 would arrive as
+    // 4294967295; reject anything that is not a valid page size first.
+    if (
+      pageSize !== undefined &&
+      !(Number.isInteger(pageSize) && pageSize >= 2 && pageSize <= 0xffffffff)
+    ) {
+      throw new Error(
+        `RTree page_size must be at least 2, at most 4294967295, and an integer, got ${pageSize}`,
+      );
+    }
+    return Index.fromNative(() => LanceDbIndex.rtree(pageSize));
+  }
+
+  /**
+   * Create an NGram index.
+   *
+   * An `NGram` index is a scalar index on a UTF-8 string column that accelerates
+   * substring filters such as `contains(col, 'needle')`, along with some `LIKE`
+   * and regular-expression predicates. It tokenizes values into overlapping
+   * character trigrams and narrows a scan to the rows that share the query's
+   * trigrams. The exact predicate is then evaluated on those candidates.
+   * Queries shorter than three characters fall back to a scan.
+   *
+   * @example
+   * ```ts
+   * await table.createIndex("text", { config: Index.ngram() });
+   * const rows = await table.query().where("contains(text, 'needle')").toArray();
+   * ```
+   */
+  static ngram() {
+    return Index.fromNative(() => LanceDbIndex.ngram());
+  }
+
+  /**
+   * Create a scalar index of a type recognized by a registered database plugin.
+   *
+   * Use this for index types without a dedicated factory on `Index`.
+   * Prefer a dedicated factory when one is available.
+   *
+   * An unknown plugin name or invalid parameters cause `createIndex` to fail.
+   *
+   * @param indexType - The index type, case-insensitive.
+   *   Surrounding whitespace is ignored. Must not be empty.
+   * @param params - The index parameters, as an object or as a string
+   *   holding a JSON object. They are passed as given. Each plugin defines
+   *   its parameters and defaults; refer to the plugin's documentation
+   *   for guidance.
+   * @throws If `indexType` is empty, or `params` is not a JSON object.
+   *
+   * @example
+   * ```ts
+   * await table.createIndex("id", {
+   *   config: Index.plugin("bloomfilter", { number_of_items: 4096 }),
+   * });
+   * ```
+   */
+  static plugin(indexType: string, params?: Record<string, unknown> | string) {
+    const paramsJson =
+      params === undefined || typeof params === "string"
+        ? params
+        : JSON.stringify(params);
+    return Index.fromNative(() => LanceDbIndex.plugin(indexType, paramsJson));
+  }
+
+  /**
+   * Create a ZoneMap index.
+   *
+   * This index stores min/max summaries for ranges of rows and skips ranges that
+   * cannot match a filter. It works best for numeric or temporal columns whose
+   * values are correlated with row order, such as timestamps or sequential IDs.
+   *
+   * For strings, binary data, and supported types wider than eight bytes, this
+   * index uses per-fragment write seeds. By default, these use version 0 and do
+   * not activate the version 1 table capability.
+   *
+   * A commit that explicitly sets the table configuration key
+   * `lance.zone_write_seeds.version` to `"1"` activates a persistent reader and
+   * writer capability. Upgrade all readers and writers before opting in: clients
+   * that do not support this capability cannot access the resulting snapshots.
+   * Dropping the index or restoring an older version does not remove the
+   * capability from subsequent snapshots.
+   *
+   * @example
+   * ```ts
+   * await table.createIndex("timestamp", { config: Index.zoneMap() });
+   * ```
+   */
+  static zoneMap() {
+    return Index.fromNative(() => LanceDbIndex.zoneMap());
+  }
+
+  /**
+   * Create a Bloom filter index.
+   *
+   * Bloom filters accelerate equality and membership filters by skipping groups
+   * of rows that cannot match. Candidate rows are checked to remove false
+   * positives. This index uses less space than a btree or bitmap index, but does
+   * not accelerate range filters. Unset options use Lance's defaults.
+   *
+   * @example
+   * Tuning a Bloom filter on an Embedded table:
+   *
+   * ```ts
+   * await table.createIndex("id", {
+   *   config: Index.bloomFilter({ numberOfItems: 4096, probability: 0.01 }),
+   * });
+   * ```
+   */
+  static bloomFilter(options?: BloomFilterOptions) {
+    return Index.fromNative(() =>
+      LanceDbIndex.bloomFilter(options?.numberOfItems, options?.probability),
+    );
   }
 
   /**
@@ -713,7 +1191,7 @@ export class Index {
    * You can combine filters with full text search.
    */
   static fts(options?: Partial<FtsOptions>) {
-    return new Index(
+    return Index.fromNative(() =>
       LanceDbIndex.fts(
         options?.withPosition,
         options?.baseTokenizer,
@@ -722,10 +1200,17 @@ export class Index {
         options?.lowercase,
         options?.stem,
         options?.removeStopWords,
+        options?.customStopWords,
         options?.asciiFolding,
         options?.ngramMinLength,
         options?.ngramMaxLength,
         options?.prefixOnly,
+        options?.blockSize,
+        options?.analyzer,
+        options?.splitIdentifiers,
+        options?.splitOnNumerics,
+        options?.preserveOriginal,
+        options?.indexOperators,
       ),
     );
   }
@@ -740,7 +1225,7 @@ export class Index {
    *
    */
   static hnswPq(options?: Partial<HnswPqOptions>) {
-    return new Index(
+    return Index.fromNative(() =>
       LanceDbIndex.hnswPq(
         options?.distanceType,
         options?.numPartitions,
@@ -749,6 +1234,7 @@ export class Index {
         options?.sampleRate,
         options?.m,
         options?.efConstruction,
+        options?.targetPartitionSize,
       ),
     );
   }
@@ -763,7 +1249,7 @@ export class Index {
    *
    */
   static hnswSq(options?: Partial<HnswSqOptions>) {
-    return new Index(
+    return Index.fromNative(() =>
       LanceDbIndex.hnswSq(
         options?.distanceType,
         options?.numPartitions,
@@ -771,16 +1257,34 @@ export class Index {
         options?.sampleRate,
         options?.m,
         options?.efConstruction,
+        options?.targetPartitionSize,
       ),
     );
   }
+}
+
+/**
+ * One index build progress event, delivered to the `progress` callback in
+ * {@link IndexOptions}.
+ */
+export interface IndexBuildProgressEvent {
+  /** `"start"`, `"progress"`, or `"complete"`. */
+  event: "start" | "progress" | "complete";
+  /** The build stage, such as `"train_ivf"`. */
+  stage: string;
+  /** Work completed in this stage. Unset when unknown. */
+  completed?: number;
+  /** Total work in this stage. Unset when unknown. */
+  total?: number;
+  /** Unit of `completed` and `total`, such as `"iterations"`. Unset when unknown. */
+  unit?: string;
 }
 
 export interface IndexOptions {
   /**
    * Advanced index configuration
    *
-   * This option allows you to specify a specfic index to create and also
+   * This option allows you to specify a specific index to create and also
    * allows you to pass in configuration for training the index.
    *
    * See the static methods on Index for details on the various index types.
@@ -797,13 +1301,38 @@ export interface IndexOptions {
    * that index is out of date.
    *
    * The default is true
+   *
+   * {@link IndexOptions.existOk} takes precedence over this option.
    */
   replace?: boolean;
 
   /**
+   * Preserve an existing index with the requested or derived name.
+   *
+   * If an index with the same name already exists, `createIndex` succeeds
+   * without changing it, even when the new request has a different
+   * configuration. This takes precedence over `replace` and keeps the existing
+   * definition and build. A skipped creation does not rebuild the index or add
+   * a table version, so it is safe to call repeatedly.
+   *
+   * The name is {@link IndexOptions.name} when set, and otherwise derived from
+   * the column, as in `${column}_idx`. An index on the same column under a
+   * different name is not matched.
+   *
+   * LanceDB Enterprise needs a server that supports this option. Without
+   * `existOk` the behavior is unchanged.
+   *
+   * The default is false
+   */
+  existOk?: boolean;
+
+  /**
    * Timeout in seconds to wait for index creation to complete.
    *
-   * If not specified, the method will return immediately after starting the index creation.
+   * Only applies to LanceDB Enterprise tables, which build the index in the
+   * background.
+   * If not specified, `createIndex` returns once the build is scheduled.
+   * LanceDB Embedded tables always build the index before `createIndex` returns.
    */
   waitTimeoutSeconds?: number;
 
@@ -811,6 +1340,10 @@ export interface IndexOptions {
    * Optional custom name for the index.
    *
    * If not provided, a default name will be generated based on the column name.
+   * Existing and generated names remain addressable through index operations,
+   * except that remote tables reject empty names, `.` and `..` to prevent URL
+   * path normalization. Existing `.` or `..` indices on managed tables require
+   * server-side cleanup, or a native connection with direct dataset access.
    */
   name?: string;
 
@@ -823,4 +1356,39 @@ export interface IndexOptions {
    * Note: This option is only supported for scalar indices. Vector indices always train.
    */
   train?: boolean;
+
+  /**
+   * Callback for LanceDB Embedded index builds.
+   *
+   * Each stage of the build reports a `start` event, `progress` events, and a
+   * `complete` event. Counts and units that are not known are unset. Updates
+   * and completion keep the stage's known total and unit, and completion
+   * includes the most recently reported count.
+   *
+   * The build waits for the callback to return on each event, so every event
+   * arrives before `createIndex` resolves, or before the job from
+   * `createIndexAsync` finishes waiting. If the callback returns a promise,
+   * the build does not wait for it to settle. With this option set,
+   * `createIndexAsync` keeps the Node.js event loop alive until the build
+   * ends.
+   *
+   * When you build an index from a worker thread with this option set, keep
+   * the worker alive until the build finishes. If the worker is terminated
+   * while an event is waiting to be delivered, the build may never finish.
+   *
+   * If the callback throws or returns a rejected promise, the error is logged
+   * with `console.warn` and the build continues.
+   *
+   * LanceDB Enterprise tables reject this option. To track an Enterprise
+   * build, use {@link Table.createIndexAsync} and wait on its job.
+   *
+   * @example
+   * ```ts
+   * await table.createIndex("vector", {
+   *   config: Index.ivfPq(),
+   *   progress: (event) => console.log(event.stage, event.event, event.completed, event.total),
+   * });
+   * ```
+   */
+  progress?: (event: IndexBuildProgressEvent) => void;
 }

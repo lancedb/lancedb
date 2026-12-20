@@ -8,6 +8,32 @@
 
 ## Properties
 
+### allowExternalBlobOutsideBases?
+
+```ts
+optional allowExternalBlobOutsideBases: boolean;
+```
+
+Allow writing external blob URIs whose path falls outside the connection's
+registered `base_paths`. Defaults to `false`.
+
+Note: This stores a URI reference rather than copying blob bytes; the
+referenced object must remain accessible at that URI when reading later.
+
+#### Example
+
+```ts
+const db = await lancedb.connect("/path/to/db");
+await db.createTable("docs", data, {
+  allowExternalBlobOutsideBases: true,
+});
+const tbl = await db.openTable("docs", undefined, {
+  allowExternalBlobOutsideBases: true,
+});
+```
+
+***
+
 ### ~~dataStorageVersion?~~
 
 ```ts
@@ -65,7 +91,7 @@ then no error will be raised.
 ### mode
 
 ```ts
-mode: "overwrite" | "create";
+mode: "overwrite" | "create" | "exist_ok";
 ```
 
 The mode to use when creating the table.
@@ -76,6 +102,9 @@ happen.  Any provided data will be ignored.
 
 If this is set to "overwrite" then any existing table will be replaced.
 
+If this is set to "exist_ok" then an existing table is opened and any
+provided data is ignored.
+
 ***
 
 ### schema?
@@ -83,6 +112,15 @@ If this is set to "overwrite" then any existing table will be replaced.
 ```ts
 optional schema: SchemaLike;
 ```
+
+The schema of the new table.
+
+If the data is an Arrow table, its columns keep the types they have there,
+also if this schema declares others.  Build the Arrow columns with the types
+you want to store.  Arrays of records are converted to this schema: a
+field that no record sets is null, and a struct that a record leaves out
+gets null children.  Pass `null` for an optional struct whose children
+are not nullable.
 
 ***
 
@@ -98,3 +136,13 @@ Options already set on the connection will be inherited by the table,
 but can be overridden here.
 
 The available options are described at https://docs.lancedb.com/storage/
+
+***
+
+### writeParams?
+
+```ts
+optional writeParams: LanceWriteParams;
+```
+
+Lance write parameters for the initial table creation write (Embedded only).

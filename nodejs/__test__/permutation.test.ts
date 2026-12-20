@@ -368,4 +368,57 @@ describe("PermutationBuilder", () => {
     const executedRowCount = await permutationTable.countRows();
     expect(executedRowCount).toBe(7);
   });
+
+  test("should reject negative integer options instead of wrapping to u64", async () => {
+    const builder = permutationBuilder(table);
+
+    expect(() => builder.splitRandom({ counts: [-1, 2] })).toThrow(
+      /counts must be non-negative/,
+    );
+    expect(() => builder.splitRandom({ fixed: -5 })).toThrow(
+      /fixed must be non-negative/,
+    );
+    expect(() => builder.splitRandom({ ratios: [0.5, 0.5], seed: -1 })).toThrow(
+      /seed must be non-negative/,
+    );
+    expect(() =>
+      builder.splitRandom({ ratios: [0.5, 0.5], clumpSize: -2 }),
+    ).toThrow(/clumpSize must be non-negative/);
+
+    expect(() =>
+      builder.splitHash({ columns: ["id"], splitWeights: [-1, 2] }),
+    ).toThrow(/splitWeights must be non-negative/);
+    expect(() =>
+      builder.splitHash({
+        columns: ["id"],
+        splitWeights: [1, 2],
+        discardWeight: -1,
+      }),
+    ).toThrow(/discardWeight must be non-negative/);
+
+    expect(() => builder.splitSequential({ counts: [-1, 2] })).toThrow(
+      /counts must be non-negative/,
+    );
+    expect(() => builder.splitSequential({ fixed: -3 })).toThrow(
+      /fixed must be non-negative/,
+    );
+
+    expect(() => builder.shuffle({ seed: -1 })).toThrow(
+      /seed must be non-negative/,
+    );
+    expect(() => builder.shuffle({ clumpSize: -1 })).toThrow(
+      /clumpSize must be non-negative/,
+    );
+
+    // Failed validation must not consume the builder; valid non-negative options still work
+    const permutationTable = await builder
+      .splitHash({
+        columns: ["id"],
+        splitWeights: [1, 1],
+        discardWeight: 0,
+      })
+      .shuffle({ seed: 0 })
+      .execute();
+    expect(await permutationTable.countRows()).toBe(10);
+  });
 });

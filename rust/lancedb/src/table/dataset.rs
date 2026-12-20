@@ -6,8 +6,12 @@ use std::{
     time::Duration,
 };
 
+use chrono::{DateTime, Utc};
 use lance::{Dataset, dataset::refs};
+use tokio::sync::OnceCell;
 
+use super::version_as_of;
+use crate::table::merge::lsm::ShardWriterCache;
 use crate::{Error, error::Result, utils::background_cache::BackgroundCache};
 
 /// A wrapper around a [Dataset] that provides consistency checks.
@@ -18,15 +22,36 @@ use crate::{Error, error::Result, utils::background_cache::BackgroundCache};
 pub struct DatasetConsistencyWrapper {
     state: Arc<Mutex<DatasetState>>,
     consistency: ConsistencyMode,
+    /// The single RTE `ShardWriter` for this dataset, co-located so it is
+    /// cached for the session and shares the dataset's lifecycle. A dataset
+    /// writes to one shard at a time. Shared by `Arc` across clones.
+    shard_writer: Arc<ShardWriterCache>,
 }
 
 /// The current dataset and whether it is pinned to a specific version.
 #[derive(Debug, Clone)]
 struct DatasetState {
     dataset: Arc<Dataset>,
+    /// The handle's branch, independent of the branch of a pinned snapshot.
+    tracking_branch: Option<String>,
+    /// Capture the identity before time travel replaces the dataset that holds
+    /// it. Snapshot copies share the identity, even while reading other branches.
+    tracking_branch_identifier: Arc<OnceCell<refs::BranchIdentifier>>,
     /// `Some(version)` = pinned to a specific version (time travel),
     /// `None` = tracking latest.
     pinned_version: Option<u64>,
+    /// Whether the pin is an internal query snapshot rather than user-visible
+    /// time travel. Query snapshots remain read-only but preserve RTE read
+    /// semantics.
+    query_snapshot: bool,
+}
+
+impl DatasetState {
+    fn pin(&mut self, dataset: Dataset) {
+        self.pinned_version = Some(dataset.version().version);
+        self.dataset = Arc::new(dataset);
+        self.query_snapshot = false;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -43,13 +68,14 @@ enum ConsistencyMode {
     /// refresh_window = min(3s, TTL/4)
     ///
     /// | t < TTL - refresh_window | t < TTL                           | t >= TTL            |
-    /// |  Return value            | Background refresh & return value |  syncronous refresh |
+    /// |  Return value            | Background refresh & return value |  synchronous refresh |
     Eventual(BackgroundCache<Arc<Dataset>, Error>),
 }
 
 impl DatasetConsistencyWrapper {
     /// Create a new wrapper in the latest version mode.
     pub fn new_latest(dataset: Dataset, read_consistency_interval: Option<Duration>) -> Self {
+        let tracking_branch = dataset.manifest().branch.clone();
         let dataset = Arc::new(dataset);
         let consistency = match read_consistency_interval {
             Some(d) if d == Duration::ZERO => ConsistencyMode::Strong,
@@ -64,10 +90,85 @@ impl DatasetConsistencyWrapper {
         Self {
             state: Arc::new(Mutex::new(DatasetState {
                 dataset,
+                tracking_branch,
+                tracking_branch_identifier: Arc::new(OnceCell::new()),
                 pinned_version: None,
+                query_snapshot: false,
             })),
             consistency,
+            shard_writer: Arc::new(ShardWriterCache::default()),
         }
+    }
+
+    /// Create a new wrapper pinned to the dataset's current version.
+    ///
+    /// `dataset` must already be checked out at the desired version; this pins
+    /// to `dataset.version()` without re-resolving. The wrapper is read-only
+    /// (time-travel) until [`as_latest`](Self::as_latest) re-attaches it to the
+    /// latest version.
+    pub fn new_time_travel(dataset: Dataset, read_consistency_interval: Option<Duration>) -> Self {
+        let version = dataset.version().version;
+        let wrapper = Self::new_latest(dataset, read_consistency_interval);
+        wrapper
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pinned_version = Some(version);
+        wrapper
+    }
+
+    /// Pin an independent handle to the visible snapshot, retaining the branch
+    /// that `as_latest` will reattach to.
+    pub async fn new_snapshot(&self, read_consistency_interval: Option<Duration>) -> Result<Self> {
+        self.get().await?;
+        let state = self.state.lock()?.clone();
+        let wrapper =
+            Self::new_time_travel(state.dataset.as_ref().clone(), read_consistency_interval);
+        {
+            let mut snapshot_state = wrapper.state.lock()?;
+            snapshot_state.tracking_branch = state.tracking_branch;
+            snapshot_state.tracking_branch_identifier = state.tracking_branch_identifier;
+        }
+        Ok(wrapper)
+    }
+
+    /// Create an independent read-only wrapper pinned to the current dataset
+    /// while retaining this wrapper's live RTE read context.
+    pub async fn new_query_snapshot(&self) -> Result<Self> {
+        // Apply the configured consistency policy before taking the snapshot.
+        // The returned dataset is intentionally discarded: a checkout may race
+        // after this await, so the dataset and its pin provenance must instead
+        // be cloned together from one authoritative state sample below.
+        self.get().await?;
+
+        let (dataset, tracking_branch, tracking_branch_identifier, query_snapshot) = {
+            let state = self.state.lock()?;
+            // Preserve user time travel so the RTE safety guard still sees
+            // it. Latest and already-internal snapshots remain internal pins.
+            (
+                state.dataset.clone(),
+                state.tracking_branch.clone(),
+                state.tracking_branch_identifier.clone(),
+                state.query_snapshot || state.pinned_version.is_none(),
+            )
+        };
+        let version = dataset.version().version;
+        Ok(Self {
+            state: Arc::new(Mutex::new(DatasetState {
+                dataset,
+                tracking_branch,
+                tracking_branch_identifier,
+                pinned_version: Some(version),
+                query_snapshot,
+            })),
+            consistency: ConsistencyMode::Lazy,
+            shard_writer: self.shard_writer.clone(),
+        })
+    }
+
+    /// The RTE `ShardWriter` cache co-located with this dataset.
+    pub(crate) fn shard_writer(&self) -> &Arc<ShardWriterCache> {
+        &self.shard_writer
     }
 
     /// Get the current dataset.
@@ -117,10 +218,9 @@ impl DatasetConsistencyWrapper {
     /// is silently ignored — the write already committed to storage.
     pub fn update(&self, dataset: Dataset) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.pinned_version.is_some() {
-            // A concurrent as_time_travel() beat us here. The write succeeded
-            // in storage, but since we're now pinned we don't advance the
-            // cached pointer.
+        if state.pinned_version.is_some() || dataset.manifest().branch != state.tracking_branch {
+            // A concurrent checkout beat us here. The write succeeded in
+            // storage, but must not replace a pin or another branch's pointer.
             return;
         }
         if dataset.manifest().version >= state.dataset.manifest().version {
@@ -133,48 +233,171 @@ impl DatasetConsistencyWrapper {
     }
 
     /// Checkout a branch and track its HEAD for new versions.
-    pub async fn as_branch(&self, _branch: impl Into<String>) -> Result<()> {
-        todo!("Branch support not yet implemented")
+    pub async fn as_branch(&self, branch: impl Into<String>) -> Result<()> {
+        let branch = branch.into();
+        let dataset = { self.state.lock()?.dataset.clone() };
+        let new_dataset = dataset.checkout_branch(&branch).await?;
+
+        let mut state = self.state.lock()?;
+        state.tracking_branch = new_dataset.manifest().branch.clone();
+        state.tracking_branch_identifier = Arc::new(OnceCell::new());
+        state.dataset = Arc::new(new_dataset);
+        state.pinned_version = None;
+        state.query_snapshot = false;
+        drop(state);
+        if let ConsistencyMode::Eventual(bg_cache) = &self.consistency {
+            bg_cache.invalidate();
+        }
+        Ok(())
     }
 
     /// Check that the dataset is in a mutable mode (Latest).
     pub fn ensure_mutable(&self) -> Result<()> {
         let state = self.state.lock()?;
         if state.pinned_version.is_some() {
-            Err(crate::Error::InvalidInput {
-                message: "table cannot be modified when a specific version is checked out"
-                    .to_string(),
-            })
+            Err(read_only_error())
         } else {
             Ok(())
         }
     }
 
-    /// Returns the version, if in time travel mode, or None otherwise.
-    pub fn time_travel_version(&self) -> Option<u64> {
+    /// Capture a writable dataset and its branch together, after applying the
+    /// normal consistency policy. A checkout after this sample cannot retarget it.
+    #[doc(hidden)]
+    pub async fn writable_dataset(&self) -> Result<Arc<Dataset>> {
+        self.ensure_mutable()?;
+        self.get().await?;
+        let state = self.state.lock()?;
+        if state.pinned_version.is_some() {
+            return Err(read_only_error());
+        }
+        Ok(state.dataset.clone())
+    }
+
+    /// The branch of the visible snapshot, or `None` for `main`.
+    pub fn current_branch(&self) -> Option<String> {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .pinned_version
+            .dataset
+            .manifest()
+            .branch
+            .clone()
+    }
+
+    /// The branch to reattach to after time travel, or `None` for `main`.
+    #[doc(hidden)]
+    pub fn tracking_branch(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tracking_branch
+            .clone()
+    }
+
+    /// Retain the original branch identity in serialized handle state.
+    #[doc(hidden)]
+    pub async fn tracking_branch_identifier(&self) -> Result<refs::BranchIdentifier> {
+        let state = self.state.lock()?.clone();
+        Ok(state
+            .tracking_branch_identifier
+            .get_or_try_init(|| state.dataset.branch_identifier())
+            .await?
+            .clone())
+    }
+
+    /// Restore the original identity after reopening a serialized handle.
+    /// A foreign snapshot can still be read, but reattachment and restore must
+    /// validate against this identity rather than the newly opened branch.
+    #[doc(hidden)]
+    pub fn set_tracking_branch(&self, tracking_branch: Option<String>) -> Result<()> {
+        self.state.lock()?.tracking_branch = tracking_branch;
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub async fn set_tracking_branch_identifier(
+        &self,
+        identifier: refs::BranchIdentifier,
+    ) -> Result<()> {
+        let state = self.state.lock()?.clone();
+        if state.pinned_version.is_none()
+            || state.dataset.manifest().branch == state.tracking_branch
+        {
+            // Do not expose a writable replacement branch, or read replacement
+            // data at the same version as an original same-branch snapshot.
+            validate_branch_identity(&state.dataset, &identifier).await?;
+        }
+        self.state.lock()?.tracking_branch_identifier =
+            Arc::new(OnceCell::new_with(Some(identifier)));
+        Ok(())
+    }
+
+    /// Validate restore against the handle's branch before any commit is made.
+    pub(crate) async fn restore_target(&self) -> Result<Arc<Dataset>> {
+        let state = self.state.lock()?.clone();
+        if state.pinned_version.is_none() || state.query_snapshot {
+            return Err(Error::InvalidInput {
+                message: "you must run checkout before running restore".to_string(),
+            });
+        }
+        if state.dataset.manifest().branch != state.tracking_branch {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "cannot restore a snapshot on branch '{}' with a handle scoped to branch '{}'; open a handle on the snapshot's branch before restoring",
+                    state.dataset.manifest().branch.as_deref().unwrap_or("main"),
+                    state.tracking_branch.as_deref().unwrap_or("main"),
+                ),
+            });
+        }
+        let identifier = state
+            .tracking_branch_identifier
+            .get_or_try_init(|| state.dataset.branch_identifier())
+            .await?;
+        validate_branch_identity(&state.dataset, identifier).await?;
+        Ok(state.dataset)
+    }
+
+    /// Returns the version, if in time travel mode, or None otherwise.
+    pub fn time_travel_version(&self) -> Option<u64> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (!state.query_snapshot)
+            .then_some(state.pinned_version)
+            .flatten()
     }
 
     /// Convert into a wrapper in latest version mode.
     pub async fn as_latest(&self) -> Result<()> {
-        let dataset = {
+        let (dataset, tracking_branch, tracking_branch_identifier) = {
             let state = self.state.lock()?;
             if state.pinned_version.is_none() {
                 return Ok(());
             }
-            state.dataset.clone()
+            (
+                state.dataset.clone(),
+                state.tracking_branch.clone(),
+                state.tracking_branch_identifier.clone(),
+            )
         };
 
-        let latest_version = dataset.latest_version_id().await?;
-        let new_dataset = dataset.checkout_version(latest_version).await?;
+        let identifier = tracking_branch_identifier
+            .get_or_try_init(|| dataset.branch_identifier())
+            .await?;
+        let new_dataset = dataset
+            .checkout_version(refs::Ref::Version(tracking_branch.clone(), None))
+            .await?;
+        validate_branch_identity(&new_dataset, identifier).await?;
 
         let mut state = self.state.lock()?;
-        if state.pinned_version.is_some() {
+        if state.pinned_version.is_some()
+            && Arc::ptr_eq(
+                &state.tracking_branch_identifier,
+                &tracking_branch_identifier,
+            )
+        {
             state.dataset = Arc::new(new_dataset);
             state.pinned_version = None;
+            state.query_snapshot = false;
         }
         drop(state);
         if let ConsistencyMode::Eventual(bg_cache) = &self.consistency {
@@ -183,34 +406,60 @@ impl DatasetConsistencyWrapper {
         Ok(())
     }
 
+    /// Pin to a snapshot without changing the handle's tracking branch.
+    /// Numeric versions resolve on the visible snapshot's branch; tags and
+    /// explicit branch/version references can select another branch for reading.
     pub async fn as_time_travel(&self, target_version: impl Into<refs::Ref>) -> Result<()> {
         let target_ref = target_version.into();
 
-        let (should_checkout, dataset) = {
+        let (should_checkout, dataset, tracking_branch_identifier) = {
             let state = self.state.lock()?;
             let should = match state.pinned_version {
                 None => true,
                 Some(version) => match &target_ref {
-                    refs::Ref::Version(_, Some(target_ver)) => version != *target_ver,
+                    refs::Ref::Version(branch, Some(target_ver)) => {
+                        version != *target_ver
+                            || branch.as_deref() != state.dataset.manifest().branch.as_deref()
+                    }
                     refs::Ref::Version(_, None) => true,
                     refs::Ref::VersionNumber(target_ver) => version != *target_ver,
                     refs::Ref::Tag(_) => true,
                 },
             };
-            (should, state.dataset.clone())
+            (
+                should,
+                state.dataset.clone(),
+                state.tracking_branch_identifier.clone(),
+            )
         };
 
         if !should_checkout {
             return Ok(());
         }
 
+        // Once the visible snapshot leaves this branch, its Dataset can no
+        // longer detect reuse of the original name. Retain that identity first.
+        tracking_branch_identifier
+            .get_or_try_init(|| dataset.branch_identifier())
+            .await?;
         let new_dataset = dataset.checkout_version(target_ref).await?;
-        let version_value = new_dataset.version().version;
-
-        let mut state = self.state.lock()?;
-        state.dataset = Arc::new(new_dataset);
-        state.pinned_version = Some(version_value);
+        self.state.lock()?.pin(new_dataset);
         Ok(())
+    }
+
+    pub(super) async fn as_of(&self, timestamp: DateTime<Utc>) -> Result<()> {
+        loop {
+            let dataset = self.state.lock()?.dataset.clone();
+            let version = version_as_of(dataset.versions().await?, timestamp)?;
+            let snapshot = dataset.checkout_version(version).await?;
+
+            let mut state = self.state.lock()?;
+            // A tag may have moved this handle to another branch during the lookup.
+            if state.dataset.manifest().branch == dataset.manifest().branch {
+                state.pin(snapshot);
+                return Ok(());
+            }
+        }
     }
 
     pub async fn reload(&self) -> Result<()> {
@@ -244,6 +493,28 @@ impl DatasetConsistencyWrapper {
     }
 }
 
+async fn validate_branch_identity(
+    dataset: &Dataset,
+    expected: &refs::BranchIdentifier,
+) -> Result<()> {
+    if &dataset.branch_identifier().await? != expected {
+        return Err(lance::Error::RefNotFound {
+            message: format!(
+                "branch {} was deleted and recreated",
+                dataset.manifest().branch.as_deref().unwrap_or("main")
+            ),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn read_only_error() -> Error {
+    Error::InvalidInput {
+        message: "table cannot be modified when a specific version is checked out".into(),
+    }
+}
+
 async fn refresh_latest(state: Arc<Mutex<DatasetState>>) -> Result<Arc<Dataset>> {
     let dataset = { state.lock()?.dataset.clone() };
 
@@ -254,6 +525,7 @@ async fn refresh_latest(state: Arc<Mutex<DatasetState>>) -> Result<Arc<Dataset>>
     {
         let mut state = state.lock()?;
         if state.pinned_version.is_none()
+            && new_arc.manifest().branch == state.tracking_branch
             && new_arc.manifest().version >= state.dataset.manifest().version
         {
             state.dataset = new_arc.clone();
@@ -285,10 +557,10 @@ mod tests {
 
     use super::*;
 
-    use crate::{
-        connect, io::object_store::io_tracking::IoStatsHolder, table::WriteOptions,
-        utils::background_cache::clock,
-    };
+    use lance_io::assert_io_eq;
+    use lance_io::utils::tracking_store::IOTracker;
+
+    use crate::{connect, table::WriteOptions, utils::background_cache::clock};
 
     async fn create_test_dataset(uri: &str) -> Dataset {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
@@ -412,6 +684,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_query_snapshot_samples_dataset_and_pin_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let ds = create_test_dataset(uri).await;
+
+        let wrapper = DatasetConsistencyWrapper::new_latest(ds, None);
+        wrapper.as_time_travel(1u64).await.unwrap();
+        let stale_time_travel_dataset = wrapper.get().await.unwrap();
+
+        append_to_dataset(uri).await;
+        wrapper.as_latest().await.unwrap();
+
+        let snapshot = wrapper.new_query_snapshot().await.unwrap();
+        let snapshot_dataset = snapshot.get().await.unwrap();
+        assert_eq!(snapshot_dataset.version().version, 2);
+        assert_ne!(
+            snapshot_dataset.version().version,
+            stale_time_travel_dataset.version().version
+        );
+        assert_eq!(snapshot.time_travel_version(), None);
+    }
+
+    #[tokio::test]
     async fn test_as_latest_from_time_travel() {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
@@ -466,11 +761,11 @@ mod tests {
         let uri = dir.path().to_str().unwrap();
         let ds = create_test_dataset(uri).await;
 
-        // Other tests use a thread-local mock clock. Simulate leaked state from a
-        // previous test to ensure this wrapper starts from real time.
-        clock::advance_by(Duration::from_secs(60));
-
         let wrapper = DatasetConsistencyWrapper::new_latest(ds, Some(Duration::from_millis(200)));
+
+        // Freeze `cached_at` on the mock clock so a slow external write below can't
+        // expire the TTL before the explicit advance_by() does (flake on loaded CI).
+        clock::pin();
 
         // Populate the cache
         let v1 = wrapper.get().await.unwrap().version().version;
@@ -479,12 +774,13 @@ mod tests {
         // External write
         append_to_dataset(uri).await;
 
-        // Should return cached value immediately (within TTL)
+        // Should return cached value immediately (within TTL), regardless of how
+        // long the external write above took on a slow CI runner.
         let v_cached = wrapper.get().await.unwrap().version().version;
         assert_eq!(v_cached, 1);
 
-        // Wait for TTL to expire, then get() should trigger a refresh
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Advance the mock clock past the TTL so the next get() triggers a refresh.
+        clock::advance_by(Duration::from_millis(300));
         let v_after = wrapper.get().await.unwrap().version().version;
         assert_eq!(v_after, 2);
     }
@@ -514,7 +810,7 @@ mod tests {
             .execute()
             .await
             .expect("Failed to connect to database");
-        let io_stats = IoStatsHolder::default();
+        let io_stats = IOTracker::default();
 
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
 
@@ -539,7 +835,7 @@ mod tests {
         // latest version.
         table.schema().await.unwrap();
         let stats = io_stats.incremental_stats();
-        assert_eq!(stats.read_iops, 1);
+        assert_io_eq!(stats, read_iops, 1);
     }
 
     /// Regression test: a write that races with as_time_travel() must not panic.
@@ -577,7 +873,7 @@ mod tests {
             .execute()
             .await
             .unwrap();
-        let io_stats = IoStatsHolder::default();
+        let io_stats = IOTracker::default();
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
         let table = db
             .create_empty_table("test", schema)
@@ -600,12 +896,12 @@ mod tests {
         // Step 1: within interval — no list
         table.schema().await.unwrap();
         let s = io_stats.incremental_stats();
-        assert_eq!(s.read_iops, 0, "step 1, elapsed={:?}", start.elapsed());
+        assert_io_eq!(s, read_iops, 0, "step 1, elapsed={:?}", start.elapsed());
 
         // Step 2: still within interval — no list
         table.schema().await.unwrap();
         let s = io_stats.incremental_stats();
-        assert_eq!(s.read_iops, 0, "step 2, elapsed={:?}", start.elapsed());
+        assert_io_eq!(s, read_iops, 0, "step 2, elapsed={:?}", start.elapsed());
 
         // Step 3: sleep past the 1s boundary
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -613,14 +909,14 @@ mod tests {
         // Step 4: interval expired — exactly 1 list, timer resets
         table.schema().await.unwrap();
         let s = io_stats.incremental_stats();
-        assert_eq!(s.read_iops, 1, "step 4, elapsed={:?}", start.elapsed());
+        assert_io_eq!(s, read_iops, 1, "step 4, elapsed={:?}", start.elapsed());
 
         // Step 5: 10 more calls — timer just reset, no lists (THIS is the regression test).
         for _ in 0..10 {
             table.schema().await.unwrap();
         }
         let s = io_stats.incremental_stats();
-        assert_eq!(s.read_iops, 0, "step 5, elapsed={:?}", start.elapsed());
+        assert_io_eq!(s, read_iops, 0, "step 5, elapsed={:?}", start.elapsed());
     }
 
     /// Helper: poison the mutex inside a DatasetConsistencyWrapper.
@@ -725,5 +1021,52 @@ mod tests {
 
         let result = wrapper.reload().await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_as_branch_is_writable_and_tracked() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+
+        // v1 on main, then shallow-clone a branch off it
+        let mut ds = create_test_dataset(uri).await;
+        let v1 = ds.version().version;
+        ds.create_branch("exp", v1, None).await.unwrap();
+
+        // wrapper starts on main: latest, writable, no branch
+        let wrapper = DatasetConsistencyWrapper::new_latest(ds, None);
+        assert_eq!(wrapper.current_branch(), None);
+
+        // switch to the branch
+        wrapper.as_branch("exp").await.unwrap();
+        assert_eq!(wrapper.current_branch().as_deref(), Some("exp"));
+
+        // a branch is writable (unlike a pinned/time-travel checkout)
+        wrapper.ensure_mutable().unwrap();
+        assert_eq!(wrapper.time_travel_version(), None);
+
+        // get() returns the branch dataset
+        let on_branch = wrapper.get().await.unwrap();
+        assert_eq!(on_branch.manifest().branch.as_deref(), Some("exp"));
+
+        // Cross-branch snapshots keep the branch selected by as_branch,
+        // including when an internal query snapshot is taken.
+        wrapper.as_time_travel(("main", v1)).await.unwrap();
+        assert_eq!(wrapper.current_branch(), None);
+        let snapshot = wrapper.new_query_snapshot().await.unwrap();
+        assert!(snapshot.restore_target().await.is_err());
+        snapshot.as_latest().await.unwrap();
+        assert_eq!(snapshot.current_branch().as_deref(), Some("exp"));
+        wrapper.as_latest().await.unwrap();
+        assert_eq!(wrapper.current_branch().as_deref(), Some("exp"));
+
+        // Internal query snapshots must retain the original identity, too.
+        wrapper.as_time_travel(("main", v1)).await.unwrap();
+        let snapshot = wrapper.new_query_snapshot().await.unwrap();
+        let mut main = wrapper.get().await.unwrap().as_ref().clone();
+        main.delete_branch("exp").await.unwrap();
+        main.create_branch("exp", v1, None).await.unwrap();
+        assert!(snapshot.as_latest().await.is_err());
+        assert!(wrapper.as_latest().await.is_err());
     }
 }

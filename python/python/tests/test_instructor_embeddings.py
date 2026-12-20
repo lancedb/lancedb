@@ -1,0 +1,243 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright The LanceDB Authors
+
+import numpy as np
+import pyarrow as pa
+import pytest
+
+from lancedb.embeddings import get_registry
+
+
+class FakeSentenceTransformer:
+    """Stands in for sentence_transformers.SentenceTransformer.
+
+    Each encode() call returns the next array from ``results`` when one was
+    supplied, so a test can return fewer or more embeddings than the prompt
+    group asked for. With ``results=None`` it returns one embedding per text.
+    """
+
+    def __init__(self, name, device, results):
+        self.name = name
+        self.device = device
+        self.results = results
+        self.calls = []
+
+    def set_pooling_include_prompt(self, include_prompt):
+        self.include_prompt = include_prompt
+
+    def encode(self, texts, prompt, **kwargs):
+        self.calls.append((texts, prompt))
+        if self.results is None:
+            return np.array([[len(text)] for text in texts], dtype=float)
+        return self.results.pop(0)
+
+
+def _fake_instructor(monkeypatch, results=None):
+    from lancedb.embeddings.instructor import InstructorEmbeddingFunction
+
+    model = FakeSentenceTransformer("org/instructor-model", "cpu", results)
+    monkeypatch.setattr(InstructorEmbeddingFunction, "get_model", lambda self: model)
+    return (
+        get_registry()
+        .get("instructor")
+        .create(
+            name="org/instructor-model",
+            source_instruction="Represent the document: ",
+            query_instruction="Represent the question: ",
+        )
+    )
+
+
+def test_instructor_rejects_group_with_too_few_embeddings(monkeypatch):
+    # One group of two texts; the model returns a single embedding.
+    instructor = _fake_instructor(monkeypatch, results=[np.zeros((1, 3))])
+
+    with pytest.raises(ValueError, match="returned 1 embeddings for 2 texts"):
+        instructor.generate_embeddings(["a", "b"])
+
+
+def test_instructor_rejects_group_with_too_many_embeddings(monkeypatch):
+    # One text; the model returns three embeddings. The excess used to be
+    # dropped silently by zip().
+    instructor = _fake_instructor(monkeypatch, results=[np.zeros((3, 3))])
+
+    with pytest.raises(ValueError, match="returned 3 embeddings for 1 texts"):
+        instructor.generate_embeddings(["a"])
+
+
+def test_instructor_rejects_only_the_mismatched_prompt_group(monkeypatch):
+    # Two prompt groups; only the second one returns the wrong count.
+    instructor = _fake_instructor(
+        monkeypatch,
+        results=[np.zeros((2, 3)), np.zeros((4, 3))],
+    )
+
+    with pytest.raises(ValueError, match="returned 4 embeddings for 2 texts"):
+        instructor.generate_embeddings(
+            [
+                ["Represent the question: ", "a"],
+                ["Represent the question: ", "b"],
+                ["Represent the document: ", "c"],
+                ["Represent the document: ", "d"],
+            ]
+        )
+
+    model = instructor.get_model()
+    assert [prompt for _, prompt in model.calls] == [
+        "Represent the question: ",
+        "Represent the document: ",
+    ]
+
+
+def test_instructor_rejects_mismatched_count_with_null_source_texts(monkeypatch):
+    instructor = _fake_instructor(monkeypatch, results=[np.zeros((1, 3))])
+
+    with pytest.raises(ValueError, match="returned 1 embeddings for 2 texts"):
+        instructor.compute_source_embeddings(pa.array([" first", None, "second "]))
+
+
+@pytest.mark.parametrize(
+    ("texts", "result"),
+    [
+        (["a"], np.array([7.0])),
+        (["a", "b"], np.array([7.0, 8.0])),
+        (["a"], np.array(7.0)),
+        (["a", "b"], np.zeros((2, 1, 3))),
+        (["a", "b"], np.zeros((2, 0))),
+        (["a"], np.array([["a", "b"]])),
+        (["a"], np.array([[True, False]])),
+        (["a"], np.array([[1, 2]], dtype="timedelta64[D]")),
+        (["a", "b"], [7.0, 8.0]),
+    ],
+)
+def test_instructor_rejects_non_2d_embeddings(monkeypatch, texts, result):
+    instructor = _fake_instructor(monkeypatch, results=[result])
+
+    with pytest.raises(ValueError):
+        instructor.generate_embeddings(texts)
+
+
+def test_instructor_error_omits_instruction_prompt(monkeypatch):
+    secret_prompt = "SYNTHETIC_PRIVATE_INSTRUCTION"
+    instructor = _fake_instructor(
+        monkeypatch, results=[np.zeros((1, 3)), np.array([7.0])]
+    )
+
+    with pytest.raises(
+        ValueError, match="returned 1 embeddings for 2 texts"
+    ) as exc_count:
+        instructor.generate_embeddings([[secret_prompt, "a"], [secret_prompt, "b"]])
+    assert secret_prompt not in str(exc_count.value)
+
+    with pytest.raises(ValueError) as exc_shape:
+        instructor.generate_embeddings([[secret_prompt, "a"]])
+    assert secret_prompt not in str(exc_shape.value)
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "generate_embeddings",
+        "compute_source_embeddings",
+        "compute_source_embeddings_with_retry",
+    ],
+)
+def test_instructor_empty_input_does_not_load_model(monkeypatch, method):
+    from lancedb.embeddings.instructor import InstructorEmbeddingFunction
+
+    def unexpected_load(self):
+        pytest.fail("empty inputs do not require a model")
+
+    monkeypatch.setattr(InstructorEmbeddingFunction, "get_model", unexpected_load)
+    func = InstructorEmbeddingFunction(max_retries=0)
+    assert getattr(func, method)([]) == []
+
+
+@pytest.mark.parametrize(
+    "item", [["prompt"], ["prompt", "text", "extra"], [1, "text"], ["prompt", 1]]
+)
+def test_instructor_rejects_malformed_instruction_pair(monkeypatch, item):
+    func = _fake_instructor(monkeypatch)
+    model = func.get_model()
+    with pytest.raises(ValueError, match="instruction and text strings"):
+        func.generate_embeddings([item])
+    assert model.calls == []
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "generate_embeddings",
+        "compute_source_embeddings",
+        "compute_source_embeddings_with_retry",
+    ],
+)
+def test_instructor_rejects_inconsistent_width_between_prompt_groups(
+    monkeypatch, method
+):
+    instructor = _fake_instructor(
+        monkeypatch, results=[np.ones((1, 2)), np.ones((1, 3))]
+    )
+    instructor.max_retries = 0
+    texts = [["first prompt", "a"], ["second prompt", "b"]]
+    with pytest.raises(ValueError, match="inconsistent embedding widths"):
+        getattr(instructor, method)(texts)
+
+
+def test_instructor_equal_width_prompt_groups_keep_input_order(monkeypatch):
+    instructor = _fake_instructor(
+        monkeypatch,
+        results=[np.array([[1.0, 2.0], [5.0, 6.0]]), np.array([[3.0, 4.0]])],
+    )
+    result = instructor.generate_embeddings(
+        [["first", "a"], ["second", "b"], ["first", "c"]]
+    )
+    assert result == [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+@pytest.mark.parametrize("as_array", [False, True])
+@pytest.mark.parametrize(
+    "method",
+    ["generate_embeddings", "compute_source_embeddings", "compute_query_embeddings"],
+)
+def test_instructor_rejects_nonfinite_embedding_values(
+    monkeypatch, value, as_array, method
+):
+    result = [[1.0, value]]
+    if as_array:
+        result = np.array(result)
+    model = _fake_instructor(monkeypatch, results=[result])
+    inputs = "text" if method == "compute_query_embeddings" else ["text"]
+    with pytest.raises(ValueError, match="non-finite embedding values"):
+        getattr(model, method)(inputs)
+
+
+def test_instructor_many_groups(monkeypatch):
+    class Prompt(str):
+        comparisons = 0
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            Prompt.comparisons += 1
+            return super().__eq__(other)
+
+    instructor = _fake_instructor(monkeypatch)
+    pairs = [(Prompt(str(i)), str(i)) for i in range(64)]
+    pairs.append((Prompt("0"), "last"))
+    result = instructor.generate_embeddings(pairs)
+    assert result == [[len(text)] for _, text in pairs]
+    assert len(instructor.get_model().calls) == 64
+    assert Prompt.comparisons < len(pairs) * 2
+
+
+@pytest.mark.parametrize(
+    "text, instruction", [(None, "a"), (b"text", "a"), ("text", 1)]
+)
+def test_instructor_invalid_plain_input(monkeypatch, text, instruction):
+    instructor = _fake_instructor(monkeypatch)
+    with pytest.raises(ValueError, match="strings"):
+        instructor.generate_embeddings(
+            [["valid", "first"], text], instruction=instruction
+        )
+    assert instructor.get_model().calls == []

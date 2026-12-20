@@ -14,6 +14,7 @@
 package com.lancedb;
 
 import org.lance.namespace.LanceNamespace;
+import org.lance.namespace.RestNamespace;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -22,7 +23,7 @@ import java.util.Optional;
 /**
  * Util class to help construct a {@link LanceNamespace} for LanceDB.
  *
- * <p>For LanceDB Cloud, use the simplified builder API:
+ * <p>For LanceDB Cloud (legacy hosted service), use the simplified builder API:
  *
  * <pre>{@code
  * import org.lance.namespace.LanceNamespace;
@@ -95,24 +96,34 @@ public class LanceDbNamespaceClientBuilder {
 
   /**
    * Set a custom endpoint URL (optional). When set, this overrides the default LanceDB Cloud URL
-   * construction. Use this for LanceDB Enterprise deployments.
+   * construction. Use this for LanceDB Enterprise deployments. Passing {@code null} clears any
+   * previously set endpoint.
    *
-   * @param endpoint The complete base URL for your LanceDB Enterprise deployment
+   * @param endpoint The complete base URL for your LanceDB Enterprise deployment, or {@code null}
+   *     to clear
    * @return This builder
+   * @throws IllegalArgumentException if {@code endpoint} is non-null and empty or whitespace-only
    */
   public LanceDbNamespaceClientBuilder endpoint(String endpoint) {
+    if (endpoint != null && endpoint.trim().isEmpty()) {
+      throw new IllegalArgumentException("Endpoint cannot be empty");
+    }
     this.endpoint = Optional.ofNullable(endpoint);
     return this;
   }
 
   /**
    * Set the region for LanceDB Cloud (optional). Defaults to "us-east-1" if not specified. This is
-   * ignored when endpoint is set.
+   * ignored when endpoint is set. Passing {@code null} clears any previously set region.
    *
-   * @param region The AWS region (e.g., "us-east-1", "eu-west-1")
+   * @param region The AWS region (e.g., "us-east-1", "eu-west-1"), or {@code null} to clear
    * @return This builder
+   * @throws IllegalArgumentException if {@code region} is non-null and empty or whitespace-only
    */
   public LanceDbNamespaceClientBuilder region(String region) {
+    if (region != null && region.trim().isEmpty()) {
+      throw new IllegalArgumentException("Region cannot be empty");
+    }
     this.region = Optional.ofNullable(region);
     return this;
   }
@@ -123,8 +134,16 @@ public class LanceDbNamespaceClientBuilder {
    * @param key The configuration key
    * @param value The configuration value
    * @return This builder
+   * @throws IllegalArgumentException if {@code key} is null, empty, or whitespace-only, or if
+   *     {@code value} is null
    */
   public LanceDbNamespaceClientBuilder config(String key, String value) {
+    if (key == null || key.trim().isEmpty()) {
+      throw new IllegalArgumentException("Config key cannot be null or empty");
+    }
+    if (value == null) {
+      throw new IllegalArgumentException("Config value cannot be null");
+    }
     this.additionalConfig.put(key, value);
     return this;
   }
@@ -132,33 +151,75 @@ public class LanceDbNamespaceClientBuilder {
   /**
    * Build the LanceNamespace instance.
    *
+   * <p>The returned client retries typed namespace throttling (error code 21) on reads and writes.
+   * Reads also retry typed service unavailable (error code 17, including HTTP 503, connection
+   * failures, and timeouts) and internal errors whose messages report an unparsed HTTP 429. All
+   * other errors return after the first attempt. This includes an unparsed HTTP 429 on a write,
+   * since the exception message alone cannot establish whether a write was applied.
+   *
+   * <p>A call can make up to four attempts, with base waits of 250 ms, 500 ms, and 1000 ms plus up
+   * to 250 ms of jitter per wait. JNI passes the exception message without {@code Retry-After}, so
+   * namespace calls use these delays. Credential refresh and namespace commits through the native
+   * {@code Dataset.open} handle bypass this policy. The RTE client has its own 429/503 retry
+   * budget.
+   *
    * @return A configured LanceNamespace
    * @throws IllegalStateException if required parameters are missing
    */
   public LanceNamespace build() {
-    // Validate required fields
+    validate();
+
+    // Build configuration map
+    Map<String, String> config = new HashMap<>(additionalConfig);
+    config.put("header.x-lancedb-database", database);
+    config.put("header.x-api-key", apiKey);
+    config.put("uri", resolveUri());
+
+    RetryingRestNamespace namespace = new RetryingRestNamespace();
+    try {
+      namespace.initialize(config, null);
+    } catch (Exception e) {
+      throw new IllegalArgumentException(
+          "Failed to construct namespace impl "
+              + RestNamespace.class.getName()
+              + ": "
+              + e.getMessage(),
+          e);
+    }
+    return namespace;
+  }
+
+  /**
+   * Build a {@link LanceDbRestClient} for the same endpoint.
+   *
+   * <p>Needed only for LanceDB routes that the Lance Namespace specification does not cover — the
+   * RTE write path, reached through {@link LanceDbTableRTE}. Every other table operation belongs on
+   * the {@link LanceNamespace} from {@link #build()}.
+   *
+   * <p>The returned client owns an HTTP connection pool; close it when you are done with it.
+   *
+   * @return A configured LanceDbRestClient
+   * @throws IllegalStateException if required parameters are missing
+   */
+  public LanceDbRestClient buildRestClient() {
+    validate();
+    return new LanceDbRestClient(resolveUri(), apiKey, database);
+  }
+
+  private void validate() {
     if (apiKey == null) {
       throw new IllegalStateException("API key is required");
     }
     if (database == null) {
       throw new IllegalStateException("Database is required");
     }
+  }
 
-    // Build configuration map
-    Map<String, String> config = new HashMap<>(additionalConfig);
-    config.put("header.x-lancedb-database", database);
-    config.put("header.x-api-key", apiKey);
-
-    // Determine base URL
-    String uri;
+  /** The custom endpoint when set, else the LanceDB Cloud URL for this database and region. */
+  String resolveUri() {
     if (endpoint.isPresent()) {
-      uri = endpoint.get();
-    } else {
-      String effectiveRegion = region.orElse(DEFAULT_REGION);
-      uri = String.format(CLOUD_URL_PATTERN, database, effectiveRegion);
+      return endpoint.get();
     }
-    config.put("uri", uri);
-
-    return LanceNamespace.connect("rest", config, null);
+    return String.format(CLOUD_URL_PATTERN, database, region.orElse(DEFAULT_REGION));
   }
 }

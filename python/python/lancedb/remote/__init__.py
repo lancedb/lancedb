@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import importlib
+import math
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import List, Optional
@@ -9,19 +11,42 @@ from typing import List, Optional
 from lancedb import __version__
 
 from .header import HeaderProvider
+from .oauth import (
+    ClientAuthMethod,
+    OAuthConfig,
+    OAuthFlowType,
+    OAuthSession,
+    TokenCacheOptions,
+)
 
+# The API reference renders this module with a single mkdocstrings directive,
+# which only picks up names listed here. New public names must be added to this
+# list, or they will silently go undocumented.
 __all__ = [
     "TimeoutConfig",
     "RetryConfig",
     "TlsConfig",
     "ClientConfig",
     "HeaderProvider",
+    "OAuthConfig",
+    "OAuthFlowType",
+    "ClientAuthMethod",
+    "OAuthSession",
+    "TokenCacheOptions",
 ]
+
+
+def __getattr__(name: str):
+    if name == "errors":
+        # Loaded on first use because it imports the namespace client, which
+        # `import lancedb` must not do.
+        return importlib.import_module(".errors", __name__)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass
 class TimeoutConfig:
-    """Timeout configuration for remote HTTP client.
+    """Timeout configuration for the Enterprise HTTP client.
 
     Attributes
     ----------
@@ -37,12 +62,17 @@ class TimeoutConfig:
         `LANCE_CLIENT_CONNECT_TIMEOUT`, as an integer number of seconds.
     read_timeout: Optional[timedelta]
         The timeout for reading data from the server. Default is 300 seconds
-        (5 minutes). This can also be set via the environment variable
+        (5 minutes). This also applies while waiting for response headers during
+        an upload. Increase it for large or slowly produced inputs to
+        `create_table`, even if data is still being uploaded. This can also be
+        set via the environment variable
         `LANCE_CLIENT_READ_TIMEOUT`, as an integer number of seconds.
     pool_idle_timeout: Optional[timedelta]
-        The timeout for keeping idle connections in the connection pool. Default
-        is 300 seconds (5 minutes). This can also be set via the environment variable
-        `LANCE_CLIENT_CONNECTION_TIMEOUT`, as an integer number of seconds.
+        How long idle connections stay in the pool. The default is 300 seconds
+        for Enterprise requests and 30 seconds for presigned object-store requests.
+        A configured value applies to both pools. The
+        `LANCE_CLIENT_CONNECTION_TIMEOUT` environment variable accepts a value
+        in whole seconds.
     """
 
     timeout: Optional[timedelta] = None
@@ -54,15 +84,29 @@ class TimeoutConfig:
     def __to_timedelta(value) -> Optional[timedelta]:
         if value is None:
             return None
-        elif isinstance(value, timedelta):
+        if isinstance(value, timedelta):
+            if value < timedelta(0):
+                raise ValueError(
+                    f"Invalid value for timeout: {value}, must be non-negative"
+                )
             return value
-        elif isinstance(value, (int, float)):
-            return timedelta(seconds=value)
-        else:
-            raise ValueError(
-                f"Invalid value for timeout: {value}, must be a timedelta "
-                "or number of seconds"
-            )
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            try:
+                if not math.isfinite(value) or value < 0:
+                    raise ValueError(
+                        f"Invalid value for timeout: {value}, must be a finite "
+                        "non-negative number of seconds"
+                    )
+                return timedelta(seconds=value)
+            except OverflowError as exc:
+                raise ValueError(
+                    f"Invalid value for timeout: {value}, value is too large "
+                    "for timedelta"
+                ) from exc
+        raise ValueError(
+            f"Invalid value for timeout: {value}, must be a timedelta "
+            "or number of seconds"
+        )
 
     def __post_init__(self):
         self.timeout = self.__to_timedelta(self.timeout)
@@ -106,7 +150,7 @@ class RetryConfig:
         `LANCE_CLIENT_RETRY_BACKOFF_JITTER`.
     statuses: Optional[List[int]
         The HTTP status codes for which to retry the request. Default is
-        [429, 500, 502, 503].
+        [409, 429, 500, 502, 503, 504].
 
         You can also set this via the environment variable
         `LANCE_CLIENT_RETRY_STATUSES`. Use a comma-separated list of integers.
@@ -145,7 +189,7 @@ class TlsConfig:
 
 @dataclass
 class ClientConfig:
-    """Configuration for the LanceDB Cloud HTTP client.
+    """Configuration for the HTTP client used to connect to LanceDB Enterprise.
 
     Attributes
     ----------
@@ -155,17 +199,24 @@ class ClientConfig:
         Configuration for retrying failed requests.
     timeout_config: Optional[TimeoutConfig]
         Configuration for request timeouts.
+    blob_request_concurrency: Optional[int]
+        Maximum concurrent blob HTTP requests across all handles on this
+        connection. Defaults to 8. Set a positive integer here or via
+        `LANCE_CLIENT_BLOB_REQUEST_CONCURRENCY`.
     extra_headers: Optional[dict]
         Additional headers to include in requests.
     id_delimiter: Optional[str]
-        The delimiter to use when constructing object identifiers.
+        The delimiter joining a namespace path and a name into one object
+        identifier. ``"$"`` is the only supported value, and leaving this
+        unset is how to get it; anything else is rejected when the connection
+        is created.
     tls_config: Optional[TlsConfig]
         TLS/mTLS configuration for secure connections.
     header_provider: Optional[HeaderProvider]
         Provider for dynamic headers to be added to each request.
     user_id: Optional[str]
         User identifier for tracking purposes. This is sent as the
-        `x-lancedb-user-id` header in requests to LanceDB Cloud/Enterprise.
+        `x-lancedb-user-id` header in requests to LanceDB Enterprise.
 
         This can also be set via the `LANCEDB_USER_ID` environment variable.
         Alternatively, set `LANCEDB_USER_ID_ENV_KEY` to specify another
@@ -175,6 +226,7 @@ class ClientConfig:
     user_agent: str = f"LanceDB-Python-Client/{__version__}"
     retry_config: RetryConfig = field(default_factory=RetryConfig)
     timeout_config: Optional[TimeoutConfig] = field(default_factory=TimeoutConfig)
+    blob_request_concurrency: Optional[int] = None
     extra_headers: Optional[dict] = None
     id_delimiter: Optional[str] = None
     tls_config: Optional[TlsConfig] = None

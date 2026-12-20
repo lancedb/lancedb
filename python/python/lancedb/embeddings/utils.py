@@ -4,19 +4,23 @@
 
 import functools
 import math
+import os
 import random
 import socket
+import ssl
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import weakref
 import logging
 from functools import wraps
-from typing import Callable, List, Union
+from typing import Callable, List, Optional, Union
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from ..dependencies import pandas as pd
 from ..util import attempt_import_or_raise
@@ -82,35 +86,41 @@ AUDIO = Union[str, bytes, List[str], List[bytes], pa.Array, pa.ChunkedArray, np.
 
 class RateLimiter:
     def __init__(self, max_calls: int = 1, period: float = 1.0):
+        if not math.isfinite(period):
+            raise ValueError("period must be finite, got NaN or infinity")
         self.period = period
         self.max_calls = max(1, min(sys.maxsize, math.floor(max_calls)))
 
-        self._last_reset = time.time()
+        self._last_reset = time.monotonic()
         self._num_calls = 0
         self._lock = threading.RLock()
 
     def _check_sleep(self) -> float:
-        current_time = time.time()
-        elapsed = current_time - self._last_reset
-        period_remaining = self.period - elapsed
+        if not math.isfinite(self.period):
+            raise ValueError("period must be finite, got NaN or infinity")
+        current_time = time.monotonic()
+        period_remaining = (self._last_reset + self.period) - current_time
 
         # If the time window has elapsed then reset.
         if period_remaining <= 0:
             self._num_calls = 0
             self._last_reset = current_time
 
-        self._num_calls += 1
-
-        if self._num_calls > self.max_calls:
+        if self._num_calls >= self.max_calls:
             return period_remaining
 
+        self._num_calls += 1
         return 0.0
 
     def __call__(self, func):
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
             with self._lock:
-                time.sleep(self._check_sleep())
+                while True:
+                    sleep_time = self._check_sleep()
+                    if sleep_time <= 0:
+                        break
+                    time.sleep(sleep_time)
             return func(*args, **kwargs)
 
         return wrapper
@@ -169,7 +179,13 @@ class FunctionWrapper:
         return self
 
     def batch_size(self, batch_size):
-        self._batch_size = batch_size
+        if batch_size is not None and (
+            isinstance(batch_size, bool)
+            or not isinstance(batch_size, (int, np.integer))
+            or batch_size <= 0
+        ):
+            raise ValueError("batch_size must be a positive integer")
+        self._batch_size = int(batch_size) if batch_size is not None else None
         return self
 
     def show_progress(self):
@@ -178,28 +194,35 @@ class FunctionWrapper:
 
     def to_batches(self, arr):
         length = len(arr)
+        if not length:
+            return
+        batch_size = self._batch_size or length
 
         def _chunker(arr):
-            for start_i in range(0, len(arr), self._batch_size):
-                yield arr[start_i : start_i + self._batch_size]
+            for start_i in range(0, len(arr), batch_size):
+                yield arr[start_i : start_i + batch_size]
 
         if self._progress:
             from tqdm.auto import tqdm
 
-            yield from tqdm(_chunker(arr), total=math.ceil(length / self._batch_size))
+            yield from tqdm(_chunker(arr), total=math.ceil(length / batch_size))
         else:
             yield from _chunker(arr)
 
 
 def weak_lru(maxsize=128):
     """
-    LRU cache that keeps weak references to the objects it caches. Only caches the
-    latest instance of the objects to make sure memory usage is bounded.
+    LRU cache for methods that keeps only a weak reference to the instance.
+
+    Each live instance gets its own cache of up to ``maxsize`` results, so
+    different instances never evict each other's entries. Instances that compare
+    equal share one cache. A cache is dropped when the last instance sharing
+    it is garbage collected, so memory usage stays bounded.
 
     Parameters
     ----------
     maxsize : int, default 128
-        The maximum number of objects to cache.
+        The maximum number of results to cache for each instance.
 
     Returns
     -------
@@ -222,17 +245,88 @@ def weak_lru(maxsize=128):
     """
 
     def wrapper(func):
-        @functools.lru_cache(maxsize)
-        def _func(_self, *args, **kwargs):
-            return func(_self(), *args, **kwargs)
+        # Buckets keep unequal objects with colliding hashes in separate groups.
+        groups = {}
+        lock = threading.RLock()
+
+        class InstanceKey:
+            # Each group has a separate LRU. Its instance key must stay equal
+            # even after the caller that first populated an entry is collected.
+            def __init__(self, instance):
+                self.ref = weakref.ref(instance)
+
+            def __hash__(self):
+                return 0
+
+            def __eq__(self, other):
+                return isinstance(other, InstanceKey)
+
+        class CacheGroup:
+            def __init__(self):
+                self.members = {}
+
+                @functools.lru_cache(maxsize)
+                def cached(key, *a, **kw):
+                    return func(key.ref(), *a, **kw)
+
+                self.cache = cached
+
+            def matches(self, instance):
+                # Compare live members by value; weak references are tracked
+                # by identity so equal instances can have separate lifetimes.
+                return any(
+                    (other := ref()) is not None
+                    and (other is instance or other == instance)
+                    for ref in tuple(self.members.values())
+                )
+
+            def add(self, instance, instance_hash):
+                identity = id(instance)
+                if identity in self.members:
+                    return
+
+                def remove(ref):
+                    with lock:
+                        if self.members.get(identity) is ref:
+                            del self.members[identity]
+                            if not self.members:
+                                bucket = groups[instance_hash]
+                                bucket.remove(self)
+                                if not bucket:
+                                    del groups[instance_hash]
+
+                self.members[identity] = weakref.ref(instance, remove)
 
         @functools.wraps(func)
         def inner(self, *args, **kwargs):
-            return _func(weakref.ref(self), *args, **kwargs)
+            instance_hash = hash(self)
+            with lock:
+                for group in tuple(groups.get(instance_hash, ())):
+                    if group.matches(self):
+                        break
+                else:
+                    group = CacheGroup()
+                # A weakref callback may empty a bucket during lookup.
+                bucket = groups.setdefault(instance_hash, [])
+                if group not in bucket:
+                    bucket.append(group)
+                group.add(self, instance_hash)
+            return group.cache(InstanceKey(self), *args, **kwargs)
 
         return inner
 
     return wrapper
+
+
+class RetryStopped(Exception):
+    """Raised instead of retrying once the `stop` event of the retry loop is set."""
+
+
+def _wait_for_retry(delay: float, stop: threading.Event | None) -> None:
+    if stop is None:
+        time.sleep(delay)
+    else:
+        stop.wait(delay)
 
 
 def retry_with_exponential_backoff(
@@ -241,15 +335,36 @@ def retry_with_exponential_backoff(
     exponential_base: float = 2,
     jitter: bool = True,
     max_retries: int = 7,
+    max_delay: float = 60,
+    *,
+    do_not_retry: Callable[[Exception], bool] | None = None,
+    stop: threading.Event | None = None,
 ):
     """Retry a function with exponential backoff.
+
+    Only errors that may succeed when repeated are retried. Errors that carry an
+    HTTP status code are retried when the status is 408, 409, 429 or >= 500; any
+    other 4xx status (for example 400, 401, 403, 404 or 422) is a permanent failure
+    that is raised immediately. Errors without a recognisable status code (for
+    example connection errors, timeouts, or exceptions raised by a custom embedding
+    function) are retried.
+
+    The delay before the n-th retry is ``initial_delay * exponential_base ** n``,
+    never more than ``max_delay``. With ``jitter`` enabled, a random amount of up to
+    half of that delay is removed ("equal jitter"), so the actual wait is always in
+    the range ``[delay / 2, delay]``.
 
     Args:
         func (function): The function to be retried.
         initial_delay (float): Initial delay in seconds (default is 1).
         exponential_base (float): The base for exponential backoff (default is 2).
         jitter (bool): Whether to add jitter to the delay (default is True).
-        max_retries (int): Maximum number of retries (default is 10).
+        max_retries (int): Maximum number of retries (default is 7).
+        max_delay (float): Maximum delay between two attempts, in seconds
+            (default is 60).
+        do_not_retry: Optional predicate for additional permanent failures.
+        stop: Optional event that interrupts backoff and cancels remaining retries.
+            Once it is set, `RetryStopped` is raised instead of trying again.
 
     Returns:
         function: The decorated function.
@@ -265,38 +380,89 @@ def retry_with_exponential_backoff(
             try:
                 return func(*args, **kwargs)
 
-            # Currently retrying on all exceptions as there is no way to know the
-            # format of the error msgs used by different APIs. We'll log the error
-            # and say that it is assumed that if this portion errors out, it's due
-            # to rate limit but the user should check the error message to be sure.
+            # Errors are retried unless they are known to be permanent (see
+            # `_is_non_retryable_error`). Custom embedding functions can raise
+            # arbitrary exceptions, so unknown errors are assumed to be transient.
             except Exception as e:  # noqa: PERF203
-                # Don't retry on authentication errors (e.g., OpenAI 401)
-                # These are permanent failures that won't be fixed by retrying
-                if _is_non_retryable_error(e):
+                # Don't retry permanent failures (e.g., OpenAI 401 or 404). They
+                # won't be fixed by retrying and would only delay the real error.
+                if _is_non_retryable_error(e) or (
+                    do_not_retry is not None and do_not_retry(e)
+                ):
                     raise
 
                 num_retries += 1
 
                 if num_retries > max_retries:
-                    raise Exception(
-                        f"Maximum number of retries ({max_retries}) exceeded.", e
-                    )
+                    raise
 
-                delay *= exponential_base * (1 + jitter * random.random())
+                delay = min(delay * exponential_base, max_delay)
+                sleep_for = delay
+                if jitter:
+                    sleep_for = delay / 2 + random.random() * delay / 2
                 logging.warning(
                     "Error occurred: %s \n Retrying in %s seconds (retry %s of %s) \n",
                     e,
-                    delay,
+                    sleep_for,
                     num_retries,
                     max_retries,
                 )
-                time.sleep(delay)
+                _wait_for_retry(sleep_for, stop)
+                if stop is not None and stop.is_set():
+                    raise RetryStopped from e
 
     return wrapper
 
 
+# HTTP statuses in the 4xx range that are worth retrying: request timeout,
+# conflict (the OpenAI SDK treats it as transient) and rate limiting.
+_RETRYABLE_CLIENT_STATUSES = (408, 409, 429)
+
+# AWS error codes that are reported with a 4xx status but are transient.
+_RETRYABLE_AWS_ERROR_CODES = (
+    "Throttl",
+    "TooManyRequests",
+    "RequestLimitExceeded",
+    "ProvisionedThroughputExceeded",
+    "ModelNotReady",
+    "ModelTimeout",
+)
+
+
+def _get_http_status(error: Exception):
+    """Best-effort extraction of an HTTP status code from an exception.
+
+    Provider SDKs expose it in different ways: ``status_code`` (openai, cohere),
+    ``http_status`` (voyageai), ``response.status_code`` (requests, httpx),
+    ``code`` (google-api-core, urllib) or ``response["ResponseMetadata"]``
+    (botocore). Returns None if no status can be found.
+    """
+    candidates = [
+        getattr(error, "status_code", None),
+        getattr(error, "http_status", None),
+    ]
+    response = getattr(error, "response", None)
+    if isinstance(response, dict):
+        metadata = response.get("ResponseMetadata")
+        if isinstance(metadata, dict):
+            candidates.append(metadata.get("HTTPStatusCode"))
+    else:
+        candidates.append(getattr(response, "status_code", None))
+    candidates.append(getattr(error, "code", None))
+
+    for status in candidates:
+        if isinstance(status, int) and not isinstance(status, bool):
+            if 100 <= status <= 599:
+                return status
+    return None
+
+
 def _is_non_retryable_error(error: Exception) -> bool:
     """Check if an error should not be retried.
+
+    Authentication errors, missing dependencies, invalid embedding configuration,
+    image download policy failures, and HTTP client errors other than 408, 409 and
+    429 are generally permanent. Unknown errors are treated as retryable.
 
     Args:
         error: The exception to check
@@ -304,37 +470,213 @@ def _is_non_retryable_error(error: Exception) -> bool:
     Returns:
         True if the error should not be retried, False otherwise
     """
+    from .base import UntrustedEmbeddingConfigError
+
+    if isinstance(error, UntrustedEmbeddingConfigError):
+        return True
+
     # Check for OpenAI authentication errors
     error_type = type(error).__name__
     if error_type == "AuthenticationError":
         return True
 
-    # Check for other common non-retryable HTTP status codes
-    # 401 Unauthorized, 403 Forbidden
-    if hasattr(error, "status_code"):
-        if error.status_code in (401, 403):
-            return True
+    # Missing configuration/dependencies and image download policy failures will
+    # fail the same way on every attempt.
+    if isinstance(
+        error, (MissingEmbeddingConfigError, ImportError, _ImageDownloadError)
+    ):
+        return True
 
-    return False
+    status = _get_http_status(error)
+    if status is None or not 400 <= status < 500:
+        return False
+    if status in _RETRYABLE_CLIENT_STATUSES:
+        return False
+
+    # AWS reports throttling with a 400 status; the error code tells them apart.
+    response = getattr(error, "response", None)
+    if isinstance(response, dict):
+        details = response.get("Error")
+        if isinstance(details, dict) and str(details.get("Code", "")).startswith(
+            _RETRYABLE_AWS_ERROR_CODES
+        ):
+            return False
+
+    return True
 
 
-def url_retrieve(url: str):
+def _file_uri_to_path(parsed: urllib.parse.ParseResult) -> str:
+    """Decode the local path or retain the authority of a Windows UNC path."""
+    path = parsed.path
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        if os.name != "nt":
+            raise ValueError("file URI authority must be localhost on POSIX")
+        path = f"//{parsed.netloc}{path}"
+    return urllib.request.url2pathname(path)
+
+
+_DEFAULT_IMAGE_DOWNLOAD_TIMEOUT = 10.0
+_DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES = 50 * 1024 * 1024
+
+
+class _ImageDownloadError(ValueError):
+    """A permanent failure to fetch an image under the configured policy."""
+
+
+def _validate_image_url(url: str):
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+        raise _ImageDownloadError("Image downloads only support http and https URLs")
+
+
+class _HTTPOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        # urllib normally drains redirect bodies before following them. Close
+        # the response before processing the location so its read returns no data.
+        fp.close()
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_image_url(newurl)
+        redirect = super().redirect_request(req, fp, code, msg, headers, newurl)
+        # The next hop selects its own proxy and credentials.
+        redirect.remove_header("Proxy-authorization")
+        return redirect
+
+
+def url_retrieve(
+    url: str,
+    *,
+    timeout: float = _DEFAULT_IMAGE_DOWNLOAD_TIMEOUT,
+    max_bytes: int = _DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES,
+) -> bytes:
     """
+    Download an HTTP(S) image with bounded reads, including after redirects.
+
+    HTTPS verification honors ``REQUESTS_CA_BUNDLE``, falling back to
+    ``CURL_CA_BUNDLE``, for a CA file or directory. Without either variable,
+    Python's default certificate trust settings apply. Redirect cookies follow
+    the cookie jar's domain, path, and secure rules and are discarded after
+    each download.
+
     Parameters
     ----------
     url: str
         URL to download from
+    timeout: float, default 10
+        Positive, finite connect and read inactivity timeout in seconds.
+    max_bytes: int, default 52428800
+        Maximum response size in bytes (50 MiB). The response is read in chunks
+        and rejected with ValueError if it exceeds this limit, even when its
+        Content-Length header is missing or incorrect.
+
+    Returns
+    -------
+    bytes
+        The downloaded response body.
     """
+    _validate_image_url(url)
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise _ImageDownloadError("Image download timeout must be positive and finite")
+    if not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise _ImageDownloadError("Image download max_bytes must be a positive integer")
+
+    # Match ColPali's requests.get transport settings without requiring Requests
+    # for the other image providers. Each call gets its own redirect cookie jar.
+    handlers: List[urllib.request.BaseHandler] = [
+        _HTTPOnlyRedirectHandler(),
+        urllib.request.HTTPCookieProcessor(),
+    ]
+    ca_bundle = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
+    if ca_bundle:
+        ca_directory = os.path.isdir(ca_bundle)
+        context = ssl.create_default_context(
+            cafile=None if ca_directory else ca_bundle,
+            capath=ca_bundle if ca_directory else None,
+        )
+        handlers.append(urllib.request.HTTPSHandler(context=context))
+    opener = urllib.request.build_opener(*handlers)
     try:
-        with urllib.request.urlopen(url) as conn:
-            return conn.read()
-    except (socket.gaierror, urllib.error.URLError) as err:
-        raise ConnectionError("could not download {} due to {}".format(url, err))
+        with opener.open(url, timeout=timeout) as conn:
+            try:
+                content_length = int(conn.headers.get("Content-Length", ""))
+            except ValueError:
+                content_length = None
+            if content_length is not None and content_length > max_bytes:
+                raise _ImageDownloadError(
+                    f"Image download exceeds maximum size of {max_bytes} bytes"
+                )
+            data = bytearray()
+            while True:
+                chunk = conn.read(min(64 * 1024, max_bytes + 1 - len(data)))
+                if not chunk:
+                    return bytes(data)
+                data.extend(chunk)
+                if len(data) > max_bytes:
+                    raise _ImageDownloadError(
+                        f"Image download exceeds maximum size of {max_bytes} bytes"
+                    )
+    except urllib.error.HTTPError as err:
+        err.close()
+        if 300 <= err.code < 400:
+            raise _ImageDownloadError(
+                "Could not follow image download redirect"
+            ) from err
+        # Preserve the HTTP status for the embedding retry policy.
+        raise
+    except (socket.gaierror, urllib.error.URLError, TimeoutError) as err:
+        raise ConnectionError("Could not download image") from err
+
+
+class MissingEmbeddingConfigError(ValueError):
+    """Raised when a required embedding provider setting is missing."""
+
+
+class MissingApiKeyError(MissingEmbeddingConfigError):
+    """Raised when an embedding provider's API key is not set."""
 
 
 def api_key_not_found_help(provider):
     logging.error("Could not find API key for %s", provider)
-    raise ValueError(f"Please set the {provider.upper()}_API_KEY environment variable.")
+    raise MissingApiKeyError(
+        f"Please set the {provider.upper()}_API_KEY environment variable."
+    )
+
+
+def _is_arrow_binary_type(arrow_type: pa.DataType) -> bool:
+    return (
+        pa.types.is_binary(arrow_type)
+        or pa.types.is_large_binary(arrow_type)
+        or pa.types.is_fixed_size_binary(arrow_type)
+    )
+
+
+def _arrow_binary_valid_indices(
+    inputs: Union[pa.Array, pa.ChunkedArray], *, skip_empty: bool = False
+) -> Optional[List[int]]:
+    if skip_empty and not pa.types.is_fixed_size_binary(inputs.type):
+        # fill_null(..., False) avoids pc.all ignoring nulls and returning True.
+        non_empty = pc.fill_null(pc.greater(pc.binary_length(inputs), 0), False)
+        if bool(pc.all(non_empty).as_py()):
+            return None
+        return np.flatnonzero(non_empty.to_numpy(zero_copy_only=False)).tolist()
+    if skip_empty and inputs.type.byte_width == 0:
+        return []
+    if inputs.null_count == 0:
+        return None
+    return np.flatnonzero(pc.is_valid(inputs).to_numpy(zero_copy_only=False)).tolist()
+
+
+def _take_arrow_binary_slice(
+    inputs: Union[pa.Array, pa.ChunkedArray],
+    present: Optional[List[int]],
+    start: int,
+    stop: int,
+) -> List[bytes]:
+    if present is None:
+        return inputs.slice(start, stop - start).to_pylist()
+    return [inputs[present[i]].as_py() for i in range(start, stop)]
 
 
 def is_flash_attn_2_available():

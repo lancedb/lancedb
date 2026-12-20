@@ -4,41 +4,101 @@
 
 import os
 from functools import cached_property
-from typing import List, Optional, Dict, Union
+from math import inf
+from numbers import Real
+from typing import List, Optional, Dict
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
+from .utils import TEXT, MissingApiKeyError, MissingEmbeddingConfigError
 
 import numpy as np
 
 DEFAULT_WATSONX_URL = "https://us-south.ml.cloud.ibm.com"
+_CLIENT_CONFIG_FIELDS = frozenset(
+    {"name", "api_key", "url", "project_id", "space_id", "params"}
+)
 
-MODELS_DIMS = {
-    "ibm/slate-125m-english-rtrvr": 768,
-    "ibm/slate-30m-english-rtrvr": 384,
-    "sentence-transformers/all-minilm-l12-v2": 384,
+# Models currently available on the watsonx.ai SaaS platform.
+# These are the IDs advertised to new users via model_names() and shown in
+# validation error messages.  Regional availability and withdrawal dates are
+# documented at:
+# https://www.ibm.com/docs/en/watsonx/saas?topic=models-supported-encoder
+CURRENT_MODELS: dict[str, int] = {
+    "ibm/granite-embedding-278m-multilingual": 768,
+    "ibm/slate-125m-english-rtrvr-v2": 768,
+    "ibm/slate-30m-english-rtrvr-v2": 384,
     "intfloat/multilingual-e5-large": 1024,
 }
 
+# Full dimension map including legacy model IDs from earlier releases.
+# Kept so that existing tables whose stored metadata uses these names can still
+# resolve dimensions on load without raising an error.  These IDs are NOT
+# advertised to new users.
+MODELS_DIMS: dict[str, int] = {
+    **CURRENT_MODELS,
+    # Deprecated — withdrawal announced but still functional until the dates above.
+    "sentence-transformers/all-minilm-l6-v2": 384,
+    # Pre-v2 legacy names retained for metadata compatibility only.
+    "ibm/slate-125m-english-rtrvr": 768,
+    "ibm/slate-30m-english-rtrvr": 384,
+    "sentence-transformers/all-minilm-l12-v2": 384,
+}
 
-@register("watsonx")
+
+def _non_blank(val: Optional[str]) -> Optional[str]:
+    return val if isinstance(val, str) and val.strip() else None
+
+
+@register("watsonx", safe_to_restore=True)
 class WatsonxEmbeddings(TextEmbeddingFunction):
     """
+    An embedding function that uses the IBM watsonx.ai Embeddings API.
+
     API Docs:
-    ---------
-    https://cloud.ibm.com/apidocs/watsonx-ai#text-embeddings
+        https://cloud.ibm.com/apidocs/watsonx-ai#text-embeddings
 
     Supported embedding models:
-    ---------------------------
-    https://dataplatform.cloud.ibm.com/docs/content/wsj/analyze-data/fm-models-embed.html?context=wx
+        https://dataplatform.cloud.ibm.com/docs/content/wsj/analyze-data/fm-models-embed.html?context=wx
+
+    Parameters
+    ----------
+    name : str, default "ibm/slate-125m-english-rtrvr"
+        The ID of the embedding model to use.  For new tables,
+        ``"ibm/granite-embedding-278m-multilingual"`` is recommended.
+    api_key : str, optional
+        IBM Cloud API key.  Falls back to the ``WATSONX_API_KEY`` environment
+        variable when not provided.
+    project_id : str, optional
+        watsonx.ai project ID.  Explicit value takes precedence over the
+        ``WATSONX_PROJECT_ID`` environment variable.  Mutually exclusive with
+        ``space_id`` — exactly one must be supplied.
+    space_id : str, optional
+        watsonx.ai deployment space ID.  Explicit value takes precedence over
+        the ``WATSONX_SPACE_ID`` environment variable.  Mutually exclusive with
+        ``project_id`` — exactly one must be supplied.
+    url : str, optional
+        watsonx.ai service URL.  Defaults to
+        ``"https://us-south.ml.cloud.ibm.com"``.
+    params : dict, optional
+        Extra parameters forwarded verbatim to ``Embeddings`` (e.g.
+        ``{"truncate_input_tokens": 512}``).
     """
 
+    # Intentionally kept at the original pre-PR default so that existing tables
+    # whose stored metadata contains model:{} reload with the same model they
+    # were created with.  New users should pass name= explicitly, e.g.
+    # name="ibm/granite-embedding-278m-multilingual".
     name: str = "ibm/slate-125m-english-rtrvr"
     api_key: Optional[str] = None
     project_id: Optional[str] = None
+    space_id: Optional[str] = None
     url: Optional[str] = None
     params: Optional[Dict] = None
+
+    def endpoints(self) -> List[str]:
+        return [self.url] if self.url else []
 
     @staticmethod
     def sensitive_keys():
@@ -46,33 +106,83 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
 
     @staticmethod
     def model_names():
-        return [
-            "ibm/slate-125m-english-rtrvr",
-            "ibm/slate-30m-english-rtrvr",
-            "sentence-transformers/all-minilm-l12-v2",
-            "intfloat/multilingual-e5-large",
-        ]
+        """Return the IDs of models currently available for new tables.
+
+        Legacy / deprecated IDs are intentionally excluded.  They remain
+        resolvable for dimension lookups on existing tables via ``MODELS_DIMS``,
+        but should not be used when creating new tables.
+        """
+        return list(CURRENT_MODELS.keys())
+
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if update:
+            if any(field in update for field in _CLIENT_CONFIG_FIELDS):
+                # Client caches model ID, credentials, endpoint, scope, and params.
+                copied.__dict__.pop("_watsonx_client", None)
+            if "name" in update and hasattr(self, "_original_args"):
+                copied._original_args = {**copied._original_args, "name": copied.name}
+        return copied
 
     def ndims(self):
-        return self._ndims
-
-    @cached_property
-    def _ndims(self):
         if self.name not in MODELS_DIMS:
-            raise ValueError(f"Unknown model name {self.name}")
+            raise ValueError(
+                f"Unknown model '{self.name}'. "
+                f"Available models: {list(CURRENT_MODELS.keys())}"
+            )
         return MODELS_DIMS[self.name]
 
     def generate_embeddings(
         self,
-        texts: Union[List[str], np.ndarray],
+        texts: TEXT,
         *args,
         **kwargs,
     ) -> List[List[float]]:
-        return self._watsonx_client.embed_documents(
-            texts=list(texts),
-            *args,
-            **kwargs,
-        )
+        text_list = list(self.sanitize_input(texts))
+        if not text_list:
+            return []
+        if args:
+            embeddings = self._watsonx_client.embed_documents(
+                text_list,
+                *args,
+                **kwargs,
+            )
+        else:
+            embeddings = self._watsonx_client.embed_documents(
+                texts=text_list,
+                **kwargs,
+            )
+        if not isinstance(embeddings, list):
+            raise ValueError(
+                f"Expected watsonx embed_documents to return a list, "
+                f"got {type(embeddings).__name__}."
+            )
+        if len(embeddings) != len(text_list):
+            raise ValueError(
+                f"Expected {len(text_list)} embeddings from watsonx, "
+                f"got {len(embeddings)}."
+            )
+        for i, embedding in enumerate(embeddings):
+            if (
+                not isinstance(embedding, list)
+                or not embedding
+                or not all(
+                    isinstance(value, Real)
+                    and not isinstance(value, (bool, np.timedelta64))
+                    and -inf < value < inf
+                    for value in embedding
+                )
+            ):
+                raise ValueError(
+                    f"Invalid watsonx response at embedding index {i}. "
+                    "Expected a non-empty list of finite numbers."
+                )
+            if len(embedding) != len(embeddings[0]):
+                raise ValueError(
+                    f"Invalid watsonx embedding width at index {i}: "
+                    f"expected {len(embeddings[0])}, got {len(embedding)}"
+                )
+        return embeddings
 
     @cached_property
     def _watsonx_client(self):
@@ -81,27 +191,50 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
             "ibm_watsonx_ai.foundation_models"
         )
 
-        kwargs = {"model_id": self.name}
+        # --- credentials ---
+        # Explicit field takes priority; env var is the fallback.
+        api_key = (
+            _non_blank(self.api_key)
+            if self.api_key is not None
+            else _non_blank(os.environ.get("WATSONX_API_KEY"))
+        )
+        if not api_key:
+            raise MissingApiKeyError(
+                "WATSONX_API_KEY not set. Either set it in your environment or "
+                "pass it as `api_key` argument to WatsonxEmbeddings."
+            )
+        credentials = ibm_watsonx_ai.Credentials(
+            api_key=api_key,
+            url=self.url or DEFAULT_WATSONX_URL,
+        )
+
+        # --- project_id / space_id (exactly one required) ---
+        # Explicit field always wins; env var is consulted only when the
+        # corresponding field was not set, so passing project_id= never
+        # conflicts with a stray WATSONX_SPACE_ID env var and vice-versa.
+        if self.project_id is None and self.space_id is None:
+            # Neither was passed explicitly — fall back to env vars.
+            project_id = _non_blank(os.environ.get("WATSONX_PROJECT_ID"))
+            space_id = _non_blank(os.environ.get("WATSONX_SPACE_ID"))
+        else:
+            project_id = _non_blank(self.project_id)
+            space_id = _non_blank(self.space_id)
+
+        if project_id and space_id:
+            raise ValueError("Provide either `project_id` or `space_id`, not both.")
+        if not project_id and not space_id:
+            raise MissingEmbeddingConfigError(
+                "Either WATSONX_PROJECT_ID or WATSONX_SPACE_ID must be set. "
+                "Pass one as an argument to WatsonxEmbeddings or set the "
+                "corresponding environment variable."
+            )
+
+        client_kwargs: Dict = dict(model_id=self.name, credentials=credentials)
         if self.params:
-            kwargs["params"] = self.params
-        if self.project_id:
-            kwargs["project_id"] = self.project_id
-        elif "WATSONX_PROJECT_ID" in os.environ:
-            kwargs["project_id"] = os.environ["WATSONX_PROJECT_ID"]
+            client_kwargs["params"] = self.params
+        if project_id:
+            client_kwargs["project_id"] = project_id
         else:
-            raise ValueError("WATSONX_PROJECT_ID must be set or passed")
+            client_kwargs["space_id"] = space_id
 
-        creds_kwargs = {}
-        if self.api_key:
-            creds_kwargs["api_key"] = self.api_key
-        elif "WATSONX_API_KEY" in os.environ:
-            creds_kwargs["api_key"] = os.environ["WATSONX_API_KEY"]
-        else:
-            raise ValueError("WATSONX_API_KEY must be set or passed")
-        if self.url:
-            creds_kwargs["url"] = self.url
-        else:
-            creds_kwargs["url"] = DEFAULT_WATSONX_URL
-        kwargs["credentials"] = ibm_watsonx_ai.Credentials(**creds_kwargs)
-
-        return ibm_watsonx_ai_foundation_models.Embeddings(**kwargs)
+        return ibm_watsonx_ai_foundation_models.Embeddings(**client_kwargs)
