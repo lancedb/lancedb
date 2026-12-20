@@ -88,10 +88,14 @@ relates to [connect](connect.md).
 ### Example
 
 ```ts
-const db = await connectNamespace("rest", {
-  uri: "https://catalog.example.com",
-  headers: { "x-api-key": process.env.CATALOG_KEY ?? "" },
-});
+const db = await connectNamespace(
+  "rest",
+  {
+    uri: "https://catalog.example.com",
+    headers: { "x-api-key": process.env.CATALOG_KEY ?? "" },
+  },
+  { pushdownOperations: ["InsertIntoTable", "MergeInsertIntoTable"] },
+);
 ```
 
 ## connectNamespace(implName, properties, options)

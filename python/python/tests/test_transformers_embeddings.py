@@ -231,3 +231,17 @@ def test_hf_bad_values(fake_transformers, value, method):
     func._model = InvalidModel(fake_transformers.torch)
     with pytest.raises(ValueError, match="non-finite"):
         getattr(func, method)("hello")
+
+
+def test_huggingface_copy_reloads_weights(fake_transformers):
+    original = get_registry().get("huggingface").create(revision="v1")
+    loaded = original._model
+    copied = original.model_copy(update={"revision": "v2"})
+    copied.compute_query_embeddings("hello")
+    assert copied._model is not loaded
+    assert copied._tokenizer is not original._tokenizer
+    assert fake_transformers.model_calls[-1][1]["revision"] == "v2"
+    assert fake_transformers.tokenizer_calls[-1][1]["revision"] == "v2"
+    assert copied.safe_model_dump()["revision"] == "v2"
+    assert original._model is loaded
+    assert original.model_copy(update={"batch_size": 2})._model is loaded

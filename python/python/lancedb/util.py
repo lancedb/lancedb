@@ -13,7 +13,7 @@ import re
 import sys
 import warnings
 from collections.abc import Sequence
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from functools import singledispatch
@@ -28,7 +28,12 @@ import pyarrow.fs as pa_fs
 import pydantic
 
 from ._lancedb import validate_table_name as native_validate_table_name
-from .dependencies import _check_for_pandas, pandas as pd
+from .dependencies import (
+    _check_for_pandas,
+    _check_for_polars,
+    pandas as pd,
+    polars as pl,
+)
 
 
 def safe_import_adlfs():
@@ -332,6 +337,37 @@ def _is_nested_vector_element(value: Any) -> bool:
     )
 
 
+def _series_to_query_vector(query: Any) -> Any:
+    """Convert a pandas or polars Series of numbers or vectors to a NumPy array.
+
+    Indexing a polars List or Array column returns a Series. Anything else,
+    including a Series of strings, is returned unchanged.
+    """
+    if not (
+        (_check_for_pandas(query) and isinstance(query, pd.Series))
+        or (_check_for_polars(query) and isinstance(query, pl.Series))
+    ):
+        return query
+    # Copy, so that later changes to the Series do not reach the query.
+    values = np.array(query.to_numpy())
+    if (
+        len(values) == 0
+        or values.dtype.kind in "biuf"
+        or (
+            values.dtype == object
+            and (
+                any(_is_nested_vector_element(v) for v in values)
+                or all(
+                    isinstance(v, (int, float, np.integer, np.floating, np.bool_))
+                    for v in values
+                )
+            )
+        )
+    ):
+        return values
+    return query
+
+
 def _is_variable_vector_list(dtype: pa.DataType) -> bool:
     return (
         pa.types.is_list(dtype)
@@ -568,6 +604,10 @@ def _(value: datetime):
     # pandas.NaT is a datetime instance, and the only one not equal to itself.
     if value != value:
         return value_to_sql(None)
+    offset = value.utcoffset()
+    if offset is not None and offset % timedelta(minutes=1):
+        # Arrow's timestamp parser accepts offsets only in whole minutes.
+        value = value.astimezone(timezone.utc)
     return f"'{value.isoformat()}'"
 
 
@@ -653,6 +693,17 @@ def _(value: pydantic.BaseModel):
 @value_to_sql.register(pa.Scalar)
 def _(value: pa.Scalar):
     return value_to_sql(value.as_py())
+
+
+@value_to_sql.register(pa.Date32Scalar)
+@value_to_sql.register(pa.Date64Scalar)
+def _(value: Union[pa.Date32Scalar, pa.Date64Scalar]):
+    try:
+        day = value.as_py()
+    except OverflowError:
+        # Arrow dates can extend beyond the range of datetime.date.
+        return f"arrow_cast({value.value}, 'Date{value.type.bit_width}')"
+    return value_to_sql(day)
 
 
 @value_to_sql.register(pa.TimestampScalar)

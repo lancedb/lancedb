@@ -86,7 +86,8 @@ def _parameter_field(parameter: FunctionParameter | FunctionResultField) -> pa.F
 def _function_schemas(signature: FunctionSignature) -> tuple[pa.Schema, pa.Schema]:
     if any(field.blob_access == "reader" for field in signature.inputs):
         raise ValueError(
-            "dry_run requires materialized input and cannot open BlobReader"
+            "dry_run requires materialized input and cannot open BlobReader, "
+            "Video or MCAP"
         )
     inputs = pa.schema([_parameter_field(field) for field in signature.inputs])
     output = signature.output

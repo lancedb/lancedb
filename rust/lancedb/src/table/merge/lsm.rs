@@ -27,7 +27,7 @@ use arrow_array::types::{
 use arrow_array::{Array, ArrayRef, Int32Array, RecordBatch};
 use arrow_schema::{DataType, Schema as ArrowSchema, SchemaRef};
 use datafusion_physical_plan::SendableRecordBatchStream;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt, stream};
 use lance::Dataset;
 use lance::dataset::mem_wal::{
     DatasetMemWalExt, ShardManifestStore, ShardWriter, ShardWriterConfig, WalTailer,
@@ -236,46 +236,68 @@ pub(crate) async fn disable_rte(table: &NativeTable) -> Result<()> {
 /// acknowledged but not flushed. A write that lands after this check is not
 /// caught.
 async fn ensure_mem_wal_merged(dataset: &Dataset, details: &MemWalIndexDetails) -> Result<()> {
+    let shard_ids = dataset.list_mem_wal_latest_shard_ids().await?;
+    if shard_ids.is_empty() {
+        return Ok(());
+    }
+
     let store = dataset.object_store(None).await?;
     let base_path = dataset.branch_location().path;
     let scan_batch_size = ShardWriterConfig::default().manifest_scan_batch_size;
+    let io_parallelism = store.io_parallelism();
 
-    let mut pending = Vec::new();
-    for shard_id in dataset.list_mem_wal_latest_shard_ids().await? {
-        // First occurrence per shard, as Lance's `compacted_generation_for_shard`.
-        let compacted = details
-            .compacted_sstables
-            .iter()
-            .find(|entry| entry.shard_id == shard_id)
-            .map_or(0, |entry| entry.generation);
-        let manifest = ShardManifestStore::new(
-            store.clone(),
-            &base_path,
-            &details.dir_id,
-            shard_id,
-            scan_batch_size,
-        )
-        .latest()
-        .await?;
-        let (unmerged, flushed_through) = manifest.map_or((0, 0), |manifest| {
-            let unmerged = manifest
-                .sstables
-                .iter()
-                .filter(|sstable| sstable.generation > compacted)
-                .count();
-            (unmerged, manifest.replay_after_wal_entry_position)
-        });
-        let wal_tip = WalTailer::new(store.clone(), base_path.clone(), &details.dir_id, shard_id)
-            .next_position()
-            .await?
-            .saturating_sub(1);
-        let unflushed = wal_tip.saturating_sub(flushed_through);
-        if unmerged > 0 || unflushed > 0 {
-            pending.push(format!(
-                "shard {shard_id}: {unmerged} SSTable(s) not merged, {unflushed} WAL entry(ies) not flushed"
-            ));
-        }
+    // First occurrence per shard, as Lance's `compacted_generation_for_shard`.
+    let mut compacted_by_shard: HashMap<Uuid, u64> =
+        HashMap::with_capacity(details.compacted_sstables.len());
+    for entry in &details.compacted_sstables {
+        compacted_by_shard
+            .entry(entry.shard_id)
+            .or_insert(entry.generation);
     }
+
+    // `.buffered` preserves deterministic shard and error ordering while
+    // bounding concurrent shard checks to `io_parallelism`.
+    let pending: Vec<String> = stream::iter(shard_ids)
+        .map(|shard_id| {
+            let store = store.clone();
+            let base_path = base_path.clone();
+            let dir_id = details.dir_id.as_str();
+            let compacted = compacted_by_shard.get(&shard_id).copied().unwrap_or(0);
+            async move {
+                let manifest_store = ShardManifestStore::new(
+                    store.clone(),
+                    &base_path,
+                    dir_id,
+                    shard_id,
+                    scan_batch_size,
+                );
+                let wal_tailer = WalTailer::new(store, base_path, dir_id, shard_id);
+                // The outer stream already uses the store's full I/O budget.
+                let manifest = manifest_store.latest().await?;
+                let next_position = wal_tailer.next_position().await?;
+                let (unmerged, flushed_through) = manifest.map_or((0, 0), |manifest| {
+                    let unmerged = manifest
+                        .sstables
+                        .iter()
+                        .filter(|sstable| sstable.generation > compacted)
+                        .count();
+                    (unmerged, manifest.replay_after_wal_entry_position)
+                });
+                let wal_tip = next_position.saturating_sub(1);
+                let unflushed = wal_tip.saturating_sub(flushed_through);
+                Ok::<_, Error>((unmerged > 0 || unflushed > 0).then(|| {
+                    format!(
+                        "shard {shard_id}: {unmerged} SSTable(s) not merged, {unflushed} WAL entry(ies) not flushed"
+                    )
+                }))
+            }
+        })
+        .buffered(io_parallelism)
+        .try_collect::<Vec<_>>()
+        .await?
+        .into_iter()
+        .flatten()
+        .collect();
     if pending.is_empty() {
         return Ok(());
     }
@@ -1649,3 +1671,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod manifest_io_tests;

@@ -292,6 +292,48 @@ def test_retry_resends_only_failed_batch(nvidia_api, monkeypatch):
     ]
 
 
+@pytest.mark.parametrize(
+    "update,expected_url,expected_key",
+    [
+        (
+            {"base_url": "https://custom.example/v1"},
+            "https://custom.example/v1",
+            "not-required",
+        ),
+        ({"api_key": "$var:rotated"}, NVIDIA_BASE_URL, "new-key"),
+    ],
+)
+def test_copy_connection_settings(nvidia_api, update, expected_url, expected_key):
+    requests, _ = nvidia_api
+    get_registry().set_var("rotated", "new-key")
+    provider = NvidiaEmbeddings.create()
+    provider.compute_query_embeddings("alpha")
+    copied = provider.model_copy(update=update)
+    copied.compute_query_embeddings("alpha")
+    provider.compute_query_embeddings("alpha")
+
+    original = (f"{NVIDIA_BASE_URL}/embeddings", "Bearer test-nvidia-key")
+    assert [(str(r.url), r.headers["authorization"]) for r in requests] == [
+        original,
+        (f"{expected_url}/embeddings", f"Bearer {expected_key}"),
+        original,
+    ]
+
+
+def test_copy_client_lifecycle(nvidia_api):
+    provider = NvidiaEmbeddings.create()
+    client = provider._client
+    assert provider.model_copy()._client is client
+    assert provider.model_copy(update={})._client is client
+
+    copied = provider.model_copy(update={"dim": 512})
+    assert "_client" not in copied.__dict__
+    other = copied._client
+    assert other is not client
+    assert copied._client is other
+    assert provider._client is client
+
+
 def test_credentials_and_metadata(nvidia_api, monkeypatch):
     requests, _ = nvidia_api
     registry = get_registry()
