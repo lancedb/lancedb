@@ -260,7 +260,11 @@ class LinearCombinationReranker(Reranker):
             )
 
         tbl = pa.concat_tables(
-            [vector_results, fts_results], **self._concat_tables_args
+            [
+                self._drop_relevance_scores(vector_results),
+                self._drop_relevance_scores(fts_results),
+            ],
+            **self._concat_tables_args,
         ).take([index for index, _, _ in results.values()])
         if self.score == "all":
             for col_name, entry_idx in (("_distance", 1), ("_score", 2)):

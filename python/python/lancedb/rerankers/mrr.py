@@ -135,7 +135,10 @@ class MRRReranker(Reranker):
             mean_rr = float(np.sum(reciprocal_ranks)) / num_systems
             final_mrr_scores[result_id] = mean_rr
 
-        combined = pa.concat_tables(vector_results, **self._concat_tables_args)
+        combined = pa.concat_tables(
+            [self._drop_relevance_scores(result) for result in vector_results],
+            **self._concat_tables_args,
+        )
         if deduplicate:
             combined = self._deduplicate(combined)
 
