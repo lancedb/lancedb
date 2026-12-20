@@ -792,7 +792,7 @@ fn build_vector_query(
     Ok(VectorQuery { inner, scan_memory })
 }
 
-#[pyclass]
+#[pyclass(skip_from_py_object)]
 #[derive(Clone)]
 pub struct Query {
     inner: LanceDbQuery,
@@ -2368,8 +2368,14 @@ impl HybridQuery {
 }
 
 /// Pin both hybrid legs to one snapshot before Python executes them
-/// separately: the resolved branch version when both legs push down to
-/// the namespace server, otherwise one local snapshot.
+/// separately: the handle's resolved branch version when both legs
+/// push down to the namespace server, otherwise one Embedded
+/// snapshot. The pin resolves from the handle's currently visible
+/// snapshot (its cached branch version, after any read-consistency
+/// refresh), so both legs share that snapshot and later commits do
+/// not affect the query; Python callers refresh the handle with
+/// `checkout_latest()` / `checkout(version)` or reopen the table to
+/// read a fresher snapshot.
 #[pyfunction]
 pub fn _pin_hybrid_snapshot(
     py: Python<'_>,

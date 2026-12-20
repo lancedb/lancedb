@@ -44,9 +44,12 @@ from lance_namespace_urllib3_client.models.structured_fts_query import (
     StructuredFtsQuery,
 )
 from lance_namespace.errors import (
+    ErrorCode as _NamespaceErrorCode,
+    LanceNamespaceError,
     NamespaceNotEmptyError,
     NamespaceNotFoundError,
     TableNotFoundError,
+    UnsupportedOperationError,
 )
 from lancedb._lancedb import (
     connect_namespace as _connect_namespace,
@@ -447,6 +450,56 @@ def _execute_server_side_query(
     return _arrow_ipc_to_record_batch_reader(ipc_bytes)
 
 
+def _normalize_count_table_rows_response(response: Any) -> int:
+    """Return the integer count from a ``count_table_rows`` response.
+
+    The ``lance-namespace`` contract returns a
+    ``CountTableRowsResponse`` carrying the count in its ``count``
+    field, while some REST transports surface the bare number. Accept
+    the response model, a mapping with a ``count`` entry, a model
+    whose ``model_dump()`` carries ``count``, and a bare integer, so
+    both shapes count identically. Anything else is a malformed
+    response and raises ``TypeError`` instead of silently counting.
+    """
+    if isinstance(response, bool):
+        raise TypeError(
+            f"count_table_rows returned a boolean, not a count: {response!r}"
+        )
+    if isinstance(response, int):
+        return response
+    count = getattr(response, "count", None)
+    if count is not None:
+        return int(count)
+    if isinstance(response, dict) and response.get("count") is not None:
+        return int(response["count"])
+    model_dump = getattr(response, "model_dump", None)
+    if callable(model_dump):
+        dumped = model_dump()
+        if isinstance(dumped, dict) and dumped.get("count") is not None:
+            return int(dumped["count"])
+    # Integral scalars (for example numpy integers) convert directly;
+    # everything else is malformed and must not fall back silently.
+    return int(response)
+
+
+def _is_unsupported_count_error(exc: BaseException) -> bool:
+    """Whether ``exc`` explicitly reports ``count_table_rows`` unsupported.
+
+    The ``LanceNamespace`` base class raises
+    ``UnsupportedOperationError("Not supported: count_table_rows")``
+    (error code ``UNSUPPORTED``) for clients that only implement
+    QueryTable. Only that explicit unsupported signal is eligible for
+    the QueryTable count fallback; authorization failures
+    (``PermissionDeniedError``, ``UnauthenticatedError``) and every
+    other error propagate.
+    """
+    if isinstance(exc, UnsupportedOperationError):
+        return True
+    if isinstance(exc, LanceNamespaceError):
+        return exc.code == _NamespaceErrorCode.UNSUPPORTED
+    return False
+
+
 def _count_via_namespace(
     namespace_client: LanceNamespace,
     table_id: List[str],
@@ -461,10 +514,15 @@ def _count_via_namespace(
     Uses the scalar ``count_table_rows`` operation with the handle's
     branch/pinned-version selectors and the filter as its predicate,
     so the response is O(1) and the server authorizes the count on
-    the selected snapshot. Clients that do not implement the
-    operation fall back to a QueryTable count projecting only the
-    cheapest column, whose response does not scale with payload
-    width. Authorization and other errors propagate.
+    the selected snapshot. The response is normalized with
+    ``_normalize_count_table_rows_response`` so the
+    ``CountTableRowsResponse`` model and bare-number REST responses
+    both count. Clients that do not implement the operation —
+    including QueryTable-only clients whose inherited
+    ``count_table_rows`` raises ``UnsupportedOperationError`` — fall
+    back to a QueryTable count projecting only the cheapest column,
+    whose response does not scale with payload width. Authorization
+    and other errors propagate.
     """
     from lance_namespace_urllib3_client.models.count_table_rows_request import (
         CountTableRowsRequest,
@@ -478,10 +536,15 @@ def _count_via_namespace(
     if filter_sql is not None:
         kwargs["predicate"] = filter_sql
     try:
-        return int(namespace_client.count_table_rows(CountTableRowsRequest(**kwargs)))
+        response = namespace_client.count_table_rows(CountTableRowsRequest(**kwargs))
     except (AttributeError, NotImplementedError):
         if cheapest_column is None:
             raise
+    except Exception as exc:
+        if cheapest_column is None or not _is_unsupported_count_error(exc):
+            raise
+    else:
+        return _normalize_count_table_rows_response(response)
     from lancedb.query import Query
 
     query = Query(filter=filter_sql) if filter_sql is not None else Query()
@@ -714,6 +777,21 @@ class LanceNamespaceDBConnection(DBConnection):
               the selected snapshot. Queries with a
               nonempty ``order_by`` or an explicit ``scan_in_order(True)``
               execute on the client and require access to the table storage.
+              Configuring ``"QueryTable"`` also enables
+              ``count_table_rows`` calls: ``count_rows()`` uses the
+              scalar count operation on the selected snapshot, falling
+              back to a QueryTable count projecting only the cheapest
+              column when the server does not implement the scalar
+              operation. Hybrid queries pin both legs to the handle's
+              currently resolved version so they share one snapshot;
+              refresh the handle with ``checkout_latest()`` (or pin an
+              explicit version with ``checkout(version)``) before
+              querying to read a fresher snapshot. ``analyze_plan()``
+              is rejected on branch and pinned-version handles with
+              QueryTable pushdown, because the protocol has no
+              plan-analysis operation and Embedded analysis would
+              bypass server authorization; use ``explain_plan()`` to
+              inspect the plan without executing the query.
             - "CreateTable": Execute table creation on the namespace server via
               namespace.create_table() instead of using declare_table + local write.
 
@@ -1463,6 +1541,21 @@ class AsyncLanceNamespaceDBConnection:
               the selected snapshot. Queries with a
               nonempty ``order_by`` or an explicit ``scan_in_order(True)``
               execute on the client and require access to the table storage.
+              Configuring ``"QueryTable"`` also enables
+              ``count_table_rows`` calls: ``count_rows()`` uses the
+              scalar count operation on the selected snapshot, falling
+              back to a QueryTable count projecting only the cheapest
+              column when the server does not implement the scalar
+              operation. Hybrid queries pin both legs to the handle's
+              currently resolved version so they share one snapshot;
+              refresh the handle with ``checkout_latest()`` (or pin an
+              explicit version with ``checkout(version)``) before
+              querying to read a fresher snapshot. ``analyze_plan()``
+              is rejected on branch and pinned-version handles with
+              QueryTable pushdown, because the protocol has no
+              plan-analysis operation and Embedded analysis would
+              bypass server authorization; use ``explain_plan()`` to
+              inspect the plan without executing the query.
             - "CreateTable": Execute table creation on the namespace server via
               namespace.create_table() instead of using declare_table + local write.
 
@@ -2163,7 +2256,21 @@ def connect_namespace(
           branch and checked-out reads run server-side on the selected
           snapshot. Queries with a nonempty
           ``order_by`` or an explicit ``scan_in_order(True)`` execute on the
-          client and require access to the table storage.
+          client and require access to the table storage. Configuring
+          ``"QueryTable"`` also enables ``count_table_rows`` calls:
+          ``count_rows()`` uses the scalar count operation on the
+          selected snapshot, falling back to a QueryTable count
+          projecting only the cheapest column when the server does not
+          implement the scalar operation. Hybrid queries pin both legs
+          to the handle's currently resolved version so they share one
+          snapshot; refresh the handle with ``checkout_latest()`` (or
+          pin an explicit version with ``checkout(version)``) before
+          querying to read a fresher snapshot. ``analyze_plan()`` is
+          rejected on branch and pinned-version handles with QueryTable
+          pushdown, because the protocol has no plan-analysis
+          operation and Embedded analysis would bypass server
+          authorization; use ``explain_plan()`` to inspect the plan
+          without executing the query.
         - "CreateTable": Execute table creation on the namespace server via
           namespace.create_table() instead of using declare_table + local write.
 
@@ -2283,7 +2390,22 @@ def connect_namespace_async(
           branch and checked-out reads run server-side on the selected
           snapshot. Queries with a nonempty
           ``order_by`` or an explicit ``scan_in_order(True)`` execute on the
-          client and require access to the table storage.
+          client and require access to the table storage. Configuring
+          ``"QueryTable"`` also enables ``count_table_rows`` calls:
+          ``count_rows()`` uses the scalar count operation on the
+          selected snapshot, falling back to a QueryTable count
+          projecting only the cheapest column when the server does not
+          implement the scalar operation. Hybrid queries pin both legs
+          to the handle's currently resolved version so they share one
+          snapshot; refresh the handle with ``await
+          table.checkout_latest()`` (or pin an explicit version with
+          ``await table.checkout(version)``) before querying to read a
+          fresher snapshot. ``analyze_plan()`` is rejected on branch
+          and pinned-version handles with QueryTable pushdown, because
+          the protocol has no plan-analysis operation and Embedded
+          analysis would bypass server authorization; use
+          ``explain_plan()`` to inspect the plan without executing the
+          query.
         - "CreateTable": Execute table creation on the namespace server via
           namespace.create_table() instead of using declare_table + local write.
 

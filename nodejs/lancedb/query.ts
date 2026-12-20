@@ -1636,6 +1636,19 @@ export interface ExecutableQuery {}
  *
  * This builder can be reused to execute the query many times.
  *
+ * When this query also carries a full-text search (a hybrid query) on
+ * a namespace connection with QueryTable pushdown, both legs read
+ * one pinned snapshot: the version the table handle currently
+ * resolves to (its cached branch version, after any read-consistency
+ * refresh), or the checked-out version on a pinned handle. Both
+ * namespace requests carry that version, so a commit landing between
+ * the two leg reads cannot mix generations in one result, and
+ * commits after the pin do not affect the query. To read a fresher
+ * snapshot, refresh the handle before querying: `checkoutLatest()`
+ * moves it to the branch's latest version, `checkout(version)` pins
+ * an explicit version, and reopening the table resolves the latest
+ * version again.
+ *
  * @see {@link Query#nearestTo}
  *
  * @hideconstructor

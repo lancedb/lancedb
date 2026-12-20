@@ -30,6 +30,8 @@ from lancedb.namespace import (
     _MAX_QUERY_K,
     LanceNamespace,
     LanceNamespaceDBConnection,
+    _count_via_namespace,
+    _normalize_count_table_rows_response,
     _query_to_namespace_request,
 )
 from lancedb.query import ColumnOrdering, FullTextSearchQuery, Query
@@ -3396,6 +3398,9 @@ def test_namespace_hybrid_vector_fallback_keeps_consistent_snapshot(
             Namespace(), namespace_client_pushdown_operations=["QueryTable"]
         ).open_table("t")
     assert table.count_rows() == 1
+    # A QueryTable-only namespace counts through one bounded fallback
+    # request; exclude that count traffic from the hybrid assertions.
+    calls.clear()
 
     replacement = db.create_table(
         "t", [{"id": 2, "vector": [100.0, 100.0], "text": "hello"}], mode="overwrite"
@@ -3453,6 +3458,9 @@ def test_namespace_hybrid_vector_type_snapshot(tmp_path, dtype, builtin):
             Namespace(), namespace_client_pushdown_operations=["QueryTable"]
         ).open_table("t")
     assert table.count_rows() == 1
+    # Exclude the bounded QueryTable count fallback from the hybrid
+    # pushdown count below.
+    calls.clear()
     replacement = db.create_table(
         "t",
         [{"id": 2, "vector": [100.0, 100.0], "text": "hello"}],
@@ -3461,7 +3469,12 @@ def test_namespace_hybrid_vector_type_snapshot(tmp_path, dtype, builtin):
     )
     replacement.create_index("text", config=FTS())
     query = table.search(query_type="hybrid").vector([0.0, 0.0]).text("hello")
-    expected = {2} if not builtin or dtype == pa.float32() else {1}
+    # Both legs pin one snapshot. The custom-namespace route pins the
+    # handle's cached version (1), so the overwrite stays invisible
+    # until the handle refreshes. The builtin Rust route refreshes
+    # before pinning when the vector leg pushes down (float32), and
+    # falls back to the handle snapshot otherwise.
+    expected = {2} if builtin and dtype == pa.float32() else {1}
     assert set(query.to_arrow()["id"].to_pylist()) == expected
     assert set(query.to_batches().read_all()["id"].to_pylist()) == expected
     if not builtin:
@@ -3513,6 +3526,9 @@ def test_namespace_hybrid_fts_fallback_keeps_consistent_snapshot(tmp_path, case)
         namespace_client_pushdown_operations=["QueryTable"],
     ).open_table("t")
     assert pushed.count_rows() == 1
+    # Exclude the bounded QueryTable count fallback from the hybrid
+    # pushdown count below.
+    pushdown_calls = 0
 
     db.create_table(
         "t",
@@ -3580,6 +3596,9 @@ async def test_async_namespace_hybrid_fts_fallback_keeps_consistent_snapshot(
     )
     pushed = await adb.open_table("t")
     assert await pushed.count_rows() == 1
+    # Exclude the bounded QueryTable count fallback from the hybrid
+    # pushdown count below.
+    pushdown_calls = 0
 
     db.create_table(
         "t",
@@ -3997,6 +4016,95 @@ class _RecordingDirectoryNamespace(LanceNamespace):
 
     def count_table_rows(self, request):
         return self.backend.count_table_rows(request)
+
+
+def test_count_table_rows_response_normalization():
+    """The response model and bare-number REST shapes count identically."""
+    from lance_namespace_urllib3_client.models.count_table_rows_response import (
+        CountTableRowsResponse,
+    )
+
+    assert _normalize_count_table_rows_response(CountTableRowsResponse(count=42)) == 42
+    assert _normalize_count_table_rows_response(CountTableRowsResponse(count=0)) == 0
+    assert _normalize_count_table_rows_response(42) == 42
+    assert _normalize_count_table_rows_response({"count": 7}) == 7
+
+    class DumpedResponse:
+        def model_dump(self):
+            return {"count": 5}
+
+    assert _normalize_count_table_rows_response(DumpedResponse()) == 5
+    with pytest.raises(TypeError):
+        _normalize_count_table_rows_response(object())
+    with pytest.raises(TypeError):
+        _normalize_count_table_rows_response(True)
+
+
+def test_count_via_namespace_accepts_response_model():
+    from lance_namespace_urllib3_client.models.count_table_rows_response import (
+        CountTableRowsResponse,
+    )
+
+    class ModelNamespace(LanceNamespace):
+        def namespace_id(self):
+            return "model-count"
+
+        def count_table_rows(self, request):
+            assert request.id == ["t"]
+            return CountTableRowsResponse(count=42)
+
+    assert _count_via_namespace(ModelNamespace(), ["t"], None) == 42
+
+
+def test_count_via_namespace_unsupported_falls_back_to_query_table():
+    """A QueryTable-only client inherits the unsupported count; fall back."""
+    requests = []
+
+    class QueryOnlyNamespace(LanceNamespace):
+        def namespace_id(self):
+            return "query-only"
+
+        def query_table(self, request):
+            requests.append(request)
+            return _ipc_file(pa.table({"id": [1, 2, 3]}))
+
+    # count_table_rows is inherited: it raises
+    # UnsupportedOperationError("Not supported: count_table_rows").
+    count = _count_via_namespace(
+        QueryOnlyNamespace(), ["t"], None, cheapest_column="id"
+    )
+    assert count == 3
+    assert len(requests) == 1
+    assert requests[0].columns.column_names == ["id"]
+
+
+def test_count_via_namespace_unsupported_without_fallback_column_raises():
+    from lance_namespace import UnsupportedOperationError
+
+    class QueryOnlyNamespace(LanceNamespace):
+        def namespace_id(self):
+            return "query-only"
+
+    with pytest.raises(UnsupportedOperationError):
+        _count_via_namespace(QueryOnlyNamespace(), ["t"], None)
+
+
+def test_count_via_namespace_authorization_failure_propagates():
+    """Authorization failures must not fall back to QueryTable."""
+    from lance_namespace import PermissionDeniedError
+
+    class DeniedNamespace(LanceNamespace):
+        def namespace_id(self):
+            return "denied"
+
+        def count_table_rows(self, request):
+            raise PermissionDeniedError("denied")
+
+        def query_table(self, request):
+            raise AssertionError("authorization failure must not fall back")
+
+    with pytest.raises(PermissionDeniedError):
+        _count_via_namespace(DeniedNamespace(), ["t"], None, cheapest_column="id")
 
 
 def test_namespace_count_rows_does_not_transfer_payloads(tmp_path):

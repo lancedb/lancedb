@@ -395,9 +395,10 @@ def _check_analyze_plan_allowed(
         f"Cannot run analyze_plan() on {selector} with QueryTable pushdown "
         "configured: the namespace QueryTable protocol has no plan-analysis "
         "operation, so the plan would execute in Embedded without server "
-        "authorization or auditing. Disable QueryTable pushdown to analyze "
-        "this snapshot, or run analyze_plan() on the main branch's latest "
-        "version."
+        "authorization or auditing. Use explain_plan() to inspect the plan "
+        "without executing the query, disable QueryTable pushdown to "
+        "analyze this snapshot, or run analyze_plan() on the main branch's "
+        "latest version."
     )
 
 

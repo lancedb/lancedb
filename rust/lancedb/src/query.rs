@@ -2563,8 +2563,22 @@ impl VectorQuery {
 
     /// Pin both hybrid legs to one snapshot: the resolved branch version
     /// when both legs push down to the namespace server, otherwise one
-    /// local snapshot. Used by language bindings that execute the legs
+    /// Embedded snapshot. Used by language bindings that execute the legs
     /// separately instead of through `execute_hybrid`.
+    ///
+    /// Freshness: the pin resolves once from the table handle's
+    /// currently visible snapshot (its cached branch version, after
+    /// any read-consistency refresh; a checked-out handle keeps its
+    /// pinned version). Both legs then read that snapshot, so commits
+    /// landing after the pin do not affect the query. To read a
+    /// fresher snapshot, refresh the handle before querying:
+    /// `checkout_latest()` moves it to the branch's latest version,
+    /// `checkout(version)` pins an explicit version, and reopening
+    /// the table resolves the latest version again. The TypeScript
+    /// and Java bindings execute hybrid queries through this Rust
+    /// core and inherit the same pinning; their checkout-latest and
+    /// checkout-version equivalents (or reopening the table) request
+    /// a fresh snapshot the same way.
     #[doc(hidden)]
     pub async fn pin_hybrid_snapshot_with(&mut self, fts_query: &mut Query) -> Result<()> {
         self.pin_hybrid_base_snapshot(fts_query).await
@@ -2630,6 +2644,23 @@ impl VectorQuery {
         Ok(())
     }
 
+    /// Execute a hybrid (vector + full-text) query.
+    ///
+    /// On a namespace connection with QueryTable pushdown, both legs
+    /// read one pinned snapshot: the version the table handle
+    /// currently resolves to (its cached branch version, after any
+    /// read-consistency refresh), or the checked-out version on a
+    /// pinned handle. Both namespace requests carry that version, so
+    /// a commit landing between the two leg reads cannot mix
+    /// generations in one result, and commits after the pin do not
+    /// affect the query. To read a fresher snapshot, refresh the
+    /// handle before querying: `checkout_latest()` moves it to the
+    /// branch's latest version, `checkout(version)` pins an explicit
+    /// version, and reopening the table resolves the latest version
+    /// again. Language bindings built on this Rust core (Python,
+    /// TypeScript, and Java) inherit the same pinning and request a
+    /// fresh snapshot through their checkout-latest/checkout-version
+    /// equivalents or by reopening the table.
     pub async fn execute_hybrid(
         &self,
         options: QueryExecutionOptions,

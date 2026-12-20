@@ -4226,6 +4226,16 @@ class LanceQueryBuilder(ABC):
         rows processed, bytes read, and I/O stats. It is useful for debugging
         and performance tuning.
 
+        On a namespace connection with ``"QueryTable"`` pushdown,
+        ``analyze_plan()`` is rejected on branch and pinned-version
+        (checked-out) handles: the namespace QueryTable protocol has
+        no plan-analysis operation, so analysis could only execute in
+        Embedded, bypassing server authorization and auditing for
+        that snapshot. Use ``explain_plan()`` to inspect the plan
+        without executing the query, disable QueryTable pushdown to
+        analyze the snapshot in Embedded, or run ``analyze_plan()``
+        on the main branch's latest version.
+
         Examples
         --------
         >>> import lancedb
@@ -5798,6 +5808,18 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
     finds no vector matches still gets the full-text matches. As in a batched
     vector search, `limit` and `offset` apply to each query vector, so the
     result has up to `limit` rows per query vector.
+
+    On a namespace connection with ``"QueryTable"`` pushdown, both legs
+    read one pinned snapshot: the version the table handle currently
+    resolves to (its cached branch version, after any read-consistency
+    refresh), or the checked-out version on a pinned handle. Both
+    namespace requests carry that version, so a commit landing between
+    the two leg reads cannot mix generations in one result, and
+    commits after the pin do not affect the query. To read a fresher
+    snapshot, refresh the handle before querying: ``checkout_latest()``
+    moves it to the branch's latest version, ``checkout(version)``
+    pins an explicit version, and reopening the table resolves the
+    latest version again.
     """
 
     def __init__(
@@ -6089,9 +6111,16 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         When both legs push down on a live handle, each request would
         otherwise read the branch's latest at its own moment, and a
         commit between the FTS and vector reads could mix generations
-        in one result. A checked-out handle already pins both requests.
-        Legs forced local need no pin: they share the local snapshot
-        handling of the Embedded path.
+        in one result. The pin therefore carries the handle's
+        currently resolved version — its cached branch version, after
+        any read-consistency refresh — on both requests, so the legs
+        share one snapshot and commits after the pin do not affect
+        the query. Callers who need a fresher snapshot refresh the
+        handle first (``checkout_latest()`` for the branch's latest
+        version, ``checkout(version)`` for an explicit version, or
+        reopening the table). A checked-out handle already pins both
+        requests. Legs forced to Embedded execution need no pin: they
+        share the snapshot handling of the Embedded path.
         """
         table = self._table
         if table is None:
@@ -6907,6 +6936,14 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         self, distributed_metrics: AnalyzePlanDistributedMetrics = "aggregate"
     ) -> str:
         """Execute the candidate searches and display their runtime metrics.
+
+        On a namespace connection with ``"QueryTable"`` pushdown,
+        ``analyze_plan()`` is rejected on branch and pinned-version
+        (checked-out) handles, because the namespace QueryTable
+        protocol has no plan-analysis operation and Embedded
+        analysis would bypass server authorization and auditing for
+        that snapshot. Use ``explain_plan()`` to inspect both legs'
+        plans without executing them.
 
         Parameters
         ----------
@@ -8394,6 +8431,16 @@ class AsyncQueryBase(object):
     ) -> str:
         """Execute the query and display with runtime metrics.
 
+        On a namespace connection with ``"QueryTable"`` pushdown,
+        ``analyze_plan()`` is rejected on branch and pinned-version
+        (checked-out) handles: the namespace QueryTable protocol has
+        no plan-analysis operation, so analysis could only execute in
+        Embedded, bypassing server authorization and auditing for
+        that snapshot. Use ``explain_plan()`` to inspect the plan
+        without executing the query, disable QueryTable pushdown to
+        analyze the snapshot in Embedded, or run ``analyze_plan()``
+        on the main branch's latest version.
+
         Parameters
         ----------
         distributed_metrics : Literal["aggregate", "per_worker", "full"]
@@ -9785,6 +9832,83 @@ async def _execute_hybrid_leg_arrow(
     return await leg.to_arrow(timeout=timeout)
 
 
+def _unwrap_query_inner(inner: Any) -> tuple[Any, list[Any]]:
+    """Split a query inner into its native object and wrapper chain.
+
+    Native query objects are returned unchanged with an empty chain.
+    Duck-typed wrappers that expose the wrapped object as ``_inner``
+    (for example test proxies that count ``to_query_request()`` calls)
+    are unwrapped through that attribute, outermost first, so native
+    calls that require concrete query types can run on the native
+    object while the wrappers stay in place for execution.
+    """
+    chain: list[Any] = []
+    current = inner
+    while True:
+        wrapped = getattr(current, "_inner", None)
+        if wrapped is None or wrapped is current:
+            return current, chain
+        chain.append(current)
+        current = wrapped
+
+
+def _rewrap_query_inner(original: Any, chain: list[Any], native: Any) -> Any:
+    """Point a wrapper chain at a replacement native query object.
+
+    The innermost wrapper's ``_inner`` is replaced in place so the
+    original wrapper (and anything it observes, such as
+    ``to_query_request()`` counting) remains the object execution
+    runs through. Wrappers that cannot be repointed fall back to the
+    native object itself.
+    """
+    if not chain:
+        return native
+    try:
+        chain[-1]._inner = native
+    except (AttributeError, TypeError):
+        return native
+    return original
+
+
+async def _pin_hybrid_snapshot_through_wrappers(
+    fts_inner: Any, vector_inner: Any
+) -> tuple[Any, Any]:
+    """Pin both hybrid legs to one snapshot, through any wrappers.
+
+    The native pin requires concrete native FTS/vector query objects,
+    so wrapper inners are unwrapped for the call and rewrapped
+    around the pinned results. Execution still runs through the
+    wrappers, keeping their observation of the legs intact.
+    """
+    fts_native, fts_chain = _unwrap_query_inner(fts_inner)
+    vector_native, vector_chain = _unwrap_query_inner(vector_inner)
+    pinned_fts, pinned_vector = await _pin_hybrid_snapshot(fts_native, vector_native)
+    return (
+        _rewrap_query_inner(fts_inner, fts_chain, pinned_fts),
+        _rewrap_query_inner(vector_inner, vector_chain, pinned_vector),
+    )
+
+
+async def _share_hybrid_subquery_filter_through_wrappers(
+    fts_inner: Any, vector_inner: Any
+) -> tuple[Any, Any]:
+    """Share the hybrid subquery filter, through any wrappers.
+
+    Same unwrapping contract as
+    ``_pin_hybrid_snapshot_through_wrappers``: the native call sees
+    concrete query objects and the wrappers remain in place.
+    """
+    fts_native, fts_chain = _unwrap_query_inner(fts_inner)
+    vector_native, vector_chain = _unwrap_query_inner(vector_inner)
+    shared_fts, shared_vector = await _share_hybrid_subquery_filter(
+        fts_native, vector_native
+    )
+    return (
+        _rewrap_query_inner(fts_inner, fts_chain, shared_fts),
+        _rewrap_query_inner(vector_inner, vector_chain, shared_vector),
+    )
+
+
 async def _execute_hybrid_subquery_legs(
     fts: AsyncFTSQuery,
     vector: AsyncVectorQuery,
@@ -9792,10 +9916,14 @@ async def _execute_hybrid_subquery_legs(
     *,
     schema: Optional[pa.Schema] = None,
 ) -> tuple[pa.Table, pa.Table]:
-    # Pin both legs to one snapshot before either reads: the resolved
-    # branch version when both push down, otherwise one local snapshot.
-    fts._inner, vector._inner = await _pin_hybrid_snapshot(fts._inner, vector._inner)
-    fts._inner, vector._inner = await _share_hybrid_subquery_filter(
+    # Pin both legs to one snapshot before either reads: the handle's
+    # resolved branch version when both push down, otherwise one
+    # Embedded snapshot. See AsyncHybridQuery for the freshness
+    # semantics of the pinned snapshot.
+    fts._inner, vector._inner = await _pin_hybrid_snapshot_through_wrappers(
+        fts._inner, vector._inner
+    )
+    fts._inner, vector._inner = await _share_hybrid_subquery_filter_through_wrappers(
         fts._inner, vector._inner
     )
     fts_results, vector_results = await asyncio.gather(
@@ -9823,6 +9951,19 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
     finds no vector matches still gets the full-text matches. As in a batched
     vector search, `limit` and `offset` apply to each query vector, so the
     result has up to `limit` rows per query vector.
+
+    On a namespace connection with ``"QueryTable"`` pushdown, both legs
+    read one pinned snapshot: the version the table handle currently
+    resolves to (its cached branch version, after any read-consistency
+    refresh), or the checked-out version on a pinned handle. Both
+    namespace requests carry that version, so a commit landing between
+    the two leg reads cannot mix generations in one result, and
+    commits after the pin do not affect the query. To read a fresher
+    snapshot, refresh the handle before querying:
+    ``await table.checkout_latest()`` moves it to the branch's latest
+    version, ``await table.checkout(version)`` pins an explicit
+    version, and reopening the table resolves the latest version
+    again.
     """
 
     def __init__(
@@ -10132,9 +10273,13 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             )
         else:
             # Pin both legs to one snapshot before either reads: the
-            # resolved branch version when both push down, otherwise
-            # one local snapshot.
-            fts_query._inner, vec_query._inner = await _pin_hybrid_snapshot(
+            # handle's resolved branch version when both push down,
+            # otherwise one Embedded snapshot. See AsyncHybridQuery
+            # for the freshness semantics of the pinned snapshot.
+            (
+                fts_query._inner,
+                vec_query._inner,
+            ) = await _pin_hybrid_snapshot_through_wrappers(
                 fts_query._inner, vec_query._inner
             )
             fts_results, vector_results = await asyncio.gather(
@@ -10249,6 +10394,14 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         detailed metrics for each step of execution—such as rows processed,
         elapsed time, I/O stats, and more. It’s useful for debugging and
         performance analysis.
+
+        On a namespace connection with ``"QueryTable"`` pushdown,
+        ``analyze_plan()`` is rejected on branch and pinned-version
+        (checked-out) handles, because the namespace QueryTable
+        protocol has no plan-analysis operation and Embedded
+        analysis would bypass server authorization and auditing for
+        that snapshot. Use ``explain_plan()`` to inspect both legs'
+        plans without executing them.
 
         Parameters
         ----------
