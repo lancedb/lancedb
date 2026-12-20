@@ -197,6 +197,8 @@ pub struct Table {
     source_collect_threshold_bytes: usize,
 }
 
+#[cfg(test)]
+mod lsm_manifest_io_test_utils;
 #[cfg(all(test, feature = "remote"))]
 mod test_utils;
 
